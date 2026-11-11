@@ -497,7 +497,7 @@ uint64_t rocksdb_compaction_file_info_file_size(
 
 uint32_t rocksdb_compaction_file_info_temperature(
     const rocksdb_compaction_file_info_t* info) {
-  return static_cast<uint32_t>(info->rep.temperature);
+  return ROCKSDB_NAMESPACE::lossless_cast<uint32_t>(info->rep.temperature);
 }
 
 /* BlobFileAdditionInfo */
