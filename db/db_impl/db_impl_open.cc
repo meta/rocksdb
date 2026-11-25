@@ -167,29 +167,10 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
   }
 
   ImmutableDBOptions immutable_db_options(result);
-  if (!immutable_db_options.IsWalDirSameAsDBPath()) {
-    // Either the WAL dir and db_paths[0]/db_name are not the same, or we
-    // cannot tell for sure. In either case, assume they're different and
-    // explicitly cleanup the trash log files (bypass DeleteScheduler)
-    // Do this first so even if we end up calling
-    // DeleteScheduler::CleanupDirectory on the same dir later, it will be
-    // safe
-    std::vector<std::string> filenames;
-    IOOptions io_opts;
-    io_opts.do_not_recurse = true;
-    const auto& wal_dir = immutable_db_options.GetWalDir();
-    Status s = immutable_db_options.fs->GetChildren(
-        wal_dir, io_opts, &filenames, /*IODebugContext*=*/nullptr);
-    s.PermitUncheckedError();  //**TODO: What to do on error?
-    for (std::string& filename : filenames) {
-      if (filename.find(".log.trash", filename.length() -
-                                          std::string(".log.trash").length()) !=
-          std::string::npos) {
-        std::string trash_file = wal_dir;
-        trash_file.append("/").append(filename);
-        result.env->DeleteFile(trash_file).PermitUncheckedError();
-      }
-    }
+  if (!read_only && !immutable_db_options.IsWalDirSameAsDBPath()) {
+    DeleteScheduler::CleanupWALDirectory(result.env,
+                                         immutable_db_options.GetWalDir())
+        .PermitUncheckedError();
   }
 
   // Create a default SstFileManager for purposes of tracking compaction size

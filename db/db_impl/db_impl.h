@@ -1208,6 +1208,8 @@ class DBImpl : public DB
   // If force == false and the last call was less than
   // db_options_.delete_obsolete_files_period_micros microseconds ago,
   // it will not fill up the job_context
+  // The directories are never listed if no_full_scan is true or this instance
+  // does not own its files.
   void FindObsoleteFiles(JobContext* job_context, bool force,
                          bool no_full_scan = false);
 

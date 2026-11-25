@@ -27,6 +27,7 @@
 #include "file/filename.h"
 #include "file/sequence_file_reader.h"
 #include "port/stack_trace.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
@@ -2567,6 +2568,153 @@ TEST_F(DBSecondaryTest, CatchUpKeepsUnflushedWalData) {
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   VerifySecondaryValue(handles_secondary_[0], "foo", "v1");
   VerifySecondaryValue(handles_secondary_[1], "bar", "v1");
+}
+
+namespace {
+// Leaves out LOG itself (number 0), which is not an old info log.
+std::set<std::string> ListFilesOfType(Env* env, const std::string& dir,
+                                      FileType want) {
+  std::vector<std::string> files;
+  EXPECT_OK(env->GetChildren(dir, &files));
+  std::set<std::string> matching;
+  for (const std::string& file : files) {
+    uint64_t number = 0;
+    FileType type;
+    if (ParseFileName(file, &number, "LOG", &type) && type == want &&
+        number != 0) {
+      matching.insert(file);
+    }
+  }
+  return matching;
+}
+}  // namespace
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryInfoLogs) {
+  Options options;
+  options.env = env_;
+  // Each open renames the primary's LOG to LOG.old.<timestamp>.
+  for (int i = 0; i < 3; ++i) {
+    Reopen(options);
+  }
+  const std::set<std::string> before =
+      ListFilesOfType(env_, dbname_, kInfoLogFile);
+  ASSERT_EQ(3, before.size());
+
+  // A zero period would make every catch-up scan the directories.
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.keep_log_file_num = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(before, ListFilesOfType(env_, dbname_, kInfoLogFile));
+}
+
+TEST_F(DBSecondaryTest, DeleteFilesInRangeKeepsPrimaryInfoLogs) {
+  Options options;
+  options.env = env_;
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  // DeleteFilesInRange() only drops files below L0.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  for (int i = 0; i < 3; ++i) {
+    Reopen(options);
+  }
+  const std::set<std::string> before =
+      ListFilesOfType(env_, dbname_, kInfoLogFile);
+  ASSERT_EQ(3, before.size());
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.keep_log_file_num = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  const Status s = DeleteFilesInRange(db_secondary_.get(),
+                                      db_secondary_->DefaultColumnFamily(),
+                                      nullptr, nullptr);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code());
+  ASSERT_EQ(before, ListFilesOfType(env_, dbname_, kInfoLogFile));
+}
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryWals) {
+  Options options;
+  options.env = env_;
+  options.WAL_ttl_seconds = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  // Keeps the WAL that the flush makes obsolete in the primary's directory.
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  const std::string archive = ArchivalDirectory(dbname_);
+  const std::set<std::string> wals = ListFilesOfType(env_, dbname_, kWalFile);
+  ASSERT_EQ(2, wals.size());
+  const std::set<std::string> archived =
+      ListFilesOfType(env_, archive, kWalFile);
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.WAL_ttl_seconds = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(wals, ListFilesOfType(env_, dbname_, kWalFile));
+  ASSERT_EQ(archived, ListFilesOfType(env_, archive, kWalFile));
+  ASSERT_OK(db_->EnableFileDeletions());
+}
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryArchivedWals) {
+  Options options;
+  options.env = env_;
+  options.WAL_ttl_seconds = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(Flush());
+  // The flush job archives the WAL it made obsolete after Flush() returns.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  const std::string archive = ArchivalDirectory(dbname_);
+  const std::set<std::string> archived =
+      ListFilesOfType(env_, archive, kWalFile);
+  ASSERT_FALSE(archived.empty());
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.WAL_ttl_seconds = 1;
+  OpenSecondary(secondary_options);
+  // Only a catch-up that releases obsolete SSTs reaches PurgeObsoleteFiles().
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  // Ages the archived WALs past the secondary's WAL_ttl_seconds.
+  env_->SetMockSleep();
+  env_->MockSleepForSeconds(2);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(archived, ListFilesOfType(env_, archive, kWalFile));
+}
+
+TEST_F(DBSecondaryTest, OpenKeepsPrimaryTrashFiles) {
+  Options options;
+  options.env = env_;
+  // The cleanup at open covers cf_paths that are set, not the default.
+  options.cf_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+  options.wal_dir = alternative_wal_dir_;
+  Reopen(options);
+  const std::string trash = dbname_ + "/000999.sst.trash";
+  const std::string wal_trash = options.wal_dir + "/000999.log.trash";
+  ASSERT_OK(WriteStringToFile(env_, "", trash, /*should_sync=*/false));
+  ASSERT_OK(WriteStringToFile(env_, "", wal_trash, /*should_sync=*/false));
+
+  Options secondary_options = options;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(env_->FileExists(trash));
+  ASSERT_OK(env_->FileExists(wal_trash));
+  CloseSecondary();
+
+  Close();
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_OK(env_->FileExists(trash));
+  ASSERT_OK(env_->FileExists(wal_trash));
 }
 
 TEST_F(DBSecondaryTest, NewIteratorsConsistentViewDuringCatchUp) {
