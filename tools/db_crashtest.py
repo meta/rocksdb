@@ -263,6 +263,7 @@ _INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 
 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
+    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     "backup_max_size": 100 * 1024 * 1024,
     # Consider larger number when backups considered more stable
     "backup_one_in": lambda: random.choice([1000, 100000]),
@@ -1019,7 +1020,6 @@ def apply_liveness_remote_defaults(params, args):
 
 
 simple_default_params = {
-    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     "column_families": 1,
     # TODO: re-enable once internal task T124324915 is fixed.
     # "experimental_mempurge_threshold": lambda: 10.0*random.random(),
@@ -1718,6 +1718,10 @@ def finalize_and_sanitize(src_params):
 
     if dest_params.get("memtablerep") == "sorted_hash":
         dest_params["user_timestamp_size"] = 0
+    # The hash skip list memtable does not support concurrent inserts. The
+    # skip list, vector and sorted hash memtables do.
+    if dest_params.get("memtablerep") == "prefix_hash":
+        dest_params["allow_concurrent_memtable_write"] = 0
 
     # only skip list memtable representation supports paranoid memory checks
     if dest_params.get("memtablerep") != "skip_list":

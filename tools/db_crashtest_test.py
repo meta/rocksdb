@@ -1418,6 +1418,91 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(0, finalized["user_timestamp_size"])
         self.assertEqual("sorted_hash", finalized["memtablerep"])
 
+    def test_concurrent_memtable_write_is_randomized_across_flavors(self):
+        db_crashtest = self.load_db_crashtest()
+        # Fix the values drawn once per series, so that every flavor below is
+        # one that can use concurrent memtable writes.
+        series_params = {
+            "inplace_update_support": 0,
+            "test_best_efforts_recovery": 0,
+        }
+        flavors = {
+            "default": {},
+            "wc_txn": dict(
+                db_crashtest.txn_params,
+                txn_write_policy=0,
+                unordered_write=0,
+                commit_bypass_memtable_one_in=0,
+            ),
+            "optimistic_txn": db_crashtest.optimistic_txn_params,
+            "persisted_ts": dict(
+                db_crashtest.ts_params, persist_user_defined_timestamps=1
+            ),
+            "tiered": db_crashtest.tiered_params,
+            "best_efforts_recovery": db_crashtest.best_efforts_recovery_params,
+        }
+        for memtablerep in ("skip_list", "vector", "sorted_hash"):
+            flavors["cf_consistency_" + memtablerep] = dict(
+                db_crashtest.cf_consistency_params, memtablerep=memtablerep
+            )
+        for name, flavor_params in flavors.items():
+            with self.subTest(flavor=name):
+                base = dict(db_crashtest.default_params)
+                base.update(flavor_params)
+                base.update(series_params)
+                seen = set()
+                for seed in range(32):
+                    db_crashtest.random.seed(seed)
+                    finalized = db_crashtest.finalize_and_sanitize(
+                        self.build_params(base)
+                    )
+                    seen.add(finalized["allow_concurrent_memtable_write"])
+                self.assertEqual({0, 1}, seen)
+
+    def test_finalize_concurrent_memtable_write_rules(self):
+        db_crashtest = self.load_db_crashtest()
+        base = dict(
+            db_crashtest.default_params,
+            inplace_update_support=0,
+            test_best_efforts_recovery=0,
+            allow_concurrent_memtable_write=1,
+        )
+        cases = [
+            ({}, 1),
+            ({"memtablerep": "vector"}, 1),
+            ({"memtablerep": "sorted_hash"}, 1),
+            ({"use_txn": 1, "commit_bypass_memtable_one_in": 0}, 1),
+            ({"use_txn": 1, "use_optimistic_txn": 1}, 1),
+            ({"user_timestamp_size": 8, "persist_user_defined_timestamps": 1}, 1),
+            ({"best_efforts_recovery": 1}, 1),
+            # Rejected together with concurrent memtable writes by RocksDB or
+            # db_stress, or kept apart by the crash test.
+            ({"memtablerep": "prefix_hash", "prefix_size": 8}, 0),
+            ({"inplace_update_support": 1}, 0),
+            ({"user_timestamp_size": 8, "persist_user_defined_timestamps": 0}, 0),
+            ({"enable_blob_direct_write": 1}, 0),
+            ({"use_txn": 1, "commit_bypass_memtable_one_in": 100}, 0),
+            # unordered_write requires concurrent memtable writes.
+            (
+                {
+                    "allow_concurrent_memtable_write": 0,
+                    "use_txn": 1,
+                    "txn_write_policy": 1,
+                    "unordered_write": 1,
+                    "create_timestamped_snapshot_one_in": 0,
+                },
+                1,
+            ),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                finalized = db_crashtest.finalize_and_sanitize(
+                    self.build_params(base, overrides)
+                )
+                self.assertEqual(expected, finalized["allow_concurrent_memtable_write"])
+                if expected == 0:
+                    self.assertEqual(0, finalized.get("unordered_write", 0))
+
     def test_finalize_disables_sqfc_range_queries_with_range_conversion(self):
         db_crashtest = self.load_db_crashtest()
         params = self.build_params(
