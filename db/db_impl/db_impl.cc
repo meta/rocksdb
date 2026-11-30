@@ -8459,9 +8459,10 @@ Status DBImpl::PrepareFileIngestion(
                                                   args[i].atomic_replace_range);
   }
   uint64_t next_file_number = 0;
+  MutableDBOptions mutable_db_options_copy;
   Status status = ReserveFileNumbersBeforeIngestion(
       static_cast<ColumnFamilyHandleImpl*>(args[0].column_family)->cfd(), total,
-      &next_file_number);
+      &next_file_number, &mutable_db_options_copy);
   if (!status.ok()) {
     InstrumentedMutexLock l(&mutex_);
     pending_ingestion_outputs_.erase(next_file_number);
@@ -8480,7 +8481,7 @@ Status DBImpl::PrepareFileIngestion(
         args[i].external_files, args[i].files_checksums,
         args[i].files_checksum_func_names, args[i].file_infos,
         args[i].atomic_replace_range, args[i].file_temperature,
-        start_file_number, super_version);
+        start_file_number, super_version, mutable_db_options_copy);
     // capture first error only
     if (!es.ok() && status.ok()) {
       status = es;
@@ -8497,7 +8498,7 @@ Status DBImpl::PrepareFileIngestion(
         args[0].external_files, args[0].files_checksums,
         args[0].files_checksum_func_names, args[0].file_infos,
         args[0].atomic_replace_range, args[0].file_temperature,
-        next_file_number, super_version);
+        next_file_number, super_version, mutable_db_options_copy);
     if (!es.ok()) {
       status = es;
     }
@@ -9494,9 +9495,9 @@ Status DBImpl::TraceIteratorSeekForPrev(const uint32_t& cf_id, const Slice& key,
   return s;
 }
 
-Status DBImpl::ReserveFileNumbersBeforeIngestion(ColumnFamilyData* cfd,
-                                                 uint64_t num,
-                                                 uint64_t* next_file_number) {
+Status DBImpl::ReserveFileNumbersBeforeIngestion(
+    ColumnFamilyData* cfd, uint64_t num, uint64_t* next_file_number,
+    MutableDBOptions* mutable_db_options_copy) {
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const ReadOptions read_options;
   const WriteOptions write_options;
@@ -9504,12 +9505,14 @@ Status DBImpl::ReserveFileNumbersBeforeIngestion(ColumnFamilyData* cfd,
   Status s;
   SuperVersionContext dummy_sv_ctx(true /* create_superversion */);
   assert(nullptr != next_file_number);
+  assert(nullptr != mutable_db_options_copy);
   InstrumentedMutexLock l(&mutex_);
   if (error_handler_.IsDBStopped()) {
     // Do not ingest files when there is a bg_error
     return error_handler_.GetBGError();
   }
   *next_file_number = versions_->FetchAddFileNumber(static_cast<uint64_t>(num));
+  *mutable_db_options_copy = mutable_db_options_;
   pending_ingestion_outputs_.emplace(*next_file_number, num);
   VersionEdit dummy_edit;
   // If crash happen after a hard link established, Recover function may

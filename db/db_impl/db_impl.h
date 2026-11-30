@@ -3519,8 +3519,13 @@ class DBImpl : public DB
   // Reserve the next 'num' file numbers for to-be-ingested external SST files,
   // and return the current file_number in 'next_file_number'.
   // Write a version edit to the MANIFEST.
-  Status ReserveFileNumbersBeforeIngestion(ColumnFamilyData* cfd, uint64_t num,
-                                           uint64_t* next_file_number);
+  // Ingestion jobs prepare their files without the DB mutex, while
+  // SetDBOptions() can assign mutable_db_options_ under the DB mutex. So this
+  // function also copies mutable_db_options_ into 'mutable_db_options_copy'
+  // while it holds the DB mutex, and the jobs read the copy.
+  Status ReserveFileNumbersBeforeIngestion(
+      ColumnFamilyData* cfd, uint64_t num, uint64_t* next_file_number,
+      MutableDBOptions* mutable_db_options_copy);
 
   bool ShouldPurge(uint64_t file_number) const;
   void MarkAsGrabbedForPurge(uint64_t file_number);
