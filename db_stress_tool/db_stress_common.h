@@ -900,6 +900,19 @@ bool VerifyWideColumns(const WideColumns& columns);
 bool VerifyIteratorAttributeGroups(
     const IteratorAttributeGroups& attribute_groups);
 
+// Returns true when the options let a background compaction or a write change
+// what a read at a held snapshot returns, so two reads at one snapshot can
+// differ while both are correct. That is the case when:
+// - The compaction filter can remove records: it runs before merge, or it runs
+//   after merge with merge_before_filter_remove_deleted. A compaction filter
+//   also runs on versions that a held snapshot can see, so a compaction
+//   between two reads can turn a value into a deletion.
+// - inplace_update_support is on, so a write can change a value in place.
+// Other features can also change snapshot reads; this covers only the options
+// above. finalize_and_sanitize() in tools/db_crashtest.py has its own copy of
+// this condition, and the two must stay in sync.
+bool SnapshotReadsMayChange();
+
 AttributeGroups GenerateAttributeGroups(
     const std::vector<ColumnFamilyHandle*>& cfhs, uint32_t value_base,
     const Slice& slice);
