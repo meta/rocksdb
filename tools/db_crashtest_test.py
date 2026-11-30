@@ -1248,9 +1248,6 @@ class DBCrashTestTest(unittest.TestCase):
     def assert_inplace_update_incompatible_features_off(self, finalized):
         self.assertEqual(1, finalized["inplace_update_support"])
         for flag in [
-            "delrangepercent",
-            "min_tombstones_for_range_conversion",
-            "test_ingest_standalone_range_deletion_one_in",
             "prefixpercent",
             "iterpercent",
             "acquire_snapshot_one_in",
@@ -1284,15 +1281,12 @@ class DBCrashTestTest(unittest.TestCase):
                 # when a run draws them on.
                 params.update(
                     {
-                        "delrangepercent": 1,
-                        "min_tombstones_for_range_conversion": 2,
                         "remote_compaction_worker_threads": 8,
                         "allow_concurrent_memtable_write": 1,
                         "test_batches_snapshots": 1,
                         "disable_wal": 1,
                         "sync_fault_injection": 1,
                         "memtable_verify_per_key_checksum_on_seek": 1,
-                        "test_ingest_standalone_range_deletion_one_in": 5,
                         "lazy_entity_read_one_in": 10,
                     }
                 )
@@ -1302,9 +1296,6 @@ class DBCrashTestTest(unittest.TestCase):
 
     def test_explicit_incompatible_flag_disables_inplace_update_support(self):
         cases = [
-            {"delrangepercent": 1},
-            {"min_tombstones_for_range_conversion": 2},
-            {"test_ingest_standalone_range_deletion_one_in": 5},
             {"allow_concurrent_memtable_write": 1},
             {"test_batches_snapshots": 1},
             {"disable_wal": 1},
@@ -1315,7 +1306,6 @@ class DBCrashTestTest(unittest.TestCase):
             {"inplace_update_support": 1, "memtablerep": "sorted_hash"},
             {"use_txn": 1},
             {"file_scope_wal_write_faults": 1},
-            {"inplace_update_support": 1, "delrangepercent": 1},
             {"inplace_update_support": 1, "txn": True},
             {"test_best_efforts_recovery": True},
         ]
@@ -1333,10 +1323,15 @@ class DBCrashTestTest(unittest.TestCase):
         db_crashtest = self.load_db_crashtest()
         db_crashtest.default_params["inplace_update_support"] = 1
         args = self.build_mode_args(
-            test_type="blackbox", delrangepercent=0, disable_wal=0
+            test_type="blackbox", delrangepercent=1, disable_wal=0
         )
         params = self.gen_inplace_update_cmd_params(db_crashtest, args)
         self.assertEqual(1, params["inplace_update_support"])
+        # Multiscan turns range deletions off on its own.
+        params["use_multiscan"] = 0
+        _, finalized = db_crashtest.gen_cmd(dict(params), [])
+        self.assertEqual(1, finalized["inplace_update_support"])
+        self.assertEqual(1, finalized["delrangepercent"])
 
     def test_unparsed_args_disable_only_random_inplace_update_support(self):
         db_crashtest = self.load_db_crashtest()

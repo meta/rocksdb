@@ -726,8 +726,9 @@ class MemTable final : public ReadOnlyMemTable {
                 ReadCallback* callback, bool immutable_memtable,
                 const BlobFetcher* blob_fetcher = nullptr) override;
 
-  // If `key` exists in current memtable with type value_type and the existing
-  // value is at least as large as the new value, updates it in-place. Otherwise
+  // If `key` exists in current memtable with type value_type, the existing
+  // value is at least as large as the new value, and no range tombstone in
+  // this memtable deletes the existing value, updates it in-place. Otherwise
   // adds the new value to the memtable out-of-place.
   //
   // Returns `Status::TryAgain` if the `seq`, `key` combination already exists
@@ -739,13 +740,15 @@ class MemTable final : public ReadOnlyMemTable {
   Status Update(SequenceNumber seq, ValueType value_type, const Slice& key,
                 const Slice& value, const ProtectionInfoKVOS64* kv_prot_info);
 
-  // If `key` exists in current memtable with type `kTypeValue` and the existing
-  // value is at least as large as the new value, updates it in-place. Otherwise
-  // if `key` exists in current memtable with type `kTypeValue`, adds the new
-  // value to the memtable out-of-place.
+  // If the newest entry of `key` in this memtable is a value (`kTypeValue`) and
+  // no range tombstone in this memtable deletes it, this function passes that
+  // value to `inplace_callback`. The callback's result decides what happens:
+  // the value is updated in place (UPDATED_INPLACE), the new value is added
+  // out-of-place (UPDATED), or nothing changes (UPDATE_FAILED).
   //
-  // Returns `Status::NotFound` if `key` does not exist in current memtable or
-  // the latest version of `key` does not have `kTypeValue`.
+  // Returns `Status::NotFound` if `key` does not exist in current memtable, the
+  // latest version of `key` does not have `kTypeValue`, or a range tombstone in
+  // this memtable deletes it.
   //
   // Returns `Status::TryAgain` if the `seq`, `key` combination already exists
   // in the memtable and `MemTableRepFactory::CanHandleDuplicatedKey()` is true.
@@ -1034,6 +1037,16 @@ class MemTable final : public ReadOnlyMemTable {
 
   // Updates flush_state_ using ShouldFlushNow()
   void UpdateFlushState();
+
+  // Returns whether a range tombstone in this memtable, visible at `read_seq`,
+  // deletes the entry of `user_key` with sequence number `entry_seq`, which is
+  // in this memtable. Range tombstones elsewhere need no check: those in older
+  // memtables and in flushed or compacted SST files are older than every entry
+  // in this memtable, and ingestion, whose files can hold newer ones, first
+  // flushes the memtables that the ingested files overlap.
+  bool IsDeletedByRangeTombstone(const Slice& user_key,
+                                 SequenceNumber entry_seq,
+                                 SequenceNumber read_seq);
 
   void UpdateOldestKeyTime();
 

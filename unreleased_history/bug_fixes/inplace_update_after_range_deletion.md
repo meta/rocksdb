@@ -1,0 +1,1 @@
+Fixed a bug with `inplace_update_support` where a `Put()` that overwrote in place a value deleted by a newer `DeleteRange()` in the same memtable was lost, including when the overwrite happened during WAL recovery. With `inplace_callback`, the callback could also see the deleted value as the existing value.
