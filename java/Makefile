@@ -306,7 +306,7 @@ CORE_SOURCES = $(foreach pkg, org/rocksdb/util org/rocksdb org/rocksdb/ffm org/r
 GENERATED_SOURCES = $(GENERATED_SRC)/org/rocksdb/ffm/*.java
 SOURCES = $(wildcard $(CORE_SOURCES) $(PLUGIN_SOURCES))
 PLUGIN_TEST_SOURCES = $(foreach root, $(ROCKSDB_PLUGIN_JAVA_ROOTS), $(foreach pkg, org/rocksdb/test org/rocksdb/util org/rocksdb, $(root)/$(TEST_SRC)/$(pkg)/*.java))
-CORE_TEST_SOURCES = $(foreach pkg, org/rocksdb/test org/rocksdb/util org/rocksdb, $(TEST_SRC)/$(pkg)/*.java)
+CORE_TEST_SOURCES = $(foreach pkg, org/rocksdb/test org/rocksdb/util org/rocksdb org/rocksdb/ffm org/rocksdb/ffm/util org/rocksdb/ffm/coredb, $(TEST_SRC)/$(pkg)/*.java)
 TEST_SOURCES = $(wildcard $(CORE_TEST_SOURCES) $(PLUGIN_TEST_SOURCES))
 
 # Configure the plugin tests and java classes
@@ -360,7 +360,7 @@ generated-files: jextract-capi
 
 javadocs: java
 	$(AM_V_GEN)mkdir -p $(JAVADOC)
-	$(AM_V_at)$(JAVADOC_CMD) -d $(JAVADOC) -sourcepath $(MAIN_SRC) -sourcepath $(GENERATED_SRC) -subpackages org
+	$(AM_V_at)$(JAVADOC_CMD) -d $(JAVADOC) -sourcepath $(MAIN_SRC) -sourcepath $(GENERATED_SRC) --class-path $(MAIN_CLASSES) -subpackages org
 
 javalib: java java_test javadocs
 
