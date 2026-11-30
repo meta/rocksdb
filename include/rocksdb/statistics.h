@@ -700,6 +700,23 @@ enum Tickers : uint32_t {
   // hide. An iterator can count an entry again when it moves back to it.
   BLOB_DB_DROPPED_BLOB_READ_COUNT,
 
+  // Head marks of read-path range tombstone conversion (see
+  // ColumnFamilyOptions::range_conversion_head_marks). A head mark records that
+  // the keys right after a Seek() target are deleted, so a later Seek() can
+  // skip them.
+  // # of head marks that scans recorded in the active memtable, either as a
+  // new mark or as a longer version of the mark that moved their seek
+  READ_PATH_HEAD_MARKS_PUBLISHED,
+  // # of head marks that scans could not record because of a limit or a race:
+  // the ingestion lock was busy or a file was ingested after the scan started,
+  // the memtable became immutable, the mark that moved the seek changed, the
+  // new mark overlaps another mark, the mark table is full, or the marks of the
+  // memtable used up their memory budget. A run of tombstones that is too
+  // short is not counted.
+  READ_PATH_HEAD_MARKS_REFUSED,
+  // # of iterator Seek() calls that a head mark moved forward
+  READ_PATH_HEAD_MARK_SEEKS,
+
   TICKER_ENUM_MAX
 };
 
