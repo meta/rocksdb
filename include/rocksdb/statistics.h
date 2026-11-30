@@ -714,7 +714,8 @@ enum Tickers : uint32_t {
   // memtable used up their memory budget. A run of tombstones that is too
   // short is not counted.
   READ_PATH_HEAD_MARKS_REFUSED,
-  // # of iterator Seek() calls that a head mark moved forward
+  // # of iterator Seek() and SeekForPrev() calls that a head mark moved, also
+  // SeekToLast() with iterate_upper_bound
   READ_PATH_HEAD_MARK_SEEKS,
 
   TICKER_ENUM_MAX
