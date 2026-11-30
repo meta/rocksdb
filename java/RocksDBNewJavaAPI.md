@@ -259,6 +259,20 @@ That's not hard to do.
 worked out how to hook these classes up. It will not be difficult, it is just something that is left to do.
 15. Generating Javadoc from the C/C++ documentation. Is it preserved ? Can we preserve it ? Can we forward it ?
 
+More items
+1. Double `close()`, particularly of `AutoCloseable` objects. Do we need to handle it in a similar way to the
+old API, i.e. ownership and null or non-null handles (in this case `MemorySegment`s). Or is there any clever way
+of doing the shared pointer C++ stuff that we prototyped years ago ?
+2. The `Frame` class for collecting native segments when they are returned. Which methods return them ? Are they only the error path ? etc.
+3. Do we need more support on the error path ? e.g. disposal of the error message.
+4. Propose to implement `SmallSlicedArena` with `bytesPerChunk` and `maxSlice` is this a default `SegmentAllocator` or just a useful one in some contexts ? When should we just use the global arena ?
+5. Look at implementing efficient iterators. Do variants fall out of the generated API, or does it need more support ?
+6. `WriteBatch()` is an *ideal* subject for a critical API. Adding to a batch directly from a heap segment at low overhead, without extra copying, is exactly what we need for this API to be brilliant.
+7. Integration with options. Some of the options classes are not created, but come out of other methods. Look at how to handle this.
+8. Clean up the generator. It's lots of `printf()` calls now (I paraphrase), and does no indentatation/formatting, for
+instance.
+9. Make the CI behave properly.
+
 ### Blended Prototype
 
 The current (17/11/2026) [prototype branch](https://github.com/evolvedbinary/rocksdb/tree/ffm-jextract-proto)
