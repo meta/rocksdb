@@ -8808,12 +8808,25 @@ Status DBImpl::CommitFileIngestionHandles(
     // update it. After we explicitly release the ReadLocks before exact
     // snapshot maintenance, the next conversion observes the new barrier and
     // refuses any insert with insert_seq < assigned.
+    //
+    // An ingestion that deletes files (atomic_replace_range) can publish no
+    // new sequence number: its files get sequence number 0, or keep their own
+    // sequence numbers if they are DB-generated (allow_db_generated_files),
+    // and those are at or below the last published sequence number. A newer
+    // reader then has the same read sequence number as the readers that still
+    // see the deleted files, so its conversion would be inserted at a sequence
+    // number that those readers see. So the barrier is also raised above
+    // LastReadableSequence(), the highest number that any reader can read at.
+    // Conversions into this memtable then wait for the next write.
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         auto* cfd = job->GetColumnFamilyData();
-        SequenceNumber assigned = job->MaxAssignedSequenceNumber();
-        if (assigned > 0) {
-          cfd->mem()->BumpIngestSeqnoBarrier(assigned);
+        SequenceNumber barrier = job->MaxAssignedSequenceNumber();
+        if (!job->edit()->GetDeletedFiles().empty()) {
+          barrier = std::max(barrier, LastReadableSequence() + 1);
+        }
+        if (barrier > 0) {
+          cfd->mem()->BumpIngestSeqnoBarrier(barrier);
         }
       }
     }
