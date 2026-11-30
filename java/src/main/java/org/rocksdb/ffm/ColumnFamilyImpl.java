@@ -8,10 +8,10 @@ import static java.lang.foreign.MemorySegment.NULL;
 import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 import static org.rocksdb.ffm.util.FFMSegment.segmentOf;
 
-public class ColumnFamilyImpl extends WithDB implements ColumnFamily {
+public class ColumnFamilyImpl extends DBContext implements ColumnFamily {
 
-  protected ColumnFamilyImpl(SegmentAllocator allocator, MemorySegment db) {
-    super(allocator, db);
+  protected ColumnFamilyImpl(SegmentAllocator allocator, DisposalFrame disposal, MemorySegment db) {
+    super(allocator, disposal, db);
   }
 
   @Override

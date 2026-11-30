@@ -1,6 +1,5 @@
 package org.rocksdb.ffm;
 
-import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 import java.lang.foreign.ValueLayout;
@@ -9,10 +8,10 @@ import static java.lang.foreign.MemorySegment.NULL;
 import static org.rocksdb.ffm.util.FFMSegment.dereference;
 import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 
-final class GetterImpl extends WithDB implements Getter {
+final class GetterImpl extends DBContext implements Getter {
 
-  GetterImpl(SegmentAllocator allocator, MemorySegment db) {
-    super(allocator, db);
+  GetterImpl(SegmentAllocator allocator, DisposalFrame disposal, MemorySegment db) {
+    super(allocator, disposal, db);
   }
 
   @Override

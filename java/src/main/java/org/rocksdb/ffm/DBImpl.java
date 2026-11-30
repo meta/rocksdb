@@ -1,38 +1,36 @@
 package org.rocksdb.ffm;
 
-import org.rocksdb.ffm.util.FFMSegment;
-
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 
-final class DBImpl extends WithDB implements DB {
-  DBImpl(SegmentAllocator allocator, MemorySegment db) {
-    super(allocator, db);
+final class DBImpl extends DBContext implements DB {
+  DBImpl(SegmentAllocator allocator, DisposalFrame disposal, MemorySegment db) {
+    super(allocator, disposal, db);
   }
 
   @Override
   public Getter get() {
-    return new GetterImpl(allocator, db);
+    return new GetterImpl(allocator, disposal, db);
   }
 
   @Override
   public Getter get(SegmentAllocator allocator) {
-    return new GetterImpl(allocator, db);
+    return new GetterImpl(allocator, disposal, db);
   }
 
   @Override
   public Putter put() {
-    return new PutterImpl(allocator, db);
+    return new PutterImpl(allocator, disposal, db);
   }
 
   @Override
   public Putter put(SegmentAllocator allocator) {
-    return new PutterImpl(allocator, db);
+    return new PutterImpl(allocator, disposal, db);
   }
 
   @Override
   public MultiGetter multiGet() {
-    return new MultiGetter(allocator, db);
+    return new MultiGetter(allocator, disposal, db);
   }
 
   /**
@@ -43,21 +41,33 @@ final class DBImpl extends WithDB implements DB {
    */
   @Override
   public MultiGetter multiGet(SegmentAllocator allocator) {
-    return new MultiGetter(allocator, db);
+    return new MultiGetter(allocator, disposal, db);
+  }
+
+  @Override
+  public MultiGetter multiGet(SegmentAllocator allocator, DisposalFrame disposal) {
+    return new MultiGetter(allocator, disposal, db);
   }
 
   @Override
   public ColumnFamily columnFamily() {
-    return new ColumnFamilyImpl(allocator, db);
+    return new ColumnFamilyImpl(allocator, disposal, db);
   }
 
   @Override
   public ColumnFamily columnFamily(SegmentAllocator allocator) {
-    return new ColumnFamilyImpl(allocator, db);
+    return new ColumnFamilyImpl(allocator, disposal, db);
   }
 
+  /**
+   * Close the database
+   *
+   * As the "top level" object, the database has its own {@code DisposalFrame},
+   * which it closes, to tidy up all resources associated with that frame.
+   */
   @Override
   public void close() {
+    disposal.close();
     rocksdb_c_api_2.rocksdb_close(db);
   }
 }

@@ -9,6 +9,7 @@ import org.rocksdb.ffm.*;
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Java6Assertions.assertThat;
@@ -65,7 +66,50 @@ public class RocksFFMMultiGetTest {
     }
   }
 
-  // TODO (AP) - write to the new CF
+  private final static int DISPOSE_REPEATS = 10000;
+  private final static int MULTIGET_REPEATS = 100000;
+  private final static String VALUE_CONTENT =
+    """
+      Now is the winter of our discontent,
+      made glorious summer by this Son of York!
+      """;
+
+  @Test
+  public void readWriteDispose() throws RocksFFMException {
+    try (Arena arena = Arena.ofConfined()) {
+      try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
+        rocksdbOptions.setCreateIfMissing((byte) 1);
+        try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
+
+          try (Arena writeArena = Arena.ofConfined()) {
+            try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
+              var putter = db.put();
+              for (int i = 0; i < DISPOSE_REPEATS; i++) {
+                putter.put(writeoptions, segmentOf(writeArena, "key" + i), segmentOf(writeArena, String.format("%s%d%s", "value", i, VALUE_CONTENT)));
+              }
+            }
+          }
+
+          ColumnFamilyHandle defaultColumnFamilyHandle = db.columnFamily().defaultFamilyHandle();
+
+          List<String> keys = new ArrayList<>(DISPOSE_REPEATS);
+          for (int i = 0; i < DISPOSE_REPEATS; i++) keys.add("key" + i);
+
+          for (int j = 0; j < MULTIGET_REPEATS; j++) {
+            System.err.println(j);
+            try (RocksdbReadoptions readoptions = new RocksdbReadoptions()) {
+              var result = db.multiGet().get(readoptions, defaultColumnFamilyHandle, keys, false);
+              assertThat(result.getCount()).isEqualTo(DISPOSE_REPEATS);
+              for (int i = 0; i < keys.size(); i++) {
+                assertThat(result.isError(i)).isFalse();
+                assertThat(stringOf(result.getValue(i))).isEqualTo(String.format("%s%d%s", "value", i, VALUE_CONTENT));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 
   @Test
   public void readWriteNewColumnFamily() throws RocksFFMException {

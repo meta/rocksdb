@@ -7,9 +7,9 @@ import java.lang.foreign.ValueLayout;
 import static java.lang.foreign.MemorySegment.NULL;
 import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 
-final class PutterImpl extends WithDB implements Putter {
-  PutterImpl(SegmentAllocator allocator, MemorySegment db) {
-    super(allocator, db);
+final class PutterImpl extends DBContext implements Putter {
+  PutterImpl(SegmentAllocator allocator, DisposalFrame disposal, MemorySegment db) {
+    super(allocator, disposal, db);
   }
 
   @Override

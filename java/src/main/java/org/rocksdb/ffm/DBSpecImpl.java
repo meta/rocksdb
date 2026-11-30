@@ -8,10 +8,12 @@ import static java.lang.foreign.MemorySegment.NULL;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 
-final class DBSpecImpl extends WithAllocator implements DBSpec {
+final class DBSpecImpl implements DBSpec {
+
+  private final SegmentAllocator allocator;
 
   DBSpecImpl(SegmentAllocator allocator) {
-    super(allocator);
+    this.allocator = allocator;
   }
 
   @Override
@@ -29,6 +31,6 @@ final class DBSpecImpl extends WithAllocator implements DBSpec {
     MemorySegment db = rocksdb_c_api_2.rocksdb_open(dbOptions.nativeSegment(), pathName, errptr);
     throwOnError(errptr, message -> String.format("rocksdb_get() %s", message));
 
-    return new DBImpl(allocator, db);
+    return new DBImpl(allocator, new DisposalFrame(), db);
   }
 }

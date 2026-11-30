@@ -9,7 +9,7 @@ import java.util.Collection;
 import static org.rocksdb.ffm.rocksdb_c_api$shared.C_LONG;
 import static org.rocksdb.ffm.util.FFMSegment.stringOf;
 
-public class MultiGetter extends WithDB {
+public class MultiGetter extends DBContext {
 
   private static final VarHandle ADDRESS_ARRAY = AddressLayout.ADDRESS.arrayElementVarHandle();
 
@@ -20,8 +20,8 @@ public class MultiGetter extends WithDB {
    * @param allocator
    * @param db
    */
-  protected MultiGetter(SegmentAllocator allocator, MemorySegment db) {
-    super(allocator, db);
+  protected MultiGetter(SegmentAllocator allocator, DisposalFrame disposal, MemorySegment db) {
+    super(allocator, disposal, db);
   }
 
   /**
@@ -83,7 +83,7 @@ public class MultiGetter extends WithDB {
       values,
       errors,
       sortedInputs);
-    return new Result(count, values, errors);
+    return new Result(count, values, errors, disposal);
   }
 
   public class Result {
@@ -91,10 +91,20 @@ public class MultiGetter extends WithDB {
     private final MemorySegment values;
     private final MemorySegment errors;
 
-    public Result(int count, MemorySegment values, MemorySegment errors) {
+    private Result(int count, MemorySegment values, MemorySegment errors, DisposalFrame disposal) {
       this.count = count;
       this.values = values;
       this.errors = errors;
+
+      // destroy pinned slices when the {@code DisposalFrame} is closed.
+      disposal.record(() -> {
+        for (int i = 0; i < count; i++) {
+          MemorySegment pinnedSlice = (MemorySegment) ADDRESS_ARRAY.get(values, 0L, (long)i);
+          if (pinnedSlice != null) {
+            rocksdb_c_api.rocksdb_pinnableslice_destroy(pinnedSlice);
+          }
+        }
+      });
     }
 
     public int getCount() {

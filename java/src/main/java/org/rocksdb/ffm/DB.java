@@ -15,6 +15,8 @@ public interface DB extends AutoCloseable {
 
   MultiGetter multiGet(SegmentAllocator allocator);
 
+  MultiGetter multiGet(SegmentAllocator allocator, DisposalFrame disposal);
+
   ColumnFamily columnFamily();
 
   ColumnFamily columnFamily(SegmentAllocator allocator);
