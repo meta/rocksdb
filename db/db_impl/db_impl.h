@@ -1013,6 +1013,21 @@ class DBImpl : public DB
     }
   }
 
+  // Returns the highest sequence number that a read can hold. Read-path range
+  // tombstone conversion uses it when SST files are removed without a new
+  // sequence number: the seqno barrier of the active memtable is raised above
+  // it, so a reader that still sees the removed files cannot see a range
+  // tombstone that a newer reader converts. NewIterator() and Refresh()
+  // without a snapshot read versions_->LastSequence(), and the other reads and
+  // the snapshots read GetLastPublishedSequence(). With seq_per_batch and
+  // two_write_queues, either one can be the larger: a prepared transaction
+  // moves LastSequence() above the published sequence number, and a commit in
+  // the second write queue moves the published sequence number above
+  // LastSequence(). So this function returns the larger of the two.
+  SequenceNumber LastReadableSequence() const {
+    return std::max(versions_->LastSequence(), GetLastPublishedSequence());
+  }
+
   // REQUIRES: joined the main write queue if two_write_queues is disabled, and
   // the second write queue otherwise.
   virtual void SetLastPublishedSequence(SequenceNumber seq);
