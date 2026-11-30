@@ -1,0 +1,1 @@
+Fixed a bug where, with `min_tombstones_for_range_conversion`, an iterator or `MultiGet()` that started before `DeleteFilesInRange()`, `DeleteFilesInRanges()` or a FIFO compaction dropped files could have seen only part of the drop: it could miss keys of the dropped files that a newer iterator covered with a range tombstone, while it still saw the other keys of those files.

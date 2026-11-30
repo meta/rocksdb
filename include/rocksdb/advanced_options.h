@@ -1471,6 +1471,9 @@ struct AdvancedColumnFamilyOptions {
   //   * An IngestExternalFile call with atomic_replace_range that assigned no
   //     new sequence number was made while the active memtable was current,
   //     and no write has happened in the DB since then.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and no write has
+  //     happened in the DB since then.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter

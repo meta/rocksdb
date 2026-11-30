@@ -1305,15 +1305,26 @@ class DBImpl : public DB
   // conversion (see min_tombstones_for_range_conversion), the read could then
   // see part of the ingestion: a range tombstone that a newer iterator
   // inserted at that sequence number into the shared active memtable, but not
-  // the rest of the ingested files.
+  // the rest of the ingested files. A file drop by DeleteFilesInRanges() or
+  // FIFO compaction records its Version in the same way (see
+  // ProtectRangeConversionAfterFileDrop()).
   //
   // Contract: a read calls this function after it has its sequence number.
   // While it returns true, the read calls ReplaceSuperVersionMissingIngestion()
   // and reads its sequence number again, which keeps the pin-first rule. A
   // multi column family read, which reads its sequence number before it
   // references its SuperVersions, retries instead (see MultiCFSnapshot()).
+  //
+  // Memory order: this function runs a seq_cst fence before it loads the
+  // Version record. A file drop publishes no sequence number that the read
+  // could synchronize with, so this fence pairs with the fence in
+  // ProtectRangeConversionAfterFileDrop(), which explains why both are
+  // needed. The fence runs also when range tombstone conversion is off for
+  // this read: such a read can still see a range tombstone that a converting
+  // read inserted into the shared active memtable.
   static bool SuperVersionMissesIngestion(const ColumnFamilyData& cfd,
                                           const SuperVersion& sv) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     return sv.current->GetVersionNumber() < cfd.GetLastIngestVersionNumber();
   }
 
@@ -1326,6 +1337,40 @@ class DBImpl : public DB
   // SuperVersionMissesIngestion()).
   SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
                                                     SuperVersion* sv);
+
+  // DeleteFilesInRanges() and FIFO compaction drop SST files of `cfd` without
+  // publishing a sequence number. Readers that started before the drop still
+  // see the dropped files, at the same sequence numbers as newer readers. With
+  // read-path range tombstone conversion (min_tombstones_for_range_conversion),
+  // a newer reader could insert a range tombstone over keys of the dropped
+  // files into the shared active memtable, and an older reader would then see
+  // part of the drop: the keys under the range tombstone are gone, but the
+  // other keys of the dropped files are still there. This function gives such
+  // a drop the same protection that a file ingestion that deletes files gets
+  // (see CommitFileIngestionHandles()). The fields it sets have "Ingest" in
+  // their names, but they also serve a drop:
+  // 1. It records the new Version in `cfd` (SetLastIngestVersionNumber()). A
+  //    read that got its SuperVersion before the drop and its sequence number
+  //    from a later write then gets the current SuperVersion (see
+  //    SuperVersionMissesIngestion()).
+  // 2. It raises the seqno barrier of the active memtable above
+  //    LastReadableSequence(). A read that keeps a SuperVersion from before
+  //    the drop has a sequence number at or below that number, so no
+  //    conversion that it can see is accepted.
+  // 3. It raises the Version barrier of the active memtable, so a reader with
+  //    a Version from before the drop cannot convert a run of point
+  //    tombstones that only the dropped files hold. Newer readers do not see
+  //    those tombstones. For example, a dropped file deletes a key, and an
+  //    older file in a lower level still has it, so a newer reader sees the
+  //    key.
+  //
+  // REQUIRES: the DB mutex is held, the drop's SuperVersion is installed, and
+  // the mutex was not released since then. A reader references a newly
+  // installed SuperVersion under the DB mutex, so no reader can convert with
+  // the new SuperVersion before this function returns. That is why this
+  // function needs neither ColumnFamilyData::ingest_sst_lock_ nor a stop of
+  // the write queues.
+  void ProtectRangeConversionAfterFileDrop(ColumnFamilyData* cfd);
 
   // Un-reference the super version and return it to thread local cache if
   // needed. If it is the last reference of the super version. Clean it up
