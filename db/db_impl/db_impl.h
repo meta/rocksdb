@@ -2357,6 +2357,7 @@ class DBImpl : public DB
   friend class WriteUnpreparedTxn;
   friend class FileIngestionHandleImpl;
 
+  friend class ArenaWrappedDBIter;
   friend class ForwardIterator;
   friend struct SuperVersion;
   friend class CompactedDBImpl;
