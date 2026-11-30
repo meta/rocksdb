@@ -22,6 +22,7 @@
 #include "db/blob/blob_gen2_format.h"
 #include "db/db_test_util.h"
 #include "db/wide/wide_column_test_util.h"
+#include "env/composite_env_wrapper.h"
 #include "file/random_access_file_reader.h"
 #include "monitoring/thread_status_util.h"
 #include "port/stack_trace.h"
@@ -298,9 +299,39 @@ class TrackingMemoryAllocator : public MemoryAllocator {
 }  // namespace
 
 class DBLazyEntityTest : public DBTestBase {
+ public:
+  ~DBLazyEntityTest() override {
+    // Turn off sync point callbacks first, as ~DBTestBase does, so that a
+    // callback left by a failed test does not run while the DB closes. Then
+    // close the DB before recording_env_ and recording_fs_ go away.
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    Close();
+  }
+
  protected:
   DBLazyEntityTest()
       : DBTestBase("db_lazy_entity_test", /*env_do_fsync=*/false) {}
+
+  // Makes `options` use a new recording file system and returns it, for tests
+  // that check which reads reach the files. The recorder wraps the file system
+  // of DBTestBase::env_, and the returned Env is env_ with that file system.
+  // So the DB runs on the Env of the test run (encrypted with ENCRYPTED_ENV, in
+  // memory with MEM_ENV), and the test can read the DB's files through env_.
+  // Call it at most once per test, before the DB opens, because the fixture
+  // keeps only one recorder.
+  BlobReadIOActivityFS* UseRecordingFs(Options* options) {
+    assert(recording_env_ == nullptr);
+    recording_fs_ =
+        std::make_shared<BlobReadIOActivityFS>(env_->GetFileSystem());
+    recording_env_ = std::make_unique<CompositeEnvWrapper>(env_, recording_fs_);
+    options->env = recording_env_.get();
+    return recording_fs_.get();
+  }
+
+  std::shared_ptr<BlobReadIOActivityFS> recording_fs_;
+  // The Env on recording_fs_.
+  std::unique_ptr<Env> recording_env_;
 
   // Options for the lazy API: blob files enabled with a small threshold so
   // large columns become blob references, statistics on so tests can assert
@@ -1081,13 +1112,8 @@ TEST_F(DBLazyEntityTest, NonLazyReadsDoNotUpdateLazyStats) {
 // Deferred lazy resolve reads are attributed to Env::IOActivity::kLazyResolve,
 // distinct from the kGetEntity of the initial entity read.
 TEST_F(DBLazyEntityTest, LazyResolveReadsUseLazyResolveIOActivity) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  // Close the DB before the local Env is destroyed (even on an early ASSERT).
-  Defer close_db_on_exit([this]() { Close(); });
-
   Options options = GetLazyTestOptions();
-  options.env = env.get();
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
   DestroyAndReopen(options);
 
   constexpr char key[] = "entity";
@@ -1266,12 +1292,8 @@ TEST_F(DBLazyEntityTest, BatchResolveAcrossKeysInOneCall) {
 // one blob file) are served by a single coalesced MultiRead, and the fetched
 // values are cached (a repeat read does no further blob I/O).
 TEST_F(DBLazyEntityTest, BatchCoalescesWholeColumnSeparateFileReads) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  Defer close_db_on_exit([this]() { Close(); });
-
   Options options = GetLazyTestOptions();
-  options.env = env.get();
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
   DestroyAndReopen(options);
 
   constexpr size_t kNumKeys = 3;
@@ -1346,12 +1368,8 @@ TEST_F(DBLazyEntityTest, BatchCoalescesWholeColumnSeparateFileReads) {
 // reads across keys in one blob file become a single coalesced MultiRead, save
 // the un-read bytes, and (being partial) never populate the blob cache.
 TEST_F(DBLazyEntityTest, BatchCoalescesRangeSeparateFileReads) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  Defer close_db_on_exit([this]() { Close(); });
-
   Options options = GetLazyTestOptionsWithBlobCache();
-  options.env = env.get();
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
   DestroyAndReopen(options);
 
   constexpr size_t kNumKeys = 3;
@@ -1418,12 +1436,8 @@ TEST_F(DBLazyEntityTest, BatchCoalescesRangeSeparateFileReads) {
 // embedded blobs live in one SST are resolved by a single coalesced MultiRead
 // over that SST.
 TEST_F(DBLazyEntityTest, BatchCoalescesEmbeddedReads) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  Defer close_db_on_exit([this]() { Close(); });
-
   Options options = GetLazyTestOptions();
-  options.env = env.get();
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
   DestroyAndReopen(options);
 
   constexpr size_t kNumKeys = 3;
@@ -1480,12 +1494,8 @@ TEST_F(DBLazyEntityTest, BatchCoalescesEmbeddedReads) {
 // are issued in reverse key order (descending record offset); the values must
 // still resolve correctly in one coalesced read.
 TEST_F(DBLazyEntityTest, BatchCoalescesEmbeddedReadsOutOfOrder) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  Defer close_db_on_exit([this]() { Close(); });
-
   Options options = GetLazyTestOptions();
-  options.env = env.get();
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
   DestroyAndReopen(options);
 
   constexpr size_t kNumKeys = 4;
@@ -1548,8 +1558,10 @@ TEST_F(DBLazyEntityTest, BatchCoalescesEmbeddedReadsOutOfOrder) {
 class DBLazyEntityEmbeddedMultiReadTest : public DBLazyEntityTest {
  public:
   ~DBLazyEntityEmbeddedMultiReadTest() override {
-    // The batch pins DB state, so release it before the DB closes, and close
-    // the DB before recording_env_ and fs_ go away.
+    // Turn off sync point callbacks first, as ~DBLazyEntityTest does. The batch
+    // pins DB state, so release it before the DB closes.
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
     batch_.Reset();
     Close();
   }
@@ -1563,10 +1575,8 @@ class DBLazyEntityEmbeddedMultiReadTest : public DBLazyEntityTest {
   // column is an embedded value, loads it into batch_ and resets the counters.
   // With `use_direct_reads`, the SST is read with direct I/O.
   void OpenAndLoadEntity(bool use_direct_reads) {
-    fs_ = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-    recording_env_ = NewCompositeEnv(fs_);
     options_ = GetLazyTestOptions();
-    options_.env = recording_env_.get();
+    fs_ = UseRecordingFs(&options_);
     options_.use_direct_reads = use_direct_reads;
     DestroyAndReopen(options_);
 
@@ -1647,9 +1657,8 @@ class DBLazyEntityEmbeddedMultiReadTest : public DBLazyEntityTest {
     return std::make_unique<RandomAccessFileReader>(std::move(file), sst_name_);
   }
 
-  std::shared_ptr<BlobReadIOActivityFS> fs_;
-  // The Env on fs_. DBTestBase::env_ stays the Env of the base fixture.
-  std::unique_ptr<Env> recording_env_;
+  // The recording file system of the DB, owned by the base fixture.
+  BlobReadIOActivityFS* fs_ = nullptr;
   Options options_;
   std::string sst_name_;
   std::string value_;
@@ -1996,13 +2005,9 @@ TEST_F(DBLazyEntityEmbeddedMultiReadTest,
 // The two requests for that record share one file read, so the MultiRead gets
 // no duplicate.
 TEST_F(DBLazyEntityTest, BatchEmbeddedDuplicateRecordReadOnce) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  Defer close_db_on_exit([this]() { Close(); });
-
   Options options = GetLazyTestOptions();
-  options.env = env.get();
-  const size_t num_reads = ResolveDuplicateEmbeddedRecord(options, fs.get());
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
+  const size_t num_reads = ResolveDuplicateEmbeddedRecord(options, fs);
   // Read statistics count each request, so the duplicate counts too.
   ASSERT_EQ(LazyReadCount(options), num_reads);
 }
@@ -2014,13 +2019,9 @@ TEST_F(DBLazyEntityTest, BatchEmbeddedDuplicateRecordReadOnce) {
 // initialized before the read. A hook checks, during the MultiRead call, that
 // each request reads into a block of the allocator.
 TEST_F(DBLazyEntityTest, BatchEmbeddedDuplicateRecordUsesCacheAllocator) {
-  auto fs = std::make_shared<BlobReadIOActivityFS>(FileSystem::Default());
-  std::unique_ptr<Env> env(NewCompositeEnv(fs));
-  Defer close_db_on_exit([this]() { Close(); });
-
   auto allocator = std::make_shared<TrackingMemoryAllocator>();
   Options options = GetLazyTestOptions();
-  options.env = env.get();
+  BlobReadIOActivityFS* const fs = UseRecordingFs(&options);
   LRUCacheOptions co;
   co.capacity = 8 << 20;  // 8 MB, room for both values
   co.memory_allocator = allocator;
@@ -2029,7 +2030,7 @@ TEST_F(DBLazyEntityTest, BatchEmbeddedDuplicateRecordUsesCacheAllocator) {
   size_t num_checked = 0;
   // The hook uses the locals above, so clear it before they go away, also on
   // an early return.
-  Defer clear_hook([&fs]() { fs->SetSstMultiReadHook(nullptr); });
+  Defer clear_hook([fs]() { fs->SetSstMultiReadHook(nullptr); });
   fs->SetSstMultiReadHook([&](const FSReadRequest* reqs, size_t num_reqs) {
     for (size_t i = 0; i < num_reqs; ++i) {
       EXPECT_TRUE(allocator->Owns(reqs[i].scratch, reqs[i].len))
@@ -2037,7 +2038,7 @@ TEST_F(DBLazyEntityTest, BatchEmbeddedDuplicateRecordUsesCacheAllocator) {
       ++num_checked;
     }
   });
-  ASSERT_NO_FATAL_FAILURE(ResolveDuplicateEmbeddedRecord(options, fs.get()));
+  ASSERT_NO_FATAL_FAILURE(ResolveDuplicateEmbeddedRecord(options, fs));
   ASSERT_EQ(num_checked, 2U);
 }
 
