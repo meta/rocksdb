@@ -1733,6 +1733,12 @@ bool StressTest::BuildOptionsTable() {
                         std::vector<std::string>{"0", "2", "4"});
   }
 
+  if (FLAGS_min_tombstones_for_range_conversion > 0) {
+    // Flips head marks on and off while scans and writes run.
+    options_tbl.emplace("range_conversion_head_marks",
+                        std::vector<std::string>{"false", "true"});
+  }
+
   if (FLAGS_allow_setting_blob_options_dynamically) {
     options_tbl.emplace("enable_blob_files",
                         std::vector<std::string>{"false", "true"});
@@ -7490,6 +7496,7 @@ void InitializeOptionsFromFlags(
   options.memtable_op_scan_flush_trigger = FLAGS_memtable_op_scan_flush_trigger;
   options.min_tombstones_for_range_conversion =
       FLAGS_min_tombstones_for_range_conversion;
+  options.range_conversion_head_marks = FLAGS_range_conversion_head_marks;
   options.compaction_options_universal.reduce_file_locking =
       FLAGS_universal_reduce_file_locking;
 }
