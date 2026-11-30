@@ -302,7 +302,7 @@ include $(ROCKSDB_PLUGIN_MKS)
 # Add paths to Java sources in plugins
 ROCKSDB_PLUGIN_JAVA_ROOTS = $(foreach plugin, $(ROCKSDB_PLUGINS), $(PLUGIN_PATH)/$(plugin)/java)
 PLUGIN_SOURCES = $(foreach root, $(ROCKSDB_PLUGIN_JAVA_ROOTS), $(foreach pkg, org/rocksdb/util org/rocksdb, $(root)/$(MAIN_SRC)/$(pkg)/*.java))
-CORE_SOURCES = $(foreach pkg, org/rocksdb/util org/rocksdb org/rocksdb/ffm, $(MAIN_SRC)/$(pkg)/*.java)
+CORE_SOURCES = $(foreach pkg, org/rocksdb/util org/rocksdb org/rocksdb/ffm org/rocksdb/ffm/util, $(MAIN_SRC)/$(pkg)/*.java)
 GENERATED_SOURCES = $(GENERATED_SRC)/org/rocksdb/ffm/*.java
 SOURCES = $(wildcard $(CORE_SOURCES) $(PLUGIN_SOURCES))
 PLUGIN_TEST_SOURCES = $(foreach root, $(ROCKSDB_PLUGIN_JAVA_ROOTS), $(foreach pkg, org/rocksdb/test org/rocksdb/util org/rocksdb, $(root)/$(TEST_SRC)/$(pkg)/*.java))
