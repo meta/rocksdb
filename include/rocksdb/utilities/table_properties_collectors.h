@@ -119,6 +119,10 @@ NewCompactOnDeletionCollectorFactory(size_t sliding_window_size,
 //    table property, and not mark any file as need compaction.
 // For a column family that does not enable tiering feature, even if an
 // effective configuration is provided, this collector is still disabled.
+// No collector is created for files created on the level just above the last
+// level (num_levels - 2) unless that level is L0, because per-key placement
+// writes there only entries that compaction judged not yet eligible for the
+// last level.
 class CompactForTieringCollectorFactory
     : public TablePropertiesCollectorFactory {
  public:
