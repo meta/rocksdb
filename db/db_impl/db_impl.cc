@@ -7168,6 +7168,38 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
+void DBImpl::ProtectRangeConversionAfterFileDrop(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  const uint64_t version_number = cfd->current()->GetVersionNumber();
+  cfd->SetLastIngestVersionNumber(version_number);
+  // Writes do not stop during a drop, so a write can publish a sequence
+  // number at any time, also while this function runs. A read without a
+  // snapshot does two steps: it loads its sequence number, and then it loads
+  // the Version record in SuperVersionMissesIngestion(). NewIterator() and
+  // Refresh() load versions_->LastSequence(), and MultiCFSnapshot() loads
+  // GetLastPublishedSequence(). This function does the two steps in the other
+  // order: it stores the Version record above, and then it loads both of these
+  // sequence numbers in LastReadableSequence() below. Each side has a seq_cst
+  // fence between its two steps: this fence, and the fence in
+  // SuperVersionMissesIngestion(). All seq_cst fences are in one total order,
+  // so one of the two fences comes first:
+  // 1. This fence comes first. Then the read sees the Version record, and it
+  //    takes the current SuperVersion.
+  // 2. The fence of the read comes first. Then the load below of the variable
+  //    that the read loaded sees the sequence number of the read or a later
+  //    one. So the seqno barrier is above the sequence number of the read,
+  //    and no range tombstone that the read can see is inserted while the
+  //    active memtable is current.
+  // With only one of the two fences, the C++ memory model allows the read to
+  // miss the Version record and also to have a sequence number at or above
+  // the barrier. The drop does not publish a sequence number, so there is no
+  // release store that the read could synchronize with.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  MemTable* mem = cfd->mem();
+  mem->BumpIngestSeqnoBarrier(LastReadableSequence() + 1);
+  mem->BumpIngestVersionBarrier(version_number);
+}
+
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
@@ -7271,6 +7303,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
       InstallSuperVersionAndScheduleWork(
           cfd, job_context.superversion_contexts.data(),
           /*defer_snapshot_refresh=*/false);
+      ProtectRangeConversionAfterFileDrop(cfd);
     }
     for (auto* deleted_file : deleted_files) {
       deleted_file->being_compacted = false;

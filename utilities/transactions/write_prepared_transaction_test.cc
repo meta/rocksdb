@@ -4569,6 +4569,147 @@ TEST_P(WritePreparedTransactionTest,
   TestBaseDBScanSkipsPendingPrepare();
 }
 
+// DeleteFilesInRanges() drops SST files without a new sequence number, so it
+// raises the seqno barrier of the active memtable above the highest sequence
+// number that a read can hold. With two_write_queues, a commit gets its commit
+// sequence number in the second write queue and publishes it later. In this
+// test, txn1's commit has commit sequence number C and stops before it
+// publishes C. Then txn2 prepares, which moves LastSequence() above C while
+// the published sequence number stays below C. A base DB iterator without a
+// snapshot reads LastSequence(), so it reads above C. It is created before
+// the drop and keeps the view before the drop. After the commit publishes C,
+// a TransactionDB iterator reads at C with the view after the drop and tries
+// to convert the run of deleted keys "a", "c". A range tombstone at C would
+// hide "b" from the base DB iterator, which would still see "x". So the
+// barrier must be above LastSequence(), not only above the published
+// sequence number.
+//
+// Data: an SST file in a level below L0 holds "b" and "x". The memtable puts
+// "0", deletes "a" and "c", and puts "d". txn1 puts "y1" and txn2 puts "y2".
+TEST_P(WritePreparedTransactionTest,
+       RangeTombstoneFileDropWithLastSequenceAbovePublished) {
+  if (!options.two_write_queues || options.unordered_write) {
+    ROCKSDB_GTEST_BYPASS(
+        "needs two_write_queues with ordered writes, where LastSequence() "
+        "can be above the published sequence number");
+    return;
+  }
+  options.min_tombstones_for_range_conversion = 2;
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(ReOpenNoDelete());
+  DBImpl* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+
+  std::atomic<int> attempted_inserts{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTable::AddLogicallyRedundantRangeTombstone:AddRange",
+      [&](void*) { attempted_inserts++; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  ASSERT_OK(db->Put(WriteOptions(), "x", "vx"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  // DeleteFilesInRanges() does not drop L0 files.
+  CompactRangeOptions cro;
+  cro.change_level = true;
+  cro.target_level = 1;
+  ASSERT_OK(db->CompactRange(cro, nullptr, nullptr));
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(1, files.size());
+  ASSERT_EQ(1, files[0].level);
+  ASSERT_OK(db->Put(WriteOptions(), "0", "v0"));
+  ASSERT_OK(db->Delete(WriteOptions(), "a"));
+  ASSERT_OK(db->Delete(WriteOptions(), "c"));
+  ASSERT_OK(db->Put(WriteOptions(), "d", "vd"));
+
+  std::unique_ptr<Transaction> txn1(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn1->SetName("txn1"));
+  ASSERT_OK(txn1->Put("y1", "v1"));
+  ASSERT_OK(txn1->Prepare());
+  std::unique_ptr<Transaction> txn2(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn2->SetName("txn2"));
+  ASSERT_OK(txn2->Put("y2", "v2"));
+  // The fixture teardown aborts the binary if a transaction is still prepared,
+  // so this Defer rolls txn2 back also when an assertion below fails.
+  Defer rollback_txn2([&] { txn2->Rollback().PermitUncheckedError(); });
+
+  // Only the commit of txn1 calls AddCommitted() after this point. It stops
+  // there, after it has its commit sequence number and before it publishes it.
+  std::atomic<bool> armed{true};
+  std::promise<void> paused;
+  std::promise<void> release;
+  std::shared_future<void> release_future = release.get_future().share();
+  SyncPoint::GetInstance()->SetCallBack(
+      "WritePreparedTxnDB::AddCommitted:start", [&](void*) {
+        if (armed.exchange(false)) {
+          paused.set_value();
+          // A bounded wait: the test thread releases it below.
+          release_future.wait_for(std::chrono::minutes(5));
+        }
+      });
+
+  std::unique_ptr<Iterator> old_iter;
+  SequenceNumber published = 0;
+  SequenceNumber last_seq = 0;
+  Status commit_status;
+  {
+    port::Thread commit_thread([&] { commit_status = txn1->Commit(); });
+    // This Defer releases and joins the commit, even when an assertion below
+    // fails.
+    Defer release_commit([&] {
+      release.set_value();
+      commit_thread.join();
+    });
+    ASSERT_EQ(std::future_status::ready,
+              paused.get_future().wait_for(std::chrono::minutes(5)));
+    published = db_impl->GetLastPublishedSequence();
+    ASSERT_OK(txn2->Prepare());
+    last_seq = db_impl->GetLatestSequenceNumber();
+    ASSERT_GT(last_seq, published + 1);
+    // Do not position old_iter before the TransactionDB iterator below runs.
+    // An iterator reads the range tombstones of the active memtable when it is
+    // first positioned, so it would never see a range tombstone that is
+    // inserted later, and the test would pass without the barrier.
+    old_iter.reset(db->GetBaseDB()->NewIterator(ReadOptions()));
+    RangeOpt range("b", "x");
+    ASSERT_OK(DeleteFilesInRanges(db, db->DefaultColumnFamily(), &range, 1,
+                                  true /* include_end */));
+    files.clear();
+    db->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(0, files.size());
+    ASSERT_EQ(published, db_impl->GetLastPublishedSequence());
+  }
+  ASSERT_OK(commit_status);
+  // The commit published C, which is above the published sequence number at
+  // the drop and below the sequence number of old_iter.
+  const SequenceNumber commit_seq = db_impl->GetLastPublishedSequence();
+  ASSERT_GT(commit_seq, published);
+  ASSERT_LT(commit_seq, last_seq);
+  ASSERT_EQ(last_seq, db_impl->GetLatestSequenceNumber());
+
+  // The TransactionDB iterator reads at C, below txn2's prepare sequence
+  // number, so the read callback allows the conversion. The barrier refuses
+  // the insert.
+  {
+    std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+    ASSERT_EQ((std::vector<std::string>{"0", "d", "y1"}),
+              ScanKeys(iter.get(), ""));
+    ASSERT_OK(iter->status());
+  }
+  ASSERT_EQ(1, attempted_inserts.load());
+  ASSERT_EQ(0, options.statistics->getTickerCount(
+                   READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  // The base DB iterator sees the uncommitted "y2" of txn2, because it has no
+  // read callback, and it still sees both keys of the dropped file.
+  ASSERT_EQ((std::vector<std::string>{"0", "b", "d", "x", "y1", "y2"}),
+            ScanKeys(old_iter.get(), ""));
+  ASSERT_OK(old_iter->status());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 namespace {
 // Two column families holding value1/cf2_value1, a prepared but uncommitted
 // transaction writing value2/cf2_value2 over them, and a snapshot taken above
