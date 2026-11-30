@@ -67,6 +67,24 @@ class DBWALTestBase : public DBTestBase {
     return wal_numbers;
   }
 
+  // Expects min_log_number_to_keep to be `older_wal` if `older_wal_needed`,
+  // else `cur_wal`, the current WAL, after flushes and the purge of obsolete
+  // files, and WAL file `older_wal` to remain only if needed. With allow_2pc,
+  // recovery does not advance min_log_number_to_keep, so a WAL replayed by the
+  // last reopen can remain until a full scan for obsolete files, so other WAL
+  // files are not checked.
+  void VerifyWalsAfterFlushes(uint64_t older_wal, uint64_t cur_wal,
+                              bool older_wal_needed) {
+    uint64_t min_log_number_to_keep = 0;
+    ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
+                                    &min_log_number_to_keep));
+    ASSERT_EQ(min_log_number_to_keep, older_wal_needed ? older_wal : cur_wal);
+    const std::vector<uint64_t> wals = ListWalNumbers();
+    ASSERT_EQ(std::count(wals.begin(), wals.end(), older_wal),
+              older_wal_needed ? 1 : 0);
+    ASSERT_EQ(wals.back(), cur_wal);
+  }
+
   void CreateEmptyWal(uint64_t wal_number) {
     std::unique_ptr<WritableFile> file;
     ASSERT_OK(env_->NewWritableFile(LogFileName(dbname_, wal_number), &file,
@@ -2618,10 +2636,10 @@ TEST_F(DBWALTest, RaceInstallFlushResultsWithWalObsoletion) {
   // point before entering the MANIFEST write queue after flushing the SST
   // file.
   // The purpose of the sync points here is to ensure both bg flush threads
-  // finish computing `min_wal_number_to_keep` before any of them updates the
-  // `log_number` for the column family that's being flushed.
+  // start committing before any of them updates the `log_number` for the
+  // column family that's being flushed.
   SyncPoint::GetInstance()->SetCallBack(
-      "MemTableList::TryInstallMemtableFlushResults:AfterComputeMinWalToKeep",
+      "MemTableList::TryInstallMemtableFlushResults:BeforeCommit",
       [&](void* /*arg*/) {
         dbfull()->mutex()->AssertHeld();
         if (!called) {
@@ -2632,10 +2650,10 @@ TEST_F(DBWALTest, RaceInstallFlushResultsWithWalObsoletion) {
           // https://github.com/meta/rocksdb/pull/9715.
           // bg flush thread1 will release the db mutex while in the MANIFEST
           // write queue. In the meantime, bg flush thread2 locks db mutex and
-          // computes the min_wal_number_to_keep (before thread1 writes to
-          // MANIFEST thus before cf1->log_number is updated). Bg thread2 joins
-          // the MANIFEST write queue afterwards and bg flush thread1 proceeds
-          // with writing to MANIFEST.
+          // starts committing (before thread1 writes to MANIFEST thus before
+          // cf1->log_number is updated). Bg thread2 joins the MANIFEST write
+          // queue afterwards and bg flush thread1 proceeds with writing to
+          // MANIFEST.
           called = true;
           SyncPoint::GetInstance()->LoadDependency({
               {"VersionSet::LogAndApply:WriteManifestStart",
@@ -2668,6 +2686,301 @@ TEST_F(DBWALTest, RaceInstallFlushResultsWithWalObsoletion) {
   Status s = DB::OpenForReadOnly(options, dbname_, &db1);
   ASSERT_OK(s);
   assert(db1);
+}
+
+// A WAL switch does not advance the log number of a column family that is
+// waiting to flush, because it is not empty at the switch. Its flush used to
+// record the older WAL anyway, and after the last user write, no later flush
+// raised min_log_number_to_keep past that WAL, so it was kept, replayed by
+// DB::Open(), and copied into checkpoints. Now a flush that leaves its column
+// family with no unflushed data records the current WAL as its log number.
+TEST_F(DBWALTest, FlushAcrossWalSwitchObsoletesOlderWal) {
+  for (bool atomic_flush : {false, true}) {
+    for (bool allow_2pc : {false, true}) {
+      for (bool track_wals : {false, true}) {
+        // Whether "one" gets a write that keeps the older WAL needed
+        for (bool one_needs_older_wal : {false, true}) {
+          SCOPED_TRACE(
+              "atomic_flush=" + std::to_string(atomic_flush) +
+              " allow_2pc=" + std::to_string(allow_2pc) +
+              " track_wals=" + std::to_string(track_wals) +
+              " one_needs_older_wal=" + std::to_string(one_needs_older_wal));
+          Options options = CurrentOptions();
+          options.atomic_flush = atomic_flush;
+          options.allow_2pc = allow_2pc;
+          options.track_and_verify_wals_in_manifest = track_wals;
+          DestroyAndReopen(options);
+          CreateAndReopenWithCF({"one"}, options);
+
+          ASSERT_OK(dbfull()->PauseBackgroundWork());
+          FlushOptions flush_options;
+          flush_options.wait = false;
+          flush_options.allow_write_stall = true;
+          // Sealing the memtable of "one" switches to older_wal
+          ASSERT_OK(Put(1, "k1", "v1"));
+          ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+          const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+          // Sealing the memtable of the default column family switches to
+          // cur_wal. "one" is waiting to flush, so the switch does not advance
+          // its log number.
+          ASSERT_OK(Put(0, "k0", "v0"));
+          if (one_needs_older_wal) {
+            ASSERT_OK(Put(1, "k2", "v2"));
+          }
+          ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+          const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+          ASSERT_GT(cur_wal, older_wal);
+
+          ASSERT_OK(dbfull()->ContinueBackgroundWork());
+          ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[0]));
+          ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+          // Includes purging obsolete WALs
+          ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+          ASSERT_NO_FATAL_FAILURE(
+              VerifyWalsAfterFlushes(older_wal, cur_wal, one_needs_older_wal));
+
+          ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+          ASSERT_EQ(Get(1, "k1"), "v1");
+          ASSERT_EQ(Get(0, "k0"), "v0");
+          ASSERT_EQ(Get(1, "k2"), one_needs_older_wal ? "v2" : "NOT_FOUND");
+        }
+      }
+    }
+  }
+}
+
+// A flush commit releases the DB mutex while writing to the MANIFEST, and its
+// memtables leave the immutable list only after the write. So a WAL switch
+// during the write does not advance the log number of the flushed column
+// family, and the commit records the WAL from before the switch. The next
+// flush commit must still release that WAL.
+TEST_F(DBWALTest, WalSwitchDuringFlushCommitObsoletesOlderWal) {
+  for (bool atomic_flush : {false, true}) {
+    for (bool allow_2pc : {false, true}) {
+      SCOPED_TRACE("atomic_flush=" + std::to_string(atomic_flush) +
+                   " allow_2pc=" + std::to_string(allow_2pc));
+      Options options = CurrentOptions();
+      options.atomic_flush = atomic_flush;
+      options.allow_2pc = allow_2pc;
+      // With WAL tracking, the WAL switch writes to the MANIFEST, so it would
+      // wait for the MANIFEST write held below.
+      options.track_and_verify_wals_in_manifest = false;
+      DestroyAndReopen(options);
+      CreateAndReopenWithCF({"one"}, options);
+
+      ASSERT_OK(dbfull()->PauseBackgroundWork());
+      FlushOptions flush_options;
+      flush_options.wait = false;
+      flush_options.allow_write_stall = true;
+      // Sealing the memtable of "one" switches to older_wal
+      ASSERT_OK(Put(1, "k1", "v1"));
+      ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+      const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+      // Switch to cur_wal while the flush commit of "one" writes to the
+      // MANIFEST
+      SyncPoint::GetInstance()->LoadDependency(
+          {{"VersionSet::LogAndApply:WriteManifestStart",
+            "DBWALTest::WalSwitchDuringFlushCommit:SwitchWal"},
+           {"DBWALTest::WalSwitchDuringFlushCommit:WalSwitched",
+            "VersionSet::LogAndApply:WriteManifest"}});
+      SyncPoint::GetInstance()->EnableProcessing();
+      ASSERT_OK(dbfull()->ContinueBackgroundWork());
+      TEST_SYNC_POINT("DBWALTest::WalSwitchDuringFlushCommit:SwitchWal");
+      ASSERT_OK(Put(0, "k0", "v0"));
+      ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+      const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+      ASSERT_GT(cur_wal, older_wal);
+      TEST_SYNC_POINT("DBWALTest::WalSwitchDuringFlushCommit:WalSwitched");
+
+      ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[0]));
+      ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      ASSERT_NO_FATAL_FAILURE(VerifyWalsAfterFlushes(
+          older_wal, cur_wal, /*older_wal_needed=*/false));
+
+      ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+      ASSERT_EQ(Get(1, "k1"), "v1");
+      ASSERT_EQ(Get(0, "k0"), "v0");
+    }
+  }
+}
+
+// Two flush commits that overlap: the second reaches the MANIFEST write queue
+// while the first writes to the MANIFEST, before the first commit's log number
+// applies. Whichever commits last must still release the older WALs.
+TEST_F(DBWALTest, OverlappingFlushCommitsObsoleteOlderWals) {
+  for (bool allow_2pc : {false, true}) {
+    SCOPED_TRACE("allow_2pc=" + std::to_string(allow_2pc));
+    Options options = CurrentOptions();
+    options.allow_2pc = allow_2pc;
+    // With WAL tracking, the flushes also write synced WALs to the MANIFEST,
+    // which the counting below does not expect.
+    options.track_and_verify_wals_in_manifest = false;
+    // At least two flushes at a time
+    options.max_background_jobs = 8;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"one"}, options);
+    {
+      dbfull()->TEST_LockMutex();
+      ASSERT_LE(2, dbfull()->GetBGJobLimits().max_flushes);
+      dbfull()->TEST_UnlockMutex();
+    }
+
+    ASSERT_OK(dbfull()->PauseBackgroundWork());
+    FlushOptions flush_options;
+    flush_options.wait = false;
+    flush_options.allow_write_stall = true;
+    // Sealing the memtable of "one" switches to older_wal
+    ASSERT_OK(Put(1, "k1", "v1"));
+    ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+    const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+    // Sealing the memtable of the default column family switches to cur_wal
+    ASSERT_OK(Put(0, "k0", "v0"));
+    ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+    const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+    ASSERT_GT(cur_wal, older_wal);
+
+    // Hold the first MANIFEST write until the other flush commit is queued
+    std::atomic<int> num_queued{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+          if (num_queued.fetch_add(1) == 1) {
+            TEST_SYNC_POINT(
+                "DBWALTest::OverlappingFlushCommits:SecondCommitQueued");
+          }
+        });
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBWALTest::OverlappingFlushCommits:SecondCommitQueued",
+          "VersionSet::LogAndApply:WriteManifest"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(dbfull()->ContinueBackgroundWork());
+
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[0]));
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(num_queued.load(), 2);
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyWalsAfterFlushes(older_wal, cur_wal, /*older_wal_needed=*/false));
+
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+    ASSERT_EQ(Get(1, "k1"), "v1");
+    ASSERT_EQ(Get(0, "k0"), "v0");
+  }
+}
+
+// When the WAL is empty, sealing a memtable does not switch to a new WAL, so
+// two memtables can be sealed in the same WAL. The flush commit of the older
+// one must not advance the log number of the column family past the WAL of
+// the newer one, which a later flush commit records as its log number.
+TEST_F(DBWALTest, FlushCommitsOfMemtablesSealedInSameWal) {
+  for (bool atomic_flush : {false, true}) {
+    SCOPED_TRACE("atomic_flush=" + std::to_string(atomic_flush));
+    Options options = CurrentOptions();
+    options.atomic_flush = atomic_flush;
+    // Two immutable memtables of "one" do not stop writes to the default
+    // column family
+    options.max_write_buffer_number = 4;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"one"}, options);
+
+    std::atomic<int> num_flushes{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "FlushJob::WriteLevel0Table:num_memtables", [&](void* /*arg*/) {
+          if (num_flushes.fetch_add(1) == 0) {
+            TEST_SYNC_POINT(
+                "DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:"
+                "FirstFlushBuilding");
+            TEST_SYNC_POINT(
+                "DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:"
+                "ResumeFirstFlush");
+          }
+        });
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:"
+          "FirstFlushBuilding",
+          "DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:SealSecond"},
+         {"DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:WalSwitched",
+          "DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:"
+          "ResumeFirstFlush"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    FlushOptions flush_options;
+    flush_options.wait = false;
+    flush_options.allow_write_stall = true;
+    // Sealing the first memtable of "one" switches to older_wal
+    ASSERT_OK(Put(1, "k1", "v1"));
+    ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+    const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+    TEST_SYNC_POINT(
+        "DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:SealSecond");
+    // older_wal stays empty, so sealing the second memtable of "one" keeps it
+    WriteOptions no_wal;
+    no_wal.disableWAL = true;
+    ASSERT_OK(Put(1, "k2", "v2", no_wal));
+    ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+    ASSERT_EQ(dbfull()->TEST_GetCurrentLogNumber(), older_wal);
+    // Sealing the memtable of the default column family switches to cur_wal
+    ASSERT_OK(Put(0, "k0", "v0"));
+    ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+    const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+    ASSERT_GT(cur_wal, older_wal);
+    TEST_SYNC_POINT(
+        "DBWALTest::FlushCommitsOfMemtablesSealedInSameWal:WalSwitched");
+
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[0]));
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_GE(num_flushes.load(), 2);
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyWalsAfterFlushes(older_wal, cur_wal, /*older_wal_needed=*/false));
+
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+    ASSERT_EQ(Get(1, "k1"), "v1");
+    ASSERT_EQ(Get(1, "k2"), "v2");
+    ASSERT_EQ(Get(0, "k0"), "v0");
+  }
+}
+
+// Dropping the only column family with data in older_wal lets that WAL go,
+// without waiting for a flush commit.
+TEST_F(DBWALTest, DropColumnFamilyObsoletesOlderWal) {
+  for (bool allow_2pc : {false, true}) {
+    for (bool track_wals : {false, true}) {
+      SCOPED_TRACE("allow_2pc=" + std::to_string(allow_2pc) +
+                   " track_wals=" + std::to_string(track_wals));
+      Options options = CurrentOptions();
+      options.allow_2pc = allow_2pc;
+      options.track_and_verify_wals_in_manifest = track_wals;
+      DestroyAndReopen(options);
+      CreateAndReopenWithCF({"one"}, options);
+
+      const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+      ASSERT_OK(Put(1, "k1", "v1"));
+      ASSERT_OK(Put(0, "k0", "v0"));
+      ASSERT_OK(Flush(0));
+      const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+      ASSERT_GT(cur_wal, older_wal);
+      uint64_t min_log_number_to_keep = 0;
+      ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
+                                      &min_log_number_to_keep));
+      ASSERT_LE(min_log_number_to_keep, older_wal);
+
+      ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+      dbfull()->TEST_DeleteObsoleteFiles();
+      ASSERT_NO_FATAL_FAILURE(VerifyWalsAfterFlushes(
+          older_wal, cur_wal, /*older_wal_needed=*/false));
+
+      Reopen(options);
+      ASSERT_EQ(Get("k0"), "v0");
+    }
+  }
 }
 
 TEST_F(DBWALTest, FixSyncWalOnObseletedWalWithNewManifestCausingMissingWAL) {

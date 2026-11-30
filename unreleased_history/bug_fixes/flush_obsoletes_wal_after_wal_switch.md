@@ -1,0 +1,1 @@
+Fixed a bug where, after the last user write, a DB could keep a WAL that no column family needed, so `DB::Open()` replayed it and checkpoints and backups copied it. This happened when a column family's flush was still in progress while another flush switched to a new WAL, or when a dropped column family held the oldest WAL still needed.

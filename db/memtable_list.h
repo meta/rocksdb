@@ -453,12 +453,19 @@ class MemTableList {
   size_t* current_memory_usage() { return &current_memory_usage_; }
 
   // Returns the WAL number of the oldest WAL that contains a prepared
-  // transaction that corresponds to the content in this MemTableList,
-  // after memtables listed in `memtables_to_flush` are flushed and their
-  // status is persisted in manifest.
-  uint64_t PrecomputeMinLogContainingPrepSection(
-      const std::unordered_set<ReadOnlyMemTable*>* memtables_to_flush =
-          nullptr) const;
+  // transaction that corresponds to the content in this MemTableList, skipping
+  // memtables flushed as of column family log number `log_number` (see
+  // HasUnflushedData()). 0 skips none.
+  uint64_t PrecomputeMinLogContainingPrepSection(uint64_t log_number) const;
+
+  // Returns whether a memtable in the list is not flushed as of column family
+  // log number `log_number`: its flush has not completed, or the edit that
+  // commits it sets a larger log number. A memtable holds data only from WALs
+  // older than its GetNextLogNumber(), which the edit that commits it sets as
+  // the log number. That alone does not suffice, because a memtable sealed
+  // while the WAL is empty gets the same GetNextLogNumber() as the one before.
+  // REQUIRES: db mutex held.
+  bool HasUnflushedData(uint64_t log_number) const;
 
   uint64_t GetEarliestMemTableID() const {
     auto& memlist = current_->memlist_;
@@ -540,12 +547,6 @@ class MemTableList {
     return !memlist.empty() && memlist.back()->GetNextLogNumber() <= log_number;
   }
 
-  // This API is only used by atomic date replacement. To get an edit for
-  // dropping the current `MemTableListVersion`.
-  VersionEdit GetEditForDroppingCurrentVersion(
-      const ColumnFamilyData* cfd, VersionSet* vset,
-      LogsWithPrepTracker* prep_tracker) const;
-
  private:
   friend Status InstallMemtableAtomicFlushResults(
       const autovector<MemTableList*>* imm_lists,
@@ -560,6 +561,11 @@ class MemTableList {
 
   // DB mutex held
   void InstallNewVersion();
+
+  // See HasUnflushedData()
+  static bool IsFlushed(const ReadOnlyMemTable& m, uint64_t log_number) {
+    return m.flush_completed_ && m.GetNextLogNumber() <= log_number;
+  }
 
   // DB mutex held
   // Called after writing to MANIFEST

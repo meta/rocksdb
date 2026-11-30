@@ -3497,6 +3497,7 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
     }
     if (s.ok()) {
       cur_wal_number_ = new_log_number;
+      versions_->SetCurrentWalNumber(cur_wal_number_);
       wal_empty_ = true;
       wal_dir_synced_ = false;
       logs_.emplace_back(cur_wal_number_, new_log);

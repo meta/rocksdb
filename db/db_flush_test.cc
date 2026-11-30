@@ -3042,7 +3042,7 @@ TEST_P(DBAtomicFlushTest, ManualAtomicFlushDuplicateColumnFamilyHandles) {
   ASSERT_TRUE(cfh->cfd()->mem()->IsEmpty());
 }
 
-TEST_P(DBAtomicFlushTest, PrecomputeMinLogNumberToKeepNon2PC) {
+TEST_P(DBAtomicFlushTest, MinLogNumberToKeepAfterFlush) {
   Options options = CurrentOptions();
   options.create_if_missing = true;
   options.atomic_flush = GetParam();
@@ -3061,16 +3061,11 @@ TEST_P(DBAtomicFlushTest, PrecomputeMinLogNumberToKeepNon2PC) {
     std::vector<int> cf_ids{0};
     ASSERT_OK(Flush(cf_ids));
 
-    autovector<ColumnFamilyData*> flushed_cfds;
-    autovector<autovector<VersionEdit*>> flush_edits;
-    auto flushed_cfh = static_cast<ColumnFamilyHandleImpl*>(handles_[0]);
-    flushed_cfds.push_back(flushed_cfh->cfd());
-    flush_edits.push_back({});
     auto unflushed_cfh = static_cast<ColumnFamilyHandleImpl*>(handles_[1]);
-
-    ASSERT_EQ(PrecomputeMinLogNumberToKeepNon2PC(dbfull()->GetVersionSet(),
-                                                 flushed_cfds, flush_edits),
-              unflushed_cfh->cfd()->GetLogNumber());
+    uint64_t min_log_number_to_keep = 0;
+    ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
+                                    &min_log_number_to_keep));
+    ASSERT_EQ(min_log_number_to_keep, unflushed_cfh->cfd()->GetLogNumber());
   }
 
   {
@@ -3080,22 +3075,10 @@ TEST_P(DBAtomicFlushTest, PrecomputeMinLogNumberToKeepNon2PC) {
       cf_ids.emplace_back(static_cast<int>(i));
     }
     ASSERT_OK(Flush(cf_ids));
-    uint64_t log_num_after_flush = dbfull()->TEST_GetCurrentLogNumber();
-
-    uint64_t min_log_number_to_keep = std::numeric_limits<uint64_t>::max();
-    autovector<ColumnFamilyData*> flushed_cfds;
-    autovector<autovector<VersionEdit*>> flush_edits;
-    for (size_t i = 0; i != num_cfs; ++i) {
-      auto cfh = static_cast<ColumnFamilyHandleImpl*>(handles_[i]);
-      flushed_cfds.push_back(cfh->cfd());
-      flush_edits.push_back({});
-      min_log_number_to_keep =
-          std::min(min_log_number_to_keep, cfh->cfd()->GetLogNumber());
-    }
-    ASSERT_EQ(min_log_number_to_keep, log_num_after_flush);
-    ASSERT_EQ(PrecomputeMinLogNumberToKeepNon2PC(dbfull()->GetVersionSet(),
-                                                 flushed_cfds, flush_edits),
-              min_log_number_to_keep);
+    uint64_t min_log_number_to_keep = 0;
+    ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
+                                    &min_log_number_to_keep));
+    ASSERT_EQ(min_log_number_to_keep, dbfull()->TEST_GetCurrentLogNumber());
   }
 }
 

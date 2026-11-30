@@ -5639,6 +5639,25 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       }
       is_snapshot_supported_ = new_is_snapshot_supported;
     }
+    if (s.ok()) {
+      // The dropped column family may have held the oldest WAL still needed.
+      // Without this, that WAL would be kept until the next flush commit. It
+      // does not need to be in the same MANIFEST write as the drop, and the
+      // drop has happened, so a failure here only sets a background error.
+      //
+      // TODO: Consider setting min_log_number_to_keep in the drop's own
+      // MANIFEST record instead, as flush commits do, especially if/when
+      // support for track_and_verify_wals_in_manifest is removed. With that
+      // option, raising min_log_number_to_keep also needs a separate WAL
+      // deletion record, which the single-record drop write does not support.
+      Status wal_s = versions_->LogAndApplyMinLogNumberToKeep(
+          &logs_with_prep_tracker_, read_options, write_options, &mutex_,
+          directories_.GetDbDir());
+      if (!wal_s.ok() && versions_->io_status().IsIOError()) {
+        error_handler_.SetBGError(versions_->io_status(),
+                                  BackgroundErrorReason::kManifestWrite);
+      }
+    }
     bg_cv_.SignalAll();
   }
 
