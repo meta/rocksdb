@@ -1435,9 +1435,9 @@ struct AdvancedColumnFamilyOptions {
   // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
   // encountered with no live keys between them, a range tombstone
   // [first_tombstone_key, next_live_key) is inserted into the current mutable
-  // memtable (only if memtable is not empty). This is a logically redundant
-  // entry that does not change any data, but optimizes future iterators by
-  // potentially skipping a large number of tombstone scans.
+  // memtable. This is a logically redundant entry that does not change any
+  // data, but optimizes future iterators by potentially skipping a large
+  // number of tombstone scans.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
