@@ -4316,6 +4316,85 @@ TEST_F(DBBasicTestWithTimestamp,
   Close();
 }
 
+// An iterator with ReadOptions::timestamp can move to a new SuperVersion in
+// two ways: an explicit Refresh(), and an automatic refresh of an iterator with
+// a snapshot and ReadOptions::auto_refresh_iterator_with_snapshot. Both must
+// fail, as DB::NewIterator() does, when the new SuperVersion has collapsed the
+// history below the read timestamp. Otherwise the iterator reads collapsed
+// data. In this example, k has v5 at timestamp 5 and v15 at timestamp 15, and
+// the iterators read at timestamp 10. After full_history_ts_low moves to 20
+// and a compaction, timestamp 15 is collapsed to the minimum timestamp, so a
+// read at timestamp 10 on the new SuperVersion would return v15.
+TEST_F(DBBasicTestWithTimestamp, RefreshFailsAfterReadTimestampCollapsed) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts15;
+  PutFixed64(&ts15, 15);
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts5, "v5"));
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts15, "v15"));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ReadOptions auto_refresh_read_opts = read_opts;
+  auto_refresh_read_opts.snapshot = snapshot;
+  auto_refresh_read_opts.auto_refresh_iterator_with_snapshot = true;
+  std::unique_ptr<Iterator> auto_refresh_iter(
+      db_->NewIterator(auto_refresh_read_opts));
+
+  for (Iterator* it : {iter.get(), auto_refresh_iter.get()}) {
+    it->SeekToFirst();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("k", it->key().ToString());
+    ASSERT_EQ("v5", it->value().ToString());
+  }
+
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+  // A new iterator with the same read options fails.
+  {
+    std::unique_ptr<Iterator> new_iter(db_->NewIterator(read_opts));
+    ASSERT_TRUE(new_iter->status().IsInvalidArgument())
+        << new_iter->status().ToString();
+  }
+
+  // Refresh() fails the same way, and the iterator keeps its old SuperVersion.
+  Status s = iter->Refresh();
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("k", iter->key().ToString());
+  ASSERT_EQ("v5", iter->value().ToString());
+
+  // The automatic refresh at the start of Seek() fails, and the iterator
+  // reports the error through status().
+  auto_refresh_iter->Seek("k");
+  ASSERT_FALSE(auto_refresh_iter->Valid());
+  ASSERT_TRUE(auto_refresh_iter->status().IsInvalidArgument())
+      << auto_refresh_iter->status().ToString();
+
+  iter.reset();
+  auto_refresh_iter.reset();
+  db_->ReleaseSnapshot(snapshot);
+  Close();
+}
+
 TEST_F(DBBasicTestWithTimestamp,
        GCPreserveRangeTombstoneWhenNoOrSmallFullHistoryLow) {
   Options options = CurrentOptions();
