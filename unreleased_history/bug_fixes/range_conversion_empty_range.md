@@ -1,0 +1,1 @@
+Fixed a bug where, with `min_tombstones_for_range_conversion` set to 1, a scan could insert an empty range tombstone into the memtable, which could make a later flush fail with a Corruption error that stopped writes until the DB was reopened.
