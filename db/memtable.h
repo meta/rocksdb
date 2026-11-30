@@ -907,12 +907,15 @@ class MemTable final : public ReadOnlyMemTable {
 
   // Monotonically raises ingest_seqno_barrier_ to `y` (no-op if `y` is not
   // greater than the current value). The conversion's barrier check
-  // (`seq < ingest_seqno_barrier_.LoadRelaxed()`) refuses converted
-  // range tombstones that would shadow a just-installed L0 file.
+  // (`seq < ingest_seqno_barrier_.LoadRelaxed()`) refuses a converted range
+  // tombstone that a reader without the ingestion's file changes could see:
+  // one that would shadow a just-ingested file, or one at a sequence number
+  // that a reader can still use while it sees the files that the ingestion
+  // deleted.
   //
   // REQUIRES: DB mutex held by the caller. The DB mutex serializes all
   // callers, so the load-then-store pattern is race-free without needing
-  // a CAS loop. Only IngestExternalFiles calls this.
+  // a CAS loop. Only DBImpl::CommitFileIngestionHandles() calls this.
   void BumpIngestSeqnoBarrier(SequenceNumber y);
 
   // Monotonically raises ingest_version_barrier_ to `version_number`, the
@@ -982,7 +985,12 @@ class MemTable final : public ReadOnlyMemTable {
   // if not set.
   std::atomic<SequenceNumber> earliest_seqno_;
 
-  // Seqno of the latest ingested external SST. See also
+  // A converted range tombstone with a lower sequence number is refused. A
+  // file ingestion raises it to the largest sequence number that it assigns.
+  // An ingestion that deletes files (atomic_replace_range) raises it to at
+  // least DBImpl::LastReadableSequence() plus one, so that the next
+  // conversion waits for the next write. See
+  // DBImpl::CommitFileIngestionHandles() and
   // ColumnFamilyData::ingest_sst_lock_.
   RelaxedAtomic<SequenceNumber> ingest_seqno_barrier_{0};
 
