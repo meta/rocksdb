@@ -92,7 +92,9 @@ class ArenaWrappedDBIter : public Iterator {
     if (!EnsureInternalIteratorInitialized(nullptr).ok()) {
       return;
     }
-    MaybeAutoRefresh(true /* is_seek */, DBIter::kForward);
+    if (!MaybeAutoRefresh(true /* is_seek */, DBIter::kForward)) {
+      return;
+    }
     db_iter_->Seek(target);
   }
 
@@ -100,7 +102,9 @@ class ArenaWrappedDBIter : public Iterator {
     if (!EnsureInternalIteratorInitialized(nullptr).ok()) {
       return;
     }
-    MaybeAutoRefresh(true /* is_seek */, DBIter::kReverse);
+    if (!MaybeAutoRefresh(true /* is_seek */, DBIter::kReverse)) {
+      return;
+    }
     db_iter_->SeekForPrev(target);
   }
 
@@ -178,8 +182,18 @@ class ArenaWrappedDBIter : public Iterator {
   void CleanupDeferredSuperVersion();
   void DestroyDBIter();
   void DestroyDBIterAndArena();
-  void DoRefresh(const Snapshot* snapshot, uint64_t sv_number);
-  void MaybeAutoRefresh(bool is_seek, DBIter::Direction direction);
+
+  // Rebuilds the iterator on the current SuperVersion of the column family.
+  // A read with ReadOptions::timestamp must not read history that the new
+  // SuperVersion has already collapsed, so DoRefresh() runs the same
+  // timestamp check as DBImpl::NewIterator(). If the check fails, it returns
+  // InvalidArgument and leaves the iterator unchanged.
+  Status DoRefresh(const Snapshot* snapshot, uint64_t sv_number);
+
+  // Returns false if an automatic refresh failed. The iterator is then invalid
+  // and status() holds the error, so a seek must not run, because a seek
+  // clears the status.
+  bool MaybeAutoRefresh(bool is_seek, DBIter::Direction direction);
 
   DBIter* db_iter_ = nullptr;
   Arena arena_;
