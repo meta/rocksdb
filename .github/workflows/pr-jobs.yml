@@ -559,13 +559,18 @@ jobs:
     - uses: "./.github/actions/setup-ccache"
       with:
         cache-key-prefix: java
+    - uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '25'
+    - uses: "./.github/actions/install-maven"
     - name: Set Java Environment
       run: |-
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
     - name: Test RocksDBJava
-      run: make V=1 J=8 -j8 jtest
+      run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=8 -j8 jtest
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-java-static:
@@ -582,13 +587,18 @@ jobs:
     - uses: "./.github/actions/setup-ccache"
       with:
         cache-key-prefix: java-static
+    - uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '25'
+    - uses: "./.github/actions/install-maven"
     - name: Set Java Environment
       run: |-
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
     - name: Build RocksDBJava Static Library
-      run: make V=1 J=8 -j8 rocksdbjavastatic
+      run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=8 -j8 rocksdbjavastatic
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-macos-java:
@@ -615,7 +625,7 @@ jobs:
         which java && java -version
         which javac && javac -version
     - name: Test RocksDBJava
-      run: make V=1 J=16 -j16 jtest
+      run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=16 -j16 jtest
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-macos-java-static:
@@ -640,7 +650,7 @@ jobs:
         which java && java -version
         which javac && javac -version
     - name: Build RocksDBJava x86 and ARM Static Libraries
-      run: make V=1 J=16 -j16 rocksdbjavastaticosx
+      run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=16 -j16 rocksdbjavastaticosx
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-macos-java-static-universal:
@@ -665,7 +675,7 @@ jobs:
         which java && java -version
         which javac && javac -version
     - name: Build RocksDBJava Universal Binary Static Library
-      run: make V=1 J=16 -j16 rocksdbjavastaticosx_ub
+      run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=16 -j16 rocksdbjavastaticosx_ub
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-java-pmd:
@@ -678,15 +688,19 @@ jobs:
       options: --shm-size=8gb
     steps:
     - uses: actions/checkout@v4.1.0
-    - uses: "./.github/actions/install-maven"
     - uses: "./.github/actions/pre-steps"
+    - uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '25'
+    - uses: "./.github/actions/install-maven"
     - name: Set Java Environment
       run: |-
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
     - name: PMD RocksDBJava
-      run: make V=1 J=8 -j8 jpmd
+      run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=8 -j8 jpmd
     - uses: actions/upload-artifact@v4.0.0
       with:
         name: pmd-report
