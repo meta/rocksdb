@@ -69,10 +69,15 @@ class IteratorBase : public Cleanable {
   // Note that you will need to call a Seek*() function to get the iterator
   // back into a valid state before calling a function that assumes the
   // state is already valid, like Next().
+  // With ReadOptions::timestamp, Refresh() returns InvalidArgument if
+  // full_history_ts_low of the latest DB state is above the read timestamp,
+  // as DB::NewIterator() does. The iterator then keeps its position and keeps
+  // reading the same DB state as before the call.
   virtual Status Refresh() { return Refresh(nullptr); }
 
   // Similar to Refresh() but the iterator will be reading the latest DB state
-  // under the given snapshot.
+  // under the given snapshot. If it returns InvalidArgument for the read
+  // timestamp as described above, the iterator keeps its old snapshot.
   virtual Status Refresh(const class Snapshot*) {
     return Status::NotSupported("Refresh() is not supported");
   }
