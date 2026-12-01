@@ -408,6 +408,7 @@ TEST_F(DBWalIteratorTest, SilentlySkipsUnavailableStart) {
   // Asked for seq 1, silently given seq 2, with no error anywhere.
   ASSERT_EQ(2U, iter->GetBatch().sequence);
 }
+
 // With no WAL records to read, the iterator has no log reader. Next() must
 // still be safe, and must end the run once the DB has moved on.
 TEST_F(DBWalIteratorTest, NextWithNoWalRecords) {
