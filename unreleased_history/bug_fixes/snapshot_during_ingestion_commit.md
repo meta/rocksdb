@@ -1,0 +1,1 @@
+Fixed a bug where a snapshot created while an external file ingestion was being committed could see the ingested data appear later, so two reads at the same snapshot could return different results. This could happen when an ingested file got sequence number 0 because no snapshot existed when the ingestion chose sequence numbers.

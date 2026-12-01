@@ -629,7 +629,13 @@ struct BackgroundJobPressure {
 // [Locking] All EventListener callbacks are designed to be called without
 // the current thread holding any DB mutex. This is to prevent potential
 // deadlock and performance issue when using EventListener callback
-// in a complex way.
+// in a complex way. Some callbacks, such as the file I/O callbacks, can run
+// while RocksDB writes the MANIFEST. Other threads can wait for that write to
+// finish, for example while an external file ingestion commits. The calls that
+// can wait include DB writes such as Put(), and also Flush() with wait,
+// IngestExternalFile(), GetSnapshot() and Transaction::SetSnapshot(). So if a
+// callback takes a lock of the application, do not hold that lock while calling
+// these functions, or the two threads can deadlock.
 //
 // [Exceptions] Exceptions MUST NOT propagate out of overridden functions into
 // RocksDB, because RocksDB is not exception-safe. This could cause undefined

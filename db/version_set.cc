@@ -75,6 +75,7 @@
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/coro_utils.h"
+#include "util/defer.h"
 #include "util/fastrange.h"
 #include "util/hash.h"
 #include "util/stop_watch.h"
@@ -87,6 +88,8 @@
 #endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
+
+thread_local bool VersionSet::in_manifest_commit_ = false;
 
 void OptionsFileManifestState::ApplyCommit(uint64_t number) {
   committed_options_file_number = number;
@@ -6842,6 +6845,9 @@ Status VersionSet::LogAndApplyImpl(
     const std::vector<std::function<void(const Status&)>>& manifest_wcbs,
     const std::function<Status()>& pre_cb, int max_file_opening_threads) {
   mu->AssertHeld();
+  // Set for the whole call, so that it covers every point where this call
+  // releases the DB mutex, as the queue head or as a writer that waits.
+  SaveAndRestore<bool> manifest_commit_thread(&in_manifest_commit_, true);
   int num_edits = 0;
   for (const auto& elist : edit_lists) {
     num_edits += static_cast<int>(elist.size());
