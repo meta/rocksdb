@@ -3473,12 +3473,11 @@ class DBImpl : public DB
   // next open counts that empty file as a WAL, so the markers must count it
   // too.
   //
-  // Limit: when every CF has unflushed data at close, this writes nothing. The
-  // next open with avoid_flush_during_recovery, and with the WAL files in a DB
-  // path, can then still write one NextFileNumber edit, because files created
-  // after the last MANIFEST write (such as the WAL that the previous open
-  // created, or a precreated WAL) have numbers above the NextFileNumber in the
-  // MANIFEST.
+  // When this writes no marker (for example, every CF has unflushed data), it
+  // can still write a NextFileNumber edit, so that the next open with
+  // avoid_flush_during_recovery finds no file above the NextFileNumber in the
+  // MANIFEST and writes nothing. The function body says when that edit is
+  // skipped.
   Status MaybeWriteWalMarkersToManifestOnClose(uint64_t precreated_wal_number);
 
   Status CloseHelper();

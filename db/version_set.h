@@ -1660,6 +1660,20 @@ class VersionSet {
 
   uint64_t current_next_file_number() const { return next_file_number_.load(); }
 
+  // The largest NextFileNumber that the current MANIFEST holds: read at
+  // recovery and raised after each successful MANIFEST write. The next DB open
+  // starts its file number counter one above it.
+  // REQUIRES: DB mutex held.
+  uint64_t committed_next_file_number() const {
+    return committed_next_file_number_;
+  }
+
+  // True when a MANIFEST file is open for appending, so the next LogAndApply()
+  // appends records to it, unless the file has reached its size limit and is
+  // replaced by a new MANIFEST.
+  // REQUIRES: DB mutex held.
+  bool has_manifest_writer() const { return descriptor_log_ != nullptr; }
+
   uint64_t min_log_number_to_keep() const {
     return min_log_number_to_keep_.load();
   }
@@ -2148,6 +2162,8 @@ class VersionSet {
   PeriodicCompactionPhaser periodic_compaction_phaser_{db_id_};
   const ImmutableDBOptions* const db_options_;
   std::atomic<uint64_t> next_file_number_;
+  // See committed_next_file_number(). Guarded by the DB mutex.
+  uint64_t committed_next_file_number_ = 0;
   // Any WAL number smaller than this should be ignored during recovery,
   // and is qualified for being deleted.
   std::atomic<uint64_t> min_log_number_to_keep_ = {0};

@@ -1,0 +1,1 @@
+Fixed a case where `optimize_manifest_for_recovery` with `reuse_manifest_on_open` and `avoid_flush_during_recovery` still wrote to the MANIFEST on a clean reopen when every column family had unflushed data at the previous close.
