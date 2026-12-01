@@ -455,7 +455,13 @@ class SharedState {
 
   bool HasHistory() { return expected_state_manager_->HasHistory(); }
 
-  Status Restore(DB* db) { return expected_state_manager_->Restore(db); }
+  // `Restore()` replaces the latest expected state while the DB is open, so a
+  // flush completing in the background could otherwise call
+  // `SetPersistedSeqno()` on the state being replaced.
+  Status Restore(DB* db) {
+    MutexLock l(&persist_seqno_mu_);
+    return expected_state_manager_->Restore(db);
+  }
 
   // Requires external locking covering all keys in `cf`.
   void ClearColumnFamily(int cf) {
