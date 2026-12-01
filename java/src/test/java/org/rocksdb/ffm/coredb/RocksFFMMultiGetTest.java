@@ -1,25 +1,22 @@
 package org.rocksdb.ffm.coredb;
 
-import org.junit.Before;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
-import org.rocksdb.ffm.*;
+import static org.assertj.core.api.Java6Assertions.assertThat;
+import static org.rocksdb.ffm.util.FFMSegment.segmentOf;
+import static org.rocksdb.ffm.util.FFMSegment.stringOf;
 
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.util.ArrayList;
 import java.util.List;
-
-import static org.assertj.core.api.Java6Assertions.assertThat;
-import static org.rocksdb.ffm.util.FFMSegment.segmentOf;
-import static org.rocksdb.ffm.util.FFMSegment.stringOf;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.rocksdb.ffm.*;
 
 public class RocksFFMMultiGetTest {
-
-  @Rule
-  public TemporaryFolder dbFolder = new TemporaryFolder();
+  @Rule public TemporaryFolder dbFolder = new TemporaryFolder();
 
   static String dbPath;
 
@@ -34,7 +31,6 @@ public class RocksFFMMultiGetTest {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
-
           try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));
@@ -69,8 +65,7 @@ public class RocksFFMMultiGetTest {
   private final static int DISPOSE_REPEATS = 10000;
   private final static int DISPOSE_NOT_FOUND_COUNT = 5;
   private final static int MULTIGET_REPEATS = 100000;
-  private final static String VALUE_CONTENT =
-    """
+  private final static String VALUE_CONTENT = """
       Now is the winter of our discontent,
       made glorious summer by this Son of York!
       """;
@@ -81,12 +76,12 @@ public class RocksFFMMultiGetTest {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
-
           try (Arena writeArena = Arena.ofConfined()) {
             try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
               var putter = db.put();
               for (int i = 0; i < DISPOSE_REPEATS; i++) {
-                putter.put(writeoptions, segmentOf(writeArena, "key" + i), segmentOf(writeArena, String.format("%s%d%s", "value", i, VALUE_CONTENT)));
+                putter.put(writeoptions, segmentOf(writeArena, "key" + i),
+                    segmentOf(writeArena, String.format("%s%d%s", "value", i, VALUE_CONTENT)));
               }
             }
           }
@@ -131,7 +126,6 @@ public class RocksFFMMultiGetTest {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
-
           try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));
@@ -139,8 +133,8 @@ public class RocksFFMMultiGetTest {
           }
 
           try (RocksdbOptions columnFamilyOptions = new RocksdbOptions()) {
-            try (ColumnFamilyHandle cf2 = db.columnFamily().createColumnFamily("CF2", columnFamilyOptions)) {
-
+            try (ColumnFamilyHandle cf2 =
+                     db.columnFamily().createColumnFamily("CF2", columnFamilyOptions)) {
               try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
                 var putter = db.put();
                 putter.put(writeoptions, cf2, segmentOf(arena, "key3"), segmentOf(arena, "value3"));
@@ -161,7 +155,8 @@ public class RocksFFMMultiGetTest {
                 assertThat(stringOf(result.getValue(4))).isEqualTo("value5");
               }
 
-              ColumnFamilyHandle defaultColumnFamilyHandle = db.columnFamily().defaultFamilyHandle();
+              ColumnFamilyHandle defaultColumnFamilyHandle =
+                  db.columnFamily().defaultFamilyHandle();
 
               try (RocksdbReadoptions readoptions = new RocksdbReadoptions()) {
                 var result = db.multiGet().get(readoptions, defaultColumnFamilyHandle, keys, false);
@@ -183,5 +178,4 @@ public class RocksFFMMultiGetTest {
       }
     }
   }
-
 }

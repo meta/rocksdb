@@ -1,20 +1,17 @@
 package org.rocksdb.japigen;
 
+import java.util.*;
+import java.util.function.Function;
 import org.rocksdb.japigen.function.AnalysedFunction;
 import org.rocksdb.japigen.function.Receiver;
 
-import java.util.*;
-import java.util.function.Function;
-
 public class AnalysedClass {
-
   protected final String canonicalType;
   protected final String cAPIFunctionPrefix;
   private final List<Receiver> receivers = new ArrayList<>();
   private final Lazy<String> receiverName = lazyReceiver(AnalysedFunction::receiverName);
 
   private AnalysedClass(String canonicalType, String cAPIFunctionPrefix) {
-
     this.canonicalType = canonicalType;
     this.cAPIFunctionPrefix = cAPIFunctionPrefix;
   }
@@ -23,16 +20,18 @@ public class AnalysedClass {
     receivers.add(receiver);
   }
 
-  @Override public String toString() {
+  @Override
+  public String toString() {
     return String.format("AnalysedClass { %s, %d receivers }", canonicalType, receivers.size());
   }
 
-  public void formatClass(StringBuilder sb, String jextractAPIClass, String targetPackage, boolean createConstructor) {
+  public void formatClass(
+      StringBuilder sb, String jextractAPIClass, String targetPackage, boolean createConstructor) {
     sb.append(String.format("package %s;\n\n", targetPackage));
 
     // Java JDK imports that the receiver(s) use
-    Set<String> imports = new TreeSet<>(
-      List.of("org.rocksdb.RocksDB", "java.lang.foreign.MemorySegment"));
+    Set<String> imports =
+        new TreeSet<>(List.of("org.rocksdb.RocksDB", "java.lang.foreign.MemorySegment"));
 
     // jextract-generated method imports that are called out to by the wrappers we generate
     Set<String> staticImports = new TreeSet<>();
@@ -51,7 +50,8 @@ public class AnalysedClass {
 
     if (!staticImports.isEmpty()) {
       for (String staticImport : staticImports) {
-        sb.append(String.format("import static %s.%s.%s;\n", targetPackage, jextractAPIClass, staticImport));
+        sb.append(String.format(
+            "import static %s.%s.%s;\n", targetPackage, jextractAPIClass, staticImport));
       }
       sb.append("\n");
     }
@@ -72,14 +72,15 @@ public class AnalysedClass {
     sb.append("}\n\n");
 
     // memory segment accessor method
-    sb.append(String.format("public MemorySegment nativeSegment() {\nreturn %s;\n}\n\n", receiverName.get()));
+    sb.append(String.format(
+        "public MemorySegment nativeSegment() {\nreturn %s;\n}\n\n", receiverName.get()));
     if (createConstructor) {
       // constructor
-      sb.append(String.format("public %s() {\n%s = %s.%s%s();\n}\n\n",
-        canonicalType, receiverName.get(), jextractAPIClass, cAPIFunctionPrefix, "_create"));
+      sb.append(String.format("public %s() {\n%s = %s.%s%s();\n}\n\n", canonicalType,
+          receiverName.get(), jextractAPIClass, cAPIFunctionPrefix, "_create"));
       // corresponding close
       sb.append(String.format("@Override public void close() {\n%s.%s%s(%s);\n}\n\n",
-        jextractAPIClass, cAPIFunctionPrefix, "_destroy", receiverName.get()));
+          jextractAPIClass, cAPIFunctionPrefix, "_destroy", receiverName.get()));
     }
     for (Receiver receiver : receivers) {
       receiver.formatReceiver(sb);

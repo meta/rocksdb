@@ -1,17 +1,15 @@
 package org.rocksdb.japigen;
 
+import java.util.*;
 import org.rocksdb.japigen.function.AnalysedFunction;
 import org.rocksdb.japigen.function.Receiver;
 
-import java.util.*;
-
 public class AllClasses {
-
   private final Map<String, AnalysedClass> analysedClasses = new HashMap<>();
   private final List<AnalysedFunction> orphans = new ArrayList<>();
 
   public void addFunction(AnalysedFunction function) {
-    var functionType =  function.canonicalType();
+    var functionType = function.canonicalType();
     var cAPIFunctionPrefix = function.cAPIFunctionPrefix();
     if (function instanceof Receiver receiver && functionType.isPresent()) {
       String functionKey = functionType.get();

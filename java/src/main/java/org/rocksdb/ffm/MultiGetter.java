@@ -1,16 +1,15 @@
 package org.rocksdb.ffm;
 
+import static org.rocksdb.ffm.rocksdb_c_api$shared.C_LONG;
+import static org.rocksdb.ffm.util.FFMSegment.stringOf;
+
 import java.lang.foreign.AddressLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 import java.lang.invoke.VarHandle;
 import java.util.Collection;
 
-import static org.rocksdb.ffm.rocksdb_c_api$shared.C_LONG;
-import static org.rocksdb.ffm.util.FFMSegment.stringOf;
-
 public class MultiGetter extends DBContext {
-
   private static final VarHandle ADDRESS_ARRAY = AddressLayout.ADDRESS.arrayElementVarHandle();
 
   /**
@@ -32,8 +31,10 @@ public class MultiGetter extends DBContext {
    * @param keys
    * @return
    */
-  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle, String[] keys, boolean sortedInputs) {
-    return get(readoptions, columnFamilyHandle, keys.length, Slice.keysSegment(allocator, keys), sortedInputs);
+  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
+      String[] keys, boolean sortedInputs) {
+    return get(readoptions, columnFamilyHandle, keys.length, Slice.keysSegment(allocator, keys),
+        sortedInputs);
   }
 
   /**
@@ -44,8 +45,10 @@ public class MultiGetter extends DBContext {
    * @param keys as an array of byte arrays
    * @return
    */
-  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle, byte[][] keys, boolean sortedInputs) {
-    return get(readoptions, columnFamilyHandle, keys.length, Slice.keysSegment(allocator, keys), sortedInputs);
+  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
+      byte[][] keys, boolean sortedInputs) {
+    return get(readoptions, columnFamilyHandle, keys.length, Slice.keysSegment(allocator, keys),
+        sortedInputs);
   }
 
   /**
@@ -57,7 +60,8 @@ public class MultiGetter extends DBContext {
    * @param sortedInputs
    * @return
    */
-  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle, Collection<String> keys, boolean sortedInputs) {
+  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
+      Collection<String> keys, boolean sortedInputs) {
     return get(readoptions, columnFamilyHandle, keys.toArray(new String[0]), sortedInputs);
   }
 
@@ -71,18 +75,12 @@ public class MultiGetter extends DBContext {
    * @param sortedInputs
    * @return
    */
-  private Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle, int count, MemorySegment keysSlice, boolean sortedInputs) {
+  private Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
+      int count, MemorySegment keysSlice, boolean sortedInputs) {
     MemorySegment values = allocator.allocate(AddressLayout.ADDRESS, count);
     MemorySegment errors = allocator.allocate(AddressLayout.ADDRESS, count);
-    rocksdb_c_api.rocksdb_batched_multi_get_cf_slice(
-      db,
-      readoptions.nativeSegment(),
-      columnFamilyHandle.nativeSegment(),
-      count,
-      keysSlice,
-      values,
-      errors,
-      sortedInputs);
+    rocksdb_c_api.rocksdb_batched_multi_get_cf_slice(db, readoptions.nativeSegment(),
+        columnFamilyHandle.nativeSegment(), count, keysSlice, values, errors, sortedInputs);
     return new Result(count, values, errors, disposal);
   }
 
@@ -99,7 +97,7 @@ public class MultiGetter extends DBContext {
       // destroy pinned slices when the {@code DisposalFrame} is closed.
       disposal.record(() -> {
         for (int i = 0; i < count; i++) {
-          MemorySegment pinnedSlice = (MemorySegment) ADDRESS_ARRAY.get(values, 0L, (long)i);
+          MemorySegment pinnedSlice = (MemorySegment) ADDRESS_ARRAY.get(values, 0L, (long) i);
           if (pinnedSlice != null) {
             rocksdb_c_api.rocksdb_pinnableslice_destroy(pinnedSlice);
           }
@@ -112,7 +110,7 @@ public class MultiGetter extends DBContext {
     }
 
     public MemorySegment getValue(int i) {
-      MemorySegment pinnedSlice = (MemorySegment) ADDRESS_ARRAY.get(values, 0L, (long)i);
+      MemorySegment pinnedSlice = (MemorySegment) ADDRESS_ARRAY.get(values, 0L, (long) i);
       if (pinnedSlice != null) {
         MemorySegment sliceLength = allocator.allocate(C_LONG, 1);
         MemorySegment slice = rocksdb_c_api.rocksdb_pinnableslice_value(pinnedSlice, sliceLength);
@@ -130,12 +128,12 @@ public class MultiGetter extends DBContext {
     }
 
     public boolean isError(int i) {
-      MemorySegment error = (MemorySegment) ADDRESS_ARRAY.get(errors, 0L, (long)i);
+      MemorySegment error = (MemorySegment) ADDRESS_ARRAY.get(errors, 0L, (long) i);
       return !error.equals(MemorySegment.NULL);
     }
 
     public String getError(int i) {
-      MemorySegment error = (MemorySegment) ADDRESS_ARRAY.get(errors, 0L, (long)i);
+      MemorySegment error = (MemorySegment) ADDRESS_ARRAY.get(errors, 0L, (long) i);
       if (error.equals(MemorySegment.NULL)) {
         return null;
       } else {

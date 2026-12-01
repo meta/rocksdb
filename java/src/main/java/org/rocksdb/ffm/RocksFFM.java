@@ -1,8 +1,7 @@
 package org.rocksdb.ffm;
 
-import org.rocksdb.RocksDB;
-
 import java.lang.foreign.SegmentAllocator;
+import org.rocksdb.RocksDB;
 
 /**
  * A fluent interface is designed to mimic a Domain-Specific-Language (DSL) by relying heavily on
@@ -19,5 +18,4 @@ public final class RocksFFM {
   public static DBSpec db(SegmentAllocator allocator) {
     return new DBSpecImpl(allocator);
   }
-
 }

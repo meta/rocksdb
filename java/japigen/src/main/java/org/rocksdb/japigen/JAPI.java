@@ -1,14 +1,12 @@
 package org.rocksdb.japigen;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.IOException;
 
 /**
  * Hello world!
  */
 public class JAPI {
-
   private static void usage() {
     fatal("Usage: japi --config <config-file>");
   }
@@ -38,7 +36,8 @@ public class JAPI {
     try {
       config = JSONFile.load(objectMapper, configPath, Config.class);
     } catch (IOException e) {
-      fatal(String.format("Error: japi --config %s could not be parsed %s", configPath, e.getMessage()));
+      fatal(String.format(
+          "Error: japi --config %s could not be parsed %s", configPath, e.getMessage()));
     }
     Generator.generate(config);
   }

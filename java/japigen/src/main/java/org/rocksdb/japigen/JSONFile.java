@@ -2,15 +2,14 @@ package org.rocksdb.japigen;
 
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Path;
 
 public class JSONFile {
-
-  public static <T> T load(ObjectMapper objectMapper, String filePath, Class<T> clazz) throws IOException {
+  public static <T> T load(ObjectMapper objectMapper, String filePath, Class<T> clazz)
+      throws IOException {
     java.io.File jsonFile = Path.of(filePath).toFile();
     if (!jsonFile.exists()) {
       throw new FileNotFoundException(String.format("Does not exist file %s", filePath));
@@ -21,7 +20,8 @@ public class JSONFile {
     try {
       return objectMapper.readValue(jsonFile, clazz);
     } catch (JsonMappingException jme) {
-      throw new IOException(String.format("File %s could not be parsed %s", filePath, jme.getMessage()));
+      throw new IOException(
+          String.format("File %s could not be parsed %s", filePath, jme.getMessage()));
     }
   }
 

@@ -1,11 +1,11 @@
 package org.rocksdb.ffm;
 
+import static java.lang.foreign.MemorySegment.NULL;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.function.Function;
-
-import static java.lang.foreign.MemorySegment.NULL;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 public class RocksFFMException extends Exception {
   public RocksFFMException(final String msg) {

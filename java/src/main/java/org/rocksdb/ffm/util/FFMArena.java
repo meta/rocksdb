@@ -3,7 +3,6 @@ package org.rocksdb.ffm.util;
 import java.lang.foreign.Arena;
 
 public class FFMArena {
-
   private static Arena smallAuto = Arena.ofAuto();
 
   /**

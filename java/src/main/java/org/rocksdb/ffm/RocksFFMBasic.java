@@ -5,14 +5,13 @@
 
 package org.rocksdb.ffm;
 
-import org.rocksdb.RocksDB;
-import org.rocksdb.RocksDBException;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
-
-import static java.nio.charset.StandardCharsets.UTF_8;
+import org.rocksdb.RocksDB;
+import org.rocksdb.RocksDBException;
 
 public class RocksFFMBasic {
   static {

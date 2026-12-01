@@ -1,15 +1,12 @@
 package org.rocksdb.japigen.function;
 
+import java.util.Optional;
 import org.rocksdb.japigen.CFunction;
 
-import java.util.Optional;
-
 public class AnalysedFunction {
-
   protected final String source;
   protected final CFunction cFunction;
   protected AnalysedFunction(String source, CFunction cFunction) {
-
     this.source = source;
     this.cFunction = cFunction;
   }
@@ -44,12 +41,12 @@ public class AnalysedFunction {
   }
 
   static class Empty extends AnalysedFunction {
-
     private Empty(String source, CFunction cFunction) {
       super(source, cFunction);
     }
 
-    @Override public String toString() {
+    @Override
+    public String toString() {
       return String.format("Empty %s", cFunction);
     }
   }

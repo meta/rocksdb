@@ -1,22 +1,19 @@
 package org.rocksdb.ffm.coredb;
 
+import static org.assertj.core.api.Java6Assertions.assertThat;
+import static org.rocksdb.ffm.util.FFMSegment.segmentOf;
+import static org.rocksdb.ffm.util.FFMSegment.stringOf;
+
+import java.io.IOException;
+import java.lang.foreign.Arena;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.rocksdb.ffm.*;
 
-import java.io.IOException;
-import java.lang.foreign.Arena;
-
-import static org.assertj.core.api.Java6Assertions.assertThat;
-import static org.rocksdb.ffm.util.FFMSegment.segmentOf;
-import static org.rocksdb.ffm.util.FFMSegment.stringOf;
-
 public class RocksFFMColumnFamilyTest {
-
-  @Rule
-  public TemporaryFolder dbFolder = new TemporaryFolder();
+  @Rule public TemporaryFolder dbFolder = new TemporaryFolder();
 
   static String dbPath;
 
@@ -31,7 +28,6 @@ public class RocksFFMColumnFamilyTest {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
-
           try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));
@@ -39,8 +35,8 @@ public class RocksFFMColumnFamilyTest {
           }
 
           try (RocksdbOptions columnFamilyOptions = new RocksdbOptions()) {
-            try (ColumnFamilyHandle cf2 = db.columnFamily().createColumnFamily("CF2", columnFamilyOptions)) {
-
+            try (ColumnFamilyHandle cf2 =
+                     db.columnFamily().createColumnFamily("CF2", columnFamilyOptions)) {
               try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
                 var putter = db.put();
                 putter.put(writeoptions, cf2, segmentOf(arena, "key3"), segmentOf(arena, "value3"));
@@ -50,9 +46,11 @@ public class RocksFFMColumnFamilyTest {
               try (RocksdbReadoptions readoptions = new RocksdbReadoptions()) {
                 var getter = db.get();
                 assertThat(getter.get(readoptions, segmentOf(arena, "key1"))).isNull();
-                assertThat(stringOf(getter.get(readoptions, segmentOf(arena, "key2")))).isEqualTo("value2");
+                assertThat(stringOf(getter.get(readoptions, segmentOf(arena, "key2"))))
+                    .isEqualTo("value2");
                 assertThat(getter.get(readoptions, segmentOf(arena, "key3"))).isNull();
-                assertThat(stringOf(getter.get(readoptions, segmentOf(arena, "key4")))).isEqualTo("value4");
+                assertThat(stringOf(getter.get(readoptions, segmentOf(arena, "key4"))))
+                    .isEqualTo("value4");
                 assertThat(getter.get(readoptions, segmentOf(arena, "key5"))).isNull();
               }
 
@@ -60,7 +58,8 @@ public class RocksFFMColumnFamilyTest {
                 var getter = db.get();
                 assertThat(getter.get(readoptions, cf2, segmentOf(arena, "key1"))).isNull();
                 assertThat(getter.get(readoptions, cf2, segmentOf(arena, "key2"))).isNull();
-                assertThat(stringOf(getter.get(readoptions, cf2, segmentOf(arena, "key3")))).isEqualTo("value3");
+                assertThat(stringOf(getter.get(readoptions, cf2, segmentOf(arena, "key3"))))
+                    .isEqualTo("value3");
                 assertThat(getter.get(readoptions, cf2, segmentOf(arena, "key4"))).isNull();
               }
             }
@@ -80,7 +79,6 @@ public class RocksFFMColumnFamilyTest {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
-
           try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));
@@ -88,7 +86,8 @@ public class RocksFFMColumnFamilyTest {
           }
 
           try (RocksdbOptions columnFamilyOptions = new RocksdbOptions()) {
-            try (ColumnFamilyHandle cf2 = db.columnFamily().createColumnFamily("CF2", columnFamilyOptions)) {
+            try (ColumnFamilyHandle cf2 =
+                     db.columnFamily().createColumnFamily("CF2", columnFamilyOptions)) {
               cf2.close();
             }
           }

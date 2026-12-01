@@ -1,15 +1,14 @@
 package org.rocksdb.ffm;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.SegmentAllocator;
-import java.lang.foreign.ValueLayout;
-
 import static java.lang.foreign.MemorySegment.NULL;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 
-final class DBSpecImpl implements DBSpec {
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SegmentAllocator;
+import java.lang.foreign.ValueLayout;
 
+final class DBSpecImpl implements DBSpec {
   private final SegmentAllocator allocator;
 
   DBSpecImpl(SegmentAllocator allocator) {

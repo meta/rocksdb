@@ -8,7 +8,6 @@ import static org.rocksdb.ffm.util.FFMSegment.stringOf;
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
-
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;

@@ -4,7 +4,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class DisposalFrame implements AutoCloseable {
-
   @FunctionalInterface
   public interface Resource {
     void dispose();

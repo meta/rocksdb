@@ -1,28 +1,28 @@
 package org.rocksdb.japigen.function;
 
-import org.rocksdb.japigen.CFunction;
+import static org.rocksdb.japigen.function.Functions.javaTypeOf;
 
 import java.util.List;
 import java.util.Optional;
-
-import static org.rocksdb.japigen.function.Functions.javaTypeOf;
+import org.rocksdb.japigen.CFunction;
 
 public class Receiver extends AnalysedFunction {
-
   protected final String canonicalType;
   protected final String cAPIFunctionPrefix;
   protected final String methodName;
 
   public Receiver(String source, CFunction cFunction) {
     super(source, cFunction);
-    this.canonicalType = Functions
-      .canonicalType(cFunction.receiver_type())
-      .orElseThrow(() -> new RuntimeException(String.format("Receiver has no type %s", cFunction)));
-    this.cAPIFunctionPrefix = Functions.prefix(cFunction.receiver_type())
-      .orElseThrow(() -> new RuntimeException(String.format("Receiver has no type %s", cFunction)));
-    this.methodName = Functions
-      .canonicalMethodName(cFunction)
-      .orElseThrow(() -> new RuntimeException(String.format("Receiver has no method %s", cFunction)));
+    this.canonicalType =
+        Functions.canonicalType(cFunction.receiver_type())
+            .orElseThrow(
+                () -> new RuntimeException(String.format("Receiver has no type %s", cFunction)));
+    this.cAPIFunctionPrefix =
+        Functions.prefix(cFunction.receiver_type())
+            .orElseThrow(
+                () -> new RuntimeException(String.format("Receiver has no type %s", cFunction)));
+    this.methodName = Functions.canonicalMethodName(cFunction).orElseThrow(
+        () -> new RuntimeException(String.format("Receiver has no method %s", cFunction)));
   }
 
   @Override
@@ -54,15 +54,16 @@ public class Receiver extends AnalysedFunction {
 
   @Override
   public String toString() {
-    return String.format("Receiver (%s : %s) [%s] %s", cFunction.receiver_name(), cFunction.receiver_type(), canonicalType, cFunction);
+    return String.format("Receiver (%s : %s) [%s] %s", cFunction.receiver_name(),
+        cFunction.receiver_type(), canonicalType, cFunction);
   }
 
   public void formatReceiver(StringBuilder sb) {
-    throw new UnsupportedOperationException(String.format("Expected a subclass of %s with formatReceiver() supported", getClass()));
+    throw new UnsupportedOperationException(
+        String.format("Expected a subclass of %s with formatReceiver() supported", getClass()));
   }
 
   static class Getter extends Receiver {
-
     Getter(String source, CFunction cFunction) {
       super(source, cFunction);
     }
@@ -74,25 +75,20 @@ public class Receiver extends AnalysedFunction {
         public %s %s() {
         return %s(%s);
         }
-        """,
-        javaTypeOf(cFunction.return_type()), methodName,
-        cFunction.name(), cFunction.receiver_name()));
+        """, javaTypeOf(cFunction.return_type()), methodName, cFunction.name(),
+          cFunction.receiver_name()));
     }
   }
 
   static class StringGetter extends Receiver {
-
     StringGetter(String source, CFunction cFunction) {
       super(source, cFunction);
     }
 
     public List<String> imports() {
-      return List.of(
-        "java.lang.foreign.Arena",
-        "java.lang.foreign.ValueLayout",
-        "java.nio.charset.StandardCharsets",
-        "org.rocksdb.ffm.util.FFMSegment",
-        "org.rocksdb.ffm.util.FFMArena");
+      return List.of("java.lang.foreign.Arena", "java.lang.foreign.ValueLayout",
+          "java.nio.charset.StandardCharsets", "org.rocksdb.ffm.util.FFMSegment",
+          "org.rocksdb.ffm.util.FFMArena");
     }
 
     @Override
@@ -108,14 +104,11 @@ public class Receiver extends AnalysedFunction {
         }
         return FFMSegment.ofStringOfSize(stringSegment, sizeSegment);
         }
-        """,
-        methodName,
-        cFunction.name(), cFunction.receiver_name()));
+        """, methodName, cFunction.name(), cFunction.receiver_name()));
     }
   }
 
   static class StatusGetter extends Receiver {
-
     StatusGetter(String source, CFunction cFunction) {
       super(source, cFunction);
     }
@@ -130,7 +123,6 @@ public class Receiver extends AnalysedFunction {
   }
 
   static class Setter extends Receiver {
-
     Setter(String source, CFunction cFunction) {
       super(source, cFunction);
     }
@@ -138,13 +130,13 @@ public class Receiver extends AnalysedFunction {
     @Override
     public void formatReceiver(StringBuilder sb) {
       sb.append("// SETTER\n");
-      sb.append(String.format("""
+      sb.append(
+          String.format("""
         public void %s(%s %s) {
         %s(%s,%s);
         }
-        """,
-        methodName, javaTypeOf(cFunction.value_type()), cFunction.value_name(),
-        cFunction.name(), cFunction.receiver_name(), cFunction.value_name()));
+        """, methodName, javaTypeOf(cFunction.value_type()), cFunction.value_name(),
+              cFunction.name(), cFunction.receiver_name(), cFunction.value_name()));
     }
   }
 }

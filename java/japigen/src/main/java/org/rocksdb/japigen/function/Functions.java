@@ -1,7 +1,5 @@
 package org.rocksdb.japigen.function;
 
-import org.rocksdb.japigen.CFunction;
-
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.ValueLayout;
@@ -9,25 +7,30 @@ import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
+import org.rocksdb.japigen.CFunction;
 
 public class Functions {
-
-
   private static String lowercaseFirst(String s) {
-    if (s.isEmpty()) return s;
+    if (s.isEmpty())
+      return s;
     return s.substring(0, 1).toLowerCase() + s.substring(1);
   }
 
   private static String capitalizeFirst(String s) {
-    if (s.isEmpty()) return s;
+    if (s.isEmpty())
+      return s;
     return s.substring(0, 1).toUpperCase() + s.substring(1);
   }
 
   private static List<String> by(String input, String separator) {
-    return Arrays.stream(input.split(separator)).map(String::strip).filter(s -> !s.isBlank()).toList();
+    return Arrays.stream(input.split(separator))
+        .map(String::strip)
+        .filter(s -> !s.isBlank())
+        .toList();
   }
 
-  private static Optional<String> transformType(String cType, Function<String, String> fWord, Collector<CharSequence, ?, String> collector) {
+  private static Optional<String> transformType(
+      String cType, Function<String, String> fWord, Collector<CharSequence, ?, String> collector) {
     List<String> cleaned = by(cType, " ");
     if (cleaned.isEmpty()) {
       return Optional.empty();
@@ -44,8 +47,7 @@ public class Functions {
       if (separated.isEmpty()) {
         return Optional.empty();
       }
-      return Optional.of (
-        separated.stream().map(fWord).collect(collector));
+      return Optional.of(separated.stream().map(fWord).collect(collector));
     }
   }
 
@@ -66,8 +68,8 @@ public class Functions {
       if (separated.isEmpty()) {
         return Optional.empty();
       }
-      return Optional.of (
-        separated.stream().map(Functions::capitalizeFirst).collect(Collectors.joining()));
+      return Optional.of(
+          separated.stream().map(Functions::capitalizeFirst).collect(Collectors.joining()));
     }
   }
 
@@ -81,8 +83,7 @@ public class Functions {
     var result = cFunction.receiver_name();
     if (type.isPresent() && method.isPresent() && method.get().startsWith(type.get())) {
       result = method.get().substring(type.get().length());
-    }
-    else if (method.isPresent()) {
+    } else if (method.isPresent()) {
       result = method.get();
     }
     return Optional.of(lowercaseFirst(result));
@@ -99,14 +100,15 @@ public class Functions {
     MemoryLayout memoryLayout = conversion.get(cType);
     while (memoryLayout == null) {
       var words = cType.split(" ");
-      if (words.length < 2 || !typePrefixes.contains(words[0])) break;
+      if (words.length < 2 || !typePrefixes.contains(words[0]))
+        break;
       cType = cType.substring(words[0].length() + 1);
       memoryLayout = conversion.get(cType);
     }
     if (memoryLayout == null && (cType.startsWith("u"))) {
       memoryLayout = conversion.get(cType.substring("u".length()));
     }
-    Class<?> carrier = ((ValueLayout)memoryLayout).carrier();
+    Class<?> carrier = ((ValueLayout) memoryLayout).carrier();
     return carrier.getName();
   }
 }

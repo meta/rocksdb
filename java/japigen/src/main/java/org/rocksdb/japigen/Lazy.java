@@ -31,4 +31,3 @@ public final class Lazy<T> {
     return initialized;
   }
 }
-

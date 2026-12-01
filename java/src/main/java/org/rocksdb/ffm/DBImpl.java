@@ -34,7 +34,8 @@ final class DBImpl extends DBContext implements DB {
   }
 
   /**
-   * A multi-getter, but override the DB's allocator for allocations when performing the {@code }multiGet()}
+   * A multi-getter, but override the DB's allocator for allocations when performing the {@code
+   * }multiGet()}
    *
    * @param allocator to be used by the multi-getter, in place of the DB's allocator
    * @return

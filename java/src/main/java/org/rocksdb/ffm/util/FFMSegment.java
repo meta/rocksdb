@@ -1,20 +1,20 @@
 package org.rocksdb.ffm.util;
 
+import static java.lang.foreign.MemorySegment.NULL;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
 
-import static java.lang.foreign.MemorySegment.NULL;
-import static java.nio.charset.StandardCharsets.UTF_8;
-
 public class FFMSegment {
-
   public static String ofStringOfSize(MemorySegment stringSegment, MemorySegment sizeSegment) {
     long size = sizeSegment.get(ValueLayout.JAVA_LONG, 0);
     byte[] bytes = new byte[Math.toIntExact(size)];
     MemorySegment result = MemorySegment.ofArray(bytes);
-    MemorySegment.copy(stringSegment, ValueLayout.JAVA_BYTE, 0, result, ValueLayout.JAVA_BYTE, 0, bytes.length);
+    MemorySegment.copy(
+        stringSegment, ValueLayout.JAVA_BYTE, 0, result, ValueLayout.JAVA_BYTE, 0, bytes.length);
     return new String(bytes, 0, (int) size, StandardCharsets.UTF_8);
   }
 
