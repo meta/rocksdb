@@ -1700,6 +1700,53 @@ TEST_F(CompactionServiceTest, BasicCompactions) {
   SyncPoint::GetInstance()->DisableProcessing();
 }
 
+TEST_F(CompactionServiceTest, RemoteOutputsReportSizeAndTemperature) {
+  class OutputInfoListener : public EventListener {
+   public:
+    void OnCompactionCompleted(DB* /*db*/,
+                               const CompactionJobInfo& ci) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      outputs_.insert(outputs_.end(), ci.output_file_infos.begin(),
+                      ci.output_file_infos.end());
+    }
+    std::mutex mutex_;
+    std::vector<CompactionFileInfo> outputs_;
+  };
+  auto listener = std::make_shared<OutputInfoListener>();
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.default_write_temperature = Temperature::kWarm;
+  options.listeners.push_back(listener);
+  ReopenWithCompactionService(&options);
+  // The primary reports the temperature that the worker wrote the file with
+  GetCompactionService()->SetWorkerOptionOverride("default_write_temperature",
+                                                  "kCold");
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put(Key(1), "value" + std::to_string(i)));
+    ASSERT_OK(Put(Key(2), "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  const int compactions_before = GetCompactionService()->GetCompactionNum();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GT(GetCompactionService()->GetCompactionNum(), compactions_before);
+
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  std::lock_guard<std::mutex> lock(listener->mutex_);
+  ASSERT_EQ(listener->outputs_.size(), 1U);
+  const CompactionFileInfo& output = listener->outputs_[0];
+  ASSERT_EQ(output.temperature, Temperature::kCold);
+  auto it = std::find_if(live_files.begin(), live_files.end(),
+                         [&](const LiveFileMetaData& f) {
+                           return f.file_number == output.file_number;
+                         });
+  ASSERT_NE(it, live_files.end());
+  ASSERT_EQ(output.level, it->level);
+  ASSERT_EQ(output.file_size, it->size);
+  ASSERT_EQ(output.temperature, it->temperature);
+}
+
 TEST_F(CompactionServiceTest, SuccessfulWaitWithFailedResultInstallsNoOutput) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;

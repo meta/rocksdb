@@ -4208,6 +4208,7 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
         &event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(),
         out_fname, job_id, out_file_metadata.fd,
         out_file_metadata.oldest_blob_file_number,
+        out_file_metadata.temperature,
         out_table_properties ? *out_table_properties : TableProperties(),
         TableFileCreationReason::kCompaction, io_s,
         out_file_metadata.file_checksum,
@@ -4222,8 +4223,9 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
     EventHelpers::LogAndNotifyTableFileCreationFinished(
         &event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(),
         unfinished_out_fname, job_id, FileDescriptor(), kInvalidBlobFileNumber,
-        TableProperties(), TableFileCreationReason::kCompaction, io_s,
-        kUnknownFileChecksum, kUnknownFileChecksumFuncName);
+        c->GetOutputTemperature(), TableProperties(),
+        TableFileCreationReason::kCompaction, io_s, kUnknownFileChecksum,
+        kUnknownFileChecksumFuncName);
   }
   return io_s;
 }
@@ -6301,7 +6303,8 @@ void DBImpl::BuildCompactionJobInfo(
                               desc.GetPathId());
       compaction_job_info->input_files.push_back(fn);
       compaction_job_info->input_file_infos.push_back(CompactionFileInfo{
-          c->level(i), file_number, fmd->oldest_blob_file_number});
+          c->level(i), file_number, fmd->oldest_blob_file_number,
+          desc.GetFileSize(), fmd->temperature});
     }
   }
 
@@ -6312,7 +6315,8 @@ void DBImpl::BuildCompactionJobInfo(
     compaction_job_info->output_files.push_back(TableFileName(
         c->immutable_options().cf_paths, file_number, desc.GetPathId()));
     compaction_job_info->output_file_infos.push_back(CompactionFileInfo{
-        newf.first, file_number, meta.oldest_blob_file_number});
+        newf.first, file_number, meta.oldest_blob_file_number,
+        desc.GetFileSize(), meta.temperature});
   }
   compaction_job_info->blob_compression_type =
       c->mutable_cf_options().blob_compression_type;
