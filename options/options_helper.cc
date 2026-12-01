@@ -432,6 +432,7 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.memtable_avg_op_scan_flush_trigger;
   cf_opts->min_tombstones_for_range_conversion =
       moptions.min_tombstones_for_range_conversion;
+  cf_opts->range_conversion_head_marks = moptions.range_conversion_head_marks;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,

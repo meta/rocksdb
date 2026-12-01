@@ -1548,6 +1548,16 @@ uint32_t rocksdb_options_get_min_tombstones_for_range_conversion(
   return opt->rep.min_tombstones_for_range_conversion;
 }
 
+void rocksdb_options_set_range_conversion_head_marks(rocksdb_options_t* opt,
+                                                     unsigned char v) {
+  opt->rep.range_conversion_head_marks = v;
+}
+
+unsigned char rocksdb_options_get_range_conversion_head_marks(
+    rocksdb_options_t* opt) {
+  return opt->rep.range_conversion_head_marks;
+}
+
 void rocksdb_options_set_cf_allow_ingest_behind(rocksdb_options_t* opt,
                                                 unsigned char v) {
   opt->rep.cf_allow_ingest_behind = v;

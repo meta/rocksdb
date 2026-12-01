@@ -669,6 +669,7 @@ default_params = {
     "min_tombstones_for_range_conversion": lambda: random.choice(
         [0, 1, 2, 2, 4, 16]
     ),
+    "range_conversion_head_marks": lambda: random.choice([0, 1, 1, 1]),
     "ingest_wbwi_one_in": lambda: random.choice([0, 0, 100, 500]),
     "universal_reduce_file_locking": lambda: random.randint(0, 1),
     "compression_manager": lambda: random.choice(
