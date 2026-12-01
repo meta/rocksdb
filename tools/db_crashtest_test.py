@@ -6,6 +6,7 @@
 import importlib.util
 import io
 import os
+import random
 import shutil
 import struct
 import sys
@@ -1455,6 +1456,58 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(1, finalized["ingest_external_file_atomic_replace_one_in"])
         self.assertEqual(0, finalized["acquire_snapshot_one_in"])
         self.assertIn("--ingest_external_file_atomic_replace_one_in=1", command)
+
+    def test_compaction_style_is_picked_per_series(self):
+        # (args, compaction styles picked, styles picked with num_levels=1)
+        cases = (
+            ({"test_type": "blackbox"}, {0, 1, 2}, {1}),
+            ({"test_type": "whitebox", "txn": True}, {0, 1, 2}, {1}),
+            ({"test_type": "blackbox", "test_tiered_storage": True}, {0, 1}, set()),
+            ({"test_type": "liveness"}, {0}, set()),
+            ({"test_type": "blackbox", "cf_lifecycle": True}, {0}, set()),
+            (
+                {"test_type": "blackbox", "test_full_external_table": True},
+                {0},
+                set(),
+            ),
+        )
+        for overrides, expected_styles, expected_single_level in cases:
+            with self.subTest(overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                args = self.build_mode_args(**overrides)
+                styles = set()
+                single_level = set()
+                with mock.patch.object(db_crashtest, "random", random.Random(0)):
+                    for _ in range(200):
+                        params = db_crashtest.gen_cmd_params(args)
+                        styles.add(params["compaction_style"])
+                        if params.get("num_levels") == 1:
+                            single_level.add(params["compaction_style"])
+                self.assertEqual(expected_styles, styles)
+                self.assertEqual(expected_single_level, single_level)
+
+    def test_explicit_fifo_compaction_style_is_sanitized(self):
+        db_crashtest = self.load_db_crashtest(["blackbox", "--compaction_style=2"])
+        with mock.patch.object(db_crashtest, "blackbox_crash_main") as crash_main:
+            db_crashtest.main()
+        args, unknown_args = crash_main.call_args.args
+        self.assertEqual([], unknown_args)
+
+        params = db_crashtest.gen_cmd_params(args, unknown_args)
+        finalized = db_crashtest.finalize_and_sanitize(self.build_params(params))
+
+        self.assertEqual(2, finalized["compaction_style"])
+        # The expected state cannot track files FIFO drops, so neither TTL nor
+        # the size limits may drop any during a series.
+        self.assertEqual(0, finalized["compaction_ttl"])
+        self.assertEqual(
+            100 * 1024, finalized["fifo_compaction_max_table_files_size_mb"]
+        )
+        self.assertIn(
+            finalized["fifo_compaction_max_data_files_size_mb"], (0, 100 * 1024)
+        )
+        # Rejected by DB::Open() with FIFO.
+        self.assertEqual(0, finalized["open_files_async"])
 
     def test_finalize_disables_atomic_replace_ingestion_when_incompatible(self):
         db_crashtest = self.load_db_crashtest()

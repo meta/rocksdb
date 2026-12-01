@@ -1855,7 +1855,8 @@ def finalize_and_sanitize(src_params):
         dest_params["periodic_compaction_seconds"] = 0
     if dest_params.get("compaction_style", 0) == 2:
         # Disable compaction TTL in FIFO compaction, because right
-        # now assertion failures are triggered.
+        # now assertion failures are triggered. FIFO would also delete files
+        # older than the TTL, which the expected state cannot track.
         dest_params["compaction_ttl"] = 0
         dest_params["periodic_compaction_seconds"] = 0
         # FIFO compaction is not supported with open_files_async
@@ -2399,15 +2400,37 @@ def gen_cmd_params(args, unknown_params=None):
         params.update(random.choice(blob_profiles))
 
     if "compaction_style" not in params:
-        # Default to leveled compaction. Tiered storage picks leveled or
-        # universal at random, fixed for all runs of the series.
-        params["compaction_style"] = (
-            0 if not args.test_tiered_storage else random.choice([0, 1])
-        )
+        # Fixed for the series, so that each run reopens the DB with the
+        # compaction style that wrote it. (Whitebox check modes 1 and 2 switch
+        # to universal and FIFO on a fresh DB.)
+        if args.test_tiered_storage:
+            params["compaction_style"] = random.choice([0, 1])
+        elif (
+            args.test_type == "liveness"
+            or args.cf_lifecycle
+            or args.test_full_external_table
+        ):
+            # These profiles do not kill and verify (liveness), do not verify
+            # data (CF lifecycle), or fix their own table setup.
+            params["compaction_style"] = 0
+        else:
+            # 70% leveled, 25% universal, 5% FIFO. finalize_and_sanitize()
+            # keeps FIFO from dropping files, which the expected state cannot
+            # track.
+            params["compaction_style"] = random.choice([0] * 14 + [1] * 5 + [2])
 
     for k, v in vars(args).items():
         if v is not None:
             params[k] = v
+
+    if (
+        params["compaction_style"] == 1
+        and not args.test_tiered_storage
+        and random.randint(0, 1) == 1
+    ):
+        # Single-level universal has a lot of special logic. num_levels must
+        # not shrink between runs of a series.
+        params["num_levels"] = 1
 
     # Reserve a small fraction of ordinary crash-test invocations for the
     # file-scoped WAL recovery state machine. Do this after merging command
@@ -3464,6 +3487,8 @@ def main():
 
     for k, v in all_params.items():
         parser.add_argument("--" + k, type=type(v() if callable(v) else v))
+    # Parsed so that sanitization sees an explicit compaction style.
+    parser.add_argument("--compaction_style", type=int, choices=[0, 1, 2])
     # unknown_args are passed directly to db_stress
 
     args, unknown_args = parser.parse_known_args(remain_args)
