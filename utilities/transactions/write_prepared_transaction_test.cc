@@ -4557,6 +4557,18 @@ TEST_P(WritePreparedTransactionTest,
   }
 }
 
+// See TestBaseDBScanOverUncommittedDelete() in transaction_test.h.
+TEST_P(WritePreparedTransactionTest,
+       RangeTombstoneInsertionOverPreparedDeleteFromBaseDB) {
+  TestBaseDBScanOverUncommittedDelete(/*prepare=*/true);
+}
+
+// See TestBaseDBScanSkipsPendingPrepare() in transaction_test.h.
+TEST_P(WritePreparedTransactionTest,
+       RangeTombstoneInsertionSkipsPendingPrepareFromBaseDB) {
+  TestBaseDBScanSkipsPendingPrepare();
+}
+
 namespace {
 // Two column families holding value1/cf2_value1, a prepared but uncommitted
 // transaction writing value2/cf2_value2 over them, and a snapshot taken above
