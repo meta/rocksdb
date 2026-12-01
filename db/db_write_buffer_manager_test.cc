@@ -1165,6 +1165,24 @@ TEST_F(DBWriteBufferManagerTest,
   ASSERT_OK(other_db->Put(WriteOptions(), Key(1), DummyString(400 << 10)));
   ASSERT_OK(Put(Key(1), DummyString(300 << 10), WriteOptions()));
 
+  // On a loaded host, other_db's handoff can outlive its 20 ms lease, and the
+  // coordinator then also hands off to db_. The ranking under test decides
+  // only the handoffs before a lease expires, so db_ must not be picked
+  // before that.
+  DBImpl* const dbimpl = dbfull();
+  std::atomic<bool> lease_expired{false};
+  std::atomic<bool> db_picked_before_lease_expired{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteBufferManager::ExpireFlushHandoffLease:Expired",
+      [&](void* /*arg*/) { lease_expired.store(true); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallWBMFlush:AfterPick", [&](void* arg) {
+        if (arg == dbimpl && !lease_expired.load()) {
+          db_picked_before_lease_expired.store(true);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
   options.write_buffer_manager->SetFlushPolicy(
       WriteBufferFlushPolicy::kFlushLargestAcrossDBs);
   options.write_buffer_manager->TEST_RefreshFlushInitiatorCandidate();
@@ -1172,7 +1190,9 @@ TEST_F(DBWriteBufferManagerTest,
   options.write_buffer_manager->SetBufferSize(768 << 10);
 
   recorder->WaitForFlush(other_db.get());
-  EXPECT_FALSE(recorder->HasFlushed(db_.get()));
+  EXPECT_FALSE(db_picked_before_lease_expired.load());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 
   ASSERT_OK(other_db->Close());
   other_db.reset();
