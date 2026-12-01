@@ -4343,11 +4343,11 @@ TEST_P(WritePreparedTransactionTest, WCWPWALForwardIncompatibility) {
   CrossCompatibilityTest(WRITE_PREPARED, WRITE_COMMITTED, !empty_wal);
 }
 
-// With insert_seq = read iterator seqno, insertion depends on the latest
-// published read seq. In one-write-queue mode, the latest read seq reaches the
-// prepared seq, so insertion is blocked. In two-write-queues mode, the latest
-// published seq can still lag the prepared seq, so insertion remains safe and
-// is allowed.
+// This test scans point tombstones in both directions while a WritePrepared
+// transaction is prepared and not yet committed. A converted range tombstone
+// gets the scan's read sequence number. It expects one converted range
+// tombstone only with two write queues and ordered writes, where the latest
+// published sequence number can still be below the prepare sequence number.
 TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
   for (bool forward : {true, false}) {
     SCOPED_TRACE(forward ? "forward" : "reverse");
@@ -4384,9 +4384,15 @@ TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
     ASSERT_OK(txn->Put("z", "txn_val"));
     ASSERT_OK(txn->Prepare());
 
-    // Pre-commit: one-write-queue mode publishes the prepare seq to readers,
-    // so insertion must be discarded. Two-write-queues mode can still expose
-    // an older published seq to readers, so insertion remains safe.
+    // Before the commit, the test scans the point deletes in three
+    // configurations:
+    // - One write queue: the scan's read sequence number is at or above the
+    //   prepare sequence number, so the transaction guard discards the
+    //   conversion.
+    // - Two write queues with ordered writes: the scan reads below the
+    //   prepare sequence number and inserts one range tombstone.
+    // - unordered_write, which also uses two write queues: the iterator turns
+    //   conversion off, so nothing is inserted.
     {
       ReadOptions read_opts;
       std::unique_ptr<Iterator> iter(db->NewIterator(read_opts));
@@ -4399,12 +4405,16 @@ TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
       }
       EXPECT_OK(iter->status());
     }
-    const size_t expected_insertions = options.two_write_queues ? 1u : 0u;
+    const bool expect_insertion =
+        options.two_write_queues && !options.unordered_write;
+    const size_t expected_insertions = expect_insertion ? 1u : 0u;
     EXPECT_EQ(
         options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
         expected_insertions);
+    // EXPECT, not ASSERT: an early return would leave the transaction
+    // prepared, and the fixture teardown would then abort the binary.
     EXPECT_EQ(inserted_ranges.size(), expected_insertions);
-    if (options.two_write_queues) {
+    if (expect_insertion && inserted_ranges.size() == 1) {
       EXPECT_EQ(inserted_ranges[0].first, "c");
       EXPECT_EQ(inserted_ranges[0].second, "h");
     }
@@ -4415,10 +4425,17 @@ TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
   }
 }
 
-// When prepared entries have seqno <= max_tombstone_seq, range tombstone
-// insertion is blocked to prevent covering invisible prepared entries.
+// A transaction that is prepared but not committed keeps min_uncommitted at
+// or below its prepare sequence number. MaybeInsertRangeTombstone() refuses a
+// conversion at or above min_uncommitted, so a converted range tombstone
+// cannot cover the prepared entry, which the scan does not see.
 TEST_P(WritePreparedTransactionTest,
        RangeTombstoneInsertionBlockedByPreparedEntry) {
+  if (options.unordered_write) {
+    ROCKSDB_GTEST_BYPASS(
+        "unordered_write turns conversion off, so the guard is not reached");
+    return;
+  }
   for (bool forward : {true, false}) {
     SCOPED_TRACE(forward ? "forward" : "reverse");
     options.min_tombstones_for_range_conversion = 4;
@@ -4439,7 +4456,8 @@ TEST_P(WritePreparedTransactionTest,
     ASSERT_OK(txn->Prepare());
 
     // Now delete 5 contiguous keys -- these tombstones get seqnos AFTER
-    // the prepare_seq, so max_tombstone_seq >= min_uncommitted.
+    // the prepare_seq, so the scan's read sequence number is above
+    // min_uncommitted.
     for (char c = 'c'; c <= 'g'; c++) {
       ASSERT_OK(db->Delete(WriteOptions(), std::string(1, c)));
     }
@@ -4466,12 +4484,19 @@ TEST_P(WritePreparedTransactionTest,
   }
 }
 
-// Regression test: when range tombstone insertion bumps the seqno to
-// earliest_seq of the active memtable, it can shadow a prepared-but-
-// uncommitted Put whose prepare_seq falls between range_tomb_max_seq_
-// and earliest_seq.  After the txn commits, the Put is incorrectly hidden.
+// Regression test: a conversion must not hide a prepared but uncommitted Put
+// that the scan cannot see. A conversion is inserted at the scan's read
+// sequence number. MaybeInsertRangeTombstone() refuses it when that number is
+// at or above min_uncommitted; otherwise it is below the prepare sequence
+// number and does not cover the Put. After the transaction commits, the Put
+// must be visible.
 TEST_P(WritePreparedTransactionTest,
        RangeTombstoneSeqnoBumpShadowsPreparedWrite) {
+  if (options.unordered_write) {
+    ROCKSDB_GTEST_BYPASS(
+        "unordered_write turns conversion off, so the guard is not reached");
+    return;
+  }
   for (bool forward : {true, false}) {
     SCOPED_TRACE(forward ? "forward" : "reverse");
     options.min_tombstones_for_range_conversion = 2;
@@ -4505,10 +4530,8 @@ TEST_P(WritePreparedTransactionTest,
     // high earliest_seq.
     ASSERT_OK(db->Put(WriteOptions(), "z_dummy", "dummy"));
 
-    // Step 5: Iterate to trigger MaybeInsertRangeTombstone.
-    // The tombstones have max_seq < min_uncommitted (prepare_seq),
-    // so the check passes.  But insert_seq gets bumped to earliest_seq
-    // of the new memtable, which is > prepare_seq.
+    // Step 5: Iterate to trigger MaybeInsertRangeTombstone(), which refuses a
+    // conversion at or above min_uncommitted.
     {
       ReadOptions read_opts;
       std::unique_ptr<Iterator> iter(db->NewIterator(read_opts));
@@ -4526,8 +4549,8 @@ TEST_P(WritePreparedTransactionTest,
     ASSERT_OK(txn->Commit());
 
     // Step 7: The committed Put("e", "txn_value") should be visible.
-    // BUG: If the range tombstone was inserted with a bumped seqno >
-    // prepare_seq, it shadows this committed write.
+    // A range tombstone over "e" at a sequence number above prepare_seq
+    // would hide this committed write.
     std::string value;
     ASSERT_OK(db->Get(ReadOptions(), "e", &value));
     ASSERT_EQ(value, "txn_value");
