@@ -3,9 +3,11 @@
 #  This source code is licensed under both the GPLv2 (found in the COPYING file in the root directory)
 #  and the Apache 2.0 License (found in the LICENSE.Apache file in the root directory).
 
+import contextlib
 import importlib.util
 import io
 import os
+import random as random_module
 import shutil
 import struct
 import sys
@@ -125,6 +127,8 @@ class DBCrashTestTest(unittest.TestCase):
             "test_multiops_txn": False,
             "test_tiered_storage": False,
             "test_full_external_table": False,
+            "test_blob_indirection": False,
+            "test_blob_indirection_toggle": False,
             "print_stderr_separately": False,
         }
         args.update(overrides)
@@ -1387,6 +1391,753 @@ class DBCrashTestTest(unittest.TestCase):
                     )
                 _, finalized = db_crashtest.gen_cmd(self.build_params(params), [])
                 self.assertEqual(expected_value, finalized[preserved_flag])
+
+    def test_blob_indirection_flags_keep_db_stress_operation_mix_valid(self):
+        # Generates the db_stress command of each crash_test.mk flavor that
+        # --test_blob_indirection and --test_blob_indirection_toggle accept,
+        # and checks that the blob indirection profile is in effect after
+        # finalize_and_sanitize(), and that the command passes the operation
+        # mix rule that db_stress checks at startup: the seven percentages add
+        # up to 100 (db_stress_tool.cc). main() rejects the other flavors
+        # (test_blob_indirection_flags_reject_incompatible_flavors).
+        percent_flags = (
+            "readpercent",
+            "prefixpercent",
+            "writepercent",
+            "delpercent",
+            "delrangepercent",
+            "iterpercent",
+            "customopspercent",
+        )
+        flavors = (
+            {},
+            {"txn": True},
+            {"optimistic_txn": True},
+            {"enable_ts": True},
+            {"simple": True},
+            {"simple": True, "txn": True},
+            {"cf_consistency": True},
+        )
+        # Several seeds, because flavor options that would turn blob files off
+        # (commit_bypass_memtable_one_in for txn, persist_user_defined_timestamps
+        # for timestamps) are drawn at random.
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            for test_type in ("blackbox", "whitebox"):
+                for flavor, seed in (
+                    (flavor, seed) for flavor in flavors for seed in range(20)
+                ):
+                    with self.subTest(
+                        flag=flag, test_type=test_type, flavor=flavor, seed=seed
+                    ):
+                        db_crashtest = self.load_db_crashtest()
+                        db_crashtest.random.seed(seed)
+                        args = self.build_mode_args(
+                            test_type=test_type, **dict(flavor, **{flag: True})
+                        )
+                        params = db_crashtest.gen_cmd_params(args)
+                        _, finalized = db_crashtest.gen_cmd(
+                            self.build_params(params), []
+                        )
+
+                        def value(key):
+                            v = finalized.get(key, 0)
+                            return int(v() if callable(v) else v)
+
+                        self.assertEqual(100, sum(value(k) for k in percent_flags))
+                        # The profile is in effect after finalize_and_sanitize():
+                        # its write-heavy mix, blob files and its option flag,
+                        # and no secondary instance (BlobDB does not support
+                        # one).
+                        self.assertEqual(55, value("writepercent"))
+                        option_flag = (
+                            "enable_blob_indirection"
+                            if flag == "test_blob_indirection"
+                            else "allow_setting_blob_indirection_dynamically"
+                        )
+                        self.assertEqual(1, value("enable_blob_files"))
+                        self.assertEqual(1, value(option_flag))
+                        self.assertEqual(0, value("test_secondary"))
+                        # No offpeak window and no small periodic compaction
+                        # time, which together can make compaction loop.
+                        self.assertEqual("", finalized["daily_offpeak_time_utc"])
+                        self.assertIn(value("periodic_compaction_seconds"), (0, 1800))
+                        self.assertIn(value("compaction_ttl"), (0, 1800))
+                        self.assertEqual(0, value("test_batches_snapshots"))
+                        # No read fault rate of 1 in 32, which stops
+                        # compactions of the profiles' many small files, and
+                        # no metadata read fault rate of 1 in 32 (see
+                        # gen_cmd_params()).
+                        self.assertIn(value("read_fault_one_in"), (0, 1000))
+                        self.assertIn(
+                            value("metadata_read_fault_one_in"), (0, 1000)
+                        )
+                        # Statistics on, so that the end-of-run GC line
+                        # prints, and every file open, so that blob file
+                        # readers stay in the table cache.
+                        self.assertEqual(1, value("statistics"))
+                        self.assertEqual(-1, value("open_files"))
+
+    def test_random_blob_override_leaves_out_blob_indirection_profiles(self):
+        # Without --test_blob_indirection or --test_blob_indirection_toggle,
+        # the 10% blob override never picks a blob indirection profile, in any
+        # flavor. pick_blob_override() replaces random.choice(): for the
+        # 1-in-10 choice ([0] * 9 + [1]) it returns 1, so the override always
+        # happens; it records every list of profiles (dicts) it is given. The
+        # flavors are the ones that get the blob override.
+        flavors = (
+            {},
+            {"txn": True},
+            {"optimistic_txn": True},
+            {"enable_ts": True},
+            {"test_multiops_txn": True, "txn": True},
+        )
+        for flavor in flavors:
+            with self.subTest(flavor=flavor):
+                db_crashtest = self.load_db_crashtest()
+                profile_lists = []
+
+                def pick_blob_override(values):
+                    if values == [0] * 9 + [1]:
+                        return 1
+                    if isinstance(values[0], dict):
+                        profile_lists.append(values)
+                    return values[0]
+
+                args = self.build_mode_args(test_type="blackbox", **flavor)
+                with mock.patch.object(
+                    db_crashtest.random, "choice", side_effect=pick_blob_override
+                ):
+                    db_crashtest.gen_cmd_params(args)
+                self.assertTrue(profile_lists)
+                for profiles in profile_lists:
+                    for profile in profiles:
+                        self.assertIsNot(profile, db_crashtest.blob_indirection_params)
+                        self.assertIsNot(
+                            profile, db_crashtest.blob_indirection_toggle_params
+                        )
+
+    def run_whitebox_commands(self, db_crashtest, args, count, after_command=None):
+        # Runs whitebox_crash_main() with a fake execute_cmd() that records
+        # each db_stress command and stops the loop after `count` commands.
+        # `after_command(index)` runs after each recorded command. Returns the
+        # commands.
+        self.register_expected_values_dir_cleanup(db_crashtest)
+        self.register_diagnostics_dir_cleanup(db_crashtest)
+        commands = []
+
+        class StopLoop(Exception):
+            pass
+
+        def fake_execute_cmd(
+            cmd, timeout=None, timeout_pstack=False, expected_to_timeout=True
+        ):
+            commands.append(cmd)
+            if len(commands) == count:
+                raise StopLoop()
+            if after_command is not None:
+                after_command(len(commands) - 1)
+            return (False, 0, "", "", 123)
+
+        db_crashtest.execute_cmd = fake_execute_cmd
+        db_crashtest.print_fault_injection_log = lambda pid: None
+        # The whitebox loop waits 1 s between commands; skip that wait.
+        with redirect_stdout(io.StringIO()), mock.patch.object(
+            db_crashtest.time, "sleep", lambda seconds: None
+        ):
+            with self.assertRaises(StopLoop):
+                db_crashtest.whitebox_crash_main(args, [])
+        return commands
+
+    def flag_value(self, cmd, name):
+        values = [arg.split("=", 1)[1] for arg in cmd if arg.startswith(f"--{name}=")]
+        self.assertEqual(1, len(values))
+        return values[0]
+
+    def test_blob_indirection_kill_mode_3_uses_a_tenth_of_ops_per_thread(self):
+        # Kill mode 3 keeps only the GC and route retirement kill points, so an
+        # iteration without GC is never killed. It must end on its own within
+        # the run's time, so it uses a tenth of ops_per_thread. The fourth
+        # command is kill mode 3. Kill modes 0-2 are checked in
+        # test_blob_indirection_kill_modes_use_smaller_ops_per_thread.
+        db_crashtest = self.load_db_crashtest()
+        # The command line sets an offpeak window, a small periodic compaction
+        # time and a small TTL, so that mode 3's overrides show in its command
+        # (with a flag alone, the offpeak window is already empty and the
+        # other two can already be 0).
+        args = self.build_mode_args(
+            test_type="whitebox",
+            test_blob_indirection=True,
+            duration=3600,
+            daily_offpeak_time_utc="00:00-23:59",
+            periodic_compaction_seconds=1,
+            compaction_ttl=2,
+        )
+        commands = self.run_whitebox_commands(db_crashtest, args, count=4)
+        ops = db_crashtest.whitebox_default_params["ops_per_thread"]
+        self.assertIn(
+            "SyncManifest", self.flag_value(commands[3], "kill_exclude_prefixes")
+        )
+        # Mode 3 retires routes at once (batch size 1), so that the route
+        # retirement kill point runs often.
+        self.assertEqual(
+            "1",
+            self.flag_value(
+                commands[3], "blob_indirection_route_retirement_batch_size"
+            ),
+        )
+        self.assertEqual(ops // 10, int(self.flag_value(commands[3], "ops_per_thread")))
+        # Mode 3 has no file write kill point to end a compaction loop, so it
+        # turns off the options that can cause one, even when the command line
+        # sets them (mode 0 keeps them). A run that turns blob indirection on
+        # without a flag needs this.
+        self.assertEqual(
+            "00:00-23:59", self.flag_value(commands[0], "daily_offpeak_time_utc")
+        )
+        self.assertEqual("2", self.flag_value(commands[0], "compaction_ttl"))
+        self.assertEqual("", self.flag_value(commands[3], "daily_offpeak_time_utc"))
+        self.assertEqual(
+            "0", self.flag_value(commands[3], "periodic_compaction_seconds")
+        )
+        self.assertEqual("0", self.flag_value(commands[3], "compaction_ttl"))
+
+    def test_blob_indirection_flags_avoid_compaction_loops_in_every_iteration(
+        self,
+    ):
+        # With a blob indirection flag, every whitebox iteration uses no
+        # offpeak window, a periodic_compaction_seconds and a compaction_ttl
+        # of 0 or 1800, a read_fault_one_in and a metadata_read_fault_one_in of
+        # 0 or 1000, and the non-batched test. Eight commands cover kill modes
+        # 0-3 twice.
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            with self.subTest(flag=flag):
+                db_crashtest = self.load_db_crashtest()
+                args = self.build_mode_args(
+                    test_type="whitebox", duration=3600, **{flag: True}
+                )
+                commands = self.run_whitebox_commands(db_crashtest, args, count=8)
+                for index, cmd in enumerate(commands):
+                    with self.subTest(command=index):
+                        self.assertEqual(
+                            "", self.flag_value(cmd, "daily_offpeak_time_utc")
+                        )
+                        self.assertIn(
+                            self.flag_value(cmd, "periodic_compaction_seconds"),
+                            ("0", "1800"),
+                        )
+                        self.assertIn(
+                            self.flag_value(cmd, "compaction_ttl"), ("0", "1800")
+                        )
+                        self.assertEqual(
+                            "0", self.flag_value(cmd, "test_batches_snapshots")
+                        )
+                        self.assertIn(
+                            self.flag_value(cmd, "read_fault_one_in"), ("0", "1000")
+                        )
+                        self.assertIn(
+                            self.flag_value(cmd, "metadata_read_fault_one_in"),
+                            ("0", "1000"),
+                        )
+                        self.assertEqual("1", self.flag_value(cmd, "statistics"))
+                        self.assertEqual("-1", self.flag_value(cmd, "open_files"))
+        # A value given on the command line wins over these defaults.
+        with self.subTest(explicit_values=True):
+            db_crashtest = self.load_db_crashtest()
+            args = self.build_mode_args(
+                test_type="whitebox",
+                test_blob_indirection=True,
+                test_batches_snapshots=1,
+                compaction_ttl=2,
+                read_fault_one_in=32,
+                metadata_read_fault_one_in=32,
+            )
+            params = db_crashtest.gen_cmd_params(args)
+            self.assertEqual(1, params["test_batches_snapshots"])
+            self.assertEqual(2, params["compaction_ttl"])
+            self.assertEqual(32, params["read_fault_one_in"])
+            self.assertEqual(32, params["metadata_read_fault_one_in"])
+
+    def run_whitebox_to_end(self, db_crashtest, args, stdout_text, runs=1):
+        # Runs whitebox_crash_main() to its normal end after `runs` db_stress
+        # commands: the fake execute_cmd() returns `stdout_text` as each
+        # command's output, and the last command moves a fake clock past the
+        # duration. Returns what the script printed.
+        self.register_expected_values_dir_cleanup(db_crashtest)
+        self.register_diagnostics_dir_cleanup(db_crashtest)
+        assert runs >= 1
+        clock = [db_crashtest.time.time()]
+        calls = [0]
+
+        def fake_execute_cmd(
+            cmd, timeout=None, timeout_pstack=False, expected_to_timeout=True
+        ):
+            calls[0] += 1
+            if calls[0] == runs:
+                clock[0] += 2 * args.duration
+            return (False, 0, stdout_text, "", 123)
+
+        db_crashtest.execute_cmd = fake_execute_cmd
+        db_crashtest.print_fault_injection_log = lambda pid: None
+        output = io.StringIO()
+        with redirect_stdout(output), mock.patch.object(
+            db_crashtest.time, "sleep", lambda seconds: None
+        ), mock.patch.object(
+            db_crashtest.time, "time", side_effect=lambda: clock[0]
+        ), mock.patch.object(
+            db_crashtest, "cleanup_after_success", lambda db_arg, num_dbs=1: None
+        ):
+            db_crashtest.whitebox_crash_main(args, [])
+        return output.getvalue()
+
+    def test_blob_indirection_whitebox_warns_without_indirect_blob_gc(self):
+        # With a blob indirection flag, a whitebox run of at least
+        # BLOB_INDIRECTION_MIN_RUNS_FOR_GC_WARNING (10) db_stress runs in which
+        # no run shows that indirect blob GC ran ends with a warning, because
+        # GC may have stopped running. A start line with at least one
+        # relocation file, or an end-of-run line with at least one collected
+        # input file, with or without a [db_N] label, means no warning.
+        # Without a flag there is no warning. Each case below has 10 runs; the
+        # case with fewer runs is in
+        # test_blob_indirection_whitebox_info_line_after_few_runs.
+        warning = "WARNING: no db_stress run in this whitebox run showed"
+        no_files = (
+            "Blob indirection state: 0 relocation files, 0 lost relocation "
+            "files, 0 routes\n"
+        )
+        some_files = (
+            "[db_1] Blob indirection state: 3 relocation files, 0 lost "
+            "relocation files, 12 routes\n"
+        )
+        no_gc = (
+            "Blob indirection GC: 0 input files collected, 0 relocation files "
+            "written, 0 routes retired\n"
+        )
+        some_gc = (
+            "[db_0] Blob indirection GC: 470 input files collected, 0 "
+            "relocation files written, 0 routes retired\n"
+        )
+        for flag, stdout_text, expect_warning in (
+            ({"test_blob_indirection": True}, no_files + no_gc, True),
+            ({"test_blob_indirection_toggle": True}, "", True),
+            ({"test_blob_indirection": True}, no_files + some_files, False),
+            ({"test_blob_indirection_toggle": True}, some_files, False),
+            ({"test_blob_indirection": True}, no_files + some_gc, False),
+            ({}, "", False),
+        ):
+            with self.subTest(flag=flag, stdout_text=stdout_text):
+                db_crashtest = self.load_db_crashtest()
+                args = self.build_mode_args(test_type="whitebox", duration=3600, **flag)
+                output = self.run_whitebox_to_end(
+                    db_crashtest, args, stdout_text, runs=10
+                )
+                self.assertEqual(expect_warning, warning in output)
+                self.assertNotIn("INFO: no db_stress run", output)
+
+    def test_blob_indirection_whitebox_info_line_after_few_runs(self):
+        # With fewer than BLOB_INDIRECTION_MIN_RUNS_FOR_GC_WARNING (10)
+        # db_stress runs and no GC shown, the run prints an info line with
+        # the number of runs instead of the warning, because GC needs garbage
+        # from the first runs. With 10 runs it warns.
+        for runs, expect_warning in ((1, False), (9, False), (10, True)):
+            with self.subTest(runs=runs):
+                db_crashtest = self.load_db_crashtest()
+                self.assertEqual(
+                    10, db_crashtest.BLOB_INDIRECTION_MIN_RUNS_FOR_GC_WARNING
+                )
+                args = self.build_mode_args(
+                    test_type="whitebox", duration=3600, test_blob_indirection=True
+                )
+                output = self.run_whitebox_to_end(db_crashtest, args, "", runs=runs)
+                self.assertEqual(
+                    expect_warning,
+                    "WARNING: no db_stress run in this whitebox run showed" in output,
+                )
+                self.assertEqual(
+                    not expect_warning,
+                    "(this run had {})".format(runs) in output,
+                )
+
+    def test_blob_indirection_kill_modes_use_smaller_ops_per_thread(self):
+        # Kill modes 0-2 use 100 times ops_per_thread, so they almost always
+        # end at a kill point. With a blob indirection flag they use
+        # ops_per_thread divided by BLOB_INDIRECTION_KILL_MODE_OPS_DIVISOR (5),
+        # so that an iteration that reaches no kill point still ends. The
+        # first three commands are kill modes 0, 1 and 2.
+        for flag, flag_set in (
+            ({}, False),
+            ({"test_blob_indirection": True}, True),
+            ({"test_blob_indirection_toggle": True}, True),
+        ):
+            with self.subTest(flag=flag):
+                db_crashtest = self.load_db_crashtest()
+                self.assertEqual(5, db_crashtest.BLOB_INDIRECTION_KILL_MODE_OPS_DIVISOR)
+                ops = db_crashtest.whitebox_default_params["ops_per_thread"]
+                expected = ops // 5 if flag_set else 100 * ops
+                args = self.build_mode_args(test_type="whitebox", duration=3600, **flag)
+                commands = self.run_whitebox_commands(db_crashtest, args, count=3)
+                for index, cmd in enumerate(commands):
+                    with self.subTest(command=index):
+                        self.assertIsNotNone(self.flag_value(cmd, "kill_random_test"))
+                        self.assertEqual(
+                            expected, int(self.flag_value(cmd, "ops_per_thread"))
+                        )
+
+    def test_blob_indirection_rule_turns_option_off_in_finalize(self):
+        # finalize_and_sanitize() applies the blob indirection rules that
+        # db_stress checks: blob files on, no blob direct write, no stacked
+        # BlobDB, no FIFO compaction (compaction_style 2), and no full external
+        # table format. If one of them is broken, it sets both
+        # enable_blob_indirection and allow_setting_blob_indirection_dynamically
+        # to 0. The test runs each case for both --test_blob_indirection and
+        # --test_blob_indirection_toggle. Without the FIFO case, a whitebox run
+        # with a flag would fail when it reaches check mode 2 (FIFO), because
+        # db_stress rejects blob indirection with FIFO compaction. The last case
+        # keeps the option on, so the test also fails if the rule always turns
+        # the option off.
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            for override, expect_on in (
+                ({"compaction_style": 2}, False),
+                ({"enable_blob_files": 0}, False),
+                ({"enable_blob_direct_write": 1}, False),
+                ({"use_blob_db": 1}, False),
+                ({"use_full_external_table": 1}, False),
+                ({"compaction_style": 1}, True),
+            ):
+                with self.subTest(flag=flag, override=override):
+                    db_crashtest = self.load_db_crashtest()
+                    db_crashtest.random.seed(1)
+                    args = self.build_mode_args(test_type="whitebox", **{flag: True})
+                    params = db_crashtest.gen_cmd_params(args)
+                    # In-place updates are drawn at random, and
+                    # finalize_and_sanitize() rejects them with blob direct
+                    # write, so the test turns them off.
+                    _, finalized = db_crashtest.gen_cmd(
+                        self.build_params(
+                            params, dict(override, inplace_update_support=0)
+                        ),
+                        [],
+                    )
+                    option_flag = (
+                        "enable_blob_indirection"
+                        if flag == "test_blob_indirection"
+                        else "allow_setting_blob_indirection_dynamically"
+                    )
+                    self.assertEqual(1 if expect_on else 0, finalized[option_flag])
+                    if not expect_on:
+                        self.assertEqual(0, finalized["enable_blob_indirection"])
+                        self.assertEqual(
+                            0,
+                            finalized["allow_setting_blob_indirection_dynamically"],
+                        )
+
+    def test_blob_indirection_kill_mode_3_needs_finalized_blob_indirection(self):
+        # Kill mode 3 is decided on the finalized parameters. Here blob files
+        # are on for the first three commands and off for the fourth (the
+        # switch happens after the third command ran), so
+        # finalize_and_sanitize() turns blob indirection off for the fourth
+        # command. That command must use kill mode 0 instead of kill mode 3,
+        # which would never kill without blob indirection.
+        db_crashtest = self.load_db_crashtest()
+        blob_files_on = [True]
+
+        def enable_blob_files():
+            return 1 if blob_files_on[0] else 0
+
+        def turn_blob_files_off_after_third_command(index):
+            if index == 2:
+                blob_files_on[0] = False
+
+        args = self.build_mode_args(
+            test_type="whitebox",
+            test_blob_indirection=True,
+            duration=3600,
+            enable_blob_files=enable_blob_files,
+        )
+        commands = self.run_whitebox_commands(
+            db_crashtest,
+            args,
+            count=4,
+            after_command=turn_blob_files_off_after_third_command,
+        )
+        self.assertEqual("1", self.flag_value(commands[2], "enable_blob_indirection"))
+        self.assertEqual("0", self.flag_value(commands[3], "enable_blob_indirection"))
+        self.assertEqual(
+            self.flag_value(commands[0], "ops_per_thread"),
+            self.flag_value(commands[3], "ops_per_thread"),
+        )
+        self.assertEqual(
+            self.flag_value(commands[0], "kill_random_test"),
+            self.flag_value(commands[3], "kill_random_test"),
+        )
+        self.assertFalse(
+            any(arg.startswith("--kill_exclude_prefixes=") for arg in commands[3])
+        )
+
+    def test_blob_indirection_flags_shorten_whitebox_check_modes(self):
+        # With a blob indirection flag, the whitebox iterations that are not
+        # killed (check modes 1-3) run a tenth of their usual ops_per_thread.
+        # After the first command the fake clock moves past half of the
+        # duration, so the second command is check mode 1 (universal
+        # compaction), which normally uses the plain ops_per_thread.
+        for flag, divisor in (
+            ({}, 1),
+            ({"test_blob_indirection": True}, 10),
+            ({"test_blob_indirection_toggle": True}, 10),
+        ):
+            with self.subTest(flag=flag):
+                db_crashtest = self.load_db_crashtest()
+                clock = [db_crashtest.time.time()]
+
+                def advance_clock(index, clock=clock):
+                    if index == 0:
+                        clock[0] += 1801
+
+                args = self.build_mode_args(test_type="whitebox", duration=3600, **flag)
+                with mock.patch.object(
+                    db_crashtest.time, "time", side_effect=lambda: clock[0]
+                ):
+                    commands = self.run_whitebox_commands(
+                        db_crashtest, args, count=2, after_command=advance_clock
+                    )
+                ops = db_crashtest.whitebox_default_params["ops_per_thread"]
+                self.assertEqual(
+                    "1", self.flag_value(commands[1], "compaction_style")
+                )
+                self.assertEqual(
+                    ops // divisor,
+                    int(self.flag_value(commands[1], "ops_per_thread")),
+                )
+
+    def test_blob_indirection_params_do_not_depend_on_wall_clock_time(self):
+        # A per-iteration seed must reproduce the parameters of an iteration,
+        # so the blob indirection profile must not depend on how long the run
+        # has been going. The second call runs one hour later.
+        db_crashtest = self.load_db_crashtest()
+        args = self.build_mode_args(test_type="blackbox", test_blob_indirection=True)
+        start = db_crashtest.time.time()
+        results = []
+        for offset in (0, 3600):
+            db_crashtest.random.seed(1234)
+            with mock.patch.object(
+                db_crashtest.time, "time", return_value=start + offset
+            ):
+                params = db_crashtest.gen_cmd_params(args)
+                results.append(
+                    {k: (v() if callable(v) else v) for k, v in sorted(params.items())}
+                )
+        self.assertEqual(results[0], results[1])
+
+    def test_blob_indirection_profiles_draw_no_random_number_at_load(self):
+        # Loading db_crashtest.py draws random numbers for some module-level
+        # parameters. The blob indirection profiles must draw none, so that
+        # every crash test without a flag gets the same module-level draws,
+        # and so the same parameters for a given --initial_random_seed_override,
+        # as without the profiles. The test records the source line of each
+        # call to the random module that db_crashtest.py makes while it loads.
+        with open(_DB_CRASHTEST_PATH) as f:
+            lines = f.read().split("\n")
+        # 1-based line numbers of the two profiles: from the start of
+        # blob_indirection_params to the line before the next profile.
+        first = lines.index("blob_indirection_params = {") + 1
+        last = lines.index("blob_direct_write_params = {")
+        self.assertLess(first, last)
+        called_from = []
+
+        def recorder(original):
+            def wrapper(*args, **kwargs):
+                frame = sys._getframe(1)
+                if frame.f_code.co_filename == _DB_CRASHTEST_PATH:
+                    called_from.append(frame.f_lineno)
+                return original(*args, **kwargs)
+
+            return wrapper
+
+        names = ("choice", "choices", "randint", "random", "randrange", "uniform")
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                stack.enter_context(
+                    mock.patch.object(
+                        random_module, name, recorder(getattr(random_module, name))
+                    )
+                )
+            self.load_db_crashtest()
+        # Other module-level parameters do draw at load, so the recorder works.
+        self.assertTrue(called_from)
+        self.assertEqual([], [line for line in called_from if first <= line <= last])
+
+    def test_blob_indirection_profiles_keep_random_state_of_main(self):
+        # main() calls the parameter lambdas to pick argument types. It calls
+        # the blob indirection profiles' lambdas with the random state saved
+        # and restored, so a crash test without a flag starts with the same
+        # random state as without the profiles. The fake blackbox_crash_main()
+        # records the random state when main() starts the crash test. The
+        # second load empties the two profiles, as if they did not exist.
+        states = []
+        for empty_profiles in (False, True):
+            db_crashtest = self.load_db_crashtest(
+                ["blackbox", "--initial_random_seed_override=12345"]
+            )
+            self.register_expected_values_dir_cleanup(db_crashtest)
+            self.register_diagnostics_dir_cleanup(db_crashtest)
+            if empty_profiles:
+                db_crashtest.blob_indirection_params = {}
+                db_crashtest.blob_indirection_toggle_params = {}
+
+            def record_state(args, unknown_args, db_crashtest=db_crashtest):
+                states.append(db_crashtest.random.getstate())
+
+            db_crashtest.blackbox_crash_main = record_state
+            with redirect_stdout(io.StringIO()):
+                db_crashtest.main()
+        self.assertEqual(2, len(states))
+        self.assertEqual(states[0], states[1])
+
+    def test_blob_indirection_profile_keys_accept_command_line_values(self):
+        # main() registers the keys that only the blob indirection profiles
+        # have as command line options, with their types. A value given on the
+        # command line then replaces the profile's value.
+        db_crashtest = self.load_db_crashtest(
+            [
+                "blackbox",
+                "--test_blob_indirection",
+                "--blob_indirection_route_retirement_batch_size=8",
+                "--indirect_blob_gc_garbage_ratio=0.5",
+            ]
+        )
+        self.register_expected_values_dir_cleanup(db_crashtest)
+        self.register_diagnostics_dir_cleanup(db_crashtest)
+        results = []
+
+        def record_params(args, unknown_args):
+            results.append((args, unknown_args, db_crashtest.gen_cmd_params(args)))
+
+        db_crashtest.blackbox_crash_main = record_params
+        with redirect_stdout(io.StringIO()):
+            db_crashtest.main()
+        self.assertEqual(1, len(results))
+        args, unknown_args, params = results[0]
+        self.assertEqual([], unknown_args)
+        self.assertEqual(8, args.blob_indirection_route_retirement_batch_size)
+        self.assertEqual(8, params["blob_indirection_route_retirement_batch_size"])
+        self.assertEqual(0.5, params["indirect_blob_gc_garbage_ratio"])
+
+    def test_blob_indirection_flags_pick_max_key_once_per_run(self):
+        # With either flag, gen_cmd_params() picks max_key from 10000 and
+        # 100000 as a plain value, so that it stays the same across restarts.
+        # A value given on the command line is kept. Without a flag, max_key
+        # comes from the regular crash test parameters.
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            with self.subTest(flag=flag):
+                db_crashtest = self.load_db_crashtest()
+                seen = set()
+                for seed in range(40):
+                    db_crashtest.random.seed(seed)
+                    args = self.build_mode_args(test_type="whitebox", **{flag: True})
+                    value = db_crashtest.gen_cmd_params(args)["max_key"]
+                    self.assertFalse(callable(value))
+                    seen.add(value)
+                self.assertEqual({10000, 100000}, seen)
+                args = self.build_mode_args(
+                    test_type="whitebox", max_key=2500000, **{flag: True}
+                )
+                self.assertEqual(2500000, db_crashtest.gen_cmd_params(args)["max_key"])
+        with self.subTest(flag=None):
+            db_crashtest = self.load_db_crashtest()
+            args = self.build_mode_args(test_type="whitebox")
+            self.assertEqual(
+                db_crashtest.default_params["max_key"],
+                db_crashtest.gen_cmd_params(args)["max_key"],
+            )
+
+    def test_blob_indirection_profiles_pick_route_retirement_batch_sizes(self):
+        # Both profiles pick the route retirement batch size from 1 (routes
+        # are removed at once), 8 (the half-batch rule fires on small
+        # selections) and 64 (the RocksDB batch size).
+        db_crashtest = self.load_db_crashtest()
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            args = self.build_mode_args(test_type="blackbox", **{flag: True})
+            seen = set()
+            for seed in range(100):
+                db_crashtest.random.seed(seed)
+                params = db_crashtest.gen_cmd_params(args)
+                value = params["blob_indirection_route_retirement_batch_size"]
+                seen.add(value() if callable(value) else value)
+            self.assertEqual({1, 8, 64}, seen, flag)
+
+    def test_blob_indirection_profiles_set_read_coalesce_bytes(self):
+        # Both blob indirection profiles pick the indirect blob GC read gap
+        # from the listed sizes: 0, the 1 MB read limit, and sizes between.
+        db_crashtest = self.load_db_crashtest()
+        allowed = {0, 4096, 16384, 65536, 1048576}
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            args = self.build_mode_args(test_type="blackbox", **{flag: True})
+            seen = set()
+            for seed in range(200):
+                db_crashtest.random.seed(seed)
+                params = db_crashtest.gen_cmd_params(args)
+                self.assertIn(
+                    "indirect_blob_gc_read_coalesce_bytes", params, flag
+                )
+                value = params["indirect_blob_gc_read_coalesce_bytes"]
+                seen.add(value() if callable(value) else value)
+            self.assertEqual(seen, allowed, flag)
+
+    def test_blob_indirection_flags_reject_incompatible_flavors(self):
+        for flavor in (
+            "--test_multiops_txn",
+            "--test_tiered_storage",
+            "--test_best_efforts_recovery",
+            "--test_full_external_table",
+            "--cf_lifecycle",
+        ):
+            for flag in ("--test_blob_indirection", "--test_blob_indirection_toggle"):
+                with self.subTest(flavor=flavor, flag=flag):
+                    db_crashtest = self.load_db_crashtest(["blackbox", flavor, flag])
+
+                    # Without the check, main() would go on to start a real
+                    # crash test. Fail fast instead.
+                    def must_not_run(*args, **kwargs):
+                        raise AssertionError("main() did not reject the flags")
+
+                    db_crashtest.blackbox_crash_main = must_not_run
+                    db_crashtest.whitebox_crash_main = must_not_run
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        with self.assertRaisesRegex(SystemExit, "2"):
+                            db_crashtest.main()
+
+    def test_both_blob_indirection_flags_are_rejected(self):
+        db_crashtest = self.load_db_crashtest(
+            ["blackbox", "--test_blob_indirection", "--test_blob_indirection_toggle"]
+        )
+
+        def must_not_run(*args, **kwargs):
+            raise AssertionError("main() did not reject the flags")
+
+        db_crashtest.blackbox_crash_main = must_not_run
+        db_crashtest.whitebox_crash_main = must_not_run
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "2"):
+                db_crashtest.main()
+
+    def test_blob_indirection_flags_skip_random_blob_override(self):
+        # With a blob indirection flag, the 10% blob override is not drawn, so
+        # no key of another blob profile stays in the command. The fake
+        # random.choice() records every list of profiles (dicts) it is given.
+        for flag in ("test_blob_indirection", "test_blob_indirection_toggle"):
+            with self.subTest(flag=flag):
+                db_crashtest = self.load_db_crashtest()
+                profile_lists = []
+
+                def pick(values):
+                    if values == [0] * 9 + [1]:
+                        return 1
+                    if isinstance(values[0], dict):
+                        profile_lists.append(values)
+                    return values[0]
+
+                args = self.build_mode_args(test_type="blackbox", **{flag: True})
+                with mock.patch.object(db_crashtest.random, "choice", side_effect=pick):
+                    db_crashtest.gen_cmd_params(args)
+                self.assertEqual([], profile_lists)
 
     def test_finalize_rejects_inplace_update_support_with_profile_conflict(self):
         db_crashtest = self.load_db_crashtest()
