@@ -1,0 +1,1 @@
+Fixed a bug, introduced in 10.1.0, where a multi-column-family `MultiGet()` or `MultiGetEntity()`, or `NewIterators()`, without a snapshot could have returned NotFound for a live key, an overwritten value, or a deleted value when writes and flushes ran at the same time as the read.
