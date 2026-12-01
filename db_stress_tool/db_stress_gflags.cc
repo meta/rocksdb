@@ -326,6 +326,10 @@ DEFINE_int32(block_size,
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().block_size),
              "Number of bytes in a block.");
 
+DEFINE_uint64(metadata_block_size,
+              ROCKSDB_NAMESPACE::BlockBasedTableOptions().metadata_block_size,
+              "Block size for partitioned metadata (index and filter blocks).");
+
 DEFINE_int32(format_version,
              static_cast<int32_t>(
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().format_version),

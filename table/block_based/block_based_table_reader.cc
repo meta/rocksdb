@@ -2020,6 +2020,11 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         rep_->file->file_name());
   }
 
+  if (!custom_reader_installed &&
+      rep_->index_type == BlockBasedTableOptions::kTwoLevelIndexSearch) {
+    rep_->partition_index_reader =
+        static_cast_with_check<PartitionIndexReader>(index_reader.get());
+  }
   rep_->index_reader = std::move(index_reader);
 
   // The partitions of partitioned index are always stored in cache. They
