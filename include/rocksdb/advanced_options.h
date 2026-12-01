@@ -1434,11 +1434,16 @@ struct AdvancedColumnFamilyOptions {
   //
   // During forward or reverse iteration, when this many or more strictly
   // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
-  // encountered with no live keys between them, a range tombstone
-  // [first_tombstone_key, next_live_key) is inserted into the current mutable
-  // memtable (only if memtable is not empty). This is a logically redundant
-  // entry that does not change any data, but optimizes future iterators by
-  // potentially skipping a large number of tombstone scans.
+  // encountered with no live keys between them, a range tombstone is inserted
+  // into the current mutable memtable. It starts at the first tombstone and
+  // ends at the next live key. If a forward scan stops before a live key (at
+  // the end of the data, at iterate_upper_bound or at the end of the prefix),
+  // the range ends at the last point tombstone of the run. The end is
+  // exclusive, so that point tombstone is not covered. A reverse scan that
+  // stops before a live key ends the range at the seek target. This is a
+  // logically redundant entry that does not change any data, but optimizes
+  // future iterators by potentially skipping a large number of tombstone
+  // scans.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
