@@ -27,6 +27,7 @@
 #include "file/filename.h"
 #include "file/sequence_file_reader.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
@@ -4198,6 +4199,74 @@ TEST_F(DBSecondaryTest, CatchUpRejectsManifestOfAnotherDb) {
     ASSERT_EQ(old_live_file_numbers, live_file_numbers());
     ASSERT_EQ(old_last_sequence, db_secondary_->GetLatestSequenceNumber());
   }
+}
+
+// A DB restored from an older copy keeps its DB ID, and the MANIFEST that it
+// writes at open has a lower last sequence number than the MANIFEST that the
+// secondary read. Catch-up switches to it and reads the restored data, and the
+// last sequence number of the secondary does not go down.
+TEST_F(DBSecondaryTest, CatchUpSwitchesToManifestWithLowerLastSequence) {
+  Options options;
+  options.env = env_;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("restored", "v1"));
+  ASSERT_OK(Flush());
+  const std::string copy_dir = dbname_ + "_older_copy";
+  ASSERT_OK(DestroyDir(env_, copy_dir));
+  {
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    ASSERT_OK(checkpoint->CreateCheckpoint(copy_dir));
+  }
+  ASSERT_OK(Put("lost1", "v2"));
+  ASSERT_OK(Put("lost2", "v3"));
+  ASSERT_OK(Flush());
+  std::string db_id;
+  ASSERT_OK(db_->GetDbIdentity(db_id));
+  const uint64_t old_manifest_number = dbfull()->TEST_Current_Manifest_FileNo();
+
+  OpenSecondary(options);
+  VerifySecondaryValue("lost1", "v2");
+  const SequenceNumber old_last_sequence =
+      db_secondary_->GetLatestSequenceNumber();
+
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  std::vector<std::string> children;
+  ASSERT_OK(env_->GetChildren(copy_dir, &children));
+  for (const std::string& child : children) {
+    if (child != "." && child != "..") {
+      std::string from = copy_dir;
+      from.append("/").append(child);
+      std::string to = dbname_;
+      to.append("/").append(child);
+      ASSERT_OK(env_->RenameFile(from, to));
+    }
+  }
+  ASSERT_OK(env_->DeleteDir(copy_dir));
+  // Catch-up reads a new MANIFEST only when CURRENT names another file. The
+  // copy has the old MANIFEST under its number, and the restored DB numbers new
+  // files from the copy's next file number, which is higher. So the MANIFEST
+  // that it writes at open has a new number.
+  Reopen(options);
+  ASSERT_NE(old_manifest_number, dbfull()->TEST_Current_Manifest_FileNo());
+  std::string restored_db_id;
+  ASSERT_OK(db_->GetDbIdentity(restored_db_id));
+  ASSERT_EQ(db_id, restored_db_id);
+  ASSERT_LT(db_->GetLatestSequenceNumber(), old_last_sequence);
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("restored", "v1");
+  // The later keys were flushed before the secondary opened, so they were in
+  // files that the restored MANIFEST does not list.
+  std::string value;
+  ASSERT_EQ(Status::Code::kNotFound,
+            db_secondary_->Get(ReadOptions(), "lost1", &value).code());
+  ASSERT_EQ(old_last_sequence, db_secondary_->GetLatestSequenceNumber());
 }
 
 TEST_F(DBSecondaryTest, DISABLED_SwitchWAL) {

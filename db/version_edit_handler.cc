@@ -646,12 +646,14 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
                    edit.GetMinLogNumberToKeep()));
     }
     if (edit.HasLastSequence()) {
-      // `VersionEdit::last_sequence_`s are assumed to be non-decreasing. This
-      // is legacy behavior that cannot change without breaking downgrade
-      // compatibility.
+      // `VersionEdit::last_sequence_`s are assumed to be non-decreasing within
+      // one MANIFEST file. This is legacy behavior that cannot change without
+      // breaking downgrade compatibility.
       assert(!version_edit_params_.HasLastSequence() ||
+             last_sequence_from_previous_manifest_ ||
              version_edit_params_.GetLastSequence() <= edit.GetLastSequence());
       version_edit_params_.SetLastSequence(edit.GetLastSequence());
+      last_sequence_from_previous_manifest_ = false;
     }
     if (edit.HasLastCompactedManifestFileSize()) {
       version_set_->last_compacted_manifest_file_size_ =
@@ -1156,6 +1158,27 @@ Status ManifestTailer::ApplyVersionEdit(VersionEdit& edit,
         ", but this instance opened DB ID " + version_edit_params_.GetDbId() +
         ". The DB at this path was possibly created again. Reopen this "
         "instance.");
+  }
+  // A new MANIFEST can restate a lower last sequence number than the previous
+  // one: after a restore from an older copy, or when a new MANIFEST replaces
+  // one whose last write failed. After a restore, a secondary can keep
+  // returning writes that it replayed from a WAL and that the copy does not
+  // have, because catch-up does not lower log numbers and so keeps their
+  // memtables. Compare with the previous MANIFEST, not with this instance: a
+  // secondary that replays WALs is normally ahead of the last MANIFEST write.
+  if (last_sequence_from_previous_manifest_ && edit.HasLastSequence() &&
+      version_edit_params_.HasLastSequence() &&
+      edit.GetLastSequence() < version_edit_params_.GetLastSequence()) {
+    ROCKS_LOG_WARN(version_set_->db_options()->info_log,
+                   "MANIFEST #%" PRIu64
+                   " restates last sequence number %" PRIu64
+                   ", lower than %" PRIu64
+                   " in the previous MANIFEST. If the DB was restored from an "
+                   "older copy, writes that this instance replayed from a WAL "
+                   "and that the copy does not have can stay visible until "
+                   "this instance is reopened.",
+                   version_set_->manifest_file_number(), edit.GetLastSequence(),
+                   version_edit_params_.GetLastSequence());
   }
   Status s = VersionEditHandler::ApplyVersionEdit(edit, cfd);
   if (s.ok()) {
