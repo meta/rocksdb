@@ -1,0 +1,16 @@
+name: 'Setup jextract'
+description: 'Download and install jextract'
+inputs:
+  url:
+    description: 'Download URL for the jextract archive'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+    - name: Download and extract jextract
+      shell: bash
+      run: |
+        curl -fL "${{ inputs.url }}" -o jextract.tar.gz
+        tar -xzf jextract.tar.gz -C /usr/local
+        rm jextract.tar.gz
+        echo "/usr/local/jextract-25/bin" >> $GITHUB_PATH

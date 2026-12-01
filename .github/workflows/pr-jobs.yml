@@ -569,6 +569,9 @@ jobs:
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
+    - uses: "./.github/actions/setup-jextract"
+      with:
+        url: https://java.net
     - name: Test RocksDBJava
       run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=8 -j8 jtest
     - uses: "./.github/actions/teardown-ccache"
@@ -597,6 +600,9 @@ jobs:
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
+    - uses: "./.github/actions/setup-jextract"
+      with:
+        url: https://java.net
     - name: Build RocksDBJava Static Library
       run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=8 -j8 rocksdbjavastatic
     - uses: "./.github/actions/teardown-ccache"
@@ -624,6 +630,9 @@ jobs:
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
+    - uses: "./.github/actions/setup-jextract"
+      with:
+        url: https://java.net
     - name: Test RocksDBJava
       run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=16 -j16 jtest
     - uses: "./.github/actions/teardown-ccache"
@@ -649,6 +658,9 @@ jobs:
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
+    - uses: "./.github/actions/setup-jextract"
+      with:
+        url: https://java.net
     - name: Build RocksDBJava x86 and ARM Static Libraries
       run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=16 -j16 rocksdbjavastaticosx
     - uses: "./.github/actions/teardown-ccache"
@@ -674,6 +686,9 @@ jobs:
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
+    - uses: "./.github/actions/setup-jextract"
+      with:
+        url: https://java.net
     - name: Build RocksDBJava Universal Binary Static Library
       run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=16 -j16 rocksdbjavastaticosx_ub
     - uses: "./.github/actions/teardown-ccache"
@@ -699,6 +714,9 @@ jobs:
         echo "JAVA_HOME=${JAVA_HOME}"
         which java && java -version
         which javac && javac -version
+    - uses: "./.github/actions/setup-jextract"
+      with:
+        url: https://java.net
     - name: PMD RocksDBJava
       run: EXTRA_CXXFLAGS="-Wno-error -Wno-nonnull" make V=1 J=8 -j8 jpmd
     - uses: actions/upload-artifact@v4.0.0
