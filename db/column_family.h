@@ -531,13 +531,15 @@ class ColumnFamilyData {
   }
 
   // The number of the Version that installed the latest successful file
-  // ingestion, or 0. See DBImpl::SuperVersionMissesIngestion().
+  // ingestion or file drop (see DBImpl::ProtectRangeConversionAfterFileDrop()),
+  // or 0. See DBImpl::SuperVersionMissesIngestion().
   uint64_t GetLastIngestVersionNumber() const {
     return last_ingest_version_number_.LoadRelaxed();
   }
 
   // Called under the DB mutex by the ingestion, after LogAndApply() and before
-  // the ingested sequence numbers are published.
+  // the ingested sequence numbers are published. Also called by
+  // DBImpl::ProtectRangeConversionAfterFileDrop().
   void SetLastIngestVersionNumber(uint64_t version_number) {
     if (last_ingest_version_number_.LoadRelaxed() < version_number) {
       last_ingest_version_number_.StoreRelaxed(version_number);
@@ -760,7 +762,8 @@ class ColumnFamilyData {
   // without it. Readers load it after they load the last sequence number
   // (acquire), and the ingestion stores it before it publishes the sequence
   // number (release), so a reader that sees an ingested sequence number also
-  // sees this value.
+  // sees this value. A file drop publishes no sequence number, so it uses
+  // seq_cst fences instead (see DBImpl::ProtectRangeConversionAfterFileDrop()).
   RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
 
   // Thread's local copy of SuperVersion pointer

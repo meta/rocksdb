@@ -9953,6 +9953,510 @@ TEST_P(ReadPathRangeTombstoneTest, ReplaceRangeIngestionWithoutSequenceNumber) {
   }
 }
 
+// DeleteFilesInRanges() and FIFO compaction drop SST files without publishing
+// a sequence number. Readers from before the drop still see the dropped files,
+// at the same sequence number S as newer readers. In these tests an SST file
+// holds "b" and "x", and the memtable puts "0", deletes "a" and "c", and puts
+// "d". After the drop, a newer reader sees "a" and "c" as one run of deleted
+// keys. If it inserted a range tombstone over the run at S, an older reader
+// would see "x" but not "b", which is neither the view before the drop nor the
+// view after it. For FIFO, a newer SST file holds "zz" and stays.
+class FileDropReadPathRangeTombstoneTest : public ReadPathRangeTombstoneTest {
+ protected:
+  enum class Drop { kDeleteFilesInRanges, kFifo };
+
+  // Opens the DB and writes the data that is described above.
+  // `min_tombstones` is the value of min_tombstones_for_range_conversion, and
+  // 0 turns conversion off. `before_memtable_writes`, if set, runs after the
+  // SST files are written and before the memtable writes.
+  void OpenAndWrite(Drop drop, Options* options, int min_tombstones = 2,
+                    const std::function<void()>& before_memtable_writes = {}) {
+    *options = CurrentOptions();
+    options->min_tombstones_for_range_conversion = min_tombstones;
+    options->merge_operator = MergeOperators::CreateStringAppendOperator();
+    options->disable_auto_compactions = true;
+    options->statistics = CreateDBStatistics();
+    if (drop == Drop::kFifo) {
+      options->compaction_style = kCompactionStyleFIFO;
+      options->num_levels = 1;
+      options->max_open_files = -1;
+      // Large enough to keep both files until DropFiles() lowers it.
+      options->compaction_options_fifo.max_table_files_size = uint64_t{1} << 40;
+    }
+    DestroyAndReopen(*options);
+    attempted_insert_ranges_.clear();
+    ASSERT_OK(Put("b", "vb"));
+    ASSERT_OK(Put("x", "vx"));
+    ASSERT_OK(Flush());
+    if (drop == Drop::kFifo) {
+      ASSERT_OK(Put("zz", "vzz"));
+      ASSERT_OK(Flush());
+    } else {
+      // DeleteFilesInRanges() does not drop L0 files.
+      MoveFilesToLevel(1);
+    }
+    if (before_memtable_writes) {
+      before_memtable_writes();
+    }
+    ASSERT_OK(Put("0", "v0"));
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Put("d", "vd"));
+  }
+
+  // Drops the file that holds "b" and "x".
+  void DropFiles(Drop drop) {
+    if (drop == Drop::kFifo) {
+      LowerFifoLimitToDropOldestFile();
+      // CompactRange() would flush the memtable first.
+      ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+    } else {
+      RangeOpt range("b", "x");
+      ASSERT_OK(DeleteFilesInRanges(db_.get(), db_->DefaultColumnFamily(),
+                                    &range, 1, true /* include_end */));
+    }
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(drop == Drop::kFifo ? 1 : 0, files.size());
+  }
+
+  // FIFO compaction drops the oldest file until the total size is at most the
+  // limit. With the two files of OpenAndWrite(), a limit of the larger file
+  // size drops only the oldest file, which holds "b" and "x".
+  void LowerFifoLimitToDropOldestFile() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(2, files.size());
+    const uint64_t limit = std::max(files[0].size, files[1].size);
+    ASSERT_OK(db_->SetOptions(
+        {{"compaction_options_fifo",
+          "{max_table_files_size=" + std::to_string(limit) + ";}"}}));
+  }
+
+  // Reads all keys with `iter` in the direction of the test.
+  std::vector<std::string> ReadAll(Iterator* iter) {
+    std::vector<std::string> seen;
+    if (Forward()) {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+    } else {
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        seen.insert(seen.begin(), iter->key().ToString());
+      }
+    }
+    EXPECT_OK(iter->status());
+    return seen;
+  }
+
+  // Creates a new iterator, which converts the run "a", "c" if it can. Runs
+  // on its own thread, because a paused MultiGet() holds the thread-local
+  // SuperVersion slot of the test thread.
+  void ConvertOnOtherThread(Drop drop, const std::vector<std::string>& view) {
+    port::Thread converter([&]() {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      ASSERT_EQ(WithStayingFile(drop, view), ReadAll(iter.get()));
+    });
+    converter.join();
+  }
+
+  // Returns the keys of "b" and "x" that MultiGet() finds.
+  std::vector<std::string> MultiGetBX() {
+    const Slice keys[] = {"b", "x"};
+    PinnableSlice values[2];
+    Status statuses[2];
+    db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 2, keys, values,
+                  statuses);
+    std::vector<std::string> found;
+    for (int i = 0; i < 2; ++i) {
+      if (statuses[i].ok()) {
+        found.push_back(keys[i].ToString());
+      } else {
+        EXPECT_TRUE(statuses[i].IsNotFound());
+      }
+    }
+    return found;
+  }
+
+  // Adds "zz" to `keys` for FIFO, where the file that holds it stays.
+  static std::vector<std::string> WithStayingFile(
+      Drop drop, std::vector<std::string> keys) {
+    if (drop == Drop::kFifo) {
+      keys.push_back("zz");
+    }
+    return keys;
+  }
+
+  // A read that has its SuperVersion and its sequence number S before the drop
+  // keeps the whole old view. The drop raises the seqno barrier of the active
+  // memtable above S, so the conversion of a newer iterator waits for the next
+  // write. Two reads are checked:
+  // - An iterator created before the drop. It is not positioned before the
+  //   newer iterator runs: an iterator reads the range tombstones of the
+  //   active memtable when it is first positioned, so it would never see a
+  //   range tombstone inserted later, and the test would pass without the
+  //   barrier.
+  // - A MultiGet() that pauses after it has read S, while the drop and the
+  //   newer iterator run.
+  void TestOlderReadKeepsView(Drop drop) {
+    Options options;
+    OpenAndWrite(drop, &options);
+    const SequenceNumber seq = db_->GetLatestSequenceNumber();
+    std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+
+    // The MultiGet() runs first. In its pause, the drop and the newer
+    // iterator run. The iterator above was created before both.
+    bool paused = false;
+    const char* pause = "DBImpl::MultiCFSnapshot:AfterGetSeqNum1";
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread dropper([&]() { DropFiles(drop); });
+      dropper.join();
+      ASSERT_EQ(seq, db_->GetLatestSequenceNumber());
+      ConvertOnOtherThread(drop, {"0", "d"});
+    });
+    ASSERT_EQ(std::vector<std::string>({"b", "x"}), MultiGetBX());
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    ASSERT_TRUE(paused);
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+    ASSERT_EQ(WithStayingFile(drop, {"0", "b", "d", "x"}),
+              ReadAll(old_iter.get()));
+    old_iter.reset();
+
+    // After the next write, a new iterator reads at a sequence number that no
+    // reader from before the drop has, and its conversion goes in.
+    ASSERT_OK(Put("e", "ve"));
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      ASSERT_EQ(WithStayingFile(drop, {"0", "d", "e"}), ReadAll(iter.get()));
+    }
+    ASSERT_EQ(2, attempted_insert_ranges_.size());
+    ASSERT_EQ(1, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+    ASSERT_EQ("NOT_FOUND", Get("x"));
+  }
+
+  // A read references its SuperVersion before it reads the sequence number.
+  // Here the drop and a write run in between, so the read gets the
+  // SuperVersion from before the drop and the sequence number S + 1 of the
+  // write. A newer iterator then converts the run "a", "c" at S + 1, which
+  // the seqno barrier allows. The drop records its Version, so the read gets
+  // the current SuperVersion and sees the view after the drop. Without the
+  // record, it would see the range tombstone over "b" and still see "x".
+  void TestReadWithOlderSuperVersion(Drop drop) {
+    using Read = SingleCFRead;
+    for (Read read : {Read::kIterator, Read::kMultiGet, Read::kRefresh}) {
+      SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+      Options options;
+      OpenAndWrite(drop, &options);
+
+      std::unique_ptr<Iterator> refreshed;
+      if (read == Read::kRefresh) {
+        refreshed.reset(db_->NewIterator(ReadOptions()));
+        // SetOptions() installs a new SuperVersion, so Refresh() builds a new
+        // iterator tree. The option itself does not matter here.
+        ASSERT_OK(
+            db_->SetOptions({{"level0_file_num_compaction_trigger", "5"}}));
+      }
+
+      const char* pause = PauseAfterRefSV(read);
+      bool paused = false;
+      SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+        if (paused) {
+          return;
+        }
+        paused = true;
+        port::Thread dropper([&]() {
+          DropFiles(drop);
+          ASSERT_OK(Put("e", "ve"));
+        });
+        dropper.join();
+        ConvertOnOtherThread(drop, {"0", "d", "e"});
+      });
+
+      std::vector<std::string> seen;
+      if (read == Read::kMultiGet) {
+        seen = MultiGetBX();
+      } else {
+        std::unique_ptr<Iterator> iter;
+        if (read == Read::kIterator) {
+          iter.reset(db_->NewIterator(ReadOptions()));
+        } else {
+          ASSERT_OK(refreshed->Refresh());
+          iter = std::move(refreshed);
+        }
+        seen = ReadAll(iter.get());
+      }
+      SyncPoint::GetInstance()->ClearCallBack(pause);
+      ASSERT_TRUE(paused);
+      ASSERT_EQ(1, options.statistics->getTickerCount(
+                       READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+      // The read sees the view after the drop.
+      ASSERT_EQ(read == Read::kMultiGet
+                    ? std::vector<std::string>()
+                    : WithStayingFile(drop, {"0", "d", "e"}),
+                seen);
+    }
+  }
+
+  // LogAndApply() groups queued MANIFEST writes, and the first writer in the
+  // queue (the leader) applies the writes that it groups. Here the MANIFEST
+  // write of the drop waits behind the write of another job of the same column
+  // family: CompactFiles() for DeleteFilesInRanges(), and a flush for FIFO. The
+  // leader installs one Version that also drops the file with "b" and "x",
+  // installs a SuperVersion with it, and releases the DB mutex. The dropping
+  // thread continues only after it gets the mutex back. In that gap, a newer
+  // iterator scans the run "a", "c" at the same sequence number as the iterator
+  // created before the drop. The test checks that the leader already protected
+  // the drop: no range tombstone is inserted, and the old iterator still
+  // returns "b" and "x".
+  void TestDropBatchedBehindOtherWrite(Drop drop) {
+    // The leader pauses after it is first in the queue and before it groups
+    // the writers. In the pause, the callback below starts the drop on
+    // another thread and waits until the drop is queued behind the leader.
+    std::atomic<bool> armed{false};
+    std::thread::id leader_thread;
+    std::thread::id drop_thread;
+    std::promise<void> old_iter_created;
+    std::promise<void> drop_queued;
+    port::Thread dropper;
+    bool converted_in_gap = false;
+    int same_cf_batches = 0;
+    // Each callback runs under the DB mutex, which orders the accesses to the
+    // variables above.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+          if (!armed.load() || leader_thread != std::thread::id()) {
+            return;
+          }
+          leader_thread = std::this_thread::get_id();
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          if (drop == Drop::kFifo) {
+            old_iter_created.get_future().wait();
+          }
+          dropper = port::Thread([&]() {
+            if (drop == Drop::kFifo) {
+              ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+            } else {
+              RangeOpt range("b", "x");
+              ASSERT_OK(DeleteFilesInRanges(db_.get(),
+                                            db_->DefaultColumnFamily(), &range,
+                                            1, true /* include_end */));
+            }
+          });
+          drop_queued.get_future().wait();
+          mu->Lock();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+          if (leader_thread == std::thread::id() ||
+              leader_thread == std::this_thread::get_id() ||
+              drop_thread != std::thread::id()) {
+            return;
+          }
+          drop_thread = std::this_thread::get_id();
+          drop_queued.set_value();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:SameColumnFamily", [&](void*) {
+          if (armed.load()) {
+            ++same_cf_batches;
+          }
+        });
+    // The dropping thread is woken up after the leader applied its write.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+          if (drop_thread != std::this_thread::get_id() || converted_in_gap) {
+            return;
+          }
+          converted_in_gap = true;
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          ConvertOnOtherThread(drop,
+                               drop == Drop::kFifo
+                                   ? std::vector<std::string>{"0", "d", "yy"}
+                                   : std::vector<std::string>{"0", "d", "zz"});
+          mu->Lock();
+        });
+
+    // For DeleteFilesInRanges(), CompactFiles() moves an L0 file with "zz" to
+    // L1. For FIFO, a flush writes an L0 file with "yy". The flush starts on a
+    // memtable that holds only "yy", so the memtable writes of OpenAndWrite()
+    // go to the next memtable, which stays active.
+    Options options;
+    OpenAndWrite(drop, &options, /*min_tombstones=*/2, [&]() {
+      ASSERT_OK(Put(drop == Drop::kFifo ? "yy" : "zz", "v"));
+      if (drop == Drop::kFifo) {
+        LowerFifoLimitToDropOldestFile();
+        armed.store(true);
+        FlushOptions flush_options;
+        flush_options.wait = false;
+        ASSERT_OK(db_->Flush(flush_options));
+      } else {
+        ASSERT_OK(Flush());
+      }
+    });
+    std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+    if (drop == Drop::kFifo) {
+      old_iter_created.set_value();
+      ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+    } else {
+      std::vector<LiveFileMetaData> files;
+      db_->GetLiveFilesMetaData(&files);
+      ASSERT_EQ(2, files.size());
+      const auto zz_file =
+          std::find_if(files.begin(), files.end(),
+                       [](const LiveFileMetaData& f) { return f.level == 0; });
+      ASSERT_TRUE(zz_file != files.end());
+      armed.store(true);
+      ASSERT_OK(db_->CompactFiles(CompactionOptions(), {zz_file->name},
+                                  /*output_level=*/1));
+    }
+    dropper.join();
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::ProcessManifestWrites:SameColumnFamily");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone");
+    ASSERT_TRUE(converted_in_gap);
+    ASSERT_GT(same_cf_batches, 0);
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(drop == Drop::kFifo ? 2 : 1, files.size());
+
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ(drop == Drop::kFifo
+                  ? std::vector<std::string>({"0", "b", "d", "x", "yy", "zz"})
+                  : std::vector<std::string>({"0", "b", "d", "x", "zz"}),
+              ReadAll(old_iter.get()));
+  }
+
+  // A read references its SuperVersion before it reads its sequence number.
+  // Here the drop and a Merge() of "b" run in between, so the read gets the
+  // SuperVersion from before the drop and the sequence number of the Merge().
+  // Range tombstone conversion is off. With the old SuperVersion, the read
+  // would combine the value "vb" from the dropped file with the operand "m",
+  // and return "vb,m". "b" never had that value: when the Merge() ran, the
+  // drop had already removed "vb". The drop records its Version, so the read
+  // gets the current SuperVersion and returns "m".
+  void TestMergeAfterDropWithConversionOff(Drop drop) {
+    using Read = SingleCFRead;
+    for (Read read : {Read::kIterator, Read::kMultiGet, Read::kRefresh}) {
+      SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+      Options options;
+      OpenAndWrite(drop, &options, /*min_tombstones=*/0);
+
+      std::unique_ptr<Iterator> refreshed;
+      if (read == Read::kRefresh) {
+        refreshed.reset(db_->NewIterator(ReadOptions()));
+        // SetOptions() installs a new SuperVersion, so Refresh() builds a new
+        // iterator tree. The option itself does not matter here.
+        ASSERT_OK(
+            db_->SetOptions({{"level0_file_num_compaction_trigger", "5"}}));
+      }
+
+      const char* pause = PauseAfterRefSV(read);
+      bool paused = false;
+      SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+        if (paused) {
+          return;
+        }
+        paused = true;
+        port::Thread dropper([&]() {
+          DropFiles(drop);
+          ASSERT_OK(Merge("b", "m"));
+        });
+        dropper.join();
+      });
+
+      if (read == Read::kMultiGet) {
+        const Slice keys[] = {"b", "x"};
+        PinnableSlice values[2];
+        Status statuses[2];
+        db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 2, keys,
+                      values, statuses);
+        ASSERT_OK(statuses[0]);
+        ASSERT_EQ("m", values[0].ToString());
+        ASSERT_EQ(Status::Code::kNotFound, statuses[1].code());
+      } else {
+        std::unique_ptr<Iterator> iter;
+        if (read == Read::kIterator) {
+          iter.reset(db_->NewIterator(ReadOptions()));
+        } else {
+          ASSERT_OK(refreshed->Refresh());
+          iter = std::move(refreshed);
+        }
+        if (Forward()) {
+          iter->Seek("b");
+        } else {
+          iter->SeekForPrev("b");
+        }
+        ASSERT_OK(iter->status());
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("b", iter->key().ToString());
+        ASSERT_EQ("m", iter->value().ToString());
+        ASSERT_EQ(WithStayingFile(drop, {"0", "b", "d"}), ReadAll(iter.get()));
+      }
+      SyncPoint::GetInstance()->ClearCallBack(pause);
+      ASSERT_TRUE(paused);
+      ASSERT_EQ(0, attempted_insert_ranges_.size());
+    }
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(FileDropReadPathRangeTombstoneTest,
+                        FileDropReadPathRangeTombstoneTest, ::testing::Bool());
+
+TEST_P(FileDropReadPathRangeTombstoneTest,
+       DeleteFilesInRangesOlderReadKeepsView) {
+  TestOlderReadKeepsView(Drop::kDeleteFilesInRanges);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest, FifoOlderReadKeepsView) {
+  TestOlderReadKeepsView(Drop::kFifo);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest,
+       DeleteFilesInRangesReadWithOlderSuperVersion) {
+  TestReadWithOlderSuperVersion(Drop::kDeleteFilesInRanges);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest, FifoReadWithOlderSuperVersion) {
+  TestReadWithOlderSuperVersion(Drop::kFifo);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest,
+       DeleteFilesInRangesBatchedBehindCompactFiles) {
+  TestDropBatchedBehindOtherWrite(Drop::kDeleteFilesInRanges);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest, FifoBatchedBehindFlush) {
+  TestDropBatchedBehindOtherWrite(Drop::kFifo);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest,
+       DeleteFilesInRangesMergeWithConversionOff) {
+  TestMergeAfterDropWithConversionOff(Drop::kDeleteFilesInRanges);
+}
+
+TEST_P(FileDropReadPathRangeTombstoneTest, FifoMergeWithConversionOff) {
+  TestMergeAfterDropWithConversionOff(Drop::kFifo);
+}
+
 // The in-place path of Iterator::Refresh() can still pair an old Version
 // with an ingested sequence number. One IngestExternalFiles() call ingests
 // into the column families "other" and default, and pauses after it has

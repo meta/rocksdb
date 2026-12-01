@@ -1478,6 +1478,9 @@ struct AdvancedColumnFamilyOptions {
   //     sequence number while the active memtable was current, and the
   //     iterator's sequence number is not above the DB's latest sequence
   //     number at the time of that call.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and no write has
+  //     happened in the DB since then.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter

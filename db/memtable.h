@@ -918,14 +918,16 @@ class MemTable final : public ReadOnlyMemTable {
   //
   // REQUIRES: DB mutex held by the caller. The DB mutex serializes all
   // callers, so the load-then-store pattern is race-free without needing
-  // a CAS loop. Only DBImpl::CommitFileIngestionHandles() calls this.
+  // a CAS loop. DBImpl::CommitFileIngestionHandles() calls this, and so does
+  // DBImpl::ProtectRangeConversionAfterFileDrop(), which protects reads in
+  // the same way after DeleteFilesInRanges() or FIFO compaction drops files.
   void BumpIngestSeqnoBarrier(SequenceNumber y);
 
   // Monotonically raises ingest_version_barrier_ to `version_number`, the
   // number of the Version that installed an ingestion.
   //
-  // REQUIRES: DB mutex held by the caller. Only IngestExternalFiles calls
-  // this.
+  // REQUIRES: DB mutex held by the caller. Callers are the same as for
+  // BumpIngestSeqnoBarrier().
   void BumpIngestVersionBarrier(uint64_t version_number);
 
   bool IsFragmentedRangeTombstonesConstructed() const override {
@@ -992,12 +994,15 @@ class MemTable final : public ReadOnlyMemTable {
   // file ingestion raises it to the largest sequence number that it assigns.
   // An ingestion that deletes files (atomic_replace_range) raises it to at
   // least DBImpl::LastReadableSequence() plus one, so that the next
-  // conversion waits for the next write. See
-  // DBImpl::CommitFileIngestionHandles() and
+  // conversion waits for the next write. A file drop by DeleteFilesInRanges()
+  // or FIFO compaction raises it in the same way. See
+  // DBImpl::CommitFileIngestionHandles(),
+  // DBImpl::ProtectRangeConversionAfterFileDrop() and
   // ColumnFamilyData::ingest_sst_lock_.
   RelaxedAtomic<SequenceNumber> ingest_seqno_barrier_{0};
 
-  // Number of the latest Version that installed an ingestion. See also
+  // Number of the latest Version that installed an ingestion, or that dropped
+  // files (see DBImpl::ProtectRangeConversionAfterFileDrop()). See also
   // ColumnFamilyData::ingest_sst_lock_.
   RelaxedAtomic<uint64_t> ingest_version_barrier_{0};
 

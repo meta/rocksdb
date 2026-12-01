@@ -376,6 +376,17 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
         }
         db_impl->ReturnAndCleanupSuperVersion(cfd, sv);
       }
+      // A file drop raises the SuperVersion number but publishes no sequence
+      // number, so `read_seq` can come from a write after the drop while the
+      // check below still sees the old number. This fence pairs with the
+      // fence of the drop, so that one of two cases holds: the check sees the
+      // new number, or the seqno barrier of the drop is above `read_seq`. See
+      // DBImpl::ProtectRangeConversionAfterFileDrop(). With a snapshot,
+      // `read_seq` is the sequence number of the snapshot and not a new load,
+      // and DoRefresh() skips its check of the Version record in that case.
+      if (snapshot == nullptr) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+      }
       // Check again if the latest super version number is changed
       uint64_t latest_sv_number = cfd->GetSuperVersionNumber();
       if (latest_sv_number != cur_sv_number) {

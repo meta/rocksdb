@@ -7172,6 +7172,43 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
+void DBImpl::ProtectRangeConversionAfterFileDrop(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  const uint64_t version_number = cfd->current()->GetVersionNumber();
+  cfd->SetLastIngestVersionNumber(version_number);
+  // Memory order. Writes do not stop during a drop, so a write can publish a
+  // sequence number at any time, also while this function runs. A read
+  // without a snapshot does two steps. First, it loads its sequence number:
+  // NewIterator() and Refresh() load versions_->LastSequence(), and
+  // MultiCFSnapshot() loads GetLastPublishedSequence(). Then it loads a value
+  // that tells it if its SuperVersion is from before the drop:
+  // - NewIterator(), the rebuild path of Refresh() and MultiCFSnapshot() load
+  //   the Version record in SuperVersionMissesIngestion().
+  // - The in-place path of Refresh() loads the SuperVersion number (see
+  //   ArenaWrappedDBIter::Refresh()).
+  // The drop does the two steps in the other order. The caller installed the
+  // SuperVersion, which raises the SuperVersion number, and this function
+  // stored the Version record above. Then it loads both sequence numbers in
+  // LastReadableSequence() below. Each side has a seq_cst fence between its
+  // two steps: this fence, and the fence of the read. All seq_cst fences are
+  // in one total order, so one of the two fences comes first:
+  // 1. This fence comes first. Then the read sees the new Version record or
+  //    the new SuperVersion number, and it takes the current SuperVersion.
+  // 2. The fence of the read comes first. Then the load below of the variable
+  //    that the read loaded sees the sequence number of the read or a later
+  //    one. So the seqno barrier is above the sequence number of the read,
+  //    and no range tombstone that the read can see is inserted while the
+  //    active memtable is current.
+  // With only one of the two fences, the C++ memory model allows the read to
+  // miss the new value and also to have a sequence number at or above the
+  // barrier. The drop does not publish a sequence number, so there is no
+  // release store that the read could synchronize with.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  MemTable* mem = cfd->mem();
+  mem->BumpIngestSeqnoBarrier(LastReadableSequence() + 1);
+  mem->BumpIngestVersionBarrier(version_number);
+}
+
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
@@ -7269,13 +7306,23 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
       return status;
     }
     input_version->Ref();
-    status = versions_->LogAndApply(cfd, read_options, write_options, &edit,
-                                    &mutex_, directories_.GetDbDir());
-    if (status.ok()) {
-      InstallSuperVersionAndScheduleWork(
-          cfd, job_context.superversion_contexts.data(),
-          /*defer_snapshot_refresh=*/false);
-    }
+    // The callback runs on the thread that applies this edit, which is
+    // another thread when LogAndApply() groups this write behind the write of
+    // another job (see ProtectRangeConversionAfterFileDrop()).
+    status = versions_->LogAndApply(
+        cfd, read_options, write_options, &edit, &mutex_,
+        directories_.GetDbDir(), /*new_descriptor_log=*/false,
+        /*column_family_options=*/nullptr,
+        [this, cfd, &job_context](const Status& s) {
+          if (s.ok()) {
+            // The snapshot refresh must not be deferred: reads with a snapshot
+            // rely on it (see ProtectRangeConversionAfterFileDrop()).
+            InstallSuperVersionAndScheduleWork(
+                cfd, job_context.superversion_contexts.data(),
+                /*defer_snapshot_refresh=*/false);
+            ProtectRangeConversionAfterFileDrop(cfd);
+          }
+        });
     for (auto* deleted_file : deleted_files) {
       deleted_file->being_compacted = false;
     }
