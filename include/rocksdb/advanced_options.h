@@ -1483,13 +1483,14 @@ struct AdvancedColumnFamilyOptions {
   //     happened in the DB since then.
   //
   // A memtable created while this option is > 0 and range_conversion_head_marks
-  // is true also keeps head marks. When a scan that starts with Seek() sees
-  // such a run of point tombstones right after its seek, in its merged view of
-  // the memtables and SST files, it records the deleted range as a head mark in
-  // the active memtable. A later Seek() into the range then skips the range in
-  // one step, in that memtable and in every older memtable and SST file. Head
-  // marks live only in memory and change no data. They are not used with
-  // user-defined timestamps, inplace_update_support, unordered_write,
+  // is true also keeps head marks. When a scan that starts with Seek(),
+  // SeekForPrev(), or SeekToLast() with iterate_upper_bound sees such a run of
+  // point tombstones right after its seek, in its merged view of the memtables
+  // and SST files, it records the deleted range as a head mark in the active
+  // memtable. A later seek in the same direction into the range then skips the
+  // range in one step, in that memtable and in every older memtable and SST
+  // file. Head marks live only in memory and change no data. They are not used
+  // with user-defined timestamps, inplace_update_support, unordered_write,
   // two_write_queues, FIFO compaction, memtables that are not skip lists, or
   // iterators with a read callback, table_filter or ignore_range_deletions.
   // After a compaction filter returns kRemoveAndSkipUntil, a scan that uses a
@@ -1512,12 +1513,14 @@ struct AdvancedColumnFamilyOptions {
   // min_tombstones_for_range_conversion > 0 (see the head mark paragraph of
   // that option). They help queue workloads, where a consumer seeks to the
   // oldest item, reads it and deletes it, so that each scan from the queue
-  // start steps over more deleted items. Head marks also cost some CPU when
-  // there is no such workload: each write to a memtable that keeps marks
-  // checks them, and each Seek() looks for a mark. So head marks are off by
-  // default: a user of min_tombstones_for_range_conversion gets the conversion
-  // without head marks, and without their cost, until the user sets this
-  // option to true.
+  // start steps over more deleted items. A queue can be consumed from its
+  // smallest key with Seek() or from its largest key with SeekForPrev() or
+  // SeekToLast(); this option covers head marks of both directions. Head marks
+  // also cost some CPU when there is no such workload: each write to a
+  // memtable that keeps marks checks them, and each Seek() and SeekForPrev()
+  // looks for a mark. So head marks are off by default: a user of
+  // min_tombstones_for_range_conversion gets the conversion without head
+  // marks, and without their cost, until the user sets this option to true.
   //
   // When false, memtables created after that point keep no head marks, and
   // iterators created after that point neither use nor record head marks. The
