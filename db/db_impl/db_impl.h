@@ -1613,8 +1613,8 @@ class DBImpl : public DB
   const autovector<uint64_t>& TEST_GetFilesToQuarantine() const;
   size_t TEST_EstimateInMemoryStatsHistorySize() const;
 
-  uint64_t TEST_GetCurrentLogNumber() const {
-    InstrumentedMutexLock l(mutex());
+  uint64_t TEST_GetCurrentLogNumber() {
+    InstrumentedMutexLock l(&wal_write_mutex_);
     assert(!logs_.empty());
     return logs_.back().number;
   }
