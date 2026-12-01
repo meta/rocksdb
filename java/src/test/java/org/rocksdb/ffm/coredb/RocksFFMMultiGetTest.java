@@ -67,6 +67,7 @@ public class RocksFFMMultiGetTest {
   }
 
   private final static int DISPOSE_REPEATS = 10000;
+  private final static int DISPOSE_NOT_FOUND_COUNT = 5;
   private final static int MULTIGET_REPEATS = 100000;
   private final static String VALUE_CONTENT =
     """
@@ -93,16 +94,29 @@ public class RocksFFMMultiGetTest {
           ColumnFamilyHandle defaultColumnFamilyHandle = db.columnFamily().defaultFamilyHandle();
 
           List<String> keys = new ArrayList<>(DISPOSE_REPEATS);
-          for (int i = 0; i < DISPOSE_REPEATS; i++) keys.add("key" + i);
+          for (int i = 0; i < DISPOSE_REPEATS + DISPOSE_NOT_FOUND_COUNT; i++) keys.add("key" + i);
 
           for (int j = 0; j < MULTIGET_REPEATS; j++) {
             System.err.println(j);
-            try (RocksdbReadoptions readoptions = new RocksdbReadoptions()) {
-              var result = db.multiGet().get(readoptions, defaultColumnFamilyHandle, keys, false);
-              assertThat(result.getCount()).isEqualTo(DISPOSE_REPEATS);
+            try (RocksdbReadoptions readoptions = new RocksdbReadoptions();
+                Arena nestedArena = Arena.ofConfined();
+                DisposalFrame disposal = new DisposalFrame()) {
+              // this no longer runs out of resources, because of the nested arena and the disposal,
+              // which release their segments / pinned slices at the end of each iteration
+              var result = db.multiGet(nestedArena, disposal)
+                               .get(readoptions, defaultColumnFamilyHandle, keys, false);
+              // The version in which the {@code multiGet} doesn't get its own arena, and disposal,
+              // exhausts the RocksDB cache var result = db.multiGet().get(readoptions,
+              // defaultColumnFamilyHandle, keys, false);;
+              assertThat(result.getCount()).isEqualTo(DISPOSE_REPEATS + DISPOSE_NOT_FOUND_COUNT);
               for (int i = 0; i < keys.size(); i++) {
                 assertThat(result.isError(i)).isFalse();
-                assertThat(stringOf(result.getValue(i))).isEqualTo(String.format("%s%d%s", "value", i, VALUE_CONTENT));
+                if (i < DISPOSE_REPEATS) {
+                  assertThat(stringOf(result.getValue(i)))
+                      .isEqualTo(String.format("%s%d%s", "value", i, VALUE_CONTENT));
+                } else {
+                  assertThat(result.getValue(i)).isEqualTo(MemorySegment.NULL);
+                }
               }
             }
           }
