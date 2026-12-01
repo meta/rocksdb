@@ -85,14 +85,14 @@
 
 namespace ROCKSDB_NAMESPACE {
 #if defined(OS_WIN)
-static const std::string kSharedLibExt = ".dll";
+[[maybe_unused]] static const std::string kSharedLibExt = ".dll";
 [[maybe_unused]] static const char kPathSeparator = ';';
 #else
 [[maybe_unused]] static const char kPathSeparator = ':';
 #if defined(OS_MACOSX)
-static const std::string kSharedLibExt = ".dylib";
+[[maybe_unused]] static const std::string kSharedLibExt = ".dylib";
 #else
-static const std::string kSharedLibExt = ".so";
+[[maybe_unused]] static const std::string kSharedLibExt = ".so";
 #endif
 #endif
 
