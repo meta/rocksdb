@@ -9,6 +9,8 @@
 
 #include "table/merging_iterator.h"
 
+#include <limits>
+
 #include "db/arena_wrapped_db_iter.h"
 #include "db/memtable.h"
 #include "monitoring/file_read_sample.h"
@@ -136,6 +138,11 @@ class MergingIterator : public InternalIterator {
 
   ~MergingIterator() override {
     range_tombstone_iters_.clear();
+    if (dropped_ != nullptr) {
+      // The state is in the arena, which frees the memory; this frees the
+      // key buffers that the IterKeys may have allocated.
+      dropped_->~DroppedKeyState();
+    }
 
     for (auto& child : children_) {
       child.iter.DeleteIter(is_arena_mode_);
@@ -264,6 +271,7 @@ class MergingIterator : public InternalIterator {
   void SeekToFirst() override {
     ClearHeaps();
     status_ = Status::OK();
+    ClearDroppedKeys();
     for (auto& child : children_) {
       child.iter.SeekToFirst();
       AddToMinHeapOrCheckStatus(&child);
@@ -287,6 +295,7 @@ class MergingIterator : public InternalIterator {
     ClearHeaps();
     InitMaxHeap();
     status_ = Status::OK();
+    ClearDroppedKeys();
     for (auto& child : children_) {
       child.iter.SeekToLast();
       AddToMaxHeapOrCheckStatus(&child);
@@ -329,6 +338,7 @@ class MergingIterator : public InternalIterator {
     // first key >= target among children_ that is not covered by any range
     // tombstone.
     status_ = Status::OK();
+    ClearDroppedKeys();
     SeekImpl(target);
     FindNextVisibleKey();
 
@@ -358,6 +368,7 @@ class MergingIterator : public InternalIterator {
     // one over keys that a converted range tombstone of the same memtable
     // covers, up to the end of the mark that the lookup would have used.
     status_ = Status::OK();
+    ClearDroppedKeys();
     SeekImpl(target);
     assert(!head_mark_seek_);
     if (!head_mark_mems_.empty()) {
@@ -392,6 +403,7 @@ class MergingIterator : public InternalIterator {
     assert(range_tombstone_iters_.empty() ||
            range_tombstone_iters_.size() == children_.size());
     status_ = Status::OK();
+    ClearDroppedKeys();
     SeekForPrevImpl(target);
     assert(!head_mark_seek_);
     if (!head_mark_mems_.empty()) {
@@ -411,6 +423,7 @@ class MergingIterator : public InternalIterator {
     assert(range_tombstone_iters_.empty() ||
            range_tombstone_iters_.size() == children_.size());
     status_ = Status::OK();
+    ClearDroppedKeys();
     SeekForPrevImpl(target);
     FindPrevVisibleKey();
 
@@ -427,6 +440,10 @@ class MergingIterator : public InternalIterator {
     // If we are moving in the forward direction, it is already
     // true for all the non-current children since current_ is
     // the smallest child and key() == current_->key().
+    // In forward moves, the dropped-key record describes the gap right before
+    // the current key, so it restarts on every move, before the direction
+    // switch below can drop keys.
+    ClearDroppedKeys();
     if (direction_ != kForward) {
       // The loop advanced all non-current children to be > key() so current_
       // should still be strictly the smallest key.
@@ -477,6 +494,10 @@ class MergingIterator : public InternalIterator {
     // true for all the non-current children since current_ is
     // the largest child and key() == current_->key().
     if (direction_ != kReverse) {
+      // In backward moves, the dropped-key record adds up over several Prev()
+      // calls until the caller clears it. A change of direction clears it
+      // first.
+      ClearDroppedKeys();
       // Otherwise, retreat the non-current children.  We retreat current_
       // just after the if-block.
       SwitchToBackward();
@@ -563,6 +584,10 @@ class MergingIterator : public InternalIterator {
     for (auto& child : children_) {
       child.iter.Prepare(scan_opts);
     }
+  }
+
+  DroppedKeyInfo* GetDroppedKeyInfo() override {
+    return dropped_ != nullptr ? &dropped_->info : nullptr;
   }
 
  private:
@@ -875,6 +900,90 @@ class MergingIterator : public InternalIterator {
   // Used to bound range tombstones. For point keys, DBIter and SSTable iterator
   // take care of boundary checking.
   const Slice* iterate_upper_bound_;
+
+  // Dropped-key tracking (see GetDroppedKeyInfo() and DroppedKeyInfo).
+  // SkipNextDeleted() and SkipPrevDeleted() drop a point key with one child
+  // Next() or Prev() when a range tombstone from the same sorted run covers
+  // it. When tracking is on, they count such keys in the record and, while
+  // DroppedKeyInfo::want_key is set, copy the dropped keys with the smallest
+  // and the next larger user key (see DroppedKeyInfo). Forward, those are the
+  // first drops of the record, copied once; backward, every drop is smaller
+  // than the one before, so each drop with a new user key is copied.
+  //
+  // Two kinds of drops are not recorded:
+  // - Keys dropped by a cascading SeekImpl() or SeekForPrevImpl(). A newer
+  //   sorted run already covers them, so later scans skip them cheaply.
+  // - Keys in sorted run mutable_memtable_level_ (the mutable memtable, see
+  //   MergeIteratorBuilder::AddMutableMemtableIterator()).
+  //
+  // The two dropped keys live in keys[0] and keys[1]. smallest_slot is the
+  // index of the key with the smallest user key, and the other slot holds the
+  // next larger one. A backward drop with a new user key flips smallest_slot
+  // and overwrites the old next key, so the old smallest key becomes the next
+  // key without a copy.
+  //
+  // Before it copies a dropped key, the record checks if the drop has the same
+  // user key as the current smallest dropped key (IsSameDroppedUserKey()). A
+  // backward scan does this check for every drop, and it can drop many keys
+  // in a row. bytes_decide_equality is true when two user keys are equal
+  // exactly when their bytes are equal: the user comparator says that keys
+  // with different bytes are never equal, and the keys carry no timestamp.
+  // Then the check compares bytes instead of making a virtual comparator call.
+  struct DroppedKeyState {
+    IterKey keys[2];
+    size_t smallest_slot = 0;
+    bool bytes_decide_equality = false;
+    DroppedKeyInfo info;
+  };
+  static constexpr size_t kNoMutableMemtableLevel =
+      std::numeric_limits<size_t>::max();
+  // nullptr when tracking is off. EnableDroppedKeyTracking() allocates it
+  // from the arena, so an iterator without tracking does not carry the key
+  // buffers.
+  DroppedKeyState* dropped_ = nullptr;
+  // kNoMutableMemtableLevel when the mutable memtable is not a child.
+  size_t mutable_memtable_level_ = kNoMutableMemtableLevel;
+
+  // Returns true if user keys a and b are equal, ignoring timestamps (see
+  // DroppedKeyState::bytes_decide_equality).
+  bool IsSameDroppedUserKey(const Slice& a, const Slice& b) const {
+    if (dropped_->bytes_decide_equality) {
+      // Two different user keys next to each other often differ in their last
+      // byte, so that byte is checked before the memcmp() call.
+      const size_t n = a.size();
+      return n == b.size() && (n == 0 || (a.data()[n - 1] == b.data()[n - 1] &&
+                                          memcmp(a.data(), b.data(), n) == 0));
+    }
+    return comparator_->user_comparator()->CompareWithoutTimestamp(a, b) == 0;
+  }
+  void ClearDroppedKeys() {
+    if (dropped_ != nullptr) {
+      dropped_->info.Clear();
+    }
+  }
+
+  // Forward, drops come in increasing order. The first drop has the smallest
+  // user key, and the first later drop with another user key has the next
+  // one. After both are set, a drop costs no compare.
+  void RecordDroppedKeyForward(const Slice& ikey) {
+    DroppedKeyInfo& info = dropped_->info;
+    const size_t slot = dropped_->smallest_slot;
+    if (!info.has_key) {
+      dropped_->keys[slot].SetInternalKey(ikey);
+      info.smallest_dropped_ikey = dropped_->keys[slot].GetInternalKey();
+      info.has_key = true;
+      info.smallest_key_count = 1;
+    } else if (!info.has_next_key) {
+      if (!IsSameDroppedUserKey(ExtractUserKey(ikey),
+                                ExtractUserKey(info.smallest_dropped_ikey))) {
+        dropped_->keys[slot ^ 1].SetInternalKey(ikey);
+        info.next_dropped_ikey = dropped_->keys[slot ^ 1].GetInternalKey();
+        info.has_next_key = true;
+      } else {
+        ++info.smallest_key_count;
+      }
+    }
+  }
 
   // In forward direction, process a child that is not in the min heap.
   // If valid, add to the min heap. Otherwise, check status.
@@ -1293,6 +1402,12 @@ bool MergingIterator::SkipNextDeleted() {
              0);
       if (pik.sequence < range_tombstone_iters_[current->level]->seq()) {
         // covered by range tombstone
+        if (dropped_ != nullptr && current->level != mutable_memtable_level_) {
+          if (dropped_->info.want_key) {
+            RecordDroppedKeyForward(current->iter.key());
+          }
+          ++dropped_->info.count;
+        }
         current->iter.Next();
         // Invariant (children_)
         if (current->iter.Valid()) {
@@ -1683,6 +1798,43 @@ bool MergingIterator::SkipPrevDeleted() {
       assert(comparator_->Compare(pik, range_tombstone_iters_[i]->end_key()) <
              0);
       if (pik.sequence < range_tombstone_iters_[current->level]->seq()) {
+        if (dropped_ != nullptr && current->level != mutable_memtable_level_) {
+          // Records the drop (see DroppedKeyState). Backward, drops come in
+          // decreasing order, so each drop has the smallest user key so far.
+          // When its user key differs from the previous smallest, the
+          // previous smallest becomes the next one: smallest_slot flips, and
+          // the drop overwrites the slot of the old next key. This code is
+          // written here, not in a helper function, because a backward scan
+          // can drop many keys in a row, and a helper function might not be
+          // inlined here.
+          DroppedKeyState* const dropped = dropped_;
+          DroppedKeyInfo& info = dropped->info;
+          ++info.count;
+          if (info.want_key) {
+            bool new_user_key = true;
+            if (info.has_key) {
+              if (IsSameDroppedUserKey(
+                      pik.user_key,
+                      ExtractUserKey(info.smallest_dropped_ikey))) {
+                ++info.smallest_key_count;
+                new_user_key = false;
+              } else {
+                // The slice still points into the old smallest slot, which
+                // this drop does not change.
+                info.next_dropped_ikey = info.smallest_dropped_ikey;
+                info.has_next_key = true;
+                dropped->smallest_slot ^= 1;
+              }
+            }
+            if (new_user_key) {
+              IterKey& smallest = dropped->keys[dropped->smallest_slot];
+              info.smallest_dropped_ikey =
+                  smallest.SetInternalKey(current->iter.key());
+              info.has_key = true;
+              info.smallest_key_count = 1;
+            }
+          }
+        }
         current->iter.Prev();
         if (current->iter.Valid()) {
           maxHeap_->replace_top(current);
@@ -2157,6 +2309,32 @@ void MergeIteratorBuilder::SetHeadMarkMemTable(const ReadOnlyMemTable* mem) {
   assert(num_iters_ > 0);
   if (mem->HeadMarksEnabled()) {
     merge_iter->head_mark_mems_.emplace_back(num_iters_ - 1, mem);
+  }
+}
+
+void MergeIteratorBuilder::AddMutableMemtableIterator(
+    InternalIterator* point_iter,
+    std::unique_ptr<TruncatedRangeDelIterator>&& tombstone_iter) {
+  // Store the child index that point_iter will get in the merging iterator. A
+  // pending first_iter moves into the merging iterator first, at index 0.
+  if (use_merging_iter) {
+    merge_iter->mutable_memtable_level_ = merge_iter->children_.size();
+  } else {
+    merge_iter->mutable_memtable_level_ = first_iter != nullptr ? 1 : 0;
+  }
+  AddPointAndTombstoneIterator(point_iter, std::move(tombstone_iter));
+}
+
+void MergeIteratorBuilder::EnableDroppedKeyTracking() {
+  if (merge_iter->dropped_ == nullptr) {
+    merge_iter->dropped_ =
+        new (arena->AllocateAligned(sizeof(MergingIterator::DroppedKeyState)))
+            MergingIterator::DroppedKeyState();
+    const Comparator* user_comparator =
+        merge_iter->comparator_->user_comparator();
+    merge_iter->dropped_->bytes_decide_equality =
+        user_comparator->timestamp_size() == 0 &&
+        !user_comparator->CanKeysWithDifferentByteContentsBeEqual();
   }
 }
 
