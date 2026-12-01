@@ -329,12 +329,10 @@ default_params = {
     "merge_before_filter_change_one_in": lambda: random.choice([0, 1, 10, 100]),
     "merge_before_filter_remove_deleted": lambda: random.randint(0, 1),
     "enable_compaction_on_deletion_trigger": lambda: random.choice([0, 0, 0, 1]),
-    # inplace_update_support has to be the same across invocations, hence no
-    # lambda: a run without it can leave state in the DB, such as range
-    # tombstones in a WAL that a later run recovers into its memtable, that
-    # in-place updates of a later run would read incorrectly. See
-    # resolve_inplace_update_support() and finalize_and_sanitize() for how
-    # incompatible features are kept off for the whole series.
+    # inplace_update_support is chosen once per crash test series, hence no
+    # lambda; resolve_inplace_update_support() and finalize_and_sanitize() keep
+    # the features incompatible with it off for the whole series. Switching it
+    # between runs of a series has not been tested.
     "inplace_update_support": random.choice([0] * 9 + [1]),
     "flush_one_in": lambda: random.choice([1000, 1000000]),
     "manual_wal_flush_one_in": lambda: random.choice([0, 1000]),
@@ -1472,18 +1470,15 @@ _INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS = (
     "check_multiget_consistency",
     "check_multiget_entity_consistency",
     "compact_range_one_in",
-    "delrangepercent",
     "disable_wal",
     "iterpercent",
     "lazy_entity_read_one_in",
     "manual_wal_flush_one_in",
     "memtable_verify_per_key_checksum_on_seek",
-    "min_tombstones_for_range_conversion",
     "prefixpercent",
     "remote_compaction_worker_threads",
     "sync_fault_injection",
     "test_batches_snapshots",
-    "test_ingest_standalone_range_deletion_one_in",
     "unordered_write",
 )
 
@@ -1538,12 +1533,6 @@ def finalize_and_sanitize(src_params):
                 "inplace_update_support=1 is incompatible with "
                 + ", ".join(profile_conflicts)
             )
-        # A range tombstone in the memtable hides a value later updated in
-        # place under an older sequence number. Besides DeleteRange,
-        # iterators insert such tombstones when converting point tombstones.
-        dest_params["delpercent"] += dest_params["delrangepercent"]
-        dest_params["delrangepercent"] = 0
-        dest_params["min_tombstones_for_range_conversion"] = 0
         # Iterators and seek-time key checksum verification can see an entry
         # while it is being updated in place.
         dest_params["readpercent"] += dest_params["prefixpercent"]

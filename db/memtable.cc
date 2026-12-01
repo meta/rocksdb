@@ -896,6 +896,23 @@ FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIterator(
                                            immutable_memtable);
 }
 
+// TODO: while this memtable has range tombstones, every in-place update pays
+// for this lookup, and the first one after a new range tombstone rebuilds the
+// fragmented tombstone list. Skipping the lookup when `entry_seq` is newer than
+// every range tombstone here would help only keys whose entry was added after
+// the last range tombstone, since an in-place update keeps the entry's
+// sequence number. Revisit if in-place updates are combined with frequent
+// range deletions.
+bool MemTable::IsDeletedByRangeTombstone(const Slice& user_key,
+                                         SequenceNumber entry_seq,
+                                         SequenceNumber read_seq) {
+  std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+      NewRangeTombstoneIterator(ReadOptions(), read_seq,
+                                /*immutable_memtable=*/false));
+  return range_del_iter != nullptr &&
+         range_del_iter->MaxCoveringTombstoneSeqnum(user_key) > entry_seq;
+}
+
 FragmentedRangeTombstoneIterator*
 MemTable::NewTimestampStrippingRangeTombstoneIterator(
     const ReadOptions& read_options, SequenceNumber read_seq, size_t ts_sz) {
@@ -2085,8 +2102,12 @@ Status MemTable::Update(SequenceNumber seq, ValueType value_type,
         uint32_t prev_size = static_cast<uint32_t>(prev_value.size());
         uint32_t new_size = static_cast<uint32_t>(value.size());
 
-        // Update value, if new value size  <= previous value size
-        if (new_size <= prev_size) {
+        // Update the value in place if the new value fits and no range
+        // tombstone in this memtable deletes the previous value. The updated
+        // entry keeps its sequence number, so a deleted entry would stay
+        // deleted.
+        if (new_size <= prev_size &&
+            !IsDeletedByRangeTombstone(lkey.user_key(), existing_seq, seq)) {
           WriteLock wl(GetLock(lkey.user_key()));
           char* p =
               EncodeVarint32(const_cast<char*>(key_ptr) + key_length, new_size);
@@ -2142,7 +2163,11 @@ Status MemTable::UpdateCallback(SequenceNumber seq, const Slice& key,
       ValueType type;
       uint64_t existing_seq;
       UnPackSequenceAndType(tag, &existing_seq, &type);
-      if (type == kTypeValue) {
+      // A value that a range tombstone in this memtable deletes is treated as
+      // missing. On a live write, the caller then reads the existing value
+      // through the DB.
+      if (type == kTypeValue &&
+          !IsDeletedByRangeTombstone(lkey.user_key(), existing_seq, seq)) {
         Slice prev_value = GetLengthPrefixedSlice(key_ptr + key_length);
         uint32_t prev_size = static_cast<uint32_t>(prev_value.size());
 

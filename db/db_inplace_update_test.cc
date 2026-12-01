@@ -253,6 +253,124 @@ TEST_F(DBTestInPlaceUpdate, InPlaceUpdateAndSnapshot) {
   } while (ChangeCompactOptions());
 }
 
+// An in-place update keeps the sequence number of the entry it overwrites. An
+// entry that a newer range tombstone in the memtable deletes is not updated in
+// place, so that the new value is not deleted along with it.
+TEST_F(DBTestInPlaceUpdate, UpdateAfterRangeDeletion) {
+  Options options = CurrentOptions();
+  options.inplace_update_support = true;
+  options.allow_concurrent_memtable_write = false;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k", "v1"));
+  ASSERT_OK(Put("x", "v1"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "a", "m"));
+  // "v2" fits in the space of "v1", but the range tombstone deletes "v1".
+  ASSERT_OK(Put("k", "v2"));
+  ASSERT_EQ(0, TestGetTickerCount(options, NUMBER_KEYS_UPDATED));
+  ASSERT_EQ("v2", Get("k"));
+  // "v2" is newer than the range tombstone, and "x" is outside it, so both are
+  // updated in place.
+  ASSERT_OK(Put("k", "v3"));
+  ASSERT_OK(Put("x", "v2"));
+  ASSERT_EQ(2, TestGetTickerCount(options, NUMBER_KEYS_UPDATED));
+  ASSERT_EQ("v3", Get("k"));
+  ASSERT_EQ("v2", Get("x"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("v3", Get("k"));
+  ASSERT_EQ("v2", Get("x"));
+}
+
+// The same holds when the range tombstone is in the same write batch as the
+// update, and for PutEntity(), which also updates in place.
+TEST_F(DBTestInPlaceUpdate, UpdateAfterRangeDeletionInBatchOrEntity) {
+  Options options = CurrentOptions();
+  options.inplace_update_support = true;
+  options.allow_concurrent_memtable_write = false;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+
+  ASSERT_OK(Put("k", "v1"));
+  WriteBatch batch;
+  ASSERT_OK(batch.DeleteRange(cf, "a", "m"));
+  ASSERT_OK(batch.Put(cf, "k", "v2"));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+
+  const WideColumns columns1{{"attr", "value1"}};
+  const WideColumns columns2{{"attr", "v2"}};
+  ASSERT_OK(db_->PutEntity(WriteOptions(), cf, "n", columns1));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cf, "n", "z"));
+  ASSERT_OK(db_->PutEntity(WriteOptions(), cf, "n", columns2));
+
+  for (bool flushed : {false, true}) {
+    SCOPED_TRACE(flushed);
+    if (flushed) {
+      ASSERT_OK(Flush());
+    }
+    ASSERT_EQ("v2", Get("k"));
+    PinnableWideColumns result;
+    ASSERT_OK(db_->GetEntity(ReadOptions(), cf, "n", &result));
+    ASSERT_EQ(columns2, result.columns());
+  }
+}
+
+// With inplace_callback, a value that a newer range tombstone in the memtable
+// deletes is not passed to the callback as the existing value.
+TEST_F(DBTestInPlaceUpdate, UpdateCallbackAfterRangeDeletion) {
+  Options options = CurrentOptions();
+  options.inplace_update_support = true;
+  options.inplace_callback =
+      ROCKSDB_NAMESPACE::DBTestInPlaceUpdate::updateInPlaceSmallerSize;
+  options.allow_concurrent_memtable_write = false;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("key", DummyString(10, 'a')));
+  ASSERT_EQ(DummyString(10, 'c'), Get("key"));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "key",
+                             "kez"));
+  // With no existing value, the callback stores 'c's of the new value's size.
+  // With the deleted value, it would shorten that value to 9 'b's in place.
+  ASSERT_OK(Put("key", DummyString(5, 'a')));
+  ASSERT_EQ(DummyString(5, 'c'), Get("key"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(DummyString(5, 'c'), Get("key"));
+}
+
+// WAL replay also updates values in place when the DB is opened with
+// inplace_update_support, including a WAL written without it. A value written
+// after a range tombstone that deletes the key's older value is kept.
+TEST_F(DBTestInPlaceUpdate, WalReplayAfterRangeDeletion) {
+  for (bool avoid_flush_during_recovery : {false, true}) {
+    SCOPED_TRACE(avoid_flush_during_recovery);
+    Options options = CurrentOptions();
+    options.allow_concurrent_memtable_write = false;
+    options.avoid_flush_during_recovery = avoid_flush_during_recovery;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("j", "v1"));
+    ASSERT_OK(Put("k", "v1"));
+    ASSERT_OK(
+        db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "a", "m"));
+    ASSERT_OK(Put("k", "v2"));
+
+    options.inplace_update_support = true;
+    Reopen(options);
+    ASSERT_EQ("v2", Get("k"));
+    // With avoid_flush_during_recovery, the replayed "v1" of "j" and the range
+    // tombstone that deletes it stay in the memtable.
+    ASSERT_OK(Put("j", "v2"));
+    ASSERT_EQ("v2", Get("j"));
+
+    // Without avoid_flush_during_recovery, the values above are in an SST
+    // file written by the recovery flush.
+    options.inplace_update_support = false;
+    Reopen(options);
+    ASSERT_EQ("v2", Get("j"));
+    ASSERT_EQ("v2", Get("k"));
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

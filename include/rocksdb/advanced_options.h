@@ -346,6 +346,7 @@ struct AdvancedColumnFamilyOptions {
   //   * key exists in current memtable
   //   * new sizeof(new_value) <= sizeof(existing_value)
   //   * existing_value for that key is a put i.e. kTypeValue
+  //   * no range deletion in current memtable deletes existing_value
   // If inplace_callback function is set, check doc for inplace_callback.
   // Default: false.
   bool inplace_update_support = false;
