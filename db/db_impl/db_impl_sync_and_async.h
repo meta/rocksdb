@@ -273,6 +273,25 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
     // visible to the snapshot before compaction nor the newer data inserted
     // afterwards.
     snapshot = GetLastPublishedSequence();
+    // A file ingestion between the reference and the read above can give the
+    // read a sequence number that sees writes after the ingestion, while the
+    // SuperVersion misses the ingested files (see
+    // SuperVersionMissesIngestion()). A merge after the ingestion would then
+    // apply to the value from before it. The sequence number is read again
+    // after the new reference, so it is still read after the SuperVersion is
+    // referenced (see the note above). The read timestamp was checked against
+    // the first SuperVersion, so each new one gets the check.
+    while (SuperVersionMissesIngestion(*cfd, *sv)) {
+      sv = ReplaceSuperVersionMissingIngestion(cfd, sv);
+      snapshot = GetLastPublishedSequence();
+      if (read_options.timestamp && read_options.timestamp->size() > 0) {
+        const Status s =
+            FailIfReadCollapsedHistory(cfd, sv, *(read_options.timestamp));
+        if (!s.ok()) {
+          CO_RETURN s;
+        }
+      }
+    }
     if (get_impl_options.callback) {
       // The unprep_seqs are not published for write unprepared, so it could be
       // that max_visible_seq is larger. Seek to the std::max of the two.
