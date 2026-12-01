@@ -47,6 +47,7 @@ namespace ROCKSDB_NAMESPACE {
 class Cache;
 class FilterBlockReader;
 class FullFilterBlockReader;
+class PartitionIndexReader;
 class Footer;
 class InternalKeyComparator;
 class Iterator;
@@ -532,6 +533,7 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   friend class FilterBlockReaderCommon;
 
   friend class PartitionIndexReader;
+  friend class FastPartitionIndexGetIter;
 
   friend class UncompressionDictReader;
 
@@ -856,6 +858,8 @@ struct BlockBasedTable::Rep {
   Slice udi_index_contents;
 
   std::unique_ptr<IndexReader> index_reader;
+  // Non-null when `index_reader` is an unwrapped `PartitionIndexReader`.
+  const PartitionIndexReader* partition_index_reader = nullptr;
   std::unique_ptr<FilterBlockReader> filter;
   std::unique_ptr<UncompressionDictReader> uncompression_dict_reader;
 

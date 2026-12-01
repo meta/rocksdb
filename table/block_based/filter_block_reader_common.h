@@ -63,6 +63,9 @@ class FilterBlockReaderCommon : public FilterBlockReader {
                               CachableEntry<TBlocklike>* filter_block,
                               const ReadOptions& read_options) const;
 
+  const CachableEntry<TBlocklike>& pinned_filter_block() const {
+    return filter_block_;
+  }
   size_t ApproximateFilterBlockMemoryUsage() const;
 
  private:

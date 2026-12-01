@@ -7022,6 +7022,7 @@ void InitializeOptionsFromFlags(
       static_cast<PinningTier>(FLAGS_unpartitioned_pinning);
   block_based_options.checksum = checksum_type_e;
   block_based_options.block_size = FLAGS_block_size;
+  block_based_options.metadata_block_size = FLAGS_metadata_block_size;
   block_based_options.cache_usage_options.options_overrides.insert(
       {CacheEntryRole::kCompressionDictionaryBuildingBuffer,
        {/*.charged = */ FLAGS_charge_compression_dictionary_building_buffer

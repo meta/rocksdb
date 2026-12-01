@@ -86,6 +86,9 @@ class BlockBasedTable::IndexReaderCommon : public BlockBasedTable::IndexReader {
                              CachableEntry<Block>* index_block,
                              const ReadOptions& read_options) const;
 
+  const CachableEntry<Block>& pinned_index_block() const {
+    return index_block_;
+  }
   size_t ApproximateIndexBlockMemoryUsage() const {
     assert(!index_block_.GetOwnValue() || index_block_.GetValue() != nullptr);
     return index_block_.GetOwnValue()
