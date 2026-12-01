@@ -1,0 +1,1 @@
+Fixed a bug where, with `min_tombstones_for_range_conversion`, an iterator or `MultiGet()` that started before an `IngestExternalFiles()` call with `atomic_replace_range` could have missed keys of the replaced files.
