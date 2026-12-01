@@ -457,6 +457,63 @@ int db_stress_tool(int argc, char** argv) {
     return ReturnValidationError(
         "nooverwritepercent must not be 100 when using merge operands");
   }
+  if (FLAGS_enable_blob_indirection ||
+      FLAGS_allow_setting_blob_indirection_dynamically) {
+    // These checks follow the blob indirection rules of
+    // ColumnFamilyData::ValidateOptions: blob files on, no blob direct write,
+    // no FIFO, and no full external table. A table factory that is not
+    // block-based can still come from --table_factory_uri; DB open or
+    // SetOptions() then rejects it. db_stress also rejects stacked BlobDB
+    // (use_blob_db), which this test does not support with blob indirection.
+    // db_crashtest.py has the same list, except the
+    // compact_range_skip_missing_blob_files rule below, because it never sets
+    // that flag. FIFO is rejected even while the option is off: a column
+    // family that has used blob indirection keeps its per-CF format fence (see
+    // db/blob/blob_relocation_manifest.h), and RocksDB rejects FIFO for such a
+    // column family after the option is turned off.
+    if (!FLAGS_enable_blob_files) {
+      return ReturnValidationError(
+          "blob indirection requires enable_blob_files");
+    }
+    if (FLAGS_enable_blob_direct_write) {
+      return ReturnValidationError(
+          "blob indirection is incompatible with enable_blob_direct_write");
+    }
+    if (FLAGS_use_blob_db) {
+      return ReturnValidationError(
+          "blob indirection is only supported with integrated BlobDB");
+    }
+    if (FLAGS_compaction_style ==
+        static_cast<int>(ROCKSDB_NAMESPACE::kCompactionStyleFIFO)) {
+      return ReturnValidationError(
+          "blob indirection is incompatible with FIFO compaction");
+    }
+    if (FLAGS_use_full_external_table) {
+      return ReturnValidationError(
+          "blob indirection requires the block-based table format");
+    }
+    // RocksDB returns NotSupported for CompactRangeOptions::
+    // skip_missing_blob_files on a column family that uses blob indirection,
+    // and TestCompactRange() accepts NotSupported. So the flag would make most
+    // CompactRange() calls do nothing. Reject it instead.
+    if (FLAGS_compact_range_skip_missing_blob_files) {
+      return ReturnValidationError(
+          "compact_range_skip_missing_blob_files is not supported with blob "
+          "indirection");
+    }
+  }
+  if (FLAGS_blob_indirection_require_gc) {
+    if (!FLAGS_enable_blob_indirection &&
+        !FLAGS_allow_setting_blob_indirection_dynamically) {
+      return ReturnValidationError(
+          "blob_indirection_require_gc requires enable_blob_indirection or "
+          "allow_setting_blob_indirection_dynamically");
+    }
+    if (!FLAGS_statistics) {
+      return ReturnValidationError(
+          "blob_indirection_require_gc requires statistics");
+    }
+  }
   if (FLAGS_enable_blob_direct_write) {
     // Blob direct write is intentionally validated as a reduced-scope stress
     // feature. We allow the WAL-disabled crash-test profile, including
@@ -786,10 +843,44 @@ int db_stress_tool(int argc, char** argv) {
         "transaction test, and user-defined timestamps");
   }
 
+  if (FLAGS_blob_indirection_route_retirement_batch_size > 64) {
+    // The census picks at most 64 routes per route retirement call
+    // (BlobReferenceCensus::RetirementSelection), so a larger batch could
+    // never fill.
+    return ReturnValidationError(
+        "blob_indirection_route_retirement_batch_size must be at most 64");
+  }
+
 #ifndef NDEBUG
   KillPoint* kp = KillPoint::GetInstance();
   kp->rocksdb_kill_odds = FLAGS_kill_random_test;
   kp->rocksdb_kill_exclude_prefixes = SplitString(FLAGS_kill_exclude_prefixes);
+  if (FLAGS_blob_indirection_route_retirement_batch_size > 0) {
+    // Route retirement writes its MANIFEST edit when it can delete a full
+    // batch of routes, when it picked a full batch and can delete at least
+    // half of it, or when routes have waited
+    // kBlobRouteRetirementMaxPendingMicros (10 minutes); see
+    // DBImpl::RetireBlobRelocationRoutes(). The batch size is
+    // kBlobRouteRetirementBatchSize (64). This callback replaces it. With 1,
+    // each call writes as soon as it can delete one picked route, so the
+    // wait never matters. The census picks at most 64 routes per call, so a
+    // batch size above 64 is rejected above.
+    const uint64_t batch_size =
+        FLAGS_blob_indirection_route_retirement_batch_size;
+    SyncPoint* const sync_point = SyncPoint::GetInstance();
+    sync_point->SetCallBack(
+        "DBImpl::RetireBlobRelocationRoutes:BatchSize",
+        [batch_size](void* arg) { *static_cast<uint64_t*>(arg) = batch_size; });
+    sync_point->EnableProcessing();
+  }
+#else
+  if (FLAGS_blob_indirection_route_retirement_batch_size > 0) {
+    // stdout, not stderr: db_crashtest.py fails a run on unexpected stderr
+    // output, and it sets this flag in release builds too.
+    fprintf(stdout,
+            "blob_indirection_route_retirement_batch_size is ignored in "
+            "release builds\n");
+  }
 #endif
 
   unsigned int levels = FLAGS_max_key_len;
