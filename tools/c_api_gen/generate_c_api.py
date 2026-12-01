@@ -337,13 +337,13 @@ def main() -> int:
         )
     header = render_sections(spec, "header", cmd_comment=comment)
     source = render_sections(spec, "source", cmd_comment=comment)
-    json = render_sections(spec, "json", cmd_comment=comment)
+    json_output = render_sections(spec, "json", cmd_comment=comment)
 
     if args.check:
         expected = {
             args.header_out: header,
             args.source_out: source,
-            args.json_out: json,
+            args.json_out: json_output,
         }
         stale: list[str] = []
         for path, content in expected.items():
@@ -357,7 +357,8 @@ def main() -> int:
 
     write_if_changed(args.header_out, header)
     write_if_changed(args.source_out, source)
-    write_if_changed(args.json_out, json)
+    if hasattr(args, "json_out"):
+        write_if_changed(args.json_out, json_output)
     return 0
 
 
