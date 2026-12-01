@@ -222,5 +222,4 @@ public class TimestampedWriteTest {
       assertThat(db.get(cf, read.setTimestamp(deleted), key)).isNull();
     }
   }
-
 }

@@ -50,6 +50,8 @@ import java.util.List;
  * whole database may be deleted in a small amount of time.</p>
  */
 public class TtlDB extends RocksDB {
+  private static final String TIMESTAMPED_WRITES_NOT_SUPPORTED =
+      "Timestamped writes are not supported by TtlDB.";
 
   /**
    * <p>Opens a TtlDB.</p>
@@ -220,7 +222,7 @@ public class TtlDB extends RocksDB {
   @Override
   public void put(
       final WriteOptions writeOpts, final byte[] key, final byte[] timestamp, final byte[] value) {
-    throw new UnsupportedOperationException("Timestamped writes are not supported by TtlDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**
@@ -231,7 +233,7 @@ public class TtlDB extends RocksDB {
   @Override
   public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp, final byte[] value) {
-    throw new UnsupportedOperationException("Timestamped writes are not supported by TtlDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**
@@ -241,7 +243,7 @@ public class TtlDB extends RocksDB {
    */
   @Override
   public void delete(final WriteOptions writeOpts, final byte[] key, final byte[] timestamp) {
-    throw new UnsupportedOperationException("Timestamped writes are not supported by TtlDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**
@@ -252,7 +254,7 @@ public class TtlDB extends RocksDB {
   @Override
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp) {
-    throw new UnsupportedOperationException("Timestamped writes are not supported by TtlDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**

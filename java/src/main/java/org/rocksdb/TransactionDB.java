@@ -15,6 +15,9 @@ import java.util.Map;
  */
 public class TransactionDB extends RocksDB
     implements TransactionalDB<TransactionOptions> {
+  private static final String TIMESTAMPED_WRITES_NOT_SUPPORTED =
+      "Timestamped writes are not supported by TransactionDB.";
+
   // Field is "used" to prevent GC of the
   @SuppressWarnings("PMD.UnusedPrivateField") private TransactionDBOptions transactionDbOptions_;
 
@@ -177,8 +180,7 @@ public class TransactionDB extends RocksDB
   @Override
   public void put(
       final WriteOptions writeOpts, final byte[] key, final byte[] timestamp, final byte[] value) {
-    throw new UnsupportedOperationException(
-        "Timestamped writes are not supported by TransactionDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**
@@ -189,8 +191,7 @@ public class TransactionDB extends RocksDB
   @Override
   public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp, final byte[] value) {
-    throw new UnsupportedOperationException(
-        "Timestamped writes are not supported by TransactionDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**
@@ -200,8 +201,7 @@ public class TransactionDB extends RocksDB
    */
   @Override
   public void delete(final WriteOptions writeOpts, final byte[] key, final byte[] timestamp) {
-    throw new UnsupportedOperationException(
-        "Timestamped writes are not supported by TransactionDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   /**
@@ -212,8 +212,7 @@ public class TransactionDB extends RocksDB
   @Override
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp) {
-    throw new UnsupportedOperationException(
-        "Timestamped writes are not supported by TransactionDB.");
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
   @Override
