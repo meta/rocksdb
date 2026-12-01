@@ -2799,12 +2799,19 @@ struct ReadOptions {
   // NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or
   //         WRITE_UNPREPARED policies (currently incompatible).
   //
-  // NOTE 2: True is not recommended if using user-defined timestamp with
-  //         persist_user_defined_timestamps=false and non-nullptr
-  //         ReadOptions::timestamp or ReadOptions::iter_start_ts, because
-  //         auto-refreshing iterator will not prevent user timestamp
-  //         information from being dropped during iteration. Auto-refresh might
-  //         be disabled for this combination in the future.
+  // NOTE 2: With user-defined timestamps and non-nullptr
+  //         ReadOptions::timestamp, an automatic refresh fails if
+  //         full_history_ts_low of the latest DB state is above the read
+  //         timestamp, as DB::NewIterator() does. The iterator then keeps
+  //         reading its old DB state, which is still correct, and stops
+  //         refreshing automatically, so it keeps holding its old resources.
+  //         With persist_user_defined_timestamps=false and atomic_flush off,
+  //         a flush raises full_history_ts_low, so this can happen without
+  //         any action from the application. ReadOptions::iter_start_ts is
+  //         not checked. With persist_user_defined_timestamps=false and
+  //         non-nullptr ReadOptions::iter_start_ts, true is not recommended,
+  //         because auto refresh will not prevent user timestamp information
+  //         from being dropped during iteration.
   //
   // Default: false
   bool auto_refresh_iterator_with_snapshot = false;
