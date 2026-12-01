@@ -896,6 +896,11 @@ class DBImpl : public DB
       std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level)
       override;
 
+  Status GetPropertiesOfTables(
+      const ReadOptions& read_options,
+      const std::vector<uint64_t>& file_numbers,
+      std::vector<std::shared_ptr<const TableProperties>>* props) override;
+
   // ---- End of implementations of the DB interface ----
   SystemClock* GetSystemClock() const;
 
