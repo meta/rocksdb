@@ -2364,6 +2364,7 @@ Status CompactionJob::FinishCompactionOutputFile(
   FileMetaData* meta = outputs.GetMetaData();
   uint64_t output_number = meta->fd.GetNumber();
   assert(output_number != 0);
+  const Temperature output_temperature = meta->temperature;
 
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
   std::string file_checksum = kUnknownFileChecksum;
@@ -2514,7 +2515,7 @@ Status CompactionJob::FinishCompactionOutputFile(
   }
   EventHelpers::LogAndNotifyTableFileCreationFinished(
       event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(), fname,
-      job_id_, output_fd, oldest_blob_file_number, tp,
+      job_id_, output_fd, oldest_blob_file_number, output_temperature, tp,
       TableFileCreationReason::kCompaction, status_for_listener, file_checksum,
       file_checksum_func_name);
 
@@ -2935,7 +2936,7 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
     LogFlush(db_options_.info_log);
     EventHelpers::LogAndNotifyTableFileCreationFinished(
         event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(),
-        fname, job_id_, FileDescriptor(), kInvalidBlobFileNumber,
+        fname, job_id_, FileDescriptor(), kInvalidBlobFileNumber, temperature,
         TableProperties(), TableFileCreationReason::kCompaction, s,
         kUnknownFileChecksum, kUnknownFileChecksumFuncName);
     return s;

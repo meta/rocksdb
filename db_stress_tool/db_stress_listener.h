@@ -87,7 +87,7 @@ class DbStressListener : public EventListener {
   // once it is open.
   void SetPrimaryDb(DB* root_db) { primary_db_.Store(root_db); }
 
-  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+  void OnFlushCompleted(DB* db, const FlushJobInfo& info) override {
     assert(IsValidColumnFamilyName(info.cf_name));
     VerifyFilePath(info.file_path);
     const std::vector<uint64_t> reported_files{info.file_number};
@@ -98,6 +98,7 @@ class DbStressListener : public EventListener {
     if (db_fault_injection_fs_) {
       db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
     }
+    VerifyReportedFileSize(db, info.file_path, info.file_size);
     shared_->SetPersistedSeqno(info.largest_seqno);
     RemoveReportedFiles(reported_files);
   }
@@ -234,9 +235,10 @@ class DbStressListener : public EventListener {
     RandomSleep();
   }
 
-  void OnCompactionCompleted(DB* /*db*/, const CompactionJobInfo& ci) override {
+  void OnCompactionCompleted(DB* db, const CompactionJobInfo& ci) override {
     assert(IsValidColumnFamilyName(ci.cf_name));
     assert(ci.input_files.size() + ci.output_files.size() > 0U);
+    assert(ci.output_files.size() == ci.output_file_infos.size());
     for (const auto& file_path : ci.input_files) {
       VerifyFilePath(file_path);
     }
@@ -252,9 +254,11 @@ class DbStressListener : public EventListener {
       for (const auto& info : ci.input_file_infos) {
         input_files.insert(info.file_number);
       }
-      for (const auto& info : ci.output_file_infos) {
+      for (size_t i = 0; i < ci.output_file_infos.size(); ++i) {
+        const CompactionFileInfo& info = ci.output_file_infos[i];
         if (input_files.find(info.file_number) == input_files.end()) {
           reported_files.push_back(info.file_number);
+          VerifyReportedFileSize(db, ci.output_files[i], info.file_size);
         }
       }
     }
@@ -561,6 +565,25 @@ class DbStressListener : public EventListener {
         fault_injection_seed_counter_.fetch_add(1, std::memory_order_relaxed),
         &hash_high, &hash_low);
     return Lower32of64(hash_low);
+  }
+
+  // Checks a size that a callback reported against the file system. Only for
+  // files that RocksDB keeps until that callback returns (see
+  // AddReportedFiles()). Skips the check when the file system cannot report a
+  // size, e.g. under fault injection.
+  void VerifyReportedFileSize(DB* db, const std::string& file_path,
+                              uint64_t reported_size) {
+    uint64_t actual_size = 0;
+    IOStatus s = db->GetFileSystem()->GetFileSize(file_path, IOOptions(),
+                                                  &actual_size, nullptr);
+    if (s.ok() && actual_size != reported_size) {
+      fprintf(stderr,
+              "Listener reported size %" PRIu64
+              " for %s, but its size is %" PRIu64 "\n",
+              reported_size, file_path.c_str(), actual_size);
+      fflush(stderr);
+      std::abort();
+    }
   }
 
   // Occasionally holds a completion callback open for longer, so that other

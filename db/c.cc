@@ -4887,6 +4887,10 @@ uint64_t rocksdb_flushjobinfo_file_number(const rocksdb_flushjobinfo_t* info) {
   return info->rep.file_number;
 }
 
+uint64_t rocksdb_flushjobinfo_file_size(const rocksdb_flushjobinfo_t* info) {
+  return info->rep.file_size;
+}
+
 uint64_t rocksdb_flushjobinfo_oldest_blob_file_number(
     const rocksdb_flushjobinfo_t* info) {
   return info->rep.oldest_blob_file_number;
@@ -4908,6 +4912,10 @@ unsigned char rocksdb_flushjobinfo_triggered_writes_slowdown(
 unsigned char rocksdb_flushjobinfo_triggered_writes_stop(
     const rocksdb_flushjobinfo_t* info) {
   return info->rep.triggered_writes_stop;
+}
+
+uint32_t rocksdb_flushjobinfo_temperature(const rocksdb_flushjobinfo_t* info) {
+  return static_cast<uint32_t>(info->rep.temperature);
 }
 
 uint64_t rocksdb_flushjobinfo_smallest_seqno(
@@ -5084,6 +5092,21 @@ const char* rocksdb_externalfileingestioninfo_internal_file_path(
 uint64_t rocksdb_externalfileingestioninfo_global_seqno(
     const rocksdb_externalfileingestioninfo_t* info) {
   return info->rep.global_seqno;
+}
+
+uint64_t rocksdb_externalfileingestioninfo_file_size(
+    const rocksdb_externalfileingestioninfo_t* info) {
+  return info->rep.file_size;
+}
+
+int rocksdb_externalfileingestioninfo_level(
+    const rocksdb_externalfileingestioninfo_t* info) {
+  return info->rep.level;
+}
+
+uint32_t rocksdb_externalfileingestioninfo_temperature(
+    const rocksdb_externalfileingestioninfo_t* info) {
+  return static_cast<uint32_t>(info->rep.temperature);
 }
 
 /* MemTableInfo */
@@ -5690,6 +5713,16 @@ uint64_t rocksdb_compaction_file_info_file_number(
 uint64_t rocksdb_compaction_file_info_oldest_blob_file_number(
     const rocksdb_compaction_file_info_t* info) {
   return info->rep.oldest_blob_file_number;
+}
+
+uint64_t rocksdb_compaction_file_info_file_size(
+    const rocksdb_compaction_file_info_t* info) {
+  return info->rep.file_size;
+}
+
+uint32_t rocksdb_compaction_file_info_temperature(
+    const rocksdb_compaction_file_info_t* info) {
+  return static_cast<uint32_t>(info->rep.temperature);
 }
 
 /* BlobFileAdditionInfo */

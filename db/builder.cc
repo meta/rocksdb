@@ -200,8 +200,8 @@ Status BuildTable(
         EventHelpers::LogAndNotifyTableFileCreationFinished(
             event_logger, ioptions.listeners, dbname,
             tboptions.column_family_name, fname, job_id, meta->fd,
-            kInvalidBlobFileNumber, tp, tboptions.reason, s, file_checksum,
-            file_checksum_func_name);
+            kInvalidBlobFileNumber, meta->temperature, tp, tboptions.reason, s,
+            file_checksum, file_checksum_func_name);
         return s;
       }
 
@@ -608,8 +608,8 @@ Status BuildTable(
   // Output to event logger and fire events.
   EventHelpers::LogAndNotifyTableFileCreationFinished(
       event_logger, ioptions.listeners, dbname, tboptions.column_family_name,
-      fname, job_id, meta->fd, meta->oldest_blob_file_number, tp,
-      tboptions.reason, status_for_listener, file_checksum,
+      fname, job_id, meta->fd, meta->oldest_blob_file_number, meta->temperature,
+      tp, tboptions.reason, status_for_listener, file_checksum,
       file_checksum_func_name);
 
   return s;

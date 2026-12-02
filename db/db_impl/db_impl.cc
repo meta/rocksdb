@@ -9382,6 +9382,7 @@ void DBImpl::NotifyOnExternalFileIngested(
   if (immutable_db_options_.listeners.empty()) {
     return;
   }
+  TEST_SYNC_POINT("DBImpl::NotifyOnExternalFileIngested");
 
   for (const IngestedFileInfo& f : ingestion_job.files_to_ingest()) {
     ExternalFileIngestionInfo info;
@@ -9390,6 +9391,9 @@ void DBImpl::NotifyOnExternalFileIngested(
     info.internal_file_path = f.internal_file_path;
     info.global_seqno = f.assigned_seqno;
     info.table_properties = f.table_properties;
+    info.file_size = f.fd.GetFileSize();
+    info.level = f.picked_level;
+    info.temperature = f.file_temperature;
     for (const auto& listener : immutable_db_options_.listeners) {
       listener->OnExternalFileIngested(this, info);
     }

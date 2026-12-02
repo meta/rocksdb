@@ -67,6 +67,10 @@ struct TableFileCreationInfo : public TableFileCreationBriefInfo {
       : table_properties(prop) {}
   // the size of the file.
   uint64_t file_size = 0;
+  // The temperature RocksDB wrote the file with. For a file that RocksDB
+  // keeps, this is the temperature that it records for the file in the
+  // MANIFEST, the same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
   // Detailed properties of the created file.
   TableProperties table_properties;
   // The status indicating whether the creation was successful or not.
@@ -356,6 +360,10 @@ struct FlushJobInfo {
   std::string file_path;
   // the file number of the newly created file
   uint64_t file_number;
+  // The size of the newly created file. Zero in OnFlushBegin(), before the
+  // file is written, and when the flush kept no file, in which case file_path
+  // and file_number name a file that does not exist.
+  uint64_t file_size = 0;
   // the oldest blob file referenced by the newly created file
   uint64_t oldest_blob_file_number;
   // the id of the thread that completed this flush job.
@@ -372,6 +380,10 @@ struct FlushJobInfo {
   // files in level 0.  Compactions should try to compact L0 files down
   // to lower levels as soon as possible.
   bool triggered_writes_stop;
+  // The temperature that RocksDB records for the newly created file in the
+  // MANIFEST, the same value that GetLiveFilesMetaData() reports. kUnknown
+  // when file_size is zero.
+  Temperature temperature = Temperature::kUnknown;
   // The smallest sequence number in the newly created file
   SequenceNumber smallest_seqno;
   // The largest sequence number in the newly created file
@@ -390,13 +402,20 @@ struct FlushJobInfo {
 
 struct CompactionFileInfo {
   // The level of the file.
-  int level;
+  int level = 0;
 
   // The file number of the file.
-  uint64_t file_number;
+  uint64_t file_number = 0;
 
   // The file number of the oldest blob file this SST file references.
-  uint64_t oldest_blob_file_number;
+  uint64_t oldest_blob_file_number = 0;
+
+  // The size of the file.
+  uint64_t file_size = 0;
+
+  // The temperature that RocksDB records for the file in the MANIFEST, the
+  // same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
 };
 
 struct SubcompactionJobInfo {
@@ -542,6 +561,17 @@ struct ExternalFileIngestionInfo {
   SequenceNumber global_seqno;
   // Table properties of the table being flushed
   TableProperties table_properties;
+  // The size of the file inside the DB
+  uint64_t file_size = 0;
+  // The level where the ingestion placed the file. By the time
+  // OnExternalFileIngested() runs, a compaction may already have moved the
+  // file to another level or compacted it away. Such a compaction is reported
+  // by its own OnCompactionCompleted(), possibly before
+  // OnExternalFileIngested().
+  int level = -1;
+  // The temperature that RocksDB records for the file inside the DB in the
+  // MANIFEST, the same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
 };
 
 // Result of auto background error recovery
