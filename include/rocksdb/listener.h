@@ -679,9 +679,9 @@ struct BackgroundJobPressure {
 // that reports it returns, so that a callback can usually open, copy, or link
 // a file it is told about. This is best effort, not a guarantee. Exceptions
 // include OnTableFileDeleted() and OnBlobFileDeleted(), files that
-// OnCompactionCompleted() lists as inputs (including trivially moved files,
-// which are also listed as outputs), and files reported to
-// OnExternalFileIngested().
+// OnCompactionCompleted() or OnCompactFilesCompleted() lists as inputs
+// (including trivially moved files, which are also listed as outputs), and
+// files reported to OnExternalFileIngested().
 class EventListener : public Customizable {
  public:
   static const char* Type() { return "EventListener"; }
@@ -811,6 +811,27 @@ class EventListener : public Customizable {
   //  outside of this function.
   virtual void OnCompactionCompleted(DB* /*db*/,
                                      const CompactionJobInfo& /*ci*/) {}
+
+  // A callback function for RocksDB which will be called after
+  // DB::CompactFiles() runs a compaction (including a trivial move), with the
+  // same information that OnCompactionCompleted() gets for other compactions.
+  // CompactFiles() never calls OnCompactionBegin(), OnCompactionPreCommit()
+  // or OnCompactionCompleted(), but it may call OnSubcompactionBegin() and
+  // OnSubcompactionCompleted(). The default implementation is a no-op.
+  //
+  // It runs on the thread calling CompactFiles(), without the DB mutex, once
+  // the compaction has finished and its outputs are installed, or it has
+  // failed. CompactFiles() does not return before it does. A failed
+  // compaction has `ci.status` set accordingly; if installing its outputs
+  // failed (e.g. on a MANIFEST write error), `ci.output_files` can name files
+  // that were never installed. A trivial move lists the moved files as both
+  // inputs and outputs. It is not called if CompactFiles() fails before
+  // starting a compaction, e.g. on invalid input files.
+  //
+  // WART: like OnCompactionCompleted(), this callback is skipped during DB
+  // shutdown.
+  virtual void OnCompactFilesCompleted(DB* /*db*/,
+                                       const CompactionJobInfo& /*ci*/) {}
 
   // A callback function to RocksDB which will be called before a sub-compaction
   // begins. If a compaction is split to 2 sub-compactions, it will trigger one

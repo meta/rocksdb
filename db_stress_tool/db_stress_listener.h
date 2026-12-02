@@ -166,12 +166,11 @@ class DbStressListener : public EventListener {
       uint64_t file_number = FileNumberFromPath(info.file_path);
       if (file_number != 0 &&
           reported_files_.find(file_number) != reported_files_.end()) {
-        fprintf(
-            stderr,
-            "OnTableFileDeleted for file still being reported to "
-            "OnFlushCompleted or OnCompactionCompleted: file_number=%" PRIu64
-            "\n",
-            file_number);
+        fprintf(stderr,
+                "OnTableFileDeleted for file still being reported to "
+                "OnFlushCompleted, OnCompactionCompleted or "
+                "OnCompactFilesCompleted: file_number=%" PRIu64 "\n",
+                file_number);
         fflush(stderr);
         std::abort();
       }
@@ -236,32 +235,7 @@ class DbStressListener : public EventListener {
   }
 
   void OnCompactionCompleted(DB* db, const CompactionJobInfo& ci) override {
-    assert(IsValidColumnFamilyName(ci.cf_name));
-    assert(ci.input_files.size() + ci.output_files.size() > 0U);
-    assert(ci.output_files.size() == ci.output_file_infos.size());
-    for (const auto& file_path : ci.input_files) {
-      VerifyFilePath(file_path);
-    }
-    for (const auto& file_path : ci.output_files) {
-      VerifyFilePath(file_path);
-    }
-    // RocksDB does not keep trivially moved files (outputs that are also
-    // inputs) for the callback, and outputs of a failed compaction were never
-    // installed.
-    std::vector<uint64_t> reported_files;
-    if (ci.status.ok() && !ci.aborted) {
-      std::unordered_set<uint64_t> input_files;
-      for (const auto& info : ci.input_file_infos) {
-        input_files.insert(info.file_number);
-      }
-      for (size_t i = 0; i < ci.output_file_infos.size(); ++i) {
-        const CompactionFileInfo& info = ci.output_file_infos[i];
-        if (input_files.find(info.file_number) == input_files.end()) {
-          reported_files.push_back(info.file_number);
-          VerifyReportedFileSize(db, ci.output_files[i], info.file_size);
-        }
-      }
-    }
+    const std::vector<uint64_t> reported_files = VerifyCompactionFiles(db, ci);
     AddReportedFiles(reported_files);
 
     // Verify that OnCompactionPreCommit fired before OnCompactionCompleted
@@ -369,6 +343,16 @@ class DbStressListener : public EventListener {
       }
     }
     --num_pending_file_creations_;
+  }
+
+  void OnCompactFilesCompleted(DB* db, const CompactionJobInfo& ci) override {
+    const std::vector<uint64_t> reported_files = VerifyCompactionFiles(db, ci);
+    AddReportedFiles(reported_files);
+    RandomSleep();
+    if (!reported_files.empty()) {
+      MaybeLongSleep();
+    }
+    RemoveReportedFiles(reported_files);
   }
 
   void OnMemTableSealed(const MemTableInfo& /*info*/) override {
@@ -539,9 +523,41 @@ class DbStressListener : public EventListener {
         std::chrono::microseconds(Random::GetTLSInstance()->Uniform(5000)));
   }
 
-  // RocksDB does not delete an SST file reported to OnFlushCompleted() or
-  // OnCompactionCompleted() before that callback returns, even if another
-  // compaction makes it obsolete meanwhile (see
+  // Checks the files of a completed compaction, and returns its new output
+  // files, which RocksDB keeps until the callback returns. RocksDB does not
+  // keep trivially moved files (outputs that are also inputs) for the
+  // callback, and outputs of a failed compaction were never installed.
+  std::vector<uint64_t> VerifyCompactionFiles(DB* db,
+                                              const CompactionJobInfo& ci) {
+    assert(IsValidColumnFamilyName(ci.cf_name));
+    assert(ci.input_files.size() + ci.output_files.size() > 0U);
+    assert(ci.output_files.size() == ci.output_file_infos.size());
+    for (const auto& file_path : ci.input_files) {
+      VerifyFilePath(file_path);
+    }
+    for (const auto& file_path : ci.output_files) {
+      VerifyFilePath(file_path);
+    }
+    std::vector<uint64_t> reported_files;
+    if (ci.status.ok() && !ci.aborted) {
+      std::unordered_set<uint64_t> input_files;
+      for (const auto& info : ci.input_file_infos) {
+        input_files.insert(info.file_number);
+      }
+      for (size_t i = 0; i < ci.output_file_infos.size(); ++i) {
+        const CompactionFileInfo& info = ci.output_file_infos[i];
+        if (input_files.find(info.file_number) == input_files.end()) {
+          reported_files.push_back(info.file_number);
+          VerifyReportedFileSize(db, ci.output_files[i], info.file_size);
+        }
+      }
+    }
+    return reported_files;
+  }
+
+  // RocksDB does not delete an SST file reported to OnFlushCompleted(),
+  // OnCompactionCompleted() or OnCompactFilesCompleted() before that callback
+  // returns, even if another compaction makes it obsolete meanwhile (see
   // DBImpl::listener_pending_outputs_). These track the reported files for
   // OnTableFileDeleted() to check.
   void AddReportedFiles(const std::vector<uint64_t>& file_numbers) {
@@ -634,9 +650,10 @@ class DbStressListener : public EventListener {
   // Used to verify Begin -> PreCommit -> Completed ordering per job.
   // Protected by compacting_files_mu_.
   std::unordered_map<int, std::unordered_set<uint64_t>> precommitted_jobs_;
-  // SST files (by file_number) reported to OnFlushCompleted() or
-  // OnCompactionCompleted() whose callback has not returned yet. A multiset
-  // because concurrent callbacks can report the same file.
+  // SST files (by file_number) reported to OnFlushCompleted(),
+  // OnCompactionCompleted() or OnCompactFilesCompleted() whose callback has
+  // not returned yet. A multiset because concurrent callbacks can report the
+  // same file.
   std::mutex reported_files_mu_;
   std::unordered_multiset<uint64_t> reported_files_;
 

@@ -1895,6 +1895,10 @@ Status DBImpl::CompactFilesImpl(
     size_t moved_bytes = 0;
     PrepareTrivialMoveEdit(*c.get(), log_buffer, moved_files, moved_bytes);
     Status status = CommitTrivialMove(*c.get(), compaction_released);
+    CompactionJobStats compaction_job_stats;
+    compaction_job_stats.num_input_files = c->num_input_files(0);
+    compaction_job_stats.num_input_files_trivially_moved =
+        compaction_job_stats.num_input_files;
 
     if (status.ok()) {
       InstallSuperVersionAndScheduleWork(
@@ -1928,6 +1932,8 @@ Status DBImpl::CompactFilesImpl(
       // otherwise finish without the error.
       SetCompactionBGError(status, CommitIOStatus(status));
     }
+    NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
+                                  job_context->job_id);
 
     c.reset();
     --scheduled_compactions;
@@ -1996,6 +2002,10 @@ Status DBImpl::CompactFilesImpl(
     ReleaseOptionsFileNumber(min_options_file_number_elem);
   }
 
+  // Set just before new output files are installed, and released after
+  // NotifyOnCompactFilesCompleted() (see listener_pending_outputs_).
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output =
+      CaptureListenerPendingOutput(**pending_outputs_inserted_elem);
   bool compaction_released = false;
   Status status = compaction_job.Install(&compaction_released);
   if (!compaction_released) {
@@ -2019,8 +2029,6 @@ Status DBImpl::CompactFilesImpl(
   if (sfm && sfm_reserved_compact_space) {
     sfm->OnCompactionCompletion(c.get());
   }
-
-  ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
 
   // Report an error before releasing the DB mutex, as for a trivial move.
   if (status.ok()) {
@@ -2065,6 +2073,13 @@ Status DBImpl::CompactFilesImpl(
                            job_context->job_id, compaction_job_info);
   }
   mutex_.Lock();
+  NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
+                                job_context->job_id);
+  ReleaseListenerPendingOutput(listener_pending_output);
+  // Released after the callback too, because for the files that a full-scan
+  // purge finds in the DB directories, it keeps those at or above the smallest
+  // pending_outputs_ entry but does not check listener_pending_outputs_
+  ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
 
   if (output_file_names != nullptr) {
     for (const auto& newf : c->edit()->GetNewFiles()) {
@@ -2185,6 +2200,29 @@ void DBImpl::NotifyOnCompactionCompleted(
   mutex_.Lock();
   // no need to signal bg_cv_ as it will be signaled at the end of the
   // flush process.
+}
+
+void DBImpl::NotifyOnCompactFilesCompleted(
+    ColumnFamilyData* cfd, Compaction* c, const Status& st,
+    const CompactionJobStats& compaction_job_stats, const int job_id) {
+  if (immutable_db_options_.listeners.empty()) {
+    return;
+  }
+  mutex_.AssertHeld();
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const int num_l0_files = cfd->current()->storage_info()->NumLevelFiles(0);
+  mutex_.Unlock();
+  {
+    CompactionJobInfo info{};
+    info.num_l0_files = num_l0_files;
+    BuildCompactionJobInfo(cfd, c, st, compaction_job_stats, job_id, &info);
+    for (const auto& listener : immutable_db_options_.listeners) {
+      listener->OnCompactFilesCompleted(this, info);
+    }
+  }
+  mutex_.Lock();
 }
 
 void DBImpl::NotifyOnCompactionPreCommit(
