@@ -240,6 +240,8 @@ struct WriteBufferManager::FlushInitiatorRegistry {
           candidate->Unpin();
           if (!refreshed || !candidate->flushable_mem_accurate.load(
                                 std::memory_order_acquire)) {
+            TEST_SYNC_POINT_CALLBACK(
+                "WriteBufferManager::Refresh:SkippedStaleCandidate", initiator);
             continue;
           }
         }
@@ -469,13 +471,12 @@ struct WriteBufferManager::FlushInitiatorRegistry {
       RequestRefresh();
       TEST_SYNC_POINT_CALLBACK(
           "WriteBufferManager::FlushHandoffExecutor:BeforeExecute", initiator);
-      const bool accepted =
-          owner->flush_policy() ==
-              WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
-          initiator->ScheduleFlush();
+      bool accepted = owner->flush_policy() ==
+                          WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
+                      initiator->ScheduleFlush();
       TEST_SYNC_POINT_CALLBACK(
           "WriteBufferManager::ProcessFlushHandoffRequest:AfterSchedule",
-          nullptr);
+          &accepted);
       if (!accepted) {
         owner->FinishFlushHandoff(initiator, false);
       }

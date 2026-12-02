@@ -1500,6 +1500,9 @@ class DBImpl : public DB
 
   size_t TEST_GetWBMFlushableMemUsage();
   bool TEST_IsWBMFlushInitiatorFlushable() const;
+  FlushInitiator* TEST_GetWBMFlushInitiator() const {
+    return wbm_flush_initiator_.get();
+  }
 
   // Force current memtable contents to be flushed.
   Status TEST_FlushMemTable(bool wait = true, bool allow_write_stall = false,
