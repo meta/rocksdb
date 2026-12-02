@@ -2003,6 +2003,11 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               "Sets CF option min_tombstones_for_range_conversion.");
 
 DEFINE_bool(
+    range_conversion_head_marks,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions().range_conversion_head_marks,
+    "Sets CF option range_conversion_head_marks.");
+
+DEFINE_bool(
     universal_reduce_file_locking,
     ROCKSDB_NAMESPACE::ColumnFamilyOptions()
         .compaction_options_universal.reduce_file_locking,

@@ -93,6 +93,26 @@ Iterator* NewErrorIterator(const Status& status) {
   return new EmptyIterator(status);
 }
 
+// The default body of SeekForPrevWithHeadMarks() is defined here and not in
+// table/internal_iterator.h. An inline body in that header changes the
+// inlining choices of the compiler in other files that include the header,
+// such as the block iterator, and adds instructions to their hot paths.
+template <class TValue>
+void InternalIteratorBase<TValue>::SeekForPrevWithHeadMarks(
+    const Slice& target, SequenceNumber /*read_seq*/, uint64_t /*read_version*/,
+    const ReadOnlyMemTable* /*mark_mem*/, const MemTableHeadMark** used_mark,
+    const MemTableHeadMark** last_mark) {
+  *used_mark = nullptr;
+  *last_mark = nullptr;
+  SeekForPrev(target);
+}
+template void InternalIteratorBase<IndexValue>::SeekForPrevWithHeadMarks(
+    const Slice&, SequenceNumber, uint64_t, const ReadOnlyMemTable*,
+    const MemTableHeadMark**, const MemTableHeadMark**);
+template void InternalIteratorBase<Slice>::SeekForPrevWithHeadMarks(
+    const Slice&, SequenceNumber, uint64_t, const ReadOnlyMemTable*,
+    const MemTableHeadMark**, const MemTableHeadMark**);
+
 template <class TValue>
 InternalIteratorBase<TValue>* NewErrorInternalIterator(const Status& status) {
   return new EmptyInternalIterator<TValue>(status);

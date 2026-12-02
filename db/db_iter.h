@@ -456,7 +456,8 @@ class DBIter final : public Iterator {
   // Set saved_key_ to the seek key to target, with proper sequence number set.
   // It might get adjusted if the seek key is larger than iterator upper bound.
   // target does not have timestamp.
-  void SetSavedKeyToSeekForPrevTarget(const Slice& target);
+  // Returns true if it clamped the seek key to iterate_upper_bound.
+  bool SetSavedKeyToSeekForPrevTarget(const Slice& target);
   bool FindValueForCurrentKey(bool& found_visible);
   bool FindValueForCurrentKeyUsingSeek();
   bool FindUserKeyBeforeSavedKey();
@@ -605,7 +606,62 @@ class DBIter final : public Iterator {
     contiguous_tombstone_count_ = 0;
     range_tomb_first_key_.Clear();
     range_tomb_end_key_.Clear();
+    head_mark_candidate_ = false;
   }
+
+  // Head marks (see MemTableHeadMark in db/memtable.h). Seeks iter_ to
+  // saved_key_ (Seek() for kForward, SeekForPrev() for kReverse), using marks
+  // if use_head_marks_ is true and no scan options are set. If
+  // publish_head_marks_ is true, remembers where the scan's claim starts (see
+  // head_mark_start_) and starts watching for a run of tombstones right after
+  // the seek.
+  void SeekInnerIterWithHeadMarks(HeadMarkDirection dir, bool start_exclusive);
+
+  // Publishes a head mark into the active memtable if the run of tombstones
+  // started right after the seek. Called by MaybeInsertRangeTombstone() when a
+  // run of tombstones ends, before the conversion check. A new mark starts at
+  // head_mark_start_: the effective seek key, which is the seek target after
+  // iterate_lower_bound or iterate_upper_bound is applied, or the usable end
+  // of an immutable memtable's mark that moved the seek (see
+  // SeekInnerIterWithHeadMarks()). In a forward scan, that key can lie before
+  // the first tombstone, so a later seek also skips the gap before it, while
+  // the converted range tombstone starts at the first tombstone of the run.
+  // An extension keeps the start of the mark it extends. A new mark needs at
+  // least min_tombstones_for_range_conversion_ tombstones. If a lowered mark
+  // of the active memtable moved the seek and is still current, a shorter run
+  // (even one tombstone) can extend it: the keys after the lowered end are
+  // often covered by an earlier converted range tombstone, which this scan
+  // does not count (see MemTableHeadMark::lowered).
+  //
+  // Endpoints. end_key is always the exclusive upper end of the conversion
+  // range. In a forward scan, the run also ends at end_key, and the mark is
+  // [head_mark_start_, end_key). end_key is the key of the visible value or
+  // merge operand that ends the run, after its value is prepared, or
+  // saved_key_ when the scan stops at a prefix boundary, at the upper bound or
+  // at the end of the data. saved_key_ can have only entries newer than the
+  // read sequence number; neither the mark nor the converted range covers it.
+  //
+  // In a reverse scan, the run goes down from the seek. During the first run
+  // after the seek, range_tomb_end_key_ holds the effective seek target, which
+  // is end_key, and range_tomb_first_key_ holds the lowest tombstone of the
+  // run. The run ends at its low side, at the stop key: saved_key_, the key
+  // where the backward scan stopped, or the lowest tombstone of the run if
+  // saved_key_ is outside the seek prefix. The mark is (stop key,
+  // head_mark_start_], and the conversion is [lowest tombstone, end_key). For
+  // example, a first SeekForPrev("q0019") that finds the tombstones "q0019"
+  // down to "q0010" and stops at the live key "q0009" publishes the mark
+  // ("q0009", "q0019"] and converts ["q0010", "q0019"). A new reverse mark
+  // excludes its start if the seek was clamped to iterate_upper_bound. If a
+  // reverse mark moved the seek, MaybeInsertRangeTombstone() ends the
+  // conversion at the mark's usable end, because the scan did not read the
+  // keys above it. In the example, the mark is usable down to "q0009". After
+  // "q0006" to "q0009" are deleted, the mark moves the next
+  // SeekForPrev("q0019") to "q0009", and the scan stops at the live key
+  // "q0005". It converts ["q0006", "q0009") instead of ["q0006", "q0019"),
+  // and the tombstone of "q0009" stays a point tombstone.
+  //
+  // A scan that fails before its run ends publishes no mark.
+  void MaybePublishHeadMark(const Slice& end_key);
 
   // Returns true if there is no prefix constraint (prefix_ not set) or
   // if `key` is in the prefix extractor's domain and its prefix matches.
@@ -640,6 +696,7 @@ class DBIter final : public Iterator {
     ResetInternalKeysSkippedCounter();
     ResetContiguousTombstoneTracking();
     prefix_.reset();
+    head_mark_skip_end_.Clear();
   }
 
   void MarkMemtableForFlushForAvgTrigger() {
@@ -791,5 +848,66 @@ class DBIter final : public Iterator {
 
   IterKey range_tomb_first_key_;
   IterKey range_tomb_end_key_;
+
+  // Head marks (see MemTableHeadMark in db/memtable.h). Set in the constructor.
+  // A reader uses marks only if range_conversion_head_marks is true, and it may
+  // use them only if it would see every deletion that a mark skips: no read
+  // callback, no user-defined timestamps, no table_filter, range deletions not
+  // ignored, and a total order or prefix_same_as_start scan. Publishing also
+  // needs the conversion gate above (min_tombstones_for_range_conversion_ > 0),
+  // an active memtable with head marks enabled, a column family, and a nonzero
+  // Version number. Seeks with scan options never use or publish marks.
+  bool use_head_marks_ = false;
+  bool publish_head_marks_ = false;
+  // Valid if publish_head_marks_.
+  const HeadMarkIngestState* head_mark_ingest_ = nullptr;
+  // How a scan publishes a mark: an eligible Seek() or SeekForPrev() (see
+  // SeekInnerIterWithHeadMarks()) sets this flag, head_mark_dir_ and
+  // head_mark_start_. The first run of tombstones after the seek ends in one
+  // of two ways, and both call MaybeInsertRangeTombstone():
+  // - FlushPendingTombstoneRun() calls it. A forward run ends this way at a
+  //   visible value, a merge operand or a prefix boundary. A reverse run is
+  //   inserted only this way (see PrevInternal()): at a visible value, a
+  //   merge operand, a prefix boundary, the lower bound or the end of the
+  //   data.
+  // - A forward scan reaches the upper bound or the end of the data, and
+  //   FindNextUserEntryInternal() calls it with the last tracked key if a run
+  //   exists and the iterator status is OK.
+  // MaybeInsertRangeTombstone() tries to publish a mark from head_mark_start_
+  // to the end of the run, in the seek's direction, before it checks the
+  // conversion threshold (see MaybePublishHeadMark() for the end of a reverse
+  // mark). That attempt, Next(), Prev() and a reset of the tombstone tracking
+  // clear the flag, so a scan tries at most once per seek.
+  bool head_mark_candidate_ = false;
+  // The direction of the current scan's seek, and whether head_mark_start_ is
+  // excluded from the claim (SeekForPrev() clamped to iterate_upper_bound).
+  HeadMarkDirection head_mark_dir_ = HeadMarkDirection::kForward;
+  bool head_mark_start_exclusive_ = false;
+  // The start of the claim that the current scan publishes, if
+  // publish_head_marks_: the seek key (saved_key_ at the seek), or the usable
+  // end of the last mark if that mark is in an immutable memtable. The claim
+  // includes that usable end in both directions (see
+  // SeekInnerIterWithHeadMarks()).
+  IterKey head_mark_start_;
+  // The mark of active_mem_ that moved the current seek, or nullptr. It is
+  // nullptr also if a mark of an immutable memtable moved the seek after it,
+  // so that the scan publishes a new claim instead of an extension. One
+  // exception: after a reverse seek that a mark of an immutable memtable moved
+  // last, it is the mark of active_mem_ that
+  // is usable at the usable end of the immutable mark, if there is one (see
+  // SeekInnerIterWithHeadMarks()).
+  const MemTableHeadMark* head_mark_sender_ = nullptr;
+  // The usable end of the last mark, of any memtable, that moved the current
+  // seek, or empty if no mark moved it (see
+  // InternalIteratorBase::SeekWithHeadMarks()), and the direction of that
+  // seek. The seek did not read the keys between its target and this key in
+  // the levels that the marks moved, so every conversion of a forward scan
+  // starts at or after it, and every conversion of a reverse scan ends at or
+  // before it (see MaybeInsertRangeTombstone()). If head_mark_sender_ is the
+  // exception above, this key is the usable end of head_mark_sender_ instead,
+  // which lies further in the scan's direction. Every seek clears it
+  // (ResetSeekState()).
+  IterKey head_mark_skip_end_;
+  HeadMarkDirection head_mark_skip_dir_ = HeadMarkDirection::kForward;
 };
 }  // namespace ROCKSDB_NAMESPACE

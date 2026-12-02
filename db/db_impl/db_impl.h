@@ -1001,7 +1001,8 @@ class DBImpl : public DB
                                SequenceNumber snapshot_seq, const Slice& key,
                                LazyWideColumns* result);
 
-  // If `snapshot` == kMaxSequenceNumber, set a recent one inside the file.
+  // `snapshot` is the read sequence number. NewIterator() gets it for a read
+  // without a snapshot from ReadIteratorSequence().
   ArenaWrappedDBIter* NewIteratorImpl(const ReadOptions& options,
                                       ColumnFamilyHandleImpl* cfh,
                                       SuperVersion* sv, SequenceNumber snapshot,
@@ -1015,6 +1016,21 @@ class DBImpl : public DB
     } else {
       return versions_->LastPublishedSequence();
     }
+  }
+
+  // Returns the highest sequence number that a read can hold. Read-path range
+  // tombstone conversion uses it when SST files are removed without a new
+  // sequence number: the seqno barrier of the active memtable is raised above
+  // it, so a reader that still sees the removed files cannot see a range
+  // tombstone that a newer reader converts. NewIterator() and Refresh()
+  // without a snapshot read versions_->LastSequence(), and the other reads and
+  // the snapshots read GetLastPublishedSequence(). With seq_per_batch and
+  // two_write_queues, either one can be the larger: a prepared transaction
+  // moves LastSequence() above the published sequence number, and a commit in
+  // the second write queue moves the published sequence number above
+  // LastSequence(). So this function returns the larger of the two.
+  SequenceNumber LastReadableSequence() const {
+    return std::max(versions_->LastSequence(), GetLastPublishedSequence());
   }
 
   // REQUIRES: joined the main write queue if two_write_queues is disabled, and
@@ -1273,6 +1289,93 @@ class DBImpl : public DB
 
   // Un-reference the super version and clean it up if it is the last reference.
   void CleanupSuperVersion(SuperVersion* sv);
+
+  // Returns true if `sv` misses a file ingestion of `cfd`: the Version (the
+  // list of SST files) of `sv` is older than the Version that the latest
+  // successful ingestion of `cfd` installed. The ingestion records that
+  // Version number also when it assigns no new sequence number. This is the
+  // Version number, not the SuperVersion number that Iterator::Refresh()
+  // compares.
+  //
+  // Background: a SuperVersion references the memtables and the Version of a
+  // column family. A read without a snapshot that references the SuperVersion
+  // of one column family (NewIterator(), a Refresh() that rebuilds the
+  // iterator, and the single column family path of MultiCFSnapshot())
+  // references its SuperVersion first and reads the sequence number after
+  // that. This order is the pin-first rule: the referenced SuperVersion keeps
+  // every key version that a later sequence number can need, so a flush or a
+  // compaction cannot drop data that the read needs. A file ingestion between
+  // the two steps can give the read the ingested files' sequence number while
+  // its SuperVersion does not have the files. With read-path range tombstone
+  // conversion (see min_tombstones_for_range_conversion), the read could then
+  // see part of the ingestion: a range tombstone that a newer iterator
+  // inserted at that sequence number into the shared active memtable, but not
+  // the rest of the ingested files. A file drop by DeleteFilesInRanges() or
+  // FIFO compaction records its Version in the same way (see
+  // ProtectRangeConversionAfterFileDrop()).
+  //
+  // Contract: a read calls this function after it has its sequence number.
+  // While it returns true, the read calls ReplaceSuperVersionMissingIngestion()
+  // and reads its sequence number again, which keeps the pin-first rule. A
+  // multi column family read, which reads its sequence number before it
+  // references its SuperVersions, retries instead (see MultiCFSnapshot()).
+  //
+  // Memory order: this function runs a seq_cst fence before it loads the
+  // Version record. A file drop publishes no sequence number that the read
+  // could synchronize with, so this fence pairs with the fence in
+  // ProtectRangeConversionAfterFileDrop(), which explains why both are
+  // needed. The fence runs also when range tombstone conversion is off for
+  // this read: such a read can still see a range tombstone that a converting
+  // read inserted into the shared active memtable.
+  static bool SuperVersionMissesIngestion(const ColumnFamilyData& cfd,
+                                          const SuperVersion& sv) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return sv.current->GetVersionNumber() < cfd.GetLastIngestVersionNumber();
+  }
+
+  // Releases `sv` with CleanupSuperVersion() and returns a new reference to
+  // the current SuperVersion of `cfd`. It takes the DB mutex, which the
+  // ingestion holds from before it publishes its sequence numbers until it
+  // installs its SuperVersion, so the new SuperVersion has every ingestion
+  // whose sequence numbers were published before the call. The caller must
+  // read its sequence number again after this call (see
+  // SuperVersionMissesIngestion()).
+  SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
+                                                    SuperVersion* sv);
+
+  // DeleteFilesInRanges() and FIFO compaction drop SST files of `cfd` without
+  // publishing a sequence number. Readers that started before the drop still
+  // see the dropped files, at the same sequence numbers as newer readers. With
+  // read-path range tombstone conversion (min_tombstones_for_range_conversion),
+  // a newer reader could insert a range tombstone over keys of the dropped
+  // files into the shared active memtable, and an older reader would then see
+  // part of the drop: the keys under the range tombstone are gone, but the
+  // other keys of the dropped files are still there. This function gives such
+  // a drop the same protection that a file ingestion that deletes files gets
+  // (see CommitFileIngestionHandles()). The fields it sets have "Ingest" in
+  // their names, but they also serve a drop:
+  // 1. It records the new Version in `cfd` (SetLastIngestVersionNumber()). A
+  //    read that got its SuperVersion before the drop and its sequence number
+  //    from a later write then gets the current SuperVersion (see
+  //    SuperVersionMissesIngestion()).
+  // 2. It raises the seqno barrier of the active memtable above
+  //    LastReadableSequence(). A read that keeps a SuperVersion from before
+  //    the drop has a sequence number at or below that number, so no
+  //    conversion that it can see is accepted.
+  // 3. It raises the Version barrier of the active memtable, so a reader with
+  //    a Version from before the drop cannot convert a run of point
+  //    tombstones that only the dropped files hold. Newer readers do not see
+  //    those tombstones. For example, a dropped file deletes a key, and an
+  //    older file in a lower level still has it, so a newer reader sees the
+  //    key.
+  //
+  // REQUIRES: the DB mutex is held, the drop's SuperVersion is installed, and
+  // the mutex was not released since then. A reader references a newly
+  // installed SuperVersion under the DB mutex, so no reader can convert with
+  // the new SuperVersion before this function returns. That is why this
+  // function needs neither ColumnFamilyData::ingest_sst_lock_ nor a stop of
+  // the write queues.
+  void ProtectRangeConversionAfterFileDrop(ColumnFamilyData* cfd);
 
   // Un-reference the super version and return it to thread local cache if
   // needed. If it is the last reference of the super version. Clean it up
@@ -2372,6 +2475,7 @@ class DBImpl : public DB
   friend class WriteUnpreparedTxn;
   friend class FileIngestionHandleImpl;
 
+  friend class ArenaWrappedDBIter;
   friend class ForwardIterator;
   friend struct SuperVersion;
   friend class CompactedDBImpl;
@@ -2410,6 +2514,16 @@ class DBImpl : public DB
   void RegisterBlobDirectWriteColumnFamily();
   // Decrements the DB-level count of live blob direct-write column families.
   void UnregisterBlobDirectWriteColumnFamily();
+
+  // For NewIterator() without a snapshot: sets *snapshot to the last sequence
+  // number, read after the caller referenced *sv, and replaces *sv while it
+  // misses an ingestion (see SuperVersionMissesIngestion()). It checks each
+  // new SuperVersion with FailIfTableFilterWithRangeConversion() and, with a
+  // read timestamp, FailIfReadCollapsedHistory(), and returns their error. *sv
+  // stays referenced in all cases, and the caller releases it.
+  Status ReadIteratorSequence(const ReadOptions& read_options,
+                              ColumnFamilyData* cfd, SuperVersion** sv,
+                              SequenceNumber* snapshot);
 
   struct CompactionState;
   struct PrepickedCompaction;
