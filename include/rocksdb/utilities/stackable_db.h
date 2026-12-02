@@ -703,6 +703,13 @@ class StackableDB : public DB {
     return db_->GetPropertiesOfTablesByLevel(column_family, props_by_level);
   }
 
+  Status GetPropertiesOfTables(
+      const ReadOptions& read_options,
+      const std::vector<uint64_t>& file_numbers,
+      std::vector<std::shared_ptr<const TableProperties>>* props) override {
+    return db_->GetPropertiesOfTables(read_options, file_numbers, props);
+  }
+
   Status GetUpdatesSince(
       SequenceNumber seq_number, std::unique_ptr<WalIterator>* iter,
       const WalIterator::ReadOptions& read_options) override {

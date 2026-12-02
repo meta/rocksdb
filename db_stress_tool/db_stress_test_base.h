@@ -569,7 +569,7 @@ class StressTest {
   Status TestGetSortedWalFiles() const;
   Status TestGetCurrentWalFile() const;
   void TestGetProperty(ThreadState* thread) const;
-  Status TestGetPropertiesOfAllTables() const;
+  Status TestGetPropertiesOfAllTables(ThreadState* thread) const;
 
   virtual Status TestApproximateSize(
       ThreadState* thread, uint64_t iteration,

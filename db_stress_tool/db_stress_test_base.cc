@@ -36,6 +36,7 @@
 #include "db_stress_tool/db_stress_table_properties_collector.h"
 #include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "file/file_util.h"
+#include "file/filename.h"
 #include "options/options_parser.h"
 #include "port/port.h"
 #include "rocksdb/cache.h"
@@ -2900,7 +2901,7 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_get_properties_of_all_tables_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kTableProperties);
-        Status status = TestGetPropertiesOfAllTables();
+        Status status = TestGetPropertiesOfAllTables(thread);
         ProcessStatus(shared, "TestGetPropertiesOfAllTables", status);
       }
 
@@ -5128,9 +5129,37 @@ void StressTest::TestGetProperty(ThreadState* thread) const {
   }
 }
 
-Status StressTest::TestGetPropertiesOfAllTables() const {
+Status StressTest::TestGetPropertiesOfAllTables(ThreadState* thread) const {
   TablePropertiesCollection props;
-  return db_->GetPropertiesOfAllTables(&props);
+  Status s = db_->GetPropertiesOfAllTables(&props);
+  if (!s.ok()) {
+    return s;
+  }
+  // GetPropertiesOfTables() must agree on a random subset of the files. It
+  // gives nullptr for a file that a compaction removed in between.
+  std::vector<uint64_t> file_numbers;
+  std::vector<const TableProperties*> expected;
+  for (const auto& [path, tp] : props) {
+    if (thread->rand.OneIn(2)) {
+      file_numbers.push_back(TableFileNameToNumber(path));
+      expected.push_back(tp.get());
+    }
+  }
+  std::vector<std::shared_ptr<const TableProperties>> subset;
+  s = db_->GetPropertiesOfTables(ReadOptions(), file_numbers, &subset);
+  if (!s.ok()) {
+    return s;
+  }
+  for (size_t i = 0; i < file_numbers.size(); ++i) {
+    if (subset[i] != nullptr &&
+        subset[i]->ToString() != expected[i]->ToString()) {
+      VerificationAbort(thread->shared,
+                        "GetPropertiesOfTables() and "
+                        "GetPropertiesOfAllTables() disagree on file " +
+                            std::to_string(file_numbers[i]));
+    }
+  }
+  return s;
 }
 
 void StressTest::TestCompactFiles(ThreadState* thread,

@@ -648,6 +648,16 @@ struct BackgroundJobPressure {
 // could hang by waiting for a background worker that is occupied until the
 // callback returns.
 //
+// TODO: Sort out and document exactly which DB functions each callback can
+// call. Known hazards beyond the above: some callbacks run while RocksDB
+// holds the DB mutex or another lock (e.g. OnStallConditionsChanged() from
+// ReFitLevel(), blob file callbacks with blob direct write, and file I/O
+// callbacks such as OnFileReadFinish()), so a DB function that takes the DB
+// mutex can deadlock there. And a DB function that purges obsolete files on
+// the calling thread can call OnTableFileDeleted() nested inside the calling
+// callback, which deadlocks a listener that serializes its callbacks with its
+// own mutex.
+//
 // Otherwise, callback functions should not run for an extended period of
 // time before the function returns, because this will slow RocksDB.
 //

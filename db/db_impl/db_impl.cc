@@ -6482,6 +6482,77 @@ Status DBImpl::GetPropertiesOfTablesByLevel(
   return s;
 }
 
+Status DBImpl::GetPropertiesOfTables(
+    const ReadOptions& read_options, const std::vector<uint64_t>& file_numbers,
+    std::vector<std::shared_ptr<const TableProperties>>* props) {
+  assert(props);
+  if (read_options.read_tier != kReadAllTier) {
+    return Status::NotSupported(
+        "GetPropertiesOfTables() only supports ReadOptions::read_tier = "
+        "kReadAllTier");
+  }
+  if (read_options.io_activity != Env::IOActivity::kUnknown) {
+    return Status::InvalidArgument(
+        "Can only call GetPropertiesOfTables() with ReadOptions::io_activity "
+        "= Env::IOActivity::kUnknown");
+  }
+  // TODO: consider not pinning and searching every column family for each
+  // file, as a DB can have ~1000 of them, e.g. with a DB-wide index from file
+  // number to column family.
+  std::vector<std::pair<ColumnFamilyData*, Version*>> pinned;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    for (auto* cfd : *versions_->GetColumnFamilySet()) {
+      // Skip column families that are dropped or not fully created yet. Also
+      // reference the column family, which must outlive its pinned Version
+      // even if the column family is dropped during the call.
+      if (!cfd->IsDropped() && cfd->initialized()) {
+        cfd->Ref();
+        Version* const version = cfd->current();
+        version->Ref();
+        pinned.emplace_back(cfd, version);
+      }
+    }
+  }
+  TEST_SYNC_POINT("DBImpl::GetPropertiesOfTables:Pinned");
+
+  props->assign(file_numbers.size(), nullptr);
+  Status s;
+  for (size_t i = 0; i < file_numbers.size() && s.ok(); ++i) {
+    for (const auto& [cfd, version] : pinned) {
+      const VersionStorageInfo* const vstorage = version->storage_info();
+      const VersionStorageInfo::FileLocation location =
+          vstorage->GetFileLocation(file_numbers[i]);
+      if (location.IsValid()) {
+        const int level = location.GetLevel();
+        s = version->GetTableProperties(
+            read_options, &(*props)[i],
+            vstorage->LevelFiles(level)[location.GetPosition()], level,
+            /*allow_table_open=*/true);
+        break;
+      }
+    }
+  }
+
+  mutex_.Lock();
+  // Purge only if releasing a pin might have left obsolete files, as a purge
+  // looks at every column family.
+  bool may_free_files = false;
+  for (const auto& [cfd, version] : pinned) {
+    may_free_files |= version != cfd->current() || cfd->IsDropped();
+    version->Unref();
+    cfd->UnrefAndTryDelete();
+  }
+  if (may_free_files) {
+    UnlockAndPurgeObsoleteFiles(
+        /*sv_to_free=*/nullptr,
+        immutable_db_options_.avoid_unnecessary_blocking_io);
+  } else {
+    mutex_.Unlock();
+  }
+  return s;
+}
+
 const std::string& DBImpl::GetName() const { return dbname_; }
 
 Env* DBImpl::GetEnv() const { return env_; }
