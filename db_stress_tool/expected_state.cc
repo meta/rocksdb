@@ -881,10 +881,13 @@ Status FileExpectedStateManager::Restore(DB* db) {
                                           nullptr /* dbg */);
   }
   if (s.ok()) {
-    latest_.reset(new FileExpectedState(latest_file_path,
-                                        persisted_seqno_file_path, max_key_,
-                                        num_column_families_));
-    s = latest_->Open(false /* create */);
+    std::unique_ptr<ExpectedState> new_latest(
+        new FileExpectedState(latest_file_path, persisted_seqno_file_path,
+                              max_key_, num_column_families_));
+    s = new_latest->Open(false /* create */);
+    if (s.ok()) {
+      latest_ = std::move(new_latest);
+    }
   }
 
   // Delete old state/trace files. We must delete the state file first.
