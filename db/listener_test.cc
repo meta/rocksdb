@@ -2231,7 +2231,7 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
 // until released, after reporting the files that callback was given.
 class BlockingCompletedListener : public EventListener {
  public:
-  enum class Callback { kFlush, kCompaction, kCompactFiles };
+  enum class Callback { kFlush, kCompaction, kCompactFiles, kIngestion };
 
   BlockingCompletedListener(Callback blocked, int block_at)
       : blocked_(blocked),
@@ -2255,6 +2255,13 @@ class BlockingCompletedListener : public EventListener {
                                const CompactionJobInfo& ci) override {
     if (blocked_ == Callback::kCompactFiles) {
       MaybeBlock(ci.output_files);
+    }
+  }
+
+  void OnExternalFileIngested(DB* /*db*/,
+                              const ExternalFileIngestionInfo& info) override {
+    if (blocked_ == Callback::kIngestion) {
+      MaybeBlock({info.internal_file_path});
     }
   }
 
@@ -2847,6 +2854,147 @@ TEST_F(EventListenerTest, CompactFilesOutputNotDeletedDuringCallback) {
     ASSERT_EQ("v1", Get("a"));
     ASSERT_EQ("v1", Get("b"));
   }
+}
+
+TEST_F(EventListenerTest, IngestedFileNotDeletedDuringOnExternalFileIngested) {
+  for (const bool full_scan : {false, true}) {
+    SCOPED_TRACE("full_scan=" + std::to_string(full_scan));
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    if (full_scan) {
+      // Every purge also lists the DB directory
+      options.delete_obsolete_files_period_micros = 0;
+    }
+    auto* listener = new BlockingCompletedListener(
+        BlockingCompletedListener::Callback::kIngestion, /*block_at=*/1);
+    options.listeners.emplace_back(listener);
+    DestroyAndReopen(options);
+
+    const std::string external_file = dbname_ + "_external.sst";
+    WriteExternalFile(options, external_file, "key", "v0");
+    port::Thread ingest_thread([&]() {
+      ASSERT_OK(db_->IngestExternalFile({external_file},
+                                        IngestExternalFileOptions()));
+    });
+    bool joined = false;
+    auto release_and_join = [&]() {
+      if (!joined) {
+        joined = true;
+        listener->Release();
+        ingest_thread.join();
+      }
+    };
+    Defer release_on_exit(release_and_join);
+    const std::vector<std::string> reported_files =
+        listener->WaitUntilBlocked();
+    ASSERT_EQ(reported_files.size(), 1U);
+    const std::string& reported = reported_files[0];
+
+    // While OnExternalFileIngested is still running, compact the ingested
+    // file away. CompactFiles() purges obsolete files before returning.
+    ASSERT_OK(Put("key", "v1"));
+    ASSERT_OK(Flush());
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(live_files.size(), 2U);
+    std::vector<std::string> input_files;
+    input_files.reserve(live_files.size());
+    for (const auto& file : live_files) {
+      input_files.push_back(file.name);
+    }
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files,
+                                options.num_levels - 1));
+    ASSERT_OK(env_->FileExists(reported));
+
+    // The ingestion purges after its callback returns
+    release_and_join();
+    ASSERT_EQ(env_->FileExists(reported).code(), Status::kNotFound);
+    ASSERT_OK(env_->DeleteFile(external_file));
+    ASSERT_EQ("v1", Get("key"));
+  }
+}
+
+TEST_F(EventListenerTest, FailedIngestionKeepsNoObsoleteFiles) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Recover with Resume() below
+  options.max_bgerror_resume_count = 0;
+  options.listeners.emplace_back(std::make_shared<EventListener>());
+  DestroyAndReopen(options);
+
+  // A prepared ingestion whose commit fails to write the MANIFEST. Files
+  // numbered above its listener entry become obsolete while the commit waits
+  // for the MANIFEST write: an iterator that pinned the inputs of a
+  // compaction is destroyed.
+  const std::string external_file = dbname_ + "_external.sst";
+  WriteExternalFile(options, external_file, "key", "v0");
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion(db_->DefaultColumnFamily(),
+                                      {external_file},
+                                      IngestExternalFileOptions(), &handle));
+  // Each file gets two keys, and the compaction is forced, so that the
+  // compaction rewrites the files rather than moving them
+  CompactRangeOptions rewrite;
+  rewrite.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put("a", "pinned" + std::to_string(i)));
+    ASSERT_OK(Put("b", "pinned" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  std::vector<LiveFileMetaData> pinned_files;
+  db_->GetLiveFilesMetaData(&pinned_files);
+  ASSERT_EQ(pinned_files.size(), 2U);
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  ASSERT_OK(db_->CompactRange(rewrite, nullptr, nullptr));
+  std::atomic<bool> committing{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void* /*arg*/) { committing = true; });
+  SyncPoint::GetInstance()->SetCallBack("VersionSet::LogAndApply:WriteManifest",
+                                        [&](void* /*arg*/) {
+                                          if (committing) {
+                                            iter.reset();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (committing.exchange(false)) {
+          IOStatus injected = IOStatus::IOError("injected");
+          injected.SetRetryable(true);
+          *static_cast<IOStatus*>(arg) = injected;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(db_->CommitFileIngestionHandle(std::move(handle)).code(),
+            Status::kIOError);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(iter, nullptr);
+  // The failed commit deleted the files that its listener entry kept
+  for (const LiveFileMetaData& f : pinned_files) {
+    ASSERT_EQ(env_->FileExists(f.db_path + f.name).code(), Status::kNotFound)
+        << f.name;
+  }
+  uint64_t obsolete_sst_files_size = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kObsoleteSstFilesSize,
+                                  &obsolete_sst_files_size));
+  ASSERT_EQ(obsolete_sst_files_size, 0U);
+  ASSERT_OK(db_->Resume());
+  ASSERT_OK(env_->DeleteFile(external_file));
+
+  // The failed commit released its listener entry, so files made obsolete
+  // afterwards do not stay in VersionSet
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put("a", "v" + std::to_string(i)));
+    ASSERT_OK(Put("b", "v" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(rewrite, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kObsoleteSstFilesSize,
+                                  &obsolete_sst_files_size));
+  ASSERT_EQ(obsolete_sst_files_size, 0U);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

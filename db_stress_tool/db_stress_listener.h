@@ -168,8 +168,9 @@ class DbStressListener : public EventListener {
           reported_files_.find(file_number) != reported_files_.end()) {
         fprintf(stderr,
                 "OnTableFileDeleted for file still being reported to "
-                "OnFlushCompleted, OnCompactionCompleted or "
-                "OnCompactFilesCompleted: file_number=%" PRIu64 "\n",
+                "OnFlushCompleted, OnCompactionCompleted, "
+                "OnCompactFilesCompleted or OnExternalFileIngested: "
+                "file_number=%" PRIu64 "\n",
                 file_number);
         fflush(stderr);
         std::abort();
@@ -366,10 +367,15 @@ class DbStressListener : public EventListener {
 
   void OnExternalFileIngested(DB* /*db*/,
                               const ExternalFileIngestionInfo& info) override {
+    const std::vector<uint64_t> reported_files{
+        FileNumberFromPath(info.internal_file_path)};
+    AddReportedFiles(reported_files);
     RandomSleep();
     // Here we assume that each generated external file is ingested
     // exactly once (or thrown away in case of crash)
     VerifyTableFileUniqueId(info.table_properties, info.internal_file_path);
+    MaybeLongSleep();
+    RemoveReportedFiles(reported_files);
   }
 
   void OnBackgroundError(BackgroundErrorReason /* reason */,
@@ -556,7 +562,8 @@ class DbStressListener : public EventListener {
   }
 
   // RocksDB does not delete an SST file reported to OnFlushCompleted(),
-  // OnCompactionCompleted() or OnCompactFilesCompleted() before that callback
+  // OnCompactionCompleted(), OnCompactFilesCompleted() or
+  // OnExternalFileIngested() before that callback
   // returns, even if another compaction makes it obsolete meanwhile (see
   // DBImpl::listener_pending_outputs_). These track the reported files for
   // OnTableFileDeleted() to check.
@@ -651,9 +658,9 @@ class DbStressListener : public EventListener {
   // Protected by compacting_files_mu_.
   std::unordered_map<int, std::unordered_set<uint64_t>> precommitted_jobs_;
   // SST files (by file_number) reported to OnFlushCompleted(),
-  // OnCompactionCompleted() or OnCompactFilesCompleted() whose callback has
-  // not returned yet. A multiset because concurrent callbacks can report the
-  // same file.
+  // OnCompactionCompleted(), OnCompactFilesCompleted() or
+  // OnExternalFileIngested() whose callback has not returned yet. A multiset
+  // because concurrent callbacks can report the same file.
   std::mutex reported_files_mu_;
   std::unordered_multiset<uint64_t> reported_files_;
 

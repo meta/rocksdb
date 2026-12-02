@@ -282,6 +282,7 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   const uint64_t min_listener_pending_output =
       listener_pending_outputs_.empty() ? std::numeric_limits<uint64_t>::max()
                                         : *listener_pending_outputs_.begin();
+  job_context->min_listener_pending_output = min_listener_pending_output;
   versions_->GetObsoleteFiles(
       &job_context->sst_delete_files, &job_context->blob_delete_files,
       &job_context->manifest_delete_files, job_context->min_pending_output,
@@ -714,9 +715,13 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       case kTableFile:
         // A file found only by the directory scan and numbered at or above
         // min_pending_output may be an unfinished output of a running job
-        // (see DontDeletePendingOutputs).
+        // (see DontDeletePendingOutputs). One at or above
+        // min_listener_pending_output may be reported to listeners, or held
+        // back in VersionSet for a later purge, which would delete it again
+        // (see listener_pending_outputs_).
         keep = (sst_live_set.find(number) != sst_live_set.end()) ||
-               (number >= state.min_pending_output &&
+               (number >= std::min(state.min_pending_output,
+                                   state.min_listener_pending_output) &&
                 known_obsolete_sst_set.find(number) ==
                     known_obsolete_sst_set.end());
         if (!keep) {

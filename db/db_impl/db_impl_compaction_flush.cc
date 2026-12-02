@@ -2076,9 +2076,8 @@ Status DBImpl::CompactFilesImpl(
   NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
                                 job_context->job_id);
   ReleaseListenerPendingOutput(listener_pending_output);
-  // Released after the callback too, because for the files that a full-scan
-  // purge finds in the DB directories, it keeps those at or above the smallest
-  // pending_outputs_ entry but does not check listener_pending_outputs_
+  // Released after the callback too, as for background compactions (see
+  // listener_pending_outputs_)
   ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
 
   if (output_file_names != nullptr) {
