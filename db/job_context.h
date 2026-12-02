@@ -254,6 +254,8 @@ struct JobContext {
   uint64_t prev_log_number = 0;
 
   uint64_t min_pending_output = 0;
+  // The smallest DBImpl::listener_pending_outputs_ entry
+  uint64_t min_listener_pending_output = std::numeric_limits<uint64_t>::max();
   uint64_t prev_wals_total_size = 0;
   size_t num_alive_wal_files = 0;
   uint64_t size_log_to_delete = 0;

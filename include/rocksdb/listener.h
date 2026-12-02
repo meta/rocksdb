@@ -680,8 +680,9 @@ struct BackgroundJobPressure {
 // a file it is told about. This is best effort, not a guarantee. Exceptions
 // include OnTableFileDeleted() and OnBlobFileDeleted(), files that
 // OnCompactionCompleted() or OnCompactFilesCompleted() lists as inputs
-// (including trivially moved files, which are also listed as outputs), and
-// files reported to OnExternalFileIngested().
+// (including trivially moved files, which are also listed as outputs), and,
+// with IngestExternalFileOptions::move_files, the external_file_path reported
+// to OnExternalFileIngested(), which RocksDB unlinks before the callback.
 class EventListener : public Customizable {
  public:
   static const char* Type() { return "EventListener"; }

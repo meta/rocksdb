@@ -8677,6 +8677,30 @@ Status DBImpl::CommitFileIngestionHandles(
   for (size_t i = 0; i != num_jobs; ++i) {
     sv_ctxs.emplace_back(true /* create_superversion */);
   }
+  // Keeps the ingested files until OnExternalFileIngested() returns (see
+  // listener_pending_outputs_). Empty when no listeners are configured.
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output;
+  // On every return path, after the callbacks: release the entry, and then
+  // delete the obsolete files that it kept, as flushes and compactions do
+  // after releasing theirs
+  // Do not read `status` here: a return may have moved from it.
+  const Defer release_listener_pending_output([&]() {
+    if (!listener_pending_output.has_value()) {
+      return;
+    }
+    mutex_.Lock();
+    // Releasing an entry that is not the smallest frees no files
+    const bool was_smallest =
+        *listener_pending_output == listener_pending_outputs_.begin();
+    ReleaseListenerPendingOutput(listener_pending_output);
+    if (was_smallest) {
+      UnlockAndPurgeObsoleteFiles(
+          /*sv_to_free=*/nullptr,
+          immutable_db_options_.avoid_unnecessary_blocking_io);
+    } else {
+      mutex_.Unlock();
+    }
+  });
   TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeJobsRun:0");
   TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeJobsRun:1");
   TEST_SYNC_POINT("DBImpl::AddFile:Start");
@@ -8850,6 +8874,18 @@ Status DBImpl::CommitFileIngestionHandles(
           }
         }
       };
+      if (!immutable_db_options_.listeners.empty()) {
+        // Ingested files can only become obsolete once installed. Registering
+        // before LogAndApply() also covers another thread committing this
+        // manifest batch.
+        uint64_t min_first_file_number = std::numeric_limits<uint64_t>::max();
+        for (auto* h : hs) {
+          min_first_file_number =
+              std::min(min_first_file_number, h->first_file_number_);
+        }
+        listener_pending_output =
+            CaptureListenerPendingOutput(min_first_file_number);
+      }
       assert(snapshots_blocked);
       TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeLogAndApply");
       // LogAndApply releases mutex_ while writing the MANIFEST. GetSnapshot()
