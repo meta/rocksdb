@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <limits>
 
 #include "db/db_test_util.h"
 #include "port/stack_trace.h"
@@ -185,8 +186,9 @@ class DBFollowerTest : public DBTestBase {
     uint64_t max_keys_;
   };
 
-  Status OpenAsFollower() {
-    Options opts = CurrentOptions();
+  Status OpenAsFollower() { return OpenAsFollower(CurrentOptions()); }
+
+  Status OpenAsFollower(Options opts) {
     if (!follower_env_) {
       follower_env_ = NewCompositeEnv(
           std::make_shared<DBFollowerTestFS>(env_->GetFileSystem()));
@@ -251,8 +253,9 @@ class DBFollowerTest : public DBTestBase {
     EXPECT_EQ(follower_filenums.size(), db_filenums.size());
   }
 
- private:
   std::string follower_name_;
+
+ private:
   std::string db_parent_;
   std::unique_ptr<Env> follower_env_;
   std::unique_ptr<DB> follower_;
@@ -269,6 +272,31 @@ TEST_F(DBFollowerTest, Basic) {
   ASSERT_OK(follower()->Get(ReadOptions(), "k1", &val));
   ASSERT_EQ(val, "v1");
   CheckDirs();
+}
+
+TEST_F(DBFollowerTest, OpenCleansLocalTrashFiles) {
+  Options options = CurrentOptions();
+  options.cf_paths.emplace_back(follower_name_,
+                                std::numeric_limits<uint64_t>::max());
+  ASSERT_OK(env_->CreateDirIfMissing(follower_name_));
+  options.wal_dir = follower_name_ + "/wal";
+  ASSERT_OK(env_->CreateDirIfMissing(options.wal_dir));
+  const std::string wal_trash = options.wal_dir + "/000999.log.trash";
+  ASSERT_OK(WriteStringToFile(env_, "", wal_trash));
+  const std::string other_trash = options.wal_dir + "/000999.sst.trash";
+  ASSERT_OK(WriteStringToFile(env_, "", other_trash));
+  const std::string trash = "/000999.sst.trash";
+  ASSERT_OK(WriteStringToFile(env_, "", follower_name_ + trash));
+  ASSERT_OK(WriteStringToFile(env_, "", dbname_ + trash));
+
+  ASSERT_OK(OpenAsFollower(options));
+  ASSERT_EQ(Status::kNotFound, env_->FileExists(follower_name_ + trash).code());
+  ASSERT_EQ(Status::kNotFound, env_->FileExists(wal_trash).code());
+  ASSERT_OK(env_->FileExists(other_trash));
+  ASSERT_OK(env_->FileExists(dbname_ + trash));
+  ASSERT_OK(follower()->Close());
+  ASSERT_OK(env_->DeleteFile(other_trash));
+  ASSERT_OK(env_->DeleteDir(options.wal_dir));
 }
 
 TEST_F(DBFollowerTest, NewIteratorsRefreshesAfterCatchUp) {

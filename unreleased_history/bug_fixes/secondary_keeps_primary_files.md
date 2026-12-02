@@ -1,0 +1,1 @@
+Fixed a secondary deleting the primary's old info logs or moving and deleting its WALs during catch-up or `DeleteFilesInRange()`. Opening a secondary or read-only instance now preserves the primary's trash files in explicit `cf_paths` and in a separate `wal_dir`.

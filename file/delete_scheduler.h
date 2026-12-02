@@ -120,6 +120,8 @@ class DeleteScheduler {
   // Or delete immediately if sst_file_manager is nullptr
   static Status CleanupDirectory(Env* env, SstFileManagerImpl* sfm,
                                  const std::string& path);
+  // In a separate WAL directory, delete only .log.trash files immediately.
+  static Status CleanupWALDirectory(Env* env, const std::string& path);
 
   void SetStatisticsPtr(const std::shared_ptr<Statistics>& stats) {
     InstrumentedMutexLock l(&mu_);

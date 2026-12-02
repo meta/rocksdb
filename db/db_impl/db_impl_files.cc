@@ -235,8 +235,8 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
 
   bool doing_the_full_scan = false;
 
-  // logic for figuring out if we're doing the full scan
-  if (no_full_scan) {
+  // A secondary has no files to delete in the primary's directories.
+  if (no_full_scan || !OwnTablesAndLogs()) {
     doing_the_full_scan = false;
   } else if (force ||
              mutable_db_options_.delete_obsolete_files_period_micros == 0) {
@@ -812,18 +812,18 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       fname.append(to_delete);
     }
 
+    // A non-owner, e.g. a secondary, leaves deleting, archiving and trimming
+    // these files to their owner, e.g. the primary.
+    if (!own_files) {
+      continue;
+    }
+
     if (type == kWalFile && (immutable_db_options_.WAL_ttl_seconds > 0 ||
                              immutable_db_options_.WAL_size_limit_MB > 0)) {
       wal_manager_.ArchiveWALFile(fname, number);
       continue;
     }
 
-    // If I do not own these files, e.g. secondary instance with max_open_files
-    // = -1, then no need to delete or schedule delete these files since they
-    // will be removed by their owner, e.g. the primary instance.
-    if (!own_files) {
-      continue;
-    }
     if (schedule_only) {
       InstrumentedMutexLock guard_lock(&mutex_);
       SchedulePendingPurge(fname, dir_to_sync, type, number, state.job_id);
@@ -848,7 +848,7 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
 
   // Delete old info log files.
   size_t old_info_log_file_count = old_info_log_files.size();
-  if (old_info_log_file_count != 0 &&
+  if (own_files && old_info_log_file_count != 0 &&
       old_info_log_file_count >= immutable_db_options_.keep_log_file_num) {
     std::sort(old_info_log_files.begin(), old_info_log_files.end());
     size_t end =
@@ -880,7 +880,9 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       }
     }
   }
-  wal_manager_.PurgeObsoleteWALFiles();
+  if (own_files) {
+    wal_manager_.PurgeObsoleteWALFiles();
+  }
   LogFlush(immutable_db_options_.info_log);
   TEST_SYNC_POINT("DBImpl::PurgeObsoleteFiles:BeforePendingPurgeFinished");
   InstrumentedMutexLock l(&mutex_);

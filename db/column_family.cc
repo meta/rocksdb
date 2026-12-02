@@ -374,13 +374,15 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
   // When the DB is stopped, it's possible that there are some .trash files that
   // were not deleted yet, when we open the DB we will find these .trash files
   // and schedule them to be deleted (or delete immediately if SstFileManager
-  // was not used)
-  auto sfm =
-      static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
-  for (size_t i = 0; i < result.cf_paths.size(); i++) {
-    DeleteScheduler::CleanupDirectory(db_options.env, sfm,
-                                      result.cf_paths[i].path)
-        .PermitUncheckedError();
+  // was not used). A read-only or secondary instance does not own them.
+  if (!read_only) {
+    auto sfm =
+        static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
+    for (size_t i = 0; i < result.cf_paths.size(); i++) {
+      DeleteScheduler::CleanupDirectory(db_options.env, sfm,
+                                        result.cf_paths[i].path)
+          .PermitUncheckedError();
+    }
   }
 
   if (result.cf_paths.empty()) {
