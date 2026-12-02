@@ -1442,6 +1442,19 @@ class LevelIterator final : public InternalIterator {
                *read_options_.iterate_upper_bound, /*b_has_ts=*/false) >= 0;
   }
 
+  bool KeyReachedLowerBound(const Slice& internal_key) {
+    return read_options_.iterate_lower_bound != nullptr &&
+           user_comparator_.CompareWithoutTimestamp(
+               ExtractUserKey(internal_key), /*a_has_ts=*/true,
+               *read_options_.iterate_lower_bound, /*b_has_ts=*/false) < 0;
+  }
+
+  void ResetToEmpty() {
+    SetFileIterator(nullptr);
+    ClearRangeTombstoneIter();
+    CheckMayBeOutOfLowerBound();
+  }
+
   template <bool IsSeek>
   void SampleRead() {
     bool sampled =
@@ -1728,13 +1741,15 @@ void LevelIterator::SeekForPrev(const Slice& target) {
   // Seek beyond this level's smallest key
   if (new_file_index == 0 &&
       icomparator_.Compare(target, file_smallest_key(0)) < 0) {
-    SetFileIterator(nullptr);
-    ClearRangeTombstoneIter();
-    CheckMayBeOutOfLowerBound();
+    ResetToEmpty();
     return;
   }
   if (new_file_index >= flevel_->num_files) {
     new_file_index = flevel_->num_files - 1;
+  }
+  if (KeyReachedLowerBound(file_largest_key(new_file_index))) {
+    ResetToEmpty();
+    return;
   }
 
   InitFileIterator(new_file_index, /*seek_target=*/nullptr);
@@ -1777,6 +1792,10 @@ void LevelIterator::SeekToFirst() {
 void LevelIterator::SeekToLast() {
   prefix_exhausted_ = false;
   ClearSentinel();
+  if (KeyReachedLowerBound(file_largest_key(flevel_->num_files - 1))) {
+    ResetToEmpty();
+    return;
+  }
   InitFileIterator(flevel_->num_files - 1, /*seek_target=*/nullptr);
   if (file_iter_.iter() != nullptr) {
     file_iter_.SeekToLast();
@@ -1918,9 +1937,11 @@ void LevelIterator::SkipEmptyFileBackward() {
   while (!to_return_sentinel_ &&
          (file_iter_.iter() == nullptr ||
           (!file_iter_.Valid() && file_iter_.status().ok()))) {
-    // Move to previous file
-    if (file_index_ == 0) {
-      // Already the first file
+    // Move to previous file unless already at file 0 or the previous file's
+    // largest key (which bounds both point keys and range tombstones in that
+    // file) is strictly below iterate_lower_bound.
+    if (file_index_ == 0 ||
+        KeyReachedLowerBound(file_largest_key(file_index_ - 1))) {
       SetFileIterator(nullptr);
       ClearRangeTombstoneIter();
       return;
