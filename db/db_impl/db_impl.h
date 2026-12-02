@@ -2010,6 +2010,9 @@ class DBImpl : public DB
   void NotifyOnMemTableSealed(ColumnFamilyData* cfd,
                               const MemTableInfo& mem_table_info);
 
+  void NotifyOnColumnFamilyImported(ColumnFamilyData* cfd,
+                                    ImportColumnFamilyJob& import_job);
+
   void NotifyOnExternalFileIngested(
       ColumnFamilyData* cfd, const ExternalSstFileIngestionJob& ingestion_job);
 
@@ -4114,25 +4117,26 @@ class DBImpl : public DB
   // State is protected with db mutex.
   std::list<uint64_t> pending_outputs_;
 
-  // While a flush or compaction might still report its output files to
-  // listeners (OnFlushCompleted(), OnCompactionCompleted(),
-  // OnCompactFilesCompleted()), its pending_outputs_ number is also kept here.
-  // While an ingestion might still report its files (OnExternalFileIngested()),
-  // the smallest first reserved file number of its committed handles is kept
-  // here. The purge does not delete obsolete SST files reported by VersionSet
-  // that are numbered at or above the smallest entry, and a full-scan purge
-  // also keeps SST files that it finds in the DB directories at or above it, so
-  // neither deletes a reported file before the callbacks return. EventListener
-  // documents this as best effort ("File lifetime" in listener.h). A compaction
-  // registers just before installing its outputs, because it can run for a
-  // long time (e.g. a remote compaction waiting in CompactionService::Wait()).
-  // A flush registers when it starts, because flushes are short and a flush can
-  // install its outputs over several MANIFEST writes. CompactFiles() registers
-  // just before installing its outputs. An ingestion registers just before
-  // installing its files, and purges after releasing its entry. A flush or
-  // compaction, including CompactFiles(), holds a pending_outputs_ entry at or
-  // below its entry here until its callbacks return, but a prepared ingestion
-  // holds none, so only ingestions move the full-scan cutoff. Nothing is
+  // While a flush, compaction or column family import might still report its
+  // output files to listeners (OnFlushCompleted(), OnCompactionCompleted(),
+  // OnCompactFilesCompleted(), OnColumnFamilyImported()), its pending_outputs_
+  // number is also kept here. While an ingestion might still report its files
+  // (OnExternalFileIngested()), the smallest first reserved file number of its
+  // committed handles is kept here. The purge does not delete obsolete SST
+  // files reported by VersionSet that are numbered at or above the smallest
+  // entry, and a full-scan purge also keeps SST files that it finds in the DB
+  // directories at or above it, so neither deletes a reported file before the
+  // callbacks return. EventListener documents this as best effort ("File
+  // lifetime" in listener.h). A compaction registers just before installing
+  // its outputs, because it can run for a long time (e.g. a remote compaction
+  // waiting in CompactionService::Wait()). A flush registers when it starts,
+  // because flushes are short and a flush can install its outputs over several
+  // MANIFEST writes. CompactFiles() registers just before installing its
+  // outputs. An ingestion or import registers just before installing its
+  // files, and purges after releasing its entry. A flush, compaction or import
+  // holds a pending_outputs_ entry at or below its entry here until its
+  // callbacks return, but a prepared ingestion holds none, so only ingestions
+  // move the full-scan cutoff. Nothing is
   // registered when no listeners are configured.
   //
   // This is a deliberate compromise with diminishing returns in mind: the

@@ -574,6 +574,33 @@ struct ExternalFileIngestionInfo {
   Temperature temperature = Temperature::kUnknown;
 };
 
+// A table file that CreateColumnFamilyWithImport() added to the new column
+// family
+struct ImportedTableFileInfo {
+  // Path of the file inside the DB
+  std::string file_path;
+  uint64_t file_number = 0;
+  // The level where the import placed the file in the new column family. By
+  // the time OnColumnFamilyImported() runs, a compaction may already have
+  // moved the file to another level or compacted it away. Such a compaction
+  // is reported by its own OnCompactionCompleted(), possibly before
+  // OnColumnFamilyImported().
+  int level = 0;
+  uint64_t file_size = 0;
+  // The temperature that RocksDB records for the file in the MANIFEST, the
+  // same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
+  TableProperties table_properties;
+};
+
+struct ColumnFamilyImportInfo {
+  // The name and ID of the column family that the import created
+  std::string cf_name;
+  uint32_t cf_id = 0;
+  // Every table file that the import added to the new column family
+  std::vector<ImportedTableFileInfo> files;
+};
+
 // Result of auto background error recovery
 struct BackgroundErrorRecoveryInfo {
   // The original error that triggered the recovery
@@ -929,6 +956,18 @@ class EventListener : public Customizable {
   // will be blocked from finishing.
   virtual void OnExternalFileIngested(
       DB* /*db*/, const ExternalFileIngestionInfo& /*info*/) {}
+
+  // A callback function for RocksDB which will be called after
+  // CreateColumnFamilyWithImport() creates a column family from the given
+  // files, with every table file that the import added to it. Not called if
+  // the import fails. Imported files are not reported to
+  // OnExternalFileIngested().
+  //
+  // Note that this function runs on the same thread as
+  // CreateColumnFamilyWithImport(), which does not return before this
+  // function does.
+  virtual void OnColumnFamilyImported(DB* /*db*/,
+                                      const ColumnFamilyImportInfo& /*info*/) {}
 
   // A callback function for RocksDB which will be called before setting the
   // background error status to a non-OK value. The new background error status
