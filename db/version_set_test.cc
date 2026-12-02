@@ -5165,6 +5165,88 @@ TEST_P(ChargeFileMetadataTestWithParam, Basic) {
     EXPECT_TRUE(s.ok());
   }
 }
+namespace {
+struct GuardedLevelSummary {
+  VersionStorageInfo::LevelSummaryStorage storage;
+  char guard[256];
+
+  void ResetGuard() { std::fill(guard, guard + sizeof(guard), '\x7f'); }
+
+  bool GuardIntact() const {
+    for (size_t i = 0; i < sizeof(guard); ++i) {
+      if (guard[i] != '\x7f') {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+}  // namespace
+
+TEST(VersionStorageInfoLevelSummaryTest, NoOverflowForLongSummary) {
+  // A large num_levels makes the per-level "files[...]" list fill most of the
+  // 1000-byte scratch buffer, so the following "max score" append is truncated
+  // but still reports its full would-be length. That used to push the running
+  // length past the buffer end, and the trailing "files need compaction" append
+  // then computed a negative size that wrapped to a huge size_t and wrote past
+  // the caller's stack buffer. This part of LevelSummary runs for every
+  // compaction style, so use universal here to avoid needing per-level byte
+  // targets (level_max_bytes_), which are only set up by the private level
+  // compaction init path.
+  constexpr int kNumLevels = 500;
+  const Comparator* ucmp = BytewiseComparator();
+  InternalKeyComparator icmp(ucmp);
+  std::shared_ptr<CountingLogger> logger(new CountingLogger());
+  Options options = GetOptionsWithNumLevels(kNumLevels, logger);
+  ImmutableOptions ioptions(options);
+  MutableCFOptions mutable_cf_options(options);
+  VersionStorageInfo vstorage(
+      &icmp, ucmp, kNumLevels, kCompactionStyleUniversal,
+      /*src_vstorage=*/nullptr, /*_force_consistency_checks=*/false,
+      EpochNumberRequirement::kMustPresent, ioptions.clock,
+      mutable_cf_options.bottommost_file_compaction_delay, OffpeakTimeOption(),
+      PeriodicCompactionPhaseParams{});
+
+  // One file per level grows the "files[...]" list; also mark level 0's file so
+  // the trailing "files need compaction" branch is taken.
+  FileMetaData* marked = nullptr;
+  for (int level = 0; level < kNumLevels; ++level) {
+    constexpr SequenceNumber seq = 0;
+    FileMetaData* f = new FileMetaData(
+        static_cast<uint32_t>(level + 1), 0, 0,
+        InternalKey("a", seq, kTypeValue), InternalKey("b", seq, kTypeValue),
+        seq, seq, /*marked_for_compact=*/false, Temperature::kUnknown,
+        kInvalidBlobFileNumber, kUnknownOldestAncestorTime,
+        kUnknownFileCreationTime, kUnknownEpochNumber, kUnknownFileChecksum,
+        kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
+        /*user_defined_timestamps_persisted=*/true, /*min timestamp=*/"",
+        /*max timestamp=*/"");
+    vstorage.AddFile(level, f);
+    if (level == 0) {
+      marked = f;
+    }
+  }
+  // Populate the "files need compaction" branch without needing a finalized
+  // version.
+  vstorage.TEST_AddFileMarkedForCompaction(0, marked);
+
+  GuardedLevelSummary buf;
+  buf.ResetGuard();
+  const char* summary = vstorage.LevelSummary(&buf.storage);
+  // The summary stays inside the scratch buffer and is NUL-terminated there.
+  ASSERT_LT(std::string(summary).size(), sizeof(buf.storage.buffer));
+  // And nothing was written past the end of the storage.
+  ASSERT_TRUE(buf.GuardIntact());
+
+  for (int level = 0; level < vstorage.num_levels(); ++level) {
+    for (auto* f : vstorage.LevelFiles(level)) {
+      if (--f->refs == 0) {
+        delete f;
+      }
+    }
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
