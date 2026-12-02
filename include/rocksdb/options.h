@@ -71,6 +71,7 @@ class IODispatcher;
 
 struct Options;
 struct DbPath;
+struct IODebugContext;
 
 using FileTypeSet = SmallEnumSet<FileType, FileType::kBlobFile>;
 using CompactionStyleSet =
@@ -2896,6 +2897,14 @@ struct ReadOptions {
   // request_id may not be unique to each RocksDB api call - it could refer to
   // an application level request that results in multiple RocksDB api calls
   const std::string* request_id = nullptr;
+
+  // Optional. Collect ReadSource information for this read (see
+  // rocksdb/read_source.h). RocksDB uses only this context's read_source_state;
+  // other fields are neither read nor filled in. The caller owns the context:
+  // keep it alive and do not change read_source_state until the read call
+  // returns or the iterator is destroyed, including IO cleanup. Copying
+  // ReadOptions copies only the pointer.
+  IODebugContext* io_debug_context = nullptr;
 
   // *** END per-request settings for internal team use only ***
 
