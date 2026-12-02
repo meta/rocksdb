@@ -4,16 +4,26 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "db/blob/blob_constants.h"
 #include "db/db_test_util.h"
+#include "file/filename.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/sst_file_writer.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/testutil.h"
+#include "util/defer.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -86,6 +96,68 @@ class ImportColumnFamilyTest : public DBTestBase {
   ColumnFamilyHandle* import_cfh2_;
   ExportImportFilesMetaData* metadata_ptr_;
   ExportImportFilesMetaData* metadata_ptr2_;
+};
+
+// Records OnColumnFamilyImported() calls. Optionally blocks inside the first
+// one until released.
+class ImportListener : public EventListener {
+ public:
+  explicit ImportListener(bool block)
+      : block_(block),
+        blocked_future_(blocked_.get_future()),
+        release_future_(release_.get_future().share()) {}
+
+  void OnColumnFamilyImported(DB* db,
+                              const ColumnFamilyImportInfo& info) override {
+    bool first = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      first = infos_.empty();
+      infos_.push_back(info);
+      for (const ImportedTableFileInfo& f : info.files) {
+        if (!db->GetEnv()->FileExists(f.file_path).ok()) {
+          ++missing_files_;
+        }
+      }
+    }
+    if (block_ && first) {
+      blocked_.set_value();
+      release_future_.wait();
+    }
+  }
+
+  // Returns false if the callback has not blocked within minutes
+  bool WaitUntilBlocked() {
+    return blocked_future_.wait_for(std::chrono::minutes(5)) ==
+           std::future_status::ready;
+  }
+
+  void Release() {
+    if (!released_.exchange(true)) {
+      release_.set_value();
+    }
+  }
+
+  std::vector<ColumnFamilyImportInfo> Infos() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return infos_;
+  }
+
+  int MissingFiles() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return missing_files_;
+  }
+
+ private:
+  const bool block_;
+  std::mutex mutex_;
+  std::vector<ColumnFamilyImportInfo> infos_;
+  int missing_files_ = 0;
+  std::atomic<bool> released_{false};
+  std::promise<void> blocked_;
+  std::future<void> blocked_future_;
+  std::promise<void> release_;
+  std::shared_future<void> release_future_;
 };
 
 TEST_F(ImportColumnFamilyTest, ImportSSTFileWriterFiles) {
@@ -756,6 +828,8 @@ TEST_F(ImportColumnFamilyTest, ImportColumnFamilyNegativeTest) {
 
 TEST_F(ImportColumnFamilyTest, ImportMultiColumnFamilyTest) {
   Options options = CurrentOptions();
+  auto listener = std::make_shared<ImportListener>(/*block=*/false);
+  options.listeners.push_back(listener);
   CreateAndReopenWithCF({"koko"}, options);
 
   for (int i = 0; i < 100; ++i) {
@@ -816,6 +890,12 @@ TEST_F(ImportColumnFamilyTest, ImportMultiColumnFamilyTest) {
                                                              metadata_ptr2_};
   ASSERT_OK(db_->CreateColumnFamilyWithImport(options, "toto", import_options,
                                               metadatas, &import_cfh_));
+  // One import, one report with the files of both metadata
+  const std::vector<ColumnFamilyImportInfo> infos = listener->Infos();
+  ASSERT_EQ(infos.size(), 1U);
+  ASSERT_EQ(infos[0].files.size(),
+            metadata_ptr_->files.size() + metadata_ptr2_->files.size());
+  ASSERT_EQ(listener->MissingFiles(), 0);
 
   std::string value1;
   std::string value2;
@@ -1284,6 +1364,190 @@ TEST_F(ImportColumnFamilyTest, ImportRejectsBlobFiles) {
   ASSERT_OK(db_->CreateColumnFamilyWithImport(options, "yoyo", import_options,
                                               *metadata_ptr_, &import_cfh2_));
   ASSERT_NE(import_cfh2_, nullptr);
+}
+
+TEST_F(ImportColumnFamilyTest, OnColumnFamilyImported) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  auto listener = std::make_shared<ImportListener>(/*block=*/false);
+  options.listeners.push_back(listener);
+  CreateAndReopenWithCF({"koko"}, options);
+
+  // Files in L0 and L1
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(Put(1, Key(i), Key(i) + "_val"));
+  }
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(
+      db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
+  for (int i = 0; i < 50; ++i) {
+    ASSERT_OK(Put(1, Key(i), Key(i) + "_overwrite"));
+  }
+  ASSERT_OK(Flush(1));
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  ASSERT_OK(checkpoint->ExportColumnFamily(handles_[1], export_files_dir_,
+                                           &metadata_ptr_));
+  delete checkpoint;
+  ASSERT_EQ(metadata_ptr_->files.size(), 2U);
+
+  // A failed import reports nothing
+  {
+    ExportImportFilesMetaData missing = *metadata_ptr_;
+    missing.files[0].name = "/999999.sst";
+    const Status s = db_->CreateColumnFamilyWithImport(
+        options, "toto", ImportColumnFamilyOptions(), missing, &import_cfh_);
+    ASSERT_EQ(s.code(), Status::kIOError) << s.ToString();
+    ASSERT_EQ(import_cfh_, nullptr);
+    ASSERT_TRUE(listener->Infos().empty());
+  }
+
+  // Until the import installs its files, it keeps no obsolete files for its
+  // listeners: after the import has copied its files, but before it installs
+  // them, a compaction of files numbered above the import's file numbers
+  // deletes them.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CreateColumnFamilyWithImport:BeforeInstall", [&](void* /*arg*/) {
+        for (int file = 0; file < 2; ++file) {
+          ASSERT_OK(Put(1, Key(0), "during_import" + std::to_string(file)));
+          ASSERT_OK(Flush(1));
+        }
+        std::vector<LiveFileMetaData> live_files;
+        db_->GetLiveFilesMetaData(&live_files);
+        std::vector<std::string> koko_files;
+        for (const LiveFileMetaData& f : live_files) {
+          if (f.column_family_name == "koko") {
+            koko_files.push_back(f.db_path + f.name);
+          }
+        }
+        ASSERT_EQ(koko_files.size(), 4U);
+        ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                                    nullptr));
+        ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+        for (const std::string& path : koko_files) {
+          ASSERT_EQ(env_->FileExists(path).code(), Status::kNotFound) << path;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->CreateColumnFamilyWithImport(options, "toto",
+                                              ImportColumnFamilyOptions(),
+                                              *metadata_ptr_, &import_cfh_));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_NE(import_cfh_, nullptr);
+
+  const std::vector<ColumnFamilyImportInfo> infos = listener->Infos();
+  ASSERT_EQ(infos.size(), 1U);
+  const ColumnFamilyImportInfo& info = infos[0];
+  ASSERT_EQ(info.cf_name, "toto");
+  ASSERT_EQ(info.cf_id, import_cfh_->GetID());
+  ASSERT_EQ(listener->MissingFiles(), 0);
+
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  std::map<uint64_t, LiveFileMetaData> imported_live_files;
+  for (const LiveFileMetaData& f : live_files) {
+    if (f.column_family_name == "toto") {
+      imported_live_files[f.file_number] = f;
+    }
+  }
+  TablePropertiesCollection props;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(import_cfh_, &props));
+  std::map<uint64_t, std::string> props_by_number;
+  for (const auto& [path, tp] : props) {
+    props_by_number[TableFileNameToNumber(path)] = tp->ToString();
+  }
+  ASSERT_EQ(info.files.size(), imported_live_files.size());
+  std::set<int> levels;
+  for (const ImportedTableFileInfo& f : info.files) {
+    SCOPED_TRACE(f.file_path);
+    ASSERT_EQ(TableFileNameToNumber(f.file_path), f.file_number);
+    const std::map<uint64_t, LiveFileMetaData>::const_iterator it =
+        imported_live_files.find(f.file_number);
+    ASSERT_NE(it, imported_live_files.end());
+    ASSERT_EQ(f.level, it->second.level);
+    ASSERT_EQ(f.file_size, it->second.size);
+    ASSERT_EQ(f.temperature, it->second.temperature);
+    ASSERT_EQ(f.table_properties.ToString(), props_by_number[f.file_number]);
+    levels.insert(f.level);
+  }
+  ASSERT_EQ(levels, (std::set<int>{0, 1}));
+}
+
+TEST_F(ImportColumnFamilyTest, ImportedFileNotDeletedDuringCallback) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  auto listener = std::make_shared<ImportListener>(/*block=*/true);
+  options.listeners.push_back(listener);
+  CreateAndReopenWithCF({"koko"}, options);
+
+  // Two overlapping L0 files, so that a compaction rewrites them
+  for (int file = 0; file < 2; ++file) {
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_OK(Put(1, Key(i), Key(i) + "_" + std::to_string(file)));
+    }
+    ASSERT_OK(Flush(1));
+  }
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  ASSERT_OK(checkpoint->ExportColumnFamily(handles_[1], export_files_dir_,
+                                           &metadata_ptr_));
+  delete checkpoint;
+  ASSERT_EQ(metadata_ptr_->files.size(), 2U);
+
+  // The new column family compacts its L0 files as soon as it exists
+  Options import_cf_options = options;
+  import_cf_options.disable_auto_compactions = false;
+  import_cf_options.level0_file_num_compaction_trigger = 2;
+  port::Thread import_thread([&]() {
+    ASSERT_OK(db_->CreateColumnFamilyWithImport(import_cf_options, "toto",
+                                                ImportColumnFamilyOptions(),
+                                                *metadata_ptr_, &import_cfh_));
+  });
+  bool joined = false;
+  auto release_and_join = [&]() {
+    if (!joined) {
+      joined = true;
+      listener->Release();
+      import_thread.join();
+    }
+  };
+  Defer release_on_exit(release_and_join);
+  ASSERT_TRUE(listener->WaitUntilBlocked());
+  const std::vector<ColumnFamilyImportInfo> infos = listener->Infos();
+  ASSERT_EQ(infos.size(), 1U);
+  ASSERT_EQ(infos[0].files.size(), 2U);
+
+  // While OnColumnFamilyImported() is still running, the compaction replaces
+  // the imported files and purges obsolete files.
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  int num_imported_cf_files = 0;
+  for (const LiveFileMetaData& live : live_files) {
+    if (live.column_family_name == "toto") {
+      ++num_imported_cf_files;
+      for (const ImportedTableFileInfo& f : infos[0].files) {
+        ASSERT_NE(live.file_number, f.file_number);
+      }
+    }
+  }
+  ASSERT_EQ(num_imported_cf_files, 1);
+  for (const ImportedTableFileInfo& f : infos[0].files) {
+    ASSERT_OK(env_->FileExists(f.file_path));
+  }
+
+  // The import deletes them after the callback returns
+  release_and_join();
+  ASSERT_NE(import_cfh_, nullptr);
+  for (const ImportedTableFileInfo& f : infos[0].files) {
+    ASSERT_EQ(env_->FileExists(f.file_path).code(), Status::kNotFound)
+        << f.file_path;
+  }
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), import_cfh_, Key(0), &value));
+  ASSERT_EQ(Key(0) + "_1", value);
 }
 }  // namespace ROCKSDB_NAMESPACE
 

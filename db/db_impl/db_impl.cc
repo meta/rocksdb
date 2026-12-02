@@ -9114,6 +9114,9 @@ Status DBImpl::CreateColumnFamilyWithImport(
   dummy_edit.MarkForegroundOperation();
   uint64_t next_file_number = 0;
   std::unique_ptr<std::list<uint64_t>::iterator> pending_output_elem;
+  // Keeps the imported files until OnColumnFamilyImported() returns, even if
+  // they become obsolete (see listener_pending_outputs_)
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output;
   {
     // Lock db mutex
     InstrumentedMutexLock l(&mutex_);
@@ -9147,6 +9150,7 @@ Status DBImpl::CreateColumnFamilyWithImport(
     status = import_job.Prepare(next_file_number, sv);
     CleanupSuperVersion(sv);
   }
+  TEST_SYNC_POINT("DBImpl::CreateColumnFamilyWithImport:BeforeInstall");
 
   if (status.ok()) {
     SuperVersionContext sv_context(true /*create_superversion*/);
@@ -9165,6 +9169,9 @@ Status DBImpl::CreateColumnFamilyWithImport(
       num_running_ingest_file_++;
       assert(!cfd->IsDropped());
       mutex_.AssertHeld();
+      // Imported files can only become obsolete once installed
+      listener_pending_output =
+          CaptureListenerPendingOutput(**pending_output_elem);
       status = import_job.Run();
 
       // Install job edit [Mutex will be unlocked here]
@@ -9194,9 +9201,19 @@ Status DBImpl::CreateColumnFamilyWithImport(
     sv_context.Clean();
   }
 
-  {
-    InstrumentedMutexLock l(&mutex_);
-    ReleaseFileNumberFromPendingOutputs(pending_output_elem);
+  if (status.ok()) {
+    NotifyOnColumnFamilyImported(cfd, import_job);
+  }
+  mutex_.Lock();
+  ReleaseFileNumberFromPendingOutputs(pending_output_elem);
+  if (listener_pending_output.has_value()) {
+    ReleaseListenerPendingOutput(listener_pending_output);
+    // Delete the obsolete files that the listener entry kept
+    UnlockAndPurgeObsoleteFiles(
+        /*sv_to_free=*/nullptr,
+        immutable_db_options_.avoid_unnecessary_blocking_io);
+  } else {
+    mutex_.Unlock();
   }
 
   import_job.Cleanup(status);
@@ -9495,6 +9512,40 @@ Status DBImpl::VerifyFullFileChecksum(const std::string& file_checksum_expected,
     }
   }
   return s;
+}
+
+void DBImpl::NotifyOnColumnFamilyImported(ColumnFamilyData* cfd,
+                                          ImportColumnFamilyJob& import_job) {
+  if (immutable_db_options_.listeners.empty()) {
+    return;
+  }
+  UnorderedMap<uint64_t, IngestedFileInfo*> imported_files;
+  for (std::vector<IngestedFileInfo>& files : import_job.files_to_import()) {
+    for (IngestedFileInfo& f : files) {
+      imported_files.emplace(f.fd.GetNumber(), &f);
+    }
+  }
+  ColumnFamilyImportInfo info;
+  info.cf_name = cfd->GetName();
+  info.cf_id = cfd->GetID();
+  for (const auto& [level, meta] : import_job.edit()->GetNewFiles()) {
+    ImportedTableFileInfo& file = info.files.emplace_back();
+    file.file_number = meta.fd.GetNumber();
+    file.level = level;
+    file.file_size = meta.fd.GetFileSize();
+    file.temperature = meta.temperature;
+    const UnorderedMap<uint64_t, IngestedFileInfo*>::iterator it =
+        imported_files.find(file.file_number);
+    assert(it != imported_files.end());
+    if (it != imported_files.end()) {
+      file.file_path = it->second->internal_file_path;
+      // Nothing reads the job's copy after Run()
+      file.table_properties = std::move(it->second->table_properties);
+    }
+  }
+  for (const auto& listener : immutable_db_options_.listeners) {
+    listener->OnColumnFamilyImported(this, info);
+  }
 }
 
 void DBImpl::NotifyOnExternalFileIngested(
