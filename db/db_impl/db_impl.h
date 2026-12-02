@@ -4117,24 +4117,33 @@ class DBImpl : public DB
   // While a flush or compaction might still report its output files to
   // listeners (OnFlushCompleted(), OnCompactionCompleted(),
   // OnCompactFilesCompleted()), its pending_outputs_ number is also kept here.
-  // The purge does not delete obsolete SST files reported by VersionSet that
-  // are numbered at or above the smallest entry, so it does not delete a
-  // reported file before the callbacks return. EventListener documents this as
-  // best effort ("File lifetime" in listener.h). A compaction registers just
-  // before installing its outputs, because it can run for a long time (e.g. a
-  // remote compaction waiting in CompactionService::Wait()). A flush registers
-  // when it starts, because flushes are short and a flush can install its
-  // outputs over several MANIFEST writes. CompactFiles() registers just before
-  // installing its outputs, and keeps its pending_outputs_ entry until its
-  // callback returns, so that a full-scan purge also keeps its outputs. Nothing
-  // is registered when no listeners are configured.
+  // While an ingestion might still report its files (OnExternalFileIngested()),
+  // the smallest first reserved file number of its committed handles is kept
+  // here. The purge does not delete obsolete SST files reported by VersionSet
+  // that are numbered at or above the smallest entry, and a full-scan purge
+  // also keeps SST files that it finds in the DB directories at or above it, so
+  // neither deletes a reported file before the callbacks return. EventListener
+  // documents this as best effort ("File lifetime" in listener.h). A compaction
+  // registers just before installing its outputs, because it can run for a
+  // long time (e.g. a remote compaction waiting in CompactionService::Wait()).
+  // A flush registers when it starts, because flushes are short and a flush can
+  // install its outputs over several MANIFEST writes. CompactFiles() registers
+  // just before installing its outputs. An ingestion registers just before
+  // installing its files, and purges after releasing its entry. A flush or
+  // compaction, including CompactFiles(), holds a pending_outputs_ entry at or
+  // below its entry here until its callbacks return, but a prepared ingestion
+  // holds none, so only ingestions move the full-scan cutoff. Nothing is
+  // registered when no listeners are configured.
   //
   // This is a deliberate compromise with diminishing returns in mind: the
   // number is only a lower bound, so this also keeps unrelated obsolete SST
-  // files created after the job started, for as long as the flush or the
-  // completion callbacks run. Tracking exact output file numbers would avoid
-  // that, but needs them passed out of MemTableList and CompactionJob at each
-  // install site, only to delete some files a little sooner.
+  // files created after the job started (for an ingestion, after it reserved
+  // its file numbers), for as long as the flush or the completion callbacks
+  // run. Tracking exact output file numbers would avoid that, but needs them
+  // passed out of MemTableList and CompactionJob at each install site, only to
+  // delete some files a little sooner. An ingestion knows its exact reserved
+  // file numbers (pending_ingestion_outputs_), but uses the same lower bound
+  // to keep a single mechanism for all jobs.
   //
   // A multiset because compactions register out of number order.
   // State is protected with db mutex.
