@@ -49,6 +49,9 @@ struct IODispatcherOptions {
  *
  * ReadSets have RAII semantics, meaning on destruction they will cancel any on
  * going IO, and release the underlying pinned blocks.
+ * Read-source state and its request ID are captured at SubmitJob so deferred
+ * work does not borrow the initiating diagnostic context. The other IOJob
+ * inputs, including its table reader, retain their existing lifetime rules.
  *
  * IODispatcher main goal is to act as control plane for all readers using the
  * dispatcher, allowing for future ratelimiting and smarter dispatching policies
@@ -250,6 +253,11 @@ class ReadSet {
 
   // Job data
   std::shared_ptr<IOJob> job_;
+
+  // Submission-time diagnostic snapshot for deferred I/O. Present only when
+  // read-source collection is enabled; owns the request ID and shared byte.
+  std::shared_ptr<IODebugContext> read_source_debug_context_;
+  ReadOptions GetReadOptions() const;
 
   // FileSystem for calling AbortIO in destructor
   std::shared_ptr<FileSystem> fs_;

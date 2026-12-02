@@ -175,14 +175,16 @@ Status BlobFileCache::OpenBlobFileReader(
     }
   }
 
+  ReadOptions open_read_options = read_options;
+  open_read_options.io_debug_context = nullptr;
   Status s = BlobFileReader::Create(
-      *immutable_options_, read_options, file_options, column_family_id_,
+      *immutable_options_, open_read_options, file_options, column_family_id_,
       blob_file_read_hist_, blob_file.file_number, io_tracer_,
       /*skip_footer_validation=*/false, blob_file_reader);
   if (!s.ok() && s.IsCorruption() && allow_footer_skip_retry) {
     blob_file_reader->reset();
     s = BlobFileReader::Create(
-        *immutable_options_, read_options, file_options, column_family_id_,
+        *immutable_options_, open_read_options, file_options, column_family_id_,
         blob_file_read_hist_, blob_file.file_number, io_tracer_,
         /*skip_footer_validation=*/true, blob_file_reader);
   }

@@ -13,11 +13,17 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <any>
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #ifndef OS_WIN
 #include <unistd.h>
@@ -49,6 +55,7 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/read_source.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/snapshot.h"
@@ -81,6 +88,615 @@ class DBTest : public DBTestBase {
  public:
   DBTest() : DBTestBase("db_test", /*env_do_fsync=*/false) {}
 };
+
+namespace {
+
+enum class ReadSourceDBOperation {
+  kRead,
+  kMultiRead,
+  kReadAsync,
+  kPrefetch,
+  kFSBufferRead,
+};
+
+struct ReadSourceDBObservation {
+  FileType file_type;
+  uint64_t offset;
+  size_t length;
+  uint64_t file_size;
+  bool has_debug_context;
+  const std::atomic<uint8_t>* source_state;
+  bool has_root_diagnostics;
+  ReadSourceDBOperation operation;
+};
+
+class ReadSourceDBObservations {
+ public:
+  void Record(FileType type, uint64_t offset, size_t length, uint64_t file_size,
+              IODebugContext* dbg, ReadSourceDBOperation operation) {
+    if (dbg != nullptr && dbg->read_source_state != nullptr) {
+      dbg->read_source_state->fetch_or(
+          static_cast<uint8_t>(ReadSource::kRemoteStorage),
+          std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    reads_.push_back(
+        {type, offset, length, file_size, dbg != nullptr,
+         dbg != nullptr ? dbg->read_source_state.get() : nullptr,
+         dbg != nullptr &&
+             (dbg->cost_info.has_value() || !dbg->msg.empty() ||
+              !dbg->counters.empty() || dbg->request_id != nullptr),
+         operation});
+  }
+
+  void RecordTableOpen(const ReadOptions& options) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++table_opens_;
+    if (options.io_debug_context != nullptr) {
+      ++table_opens_with_context_;
+    }
+  }
+
+  std::vector<ReadSourceDBObservation> Reads() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reads_;
+  }
+
+  std::pair<size_t, size_t> TableOpens() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {table_opens_, table_opens_with_context_};
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reads_.clear();
+    table_opens_ = 0;
+    table_opens_with_context_ = 0;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<ReadSourceDBObservation> reads_;
+  size_t table_opens_ = 0;
+  size_t table_opens_with_context_ = 0;
+};
+
+class ReadSourceDBFile : public FSRandomAccessFileOwnerWrapper {
+ public:
+  ReadSourceDBFile(std::unique_ptr<FSRandomAccessFile> file, FileType type,
+                   uint64_t file_size,
+                   std::shared_ptr<ReadSourceDBObservations> observations,
+                   bool fs_buffers)
+      : FSRandomAccessFileOwnerWrapper(std::move(file)),
+        type_(type),
+        file_size_(file_size),
+        observations_(std::move(observations)),
+        fs_buffers_(fs_buffers) {}
+
+  IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                Slice* result, char* scratch,
+                IODebugContext* dbg) const override {
+    observations_->Record(type_, offset, n, file_size_, dbg,
+                          ReadSourceDBOperation::kRead);
+    return target()->Read(offset, n, options, result, scratch, dbg);
+  }
+
+  IOStatus MultiRead(FSReadRequest* requests, size_t count,
+                     const IOOptions& options, IODebugContext* dbg) override {
+    if (!fs_buffers_) {
+      for (size_t i = 0; i < count; ++i) {
+        observations_->Record(type_, requests[i].offset, requests[i].len,
+                              file_size_, dbg,
+                              ReadSourceDBOperation::kMultiRead);
+      }
+      return target()->MultiRead(requests, count, options, dbg);
+    }
+    for (size_t i = 0; i < count; ++i) {
+      FSReadRequest& request = requests[i];
+      const bool allocate_buffer = request.scratch == nullptr;
+      observations_->Record(type_, request.offset, request.len, file_size_, dbg,
+                            allocate_buffer
+                                ? ReadSourceDBOperation::kFSBufferRead
+                                : ReadSourceDBOperation::kMultiRead);
+      if (allocate_buffer) {
+        request.fs_scratch = FSAllocationPtr(
+            new char[request.len],
+            [](void* buffer) { delete[] static_cast<char*>(buffer); });
+      }
+      char* scratch = allocate_buffer
+                          ? static_cast<char*>(request.fs_scratch.get())
+                          : request.scratch;
+      request.status = target()->Read(request.offset, request.len, options,
+                                      &request.result, scratch, dbg);
+    }
+    return IOStatus::OK();
+  }
+
+  IOStatus ReadAsync(FSReadRequest& request, const IOOptions&,
+                     std::function<void(FSReadRequest&, void*)>, void*,
+                     void** io_handle, IOHandleDeleter* deleter,
+                     IODebugContext* dbg) override {
+    observations_->Record(type_, request.offset, request.len, file_size_, dbg,
+                          ReadSourceDBOperation::kReadAsync);
+    *io_handle = nullptr;
+    *deleter = nullptr;
+    return IOStatus::NotSupported("deterministic synchronous fallback");
+  }
+
+  IOStatus Prefetch(uint64_t offset, size_t n, const IOOptions& options,
+                    IODebugContext* dbg) override {
+    observations_->Record(type_, offset, n, file_size_, dbg,
+                          ReadSourceDBOperation::kPrefetch);
+    return target()->Prefetch(offset, n, options, dbg);
+  }
+
+ private:
+  FileType type_;
+  uint64_t file_size_;
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+  bool fs_buffers_;
+};
+
+class ReadSourceDBFS : public FileSystemWrapper {
+ public:
+  explicit ReadSourceDBFS(
+      std::shared_ptr<ReadSourceDBObservations> observations)
+      : FileSystemWrapper(FileSystem::Default()),
+        observations_(std::move(observations)) {}
+
+  const char* Name() const override { return "ReadSourceDBFS"; }
+
+  void EnableFilesystemPrefetch() { fs_prefetch_enabled_ = true; }
+  void EnableAsyncFallback() { async_fallback_enabled_ = true; }
+  void EnableFSBuffers() { fs_buffers_enabled_ = true; }
+
+  void SupportedOps(int64_t& supported) override {
+    target()->SupportedOps(supported);
+    const int64_t optional_ops = (int64_t{1} << FSSupportedOps::kFSPrefetch) |
+                                 (int64_t{1} << FSSupportedOps::kAsyncIO) |
+                                 (int64_t{1} << FSSupportedOps::kFSBuffer);
+    supported &= ~optional_ops;
+    if (fs_prefetch_enabled_) {
+      supported |= int64_t{1} << FSSupportedOps::kFSPrefetch;
+    }
+    if (async_fallback_enabled_) {
+      supported |= int64_t{1} << FSSupportedOps::kAsyncIO;
+    }
+    if (fs_buffers_enabled_) {
+      supported |= int64_t{1} << FSSupportedOps::kFSBuffer;
+    }
+  }
+
+  IOStatus NewRandomAccessFile(const std::string& path,
+                               const FileOptions& options,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    IOStatus status = target()->NewRandomAccessFile(path, options, result, dbg);
+    if (!status.ok()) {
+      return status;
+    }
+    uint64_t number;
+    FileType type;
+    const size_t slash = path.find_last_of('/');
+    if (ParseFileName(path.substr(slash == std::string::npos ? 0 : slash + 1),
+                      &number, &type) &&
+        (type == kTableFile || type == kBlobFile)) {
+      uint64_t size = 0;
+      status = target()->GetFileSize(path, IOOptions(), &size, nullptr);
+      if (!status.ok()) {
+        return status;
+      }
+      result->reset(new ReadSourceDBFile(std::move(*result), type, size,
+                                         observations_, fs_buffers_enabled_));
+    }
+    return status;
+  }
+
+ private:
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+  bool fs_prefetch_enabled_ = false;
+  bool async_fallback_enabled_ = false;
+  bool fs_buffers_enabled_ = false;
+};
+
+class ReadSourceDBTableFactory : public TableFactory {
+ public:
+  ReadSourceDBTableFactory(
+      std::shared_ptr<TableFactory> target,
+      std::shared_ptr<ReadSourceDBObservations> observations)
+      : target_(std::move(target)), observations_(std::move(observations)) {}
+
+  const char* Name() const override { return "ReadSourceDBTableFactory"; }
+
+  using TableFactory::NewTableReader;
+  Status NewTableReader(const ReadOptions& options,
+                        const TableReaderOptions& reader_options,
+                        std::unique_ptr<RandomAccessFileReader>&& file,
+                        uint64_t size, std::unique_ptr<TableReader>* reader,
+                        bool prefetch) const override {
+    observations_->RecordTableOpen(options);
+    return target_->NewTableReader(options, reader_options, std::move(file),
+                                   size, reader, prefetch);
+  }
+
+  TableBuilder* NewTableBuilder(const TableBuilderOptions& options,
+                                WritableFileWriter* file) const override {
+    return target_->NewTableBuilder(options, file);
+  }
+
+  std::unique_ptr<TableFactory> Clone() const override {
+    return std::make_unique<ReadSourceDBTableFactory>(target_, observations_);
+  }
+
+ private:
+  std::shared_ptr<TableFactory> target_;
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+};
+
+}  // namespace
+
+class DBReadSourceTest : public DBTest {
+ public:
+  ~DBReadSourceTest() override {
+    Close();
+    // DBTestBase destroys the DB using last_options_ after derived members.
+    last_options_.env = env_;
+    last_options_.table_factory.reset();
+  }
+
+  void OpenObservedDB(bool cache_blocks, bool blob_values) {
+    observations_ = std::make_shared<ReadSourceDBObservations>();
+    fs_ = std::make_shared<ReadSourceDBFS>(observations_);
+    observed_env_ = NewCompositeEnv(fs_);
+    options_ = CurrentOptions();
+    options_.env = observed_env_.get();
+    options_.disable_auto_compactions = true;
+    options_.max_open_files = 20;
+    options_.compression = kNoCompression;
+    options_.enable_blob_files = blob_values;
+    options_.min_blob_size = 0;
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 1024;
+    table_options.no_block_cache = !cache_blocks;
+    table_options.block_cache =
+        cache_blocks ? NewLRUCache(4 * 1024 * 1024) : nullptr;
+    options_.table_factory = std::make_shared<ReadSourceDBTableFactory>(
+        std::shared_ptr<TableFactory>(NewBlockBasedTableFactory(table_options)),
+        observations_);
+    DestroyAndReopen(options_);
+  }
+
+  void WriteAndReopen() {
+    for (int i = 0; i < 64; ++i) {
+      ASSERT_OK(Put(Key(i), std::string(1024, 'a' + i % 26)));
+    }
+    ASSERT_OK(Flush());
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionEditHandler::LoadTables:skip_load_table_files",
+        [](void* skip_load) { *static_cast<bool*>(skip_load) = true; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Reopen(options_);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    dbfull()->TEST_table_cache()->EraseUnRefEntries();
+    ASSERT_EQ(size_t{0}, dbfull()->TEST_table_cache()->GetUsage());
+    observations_->Reset();
+  }
+
+  void EnableSource(ReadOptions* options, IODebugContext* root) {
+    root->read_source_state = std::make_shared<std::atomic<uint8_t>>(
+        static_cast<uint8_t>(ReadSource::kUnknown));
+    root->cost_info = uint64_t{42};
+    root->msg = "caller-owned diagnostics";
+    root->counters["caller"] = 7;
+    options->io_debug_context = root;
+  }
+
+  void AssertFullScan(const ReadOptions& options) {
+    std::unique_ptr<Iterator> iterator(db_->NewIterator(options));
+    iterator->Seek(Key(0));
+    int count = 0;
+    while (iterator->Valid()) {
+      EXPECT_EQ(Key(count), iterator->key().ToString());
+      EXPECT_EQ(std::string(1024, 'a' + count % 26),
+                iterator->value().ToString());
+      ++count;
+      iterator->Next();
+    }
+    ASSERT_OK(iterator->status());
+    EXPECT_EQ(64, count);
+  }
+
+  void PrimeTableReader() {
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), Key(63), &value));
+    ASSERT_EQ(std::string(1024, 'l'), value);
+    observations_->Reset();
+  }
+
+  void AssertEverySSTRead(const IODebugContext& root) {
+    const std::vector<ReadSourceDBObservation> reads = observations_->Reads();
+    ASSERT_FALSE(reads.empty());
+    EXPECT_EQ(size_t{0}, observations_->TableOpens().first);
+    for (const ReadSourceDBObservation& read : reads) {
+      ASSERT_EQ(kTableFile, read.file_type);
+      EXPECT_GT(read.length, 0);
+      EXPECT_TRUE(read.has_debug_context);
+      EXPECT_EQ(root.read_source_state.get(), read.source_state)
+          << "operation=" << static_cast<int>(read.operation)
+          << " offset=" << read.offset << " length=" << read.length;
+      EXPECT_FALSE(read.has_root_diagnostics);
+    }
+    EXPECT_EQ(ReadSource::kRemoteStorage,
+              static_cast<ReadSource>(
+                  root.read_source_state->load(std::memory_order_relaxed)));
+    RecordProperty("sst_read_operations", std::to_string(reads.size()));
+  }
+
+  void AssertUserReads(const IODebugContext& root, FileType type) {
+    size_t user_reads = 0;
+    for (const ReadSourceDBObservation& read : observations_->Reads()) {
+      EXPECT_FALSE(read.has_root_diagnostics);
+      if (read.source_state != nullptr) {
+        EXPECT_EQ(root.read_source_state.get(), read.source_state);
+        EXPECT_GT(read.length, 0);
+        if (read.file_type == type) {
+          ++user_reads;
+        }
+      }
+    }
+    EXPECT_GT(user_reads, 0);
+    EXPECT_EQ(ReadSource::kRemoteStorage,
+              static_cast<ReadSource>(
+                  root.read_source_state->load(std::memory_order_relaxed)));
+    EXPECT_EQ(uint64_t{42}, std::any_cast<uint64_t>(root.cost_info));
+    EXPECT_EQ("caller-owned diagnostics", root.msg);
+    EXPECT_EQ(uint64_t{7}, root.counters.at("caller"));
+  }
+
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+  std::shared_ptr<ReadSourceDBFS> fs_;
+  std::unique_ptr<Env> observed_env_;
+  Options options_;
+};
+
+TEST_F(DBReadSourceTest,
+       ColdGetExcludesTableInitializationAndWarmGetIsUnknown) {
+  OpenObservedDB(true, false);
+  WriteAndReopen();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  std::string value;
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_EQ(std::string(1024, 'a'), value);
+  AssertUserReads(root, kTableFile);
+  const std::pair<size_t, size_t> opens = observations_->TableOpens();
+  EXPECT_GT(opens.first, 0);
+  EXPECT_EQ(size_t{0}, opens.second);
+  size_t footer_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    if (read.file_type == kTableFile &&
+        read.offset + read.length >= read.file_size) {
+      ++footer_reads;
+      EXPECT_EQ(nullptr, read.source_state);
+    }
+  }
+  EXPECT_GT(footer_reads, 0);
+
+  observations_->Reset();
+  root.read_source_state->store(static_cast<uint8_t>(ReadSource::kUnknown),
+                                std::memory_order_relaxed);
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_TRUE(observations_->Reads().empty());
+  EXPECT_EQ(ReadSource::kUnknown,
+            static_cast<ReadSource>(
+                root.read_source_state->load(std::memory_order_relaxed)));
+}
+
+TEST_F(DBReadSourceTest, MemtableGetAndMultiGetLeaveSourceUnknown) {
+  OpenObservedDB(true, false);
+  ASSERT_OK(Put(Key(0), "memtable value"));
+  observations_->Reset();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  std::string value;
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_EQ("memtable value", value);
+  const std::string key = Key(0);
+  const std::vector<Slice> keys{key};
+  std::vector<std::string> values;
+  const std::vector<Status> statuses = db_->MultiGet(options, keys, &values);
+  ASSERT_EQ(size_t{1}, statuses.size());
+  ASSERT_OK(statuses[0]);
+  EXPECT_EQ(std::vector<std::string>{"memtable value"}, values);
+  EXPECT_TRUE(observations_->Reads().empty());
+  EXPECT_EQ(ReadSource::kUnknown,
+            static_cast<ReadSource>(
+                root.read_source_state->load(std::memory_order_relaxed)));
+}
+
+TEST_F(DBReadSourceTest, ColdMultiGetAndIteratorReadaheadShareSource) {
+  OpenObservedDB(false, false);
+  WriteAndReopen();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  const std::vector<std::string> key_storage{Key(0), Key(32), Key(63)};
+  std::vector<Slice> keys;
+  keys.reserve(key_storage.size());
+  for (const std::string& key : key_storage) {
+    keys.emplace_back(key);
+  }
+  std::vector<PinnableSlice> pinned_values(keys.size());
+  std::vector<Status> statuses(keys.size());
+  db_->MultiGet(options, db_->DefaultColumnFamily(), keys.size(), keys.data(),
+                pinned_values.data(), statuses.data(), /*sorted_input=*/true);
+  std::vector<std::string> values;
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    values.push_back(pinned_values[i].ToString());
+  }
+  EXPECT_EQ(
+      (std::vector<std::string>{std::string(1024, 'a'), std::string(1024, 'g'),
+                                std::string(1024, 'l')}),
+      values);
+  AssertUserReads(root, kTableFile);
+
+  observations_->Reset();
+  root.read_source_state->store(static_cast<uint8_t>(ReadSource::kUnknown),
+                                std::memory_order_relaxed);
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  AssertUserReads(root, kTableFile);
+  size_t readahead_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    if (read.length >= options.readahead_size) {
+      ++readahead_reads;
+      EXPECT_EQ(root.read_source_state.get(), read.source_state);
+    }
+  }
+  EXPECT_GT(readahead_reads, 0);
+}
+
+TEST_F(DBReadSourceTest, AsyncIteratorFallbackAttributesEverySSTRead) {
+  OpenObservedDB(false, false);
+  fs_->EnableAsyncFallback();
+  WriteAndReopen();
+  PrimeTableReader();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  options.async_io = true;
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  AssertEverySSTRead(root);
+
+  const std::vector<ReadSourceDBObservation> reads = observations_->Reads();
+  size_t async_attempts = 0;
+  for (size_t i = 0; i < reads.size(); ++i) {
+    if (reads[i].operation != ReadSourceDBOperation::kReadAsync) {
+      continue;
+    }
+    ++async_attempts;
+    bool found_fallback = false;
+    for (size_t j = i + 1; j < reads.size(); ++j) {
+      if (reads[j].operation == ReadSourceDBOperation::kRead &&
+          reads[j].offset == reads[i].offset &&
+          reads[j].length == reads[i].length) {
+        found_fallback = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_fallback) << "offset=" << reads[i].offset;
+  }
+  EXPECT_GT(async_attempts, 0);
+  RecordProperty("async_fallback_attempts", std::to_string(async_attempts));
+}
+
+TEST_F(DBReadSourceTest, FSBufferReadaheadAttributesEverySSTRead) {
+  OpenObservedDB(false, false);
+  fs_->EnableFSBuffers();
+  WriteAndReopen();
+  PrimeTableReader();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  options.async_io = false;
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  AssertEverySSTRead(root);
+
+  size_t fs_buffer_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    EXPECT_NE(ReadSourceDBOperation::kReadAsync, read.operation);
+    if (read.operation == ReadSourceDBOperation::kFSBufferRead &&
+        read.length >= options.readahead_size) {
+      ++fs_buffer_reads;
+    }
+  }
+  EXPECT_GT(fs_buffer_reads, 0);
+  RecordProperty("fs_buffer_readahead_reads", std::to_string(fs_buffer_reads));
+}
+
+TEST_F(DBReadSourceTest, InactiveIteratorReadaheadKeepsNullFilesystemContext) {
+  OpenObservedDB(false, false);
+  WriteAndReopen();
+  IODebugContext inactive_root;
+  ReadOptions options;
+  options.io_debug_context = &inactive_root;
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  size_t readahead_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    EXPECT_EQ(nullptr, read.source_state);
+    if (read.length >= options.readahead_size) {
+      ++readahead_reads;
+      EXPECT_FALSE(read.has_debug_context);
+    }
+  }
+  EXPECT_GT(readahead_reads, 0);
+}
+
+TEST_F(DBReadSourceTest, ImplicitFilesystemPrefetchSharesOnlyActiveSource) {
+  OpenObservedDB(false, false);
+  fs_->EnableFilesystemPrefetch();
+  WriteAndReopen();
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    IODebugContext root;
+    ReadOptions options;
+    if (enabled) {
+      EnableSource(&options, &root);
+    } else {
+      options.io_debug_context = &root;
+    }
+    observations_->Reset();
+    AssertFullScan(options);
+    size_t prefetches = 0;
+    for (const ReadSourceDBObservation& read : observations_->Reads()) {
+      if (read.operation != ReadSourceDBOperation::kPrefetch) {
+        continue;
+      }
+      ++prefetches;
+      EXPECT_EQ(enabled, read.has_debug_context);
+      EXPECT_EQ(root.read_source_state.get(), read.source_state);
+      EXPECT_FALSE(read.has_root_diagnostics);
+    }
+    EXPECT_GT(prefetches, 0);
+  }
+}
+
+TEST_F(DBReadSourceTest, ColdBlobGetExcludesHeaderAndFooterReads) {
+  OpenObservedDB(false, true);
+  WriteAndReopen();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  std::string value;
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_EQ(std::string(1024, 'a'), value);
+  AssertUserReads(root, kBlobFile);
+  size_t headers = 0;
+  size_t footers = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    if (read.file_type != kBlobFile) {
+      continue;
+    }
+    if (read.offset == 0 && read.length == BlobLogHeader::kSize) {
+      ++headers;
+      EXPECT_EQ(nullptr, read.source_state);
+    }
+    if (read.offset == read.file_size - BlobLogFooter::kSize &&
+        read.length == BlobLogFooter::kSize) {
+      ++footers;
+      EXPECT_EQ(nullptr, read.source_state);
+    }
+  }
+  EXPECT_GT(headers, 0);
+  EXPECT_GT(footers, 0);
+}
 
 class DBTestWithParam
     : public DBTest,
