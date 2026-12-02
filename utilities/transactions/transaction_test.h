@@ -6,11 +6,14 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
@@ -24,6 +27,7 @@
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/fault_injection_fs.h"
@@ -522,6 +526,192 @@ class TransactionTestBase : public ::testing::Test {
       }
       ASSERT_EQ(kv.second, value);
     }
+  }
+
+  // Seeks `iter` to `lower` and returns all keys from there to the end.
+  static std::vector<std::string> ScanKeys(Iterator* iter,
+                                           const std::string& lower) {
+    std::vector<std::string> keys;
+    for (iter->Seek(lower); iter->Valid(); iter->Next()) {
+      keys.push_back(iter->key().ToString());
+    }
+    return keys;
+  }
+
+  // Background: min_tombstones_for_range_conversion lets an iterator insert a
+  // range tombstone over a run of adjacent point tombstones it steps over. A
+  // read through the base DB (TransactionDB::GetBaseDB()) of a WritePrepared
+  // or WriteUnprepared DB has no read callback. So it treats every entry at or
+  // below its sequence number as committed, also the writes of a transaction
+  // that is not committed yet. A TransactionDB read skips those writes through
+  // its read callback, but a range tombstone hides older values by sequence
+  // number only.
+  //
+  // In this test, "a" and "c" are live, "b1" to "b5" were written as "old",
+  // and "b1", "b2", "b4" and "b5" are deleted. txn1 deletes "b3" and does not
+  // commit. If `prepare` is true, txn1 is prepared. If it is false (only for
+  // WriteUnprepared), txn1 writes its Delete to the DB as an unprepared batch.
+  // A base DB scan then sees five adjacent deletes from "b1" to "b5". A range
+  // tombstone over them would hide "old" from TransactionDB reads while txn1 is
+  // not committed. Then txn1 rolls back. The rollback reads the value of "b3"
+  // before txn1 to write it back. The range tombstone would hide "old" there
+  // too, so the rollback would write a Delete, and "old" would be lost for
+  // every reader. The test checks that the base DB scan does not convert and
+  // that "b3" keeps "old" after the rollback, a flush and a full compaction.
+  void TestBaseDBScanOverUncommittedDelete(bool prepare) {
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    ASSERT_OK(ReOpenNoDelete());
+    for (const char* k : {"a", "b1", "b2", "b3", "b4", "b5", "c"}) {
+      ASSERT_OK(db->Put(WriteOptions(), k, "old"));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+    for (const char* k : {"b1", "b2", "b4", "b5"}) {
+      ASSERT_OK(db->Delete(WriteOptions(), k));
+    }
+    TransactionOptions txn_options;
+    if (!prepare) {
+      // With a threshold of 1 byte, WriteUnprepared writes its batch to the DB
+      // before it adds the next change.
+      txn_options.write_batch_flush_threshold = 1;
+    }
+    std::unique_ptr<Transaction> txn1(
+        db->BeginTransaction(WriteOptions(), txn_options));
+    ASSERT_OK(txn1->SetName("txn1"));
+    ASSERT_OK(txn1->Delete("b3"));
+    if (prepare) {
+      ASSERT_OK(txn1->Prepare());
+    } else {
+      // This Put makes txn1 write the Delete of "b3" to the DB as an
+      // unprepared batch. "zz" stays in the batch of txn1.
+      ASSERT_OK(txn1->Put("zz", "new"));
+    }
+    {
+      // EXPECT, not ASSERT, until txn1 rolls back: an early return would leave
+      // a prepared txn1, and the fixture teardown would then abort the binary.
+      std::unique_ptr<Iterator> iter(
+          db->GetBaseDB()->NewIterator(ReadOptions()));
+      // The base DB scan sees the uncommitted Delete of "b3".
+      EXPECT_EQ((std::vector<std::string>{"a", "c"}),
+                ScanKeys(iter.get(), "a"));
+      EXPECT_OK(iter->status());
+    }
+    EXPECT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    std::string value;
+    EXPECT_OK(db->Get(ReadOptions(), "b3", &value));
+    EXPECT_EQ("old", value);
+    ASSERT_OK(txn1->Rollback());
+    txn1.reset();
+
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(db->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    value.clear();
+    ASSERT_OK(db->Get(ReadOptions(), "b3", &value));
+    ASSERT_EQ("old", value);
+    std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+    ASSERT_EQ((std::vector<std::string>{"a", "b3", "c"}),
+              ScanKeys(iter.get(), "a"));
+    ASSERT_OK(iter->status());
+  }
+
+  // With two_write_queues, a commit in the second queue can publish a sequence
+  // number above a prepare that has its sequence number but has not inserted
+  // its keys into the memtable yet. In this test, "a" and "c" are live, "b1",
+  // "b2", "b4" and "b5" are deleted, and txn1's prepare of "b3" is paused in
+  // that state while txn2's commit publishes a higher sequence number. A scan
+  // at a snapshot above txn1's prepare does not see "b3" and steps over the
+  // four deletes. A converted range tombstone over them would hide "b3" after
+  // txn1 commits, for every reader. A transaction DB iterator refuses the
+  // conversion, because its snapshot is at or above the oldest uncommitted
+  // sequence number. A base DB iterator has no read callback, so conversion is
+  // off for it. RangeTombstoneInsertionWithWritePrepared in
+  // write_prepared_transaction_test.cc checks that a transaction DB iterator
+  // with two write queues still converts.
+  void TestBaseDBScanSkipsPendingPrepare() {
+    if (!options.two_write_queues || options.unordered_write) {
+      ROCKSDB_GTEST_BYPASS(
+          "needs two_write_queues with ordered writes, where a commit can "
+          "publish past a pending prepare");
+      return;
+    }
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    ASSERT_OK(ReOpenNoDelete());
+    for (const char* k : {"a", "b1", "b2", "b4", "b5", "c"}) {
+      ASSERT_OK(db->Put(WriteOptions(), k, "old"));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+    for (const char* k : {"b1", "b2", "b4", "b5"}) {
+      ASSERT_OK(db->Delete(WriteOptions(), k));
+    }
+    // txn2 is prepared first, and its commit goes through the second queue.
+    std::unique_ptr<Transaction> txn2(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn2->SetName("txn2"));
+    ASSERT_OK(txn2->Put("zz", "v2"));
+    ASSERT_OK(txn2->Prepare());
+
+    // Only the first prepare after this point stops in the callback.
+    std::atomic<bool> armed{true};
+    std::promise<void> paused;
+    std::promise<void> release;
+    std::shared_future<void> release_future = release.get_future().share();
+    SyncPoint::GetInstance()->SetCallBack(
+        "AddPreparedCallback::AddPrepared::end", [&](void*) {
+          if (armed.exchange(false)) {
+            paused.set_value();
+            // A bounded wait: the test thread releases it below.
+            release_future.wait_for(std::chrono::minutes(5));
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    std::unique_ptr<Transaction> txn1(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn1->SetName("txn1"));
+    ASSERT_OK(txn1->Put("b3", "new"));
+    Status prepare_status;
+    const Snapshot* snapshot = nullptr;
+    {
+      port::Thread prepare_thread([&] { prepare_status = txn1->Prepare(); });
+      // This Defer releases and joins the prepare, even when an assertion below
+      // fails.
+      Defer release_prepare([&] {
+        release.set_value();
+        prepare_thread.join();
+      });
+      ASSERT_EQ(std::future_status::ready,
+                paused.get_future().wait_for(std::chrono::minutes(5)));
+      // txn1 has its prepare sequence number, but "b3" is not in the memtable.
+      ASSERT_OK(txn2->Commit());
+      snapshot = db->GetSnapshot();
+      ReadOptions ro;
+      ro.snapshot = snapshot;
+      for (bool base_db : {true, false}) {
+        SCOPED_TRACE(base_db ? "base DB iterator" : "transaction DB iterator");
+        std::unique_ptr<Iterator> iter(
+            base_db ? db->GetBaseDB()->NewIterator(ro) : db->NewIterator(ro));
+        // EXPECT, not ASSERT, until txn1 commits: an early return would leave
+        // it prepared, and the fixture teardown would then abort the binary.
+        EXPECT_EQ((std::vector<std::string>{"a", "c", "zz"}),
+                  ScanKeys(iter.get(), "a"));
+        EXPECT_OK(iter->status());
+      }
+      EXPECT_EQ(0, options.statistics->getTickerCount(
+                       READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    }
+    ASSERT_OK(prepare_status);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(txn1->Commit());
+    db->ReleaseSnapshot(snapshot);
+
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "b3", &value));
+    ASSERT_EQ("new", value);
+    std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+    ASSERT_EQ((std::vector<std::string>{"a", "b3", "c", "zz"}),
+              ScanKeys(iter.get(), "a"));
+    ASSERT_OK(iter->status());
   }
 };
 

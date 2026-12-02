@@ -815,6 +815,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
                    min_tombstones_for_range_conversion),
           OptionType::kUInt32T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"range_conversion_head_marks",
+         {offsetof(struct MutableCFOptions, range_conversion_head_marks),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
 };
 
 static std::unordered_map<std::string, OptionTypeInfo>
@@ -1339,6 +1343,8 @@ void MutableCFOptions::Dump(Logger* log) const {
                  memtable_avg_op_scan_flush_trigger);
   ROCKS_LOG_INFO(log, "         min_tombstones_for_range_conversion: %" PRIu32,
                  min_tombstones_for_range_conversion);
+  ROCKS_LOG_INFO(log, "                 range_conversion_head_marks: %d",
+                 range_conversion_head_marks);
   // Universal Compaction Options
   ROCKS_LOG_INFO(log, "compaction_options_universal.size_ratio : %d",
                  compaction_options_universal.size_ratio);

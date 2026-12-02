@@ -802,6 +802,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "memtable_op_scan_flush_trigger=123;"
       "memtable_avg_op_scan_flush_trigger=12;"
       "min_tombstones_for_range_conversion=8;"
+      "range_conversion_head_marks=true;"
       "cf_allow_ingest_behind=1;"
       "memtable_batch_lookup_optimization=1;"
       "verify_output_flags=2053;",

@@ -1433,21 +1433,40 @@ struct AdvancedColumnFamilyOptions {
   // EXPERIMENTAL
   //
   // During forward or reverse iteration, when this many or more strictly
-  // contiguous point tombstones (kTypeDeletion, kTypeDeletionWithTimestamp,
-  // kTypeSingleDeletion) are encountered with no live keys between them,
-  // a range tombstone [first_tombstone_key, next_live_key) is inserted into
-  // the current mutable memtable (only if memtable is not empty). This is a
+  // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
+  // encountered with no live keys between them, a range tombstone is inserted
+  // into the current mutable memtable. It starts at the first tombstone and
+  // ends at the next live key. If a forward scan stops before a live key (at
+  // the end of the data, at iterate_upper_bound or at the end of the prefix),
+  // the range ends at the last point tombstone of the run. The end is
+  // exclusive, so that point tombstone is not covered. A reverse scan that
+  // stops before a live key ends the range at the seek target. This is a
   // logically redundant entry that does not change any data, but optimizes
-  // future iterators by potentially skipping a large number of tombstone scans.
+  // future iterators by potentially skipping a large number of tombstone
+  // scans.
+  // The count also includes point entries of any type (values as well as
+  // deletes) in an immutable memtable or SST file that the read stepped over
+  // because a range tombstone in the same memtable or file covers them. Each
+  // version of a key counts as one entry, and the inserted range can start at
+  // such an entry. So a range tombstone can be inserted when the run has fewer
+  // visible point tombstones than this value, or none at all, for example when
+  // every counted entry is a value hidden by such a range tombstone.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
-  // * user-defined timestamp reads without full visibility (for example,
-  //   ReadOptions::iter_start_ts or a non-max ReadOptions::timestamp)
   // * prefix extractor reads that are neither total-order
   //   (ReadOptions::total_order_seek / ReadOptions::auto_prefix_mode) nor
   //   bounded by ReadOptions::prefix_same_as_start
   // * reads with ReadOptions::read_tier other than kReadAllTier
+  // * DBs opened with DBOptions::unordered_write, because a write can be in
+  //   the read snapshot before it is in the memtable
+  // * reads through the base DB (for example, TransactionDB::GetBaseDB()) of
+  //   a WritePrepared or WriteUnprepared TransactionDB, because such reads
+  //   see uncommitted transaction data as committed; iterators from
+  //   TransactionDB::NewIterator(), TransactionDB::NewIterators() and
+  //   Transaction::GetIterator() can still convert
+  //
+  // It is also disabled in column families with user-defined timestamps.
   //
   // Even if the above restrictions are met, there are still scenarios where a
   // converted range tombstone may be discarded:
@@ -1462,6 +1481,28 @@ struct AdvancedColumnFamilyOptions {
   //     family OR the inserted range tombstone seqno would be lower than the
   //     ingested file seqno OR the iterator's Version predates a file
   //     ingested while the active memtable was current.
+  //   * An IngestExternalFile call with atomic_replace_range assigned no new
+  //     sequence number while the active memtable was current, and the
+  //     iterator's sequence number is not above the DB's latest sequence
+  //     number at the time of that call.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and no write has
+  //     happened in the DB since then.
+  //
+  // A memtable created while this option is > 0 and range_conversion_head_marks
+  // is true also keeps head marks. When a scan that starts with Seek(),
+  // SeekForPrev(), or SeekToLast() with iterate_upper_bound sees such a run
+  // right after its seek, in its merged view of the memtables and SST files, it
+  // records the deleted range as a head mark in the active memtable. A later
+  // seek in the same direction into the range then skips the range in one step,
+  // in that memtable and in every older memtable and SST file. Head marks live
+  // only in memory and change no data. They are not used with user-defined
+  // timestamps, inplace_update_support, unordered_write, two_write_queues, FIFO
+  // compaction, memtables that are not skip lists, or iterators with a read
+  // callback, table_filter or ignore_range_deletions. After a compaction filter
+  // returns kRemoveAndSkipUntil, a scan that uses a head mark can miss a key
+  // that Get() returns. A scan that cannot use a mark works as it does without
+  // one.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
@@ -1471,6 +1512,37 @@ struct AdvancedColumnFamilyOptions {
   //
   // Dynamically changeable through SetOptions() API
   uint32_t min_tombstones_for_range_conversion = 0;
+
+  // EXPERIMENTAL
+  //
+  // Turns head marks on or off. Head marks are part of read-path range
+  // tombstone conversion and are used only when
+  // min_tombstones_for_range_conversion > 0 (see the head mark paragraph of
+  // that option). They help queue workloads, where a consumer seeks to the
+  // oldest item, reads it and deletes it, so that each scan from the queue
+  // start steps over more deleted items. A queue can be consumed from its
+  // smallest key with Seek() or from its largest key with SeekForPrev() or
+  // SeekToLast(); this option covers head marks of both directions. Head marks
+  // also cost some CPU when there is no such workload: each write to a
+  // memtable that keeps marks checks them, and each Seek() and SeekForPrev()
+  // looks for a mark. So head marks are off by default: a user of
+  // min_tombstones_for_range_conversion gets the conversion without head
+  // marks, and without their cost, until the user sets this option to true.
+  //
+  // When false, memtables created after that point keep no head marks, and
+  // iterators created after that point neither use nor record head marks. The
+  // conversion still inserts range tombstones as set by
+  // min_tombstones_for_range_conversion.
+  //
+  // Dynamically changeable through SetOptions() API. A change does not affect
+  // iterators that already exist. The current active memtable keeps the value
+  // it was created with until it becomes immutable. So after a change to
+  // false, writes to that memtable still check its marks until the next
+  // memtable switch, and after a change to true, only the next memtable keeps
+  // marks.
+  //
+  // Default: false
+  bool range_conversion_head_marks = false;
 
   // If either DBOptions::allow_ingest_behind or this option is set to true,
   // this column family will prepare for ingesting files to the last level

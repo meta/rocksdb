@@ -5721,18 +5721,36 @@ Status DBImpl::BackgroundCompaction(
     }
     NotifyOnCompactionPreCommit(c->column_family_data(), c.get(), status,
                                 compaction_job_stats, job_context->job_id);
+    // On success, the callback installs the SuperVersion and protects the
+    // drop on the thread that applies this edit, which is another thread when
+    // LogAndApply() groups this write behind the write of another job (see
+    // ProtectRangeConversionAfterFileDrop()).
+    bool sv_installed = false;
     status = versions_->LogAndApply(
         c->column_family_data(), read_options, write_options, c->edit(),
         &mutex_, directories_.GetDbDir(),
         /*new_descriptor_log=*/false, /*column_family_options=*/nullptr,
-        [&c, &compaction_released](const Status& s) {
+        [this, &c, &compaction_released, &sv_installed,
+         job_context](const Status& s) {
           c->ReleaseCompactionFiles(s);
           compaction_released = true;
+          if (s.ok()) {
+            // The snapshot refresh must not be deferred: reads with a snapshot
+            // rely on it (see ProtectRangeConversionAfterFileDrop()).
+            InstallSuperVersionAndScheduleWork(
+                c->column_family_data(),
+                job_context->superversion_contexts.data(),
+                /*defer_snapshot_refresh=*/false);
+            ProtectRangeConversionAfterFileDrop(c->column_family_data());
+            sv_installed = true;
+          }
         });
     io_s = versions_->io_status();
-    InstallSuperVersionAndScheduleWork(
-        c->column_family_data(), job_context->superversion_contexts.data(),
-        /*defer_snapshot_refresh=*/false);
+    if (!sv_installed) {
+      InstallSuperVersionAndScheduleWork(
+          c->column_family_data(), job_context->superversion_contexts.data(),
+          /*defer_snapshot_refresh=*/false);
+    }
     ROCKS_LOG_BUFFER(log_buffer, "[%s] Deleted %d files\n",
                      c->column_family_data()->GetName().c_str(),
                      c->num_input_files(0));
