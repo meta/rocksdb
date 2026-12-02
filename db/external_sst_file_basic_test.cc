@@ -5,10 +5,13 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <utility>
 
 #include "db/db_test_util.h"
 #include "db/version_edit.h"
+#include "file/filename.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_options.h"
@@ -2515,6 +2518,137 @@ TEST_F(ExternalSSTFileBasicTest,
   ASSERT_EQ("NOT_FOUND", Get("a"));
   ASSERT_EQ("new-c", Get("c"));
   ASSERT_OK(dbfull()->TEST_GetBGError());
+}
+
+TEST_F(ExternalSSTFileBasicTest, AtomicReplaceRangeDeletesReplacedFiles) {
+  class DeletionListener : public EventListener {
+   public:
+    void OnTableFileDeleted(const TableFileDeletionInfo& info) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      deleted_.insert(TableFileNameToNumber(info.file_path));
+    }
+    std::set<uint64_t> Deleted() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return deleted_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::set<uint64_t> deleted_;
+  };
+  // With listeners, the ingestion also purges for its own files (see
+  // DBImpl::listener_pending_outputs_)
+  for (const bool with_listener : {false, true}) {
+    for (const bool background_purge : {false, true}) {
+      SCOPED_TRACE("with_listener=" + std::to_string(with_listener) +
+                   " background_purge=" + std::to_string(background_purge));
+      Options options = CurrentOptions();
+      // Otherwise a compaction could delete the replaced files
+      options.disable_auto_compactions = true;
+      options.avoid_unnecessary_blocking_io = background_purge;
+      auto listener = std::make_shared<DeletionListener>();
+      if (with_listener) {
+        options.listeners.push_back(listener);
+      }
+      DestroyAndReopen(options);
+
+      SstFileWriter sst_file_writer(EnvOptions(), options);
+      for (const std::string key : {"a", "c"}) {
+        const std::string file_path = sst_files_dir_ + "old-" + key + ".sst";
+        ASSERT_OK(sst_file_writer.Open(file_path));
+        ASSERT_OK(sst_file_writer.Put(key, "old-" + key));
+        ASSERT_OK(sst_file_writer.Finish());
+        ASSERT_OK(
+            db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+      }
+      std::vector<LiveFileMetaData> old_files;
+      db_->GetLiveFilesMetaData(&old_files);
+      ASSERT_EQ(old_files.size(), 2U);
+
+      const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+      ASSERT_OK(sst_file_writer.Open(replacement_file));
+      ASSERT_OK(sst_file_writer.Put("b", "new-b"));
+      ASSERT_OK(sst_file_writer.Finish());
+      IngestExternalFileArg arg;
+      arg.column_family = db_->DefaultColumnFamily();
+      arg.external_files = {replacement_file};
+      arg.options.snapshot_consistency = false;
+      arg.atomic_replace_range = {{nullptr, nullptr}};
+      ASSERT_OK(db_->IngestExternalFiles({arg}));
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+
+      const std::set<uint64_t> deleted = listener->Deleted();
+      for (const LiveFileMetaData& old_file : old_files) {
+        const std::string path =
+            MakeTableFileName(dbname_, old_file.file_number);
+        ASSERT_EQ(env_->FileExists(path).code(), Status::kNotFound) << path;
+        ASSERT_EQ(deleted.count(old_file.file_number), with_listener ? 1U : 0U)
+            << path;
+      }
+      ASSERT_EQ("NOT_FOUND", Get("a"));
+      ASSERT_EQ("new-b", Get("b"));
+
+      // A replaced file that an iterator still reads is kept until the iterator
+      // is destroyed
+      std::vector<LiveFileMetaData> replaced_files;
+      db_->GetLiveFilesMetaData(&replaced_files);
+      ASSERT_EQ(replaced_files.size(), 1U);
+      const std::string replaced_path =
+          MakeTableFileName(dbname_, replaced_files[0].file_number);
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      const std::string second_replacement_file =
+          sst_files_dir_ + "second-replacement.sst";
+      ASSERT_OK(sst_file_writer.Open(second_replacement_file));
+      ASSERT_OK(sst_file_writer.Put("d", "new-d"));
+      ASSERT_OK(sst_file_writer.Finish());
+      arg.external_files = {second_replacement_file};
+      ASSERT_OK(db_->IngestExternalFiles({arg}));
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+      ASSERT_OK(env_->FileExists(replaced_path));
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "b");
+      iter.reset();
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+      ASSERT_EQ(env_->FileExists(replaced_path).code(), Status::kNotFound);
+      ASSERT_EQ(listener->Deleted().count(replaced_files[0].file_number),
+                with_listener ? 1U : 0U);
+
+      // A replaced file flushed after the prepare is numbered above the
+      // ingestion's file numbers, so with a listener only a purge after the
+      // release of the ingestion's listener entry deletes it
+      const std::string third_replacement_file =
+          sst_files_dir_ + "third-replacement.sst";
+      ASSERT_OK(sst_file_writer.Open(third_replacement_file));
+      ASSERT_OK(sst_file_writer.Put("f", "new-f"));
+      ASSERT_OK(sst_file_writer.Finish());
+      arg.external_files = {third_replacement_file};
+      std::unique_ptr<FileIngestionHandle> handle;
+      ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+      ASSERT_OK(Put("e", "flushed-after-prepare"));
+      ASSERT_OK(Flush());
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      std::vector<LiveFileMetaData> files_before_commit;
+      db_->GetLiveFilesMetaData(&files_before_commit);
+      ASSERT_EQ(files_before_commit.size(), 2U);
+      ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+      if (background_purge) {
+        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      }
+      for (const LiveFileMetaData& f : files_before_commit) {
+        const std::string path = MakeTableFileName(dbname_, f.file_number);
+        ASSERT_EQ(env_->FileExists(path).code(), Status::kNotFound) << path;
+      }
+      ASSERT_EQ("NOT_FOUND", Get("e"));
+      ASSERT_EQ("new-f", Get("f"));
+    }
+  }
 }
 
 TEST_F(ExternalSSTFileBasicTest,
