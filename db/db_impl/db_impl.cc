@@ -8680,20 +8680,25 @@ Status DBImpl::CommitFileIngestionHandles(
   // Keeps the ingested files until OnExternalFileIngested() returns (see
   // listener_pending_outputs_). Empty when no listeners are configured.
   std::optional<std::multiset<uint64_t>::iterator> listener_pending_output;
+  // Set on success if the commit replaced files (atomic_replace_range)
+  bool purge_replaced_files = false;
   // On every return path, after the callbacks: release the entry, and then
   // delete the obsolete files that it kept, as flushes and compactions do
-  // after releasing theirs
+  // after releasing theirs. Purging only after the release lets the purge
+  // delete replaced files numbered at or above the entry.
   // Do not read `status` here: a return may have moved from it.
-  const Defer release_listener_pending_output([&]() {
-    if (!listener_pending_output.has_value()) {
+  const Defer release_listener_pending_output_and_purge([&]() {
+    if (!listener_pending_output.has_value() && !purge_replaced_files) {
       return;
     }
     mutex_.Lock();
-    // Releasing an entry that is not the smallest frees no files
-    const bool was_smallest =
-        *listener_pending_output == listener_pending_outputs_.begin();
-    ReleaseListenerPendingOutput(listener_pending_output);
-    if (was_smallest) {
+    bool purge = purge_replaced_files;
+    if (listener_pending_output.has_value()) {
+      // Releasing an entry that is not the smallest frees no files
+      purge |= *listener_pending_output == listener_pending_outputs_.begin();
+      ReleaseListenerPendingOutput(listener_pending_output);
+    }
+    if (purge) {
       UnlockAndPurgeObsoleteFiles(
           /*sv_to_free=*/nullptr,
           immutable_db_options_.avoid_unnecessary_blocking_io);
@@ -9035,6 +9040,14 @@ Status DBImpl::CommitFileIngestionHandles(
         stats_, INGEST_EXTERNAL_FILE_RUN_TIME,
         immutable_db_options_.clock->NowMicros() - run_start_micros);
   }
+  // Also delete the files that atomic_replace_range replaced, as
+  // CompactFiles() and DeleteFilesInRanges() delete the files they make
+  // obsolete. Otherwise they would stay until an unrelated purge.
+  purge_replaced_files =
+      std::any_of(ingestion_jobs.begin(), ingestion_jobs.end(),
+                  [](ExternalSstFileIngestionJob* job) {
+                    return !job->edit()->GetDeletedFiles().empty();
+                  });
   return status;
 }
 
