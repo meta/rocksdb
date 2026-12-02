@@ -3195,6 +3195,13 @@ class DBImpl : public DB
   // Returns: Status of the manifest write
   Status CommitTrivialMove(Compaction& c, bool& compaction_released);
 
+  // Sets the background error for a compaction that failed with `status` and
+  // IO status `io_s` (OK if the failure is not an IO error). While
+  // versions_->io_status() is not OK, an IO error is reported as a MANIFEST
+  // write error.
+  // REQUIRES: mutex held
+  void SetCompactionBGError(const Status& status, const IOStatus& io_s);
+
   // REQUIRES: mutex unlocked
   void TrackOrUntrackFiles(const std::vector<std::string>& existing_data_files,
                            bool track);

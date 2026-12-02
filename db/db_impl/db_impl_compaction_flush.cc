@@ -77,6 +77,14 @@ std::vector<uint64_t> MemTableIds(const autovector<ReadOnlyMemTable*>& mems) {
   return ids;
 }
 
+// The IO status of a commit (VersionSet::LogAndApply()) that failed with
+// `commit_status`: OK if the failure is not an IO error. Unlike
+// versions_->io_status(), it is never an older MANIFEST write error.
+IOStatus CommitIOStatus(const Status& commit_status) {
+  return commit_status.IsIOError() ? status_to_io_status(Status(commit_status))
+                                   : IOStatus::OK();
+}
+
 }  // namespace
 
 bool DBImpl::EnoughRoomForCompaction(
@@ -1754,6 +1762,26 @@ Status DBImpl::CommitTrivialMove(Compaction& c, bool& compaction_released) {
   return status;
 }
 
+void DBImpl::SetCompactionBGError(const Status& status, const IOStatus& io_s) {
+  mutex_.AssertHeld();
+  if (io_s.ok()) {
+    error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+    return;
+  }
+  // A non-OK versions_->io_status() means that a MANIFEST write failed, or the
+  // CURRENT update, which cannot be told apart here (TODO: distinguish them).
+  // Either way the VersionSet has no MANIFEST writer and the new files of the
+  // failed edits are quarantined, so report a MANIFEST write error: error
+  // recovery writes a new MANIFEST before it succeeds. With auto resume, a
+  // retryable kCompaction error sets no background error, because the
+  // compaction retries by itself, so an automatic recovery already in progress
+  // would miss the failure.
+  const BackgroundErrorReason reason =
+      versions_->io_status().ok() ? BackgroundErrorReason::kCompaction
+                                  : BackgroundErrorReason::kManifestWrite;
+  error_handler_.SetBGError(io_s, reason);
+}
+
 Status DBImpl::CompactFilesImpl(
     const CompactionOptions& compact_options, ColumnFamilyData* cfd,
     Version* version, const std::vector<std::string>& input_file_names,
@@ -1894,7 +1922,11 @@ Status DBImpl::CompactFilesImpl(
       ROCKS_LOG_BUFFER(log_buffer, "[%s] Trivial move failed: %s\n",
                        c->column_family_data()->GetName().c_str(),
                        status.ToString().c_str());
-      error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+      // Report the error in the same DB mutex hold as the failed commit.
+      // DB::CompactFiles() can start after error recovery has waited for
+      // running compactions, so a recovery attempt waiting for the mutex could
+      // otherwise finish without the error.
+      SetCompactionBGError(status, CommitIOStatus(status));
     }
 
     c.reset();
@@ -1954,8 +1986,8 @@ Status DBImpl::CompactFilesImpl(
   mutex_.Unlock();
   TEST_SYNC_POINT("CompactFilesImpl:0");
   TEST_SYNC_POINT("CompactFilesImpl:1");
-  // Ignore the status here, as it will be checked in the Install down below...
-  compaction_job.Run().PermitUncheckedError();
+  // Install() below returns the status of a failed compaction.
+  const bool compaction_ok = compaction_job.Run().ok();
   TEST_SYNC_POINT("CompactFilesImpl:2");
   TEST_SYNC_POINT("CompactFilesImpl:3");
   mutex_.Lock();
@@ -1990,13 +2022,7 @@ Status DBImpl::CompactFilesImpl(
 
   ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
 
-  mutex_.Unlock();
-  if (compaction_job_info != nullptr) {
-    BuildCompactionJobInfo(cfd, c.get(), s, compaction_job_stats,
-                           job_context->job_id, compaction_job_info);
-  }
-  mutex_.Lock();
-
+  // Report an error before releasing the DB mutex, as for a trivial move.
   if (status.ok()) {
     // Done
   } else if (status.IsColumnFamilyDropped() || status.IsShutdownInProgress()) {
@@ -2017,13 +2043,28 @@ Status DBImpl::CompactFilesImpl(
                    "[%s] [JOB %d] Compaction error: %s",
                    c->column_family_data()->GetName().c_str(),
                    job_context->job_id, status.ToString().c_str());
-    IOStatus io_s = compaction_job.io_status();
-    if (!io_s.ok()) {
-      error_handler_.SetBGError(io_s, BackgroundErrorReason::kCompaction);
+    if (compaction_ok) {
+      // The commit failed.
+      SetCompactionBGError(status, CommitIOStatus(status));
     } else {
-      error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+      // The compaction failed before its commit, so it wrote nothing to the
+      // MANIFEST.
+      IOStatus io_s = compaction_job.io_status();
+      if (!io_s.ok()) {
+        error_handler_.SetBGError(io_s, BackgroundErrorReason::kCompaction);
+      } else {
+        error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+      }
     }
   }
+
+  mutex_.Unlock();
+  TEST_SYNC_POINT("DBImpl::CompactFilesImpl:AfterInstallUnlocked");
+  if (compaction_job_info != nullptr) {
+    BuildCompactionJobInfo(cfd, c.get(), s, compaction_job_stats,
+                           job_context->job_id, compaction_job_info);
+  }
+  mutex_.Lock();
 
   if (output_file_names != nullptr) {
     for (const auto& newf : c->edit()->GetNewFiles()) {
@@ -6000,19 +6041,7 @@ Status DBImpl::BackgroundCompaction(
   } else {
     ROCKS_LOG_WARN(immutable_db_options_.info_log, "Compaction error: %s",
                    status.ToString().c_str());
-    if (!io_s.ok()) {
-      // Error while writing to MANIFEST.
-      // In fact, versions_->io_status() can also be the result of renaming
-      // CURRENT file. With current code, it's just difficult to tell. So just
-      // be pessimistic and try write to a new MANIFEST.
-      // TODO: distinguish between MANIFEST write and CURRENT renaming
-      auto err_reason = versions_->io_status().ok()
-                            ? BackgroundErrorReason::kCompaction
-                            : BackgroundErrorReason::kManifestWrite;
-      error_handler_.SetBGError(io_s, err_reason);
-    } else {
-      error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
-    }
+    SetCompactionBGError(status, io_s);
     if (c != nullptr && !is_manual && !error_handler_.IsBGWorkStopped()) {
       // Put this cfd back in the compaction queue so we can retry after some
       // time

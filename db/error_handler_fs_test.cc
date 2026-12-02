@@ -2627,6 +2627,182 @@ TEST_F(DBErrorHandlingFSTest,
   Close();
 }
 
+// A DB::CompactFiles() MANIFEST write fails while automatic recovery is between
+// its recovery flush and ClearBGError(). The failed write leaves the VersionSet
+// without a MANIFEST writer and quarantines the files that the edit adds (the
+// compaction output, or the trivially moved file), so it must fail that
+// recovery attempt. The next attempt writes a new MANIFEST, which clears the
+// quarantine. After a compaction, recovery resumes while CompactFiles() has
+// released the DB mutex after installing the result, so the error must already
+// be reported then. A trivial move releases the mutex only after returning.
+TEST_F(DBErrorHandlingFSTest,
+       CompactFilesManifestWriteErrorDuringAutoRecovery) {
+  // Set only in the thread that runs automatic recovery.
+  static thread_local bool in_recovery_thread = false;
+  for (bool allow_trivial_move : {false, true}) {
+    SCOPED_TRACE("allow_trivial_move=" + std::to_string(allow_trivial_move));
+    Options options = GetDefaultOptions();
+    options.env = fault_env_.get();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.max_bgerror_resume_count = 2;
+    options.bgerror_resume_retry_interval = 100000;  // 0.1 second
+    DestroyAndReopen(options);
+
+    // One L0 file for CompactFiles() and unflushed data for the recovery flush
+    ASSERT_OK(Put(Key(0), "val0"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put(Key(1), "val1"));
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    ASSERT_EQ(1U, cf_meta.levels[0].files.size());
+    const std::vector<std::string> input_files{cf_meta.levels[0].files[0].name};
+
+    IOStatus error_msg = IOStatus::IOError("Retryable IO Error");
+    error_msg.SetRetryable(true);
+    std::atomic<int> resume_attempts{0};
+    std::atomic<bool> recovery_paused{false};
+    std::atomic<bool> fail_manifest_write{false};
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBErrorHandlingFSTest::ReleaseAutoRecovery",
+          "RecoverFromRetryableBGIOError:BeforeStart"},
+         {"DBErrorHandlingFSTest::RecoveryBeforeClearBGError",
+          "DBErrorHandlingFSTest::CompactFiles"},
+         {"DBErrorHandlingFSTest::ResumeRecovery",
+          "DBErrorHandlingFSTest::ContinueRecovery"},
+         {"DBErrorHandlingFSTest::RecoveryAttemptEnded",
+          "DBErrorHandlingFSTest::AfterRecoveryAttempt"},
+         {"RecoverFromRetryableBGIOError:RecoverSuccess",
+          "DBErrorHandlingFSTest::AutoRecoveryDone"}});
+    SyncPoint::GetInstance()->SetCallBack(
+        "RecoverFromRetryableBGIOError:BeforeStart",
+        [&](void*) { in_recovery_thread = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "RecoverFromRetryableBGIOError:BeforeResume0",
+        [&](void*) { resume_attempts.fetch_add(1); });
+    // A recovery attempt ends by failing or by succeeding. Without the error
+    // from CompactFiles(), the first attempt succeeds, and the test fails on
+    // the attempt count below instead of waiting for a failed attempt.
+    auto end_recovery_attempt = [](void*) {
+      TEST_SYNC_POINT("DBErrorHandlingFSTest::RecoveryAttemptEnded");
+    };
+    SyncPoint::GetInstance()->SetCallBack(
+        "RecoverFromRetryableBGIOError:BeforeWait0", end_recovery_attempt);
+    SyncPoint::GetInstance()->SetCallBack(
+        "RecoverFromRetryableBGIOError:RecoverSuccess", end_recovery_attempt);
+    // ResumeImpl() purges obsolete files with the DB mutex released, after its
+    // recovery flush has written the MANIFEST and before ClearBGError().
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::PurgeObsoleteFiles:Begin", [&](void*) {
+          if (in_recovery_thread && !recovery_paused.exchange(true)) {
+            TEST_SYNC_POINT(
+                "DBErrorHandlingFSTest::RecoveryBeforeClearBGError");
+            TEST_SYNC_POINT("DBErrorHandlingFSTest::ContinueRecovery");
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+          if (fail_manifest_write.exchange(false)) {
+            *static_cast<IOStatus*>(arg) = error_msg;
+          }
+        });
+    // Reached only after a compaction, not after a trivial move. Holds
+    // CompactFiles() without the DB mutex until that recovery attempt ends.
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::CompactFilesImpl:AfterInstallUnlocked", [&](void*) {
+          TEST_SYNC_POINT("DBErrorHandlingFSTest::ResumeRecovery");
+          TEST_SYNC_POINT("DBErrorHandlingFSTest::AfterRecoveryAttempt");
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    // A retryable WAL write error stops writes and starts automatic recovery.
+    fault_fs_->SetFilesystemActive(false, error_msg);
+    ASSERT_EQ(Status::Code::kIOError, Put(Key(2), "val2").code());
+    fault_fs_->SetFilesystemActive(true);
+    TEST_SYNC_POINT("DBErrorHandlingFSTest::ReleaseAutoRecovery");
+
+    TEST_SYNC_POINT("DBErrorHandlingFSTest::CompactFiles");
+    fail_manifest_write.store(true);
+    CompactionOptions compact_options;
+    compact_options.allow_trivial_move = allow_trivial_move;
+    Status s = dbfull()->CompactFiles(compact_options, input_files,
+                                      /*output_level=*/1);
+    ASSERT_EQ(Status::Code::kIOError, s.code());
+    if (allow_trivial_move) {
+      TEST_SYNC_POINT("DBErrorHandlingFSTest::ResumeRecovery");
+    }
+
+    TEST_SYNC_POINT("DBErrorHandlingFSTest::AutoRecoveryDone");
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    // The first attempt fails on the CompactFiles() MANIFEST write error, and
+    // the second writes a new MANIFEST and succeeds.
+    ASSERT_EQ(2, resume_attempts.load());
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+    ASSERT_TRUE(dbfull()->TEST_GetFilesToQuarantine().empty());
+
+    Reopen(options);
+    ASSERT_EQ("val0", Get(Key(0)));
+    ASSERT_EQ("val1", Get(Key(1)));
+    ASSERT_EQ("NOT_FOUND", Get(Key(2)));
+  }
+}
+
+// A DB::CompactFiles() whose commit fails reports the error of that commit,
+// not an older one that versions_->io_status() still holds. The older,
+// non-retryable error comes from a DropColumnFamily() that sets no background
+// error, and would make the retryable failure of the commit fatal.
+TEST_F(DBErrorHandlingFSTest, CompactFilesReportsItsOwnCommitError) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.max_bgerror_resume_count = 0;
+  IOStatus non_retryable = IOStatus::IOError("Non-retryable IO Error");
+  IOStatus retryable = IOStatus::IOError("Retryable IO Error");
+  retryable.SetRetryable(true);
+  std::atomic<const IOStatus*> fail_manifest_write{nullptr};
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (const IOStatus* error = fail_manifest_write.exchange(nullptr)) {
+          *static_cast<IOStatus*>(arg) = *error;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  for (bool allow_trivial_move : {false, true}) {
+    SCOPED_TRACE("allow_trivial_move=" + std::to_string(allow_trivial_move));
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    ASSERT_OK(Put(Key(0), "val0"));
+    ASSERT_OK(Flush());
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    ASSERT_EQ(1U, cf_meta.levels[0].files.size());
+
+    fail_manifest_write.store(&non_retryable);
+    ASSERT_EQ(Status::Code::kIOError,
+              db_->DropColumnFamily(handles_[1]).code());
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+
+    fail_manifest_write.store(&retryable);
+    CompactionOptions compact_options;
+    compact_options.allow_trivial_move = allow_trivial_move;
+    Status s = dbfull()->CompactFiles(compact_options,
+                                      {cf_meta.levels[0].files[0].name},
+                                      /*output_level=*/1);
+    ASSERT_EQ(Status::Code::kIOError, s.code());
+
+    Status bg_error = dbfull()->TEST_GetBGError();
+    ASSERT_EQ(Status::Severity::kHardError, bg_error.severity())
+        << bg_error.ToString();
+    ASSERT_OK(dbfull()->Resume());
+    ASSERT_EQ("val0", Get(Key(0)));
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 TEST_F(DBErrorHandlingFSTest, CompactionWriteRetryableErrorAutoRecover) {
   // In this test, in the first round of compaction, the FS is set to error.
   // So the first compaction fails due to retryable IO error and it is mapped
