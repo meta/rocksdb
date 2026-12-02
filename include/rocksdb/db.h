@@ -2221,6 +2221,8 @@ class DB {
   // compacts them to the specified level. A small difference compared to
   // CompactRange() is that CompactFiles() performs the compaction job
   // using the CURRENT thread, so is not considered a "background" job.
+  // It reports the compaction to EventListener::OnCompactFilesCompleted(),
+  // not OnCompactionCompleted().
   //
   // @see GetDataBaseMetaData
   // @see GetColumnFamilyMetaData

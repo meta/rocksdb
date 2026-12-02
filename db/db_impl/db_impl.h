@@ -1993,6 +1993,10 @@ class DBImpl : public DB
                                    const Status& st,
                                    const CompactionJobStats& job_stats,
                                    int job_id);
+  void NotifyOnCompactFilesCompleted(ColumnFamilyData* cfd, Compaction* c,
+                                     const Status& st,
+                                     const CompactionJobStats& job_stats,
+                                     int job_id);
   // Fires the OnCompactionPreCommit listener callback. Mirrors
   // NotifyOnCompactionCompleted but is invoked before ReleaseCompactionFiles()
   // (i.e. while input files still have being_compacted == true). Idempotent:
@@ -4111,16 +4115,19 @@ class DBImpl : public DB
   std::list<uint64_t> pending_outputs_;
 
   // While a flush or compaction might still report its output files to
-  // listeners (OnFlushCompleted(), OnCompactionCompleted()), its
-  // pending_outputs_ number is also kept here. The purge does not delete
-  // obsolete SST files reported by VersionSet that are numbered at or above the
-  // smallest entry, so it does not delete a reported file before the callbacks
-  // return. EventListener documents this as best effort ("File lifetime" in
-  // listener.h). A compaction registers just before installing its outputs,
-  // because it can run for a long time (e.g. a remote compaction waiting in
-  // CompactionService::Wait()). A flush registers when it starts, because
-  // flushes are short and a flush can install its outputs over several
-  // MANIFEST writes. Nothing is registered when no listeners are configured.
+  // listeners (OnFlushCompleted(), OnCompactionCompleted(),
+  // OnCompactFilesCompleted()), its pending_outputs_ number is also kept here.
+  // The purge does not delete obsolete SST files reported by VersionSet that
+  // are numbered at or above the smallest entry, so it does not delete a
+  // reported file before the callbacks return. EventListener documents this as
+  // best effort ("File lifetime" in listener.h). A compaction registers just
+  // before installing its outputs, because it can run for a long time (e.g. a
+  // remote compaction waiting in CompactionService::Wait()). A flush registers
+  // when it starts, because flushes are short and a flush can install its
+  // outputs over several MANIFEST writes. CompactFiles() registers just before
+  // installing its outputs, and keeps its pending_outputs_ entry until its
+  // callback returns, so that a full-scan purge also keeps its outputs. Nothing
+  // is registered when no listeners are configured.
   //
   // This is a deliberate compromise with diminishing returns in mind: the
   // number is only a lower bound, so this also keeps unrelated obsolete SST
