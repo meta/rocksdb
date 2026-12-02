@@ -198,7 +198,16 @@ void ArenaWrappedDBIter::MaybeAutoRefresh(bool is_seek,
 
       // It's perfectly fine to unref the corresponding superversion
       // as we rely on pinning behavior of snapshot for consistency.
-      DoRefresh(read_options_.snapshot, cur_sv_number);
+      const Status s = DoRefresh(read_options_.snapshot, cur_sv_number);
+      if (!s.ok()) {
+        // The failed DoRefresh() left the iterator unchanged, and its old
+        // SuperVersion is still correct for the snapshot and the read
+        // timestamp. The error comes from the read timestamp check, and
+        // full_history_ts_low never decreases, so every later refresh would
+        // fail too. Stop refreshing automatically and keep the old view.
+        read_options_.auto_refresh_iterator_with_snapshot = false;
+        return;
+      }
 
       if (!is_seek && valid) {  // Reconcile new iterator after Next() / Prev()
         if (direction == DBIter::kForward) {
@@ -214,9 +223,45 @@ void ArenaWrappedDBIter::MaybeAutoRefresh(bool is_seek,
 
 Status ArenaWrappedDBIter::Refresh() { return Refresh(nullptr); }
 
-void ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
-                                   [[maybe_unused]] uint64_t sv_number) {
+Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
+                                     [[maybe_unused]] uint64_t sv_number) {
   Env* env = db_iter_->env();
+
+  auto cfd = cfd_ref_.get();
+  auto db_impl = db_impl_;
+  assert(cfd != nullptr);
+  assert(db_impl != nullptr);
+
+  SuperVersion* sv = cfd->GetReferencedSuperVersion(db_impl);
+  assert(sv->version_number >= sv_number);
+  TEST_SYNC_POINT("ArenaWrappedDBIter::DoRefresh:AfterRefSV");
+  SequenceNumber read_seq = GetSeqNum(db_impl, snapshot);
+  // See DBImpl::SuperVersionMissesIngestion(). The sequence number is read
+  // again after the new reference, so that it is read after the reference,
+  // like the first one. The in-place path of Refresh() needs no such loop. An
+  // iterator can convert a run over a delete in an ingested file only after
+  // the ingestion installs its SuperVersion: a conversion takes the column
+  // family's ingestion lock (ColumnFamilyData::ingest_sst_lock_), and the
+  // ingestion holds that lock until after the install. So when the in-place
+  // path reloads the memtable range tombstones and gets such a conversion, its
+  // next check of the SuperVersion number sees the new number and rebuilds
+  // through this function.
+  while (snapshot == nullptr &&
+         DBImpl::SuperVersionMissesIngestion(*cfd, *sv)) {
+    sv = db_impl->ReplaceSuperVersionMissingIngestion(cfd, sv);
+    read_seq = GetSeqNum(db_impl, snapshot);
+  }
+  // Check the read timestamp against the SuperVersion that the new iterator
+  // uses, before destroying the old iterator, so that a failed check leaves
+  // the iterator unchanged.
+  if (read_options_.timestamp && read_options_.timestamp->size() > 0) {
+    const Status s = db_impl->FailIfReadCollapsedHistory(
+        cfd, sv, *(read_options_.timestamp));
+    if (!s.ok()) {
+      db_impl->CleanupSuperVersion(sv);
+      return s;
+    }
+  }
 
   // NOTE:
   //
@@ -227,14 +272,6 @@ void ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
   DestroyDBIterAndArena();
   new (&arena_) Arena();
 
-  auto cfd = cfd_ref_.get();
-  auto db_impl = db_impl_;
-  assert(cfd != nullptr);
-  assert(db_impl != nullptr);
-
-  SuperVersion* sv = cfd->GetReferencedSuperVersion(db_impl);
-  assert(sv->version_number >= sv_number);
-  SequenceNumber read_seq = GetSeqNum(db_impl, snapshot);
   if (read_callback_) {
     read_callback_->Refresh(read_seq);
   }
@@ -250,6 +287,7 @@ void ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
       /* allow_unprepared_value */ true, /* db_iter */ this);
   SetIterUnderDBIter(internal_iter);
   internal_iter_initialized_ = true;
+  return Status::OK();
 }
 
 Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
@@ -266,7 +304,9 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
   uint64_t cur_sv_number = cfd->GetSuperVersionNumber();
   // If we recreate a new internal iterator below (NewInternalIterator()),
   // we will pass in read_options_. We need to make sure it
-  // has the right snapshot.
+  // has the right snapshot. A failed DoRefresh() leaves the old iterator in
+  // place, so it also gets back the snapshot of that iterator.
+  const Snapshot* const old_snapshot = read_options_.snapshot;
   read_options_.snapshot = snapshot;
   TEST_SYNC_POINT("ArenaWrappedDBIter::Refresh:1");
   TEST_SYNC_POINT("ArenaWrappedDBIter::Refresh:2");
@@ -284,10 +324,19 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
       cfd->ioptions().memtable_factory->IsTailingIteratorSupported();
   while (true) {
     if (sv_number_ != cur_sv_number || !memtable_iter_sees_new_writes) {
-      DoRefresh(snapshot, cur_sv_number);
+      const Status s = DoRefresh(snapshot, cur_sv_number);
+      if (!s.ok()) {
+        read_options_.snapshot = old_snapshot;
+        return s;
+      }
       break;
     } else {
       SequenceNumber read_seq = GetSeqNum(db_impl, snapshot);
+      // The new memtable range tombstone iterator is moved into
+      // *memtable_range_tombstone_iter_ only after the SuperVersion number
+      // check below passes. If that check fails, DoRefresh() can fail and keep
+      // the old DBIter, which must keep its old tombstones.
+      std::unique_ptr<TruncatedRangeDelIterator> new_range_tombstone_iter;
       // Refresh range-tombstones in MemTable
       if (!read_options_.ignore_range_deletions) {
         SuperVersion* sv = cfd->GetThreadLocalSuperVersion(db_impl);
@@ -312,10 +361,14 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
             db_impl->ReturnAndCleanupSuperVersion(cfd, sv);
             // The memtable under DBIter did not have range tombstone before
             // refresh.
-            DoRefresh(snapshot, cur_sv_number);
+            const Status s = DoRefresh(snapshot, cur_sv_number);
+            if (!s.ok()) {
+              read_options_.snapshot = old_snapshot;
+              return s;
+            }
             break;
           } else {
-            *memtable_range_tombstone_iter_ =
+            new_range_tombstone_iter =
                 std::make_unique<TruncatedRangeDelIterator>(
                     std::unique_ptr<FragmentedRangeTombstoneIterator>(t),
                     &cfd->internal_comparator(), nullptr, nullptr);
@@ -330,6 +383,9 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
         // fallback to Re-Init the InternalIterator
         cur_sv_number = latest_sv_number;
         continue;
+      }
+      if (new_range_tombstone_iter) {
+        *memtable_range_tombstone_iter_ = std::move(new_range_tombstone_iter);
       }
       db_iter_->set_sequence(read_seq);
       db_iter_->set_valid(false);
