@@ -2762,7 +2762,7 @@ rocksdbjava_sources_jar:
 
 rocksdbjavastatic_deps: $(JAVA_COMPRESSIONS)
 
-rocksdbjavastatic_libobjects: $(LIB_OBJECTS)
+rocksdbjavastatic_libobjects: $(LIB_OBJECTS) japigen
 
 rocksdbjavastaticrelease: rocksdbjavastaticosx rocksdbjava_javadocs_jar rocksdbjava_sources_jar
 	cd java/crossbuild && (vagrant destroy -f || true) && vagrant up linux32 && vagrant halt linux32 && vagrant up linux64 && vagrant halt linux64 && vagrant up linux64-musl && vagrant halt linux64-musl
