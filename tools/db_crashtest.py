@@ -1626,7 +1626,7 @@ def finalize_and_sanitize(src_params):
         # Unsupported here:
         #   * WAL replay / best-efforts recovery
         #   * broad dynamic blob option changes and blob GC
-        #   * merge / transaction variants and parallel write queue modes
+        #   * transaction variants and parallel write queue modes
         #   * secondary / backup / checkpoint / ingest style APIs that reason
         #     about active files directly
         dest_params["enable_blob_files"] = 1
@@ -1650,8 +1650,6 @@ def finalize_and_sanitize(src_params):
         dest_params["blob_garbage_collection_force_threshold"] = 1.0
         dest_params["blob_compaction_readahead_size"] = 0
         dest_params["blob_file_starting_level"] = 0
-        dest_params["use_merge"] = 0
-        dest_params["use_full_merge_v1"] = 0
         dest_params["use_timed_put_one_in"] = 0
         # Wide-column PutEntity/GetEntity/MultiGetEntity are now compatible
         # with this profile. AttributeGroup exercises a different path that

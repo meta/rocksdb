@@ -490,10 +490,6 @@ int db_stress_tool(int argc, char** argv) {
       return ReturnValidationError(
           "blob direct write is only supported with integrated BlobDB");
     }
-    if (FLAGS_use_merge || FLAGS_use_full_merge_v1) {
-      return ReturnValidationError(
-          "blob direct write stress does not support merge");
-    }
     if (FLAGS_experimental_mempurge_threshold > 0.0) {
       return ReturnValidationError(
           "blob direct write stress does not support MemPurge");

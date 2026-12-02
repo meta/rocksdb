@@ -276,10 +276,12 @@ class NonBatchedOpsStressTest : public StressTest {
         method = VerificationMethod::kGet;
       }
       if (method == VerificationMethod::kGetMergeOperands &&
-          (!FLAGS_use_merge || FLAGS_enable_blob_files)) {
+          (!FLAGS_use_merge ||
+           (FLAGS_enable_blob_files && !FLAGS_enable_blob_direct_write))) {
         // GetMergeOperands only makes sense when merge operands are being
-        // generated, and stacked BlobDB does not support exposing raw merge
-        // operands for blob-indexed values.
+        // generated. Blob direct write runs use it to check the raw operands
+        // of blob base values. Other blob runs keep their earlier exclusion,
+        // which this test does not revisit.
         method = VerificationMethod::kGet;
       }
 
@@ -2257,6 +2259,14 @@ class NonBatchedOpsStressTest : public StressTest {
     const uint32_t value_base = pending_expected_value.GetFinalValueBase();
     const size_t sz = GenerateValue(value_base, value, sizeof(value));
     const Slice v(value, sz);
+    // With blob direct write, about half of the writes use Put() instead of
+    // Merge(), so merge operands also land on large values that direct write
+    // stores in blob files. The merge operator of this test keeps only the
+    // newest operand, so a Put() and a Merge() of the same value give the same
+    // result. The choice is made once, so a retried write repeats it.
+    const bool use_merge =
+        FLAGS_use_merge &&
+        !(FLAGS_enable_blob_direct_write && thread->rand.OneIn(2));
 
     uint64_t wait_for_recover_start_time = 0;
     do {
@@ -2291,7 +2301,7 @@ class NonBatchedOpsStressTest : public StressTest {
         if (s.ok()) {
           s = db_->Write(write_opts, &wb);
         }
-      } else if (FLAGS_use_merge) {
+      } else if (use_merge) {
         if (!FLAGS_use_txn) {
           if (FLAGS_user_timestamp_size == 0) {
             if (FLAGS_ingest_wbwi_one_in &&
