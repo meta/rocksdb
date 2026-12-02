@@ -3338,6 +3338,7 @@ InternalIterator* DBImpl::NewInternalIterator(
       }
       merge_iter_builder.AddPointAndTombstoneIterator(
           mem_iter, std::move(mem_tombstone_iter));
+      merge_iter_builder.SetHeadMarkMemTable(super_version->mem);
     } else {
       merge_iter_builder.AddIterator(mem_iter);
     }
@@ -4296,6 +4297,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
     } else {
       node->super_version = GetAndRefSuperVersion(node->cfd);
     }
+    TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::SingleCFAfterRefSV");
     if (check_read_ts) {
       s = FailIfReadCollapsedHistory(node->cfd, node->super_version,
                                      *(read_options.timestamp));
@@ -4326,6 +4328,36 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // the snapshot, but the snapshot is earlier than the data overwriting it,
       // so users may see wrong results.
       *snapshot = GetLastPublishedSequence();
+      // See SuperVersionMissesIngestion(). The sequence number is read again
+      // after the new reference, for the reason given above.
+      //
+      // References: the read owns one reference to node->super_version.
+      // Without extra_sv_ref it came from the thread-local slot, which is then
+      // marked kSVInUse. ReplaceSuperVersionMissingIngestion() takes a new
+      // reference under the DB mutex and releases the old one. When the
+      // ingestion installed its SuperVersion, it marked every thread-local
+      // slot kSVObsolete. On success the caller of this function releases the
+      // new reference, and on an error sv_cleanup_func() releases it. Both
+      // call ReturnAndCleanupSuperVersion(), and
+      // ReturnThreadLocalSuperVersion() keeps a reference only in a slot that
+      // is still kSVInUse, so the new reference is released and not cached.
+      // With extra_sv_ref, the reference is independent of the slot and is
+      // released with CleanupSuperVersion().
+      while (SuperVersionMissesIngestion(*node->cfd, *node->super_version)) {
+        node->super_version =
+            ReplaceSuperVersionMissingIngestion(node->cfd, node->super_version);
+        *snapshot = GetLastPublishedSequence();
+        // The read timestamp was checked against the first SuperVersion
+        // above, so the new one gets the same check. On an error, the
+        // cleanup below releases the new SuperVersion.
+        if (check_read_ts) {
+          s = FailIfReadCollapsedHistory(node->cfd, node->super_version,
+                                         *(read_options.timestamp));
+          if (!s.ok()) {
+            break;
+          }
+        }
+      }
     }
   } else {
     // If we end up with the same issue of memtable getting sealed during 2
@@ -4343,18 +4375,29 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       if (i > 0) {
         sv_cleanup_func();
       }
+      if (acquire_mutex) {
+        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
+        // The DB mutex keeps every column family on its current SuperVersion
+        // until this try has referenced them all, so this try never needs a
+        // retry. The last try of a read without a snapshot takes the mutex for
+        // that reason. A kPersistedTier read takes it on every try, so that it
+        // sees one view of all column families.
+        //
+        // Take the mutex before reading the sequence number. Then no flush
+        // can install a SuperVersion between the two steps and drop a version
+        // that this sequence number needs. A sequence number read before the
+        // mutex has no such guarantee: a write and a flush between the two
+        // steps can replace the only version at or below it. The read then
+        // misses the key, or returns a value that was overwritten or deleted
+        // before the read started.
+        mutex_.Lock();
+      }
       if (read_options.snapshot == nullptr) {
         *snapshot = GetLastPublishedSequence();
       } else {
         *snapshot =
             static_cast_with_check<const SnapshotImpl>(read_options.snapshot)
                 ->number_;
-      }
-      if (acquire_mutex) {
-        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
-        // We're close to max number of retries. For the last retry,
-        // acquire the lock so we're sure to succeed
-        mutex_.Lock();
       }
       for (auto cf_iter = cf_list->begin(); cf_iter != cf_list->end();
            ++cf_iter) {
@@ -4397,7 +4440,8 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         if (!acquire_mutex) {
           SequenceNumber seq =
               node->super_version->mem->GetEarliestSequenceNumber();
-          if (seq > *snapshot) {
+          if (seq > *snapshot ||
+              SuperVersionMissesIngestion(*node->cfd, *node->super_version)) {
             retry = true;
             break;
           }
@@ -5779,36 +5823,67 @@ Iterator* DBImpl::NewIterator(const ReadOptions& _read_options,
     // Note: no need to consider the special case of
     // last_seq_same_as_publish_seq_==false since NewIterator is overridden in
     // WritePreparedTxnDB
-    result = NewIteratorImpl(read_options, cfh, sv,
-                             (read_options.snapshot != nullptr)
-                                 ? read_options.snapshot->GetSequenceNumber()
-                                 : kMaxSequenceNumber,
+    SequenceNumber snapshot = kMaxSequenceNumber;
+    if (read_options.snapshot != nullptr) {
+      snapshot = read_options.snapshot->GetSequenceNumber();
+    } else {
+      const Status s = ReadIteratorSequence(read_options, cfd, &sv, &snapshot);
+      if (!s.ok()) {
+        CleanupSuperVersion(sv);
+        return NewErrorIterator(s);
+      }
+    }
+    result = NewIteratorImpl(read_options, cfh, sv, snapshot,
                              nullptr /* read_callback */);
   }
   return result;
+}
+
+Status DBImpl::ReadIteratorSequence(const ReadOptions& read_options,
+                                    ColumnFamilyData* cfd, SuperVersion** sv,
+                                    SequenceNumber* snapshot) {
+  TEST_SYNC_POINT("DBImpl::NewIterator:1");
+  TEST_SYNC_POINT("DBImpl::NewIterator:2");
+  // The caller has referenced `*sv`, so the sequence number is read after it
+  // (the pin-first rule at SuperVersionMissesIngestion()).
+  *snapshot = versions_->LastSequence();
+  TEST_SYNC_POINT("DBImpl::NewIterator:3");
+  TEST_SYNC_POINT("DBImpl::NewIterator:4");
+  // A snapshot that the caller passes already existed when the SuperVersion
+  // was referenced, and a snapshot at or above an ingested sequence number
+  // can be created only after the ingestion installs its SuperVersion. So
+  // only a read without a snapshot needs the check (see
+  // SuperVersionMissesIngestion()). The sequence number is read again after
+  // the new reference, by the same rule. The caller checked the
+  // table_filter and the read timestamp against the first SuperVersion, so
+  // each new SuperVersion gets the same checks.
+  const bool check_read_ts =
+      read_options.timestamp && read_options.timestamp->size() > 0;
+  while (SuperVersionMissesIngestion(*cfd, **sv)) {
+    *sv = ReplaceSuperVersionMissingIngestion(cfd, *sv);
+    *snapshot = versions_->LastSequence();
+    Status s = FailIfTableFilterWithRangeConversion(read_options,
+                                                    (*sv)->mutable_cf_options);
+    if (!s.ok()) {
+      return s;
+    }
+    if (check_read_ts) {
+      s = FailIfReadCollapsedHistory(cfd, *sv, *(read_options.timestamp));
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  return Status::OK();
 }
 
 ArenaWrappedDBIter* DBImpl::NewIteratorImpl(
     const ReadOptions& read_options, ColumnFamilyHandleImpl* cfh,
     SuperVersion* sv, SequenceNumber snapshot, ReadCallback* read_callback,
     bool expose_blob_index, bool allow_refresh) {
-  TEST_SYNC_POINT("DBImpl::NewIterator:1");
-  TEST_SYNC_POINT("DBImpl::NewIterator:2");
-
-  if (snapshot == kMaxSequenceNumber) {
-    // Note that the snapshot is assigned AFTER referencing the super
-    // version because otherwise a flush happening in between may compact away
-    // data for the snapshot, so the reader would see neither data that was be
-    // visible to the snapshot before compaction nor the newer data inserted
-    // afterwards.
-    // Note that the super version might not contain all the data available
-    // to this snapshot, but in that case it can see all the data in the
-    // super version, which is a valid consistent state after the user
-    // calls NewIterator().
-    snapshot = versions_->LastSequence();
-    TEST_SYNC_POINT("DBImpl::NewIterator:3");
-    TEST_SYNC_POINT("DBImpl::NewIterator:4");
-  }
+  // DBImpl::NewIterator() reads the sequence number of a read without a
+  // snapshot with ReadIteratorSequence(); every other caller passes one.
+  assert(snapshot != kMaxSequenceNumber);
 
   // Try to generate a DB iterator tree in continuous memory area to be
   // cache friendly. Here is an example of result:
@@ -6790,6 +6865,19 @@ SuperVersion* DBImpl::GetAndRefSuperVersion(uint32_t column_family_id) {
   return GetAndRefSuperVersion(cfd);
 }
 
+SuperVersion* DBImpl::ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
+                                                          SuperVersion* sv) {
+  SuperVersion* current;
+  TEST_SYNC_POINT("DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+  {
+    InstrumentedMutexLock l(&mutex_);
+    current = cfd->GetSuperVersion()->Ref();
+  }
+  // CleanupSuperVersion() takes the DB mutex if this is the last reference.
+  CleanupSuperVersion(sv);
+  return current;
+}
+
 void DBImpl::CleanupSuperVersion(SuperVersion* sv) {
   // Release SuperVersion
   if (sv->Unref()) {
@@ -7153,6 +7241,38 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
+void DBImpl::ProtectRangeConversionAfterFileDrop(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  const uint64_t version_number = cfd->current()->GetVersionNumber();
+  cfd->SetLastIngestVersionNumber(version_number);
+  // Writes do not stop during a drop, so a write can publish a sequence
+  // number at any time, also while this function runs. A read without a
+  // snapshot does two steps: it loads its sequence number, and then it loads
+  // the Version record in SuperVersionMissesIngestion(). NewIterator() and
+  // Refresh() load versions_->LastSequence(), and MultiCFSnapshot() loads
+  // GetLastPublishedSequence(). This function does the two steps in the other
+  // order: it stores the Version record above, and then it loads both of these
+  // sequence numbers in LastReadableSequence() below. Each side has a seq_cst
+  // fence between its two steps: this fence, and the fence in
+  // SuperVersionMissesIngestion(). All seq_cst fences are in one total order,
+  // so one of the two fences comes first:
+  // 1. This fence comes first. Then the read sees the Version record, and it
+  //    takes the current SuperVersion.
+  // 2. The fence of the read comes first. Then the load below of the variable
+  //    that the read loaded sees the sequence number of the read or a later
+  //    one. So the seqno barrier is above the sequence number of the read,
+  //    and no range tombstone that the read can see is inserted while the
+  //    active memtable is current.
+  // With only one of the two fences, the C++ memory model allows the read to
+  // miss the Version record and also to have a sequence number at or above
+  // the barrier. The drop does not publish a sequence number, so there is no
+  // release store that the read could synchronize with.
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  MemTable* mem = cfd->mem();
+  mem->BumpIngestSeqnoBarrier(LastReadableSequence() + 1);
+  mem->BumpIngestVersionBarrier(version_number);
+}
+
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
@@ -7186,6 +7306,13 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
   std::set<FileMetaData*> deleted_files;
   JobContext job_context(next_job_id_.fetch_add(1), true);
   {
+    // A deleted file can hold a range tombstone that hides an older key in a
+    // lower level, which becomes visible again. The head marks of the
+    // memtables are cleared and the new Version is recorded as for a file
+    // ingestion (see MemTableHeadMark). Like an ingestion, this takes
+    // ingest_sst_lock before the DB mutex and holds it until the new
+    // SuperVersion is installed.
+    ReadLock ingest_rl(&cfd->GetIngestSstLock());
     InstrumentedMutexLock l(&mutex_);
     Version* input_version = cfd->current();
 
@@ -7250,12 +7377,16 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
       return status;
     }
     input_version->Ref();
+    cfd->ClearHeadMarks();
     status = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                     &mutex_, directories_.GetDbDir());
     if (status.ok()) {
+      cfd->RecordFileChangeForHeadMarks(cfd->current()->GetVersionNumber(),
+                                        /*seqno=*/0);
       InstallSuperVersionAndScheduleWork(
           cfd, job_context.superversion_contexts.data(),
           /*defer_snapshot_refresh=*/false);
+      ProtectRangeConversionAfterFileDrop(cfd);
     }
     for (auto* deleted_file : deleted_files) {
       deleted_file->being_compacted = false;
@@ -8833,13 +8964,33 @@ Status DBImpl::CommitFileIngestionHandles(
     // update it. After we explicitly release the ReadLocks before exact
     // snapshot maintenance, the next conversion observes the new barrier and
     // refuses any insert with insert_seq < assigned.
+    //
+    // An ingestion that deletes files (atomic_replace_range) can publish no
+    // new sequence number: its files get sequence number 0, or keep their own
+    // sequence numbers if they are DB-generated (allow_db_generated_files),
+    // and those are at or below the last published sequence number. A newer
+    // reader then has the same read sequence number as the readers that still
+    // see the deleted files, so its conversion would be inserted at a sequence
+    // number that those readers see. So the barrier is also raised above
+    // LastReadableSequence(), the highest number that any reader can read at.
+    // Conversions into this memtable then wait for the next write.
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         auto* cfd = job->GetColumnFamilyData();
-        SequenceNumber assigned = job->MaxAssignedSequenceNumber();
-        if (assigned > 0) {
-          cfd->mem()->BumpIngestSeqnoBarrier(assigned);
+        SequenceNumber barrier = job->MaxAssignedSequenceNumber();
+        if (!job->edit()->GetDeletedFiles().empty()) {
+          barrier = std::max(barrier, LastReadableSequence() + 1);
         }
+        if (barrier > 0) {
+          cfd->mem()->BumpIngestSeqnoBarrier(barrier);
+        }
+        // The ingested keys go to older levels, possibly at sequence number
+        // 0, and skip the memtable write path that shortens a mark covering
+        // them. A mark moves the seek in older levels past every key in its
+        // usable range, so it would hide them (see MemTableHeadMark). The
+        // ingest_sst_lock read lock stays held until the ingestion state is
+        // recorded below, so no scan publishes a mark before that.
+        cfd->ClearHeadMarks();
       }
     }
     if (status.ok()) {
@@ -8901,6 +9052,20 @@ Status DBImpl::CommitFileIngestionHandles(
           directories_.GetDbDir(), false /* new_descriptor_log */,
           nullptr /* new_cf_options */, manifest_wcbs, {} /* pre_cb */,
           max_file_opening_threads);
+      // Record the ingestion's Version in the column family before the
+      // sequence numbers below are published. A read uses it to tell if its
+      // SuperVersion has the ingested files, and gets the current
+      // SuperVersion if not (see DBImpl::SuperVersionMissesIngestion()). The
+      // memtable barrier further below has a different user: a scan that
+      // tries to insert a converted range tombstone. Both are recorded for
+      // every successful ingestion, also one that assigns no new sequence
+      // number.
+      if (status.ok()) {
+        for (auto* job : ingestion_jobs) {
+          auto* cfd = job->GetColumnFamilyData();
+          cfd->SetLastIngestVersionNumber(cfd->current()->GetVersionNumber());
+        }
+      }
       // It is safe to update VersionSet last seqno here after LogAndApply since
       // LogAndApply persists last sequence number from VersionEdits,
       // which are from file's largest seqno and not from VersionSet.
@@ -8934,6 +9099,8 @@ Status DBImpl::CommitFileIngestionHandles(
           auto* cfd = job->GetColumnFamilyData();
           cfd->mem()->BumpIngestVersionBarrier(
               cfd->current()->GetVersionNumber());
+          cfd->RecordFileChangeForHeadMarks(cfd->current()->GetVersionNumber(),
+                                            job->MaxAssignedSequenceNumber());
         }
       }
     }

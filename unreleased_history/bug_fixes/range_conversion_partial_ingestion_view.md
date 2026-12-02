@@ -1,0 +1,1 @@
+Fixed a bug where an iterator or `MultiGet()` running at the same time as `IngestExternalFile()` could have seen writes made after the ingestion without the ingested data, and, with `min_tombstones_for_range_conversion`, only part of the ingested data.

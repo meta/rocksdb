@@ -1,0 +1,1 @@
+Fixed a bug where, with `min_tombstones_for_range_conversion` set in a WritePrepared or WriteUnprepared `TransactionDB`, an iterator opened through the base DB (for example, `GetBaseDB()`) could insert a range tombstone that permanently deleted committed data. Read-path range tombstone conversion is now disabled for reads through the base DB of such DBs.
