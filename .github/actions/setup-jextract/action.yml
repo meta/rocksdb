@@ -4,6 +4,9 @@ inputs:
   url:
     description: 'Download URL for the jextract archive'
     required: true
+  sha256:
+    description: 'Verify the downloaded file checksum'
+    required: true
 runs:
   using: 'composite'
   steps:
@@ -11,6 +14,7 @@ runs:
       shell: bash
       run: |
         curl -fL "${{ inputs.url }}" -o jextract.tar.gz
-        tar -xzf jextract.tar.gz -C /usr/local
+        echo "${{ inputs.sha256 }} jextract.tar.gz" | sha256sum -c -
+        tar zxf jextract.tar.gz
         rm jextract.tar.gz
-        echo "/usr/local/jextract-25/bin" >> $GITHUB_PATH
+        echo "$(pwd)/jextract-25/bin" >> $GITHUB_PATH
