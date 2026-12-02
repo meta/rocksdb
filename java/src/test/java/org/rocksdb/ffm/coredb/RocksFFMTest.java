@@ -29,7 +29,8 @@ public class RocksFFMTest {
     try (Arena arena = Arena.ofConfined()) {
       assertThatThrownBy(() -> RocksFFM.db(arena).open(dbPath))
           .isInstanceOf(RocksFFMException.class)
-          .hasMessageContaining("does not exist (create_if_missing is false)");
+          .hasMessageContaining("does not exist (create_if_missing is false)")
+          .hasMessageContaining("open()");
     }
   }
 

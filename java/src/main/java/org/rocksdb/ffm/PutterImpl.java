@@ -18,7 +18,7 @@ final class PutterImpl extends DBContext implements Putter {
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     rocksdb_c_api.rocksdb_put(
         db, writeOptions.nativeSegment(), key, key.byteSize(), value, value.byteSize(), error);
-    throwOnError(error, message -> String.format("rocksdb_get() %s", message));
+    throwOnError(error);
   }
 
   @Override
@@ -27,6 +27,6 @@ final class PutterImpl extends DBContext implements Putter {
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     rocksdb_c_api.rocksdb_put_cf(db, writeoptions.nativeSegment(),
         columnFamilyHandle.nativeSegment(), key, key.byteSize(), value, value.byteSize(), error);
-    throwOnError(error, message -> String.format("rocksdb_get() %s", message));
+    throwOnError(error);
   }
 }

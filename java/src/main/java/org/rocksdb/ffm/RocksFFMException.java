@@ -12,13 +12,21 @@ public class RocksFFMException extends Exception {
     super(msg);
   }
 
-  static void throwOnError(MemorySegment errPtr, Function<String, String> format)
-      throws RocksFFMException {
+  static String getCallingMethodName() {
+    return StackWalker.getInstance().walk(frames
+        -> frames.skip(2)
+            .findFirst()
+            .map(f -> f.getClassName() + "." + f.getMethodName())
+            .orElse("Unknown method"));
+  }
+
+  static void throwOnError(MemorySegment errPtr) throws RocksFFMException {
     MemorySegment error = errPtr.get(ValueLayout.ADDRESS, 0L);
     if (error.address() != NULL.address()) {
       error = error.reinterpret(Long.MAX_VALUE);
       String message = error.getString(0, UTF_8);
-      throw new RocksFFMException(format.apply(message));
+      String methodName = getCallingMethodName();
+      throw new RocksFFMException(String.format("%s() %s", methodName, message));
     }
   }
 }

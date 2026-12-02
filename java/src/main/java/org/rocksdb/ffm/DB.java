@@ -21,5 +21,12 @@ public interface DB extends AutoCloseable {
 
   ColumnFamily columnFamily(SegmentAllocator allocator);
 
+  WriteBatch writeBatch() throws RocksFFMException;
+
+  WriteBatch writeBatch(SegmentAllocator allocator) throws RocksFFMException;
+
+  WriteBatch writeBatch(SegmentAllocator allocator, DisposalFrame disposal)
+      throws RocksFFMException;
+
   void close();
 }

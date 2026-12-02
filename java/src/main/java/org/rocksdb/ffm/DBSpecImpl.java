@@ -28,7 +28,7 @@ final class DBSpecImpl implements DBSpec {
     MemorySegment pathName = allocator.allocateFrom(path, UTF_8);
     MemorySegment errptr = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     MemorySegment db = rocksdb_c_api_2.rocksdb_open(dbOptions.nativeSegment(), pathName, errptr);
-    throwOnError(errptr, message -> String.format("rocksdb_get() %s", message));
+    throwOnError(errptr);
 
     return new DBImpl(allocator, new DisposalFrame(), db);
   }

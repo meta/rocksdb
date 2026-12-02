@@ -13,9 +13,11 @@ public class ColumnFamilyImpl extends DBContext implements ColumnFamily {
     super(allocator, disposal, db);
   }
 
+  private volatile ColumnFamilyHandle defaultColumnFamilyHandle;
+
   @Override
   public ColumnFamilyHandle defaultFamilyHandle() {
-    return new ColumnFamilyHandle(rocksdb_c_api.rocksdb_get_default_column_family_handle(db));
+    return ColumnFamily.defaultFamilyHandle(db);
   }
 
   @Override
@@ -24,7 +26,7 @@ public class ColumnFamilyImpl extends DBContext implements ColumnFamily {
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     MemorySegment segment = rocksdb_c_api.rocksdb_create_column_family(
         db, columnFamilyOptions.nativeSegment(), segmentOf(allocator, columnFamilyName), error);
-    throwOnError(error, message -> String.format("rocksdb_get() %s", message));
+    throwOnError(error);
 
     return new ColumnFamilyHandle(segment);
   }

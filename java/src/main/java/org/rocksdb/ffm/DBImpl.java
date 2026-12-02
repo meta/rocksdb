@@ -60,6 +60,22 @@ final class DBImpl extends DBContext implements DB {
     return new ColumnFamilyImpl(allocator, disposal, db);
   }
 
+  @Override
+  public WriteBatch writeBatch() throws RocksFFMException {
+    return new WriteBatchImpl(allocator, disposal, db);
+  }
+
+  @Override
+  public WriteBatch writeBatch(SegmentAllocator allocator) throws RocksFFMException {
+    return new WriteBatchImpl(allocator, disposal, db);
+  }
+
+  @Override
+  public WriteBatch writeBatch(SegmentAllocator allocator, DisposalFrame disposal)
+      throws RocksFFMException {
+    return new WriteBatchImpl(allocator, disposal, db);
+  }
+
   /**
    * Close the database
    *
