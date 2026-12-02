@@ -129,6 +129,27 @@ public interface AdvancedMutableColumnFamilyOptionsInterface<
   int minTombstonesForRangeConversion();
 
   /**
+   * Sets the number of range tombstones in the active memtable at which read-path range
+   * tombstone conversions stop invalidating the cache. Applies when read-path conversion
+   * is enabled. The count includes user-issued and converted range tombstones. The
+   * default is 300. Set to 0 to disable the threshold.
+   *
+   * @param threshold the range tombstone count, represented as an unsigned int
+   * @return the reference to the current options
+   */
+  @Experimental("Caution: the range tombstone conversion cache threshold is experimental")
+  T setRangeTombstoneConversionCacheInvalidationThreshold(int threshold);
+
+  /**
+   * Returns the range tombstone count at which read-path range tombstone conversions stop
+   * invalidating the cache.
+   *
+   * @return the threshold as an unsigned int, or 0 if disabled
+   */
+  @Experimental("Caution: the range tombstone conversion cache threshold is experimental")
+  int rangeTombstoneConversionCacheInvalidationThreshold();
+
+  /**
    * Enable whole key bloom filter in memtable. Note this will only take effect
    * if memtable_prefix_bloom_size_ratio is not 0. Enabling whole key filtering
    * can potentially reduce CPU usage for point-look-ups.

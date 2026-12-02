@@ -1454,8 +1454,8 @@ struct AdvancedColumnFamilyOptions {
   //   * The snapshot's active mutable memtable has already become immutable.
   //   * The iterator's snapshot seq is below the active memtable's earliest
   //     sequence number.
-  //   * A range tombstone covering [first_tombstone_key, next_live_key) is
-  //     already present in the memtable.
+  //   * A bounded lookup in the active memtable finds a visible range
+  //     tombstone that covers the candidate range.
   //   * A WritePrepared/WriteUnprepared transaction read callback is in use
   //     and the snapshot seq is at or above its min uncommitted seq.
   //   * An IngestExternalFile call is currently in flight on this column
@@ -1471,6 +1471,19 @@ struct AdvancedColumnFamilyOptions {
   //
   // Dynamically changeable through SetOptions() API
   uint32_t min_tombstones_for_range_conversion = 0;
+
+  // EXPERIMENTAL. Applies when min_tombstones_for_range_conversion is enabled.
+  //
+  // Frequent conversions can cause quadratic work rebuilding the range
+  // tombstone cache. At this count of range tombstones in the active memtable,
+  // conversions stop invalidating the cache, reducing CPU work and contention
+  // for concurrent scans. The count includes user-issued and converted ranges.
+  //
+  // Scans may step over more point tombstones until the cache is refreshed
+  // (for example, by a DeleteRange) or the memtable becomes immutable.
+  // Set to 0 to let every conversion invalidate the cache.
+  // Dynamically changeable through the SetOptions() API.
+  uint32_t range_tombstone_conversion_cache_invalidation_threshold = 300;
 
   // If either DBOptions::allow_ingest_behind or this option is set to true,
   // this column family will prepare for ingesting files to the last level

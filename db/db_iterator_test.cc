@@ -27,6 +27,7 @@
 #include "rocksdb/iostats_context.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/persistent_cache.h"
+#include "rocksdb/snapshot.h"
 #include "rocksdb/sst_file_reader.h"
 #include "table/block_based/flush_block_policy_impl.h"
 #include "test_util/testutil.h"
@@ -7541,6 +7542,9 @@ TEST_P(DBMultiScanIteratorTest, PrefetchStatsRecorded) {
 class ReadPathRangeTombstoneTest : public DBIteratorBaseTest,
                                    public ::testing::WithParamInterface<bool> {
  protected:
+  static constexpr char kRangeTombstoneListBuildSyncPoint[] =
+      "MemTable::NewRangeTombstoneIterator:BuildRangeTombstoneList";
+
   bool Forward() const { return GetParam(); }
 
   void SetUp() override {
@@ -7702,6 +7706,122 @@ TEST_P(ReadPathRangeTombstoneTest, BasicInsertion) {
     ASSERT_OK(Put("b", "b_new"));
     ASSERT_EQ(Get("b"), "b_new");
   }
+}
+
+TEST_P(ReadPathRangeTombstoneTest, ConversionCacheInvalidationThreshold) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 0;
+  DestroyAndReopen(options);
+  SetupTestData('a', 'j', {}, {"b", "c", "e", "f", "h", "i"});
+  auto* cfh = static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+  auto* mem = cfh->cfd()->mem();
+
+  std::atomic<int> builds{0};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                          [&builds](void*) { ++builds; });
+  Defer clear_callback([sync_point] {
+    sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+  });
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "k", "l"));
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.exchange(0), 1);
+
+  ASSERT_OK(db_->SetOptions(
+      {{"range_tombstone_conversion_cache_invalidation_threshold", "1"}}));
+  ASSERT_EQ(mem, cfh->cfd()->mem());
+
+  // Take both snapshots before converting, with a write outside the deleted
+  // ranges so both scans see the same runs at different sequence numbers.
+  ManagedSnapshot older_snapshot(db_.get());
+  ASSERT_OK(Put("a", "va"));
+  ManagedSnapshot newer_snapshot(db_.get());
+  ReadOptions older_read_options;
+  older_read_options.snapshot = older_snapshot.snapshot();
+  ReadOptions newer_read_options;
+  newer_read_options.snapshot = newer_snapshot.snapshot();
+  ASSERT_LT(older_read_options.snapshot->GetSequenceNumber(),
+            newer_read_options.snapshot->GetSequenceNumber());
+
+  VerifyIteration({"a", "d", "g", "j"}, older_read_options);
+  ASSERT_EQ(mem->NumRangeDeletion(), 4u);
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.load(), 0);
+
+  // A second scan at the same sequence should not allocate duplicate entries.
+  const size_t memory_usage = mem->ApproximateMemoryUsage();
+  VerifyIteration({"a", "d", "g", "j"}, older_read_options);
+  EXPECT_EQ(mem->ApproximateMemoryUsage(), memory_usage);
+
+  attempted_insert_ranges_.clear();
+  VerifyIteration({"a", "d", "g", "j"}, newer_read_options);
+  ASSERT_EQ(attempted_insert_ranges_.size(), 3u);
+  ASSERT_EQ(mem->NumRangeDeletion(), 4u);
+  ASSERT_EQ(builds.load(), 0);
+
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "d", "e"));
+  VerifyIteration({"a", "g", "j"});
+  ASSERT_EQ(builds.load(), 1);
+}
+
+TEST_P(ReadPathRangeTombstoneTest,
+       ConversionCacheInvalidationThresholdDuringMemtableSwitch) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 0;
+  DestroyAndReopen(options);
+
+  auto* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("DBImpl::SwitchMemtable:AfterCreateWAL", [&](void*) {
+    ASSERT_OK(db_->SetOptions(
+        {{"range_tombstone_conversion_cache_invalidation_threshold", "1"}}));
+  });
+  SetupTestData('a', 'd', {}, {"b", "c"});
+  sync_point->ClearCallBack("DBImpl::SwitchMemtable:AfterCreateWAL");
+  ASSERT_EQ(
+      db_->GetOptions().range_tombstone_conversion_cache_invalidation_threshold,
+      1u);
+
+  std::atomic<int> builds{0};
+  sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                          [&builds](void*) { ++builds; });
+  Defer clear_callback([sync_point] {
+    sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+  });
+
+  auto* cfh = static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "e", "f"));
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.exchange(0), 1);
+  VerifyIteration({"a", "d"});
+  ASSERT_EQ(cfh->cfd()->mem()->NumRangeDeletion(), 2u);
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(builds.load(), 0);
+}
+
+TEST_P(ReadPathRangeTombstoneTest, BoundedCompactionOverlapsConvertedRange) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 1;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  SetupTestData('a', 'd', {}, {"b", "c"});
+  auto* cfh = static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cfh, "k", "l"));
+  ASSERT_EQ(Get("a"), "va");
+  VerifyIteration({"a", "d"});
+  ASSERT_EQ(cfh->cfd()->mem()->NumRangeDeletion(), 2u);
+
+  // Only the converted range overlaps these bounds between the point deletes.
+  const Slice begin("bb");
+  const Slice end("bc");
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), &begin, &end));
+  uint64_t active_entries = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
+                                  &active_entries));
+  ASSERT_EQ(active_entries, 0u);
+  VerifyIteration({"a", "d"});
 }
 
 TEST_P(ReadPathRangeTombstoneTest, NonContiguous) {
@@ -7901,13 +8021,16 @@ TEST_P(ReadPathRangeTombstoneTest, DirectionChange) {
     ASSERT_OK(iter->status());
   }
 
-  ASSERT_EQ(attempted_insert_ranges_.size(), 2);
+  // Reversing direction revisits the last run. The memtable rejects the retry.
+  ASSERT_EQ(attempted_insert_ranges_.size(), 3);
   if (forward_first) {
     AssertRange(0, "c", "h");
     AssertRange(1, "j", "o");
+    AssertRange(2, "j", "o");
   } else {
     AssertRange(0, "j", "o");
     AssertRange(1, "c", "h");
+    AssertRange(2, "c", "h");
   }
 
   ASSERT_EQ(
@@ -8595,7 +8718,8 @@ TEST_P(ReadPathRangeTombstoneTest, PartialTierReadsAfterConversion) {
   ASSERT_EQ(gets(kBlockCacheTier), expected_cold_cache_gets);
 }
 
-TEST_P(ReadPathRangeTombstoneTest, SkipInsertionWhenCoveredByExistingRange) {
+TEST_P(ReadPathRangeTombstoneTest,
+       SkipInsertionWhenCoveredByOlderSameStartRange) {
   Options options = CurrentOptions();
   options.min_tombstones_for_range_conversion = 4;
   options.statistics = CreateDBStatistics();
@@ -8606,8 +8730,11 @@ TEST_P(ReadPathRangeTombstoneTest, SkipInsertionWhenCoveredByExistingRange) {
   }
   ASSERT_OK(Flush());
 
+  // The newest same-start tombstone only covers part of the conversion.
   ASSERT_OK(
-      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "c", "h"));
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "d", "h"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "d", "f"));
 
   for (char c = 'd'; c <= 'g'; c++) {
     ASSERT_OK(Delete(std::string(1, c)));
@@ -9572,6 +9699,38 @@ TEST_P(ReadPathRangeTombstoneTest, IteratorCreatedAfterIngestionConverts) {
   }
 }
 
+TEST_P(ReadPathRangeTombstoneTest, IngestionReusesCacheWithoutConversion) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 0;
+  options.range_tombstone_conversion_cache_invalidation_threshold = 1;
+  DestroyAndReopen(options);
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "b", "d"));
+
+  const std::string file = dbname_ + "/ingest_c.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("c", "vc"));
+  ASSERT_OK(writer.Finish());
+
+  std::atomic<int> builds{0};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                          [&builds](void*) { ++builds; });
+  Defer clear_callback([sync_point] {
+    sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+  });
+  VerifyIteration({});
+  ASSERT_EQ(builds.exchange(0), 1);
+
+  IngestExternalFileOptions ifo;
+  ifo.allow_global_seqno = false;
+  ifo.allow_blocking_flush = false;
+  Status s = db_->IngestExternalFile({file}, ifo);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_EQ(builds.load(), 0);
+}
+
 // A conversion that runs before an ingestion leaves a range tombstone in the
 // memtable over the gap where the file lands. The ingestion must either fail
 // or make the file visible, whatever the ingestion options.
@@ -9588,6 +9747,7 @@ TEST_P(ReadPathRangeTombstoneTest, IngestionAfterConversionIsNeverHidden) {
     SCOPED_TRACE("ingest mode " + std::to_string(static_cast<int>(mode)));
     Options options = CurrentOptions();
     options.min_tombstones_for_range_conversion = 2;
+    options.range_tombstone_conversion_cache_invalidation_threshold = 1;
     options.disable_auto_compactions = true;
     options.statistics = CreateDBStatistics();
     DestroyAndReopen(options);
@@ -9618,11 +9778,25 @@ TEST_P(ReadPathRangeTombstoneTest, IngestionAfterConversionIsNeverHidden) {
     ASSERT_OK(Flush());
     ASSERT_OK(Delete("b"));
     ASSERT_OK(Delete("d"));
+    ASSERT_OK(
+        db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "k", "l"));
+    ASSERT_EQ(Get("a"), "va");
     attempted_insert_ranges_.clear();
     VerifyIteration({"a", "e"});
     ASSERT_EQ(TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED),
               1);
     AssertRange(0, "b", "e");
+
+    auto* cfh =
+        static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily());
+    auto* mem = cfh->cfd()->mem();
+    auto covering_seq = [mem] {
+      std::unique_ptr<FragmentedRangeTombstoneIterator> ranges(
+          mem->NewRangeTombstoneIterator(ReadOptions(), kMaxSequenceNumber,
+                                         false /* immutable_memtable */));
+      return ranges->MaxCoveringTombstoneSeqnum("c");
+    };
+    ASSERT_EQ(covering_seq(), 0u);
 
     IngestExternalFileOptions ifo;
     ifo.allow_global_seqno = mode == IngestMode::kGlobalSeqno;
@@ -9633,6 +9807,20 @@ TEST_P(ReadPathRangeTombstoneTest, IngestionAfterConversionIsNeverHidden) {
       ASSERT_OK(s);
     } else {
       ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    }
+
+    if (mode == IngestMode::kNoGlobalSeqnoNoFlush) {
+      ASSERT_EQ(cfh->cfd()->mem(), mem);
+      ASSERT_GT(covering_seq(), 0u);
+
+      std::atomic<int> builds{0};
+      SyncPoint* sync_point = SyncPoint::GetInstance();
+      sync_point->SetCallBack(kRangeTombstoneListBuildSyncPoint,
+                              [&builds](void*) { ++builds; });
+      Status retry = db_->IngestExternalFile({file}, ifo);
+      sync_point->ClearCallBack(kRangeTombstoneListBuildSyncPoint);
+      ASSERT_TRUE(retry.IsInvalidArgument()) << retry.ToString();
+      ASSERT_EQ(builds.load(), 1);
     }
 
     const std::string expected_c = s.ok() ? "vc" : "NOT_FOUND";

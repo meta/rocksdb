@@ -330,7 +330,7 @@ void MemTableListVersion::AddIterators(
       std::unique_ptr<TruncatedRangeDelIterator> mem_tombstone_iter;
       std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
           m->NewRangeTombstoneIterator(options, range_del_read_seq,
-                                       true /* immutale_memtable */));
+                                       true /* immutable_memtable */));
       if (range_del_iter != nullptr && !range_del_iter->empty()) {
         mem_tombstone_iter = std::make_unique<TruncatedRangeDelIterator>(
             std::move(range_del_iter), &m->GetInternalKeyComparator(),

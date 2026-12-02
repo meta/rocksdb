@@ -1577,6 +1577,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
                   .min_tombstones_for_range_conversion,
               "Setting for CF option min_tombstones_for_range_conversion.");
 
+DEFINE_uint32(range_tombstone_conversion_cache_invalidation_threshold,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .range_tombstone_conversion_cache_invalidation_threshold,
+              "Setting for CF option "
+              "range_tombstone_conversion_cache_invalidation_threshold.");
+
 DEFINE_bool(verify_compression, false,
             "See BlockBasedTableOptions::verify_compression");
 
@@ -6570,6 +6576,8 @@ class Benchmark {
         FLAGS_memtable_op_scan_flush_trigger;
     options.min_tombstones_for_range_conversion =
         FLAGS_min_tombstones_for_range_conversion;
+    options.range_tombstone_conversion_cache_invalidation_threshold =
+        FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
     options.compaction_options_universal.reduce_file_locking =
         FLAGS_universal_reduce_file_locking;
   }

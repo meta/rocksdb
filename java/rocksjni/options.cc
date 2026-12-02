@@ -3944,6 +3944,30 @@ jint Java_org_rocksdb_Options_minTombstonesForRangeConversion(JNIEnv*, jclass,
 
 /*
  * Class:     org_rocksdb_Options
+ * Method:    setRangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (JI)V
+ */
+void Java_org_rocksdb_Options_setRangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle, jint jthreshold) {
+  auto* opts = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
+  opts->range_tombstone_conversion_cache_invalidation_threshold =
+      static_cast<uint32_t>(jthreshold);
+}
+
+/*
+ * Class:     org_rocksdb_Options
+ * Method:    rangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (J)I
+ */
+jint Java_org_rocksdb_Options_rangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle) {
+  auto* opts = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
+  return static_cast<jint>(
+      opts->range_tombstone_conversion_cache_invalidation_threshold);
+}
+
+/*
+ * Class:     org_rocksdb_Options
  * Method:    tablePropertiesCollectorFactory
  * Signature: (J)[J
  */
@@ -5904,6 +5928,32 @@ jint Java_org_rocksdb_ColumnFamilyOptions_minTombstonesForRangeConversion(
   auto* opts =
       reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyOptions*>(jhandle);
   return static_cast<jint>(opts->min_tombstones_for_range_conversion);
+}
+
+/*
+ * Class:     org_rocksdb_ColumnFamilyOptions
+ * Method:    setRangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (JI)V
+ */
+void Java_org_rocksdb_ColumnFamilyOptions_setRangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle, jint jthreshold) {
+  auto* opts =
+      reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyOptions*>(jhandle);
+  opts->range_tombstone_conversion_cache_invalidation_threshold =
+      static_cast<uint32_t>(jthreshold);
+}
+
+/*
+ * Class:     org_rocksdb_ColumnFamilyOptions
+ * Method:    rangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (J)I
+ */
+jint Java_org_rocksdb_ColumnFamilyOptions_rangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle) {
+  auto* opts =
+      reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyOptions*>(jhandle);
+  return static_cast<jint>(
+      opts->range_tombstone_conversion_cache_invalidation_threshold);
 }
 
 /////////////////////////////////////////////////////////////////////

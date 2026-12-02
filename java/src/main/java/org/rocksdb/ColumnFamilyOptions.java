@@ -969,6 +969,18 @@ public class ColumnFamilyOptions
     return minTombstonesForRangeConversion(nativeHandle_);
   }
 
+  @Override
+  public ColumnFamilyOptions setRangeTombstoneConversionCacheInvalidationThreshold(
+      final int threshold) {
+    setRangeTombstoneConversionCacheInvalidationThreshold(nativeHandle_, threshold);
+    return this;
+  }
+
+  @Override
+  public int rangeTombstoneConversionCacheInvalidationThreshold() {
+    return rangeTombstoneConversionCacheInvalidationThreshold(nativeHandle_);
+  }
+
   //
   // BEGIN options for blobs (integrated BlobDB)
   //
@@ -1503,6 +1515,9 @@ public class ColumnFamilyOptions
   private static native void setMinTombstonesForRangeConversion(
       final long handle, final int minTombstonesForRangeConversion);
   private static native int minTombstonesForRangeConversion(final long handle);
+  private static native void setRangeTombstoneConversionCacheInvalidationThreshold(
+      final long handle, final int threshold);
+  private static native int rangeTombstoneConversionCacheInvalidationThreshold(final long handle);
 
   private static native void setEnableBlobFiles(
       final long nativeHandle_, final boolean enableBlobFiles);

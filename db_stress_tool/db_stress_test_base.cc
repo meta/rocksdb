@@ -7520,6 +7520,8 @@ void InitializeOptionsFromFlags(
   options.memtable_op_scan_flush_trigger = FLAGS_memtable_op_scan_flush_trigger;
   options.min_tombstones_for_range_conversion =
       FLAGS_min_tombstones_for_range_conversion;
+  options.range_tombstone_conversion_cache_invalidation_threshold =
+      FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
   options.compaction_options_universal.reduce_file_locking =
       FLAGS_universal_reduce_file_locking;
 }
