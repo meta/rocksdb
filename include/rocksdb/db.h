@@ -1848,10 +1848,11 @@ class DB {
     //  "rocksdb.min-obsolete-sst-number-to-keep" - return a lower bound on
     //      the file numbers of SST files that in-progress operations might
     //      still be writing. RocksDB does not delete unrecognized SST files in
-    //      the DB directories at or above this number. This number does not
-    //      delay deleting SST files that became obsolete after being part of
-    //      the DB. The max value of `uint64_t` will be returned if no such
-    //      operation is in progress.
+    //      the DB directories at or above this number. It might also keep such
+    //      files below this number for a while, e.g. while event listener
+    //      callbacks run. This number does not delay deleting SST files that
+    //      became obsolete after being part of the DB. The max value of
+    //      `uint64_t` will be returned if no such operation is in progress.
     static const std::string kMinObsoleteSstNumberToKeep;
 
     //  "rocksdb.total-sst-files-size" - returns total size (bytes) of all SST
