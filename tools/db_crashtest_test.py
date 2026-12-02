@@ -2295,6 +2295,31 @@ class DBCrashTestTest(unittest.TestCase):
         for key in ["periodic_compaction_seconds", "daily_offpeak_time_utc"]:
             self.assertIs(db_crashtest.default_params[key], params[key])
 
+    def test_liveness_remote_db_runs_one_db(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.is_remote_db = True
+        across_dbs = db_crashtest._WBM_FLUSH_LARGEST_ACROSS_DBS
+
+        for _ in range(100):
+            params = db_crashtest.gen_cmd_params(self.build_mode_args())
+            self.assertIn(params["wbm_flush_policy"], (0, 1))
+            self.assertEqual(1, params["num_dbs"])
+
+        params = db_crashtest.gen_cmd_params(
+            self.build_mode_args(wbm_flush_policy=across_dbs)
+        )
+        self.assertEqual(across_dbs, params["wbm_flush_policy"])
+        self.assertEqual(2, params["num_dbs"])
+
+        db_crashtest.is_remote_db = False
+        self.assertIn(
+            across_dbs,
+            {
+                db_crashtest.gen_cmd_params(self.build_mode_args())["wbm_flush_policy"]
+                for _ in range(100)
+            },
+        )
+
     def test_liveness_wrapper_timeout_is_successful_end_of_run(self):
         db_crashtest = self.load_db_crashtest()
         execute_calls = []
