@@ -137,42 +137,44 @@ class JSONWriter {
  private:
   void WriteString(const char* str) {
     stream_ << '"';
+    const char* run = str;
     for (const char* p = str; *p != '\0'; ++p) {
-      const char c = *p;
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c >= 0x20 && c != '"' && c != '\\') {
+        continue;
+      }
+      stream_.write(run, p - run);
       switch (c) {
         case '"':
-          stream_ << "\\\"";
+          stream_.write("\\\"", 2);
           break;
         case '\\':
-          stream_ << "\\\\";
+          stream_.write("\\\\", 2);
           break;
         case '\b':
-          stream_ << "\\b";
+          stream_.write("\\b", 2);
           break;
         case '\f':
-          stream_ << "\\f";
+          stream_.write("\\f", 2);
           break;
         case '\n':
-          stream_ << "\\n";
+          stream_.write("\\n", 2);
           break;
         case '\r':
-          stream_ << "\\r";
+          stream_.write("\\r", 2);
           break;
         case '\t':
-          stream_ << "\\t";
+          stream_.write("\\t", 2);
           break;
-        default:
-          if (static_cast<unsigned char>(c) < 0x20) {
-            char buf[7];
-            snprintf(buf, sizeof(buf), "\\u%04x",
-                     static_cast<unsigned char>(c));
-            stream_ << buf;
-          } else {
-            stream_ << c;
-          }
+        default: {
+          char buf[7];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          stream_.write(buf, 6);
+        }
       }
+      run = p + 1;
     }
-    stream_ << '"';
+    stream_ << run << '"';
   }
 
   enum JSONWriterState {
