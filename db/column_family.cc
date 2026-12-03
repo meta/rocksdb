@@ -1335,8 +1335,11 @@ Status ColumnFamilyData::RangesOverlapWithMemtables(
 
   auto read_seq = super_version->current->version_set()->LastSequence();
   ReadRangeDelAggregator range_del_agg(&internal_comparator_, read_seq);
+  // Set refresh_if_lagging to true because overlap checks need every range
+  // tombstone, including conversions missing from the cache.
   auto* active_range_del_iter = super_version->mem->NewRangeTombstoneIterator(
-      read_opts, read_seq, false /* immutable_memtable */);
+      read_opts, read_seq, false /* immutable_memtable */,
+      true /* refresh_if_lagging */);
   range_del_agg.AddTombstones(
       std::unique_ptr<FragmentedRangeTombstoneIterator>(active_range_del_iter));
   Status status;
@@ -1467,6 +1470,10 @@ void ColumnFamilyData::InstallSuperVersion(
 
   SuperVersion* new_superversion = sv_context->new_superversion.release();
   new_superversion->mutable_cf_options = GetLatestMutableCFOptions();
+  // A replacement memtable can be constructed with an older options copy.
+  mem_->SetRangeTombstoneConversionCacheInvalidationThreshold(
+      new_superversion->mutable_cf_options
+          .range_tombstone_conversion_cache_invalidation_threshold);
   new_superversion->Init(this, mem_, imm_.current(), current_,
                          new_seqno_to_time_mapping.has_value()
                              ? std::move(new_seqno_to_time_mapping.value())

@@ -432,6 +432,8 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.memtable_avg_op_scan_flush_trigger;
   cf_opts->min_tombstones_for_range_conversion =
       moptions.min_tombstones_for_range_conversion;
+  cf_opts->range_tombstone_conversion_cache_invalidation_threshold =
+      moptions.range_tombstone_conversion_cache_invalidation_threshold;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,

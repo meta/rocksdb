@@ -122,6 +122,8 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
           options.memtable_avg_op_scan_flush_trigger),
       min_tombstones_for_range_conversion(
           options.min_tombstones_for_range_conversion),
+      range_tombstone_conversion_cache_invalidation_threshold(
+          options.range_tombstone_conversion_cache_invalidation_threshold),
       memtable_batch_lookup_optimization(
           options.memtable_batch_lookup_optimization) {
   assert(memtable_factory.get() != nullptr);
@@ -307,6 +309,11 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log,
                    "     Options.min_tombstones_for_range_conversion: %" PRIu32,
                    min_tombstones_for_range_conversion);
+  ROCKS_LOG_HEADER(
+      log,
+      "      Options.range_tombstone_conversion_cache_invalidation_threshold: "
+      "%" PRIu32,
+      range_tombstone_conversion_cache_invalidation_threshold);
   ROCKS_LOG_HEADER(log,
                    "                   Options.max_compaction_bytes: %" PRIu64,
                    max_compaction_bytes);

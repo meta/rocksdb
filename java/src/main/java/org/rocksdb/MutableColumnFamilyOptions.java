@@ -73,7 +73,8 @@ public class MutableColumnFamilyOptions extends AbstractMutableOptions {
     max_write_buffer_number(ValueType.INT),
     inplace_update_num_locks(ValueType.LONG),
     experimental_mempurge_threshold(ValueType.DOUBLE),
-    min_tombstones_for_range_conversion(ValueType.INT);
+    min_tombstones_for_range_conversion(ValueType.INT),
+    range_tombstone_conversion_cache_invalidation_threshold(ValueType.LONG);
 
     private final ValueType valueType;
     MemtableOption(final ValueType valueType) {
@@ -311,6 +312,18 @@ public class MutableColumnFamilyOptions extends AbstractMutableOptions {
     @Override
     public int minTombstonesForRangeConversion() {
       return getInt(MemtableOption.min_tombstones_for_range_conversion);
+    }
+
+    @Override
+    public MutableColumnFamilyOptionsBuilder setRangeTombstoneConversionCacheInvalidationThreshold(
+        final int threshold) {
+      return setLong(MemtableOption.range_tombstone_conversion_cache_invalidation_threshold,
+          Integer.toUnsignedLong(threshold));
+    }
+
+    @Override
+    public int rangeTombstoneConversionCacheInvalidationThreshold() {
+      return (int) getLong(MemtableOption.range_tombstone_conversion_cache_invalidation_threshold);
     }
 
     @Override

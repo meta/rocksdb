@@ -1908,26 +1908,6 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
     return;
   }
 
-  // Check if the memtable already has a range tombstone covering [start, end).
-  {
-    ReadOptions ro;
-    // Assumption is that this should be relatively cheap as other read requests
-    // should be building the cached core fragmented list.
-    std::unique_ptr<FragmentedRangeTombstoneIterator> range_iter(
-        active_mem_->NewRangeTombstoneIterator(ro, sequence_,
-                                               false /* immutable_memtable */));
-    if (range_iter) {
-      range_iter->Seek(range_tomb_first_key_.GetUserKey());
-      if (range_iter->Valid() &&
-          user_comparator_.Compare(range_iter->start_key(),
-                                   range_tomb_first_key_.GetUserKey()) <= 0 &&
-          user_comparator_.Compare(range_iter->end_key(), end_key) >= 0) {
-        RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
-        return;
-      }
-    }
-  }
-
   assert(ingest_sst_lock_ != nullptr);
   if (active_mem_->AddLogicallyRedundantRangeTombstone(
           insert_seq, range_tomb_first_key_.GetUserKey(), end_key,

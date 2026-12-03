@@ -2002,6 +2002,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
                   .min_tombstones_for_range_conversion,
               "Sets CF option min_tombstones_for_range_conversion.");
 
+DEFINE_uint32(
+    range_tombstone_conversion_cache_invalidation_threshold,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions()
+        .range_tombstone_conversion_cache_invalidation_threshold,
+    "Sets CF option range_tombstone_conversion_cache_invalidation_threshold.");
+
 DEFINE_bool(
     universal_reduce_file_locking,
     ROCKSDB_NAMESPACE::ColumnFamilyOptions()

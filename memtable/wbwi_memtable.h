@@ -117,7 +117,7 @@ class WBWIMemTable final : public ReadOnlyMemTable {
   }
 
   FragmentedRangeTombstoneIterator* NewRangeTombstoneIterator(
-      const ReadOptions&, SequenceNumber, bool) override {
+      const ReadOptions&, SequenceNumber, bool, bool = false) override {
     // TODO: support DeleteRange
     assert(!wbwi_->GetWriteBatch()->HasDeleteRange());
     return nullptr;

@@ -232,6 +232,9 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
       approximate_memory_usage_(0),
       memtable_max_range_deletions_(
           mutable_cf_options.memtable_max_range_deletions),
+      range_tombstone_conversion_cache_invalidation_threshold_(
+          mutable_cf_options
+              .range_tombstone_conversion_cache_invalidation_threshold),
       key_validation_callback_(
           (moptions_.protection_bytes_per_key != 0 &&
            moptions_.memtable_verify_per_key_checksum_on_seek)
@@ -253,18 +256,7 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
   // Initialize cached_range_tombstone_ here since it could
   // be read before it is constructed in MemTable::Add(), which could also lead
   // to a data race on the global mutex table backing atomic shared_ptr.
-  auto new_cache = std::make_shared<FragmentedRangeTombstoneListCache>();
-  size_t size = cached_range_tombstone_.Size();
-  for (size_t i = 0; i < size; ++i) {
-    std::shared_ptr<FragmentedRangeTombstoneListCache>* local_cache_ref_ptr =
-        cached_range_tombstone_.AccessAtCore(i);
-    auto new_local_cache_ref = std::make_shared<
-        const std::shared_ptr<FragmentedRangeTombstoneListCache>>(new_cache);
-    std::shared_ptr<FragmentedRangeTombstoneListCache> aliased_ptr(
-        new_local_cache_ref, new_cache.get());
-    AtomicSharedPtrStore(local_cache_ref_ptr, std::move(aliased_ptr),
-                         std::memory_order_relaxed);
-  }
+  InvalidateRangeTombstoneCache();
   const Comparator* ucmp = cmp.user_comparator();
   assert(ucmp);
   ts_sz_ = ucmp->timestamp_size();
@@ -887,13 +879,13 @@ InternalIterator* MemTable::NewTimestampStrippingIterator(
 
 FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIterator(
     const ReadOptions& read_options, SequenceNumber read_seq,
-    bool immutable_memtable) {
+    bool immutable_memtable, bool refresh_if_lagging) {
   if (read_options.ignore_range_deletions ||
       is_range_del_table_empty_.LoadRelaxed()) {
     return nullptr;
   }
-  return NewRangeTombstoneIteratorInternal(read_options, read_seq,
-                                           immutable_memtable);
+  return NewRangeTombstoneIteratorInternal(
+      read_options, read_seq, immutable_memtable, refresh_if_lagging);
 }
 
 // TODO: while this memtable has range tombstones, every in-place update pays
@@ -939,7 +931,7 @@ MemTable::NewTimestampStrippingRangeTombstoneIterator(
 
 FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIteratorInternal(
     const ReadOptions& read_options, SequenceNumber read_seq,
-    bool immutable_memtable) {
+    bool immutable_memtable, bool refresh_if_lagging) {
   if (immutable_memtable) {
     // Note that caller should already have verified that
     // !is_range_del_table_empty_
@@ -949,14 +941,18 @@ FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIteratorInternal(
         read_seq, read_options.timestamp);
   }
 
-  // takes current cache
+  const bool rebuild_cache =
+      refresh_if_lagging && range_tombstone_cache_may_lag_.Load();
   std::shared_ptr<FragmentedRangeTombstoneListCache> cache =
-      AtomicSharedPtrLoad(cached_range_tombstone_.Access(),
-                          std::memory_order_relaxed);
+      rebuild_cache ? InvalidateRangeTombstoneCache()
+                    : AtomicSharedPtrLoad(cached_range_tombstone_.Access(),
+                                          std::memory_order_acquire);
   // construct fragmented tombstone list if necessary
   if (!cache->initialized.load(std::memory_order_acquire)) {
     cache->reader_mutex.lock();
     if (!cache->tombstones) {
+      TEST_SYNC_POINT(
+          "MemTable::NewRangeTombstoneIterator:BuildRangeTombstoneList");
       auto* unfragmented_iter = new MemTableIterator(
           MemTableIterator::kRangeDelEntries, *this, read_options);
       cache->tombstones.reset(new FragmentedRangeTombstoneList(
@@ -970,6 +966,24 @@ FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIteratorInternal(
   auto* fragmented_iter = new FragmentedRangeTombstoneIterator(
       cache, comparator_.comparator, read_seq, read_options.timestamp);
   return fragmented_iter;
+}
+
+std::shared_ptr<FragmentedRangeTombstoneListCache>
+MemTable::InvalidateRangeTombstoneCache() {
+  auto cache = std::make_shared<FragmentedRangeTombstoneListCache>();
+  std::lock_guard<std::mutex> lock(range_del_mutex_);
+  for (size_t i = 0; i < cached_range_tombstone_.Size(); ++i) {
+    // Each core owns a separate shared_ptr to the cache. Readers retain that
+    // core's wrapper so their reference-count updates stay local to the core.
+    auto local_ref = std::make_shared<
+        const std::shared_ptr<FragmentedRangeTombstoneListCache>>(cache);
+    std::shared_ptr<FragmentedRangeTombstoneListCache> aliased_ptr(local_ref,
+                                                                   cache.get());
+    // Pair with acquire loads so readers can use the cache outside this mutex.
+    AtomicSharedPtrStore(cached_range_tombstone_.AccessAtCore(i),
+                         std::move(aliased_ptr), std::memory_order_release);
+  }
+  return cache;
 }
 
 void MemTable::ConstructFragmentedRangeTombstones() {
@@ -1027,7 +1041,7 @@ bool MemTable::AddLogicallyRedundantRangeTombstone(
   if (!ingest_wl.OwnsLock()) {
     return false;
   }
-  // After ingestion releases its WriteLock, an iterator with an older
+  // After ingestion releases its read lock, an iterator with an older
   // snapshot could still try to convert a tombstone whose seq sits
   // below the just-ingested file's seq. The barrier persists past the end
   // of the ingestion that bumped it and refuses such inserts.
@@ -1040,12 +1054,60 @@ bool MemTable::AddLogicallyRedundantRangeTombstone(
     return false;
   }
 
+  if (!is_range_del_table_empty_.LoadRelaxed()) {
+    // Probing the raw skiplist avoids cache rebuilds and finds conversions
+    // that skipped cache invalidation.
+    // Deduplication is best effort. Start at the candidate or its predecessor
+    // and limit the forward walk to bound work under the conversion lock.
+    constexpr int kMaxEntriesToCheck = 5;
+    const Comparator* ucmp = comparator_.comparator.user_comparator();
+    IterKey lookup;
+    lookup.SetInternalKey(start_key, seq, kTypeRangeDeletion);
+    MemTableIterator iter(MemTableIterator::kRangeDelEntries, *this,
+                          ReadOptions());
+    iter.SeekForPrev(lookup.GetInternalKey());
+    if (!iter.Valid() && iter.status().ok()) {
+      iter.SeekToFirst();
+    }
+    for (int remaining = kMaxEntriesToCheck; iter.Valid(); iter.Next()) {
+      const Slice key = iter.key();
+      const int start_cmp = ucmp->Compare(ExtractUserKey(key), start_key);
+      if (start_cmp > 0) {
+        break;
+      }
+      // The skiplist rejects the same start and sequence even if the ends
+      // differ. Avoid allocating a node for that case as well.
+      const SequenceNumber existing_seq = GetInternalKeySeqno(key);
+      if (existing_seq <= seq &&
+          ((start_cmp == 0 && existing_seq == seq) ||
+           ucmp->CompareWithoutTimestamp(iter.value(), end_key) >= 0)) {
+        return false;
+      }
+      if (--remaining == 0) {
+        break;
+      }
+    }
+    if (!iter.status().ok()) {
+      return false;
+    }
+  }
+
+  const uint32_t invalidation_threshold =
+      range_tombstone_conversion_cache_invalidation_threshold_.LoadRelaxed();
+  const bool invalidate_cache = invalidation_threshold == 0 ||
+                                NumRangeDeletion() < invalidation_threshold;
+
   MemTablePostProcessInfo post_process_info;
   Status s = Add(seq, kTypeRangeDeletion, start_key, end_key,
                  nullptr /* kv_prot_info */, true /* allow_concurrent */,
-                 &post_process_info);
+                 &post_process_info, invalidate_cache, nullptr /* hint */);
   if (s.ok()) {
     BatchPostProcess(post_process_info);
+    // Publish before releasing the ingestion write lock so overlap checks
+    // holding the read lock see that invalidation was skipped.
+    if (!invalidate_cache && !range_tombstone_cache_may_lag_.LoadRelaxed()) {
+      range_tombstone_cache_may_lag_.Store(true);
+    }
     return true;
   }
   return false;
@@ -1152,7 +1214,8 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                      const Slice& value,
                      const ProtectionInfoKVOS64* kv_prot_info,
                      bool allow_concurrent,
-                     MemTablePostProcessInfo* post_process_info, void** hint) {
+                     MemTablePostProcessInfo* post_process_info,
+                     bool invalidate_range_tombstone_cache, void** hint) {
   // Format of an entry is concatenation of:
   //  key_size     : varint32 of internal_key.size()
   //  key bytes    : char[internal_key.size()]
@@ -1284,30 +1347,13 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   }
   MaybeUpdateNewestUDT(key_slice);
   if (type == kTypeRangeDeletion) {
-    auto new_cache = std::make_shared<FragmentedRangeTombstoneListCache>();
-    size_t size = cached_range_tombstone_.Size();
     if (allow_concurrent) {
       post_process_info->num_range_deletes++;
-      range_del_mutex_.lock();
     }
-    for (size_t i = 0; i < size; ++i) {
-      std::shared_ptr<FragmentedRangeTombstoneListCache>* local_cache_ref_ptr =
-          cached_range_tombstone_.AccessAtCore(i);
-      auto new_local_cache_ref = std::make_shared<
-          const std::shared_ptr<FragmentedRangeTombstoneListCache>>(new_cache);
-      std::shared_ptr<FragmentedRangeTombstoneListCache> aliased_ptr(
-          new_local_cache_ref, new_cache.get());
-      // It is okay for some reader to load old cache during invalidation as
-      // the new sequence number is not published yet.
-      // Each core will have a shared_ptr to a shared_ptr to the cached
-      // fragmented range tombstones, so that ref count is maintained locally
-      // per-core using the per-core shared_ptr.
-      AtomicSharedPtrStore(local_cache_ref_ptr, std::move(aliased_ptr),
-                           std::memory_order_relaxed);
-    }
-
-    if (allow_concurrent) {
-      range_del_mutex_.unlock();
+    if (invalidate_range_tombstone_cache) {
+      // Readers may see the old cache during invalidation because a user-issued
+      // range deletion's sequence number is published after invalidation.
+      InvalidateRangeTombstoneCache();
     }
     is_range_del_table_empty_.StoreRelaxed(false);
   }
@@ -1640,7 +1686,8 @@ bool MemTable::Get(const LookupKey& key, std::string* value,
       !is_range_del_table_empty_.LoadRelaxed()) {
     std::unique_ptr<FragmentedRangeTombstoneIterator> latest_range_del_iter(
         NewRangeTombstoneIteratorInternal(read_opts, lookup_seq,
-                                          immutable_memtable));
+                                          immutable_memtable,
+                                          false /* refresh_if_lagging */));
     const SequenceNumber covering_seq =
         latest_range_del_iter != nullptr
             ? latest_range_del_iter->MaxCoveringTombstoneSeqnum(key.user_key(),
@@ -1844,7 +1891,8 @@ void MemTable::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
     }
     if (latest_range_del_read_seq > 0) {
       latest_range_del_iter.reset(NewRangeTombstoneIteratorInternal(
-          read_options, latest_range_del_read_seq, immutable_memtable));
+          read_options, latest_range_del_read_seq, immutable_memtable,
+          false /* refresh_if_lagging */));
     }
   }
 
@@ -1881,7 +1929,8 @@ void MemTable::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
           assert(range_del_read_seq <= lookup_seq);
           std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
               NewRangeTombstoneIteratorInternal(
-                  read_options, range_del_read_seq, immutable_memtable));
+                  read_options, range_del_read_seq, immutable_memtable,
+                  false /* refresh_if_lagging */));
           SequenceNumber covering_seq =
               range_del_iter->MaxCoveringTombstoneSeqnum(
                   iter->lkey->user_key());
@@ -2013,7 +2062,8 @@ void MemTable::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
           assert(range_del_read_seq <= lookup_seq);
           std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
               NewRangeTombstoneIteratorInternal(
-                  read_options, range_del_read_seq, immutable_memtable));
+                  read_options, range_del_read_seq, immutable_memtable,
+                  false /* refresh_if_lagging */));
           SequenceNumber covering_seq =
               range_del_iter->MaxCoveringTombstoneSeqnum(
                   iter->lkey->user_key());
