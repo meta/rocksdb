@@ -1,1 +1,0 @@
-Added `EventListener::OnColumnFamilyImported()`, which reports the table files that `CreateColumnFamilyWithImport()` added to the new column family, with each file's level, size, temperature and table properties. RocksDB avoids deleting these files before the callback returns.

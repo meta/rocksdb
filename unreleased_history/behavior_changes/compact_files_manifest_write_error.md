@@ -1,1 +1,0 @@
-`DB::CompactFiles()` now reports a failed MANIFEST write like an automatic compaction does. A retryable or out-of-space error now stops writes until background error recovery succeeds, and with `paranoid_checks=false` other IO errors are now fatal instead of ignored. Previously, in debug builds, an automatic recovery running at the same time could fail an assertion.

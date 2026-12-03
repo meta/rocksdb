@@ -1,1 +1,0 @@
-Added `EventListener::OnCompactFilesCompleted()`, called after `DB::CompactFiles()` runs a compaction (including a trivial move), with the same `CompactionJobInfo` that `OnCompactionCompleted()` gets for other compactions. RocksDB avoids deleting the compaction's output files before the callback returns.
