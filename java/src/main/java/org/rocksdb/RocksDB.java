@@ -5541,6 +5541,8 @@ public class RocksDB extends RocksObject {
    * older than the current bound. A concurrent update to a higher timestamp
    * may cause this operation to fail with {@link Status.Code#TryAgain}.
    *
+   * <p>This operation requires a writable database instance.
+   *
    * <p>The bound is persisted in the database. Callers must not rely on reads
    * with a timestamp below the bound: compaction may reclaim older history,
    * and such reads may fail with {@link Status.Code#InvalidArgument}.
@@ -5568,6 +5570,8 @@ public class RocksDB extends RocksObject {
    * match the comparator's timestamp size, and it must not be older than the current bound.
    * A concurrent update to a higher timestamp may cause this operation to fail with
    * {@link Status.Code#TryAgain}.
+   *
+   * <p>This operation requires a writable database instance.
    *
    * <p>The bound is persisted in the database. Callers must not rely on reads with a timestamp
    * below the bound: compaction may reclaim older history, and such reads may fail with
