@@ -1,1 +1,0 @@
-With listeners configured, RocksDB now avoids deleting an ingested file before `OnExternalFileIngested()` returns, as it already did for files reported to `OnFlushCompleted()` and `OnCompactionCompleted()`.

@@ -1,1 +1,0 @@
-`EventListener` callbacks now report file size and temperature in `FlushJobInfo`, `CompactionFileInfo` and `ExternalFileIngestionInfo`, the temperature in `TableFileCreationInfo`, and the level of an ingested file in `ExternalFileIngestionInfo`.
