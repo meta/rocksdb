@@ -9099,6 +9099,21 @@ Status DBImpl::CreateColumnFamilyWithImport(
   auto status = CreateColumnFamily(read_options, write_options, options,
                                    column_family_name, handle);
   if (!status.ok()) {
+    if (*handle != nullptr) {
+      // The column family was created, but a later step failed, such as
+      // writing the OPTIONS file. Drop it so that it is not present on error
+      // return.
+      Status temp_s = DropColumnFamily(*handle);
+      if (!temp_s.ok()) {
+        ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                        "DropColumnFamily failed with error %s",
+                        temp_s.ToString().c_str());
+      }
+      // Always returns Status::OK()
+      temp_s = DestroyColumnFamilyHandle(*handle);
+      assert(temp_s.ok());
+      *handle = nullptr;
+    }
     return status;
   }
 
