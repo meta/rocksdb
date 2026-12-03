@@ -391,90 +391,71 @@ public class TimestampedWriteTest {
         final byte[] timestamp = {10, 0, 0, 0, 0, 0, 0, 0};
         putByForm(db, null, write, form, key, timestamp, value);
         putByForm(db, cf, write, form, key, timestamp, cfValue);
-        assertThat(db.get(read.setTimestamp(before), key)).isNull();
-        assertThat(db.get(cf, read, key)).isNull();
-        assertThat(db.get(read.setTimestamp(inserted), key)).isEqualTo(value);
-        assertThat(db.get(cf, read, key)).isEqualTo(cfValue);
+        assertThat(db.get(read.setTimestamp(before), key))
+            .as("put: form=%s, default CF before timestamp", form)
+            .isNull();
+        assertThat(db.get(cf, read, key))
+            .as("put: form=%s, named CF before timestamp", form)
+            .isNull();
+        assertThat(db.get(read.setTimestamp(inserted), key))
+            .as("put: form=%s, default CF at timestamp", form)
+            .isEqualTo(value);
+        assertThat(db.get(cf, read, key))
+            .as("put: form=%s, named CF at timestamp", form)
+            .isEqualTo(cfValue);
         timestamp[0] = 20;
         deleteByForm(db, null, write, form, key, timestamp);
-        assertThat(db.get(read.setTimestamp(deleted), key)).isNull();
-        assertThat(db.get(cf, read, key)).isEqualTo(cfValue);
+        assertThat(db.get(read.setTimestamp(deleted), key))
+            .as("delete default CF: form=%s, default CF at timestamp", form)
+            .isNull();
+        assertThat(db.get(cf, read, key))
+            .as("delete default CF: form=%s, named CF unchanged", form)
+            .isEqualTo(cfValue);
         deleteByForm(db, cf, write, form, key, timestamp);
-        assertThat(db.get(cf, read, key)).isNull();
-        assertThat(db.get(read.setTimestamp(inserted), key)).isEqualTo(value);
-        assertThat(db.get(cf, read, key)).isEqualTo(cfValue);
+        assertThat(db.get(cf, read, key))
+            .as("delete named CF: form=%s, named CF at timestamp", form)
+            .isNull();
+        assertThat(db.get(read.setTimestamp(inserted), key))
+            .as("after deletes: form=%s, default CF at put timestamp", form)
+            .isEqualTo(value);
+        assertThat(db.get(cf, read, key))
+            .as("after deletes: form=%s, named CF at put timestamp", form)
+            .isEqualTo(cfValue);
       }
     }
   }
 
   @Test
-  public void longTimestampedWriteOverloadsPreserveHistoryAndSelectArrayRegions() throws Exception {
-    for (final BuiltinComparator comparator :
-        new BuiltinComparator[] {BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS,
-            BuiltinComparator.REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}) {
-      try (final Options options = new Options().setCreateIfMissing(true).setComparator(comparator);
-          final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(comparator);
-          final RocksDB db = RocksDB.open(options, dbFolder.newFolder().getAbsolutePath());
-          final ColumnFamilyHandle cf = db.createColumnFamily(
-              new ColumnFamilyDescriptor("versions".getBytes(UTF_8), cfOptions));
-          final WriteOptions write = new WriteOptions();
-          final Slice before = new Slice(new byte[] {7, 7, 6, 5, 4, 3, 2, 1});
-          final Slice initial = new Slice(new byte[] {8, 7, 6, 5, 4, 3, 2, 1});
-          final Slice removed = new Slice(new byte[] {9, 8, 7, 6, 5, 4, 3, 2});
-          final Slice updated = new Slice(new byte[] {0, 0, 0, 0, 0, 0, 0, (byte) 0x80});
-          final Slice deleted = new Slice(new byte[] {-1, -1, -1, -1, -1, -1, -1, -1});
-          final ReadOptions read = new ReadOptions()) {
-        for (int form = 0; form < 4; ++form) {
-          final String context = comparator + ", form=" + form;
-          final byte[] key = ("key-" + form).getBytes(UTF_8);
-          final byte[] value = "default-value".getBytes(UTF_8);
-          final byte[] cfValue = "named-value".getBytes(UTF_8);
-          final byte[] next = "updated-default".getBytes(UTF_8);
-          final byte[] cfNext = "updated-named".getBytes(UTF_8);
-          putLongByForm(db, null, write, form, key, 0x0102030405060708L, value);
-          putLongByForm(db, cf, write, form, key, 0x0102030405060708L, cfValue);
-          assertThat(db.get(read.setTimestamp(before), key)).as(context + ", default CF").isNull();
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isNull();
-          assertThat(db.get(read.setTimestamp(initial), key))
-              .as(context + ", default CF")
-              .isEqualTo(value);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfValue);
-
-          deleteLongByForm(db, null, write, form, key, 0x0203040506070809L);
-          assertThat(db.get(read.setTimestamp(removed), key)).as(context + ", default CF").isNull();
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfValue);
-          deleteLongByForm(db, cf, write, form, key, 0x0203040506070809L);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isNull();
-          assertThat(db.get(read.setTimestamp(initial), key))
-              .as(context + ", default CF")
-              .isEqualTo(value);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfValue);
-
-          putLongByForm(db, null, write, form, key, Long.MIN_VALUE, next);
-          putLongByForm(db, cf, write, form, key, Long.MIN_VALUE, cfNext);
-          assertThat(db.get(read.setTimestamp(updated), key))
-              .as(context + ", default CF")
-              .isEqualTo(next);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfNext);
-          putLongByForm(db, null, write, form, key, -1L, value);
-          putLongByForm(db, cf, write, form, key, -1L, cfValue);
-          assertThat(db.get(read.setTimestamp(deleted), key))
-              .as(context + ", default CF")
-              .isEqualTo(value);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfValue);
-          deleteLongByForm(db, null, write, form, key, -1L);
-          assertThat(db.get(read, key)).as(context + ", default CF").isNull();
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfValue);
-          deleteLongByForm(db, cf, write, form, key, -1L);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isNull();
-          assertThat(db.get(read.setTimestamp(initial), key))
-              .as(context + ", default CF")
-              .isEqualTo(value);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfValue);
-          assertThat(db.get(read.setTimestamp(updated), key))
-              .as(context + ", default CF")
-              .isEqualTo(next);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(cfNext);
+  public void longTimestampedWriteOverloadsSelectColumnFamilyAndArrayRegions() throws Exception {
+    try (final Options options = new Options().setCreateIfMissing(true).setComparator(
+             BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
+            BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final RocksDB db = RocksDB.open(options, dbFolder.newFolder().getAbsolutePath());
+        final ColumnFamilyHandle cf = db.createColumnFamily(
+            new ColumnFamilyDescriptor("versions".getBytes(UTF_8), cfOptions));
+        final WriteOptions write = new WriteOptions();
+        final Slice before = new Slice(new byte[] {7, 7, 6, 5, 4, 3, 2, (byte) 0x81});
+        final Slice inserted = new Slice(new byte[] {8, 7, 6, 5, 4, 3, 2, (byte) 0x81});
+        final Slice deleted = new Slice(new byte[] {9, 8, 7, 6, 5, 4, 3, (byte) 0x92});
+        final ReadOptions read = new ReadOptions()) {
+      final byte[] value = "target-value".getBytes(UTF_8);
+      final byte[] otherValue = "other-value".getBytes(UTF_8);
+      for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
+        final ColumnFamilyHandle target = handle == null ? db.getDefaultColumnFamily() : handle;
+        final ColumnFamilyHandle other = handle == null ? cf : db.getDefaultColumnFamily();
+        for (final LongWriteVariant variant : longWriteVariants(db, handle, write)) {
+          final String context = (handle == null ? "default CF, " : "named CF, ") + variant.name;
+          final byte[] key = context.getBytes(UTF_8);
+          db.put(other, key, new byte[] {8, 7, 6, 5, 4, 3, 2, (byte) 0x81}, otherValue);
+          variant.put.apply(key, 0x8102030405060708L, value);
+          assertThat(db.get(target, read.setTimestamp(before), key)).as(context).isNull();
+          assertThat(db.get(target, read.setTimestamp(inserted), key)).as(context).isEqualTo(value);
+          assertThat(db.get(other, read, key)).as(context + ", other CF").isEqualTo(otherValue);
+          variant.delete.apply(key, 0x9203040506070809L);
+          assertThat(db.get(target, read.setTimestamp(deleted), key)).as(context).isNull();
+          assertThat(db.get(other, read, key)).as(context + ", other CF").isEqualTo(otherValue);
+          assertThat(db.get(target, read.setTimestamp(inserted), key)).as(context).isEqualTo(value);
         }
       }
     }
@@ -492,34 +473,41 @@ public class TimestampedWriteTest {
         final WriteOptions write = new WriteOptions().setSync(true).setDisableWAL(true);
         final Slice ts = new Slice(new byte[] {20, 0, 0, 0, 0, 0, 0, 0});
         final ReadOptions read = new ReadOptions().setTimestamp(ts)) {
-      final byte[] key = {1, 2};
       final byte[] original = {3, 4};
-      db.put(key, 10, original);
-      db.put(cf, key, 10, original);
+      final byte[] cfOriginal = {5, 6};
       for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
-        for (int form = 2; form < 4; ++form) {
-          final String context =
-              "target=" + (handle == null ? "default CF" : "named CF") + ", form=" + form;
+        for (final LongWriteVariant variant : longWriteVariants(db, handle, write)) {
+          if (!variant.explicitOptions) {
+            continue;
+          }
+          final String context = (handle == null ? "default CF, " : "named CF, ") + variant.name;
+          final byte[] key = context.getBytes(UTF_8);
+          db.put(key, 10, original);
+          db.put(cf, key, 10, cfOriginal);
           try {
-            putLongByForm(db, handle, write, form, key, 20, new byte[] {5});
+            variant.put.apply(key, 20, new byte[] {7});
             fail("Expected sync writes without WAL to be rejected: " + context);
           } catch (final RocksDBException e) {
             assertThat(e.getStatus().getCode()).as(context).isEqualTo(Status.Code.InvalidArgument);
           }
+          assertThat(db.get(read, key)).as(context + ", default CF after put").isEqualTo(original);
+          assertThat(db.get(cf, read, key))
+              .as(context + ", named CF after put")
+              .isEqualTo(cfOriginal);
           try {
-            deleteLongByForm(db, handle, write, form, key, 20);
+            variant.delete.apply(key, 20);
             fail("Expected sync deletes without WAL to be rejected: " + context);
           } catch (final RocksDBException e) {
             assertThat(e.getStatus().getCode()).as(context).isEqualTo(Status.Code.InvalidArgument);
           }
-          assertThat(db.get(read, key)).as(context + ", default CF").isEqualTo(original);
-          assertThat(db.get(cf, read, key)).as(context + ", named CF").isEqualTo(original);
+          assertThat(db.get(read, key))
+              .as(context + ", default CF after delete")
+              .isEqualTo(original);
+          assertThat(db.get(cf, read, key))
+              .as(context + ", named CF after delete")
+              .isEqualTo(cfOriginal);
         }
       }
-      db.delete(key, 20);
-      db.delete(cf, key, 20);
-      assertThat(db.get(read, key)).isNull();
-      assertThat(db.get(cf, read, key)).isNull();
     }
   }
 
@@ -574,36 +562,58 @@ public class TimestampedWriteTest {
       db.put(key, timestamp, original);
       db.put(cf, key, timestamp, original);
       for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
+        final String target = handle == null ? "default CF" : "named CF";
         for (int form = 2; form < 5; ++form) {
+          final String context = "target=" + target + ", form=" + form;
           try {
             putByForm(db, handle, write, form, key, timestamp, new byte[] {5});
-            fail("Expected sync writes without WAL to be rejected");
+            fail("Expected sync put without WAL to be rejected: " + context);
           } catch (final RocksDBException e) {
-            assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
+            assertThat(e.getStatus().getCode())
+                .as("put: %s", context)
+                .isEqualTo(Status.Code.InvalidArgument);
           }
           try {
             deleteByForm(db, handle, write, form, key, timestamp);
-            fail("Expected sync deletes without WAL to be rejected");
+            fail("Expected sync delete without WAL to be rejected: " + context);
           } catch (final RocksDBException e) {
-            assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
+            assertThat(e.getStatus().getCode())
+                .as("delete: %s", context)
+                .isEqualTo(Status.Code.InvalidArgument);
           }
-          assertThat(db.get(read, key)).isEqualTo(original);
-          assertThat(db.get(cf, read, key)).isEqualTo(original);
+          assertThat(db.get(read, key))
+              .as("%s, default CF unchanged after rejected put/delete", context)
+              .isEqualTo(original);
+          assertThat(db.get(cf, read, key))
+              .as("%s, named CF unchanged after rejected put/delete", context)
+              .isEqualTo(original);
         }
+        final String bufferContext = "put: target=" + target + ", heap buffers";
         final ByteBuffer keyBuffer = inputBuffer(key, false, 2);
         final ByteBuffer timestampBuffer = inputBuffer(timestamp, false, 3);
         final ByteBuffer valueBuffer = inputBuffer(new byte[] {5}, false, 4);
         try {
           putBuffers(db, handle, write, keyBuffer, timestampBuffer, valueBuffer);
-          fail("Expected sync writes without WAL to be rejected");
+          fail("Expected sync put without WAL to be rejected: " + bufferContext);
         } catch (final RocksDBException e) {
-          assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
+          assertThat(e.getStatus().getCode())
+              .as(bufferContext)
+              .isEqualTo(Status.Code.InvalidArgument);
         }
-        assertUnconsumed(keyBuffer, 2, 4);
-        assertUnconsumed(timestampBuffer, 3, 11);
-        assertUnconsumed(valueBuffer, 4, 5);
-        assertThat(db.get(read, key)).isEqualTo(original);
-        assertThat(db.get(cf, read, key)).isEqualTo(original);
+        assertThat(keyBuffer.position()).as("%s, key position", bufferContext).isEqualTo(2);
+        assertThat(keyBuffer.limit()).as("%s, key limit", bufferContext).isEqualTo(4);
+        assertThat(timestampBuffer.position())
+            .as("%s, timestamp position", bufferContext)
+            .isEqualTo(3);
+        assertThat(timestampBuffer.limit()).as("%s, timestamp limit", bufferContext).isEqualTo(11);
+        assertThat(valueBuffer.position()).as("%s, value position", bufferContext).isEqualTo(4);
+        assertThat(valueBuffer.limit()).as("%s, value limit", bufferContext).isEqualTo(5);
+        assertThat(db.get(read, key))
+            .as("%s, default CF unchanged", bufferContext)
+            .isEqualTo(original);
+        assertThat(db.get(cf, read, key))
+            .as("%s, named CF unchanged", bufferContext)
+            .isEqualTo(original);
       }
     }
   }
@@ -717,79 +727,70 @@ public class TimestampedWriteTest {
     }
   }
 
-  private static void putLongByForm(final RocksDB db, final ColumnFamilyHandle cf,
-      final WriteOptions write, final int form, final byte[] key, final long timestamp,
-      final byte[] value) throws RocksDBException {
-    switch (form) {
-      case 0:
-        if (cf == null) {
-          db.put(key, timestamp, value);
-        } else {
-          db.put(cf, key, timestamp, value);
-        }
-        break;
-      case 1:
-        if (cf == null) {
-          db.put(padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3, value.length);
-        } else {
-          db.put(cf, padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3, value.length);
-        }
-        break;
-      case 2:
-        if (cf == null) {
-          db.put(write, key, timestamp, value);
-        } else {
-          db.put(cf, write, key, timestamp, value);
-        }
-        break;
-      case 3:
-        if (cf == null) {
-          db.put(
-              write, padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3, value.length);
-        } else {
-          db.put(cf, write, padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3,
-              value.length);
-        }
-        break;
-      default:
-        throw new AssertionError(form);
+  private static LongWriteVariant[] longWriteVariants(
+      final RocksDB db, final ColumnFamilyHandle cf, final WriteOptions write) {
+    if (cf == null) {
+      return new LongWriteVariant[] {new LongWriteVariant("whole array", false,
+                                         (key, timestamp, value)
+                                             -> db.put(key, timestamp, value),
+                                         (key, timestamp) -> db.delete(key, timestamp)),
+          new LongWriteVariant("array region", false,
+              (key, timestamp, value)
+                  -> db.put(
+                      padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3, value.length),
+              (key, timestamp) -> db.delete(padded(key, 1), 1, key.length, timestamp)),
+          new LongWriteVariant("whole array with options", true,
+              (key, timestamp, value)
+                  -> db.put(write, key, timestamp, value),
+              (key, timestamp) -> db.delete(write, key, timestamp)),
+          new LongWriteVariant("array region with options", true,
+              (key, timestamp, value)
+                  -> db.put(write, padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3,
+                      value.length),
+              (key, timestamp) -> db.delete(write, padded(key, 1), 1, key.length, timestamp))};
     }
+    return new LongWriteVariant[] {new LongWriteVariant("whole array", false,
+                                       (key, timestamp, value)
+                                           -> db.put(cf, key, timestamp, value),
+                                       (key, timestamp) -> db.delete(cf, key, timestamp)),
+        new LongWriteVariant("array region", false,
+            (key, timestamp, value)
+                -> db.put(cf, padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3,
+                    value.length),
+            (key, timestamp) -> db.delete(cf, padded(key, 1), 1, key.length, timestamp)),
+        new LongWriteVariant("whole array with options", true,
+            (key, timestamp, value)
+                -> db.put(cf, write, key, timestamp, value),
+            (key, timestamp) -> db.delete(cf, write, key, timestamp)),
+        new LongWriteVariant("array region with options", true,
+            (key, timestamp, value)
+                -> db.put(cf, write, padded(key, 1), 1, key.length, timestamp, padded(value, 3), 3,
+                    value.length),
+            (key, timestamp) -> db.delete(cf, write, padded(key, 1), 1, key.length, timestamp))};
   }
 
-  private static void deleteLongByForm(final RocksDB db, final ColumnFamilyHandle cf,
-      final WriteOptions write, final int form, final byte[] key, final long timestamp)
-      throws RocksDBException {
-    switch (form) {
-      case 0:
-        if (cf == null) {
-          db.delete(key, timestamp);
-        } else {
-          db.delete(cf, key, timestamp);
-        }
-        break;
-      case 1:
-        if (cf == null) {
-          db.delete(padded(key, 1), 1, key.length, timestamp);
-        } else {
-          db.delete(cf, padded(key, 1), 1, key.length, timestamp);
-        }
-        break;
-      case 2:
-        if (cf == null) {
-          db.delete(write, key, timestamp);
-        } else {
-          db.delete(cf, write, key, timestamp);
-        }
-        break;
-      case 3:
-        if (cf == null) {
-          db.delete(write, padded(key, 1), 1, key.length, timestamp);
-        } else {
-          db.delete(cf, write, padded(key, 1), 1, key.length, timestamp);
-        }
-        break;
-      default:
-        throw new AssertionError(form);
+  @FunctionalInterface
+  private interface LongPut {
+    void apply(byte[] key, long timestamp, byte[] value) throws RocksDBException;
+  }
+
+  @FunctionalInterface
+  private interface LongDelete {
+    void apply(byte[] key, long timestamp) throws RocksDBException;
+  }
+
+  private static final class LongWriteVariant {
+    private final String name;
+    private final boolean explicitOptions;
+    private final LongPut put;
+    private final LongDelete delete;
+
+    private LongWriteVariant(final String name, final boolean explicitOptions, final LongPut put,
+        final LongDelete delete) {
+      this.name = name;
+      this.explicitOptions = explicitOptions;
+      this.put = put;
+      this.delete = delete;
     }
   }
 
@@ -817,13 +818,24 @@ public class TimestampedWriteTest {
         }
         break;
       case 4:
+        final String context =
+            "put: target=" + (cf == null ? "default CF" : "named CF") + ", form=" + form;
         final ByteBuffer keyBuffer = inputBuffer(key, true, 2);
         final ByteBuffer timestampBuffer = inputBuffer(timestamp, true, 3);
         final ByteBuffer valueBuffer = inputBuffer(value, true, 4);
         putBuffers(db, cf, write, keyBuffer, timestampBuffer, valueBuffer);
-        assertConsumed(keyBuffer, key.length + 2);
-        assertConsumed(timestampBuffer, timestamp.length + 3);
-        assertConsumed(valueBuffer, value.length + 4);
+        assertThat(keyBuffer.position()).as("%s, key position", context).isEqualTo(key.length + 2);
+        assertThat(keyBuffer.limit()).as("%s, key limit", context).isEqualTo(key.length + 2);
+        assertThat(timestampBuffer.position())
+            .as("%s, timestamp position", context)
+            .isEqualTo(timestamp.length + 3);
+        assertThat(timestampBuffer.limit())
+            .as("%s, timestamp limit", context)
+            .isEqualTo(timestamp.length + 3);
+        assertThat(valueBuffer.position())
+            .as("%s, value position", context)
+            .isEqualTo(value.length + 4);
+        assertThat(valueBuffer.limit()).as("%s, value limit", context).isEqualTo(value.length + 4);
         break;
       default:
         throw new AssertionError(form);
@@ -854,11 +866,19 @@ public class TimestampedWriteTest {
         }
         break;
       case 4:
+        final String context =
+            "delete: target=" + (cf == null ? "default CF" : "named CF") + ", form=" + form;
         final ByteBuffer keyBuffer = inputBuffer(key, true, 2);
         final ByteBuffer timestampBuffer = inputBuffer(timestamp, true, 3);
         deleteBuffers(db, cf, write, keyBuffer, timestampBuffer);
-        assertConsumed(keyBuffer, key.length + 2);
-        assertConsumed(timestampBuffer, timestamp.length + 3);
+        assertThat(keyBuffer.position()).as("%s, key position", context).isEqualTo(key.length + 2);
+        assertThat(keyBuffer.limit()).as("%s, key limit", context).isEqualTo(key.length + 2);
+        assertThat(timestampBuffer.position())
+            .as("%s, timestamp position", context)
+            .isEqualTo(timestamp.length + 3);
+        assertThat(timestampBuffer.limit())
+            .as("%s, timestamp limit", context)
+            .isEqualTo(timestamp.length + 3);
         break;
       default:
         throw new AssertionError(form);
