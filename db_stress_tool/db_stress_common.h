@@ -243,6 +243,7 @@ DECLARE_string(kill_exclude_prefixes);
 DECLARE_uint64(recycle_log_file_num);
 DECLARE_int64(target_file_size_base);
 DECLARE_int32(target_file_size_multiplier);
+DECLARE_uint64(last_level_target_file_size);
 DECLARE_uint64(max_bytes_for_level_base);
 DECLARE_double(max_bytes_for_level_multiplier);
 DECLARE_uint64(rate_limiter_bytes_per_sec);

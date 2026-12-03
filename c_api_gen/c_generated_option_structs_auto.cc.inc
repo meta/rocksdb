@@ -1114,6 +1114,16 @@ uint64_t rocksdb_options_get_target_file_size_base(rocksdb_options_t* opt) {
   return opt->rep.target_file_size_base;
 }
 
+void rocksdb_options_set_last_level_target_file_size(rocksdb_options_t* opt,
+                                                     uint64_t v) {
+  opt->rep.last_level_target_file_size = v;
+}
+
+uint64_t rocksdb_options_get_last_level_target_file_size(
+    rocksdb_options_t* opt) {
+  return opt->rep.last_level_target_file_size;
+}
+
 void rocksdb_options_set_target_file_size_multiplier(rocksdb_options_t* opt,
                                                      int v) {
   opt->rep.target_file_size_multiplier = v;

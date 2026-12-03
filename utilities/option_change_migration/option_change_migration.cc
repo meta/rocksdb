@@ -154,6 +154,10 @@ BaseOptionsResult DetermineBaseOptions(const ColumnFamilyOptions& old_opts,
     if (!new_opts.level_compaction_dynamic_level_bytes) {
       result.base_opts = old_opts;
       result.base_opts.target_file_size_base = new_opts.target_file_size_base;
+      result.base_opts.last_level_target_file_size =
+          result.base_opts.level_compaction_dynamic_level_bytes
+              ? new_opts.last_level_target_file_size
+              : 0;
     } else {
       if (new_opts.num_levels > old_opts.num_levels) {
         result.base_opts = new_opts;
@@ -161,6 +165,10 @@ BaseOptionsResult DetermineBaseOptions(const ColumnFamilyOptions& old_opts,
       } else {
         result.base_opts = old_opts;
         result.base_opts.target_file_size_base = new_opts.target_file_size_base;
+        result.base_opts.last_level_target_file_size =
+            result.base_opts.level_compaction_dynamic_level_bytes
+                ? new_opts.last_level_target_file_size
+                : 0;
       }
     }
   } else {
@@ -178,6 +186,7 @@ void ApplySpecialSingleLevelSettings(const ColumnFamilyOptions& new_opts,
        new_opts.num_levels == 1) ||
       new_opts.compaction_style == CompactionStyle::kCompactionStyleFIFO) {
     base_opts->target_file_size_base = 999999999999999;
+    base_opts->last_level_target_file_size = 0;
     base_opts->max_compaction_bytes = 999999999999999;
   }
 }

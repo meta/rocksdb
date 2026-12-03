@@ -935,6 +935,60 @@ TEST_F(DBOptionChangeMigrationMultiCFTest, FromFIFOMultiCF) {
   }
 }
 
+TEST_F(DBOptionChangeMigrationMultiCFTest,
+       MigrateSingleLevelWithLastLevelTargetFileSize) {
+  // Verify migrating a DB larger than last_level_target_file_size to FIFO and
+  // to single-level Universal compacts into a single L0 file without aborting.
+  for (CompactionStyle target_style :
+       {CompactionStyle::kCompactionStyleFIFO,
+        CompactionStyle::kCompactionStyleUniversal}) {
+    Options old_options = CurrentOptions();
+    old_options.compression = kNoCompression;
+    old_options.compaction_style = CompactionStyle::kCompactionStyleLevel;
+    old_options.level_compaction_dynamic_level_bytes = true;
+    old_options.num_levels = 7;
+    old_options.write_buffer_size = 64 * 1024;
+    old_options.target_file_size_base = 32 * 1024;
+    old_options.target_file_size_multiplier = 2;
+    old_options.last_level_target_file_size = 128 * 1024;
+    old_options.max_bytes_for_level_base = 128 * 1024;
+    old_options.max_bytes_for_level_multiplier = 4;
+    DestroyAndReopen(old_options);
+
+    Random rnd(42);
+    std::set<std::string> keys;
+    for (int i = 0; i < 600; ++i) {
+      std::string k = Key(i);
+      ASSERT_OK(Put(k, rnd.RandomString(800)));
+      keys.insert(k);
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    Close();
+
+    Options new_options = old_options;
+    new_options.compaction_style = target_style;
+    new_options.num_levels = 1;
+    if (target_style == CompactionStyle::kCompactionStyleFIFO) {
+      new_options.max_open_files = -1;
+      new_options.compaction_options_fifo.max_table_files_size =
+          std::numeric_limits<uint64_t>::max();
+    }
+    ASSERT_OK(OptionChangeMigration(dbname_, old_options, new_options));
+
+    Reopen(new_options);
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    it->SeekToFirst();
+    for (const std::string& key : keys) {
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(key, it->key().ToString());
+      it->Next();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

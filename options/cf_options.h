@@ -146,6 +146,7 @@ struct MutableCFOptions {
         level0_stop_writes_trigger(options.level0_stop_writes_trigger),
         max_compaction_bytes(options.max_compaction_bytes),
         target_file_size_base(options.target_file_size_base),
+        last_level_target_file_size(options.last_level_target_file_size),
         target_file_size_multiplier(options.target_file_size_multiplier),
         target_file_size_is_upper_bound(
             options.target_file_size_is_upper_bound),
@@ -232,6 +233,7 @@ struct MutableCFOptions {
         level0_stop_writes_trigger(0),
         max_compaction_bytes(0),
         target_file_size_base(0),
+        last_level_target_file_size(0),
         target_file_size_multiplier(0),
         target_file_size_is_upper_bound(false),
         max_bytes_for_level_base(0),
@@ -337,6 +339,7 @@ struct MutableCFOptions {
   int level0_stop_writes_trigger;
   uint64_t max_compaction_bytes;
   uint64_t target_file_size_base;
+  uint64_t last_level_target_file_size;
   int target_file_size_multiplier;
   bool target_file_size_is_upper_bound;
   uint64_t max_bytes_for_level_base;
