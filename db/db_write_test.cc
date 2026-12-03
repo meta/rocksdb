@@ -16,6 +16,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "test_util/sync_point.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/fault_injection_env.h"
@@ -368,6 +369,96 @@ TEST_P(DBWriteTest, IOErrorOnWALWritePropagateToWriteThreadFollower) {
 
   // Close before mock_env destruct.
   Close();
+}
+
+TEST_F(DBWriteTestUnparameterized, PartitionMergeBufferLifecycle) {
+  for (const bool two_write_queues : {false, true}) {
+    SCOPED_TRACE("two_write_queues=" + std::to_string(two_write_queues));
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.two_write_queues = two_write_queues;
+    options.avoid_flush_during_shutdown = true;
+    DestroyAndReopen(options);
+
+    const WriteBatch* const partition_merge_buffer =
+        dbfull()->TEST_GetWalMergeBuffer(0);
+    std::atomic<bool> expect_merged_batch{false};
+    std::atomic<bool> single_writer_used_merge_buffer{false};
+    std::atomic<bool> group_borrowed_merge_buffer{false};
+    std::atomic<int> group_wal_records{0};
+    std::string group_wal_payload;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WriteToWAL:log_entry", [&](void* arg) {
+          const auto* log_entry = static_cast<Slice*>(arg);
+          const Slice merge_buffer_contents =
+              WriteBatchInternal::Contents(partition_merge_buffer);
+          const bool borrowed_merge_buffer =
+              log_entry->data() == merge_buffer_contents.data();
+          if (expect_merged_batch.load()) {
+            group_borrowed_merge_buffer = borrowed_merge_buffer;
+            group_wal_payload.assign(log_entry->data(), log_entry->size());
+            ++group_wal_records;
+          } else {
+            single_writer_used_merge_buffer = borrowed_merge_buffer;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    ASSERT_OK(Put("single", "value"));
+    ASSERT_FALSE(single_writer_used_merge_buffer.load());
+
+    std::atomic<bool> follower_started{false};
+    std::atomic<bool> follower_joined{false};
+    Status follower_status;
+    port::Thread follower_thread;
+    SyncPoint::GetInstance()->SetCallBack(
+        "WriteThread::JoinBatchGroup:Wait2", [&](void* arg) {
+          auto* writer = static_cast<WriteThread::Writer*>(arg);
+          if (writer->state != WriteThread::STATE_GROUP_LEADER ||
+              follower_started.exchange(true)) {
+            return;
+          }
+          SyncPoint::GetInstance()->SetCallBack(
+              "WriteThread::JoinBatchGroup:Wait", [&](void* follower_arg) {
+                auto* follower =
+                    static_cast<WriteThread::Writer*>(follower_arg);
+                if (follower->state != WriteThread::STATE_GROUP_LEADER) {
+                  follower_joined = true;
+                }
+              });
+          follower_thread = port::Thread(
+              [&]() { follower_status = Put("follower", "value"); });
+          while (!follower_joined.load()) {
+          }
+        });
+
+    expect_merged_batch = true;
+    const Status leader_status = Put("leader", "value");
+    follower_thread.join();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_OK(leader_status);
+    ASSERT_OK(follower_status);
+    ASSERT_EQ(1, group_wal_records.load());
+    // ConcurrentWriteGroupToWAL merges into invocation-local scratch and must
+    // never reach the partition buffer.
+    ASSERT_EQ(!two_write_queues, group_borrowed_merge_buffer.load());
+    ASSERT_EQ(0u, WriteBatchInternal::Count(partition_merge_buffer));
+
+    WriteBatch expected_group;
+    ASSERT_OK(expected_group.Put("leader", "value"));
+    ASSERT_OK(expected_group.Put("follower", "value"));
+    WriteBatchInternal::SetSequence(&expected_group, 2);
+    ASSERT_EQ(WriteBatchInternal::Contents(&expected_group), group_wal_payload);
+    ASSERT_EQ("value", Get("leader"));
+    ASSERT_EQ("value", Get("follower"));
+
+    Reopen(options);
+    ASSERT_EQ("value", Get("single"));
+    ASSERT_EQ("value", Get("leader"));
+    ASSERT_EQ("value", Get("follower"));
+  }
 }
 
 TEST_F(DBWriteTestUnparameterized, PipelinedWriteRace) {
@@ -839,6 +930,34 @@ TEST_P(DBWriteTest, LockWALConcurrentRecursive) {
   ASSERT_EQ(Get("k3"), "val");
 }
 
+TEST_F(DBWriteTestUnparameterized, WalWriteMutexConfigurationMatrix) {
+  for (const bool two_write_queues : {false, true}) {
+    for (const bool manual_wal_flush : {false, true}) {
+      Options options = CurrentOptions();
+      options.two_write_queues = two_write_queues;
+      options.manual_wal_flush = manual_wal_flush;
+      Reopen(options);
+
+      ASSERT_OK(Put("before_lock", "value"));
+      ASSERT_EQ(!manual_wal_flush, dbfull()->WALBufferIsEmpty());
+      ASSERT_OK(db_->LockWAL());
+      ASSERT_TRUE(dbfull()->WALBufferIsEmpty());
+
+      port::Thread concurrent_writer([&]() {
+        WriteOptions write_options;
+        write_options.no_slowdown = true;
+        ASSERT_TRUE(
+            db_->Put(write_options, "while_locked", "value").IsIncomplete());
+      });
+      concurrent_writer.join();
+
+      ASSERT_OK(db_->UnlockWAL());
+      ASSERT_OK(Put("after_unlock", "value"));
+      ASSERT_EQ("value", Get("after_unlock"));
+    }
+  }
+}
+
 TEST_P(DBWriteTest, ConcurrentlyDisabledWAL) {
   Options options = GetOptions();
   options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
@@ -1069,6 +1188,139 @@ TEST_P(DBWriteTest, IngestWriteBatchWithIndex) {
   DestroyAndReopen(options);
   // Should fail when trying to ingest to non-existent column family
   ASSERT_NOK(db_->IngestWriteBatchWithIndex(wo, wbwi2));
+}
+
+// Counts WAL/DB directory fsyncs made for a newly synced file
+// (DirFsyncOptions::kNewFileSynced).
+class NewFileDirSyncCountingFS : public FileSystemWrapper {
+ public:
+  explicit NewFileDirSyncCountingFS(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+  static const char* kClassName() { return "NewFileDirSyncCountingFS"; }
+  const char* Name() const override { return kClassName(); }
+  IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                        std::unique_ptr<FSDirectory>* result,
+                        IODebugContext* dbg) override {
+    std::unique_ptr<FSDirectory> dir;
+    IOStatus s = target()->NewDirectory(name, io_opts, &dir, dbg);
+    if (s.ok()) {
+      result->reset(new CountingDir(std::move(dir), &new_file_dir_syncs));
+    }
+    return s;
+  }
+  std::atomic<int> new_file_dir_syncs{0};
+
+ private:
+  class CountingDir : public FSDirectoryWrapper {
+   public:
+    CountingDir(std::unique_ptr<FSDirectory>&& dir, std::atomic<int>* count)
+        : FSDirectoryWrapper(std::move(dir)), count_(count) {}
+    IOStatus FsyncWithDirOptions(
+        const IOOptions& options, IODebugContext* dbg,
+        const DirFsyncOptions& dir_fsync_options) override {
+      if (dir_fsync_options.reason ==
+          DirFsyncOptions::FsyncReason::kNewFileSynced) {
+        count_->fetch_add(1);
+      }
+      return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg,
+                                                     dir_fsync_options);
+    }
+
+   private:
+    std::atomic<int>* const count_;
+  };
+};
+
+// A sync write that waits for a concurrent SyncWAL decides whether to fsync
+// the WAL directory after that wait, in the same hold as its claim: once the
+// SyncWAL has synced the directory, the write does not sync it again.
+TEST_P(DBWriteTest, SyncWriteWaitingForSyncWalSkipsSyncedDir) {
+  auto fs = std::make_shared<NewFileDirSyncCountingFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  Options options = GetOptions();
+  options.env = env.get();
+  Reopen(options);
+  // Close before env goes, on every exit from the test body.
+  Defer close_db([this] { Close(); });
+  ASSERT_OK(Put("k0", "v0"));
+  // The flush switches to a new WAL, so the WAL directory is unsynced.
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("k1", "v1"));
+
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::SyncWalImpl:BeforeSyncWAL",
+        "DBWriteTest::SyncWriteWaitingForSyncWal:SyncWalClaimed"},
+       {"DBWriteTest::SyncWriteWaitingForSyncWal:WriterWaiting",
+        "DBImpl::SyncWAL:BeforeMarkLogsSynced:1"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  fs->new_file_dir_syncs = 0;
+
+  // The SyncWAL claims the WAL, syncs it and the directory, then waits before
+  // recording the directory as synced.
+  port::Thread sync_wal([&] { ASSERT_OK(db_->SyncWAL()); });
+  TEST_SYNC_POINT("DBWriteTest::SyncWriteWaitingForSyncWal:SyncWalClaimed");
+  // The sync write finds the WAL claimed and waits for the SyncWAL.
+  port::Thread writer([&] {
+    WriteOptions wo;
+    wo.sync = true;
+    ASSERT_OK(db_->Put(wo, "k2", "v2"));
+  });
+  // No sync point marks the wait itself; give the writer time to reach it. A
+  // writer that has not reached it yet reads the directory as synced either
+  // way, so the wait can only make the check weaker, never fail a correct
+  // build.
+  env_->SleepForMicroseconds(200 * 1000);
+  TEST_SYNC_POINT("DBWriteTest::SyncWriteWaitingForSyncWal:WriterWaiting");
+  sync_wal.join();
+  writer.join();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->LoadDependency({});
+  // Only the SyncWAL synced the directory.
+  ASSERT_EQ(1, fs->new_file_dir_syncs.load());
+  ASSERT_EQ("v2", Get("k2"));
+}
+
+// A SyncWAL that waits for another SyncWAL decides whether to fsync the WAL
+// directory after that wait: once the first has synced the directory, the
+// second does not sync it again.
+TEST_P(DBWriteTest, SyncWalWaitingForSyncWalSkipsSyncedDir) {
+  auto fs = std::make_shared<NewFileDirSyncCountingFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  Options options = GetOptions();
+  options.env = env.get();
+  Reopen(options);
+  // Close before env goes, on every exit from the test body.
+  Defer close_db([this] { Close(); });
+  ASSERT_OK(Put("k0", "v0"));
+  // The flush switches to a new WAL, so the WAL directory is unsynced.
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("k1", "v1"));
+
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::SyncWalImpl:BeforeSyncWAL",
+        "DBWriteTest::SyncWalWaitingForSyncWal:FirstClaimed"},
+       {"DBImpl::ClaimWalPartitionForSyncWalImpl:Wait",
+        "DBImpl::SyncWAL:BeforeMarkLogsSynced:1"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  fs->new_file_dir_syncs = 0;
+
+  // The first SyncWAL claims the WAL, syncs it and the directory, then waits
+  // before recording the directory as synced.
+  port::Thread first([&] { ASSERT_OK(db_->SyncWAL()); });
+  TEST_SYNC_POINT("DBWriteTest::SyncWalWaitingForSyncWal:FirstClaimed");
+  // The second finds the WAL claimed and waits for the first; the first
+  // records the directory as synced only once the second is waiting.
+  port::Thread second([&] { ASSERT_OK(db_->SyncWAL()); });
+  first.join();
+  second.join();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->LoadDependency({});
+  // Only the first SyncWAL synced the directory.
+  ASSERT_EQ(1, fs->new_file_dir_syncs.load());
 }
 
 INSTANTIATE_TEST_CASE_P(DBWriteTestInstance, DBWriteTest,
