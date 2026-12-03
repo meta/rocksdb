@@ -5,6 +5,7 @@
 
 package org.rocksdb;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
 
@@ -220,8 +221,76 @@ public class TtlDB extends RocksDB {
    * @throws UnsupportedOperationException always
    */
   @Override
+  public void put(final byte[] key, final byte[] timestamp, final byte[] value) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void put(final byte[] key, final int keyOffset, final int keyLength,
+      final byte[] timestamp, final int timestampOffset, final int timestampLength,
+      final byte[] value, final int valueOffset, final int valueLength) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
   public void put(
       final WriteOptions writeOpts, final byte[] key, final byte[] timestamp, final byte[] value) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void put(final WriteOptions writeOpts, final byte[] key, final int keyOffset,
+      final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength, final byte[] value, final int valueOffset, final int valueLength) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void put(final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp,
+      final ByteBuffer value) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final byte[] timestamp, final byte[] value) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final int keyOffset, final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength, final byte[] value, final int valueOffset, final int valueLength) {
     throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
@@ -242,7 +311,98 @@ public class TtlDB extends RocksDB {
    * @throws UnsupportedOperationException always
    */
   @Override
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final int keyOffset, final int keyLength, final byte[] timestamp,
+      final int timestampOffset, final int timestampLength, final byte[] value,
+      final int valueOffset, final int valueLength) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final ByteBuffer key, final ByteBuffer timestamp, final ByteBuffer value) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(final byte[] key, final byte[] timestamp) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(final byte[] key, final int keyOffset, final int keyLength,
+      final byte[] timestamp, final int timestampOffset, final int timestampLength) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
   public void delete(final WriteOptions writeOpts, final byte[] key, final byte[] timestamp) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(final WriteOptions writeOpts, final byte[] key, final int keyOffset,
+      final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(
+      final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(
+      final ColumnFamilyHandle columnFamilyHandle, final byte[] key, final byte[] timestamp) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final int keyOffset, final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength) {
     throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 
@@ -254,6 +414,29 @@ public class TtlDB extends RocksDB {
   @Override
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final int keyOffset, final int keyLength, final byte[] timestamp,
+      final int timestampOffset, final int timestampLength) {
+    throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
+  }
+
+  /**
+   * This operation is not supported by {@code TtlDB}.
+   *
+   * @throws UnsupportedOperationException always
+   */
+  @Override
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final ByteBuffer key, final ByteBuffer timestamp) {
     throw new UnsupportedOperationException(TIMESTAMPED_WRITES_NOT_SUPPORTED);
   }
 

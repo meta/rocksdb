@@ -10,9 +10,11 @@ import static org.rocksdb.util.BufferUtil.CheckBounds;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ReadOnlyBufferException;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.rocksdb.util.Environment;
+import org.rocksdb.util.TimestampUtil;
 
 /**
  * A RocksDB is a persistent ordered map from keys to values.  It is safe for
@@ -1149,18 +1151,227 @@ public class RocksDB extends RocksObject {
   }
 
   /**
-   * Writes a version in the default column family. Timestamps are opaque bytes
-   * interpreted by the column family's comparator; U64 timestamps use eight little-endian bytes.
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
    *
-   * <p>Writes of the same key in a column family, including puts and deletes,
-   * must have nondecreasing timestamps. This ordering requirement is not
-   * validated by this method; a successful write does not establish that
-   * the requirement was met.
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>Each input uses its position and limit. On success, each position is set
+   * to its limit; limits are unchanged. On failure, positions are unchanged.
+   * All inputs must be direct buffers or all must be array-backed heap buffers.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix, using its position and limit
+   * @param timestamp timestamp bytes matching the comparator's format and length, using its
+   *     position and limit
+   * @param value value copied by this call, using its position and limit
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   */
+  public void put(final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp,
+      final ByteBuffer value) throws RocksDBException {
+    if (key.isDirect() && timestamp.isDirect() && value.isDirect()) {
+      putDirectWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, key.position(),
+          key.remaining(), timestamp, timestamp.position(), timestamp.remaining(), value,
+          value.position(), value.remaining());
+    } else if (!key.isDirect() && !timestamp.isDirect() && !value.isDirect()) {
+      assert key.hasArray();
+      assert timestamp.hasArray();
+      assert value.hasArray();
+      put(writeOpts, key.array(), key.arrayOffset() + key.position(), key.remaining(),
+          timestamp.array(), timestamp.arrayOffset() + timestamp.position(), timestamp.remaining(),
+          value.array(), value.arrayOffset() + value.position(), value.remaining());
+    } else {
+      throw new RocksDBException(BB_ALL_DIRECT_OR_INDIRECT);
+    }
+    key.position(key.limit());
+    timestamp.position(timestamp.limit());
+    value.position(value.limit());
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>Each input uses its position and limit. On success, each position is set
+   * to its limit; limits are unchanged. On failure, positions are unchanged.
+   * All inputs must be direct buffers or all must be array-backed heap buffers.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix, using its position and limit
+   * @param timestamp timestamp bytes matching the comparator's format and length, using its
+   *     position and limit
+   * @param value value copied by this call, using its position and limit
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final ByteBuffer key, final ByteBuffer timestamp, final ByteBuffer value)
+      throws RocksDBException {
+    if (key.isDirect() && timestamp.isDirect() && value.isDirect()) {
+      putDirectWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_,
+          writeOpts.nativeHandle_, key, key.position(), key.remaining(), timestamp,
+          timestamp.position(), timestamp.remaining(), value, value.position(), value.remaining());
+    } else if (!key.isDirect() && !timestamp.isDirect() && !value.isDirect()) {
+      assert key.hasArray();
+      assert timestamp.hasArray();
+      assert value.hasArray();
+      put(columnFamilyHandle, writeOpts, key.array(), key.arrayOffset() + key.position(),
+          key.remaining(), timestamp.array(), timestamp.arrayOffset() + timestamp.position(),
+          timestamp.remaining(), value.array(), value.arrayOffset() + value.position(),
+          value.remaining());
+    } else {
+      throw new RocksDBException(BB_ALL_DIRECT_OR_INDIRECT);
+    }
+    key.position(key.limit());
+    timestamp.position(timestamp.limit());
+    value.position(value.limit());
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param value value copied by this call
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   */
+  public void put(final byte[] key, final byte[] timestamp, final byte[] value)
+      throws RocksDBException {
+    put(key, 0, key.length, timestamp, 0, timestamp.length, value, 0, value.length);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   *
+   * @see #put(byte[], byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final byte[] key, final long timestamp, final byte[] value)
+      throws RocksDBException {
+    put(key, TimestampUtil.encodeU64Ts(timestamp), value);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void put(final byte[] key, final int keyOffset, final int keyLength,
+      final byte[] timestamp, final int timestampOffset, final int timestampLength,
+      final byte[] value, final int valueOffset, final int valueLength) throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    CheckBounds(valueOffset, valueLength, value.length);
+    putWithTimestamp(nativeHandle_, 0, 0, key, keyOffset, keyLength, timestamp, timestampOffset,
+        timestampLength, value, valueOffset, valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #put(byte[], int, int, byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final byte[] key, final int keyOffset, final int keyLength, final long timestamp,
+      final byte[] value, final int valueOffset, final int valueLength) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    put(key, keyOffset, keyLength, encodedTimestamp, 0, encodedTimestamp.length, value, valueOffset,
+        valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param writeOpts write policy
    * @param key logical key without a timestamp suffix
-   * @param timestamp version timestamp
+   * @param timestamp timestamp bytes matching the comparator's format and length
    * @param value value copied by this call
+   *
    * @throws RocksDBException if the native write fails, including invalid timestamps
    */
   public void put(final WriteOptions writeOpts, final byte[] key, final byte[] timestamp,
@@ -1169,19 +1380,370 @@ public class RocksDB extends RocksObject {
   }
 
   /**
-   * Writes a timestamped version to the specified column family.
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   *
+   * @see #put(WriteOptions, byte[], byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final WriteOptions writeOpts, final byte[] key, final long timestamp,
+      final byte[] value) throws RocksDBException {
+    put(writeOpts, key, TimestampUtil.encodeU64Ts(timestamp), value);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void put(final WriteOptions writeOpts, final byte[] key, final int keyOffset,
+      final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength, final byte[] value, final int valueOffset, final int valueLength)
+      throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    CheckBounds(valueOffset, valueLength, value.length);
+    putWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, keyOffset, keyLength,
+        timestamp, timestampOffset, timestampLength, value, valueOffset, valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the default column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #put(WriteOptions, byte[], int, int, byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final WriteOptions writeOpts, final byte[] key, final int keyOffset,
+      final int keyLength, final long timestamp, final byte[] value, final int valueOffset,
+      final int valueLength) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    put(writeOpts, key, keyOffset, keyLength, encodedTimestamp, 0, encodedTimestamp.length, value,
+        valueOffset, valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param value value copied by this call
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final byte[] timestamp, final byte[] value) throws RocksDBException {
+    put(columnFamilyHandle, key, 0, key.length, timestamp, 0, timestamp.length, value, 0,
+        value.length);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   *
+   * @see #put(ColumnFamilyHandle, byte[], byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final long timestamp, final byte[] value) throws RocksDBException {
+    put(columnFamilyHandle, key, TimestampUtil.encodeU64Ts(timestamp), value);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final int keyOffset, final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength, final byte[] value, final int valueOffset, final int valueLength)
+      throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    CheckBounds(valueOffset, valueLength, value.length);
+    putWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_, 0, key, keyOffset, keyLength,
+        timestamp, timestampOffset, timestampLength, value, valueOffset, valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #put(ColumnFamilyHandle, byte[], int, int, byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final int keyOffset, final int keyLength, final long timestamp, final byte[] value,
+      final int valueOffset, final int valueLength) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    put(columnFamilyHandle, key, keyOffset, keyLength, encodedTimestamp, 0, encodedTimestamp.length,
+        value, valueOffset, valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
    * @param writeOpts write policy
-   * @param key logical key
-   * @param timestamp bytes matching the comparator's format and length
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
    * @param value value copied by this call
-   * @throws RocksDBException if the native write fails
-   * @see #put(WriteOptions, byte[], byte[], byte[])
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
    */
   public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp, final byte[] value) throws RocksDBException {
-    put(Objects.requireNonNull(columnFamilyHandle).nativeHandle_, writeOpts, key, timestamp, value);
+    put(columnFamilyHandle.nativeHandle_, writeOpts, key, timestamp, value);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   *
+   * @see #put(ColumnFamilyHandle, WriteOptions, byte[], byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final long timestamp, final byte[] value) throws RocksDBException {
+    put(columnFamilyHandle, writeOpts, key, TimestampUtil.encodeU64Ts(timestamp), value);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final int keyOffset, final int keyLength, final byte[] timestamp,
+      final int timestampOffset, final int timestampLength, final byte[] value,
+      final int valueOffset, final int valueLength) throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    CheckBounds(valueOffset, valueLength, value.length);
+    putWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_, writeOpts.nativeHandle_, key,
+        keyOffset, keyLength, timestamp, timestampOffset, timestampLength, value, valueOffset,
+        valueLength);
+  }
+
+  /**
+   * Set the database entry for "key" to "value" at "timestamp" in the specified column family.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   * @param value value copied by this call
+   * @param valueOffset offset of the value region
+   * @param valueLength length of the value region
+   *
+   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #put(ColumnFamilyHandle, WriteOptions, byte[], int, int, byte[], int, int, byte[], int,
+   *     int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final int keyOffset, final int keyLength, final long timestamp,
+      final byte[] value, final int valueOffset, final int valueLength) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    put(columnFamilyHandle, writeOpts, key, keyOffset, keyLength, encodedTimestamp, 0,
+        encodedTimestamp.length, value, valueOffset, valueLength);
   }
 
   /**
@@ -1337,18 +1899,133 @@ public class RocksDB extends RocksObject {
   }
 
   /**
-   * Writes a timestamped deletion in the default column family. Older reads can
-   * still see versions preceding the deletion.
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
    *
-   * <p>Writes of the same key in a column family, including puts and deletes,
-   * must have nondecreasing timestamps. This ordering requirement is not
-   * validated by this method; a successful write does not establish that
-   * the requirement was met.
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   */
+  public void delete(final byte[] key, final byte[] timestamp) throws RocksDBException {
+    delete(key, 0, key.length, timestamp, 0, timestamp.length);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   *
+   * @see #delete(byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final byte[] key, final long timestamp) throws RocksDBException {
+    delete(key, TimestampUtil.encodeU64Ts(timestamp));
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void delete(final byte[] key, final int keyOffset, final int keyLength,
+      final byte[] timestamp, final int timestampOffset, final int timestampLength)
+      throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    deleteWithTimestamp(nativeHandle_, 0, 0, key, keyOffset, keyLength, timestamp, timestampOffset,
+        timestampLength);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #delete(byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final byte[] key, final int keyOffset, final int keyLength,
+      final long timestamp) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    delete(key, keyOffset, keyLength, encodedTimestamp, 0, encodedTimestamp.length);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param writeOpts write policy
-   * @param key logical key
-   * @param timestamp deletion timestamp
-   * @throws RocksDBException if the native deletion fails
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
    */
   public void delete(final WriteOptions writeOpts, final byte[] key, final byte[] timestamp)
       throws RocksDBException {
@@ -1356,18 +2033,346 @@ public class RocksDB extends RocksObject {
   }
 
   /**
-   * Writes a timestamped deletion to the specified column family.
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
    *
-   * @param columnFamilyHandle target column family
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
    * @param writeOpts write policy
-   * @param key logical key
-   * @param timestamp bytes matching the comparator's format and length
-   * @throws RocksDBException if the native deletion fails
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   *
    * @see #delete(WriteOptions, byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final WriteOptions writeOpts, final byte[] key, final long timestamp)
+      throws RocksDBException {
+    delete(writeOpts, key, TimestampUtil.encodeU64Ts(timestamp));
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void delete(final WriteOptions writeOpts, final byte[] key, final int keyOffset,
+      final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength) throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    deleteWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, keyOffset, keyLength,
+        timestamp, timestampOffset, timestampLength);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #delete(WriteOptions, byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final WriteOptions writeOpts, final byte[] key, final int keyOffset,
+      final int keyLength, final long timestamp) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    delete(writeOpts, key, keyOffset, keyLength, encodedTimestamp, 0, encodedTimestamp.length);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final byte[] timestamp) throws RocksDBException {
+    delete(columnFamilyHandle, key, 0, key.length, timestamp, 0, timestamp.length);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   *
+   * @see #delete(ColumnFamilyHandle, byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final long timestamp) throws RocksDBException {
+    delete(columnFamilyHandle, key, TimestampUtil.encodeU64Ts(timestamp));
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final int keyOffset, final int keyLength, final byte[] timestamp, final int timestampOffset,
+      final int timestampLength) throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    deleteWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_, 0, key, keyOffset,
+        keyLength, timestamp, timestampOffset, timestampLength);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #delete(ColumnFamilyHandle, byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final byte[] key,
+      final int keyOffset, final int keyLength, final long timestamp) throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    delete(columnFamilyHandle, key, keyOffset, keyLength, encodedTimestamp, 0,
+        encodedTimestamp.length);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
    */
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final byte[] key, final byte[] timestamp) throws RocksDBException {
-    delete(Objects.requireNonNull(columnFamilyHandle).nativeHandle_, writeOpts, key, timestamp);
+    delete(columnFamilyHandle.nativeHandle_, writeOpts, key, timestamp);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   *
+   * @see #delete(ColumnFamilyHandle, WriteOptions, byte[], byte[])
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final long timestamp) throws RocksDBException {
+    delete(columnFamilyHandle, writeOpts, key, TimestampUtil.encodeU64Ts(timestamp));
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp timestamp bytes matching the comparator's format and length
+   * @param timestampOffset offset of the timestamp region
+   * @param timestampLength length of the timestamp region
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final int keyOffset, final int keyLength, final byte[] timestamp,
+      final int timestampOffset, final int timestampLength) throws RocksDBException {
+    CheckBounds(keyOffset, keyLength, key.length);
+    CheckBounds(timestampOffset, timestampLength, timestamp.length);
+    deleteWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_, writeOpts.nativeHandle_,
+        key, keyOffset, keyLength, timestamp, timestampOffset, timestampLength);
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>The timestamp uses the unsigned 64-bit U64Ts representation of
+   * {@link BuiltinComparator#BYTEWISE_COMPARATOR_WITH_U64_TS} and
+   * {@link BuiltinComparator#REVERSE_BYTEWISE_COMPARATOR_WITH_U64_TS}. All bits are preserved;
+   * negative values represent unsigned timestamps at or above 2^63, and {@code -1L} is
+   * the maximum timestamp. No time unit is implied. The encoding is not adapted to custom
+   * comparators; use the raw-byte overload for other timestamp formats.
+   *
+   * <p>Writes of the same key in a column family, including puts and deletes, must have
+   * nondecreasing timestamps in unsigned order. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>This convenience overload allocates an encoded timestamp array.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix
+   * @param keyOffset offset of the key region
+   * @param keyLength length of the key region
+   * @param timestamp unsigned U64Ts timestamp represented by the bits of a {@code long}
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws IndexOutOfBoundsException if an array region is out of bounds
+   *
+   * @see #delete(ColumnFamilyHandle, WriteOptions, byte[], int, int, byte[], int, int)
+   * @see org.rocksdb.util.TimestampUtil#encodeU64Ts(long)
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final byte[] key, final int keyOffset, final int keyLength, final long timestamp)
+      throws RocksDBException {
+    final byte[] encodedTimestamp = TimestampUtil.encodeU64Ts(timestamp);
+    delete(columnFamilyHandle, writeOpts, key, keyOffset, keyLength, encodedTimestamp, 0,
+        encodedTimestamp.length);
   }
 
   /**
@@ -1650,6 +2655,69 @@ public class RocksDB extends RocksObject {
         columnFamilyHandle.nativeHandle_);
   }
 
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the default column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>Each input uses its position and limit. On success, each position is set
+   * to its limit; limits are unchanged. On failure, positions are unchanged.
+   * Only direct buffers are supported.
+   *
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix, using its position and limit
+   * @param timestamp timestamp bytes matching the comparator's format and length, using its
+   *     position and limit
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   */
+  public void delete(final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp)
+      throws RocksDBException {
+    assert key.isDirect();
+    assert timestamp.isDirect();
+    deleteDirectWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, key.position(),
+        key.remaining(), timestamp, timestamp.position(), timestamp.remaining());
+    key.position(key.limit());
+    timestamp.position(timestamp.limit());
+  }
+
+  /**
+   * Delete the database entry (if any) for "key" at "timestamp" in the specified column family.
+   * Older reads can still see versions preceding the deletion.
+   *
+   * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
+   * Writes of the same key in a column family, including puts and deletes, must
+   * have nondecreasing timestamps. This requirement is not validated by this
+   * method; a successful write does not infer that the requirement was met.
+   * Violating this requirement can make a later write invisible to reads at newer timestamps.
+   *
+   * <p>Each input uses its position and limit. On success, each position is set
+   * to its limit; limits are unchanged. On failure, positions are unchanged.
+   * Only direct buffers are supported.
+   *
+   * @param columnFamilyHandle target column family, including the default handle
+   * @param writeOpts write policy
+   * @param key logical key without a timestamp suffix, using its position and limit
+   * @param timestamp timestamp bytes matching the comparator's format and length, using its
+   *     position and limit
+   *
+   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   */
+  public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
+      final ByteBuffer key, final ByteBuffer timestamp) throws RocksDBException {
+    assert key.isDirect();
+    assert timestamp.isDirect();
+    deleteDirectWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_,
+        writeOpts.nativeHandle_, key, key.position(), key.remaining(), timestamp,
+        timestamp.position(), timestamp.remaining());
+    key.position(key.limit());
+    timestamp.position(timestamp.limit());
+  }
 
   /**
    * Add merge operand for key/value pair.
@@ -4480,32 +5548,126 @@ public class RocksDB extends RocksObject {
    *
    * @param columnFamilyHandle column family handle, or null for the default column family
    * @param tsLow the new full history timestamp low bound
+   *
    * @throws RocksDBException if the column family does not support timestamps,
    *     the timestamp is invalid, or the bound cannot be updated
+   *
    * @see #getFullHistoryTsLow(ColumnFamilyHandle)
    */
   public void increaseFullHistoryTsLow(
       /* @Nullable */ final ColumnFamilyHandle columnFamilyHandle, final byte[] tsLow)
       throws RocksDBException {
-    Objects.requireNonNull(tsLow);
-    increaseFullHistoryTsLow(
-        nativeHandle_, columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_, tsLow);
+    increaseFullHistoryTsLow(nativeHandle_,
+        columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_, tsLow, 0, tsLow.length);
+  }
+
+  /**
+   * Increases the full history timestamp low bound for a column family using a buffer.
+   *
+   * <p>The timestamp is encoded as required by the column family's comparator. Its size must
+   * match the comparator's timestamp size, and it must not be older than the current bound.
+   * A concurrent update to a higher timestamp may cause this operation to fail with
+   * {@link Status.Code#TryAgain}.
+   *
+   * <p>The bound is persisted in the database. Callers must not rely on reads with a timestamp
+   * below the bound: compaction may reclaim older history, and such reads may fail with
+   * {@link Status.Code#InvalidArgument}. This method does not run compaction or immediately
+   * reclaim disk space.
+   *
+   * <p>The input uses its position and limit. On success, its position is set to its limit;
+   * on failure, its position is unchanged. The limit, byte order and contents are unchanged.
+   * Direct buffers, including read-only direct buffers, and heap buffers with an accessible
+   * backing array are supported.
+   *
+   * @param columnFamilyHandle column family handle, or null for the default column family
+   * @param tsLow the buffer containing the new full history timestamp low bound
+   *
+   * @throws RocksDBException if the column family does not support timestamps,
+   *     the timestamp is invalid, or the bound cannot be updated
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
+   *
+   * @see #increaseFullHistoryTsLow(ColumnFamilyHandle, byte[])
+   * @see #getFullHistoryTsLow(ColumnFamilyHandle, ByteBuffer)
+   */
+  public void increaseFullHistoryTsLow(
+      /* @Nullable */ final ColumnFamilyHandle columnFamilyHandle, final ByteBuffer tsLow)
+      throws RocksDBException {
+    if (tsLow.isDirect()) {
+      increaseFullHistoryTsLowDirect(nativeHandle_,
+          columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_, tsLow,
+          tsLow.position(), tsLow.remaining());
+    } else {
+      increaseFullHistoryTsLow(nativeHandle_,
+          columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_, tsLow.array(),
+          tsLow.arrayOffset() + tsLow.position(), tsLow.remaining());
+    }
+    tsLow.position(tsLow.limit());
   }
 
   /**
    * Gets the full history timestamp low bound for a column family.
    *
    * @param columnFamilyHandle column family handle, or null for the default column family
+   *
    * @return the timestamp encoded as required by the column family's comparator,
    *     or an empty array if the bound has not been set
+   *
    * @throws RocksDBException if the column family does not support timestamps
    *     or the bound cannot be read
+   *
    * @see #increaseFullHistoryTsLow(ColumnFamilyHandle, byte[])
    */
   public byte[] getFullHistoryTsLow(
       /* @Nullable */ final ColumnFamilyHandle columnFamilyHandle) throws RocksDBException {
     return getFullHistoryTsLow(
         nativeHandle_, columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_);
+  }
+
+  /**
+   * Gets the full history timestamp low bound for a column family into a buffer.
+   *
+   * <p>The timestamp is encoded as required by the column family's comparator. The result is
+   * written from the buffer's position, using its remaining space. If the space is insufficient,
+   * only a prefix is copied; the returned length still describes the complete timestamp.
+   * Check that length before using the result as a timestamp.
+   *
+   * <p>The position and byte order are unchanged. On success, the limit is set to the end of
+   * the copied bytes; bytes outside that region are unchanged. If the bound has not been set,
+   * zero is returned and the limit is set to the position. A native error leaves the buffer's
+   * position, limit and contents unchanged. Writable direct buffers and heap buffers with an
+   * accessible backing array are supported.
+   *
+   * @param columnFamilyHandle column family handle, or null for the default column family
+   * @param tsLow the buffer to receive the full history timestamp low bound
+   *
+   * @return the complete timestamp length, or zero if the bound has not been set
+   *
+   * @throws RocksDBException if the column family does not support timestamps
+   *     or the bound cannot be read
+   * @throws ReadOnlyBufferException if the output buffer is read-only
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
+   *
+   * @see #getFullHistoryTsLow(ColumnFamilyHandle)
+   * @see #increaseFullHistoryTsLow(ColumnFamilyHandle, ByteBuffer)
+   */
+  public int getFullHistoryTsLow(
+      /* @Nullable */ final ColumnFamilyHandle columnFamilyHandle, final ByteBuffer tsLow)
+      throws RocksDBException {
+    if (tsLow.isReadOnly()) {
+      throw new ReadOnlyBufferException();
+    }
+    final int result;
+    if (tsLow.isDirect()) {
+      result = getFullHistoryTsLowDirect(nativeHandle_,
+          columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_, tsLow,
+          tsLow.position(), tsLow.remaining());
+    } else {
+      result = getFullHistoryTsLowByteArray(nativeHandle_,
+          columnFamilyHandle == null ? 0 : columnFamilyHandle.nativeHandle_, tsLow.array(),
+          tsLow.arrayOffset() + tsLow.position(), tsLow.remaining());
+    }
+    tsLow.limit(tsLow.position() + Math.min(result, tsLow.remaining()));
+    return result;
   }
 
   /**
@@ -5025,19 +6187,14 @@ public class RocksDB extends RocksObject {
 
   private void put(final long cfHandle, final WriteOptions writeOpts, final byte[] key,
       final byte[] timestamp, final byte[] value) throws RocksDBException {
-    Objects.requireNonNull(writeOpts);
-    Objects.requireNonNull(key);
-    Objects.requireNonNull(timestamp);
-    Objects.requireNonNull(value);
-    putWithTimestamp(nativeHandle_, cfHandle, writeOpts.nativeHandle_, key, timestamp, value);
+    putWithTimestamp(nativeHandle_, cfHandle, writeOpts.nativeHandle_, key, 0, key.length,
+        timestamp, 0, timestamp.length, value, 0, value.length);
   }
 
   private void delete(final long cfHandle, final WriteOptions writeOpts, final byte[] key,
       final byte[] timestamp) throws RocksDBException {
-    Objects.requireNonNull(writeOpts);
-    Objects.requireNonNull(key);
-    Objects.requireNonNull(timestamp);
-    deleteWithTimestamp(nativeHandle_, cfHandle, writeOpts.nativeHandle_, key, timestamp);
+    deleteWithTimestamp(nativeHandle_, cfHandle, writeOpts.nativeHandle_, key, 0, key.length,
+        timestamp, 0, timestamp.length);
   }
 
   // native methods
@@ -5123,8 +6280,13 @@ public class RocksDB extends RocksObject {
       final int keyOffset, final int keyLength, final byte[] value, final int valueOffset,
       final int valueLength, final long cfHandle) throws RocksDBException;
   private static native void putWithTimestamp(final long handle, final long cfHandle,
-      final long writeOptHandle, final byte[] key, final byte[] timestamp, final byte[] value)
-      throws RocksDBException;
+      final long writeOptHandle, final byte[] key, final int keyOffset, final int keyLength,
+      final byte[] timestamp, final int timestampOffset, final int timestampLength,
+      final byte[] value, final int valueOffset, final int valueLength) throws RocksDBException;
+  private static native void putDirectWithTimestamp(final long handle, final long cfHandle,
+      final long writeOptHandle, final ByteBuffer key, final int keyOffset, final int keyLength,
+      final ByteBuffer timestamp, final int timestampOffset, final int timestampLength,
+      final ByteBuffer value, final int valueOffset, final int valueLength) throws RocksDBException;
   private static native void delete(final long handle, final byte[] key, final int keyOffset,
       final int keyLength) throws RocksDBException;
   private static native void delete(final long handle, final byte[] key, final int keyOffset,
@@ -5134,7 +6296,13 @@ public class RocksDB extends RocksObject {
   private static native void delete(final long handle, final long writeOptHandle, final byte[] key,
       final int keyOffset, final int keyLength, final long cfHandle) throws RocksDBException;
   private static native void deleteWithTimestamp(final long handle, final long cfHandle,
-      final long writeOptHandle, final byte[] key, final byte[] timestamp) throws RocksDBException;
+      final long writeOptHandle, final byte[] key, final int keyOffset, final int keyLength,
+      final byte[] timestamp, final int timestampOffset, final int timestampLength)
+      throws RocksDBException;
+  private static native void deleteDirectWithTimestamp(final long handle, final long cfHandle,
+      final long writeOptHandle, final ByteBuffer key, final int keyOffset, final int keyLength,
+      final ByteBuffer timestamp, final int timestampOffset, final int timestampLength)
+      throws RocksDBException;
   private static native void singleDelete(final long handle, final byte[] key, final int keyLen)
       throws RocksDBException;
   private static native void singleDelete(final long handle, final byte[] key, final int keyLen,
@@ -5301,9 +6469,19 @@ public class RocksDB extends RocksObject {
       throws RocksDBException;
   private static native void syncWal(final long handle) throws RocksDBException;
   private static native long getLatestSequenceNumber(final long handle);
-  private static native void increaseFullHistoryTsLow(
-      final long handle, final long columnFamilyHandle, final byte[] tsLow) throws RocksDBException;
+  private static native void increaseFullHistoryTsLow(final long handle,
+      final long columnFamilyHandle, final byte[] tsLow, final int offset, final int length)
+      throws RocksDBException;
+  private static native void increaseFullHistoryTsLowDirect(final long handle,
+      final long columnFamilyHandle, final ByteBuffer tsLow, final int offset, final int length)
+      throws RocksDBException;
   private static native byte[] getFullHistoryTsLow(final long handle, final long columnFamilyHandle)
+      throws RocksDBException;
+  private static native int getFullHistoryTsLowByteArray(final long handle,
+      final long columnFamilyHandle, final byte[] tsLow, final int offset, final int length)
+      throws RocksDBException;
+  private static native int getFullHistoryTsLowDirect(final long handle,
+      final long columnFamilyHandle, final ByteBuffer tsLow, final int offset, final int length)
       throws RocksDBException;
   private static native void disableFileDeletions(long handle) throws RocksDBException;
   private static native void enableFileDeletions(long handle) throws RocksDBException;

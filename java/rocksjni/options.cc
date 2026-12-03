@@ -42,7 +42,8 @@
 #include "utilities/merge_operators.h"
 
 namespace {
-const ROCKSDB_NAMESPACE::Comparator* GetBuiltinComparator(jint comparator) {
+const ROCKSDB_NAMESPACE::Comparator* rocksdb_get_builtin_comparator_helper(
+    jint comparator) {
   switch (comparator) {
     case 1:
       return ROCKSDB_NAMESPACE::ReverseBytewiseComparator();
@@ -171,7 +172,7 @@ void Java_org_rocksdb_Options_setComparatorHandle__JI(JNIEnv*, jclass,
                                                       jlong jhandle,
                                                       jint builtinComparator) {
   reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle)->comparator =
-      GetBuiltinComparator(builtinComparator);
+      rocksdb_get_builtin_comparator_helper(builtinComparator);
 }
 
 /*
@@ -4205,7 +4206,7 @@ void Java_org_rocksdb_ColumnFamilyOptions_optimizeUniversalStyleCompaction(
 void Java_org_rocksdb_ColumnFamilyOptions_setComparatorHandle__JI(
     JNIEnv*, jclass, jlong jhandle, jint builtinComparator) {
   reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyOptions*>(jhandle)
-      ->comparator = GetBuiltinComparator(builtinComparator);
+      ->comparator = rocksdb_get_builtin_comparator_helper(builtinComparator);
 }
 
 /*

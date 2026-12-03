@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "include/org_rocksdb_RocksDB.h"
@@ -723,12 +724,49 @@ void Java_org_rocksdb_RocksDB_put__JJ_3BII_3BIIJ(
 /*
  * Class:     org_rocksdb_RocksDB
  * Method:    putWithTimestamp
- * Signature: (JJJ[B[B[B)V
+ * Signature: (JJJ[BII[BII[BII)V
  */
 void Java_org_rocksdb_RocksDB_putWithTimestamp(
     JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle,
-    jlong jwrite_options_handle, jbyteArray jkey, jbyteArray jtimestamp,
-    jbyteArray jval) {
+    jlong jwrite_options_handle, jbyteArray jkey, jint jkey_off, jint jkey_len,
+    jbyteArray jtimestamp, jint jtimestamp_off, jint jtimestamp_len,
+    jbyteArray jval, jint jval_off, jint jval_len) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  auto* cf = jcf_handle == 0
+                 ? db->DefaultColumnFamily()
+                 : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
+                       jcf_handle);
+  static const ROCKSDB_NAMESPACE::WriteOptions default_write_options =
+      ROCKSDB_NAMESPACE::WriteOptions();
+  const auto* write_options =
+      jwrite_options_handle == 0
+          ? &default_write_options
+          : reinterpret_cast<ROCKSDB_NAMESPACE::WriteOptions*>(
+                jwrite_options_handle);
+  try {
+    ROCKSDB_NAMESPACE::JByteArraySlice key(env, jkey, jkey_off, jkey_len);
+    ROCKSDB_NAMESPACE::JByteArraySlice ts(env, jtimestamp, jtimestamp_off,
+                                          jtimestamp_len);
+    ROCKSDB_NAMESPACE::JByteArraySlice value(env, jval, jval_off, jval_len);
+    ROCKSDB_NAMESPACE::KVException::ThrowOnError(
+        env,
+        db->Put(*write_options, cf, key.slice(), ts.slice(), value.slice()));
+  } catch (ROCKSDB_NAMESPACE::KVException&) {
+    return;
+  }
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
+ * Method:    putDirectWithTimestamp
+ * Signature:
+ * (JJJLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)V
+ */
+void Java_org_rocksdb_RocksDB_putDirectWithTimestamp(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle,
+    jlong jwrite_options_handle, jobject jkey, jint jkey_off, jint jkey_len,
+    jobject jtimestamp, jint jtimestamp_off, jint jtimestamp_len, jobject jval,
+    jint jval_off, jint jval_len) {
   auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
   auto* cf = jcf_handle == 0
                  ? db->DefaultColumnFamily()
@@ -737,12 +775,10 @@ void Java_org_rocksdb_RocksDB_putWithTimestamp(
   auto* write_options =
       reinterpret_cast<ROCKSDB_NAMESPACE::WriteOptions*>(jwrite_options_handle);
   try {
-    ROCKSDB_NAMESPACE::JByteArraySlice key(env, jkey, 0,
-                                           env->GetArrayLength(jkey));
-    ROCKSDB_NAMESPACE::JByteArraySlice ts(env, jtimestamp, 0,
-                                          env->GetArrayLength(jtimestamp));
-    ROCKSDB_NAMESPACE::JByteArraySlice value(env, jval, 0,
-                                             env->GetArrayLength(jval));
+    ROCKSDB_NAMESPACE::JDirectBufferSlice key(env, jkey, jkey_off, jkey_len);
+    ROCKSDB_NAMESPACE::JDirectBufferSlice ts(env, jtimestamp, jtimestamp_off,
+                                             jtimestamp_len);
+    ROCKSDB_NAMESPACE::JDirectBufferSlice value(env, jval, jval_off, jval_len);
     ROCKSDB_NAMESPACE::KVException::ThrowOnError(
         env,
         db->Put(*write_options, cf, key.slice(), ts.slice(), value.slice()));
@@ -824,11 +860,44 @@ bool rocksdb_delete_helper(JNIEnv* env, ROCKSDB_NAMESPACE::DB* db,
 /*
  * Class:     org_rocksdb_RocksDB
  * Method:    deleteWithTimestamp
- * Signature: (JJJ[B[B)V
+ * Signature: (JJJ[BII[BII)V
  */
 void Java_org_rocksdb_RocksDB_deleteWithTimestamp(
     JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle,
-    jlong jwrite_options_handle, jbyteArray jkey, jbyteArray jtimestamp) {
+    jlong jwrite_options_handle, jbyteArray jkey, jint jkey_off, jint jkey_len,
+    jbyteArray jtimestamp, jint jtimestamp_off, jint jtimestamp_len) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  auto* cf = jcf_handle == 0
+                 ? db->DefaultColumnFamily()
+                 : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
+                       jcf_handle);
+  static const ROCKSDB_NAMESPACE::WriteOptions default_write_options =
+      ROCKSDB_NAMESPACE::WriteOptions();
+  const auto* write_options =
+      jwrite_options_handle == 0
+          ? &default_write_options
+          : reinterpret_cast<ROCKSDB_NAMESPACE::WriteOptions*>(
+                jwrite_options_handle);
+  try {
+    ROCKSDB_NAMESPACE::JByteArraySlice key(env, jkey, jkey_off, jkey_len);
+    ROCKSDB_NAMESPACE::JByteArraySlice ts(env, jtimestamp, jtimestamp_off,
+                                          jtimestamp_len);
+    ROCKSDB_NAMESPACE::KVException::ThrowOnError(
+        env, db->Delete(*write_options, cf, key.slice(), ts.slice()));
+  } catch (ROCKSDB_NAMESPACE::KVException&) {
+    return;
+  }
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
+ * Method:    deleteDirectWithTimestamp
+ * Signature: (JJJLjava/nio/ByteBuffer;IILjava/nio/ByteBuffer;II)V
+ */
+void Java_org_rocksdb_RocksDB_deleteDirectWithTimestamp(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle,
+    jlong jwrite_options_handle, jobject jkey, jint jkey_off, jint jkey_len,
+    jobject jtimestamp, jint jtimestamp_off, jint jtimestamp_len) {
   auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
   auto* cf = jcf_handle == 0
                  ? db->DefaultColumnFamily()
@@ -837,10 +906,9 @@ void Java_org_rocksdb_RocksDB_deleteWithTimestamp(
   auto* write_options =
       reinterpret_cast<ROCKSDB_NAMESPACE::WriteOptions*>(jwrite_options_handle);
   try {
-    ROCKSDB_NAMESPACE::JByteArraySlice key(env, jkey, 0,
-                                           env->GetArrayLength(jkey));
-    ROCKSDB_NAMESPACE::JByteArraySlice ts(env, jtimestamp, 0,
-                                          env->GetArrayLength(jtimestamp));
+    ROCKSDB_NAMESPACE::JDirectBufferSlice key(env, jkey, jkey_off, jkey_len);
+    ROCKSDB_NAMESPACE::JDirectBufferSlice ts(env, jtimestamp, jtimestamp_off,
+                                             jtimestamp_len);
     ROCKSDB_NAMESPACE::KVException::ThrowOnError(
         env, db->Delete(*write_options, cf, key.slice(), ts.slice()));
   } catch (ROCKSDB_NAMESPACE::KVException&) {
@@ -3417,24 +3485,60 @@ jlong Java_org_rocksdb_RocksDB_getLatestSequenceNumber(JNIEnv*, jclass,
 /*
  * Class:     org_rocksdb_RocksDB
  * Method:    increaseFullHistoryTsLow
- * Signature: (JJ[B)V
+ * Signature: (JJ[BII)V
  */
-void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLow(JNIEnv* env, jclass,
-                                                       jlong jdb_handle,
-                                                       jlong jcf_handle,
-                                                       jbyteArray jts_low) {
+void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLow(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle, jbyteArray jts_low,
+    jint jts_low_offset, jint jts_low_len) {
   auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
   auto* cf = jcf_handle == 0
                  ? db->DefaultColumnFamily()
                  : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
                        jcf_handle);
-  try {
-    ROCKSDB_NAMESPACE::JByteArraySlice ts_low(env, jts_low, 0,
-                                              env->GetArrayLength(jts_low));
-    ROCKSDB_NAMESPACE::KVException::ThrowOnError(
-        env, db->IncreaseFullHistoryTsLow(cf, ts_low.slice().ToString()));
-  } catch (ROCKSDB_NAMESPACE::KVException&) {
-    return;
+  std::string ts_low(jts_low_len, '\0');
+  if (jts_low_len > 0) {
+    env->GetByteArrayRegion(jts_low, jts_low_offset, jts_low_len,
+                            reinterpret_cast<jbyte*>(ts_low.data()));
+    if (env->ExceptionCheck()) {
+      return;
+    }
+  }
+  ROCKSDB_NAMESPACE::Status s =
+      db->IncreaseFullHistoryTsLow(cf, std::move(ts_low));
+  if (!s.ok()) {
+    ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(env, s);
+  }
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
+ * Method:    increaseFullHistoryTsLowDirect
+ * Signature: (JJLjava/nio/ByteBuffer;II)V
+ */
+void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLowDirect(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle, jobject jts_low,
+    jint jts_low_offset, jint jts_low_len) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  auto* cf = jcf_handle == 0
+                 ? db->DefaultColumnFamily()
+                 : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
+                       jcf_handle);
+  std::string ts_low;
+  if (jts_low_len > 0) {
+    const char* ts_low_data =
+        static_cast<const char*>(env->GetDirectBufferAddress(jts_low));
+    if (ts_low_data == nullptr || env->GetDirectBufferCapacity(jts_low) <
+                                      (jts_low_offset + jts_low_len)) {
+      ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(
+          env, "Invalid timestamp argument");
+      return;
+    }
+    ts_low.assign(ts_low_data + jts_low_offset, jts_low_len);
+  }
+  ROCKSDB_NAMESPACE::Status s =
+      db->IncreaseFullHistoryTsLow(cf, std::move(ts_low));
+  if (!s.ok()) {
+    ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(env, s);
   }
 }
 
@@ -3458,6 +3562,64 @@ jbyteArray Java_org_rocksdb_RocksDB_getFullHistoryTsLow(JNIEnv* env, jclass,
     return nullptr;
   }
   return ROCKSDB_NAMESPACE::JniUtil::copyBytes(env, ts_low);
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
+ * Method:    getFullHistoryTsLowByteArray
+ * Signature: (JJ[BII)I
+ */
+jint Java_org_rocksdb_RocksDB_getFullHistoryTsLowByteArray(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle, jbyteArray jts_low,
+    jint jts_low_offset, jint jts_low_len) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  auto* cf = jcf_handle == 0
+                 ? db->DefaultColumnFamily()
+                 : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
+                       jcf_handle);
+  std::string ts_low;
+  ROCKSDB_NAMESPACE::Status s = db->GetFullHistoryTsLow(cf, &ts_low);
+  if (!s.ok()) {
+    ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(env, s);
+    return 0;
+  }
+  const jint ts_low_len = static_cast<jint>(ts_low.size());
+  if (ts_low.empty() || jts_low_len == 0) {
+    return ts_low_len;
+  }
+  env->SetByteArrayRegion(jts_low, jts_low_offset,
+                          std::min(ts_low_len, jts_low_len),
+                          reinterpret_cast<const jbyte*>(ts_low.data()));
+  if (env->ExceptionCheck()) {
+    return 0;
+  }
+  return ts_low_len;
+}
+
+/*
+ * Class:     org_rocksdb_RocksDB
+ * Method:    getFullHistoryTsLowDirect
+ * Signature: (JJLjava/nio/ByteBuffer;II)I
+ */
+jint Java_org_rocksdb_RocksDB_getFullHistoryTsLowDirect(
+    JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle, jobject jts_low,
+    jint jts_low_offset, jint jts_low_len) {
+  auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
+  auto* cf = jcf_handle == 0
+                 ? db->DefaultColumnFamily()
+                 : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
+                       jcf_handle);
+  std::string ts_low;
+  ROCKSDB_NAMESPACE::Status s = db->GetFullHistoryTsLow(cf, &ts_low);
+  if (!s.ok()) {
+    ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(env, s);
+    return 0;
+  }
+  if (ts_low.empty() || jts_low_len == 0) {
+    return static_cast<jint>(ts_low.size());
+  }
+  return ROCKSDB_NAMESPACE::JniUtil::copyToDirect(env, ts_low, jts_low,
+                                                  jts_low_offset, jts_low_len);
 }
 
 /*
