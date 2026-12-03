@@ -533,7 +533,6 @@ ColumnFamilyData* VersionEditHandler::DestroyCfAndCleanup(
 Status VersionEditHandler::MaybeCreateVersionBeforeApplyEdit(
     const VersionEdit& edit, ColumnFamilyData* cfd, bool force_create_version) {
   assert(cfd->initialized());
-  Status s;
   auto builder_iter = builders_.find(cfd->GetID());
   assert(builder_iter != builders_.end());
   auto* builder = builder_iter->second->version_builder();
@@ -542,19 +541,21 @@ Status VersionEditHandler::MaybeCreateVersionBeforeApplyEdit(
                           cfd->GetLatestMutableCFOptions(), io_tracer_,
                           version_set_->current_version_number_++,
                           epoch_number_requirement_);
-    s = builder->SaveTo(v->storage_info());
-    if (s.ok()) {
-      // Install new version
-      v->PrepareAppend(
-          read_options_,
-          !(version_set_->db_options_->skip_stats_update_on_db_open));
-      version_set_->AppendVersion(cfd, v);
-    } else {
+    Status s = builder->SaveTo(v->storage_info());
+    if (!s.ok()) {
+      // The recovered Version was not installed, so the column family's
+      // current Version is still empty. Applying `edit` would succeed against
+      // that empty base and mask this failure.
       delete v;
+      return s;
     }
+    // Install new version
+    v->PrepareAppend(
+        read_options_,
+        !(version_set_->db_options_->skip_stats_update_on_db_open));
+    version_set_->AppendVersion(cfd, v);
   }
-  s = builder->Apply(&edit);
-  return s;
+  return builder->Apply(&edit);
 }
 
 Status VersionEditHandler::LoadTables(ColumnFamilyData* cfd,

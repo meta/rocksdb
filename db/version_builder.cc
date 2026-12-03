@@ -1161,8 +1161,21 @@ class VersionBuilder::Rep : public MutableScalars {
     return meta->oldest_blob_file_number;
   }
 
+  // A negative level is never valid, and it would index `levels_` out of
+  // bounds.
+  static Status CheckLevelIsNonNegative(int level, uint64_t file_number) {
+    if (level >= 0) {
+      return Status::OK();
+    }
+    std::ostringstream oss;
+    oss << "Invalid level " << level << " for table file #" << file_number;
+    return Status::Corruption("VersionBuilder", oss.str());
+  }
+
   Status ApplyFileDeletion(int level, uint64_t file_number) {
-    assert(level != VersionStorageInfo::FileLocation::Invalid().GetLevel());
+    if (Status s = CheckLevelIsNonNegative(level, file_number); !s.ok()) {
+      return s;
+    }
 
     const int current_level = GetCurrentLevelForTableFile(file_number);
 
@@ -1253,9 +1266,11 @@ class VersionBuilder::Rep : public MutableScalars {
   }
 
   Status ApplyFileAddition(int level, const FileMetaData& meta) {
-    assert(level != VersionStorageInfo::FileLocation::Invalid().GetLevel());
-
     const uint64_t file_number = meta.fd.GetNumber();
+
+    if (Status s = CheckLevelIsNonNegative(level, file_number); !s.ok()) {
+      return s;
+    }
 
     const int current_level = GetCurrentLevelForTableFile(file_number);
 

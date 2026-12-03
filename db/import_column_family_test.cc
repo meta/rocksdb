@@ -711,6 +711,34 @@ TEST_F(ImportColumnFamilyTest, LevelFilesOverlappingAtEndpoints) {
   }
 }
 
+TEST_F(ImportColumnFamilyTest, ImportRejectsLevelOutsideColumnFamily) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"koko"}, options);
+
+  SstFileWriter sfw(EnvOptions(), options, handles_[1]);
+  const std::string sst_name = "bad_level.sst";
+  ASSERT_OK(sfw.Open(sst_files_dir_ + sst_name));
+  ASSERT_OK(sfw.Put("K1", "V1"));
+  ASSERT_OK(sfw.Finish());
+
+  // -1 is not a valid level. A level at or above num_levels would leave the
+  // file out of the imported column family.
+  for (const int level : {-1, options.num_levels}) {
+    SCOPED_TRACE(std::to_string(level));
+    ExportImportFilesMetaData metadata;
+    metadata.files.push_back(
+        LiveFileMetaDataInit(sst_name, sst_files_dir_, level, 10, 19));
+    metadata.db_comparator_name = options.comparator->Name();
+
+    std::string cf_name = "toto";
+    cf_name.append(std::to_string(level));
+    const Status s = db_->CreateColumnFamilyWithImport(
+        options, cf_name, ImportColumnFamilyOptions(), metadata, &import_cfh_);
+    EXPECT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+    ASSERT_EQ(import_cfh_, nullptr);
+  }
+}
+
 TEST_F(ImportColumnFamilyTest, ImportColumnFamilyNegativeTest) {
   Options options = CurrentOptions();
   CreateAndReopenWithCF({"koko"}, options);
