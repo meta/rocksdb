@@ -13,8 +13,6 @@ public class ColumnFamilyImpl extends DBContext implements ColumnFamily {
     super(allocator, disposal, db);
   }
 
-  private volatile ColumnFamilyHandle defaultColumnFamilyHandle;
-
   @Override
   public ColumnFamilyHandle defaultFamilyHandle() {
     return ColumnFamily.defaultFamilyHandle(db);

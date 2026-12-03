@@ -27,7 +27,7 @@ public class RocksFFMColumnFamilyTest {
     try (Arena arena = Arena.ofConfined()) {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
-        try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
+        try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
           try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));
@@ -78,7 +78,7 @@ public class RocksFFMColumnFamilyTest {
     try (Arena arena = Arena.ofConfined()) {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
-        try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
+        try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
           try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));

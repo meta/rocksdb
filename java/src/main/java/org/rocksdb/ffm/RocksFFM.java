@@ -15,7 +15,7 @@ public final class RocksFFM {
     RocksDB.loadLibrary();
   }
 
-  public static DBSpec db(SegmentAllocator allocator) {
+  public static DBSpec configureDB(SegmentAllocator allocator) {
     return new DBSpecImpl(allocator);
   }
 }

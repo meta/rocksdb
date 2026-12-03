@@ -27,7 +27,7 @@ public class RocksFFMTest {
   @Test
   public void openNonExistent() {
     try (Arena arena = Arena.ofConfined()) {
-      assertThatThrownBy(() -> RocksFFM.db(arena).open(dbPath))
+      assertThatThrownBy(() -> RocksFFM.configureDB(arena).open(dbPath))
           .isInstanceOf(RocksFFMException.class)
           .hasMessageContaining("does not exist (create_if_missing is false)")
           .hasMessageContaining("open()");
@@ -39,7 +39,7 @@ public class RocksFFMTest {
     try (Arena arena = Arena.ofConfined()) {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
-        try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
+        try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
           try (var readOptions = new RocksdbReadoptions()) {
             var getter = db.get();
             MemorySegment value2 = getter.get(readOptions, segmentOf(arena, "key2"));
@@ -59,7 +59,7 @@ public class RocksFFMTest {
     try (Arena arena = Arena.ofConfined()) {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
-        try (var db = RocksFFM.db(arena).open(rocksdbOptions, dbPath)) {
+        try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
           try (var readOptions = new RocksdbReadoptions()) {
             // value doesn't exist
             var getter = db.get();

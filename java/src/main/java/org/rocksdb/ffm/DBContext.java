@@ -3,7 +3,7 @@ package org.rocksdb.ffm;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 
-abstract class DBContext {
+class DBContext {
   protected final SegmentAllocator allocator;
   protected final DisposalFrame disposal;
   protected final MemorySegment db;
