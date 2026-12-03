@@ -1634,6 +1634,25 @@ struct DBOptions {
   // WAL write lock, and a sync write writes only the buffers of the
   // partitions holding records ordered before it.
   //
+  // With more than one partition, writes become visible in sequence order,
+  // and a sync write becomes visible only once its record, and every record
+  // ordered before it on any partition, is synced, as with one WAL. A sync
+  // write syncs only the partitions holding such records, so records
+  // ordered after it may stay unsynced, as any async write does. An
+  // async write batched with a sync write is ordered before it and returns
+  // without waiting for its sync; a write ordered after a pending sync write
+  // becomes visible, and returns, only after that sync. If the sync fails,
+  // the sync write returns the error and is never visible, every write
+  // ordered after it that has not returned fails with the background error,
+  // and writes stop until DB::Resume().
+  // As with one WAL, a reopen without DB::Resume() after a failed sync or WAL
+  // append may recover a failed write whose record reached the WAL, and so
+  // may a backup or checkpoint taken before DB::Resume(). The same holds for
+  // a write that Close() or CancelAllBackgroundWork() fails with
+  // ShutdownInProgress before its sync or before the writes ordered ahead of
+  // it publish: it is never visible in the session, but its record may be
+  // recovered on reopen.
+  //
   // Not dynamically changeable via SetOptions().
   //
   // Values greater than 1 are not implemented yet and are rejected at Open()

@@ -766,8 +766,20 @@ bool WriteThread::CompleteParallelMemTableWriter(Writer* w) {
     write_group->status = w->status;
   }
 
+  // Read before this writer's decrement, which may let the group exit.
+  const bool leader_exits = write_group->leader_exits;
+  Writer* const leader = write_group->leader;
   if (write_group->running-- > 1) {
     // we're not the last one
+    if (!leader_exits || w != leader) {
+      AwaitState(w, STATE_COMPLETED, &cpmtw_ctx);
+      return false;
+    }
+    // The last of the others hands this leader the exit.
+    AwaitState(w, STATE_PARALLEL_GROUP_EXIT, &cpmtw_ctx);
+  } else if (leader_exits && w != leader) {
+    // The leader, waiting above, performs the exit duties.
+    SetState(leader, STATE_PARALLEL_GROUP_EXIT);
     AwaitState(w, STATE_COMPLETED, &cpmtw_ctx);
     return false;
   }
@@ -782,10 +794,32 @@ void WriteThread::ExitAsBatchGroupFollower(Writer* w) {
   auto* write_group = w->write_group;
 
   assert(w->state == STATE_PARALLEL_MEMTABLE_WRITER);
-  assert(write_group->status.ok());
-  ExitAsBatchGroupLeader(*write_group, write_group->status);
-  assert(w->status.ok());
+  assert(w != write_group->leader);
+  if (!write_group->multi_partition) {
+    // One WAL partition: exactly upstream's exit.
+    assert(write_group->status.ok());
+    ExitAsBatchGroupLeader(*write_group, write_group->status);
+    assert(w->status.ok());
+    assert(w->state == STATE_COMPLETED);
+    SetState(write_group->leader, STATE_COMPLETED);
+    return;
+  }
+  // Above one partition the group may have failed (an insert, or the
+  // leader's WAL append, see WriteGroup::wal_status), and every writer, the
+  // leader included, gets that outcome.
+  Status status = write_group->status;
+  ExitAsBatchGroupLeader(*write_group, status);
+  // The exit hands every non-leader member the group outcome, so the exiting
+  // follower's status now equals the group status, including a completion-gate
+  // outcome that did not exist when the exit started.
+  assert(w->status.ToString() == status.ToString());
   assert(w->state == STATE_COMPLETED);
+  // The leader's own status is untouched by the loop above; hand it the
+  // group outcome. Before the state change, which lets the leader thread
+  // read its status.
+  if (write_group->leader->status.ok() && !status.ok()) {
+    write_group->leader->status = status;
+  }
   SetState(write_group->leader, STATE_COMPLETED);
 }
 
@@ -794,6 +828,11 @@ void WriteThread::ExitAsBatchGroupLeader(WriteGroup& write_group,
                                          Status& status) {
   TEST_SYNC_POINT_CALLBACK("WriteThread::ExitAsBatchGroupLeader:Start",
                            &write_group);
+  // The completion gate has no place in the pipelined exit, which completes
+  // WAL-only followers before promoting and hands memtable followers to the
+  // memtable queue: pipelined write with more than one WAL partition is
+  // rejected at Open, and no single-partition group carries a gate.
+  assert(!enable_pipelined_write_ || !write_group.HasCompletionGate());
 
   Writer* leader = write_group.leader;
   Writer* last_writer = write_group.last_writer;
@@ -917,6 +956,27 @@ void WriteThread::ExitAsBatchGroupLeader(WriteGroup& write_group,
     // else nobody else was waiting, although there might already be a new
     // leader now
 
+    if (status.ok() && write_group.HasCompletionGate()) {
+      // The next leader is already promoted above: this wait delays only this
+      // group's acknowledgment, never the next append. Skipped when the group
+      // already failed; followers are failing either way, and a failed append
+      // stays pinned, so waiting on it could never succeed.
+      if (write_group.HasAsyncWritersGate()) {
+        // The leader, a sync writer, runs the exit of such a group
+        // (WriteGroup::leader_exits): only sync writers wait for the
+        // completion gate below.
+        assert(leader->sync);
+        Status async_status = write_group.gates->async_writers_gate();
+        CompleteAsyncWriters(write_group,
+                             async_status.ok() ? status : async_status);
+        last_writer = write_group.last_writer;
+      }
+      write_group.gates->gate_status = write_group.gates->completion_gate();
+      if (!write_group.gates->gate_status.ok()) {
+        status = write_group.gates->gate_status;
+      }
+    }
+
     while (last_writer != leader) {
       assert(last_writer);
       last_writer->status = status;
@@ -929,6 +989,33 @@ void WriteThread::ExitAsBatchGroupLeader(WriteGroup& write_group,
       last_writer = next;
     }
   }
+}
+
+void WriteThread::CompleteAsyncWriters(WriteGroup& write_group,
+                                       const Status& status) {
+  // The group is already unlinked from the writer queue, so only this thread
+  // touches its links. Read each writer's link before completing it: its
+  // thread may free it as soon as it is completed.
+  Writer* newest_kept = write_group.leader;
+  size_t size = 1;
+  Writer* w = write_group.leader == write_group.last_writer
+                  ? nullptr
+                  : write_group.leader->link_newer;
+  while (w != nullptr) {
+    Writer* next = w == write_group.last_writer ? nullptr : w->link_newer;
+    if (w->sync) {
+      newest_kept->link_newer = w;
+      w->link_older = newest_kept;
+      newest_kept = w;
+      ++size;
+    } else {
+      w->status = status;
+      SetState(w, STATE_COMPLETED);
+    }
+    w = next;
+  }
+  write_group.last_writer = newest_kept;
+  write_group.size = size;
 }
 
 static WriteThread::AdaptationContext eu_ctx("EnterUnbatched");
