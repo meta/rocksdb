@@ -389,6 +389,65 @@ IOStatus Writer::AddWALIndexSupersessionRecord(
                                    payload);
 }
 
+IOStatus Writer::AddWALIndexProgressRecord(const WriteOptions& write_options,
+                                           uint64_t bound) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+  if (bound == 0) {
+    // A bound counts from 1, and the reader rejects a zero one: fail before
+    // writing rather than leave a record the next open cannot read.
+    return IOStatus::Corruption("invalid WAL index progress bound 0 in WAL " +
+                                std::to_string(log_number_));
+  }
+  if (bound < last_progress_bound_recorded_) {
+    return IOStatus::Corruption(
+        "WAL index progress bound moves backward: " + std::to_string(bound) +
+        " follows " + std::to_string(last_progress_bound_recorded_));
+  }
+
+  std::string payload;
+  payload.reserve(kWALIndexProgressPayloadSize);
+  PutFixed64(&payload, bound);
+  IOStatus s = EmitWALIndexControlRecord(write_options,
+                                         recycle_log_files_
+                                             ? kRecyclableWALIndexProgressType
+                                             : kWALIndexProgressType,
+                                         payload);
+  if (s.ok()) {
+    last_progress_bound_recorded_ = bound;
+  }
+  return s;
+}
+
+IOStatus Writer::AddWALIndexPredecessorSpanRecord(
+    const WriteOptions& write_options, uint64_t predecessor_wal_number,
+    uint64_t first_wal_index, uint64_t last_wal_index) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+  if (predecessor_wal_number == 0 || predecessor_wal_number >= log_number_ ||
+      (first_wal_index == 0) != (last_wal_index == 0) ||
+      first_wal_index > last_wal_index) {
+    return IOStatus::Corruption("invalid WAL index predecessor span of WAL " +
+                                std::to_string(predecessor_wal_number) + " [" +
+                                std::to_string(first_wal_index) + ", " +
+                                std::to_string(last_wal_index) + "] in WAL " +
+                                std::to_string(log_number_));
+  }
+
+  std::string payload;
+  payload.reserve(kWALIndexPredecessorSpanPayloadSize);
+  PutFixed64(&payload, predecessor_wal_number);
+  PutFixed64(&payload, first_wal_index);
+  PutFixed64(&payload, last_wal_index);
+  return EmitWALIndexControlRecord(write_options,
+                                   recycle_log_files_
+                                       ? kRecyclableWALIndexPredecessorSpanType
+                                       : kWALIndexPredecessorSpanType,
+                                   payload);
+}
+
 IOStatus Writer::EmitWALIndexControlRecord(const WriteOptions& write_options,
                                            RecordType type,
                                            const std::string& payload) {
