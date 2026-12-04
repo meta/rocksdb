@@ -1,12 +1,12 @@
 package org.rocksdb.ffm;
 
-import java.lang.foreign.MemorySegment;
-import java.lang.foreign.SegmentAllocator;
-import java.lang.foreign.ValueLayout;
-
 import static java.lang.foreign.MemorySegment.NULL;
 import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 import static org.rocksdb.ffm.util.FFMSegment.dereference;
+
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SegmentAllocator;
+import java.lang.foreign.ValueLayout;
 
 final class GetterImpl extends DBContext implements Getter {
   GetterImpl(SegmentAllocator allocator, DisposalFrame disposal, MemorySegment db) {

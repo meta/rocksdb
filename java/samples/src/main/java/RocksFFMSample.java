@@ -40,7 +40,7 @@ public class RocksFFMSample {
       try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         System.err.println("Open DB (FFM) (create_if)");
-        try (var db = RocksFFM.db(arena).open(rocksdbOptions, args[0])) {
+        try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, args[0])) {
           try (RocksdbReadoptions readOptions = new RocksdbReadoptions()) {
             Getter getter = db.get();
             MemorySegment value2 = getter.get(readOptions, segmentOf(arena, "key2"));

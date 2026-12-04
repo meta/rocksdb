@@ -1,11 +1,11 @@
 package org.rocksdb.ffm;
 
+import static java.lang.foreign.MemorySegment.NULL;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.io.Serializable;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
-
-import static java.lang.foreign.MemorySegment.NULL;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 public class RocksFFMException extends Exception implements Serializable {
   private static final long serialVersionUID = -4829104758291048271L;

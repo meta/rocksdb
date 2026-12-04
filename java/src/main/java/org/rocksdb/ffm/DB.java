@@ -28,5 +28,5 @@ public interface DB extends AutoCloseable {
   WriteBatch writeBatch(SegmentAllocator allocator, DisposalFrame disposal)
       throws RocksFFMException;
 
-  void close();
+  @Override void close();
 }

@@ -5,6 +5,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Helper class for converting efficiently between Java and the RocksDB slice_t type which is
@@ -54,7 +55,7 @@ public class Slice {
   public static MemorySegment keysSegment(SegmentAllocator allocator, String[] keys) {
     byte[][] keyBytes = new byte[keys.length][];
     for (int i = 0; i < keys.length; i++) {
-      keyBytes[i] = keys[i].getBytes();
+      keyBytes[i] = keys[i].getBytes(StandardCharsets.UTF_8);
     }
     return keysSegment(allocator, keyBytes);
   }

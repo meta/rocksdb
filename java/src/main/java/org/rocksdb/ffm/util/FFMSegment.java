@@ -1,11 +1,11 @@
 package org.rocksdb.ffm.util;
 
+import static java.lang.foreign.MemorySegment.NULL;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 import java.lang.foreign.ValueLayout;
-
-import static java.lang.foreign.MemorySegment.NULL;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 public class FFMSegment {
   public static String ofStringOfSize(MemorySegment stringSegment, MemorySegment sizeSegment) {

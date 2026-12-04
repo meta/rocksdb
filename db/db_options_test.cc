@@ -345,7 +345,7 @@ TEST_F(DBOptionsTest, PipelinedWriteIncompatibleOptions) {
           {"unordered_write", [](Options* o) { o->unordered_write = true; }},
           {"atomic_flush", [](Options* o) { o->atomic_flush = true; }},
           {"two_write_queues", [](Options* o) { o->two_write_queues = true; }},
-      };
+  };
   for (const auto& [name, set_option] : cases) {
     SCOPED_TRACE(name);
     Options options;

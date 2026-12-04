@@ -2887,7 +2887,7 @@ jtest: rocksdbjava
 jffm_sample: rocksdbjava
 	cd java;$(MAKE) ffm_sample
 
-jpmd: rocksdbjavageneratepom
+jpmd: rocksdbjava rocksdbjavageneratepom
 	cd java;$(MAKE) java java_test pmd
 
 jdb_bench:

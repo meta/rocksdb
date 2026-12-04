@@ -1,11 +1,11 @@
 package org.rocksdb.ffm;
 
+import static java.lang.foreign.MemorySegment.NULL;
+import static org.rocksdb.ffm.RocksFFMException.throwOnError;
+
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SegmentAllocator;
 import java.lang.foreign.ValueLayout;
-
-import static java.lang.foreign.MemorySegment.NULL;
-import static org.rocksdb.ffm.RocksFFMException.throwOnError;
 
 public final class WriteBatchImpl extends DBContext implements WriteBatch {
   private MemorySegment wb;
