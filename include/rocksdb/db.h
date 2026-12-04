@@ -2225,6 +2225,13 @@ class DB {
   // It reports the compaction to EventListener::OnCompactFilesCompleted(),
   // not OnCompactionCompleted().
   //
+  // If `compaction_job_info` is not nullptr, it is filled in once a
+  // compaction or trivial move has started, with `status` set to its result
+  // (including on failure), and left unchanged otherwise. Pass a newly
+  // constructed object: its lists and maps are added to, not cleared. When
+  // `status` is not OK, the output files it lists might not be in the DB, or
+  // not at the listed level.
+  //
   // @see GetDataBaseMetaData
   // @see GetColumnFamilyMetaData
   virtual Status CompactFiles(

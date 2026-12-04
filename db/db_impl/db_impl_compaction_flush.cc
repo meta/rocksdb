@@ -1855,6 +1855,8 @@ Status DBImpl::CompactFilesImpl(
     // as long as status == CompactionTooLarge
     return Status::CompactionTooLarge();
   }
+  auto* sfm = static_cast_with_check<SstFileManagerImpl>(
+      immutable_db_options_.sst_file_manager.get());
 
   // At this point, CompactFiles will be run.
   const bool separate_remote_pool = UseSeparateRemoteCompactionPool();
@@ -1889,6 +1891,11 @@ Status DBImpl::CompactFilesImpl(
   if (is_trivial_move) {
     // Perform trivial move: just update manifest without rewriting data
     TEST_SYNC_POINT("DBImpl::CompactFilesImpl:TrivialMove");
+    // A trivial move writes no SST files, so it needs none of the space
+    // reserved for its input files
+    if (sfm && sfm_reserved_compact_space) {
+      sfm->OnCompactionCompletion(c.get());
+    }
 
     bool compaction_released = false;
     size_t moved_files = 0;
@@ -1931,6 +1938,12 @@ Status DBImpl::CompactFilesImpl(
       // running compactions, so a recovery attempt waiting for the mutex could
       // otherwise finish without the error.
       SetCompactionBGError(status, CommitIOStatus(status));
+    }
+    if (compaction_job_info != nullptr) {
+      mutex_.Unlock();
+      BuildCompactionJobInfo(cfd, c.get(), status, compaction_job_stats,
+                             job_context->job_id, compaction_job_info);
+      mutex_.Lock();
     }
     NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
                                   job_context->job_id);
@@ -2009,7 +2022,7 @@ Status DBImpl::CompactFilesImpl(
   bool compaction_released = false;
   Status status = compaction_job.Install(&compaction_released);
   if (!compaction_released) {
-    c->ReleaseCompactionFiles(s);
+    c->ReleaseCompactionFiles(status);
   }
   if (status.ok()) {
     assert(compaction_job.io_status().ok());
@@ -2024,8 +2037,6 @@ Status DBImpl::CompactFilesImpl(
   // SetBGError
   compaction_job.io_status().PermitUncheckedError();
   // Need to make sure SstFileManager does its bookkeeping
-  auto sfm = static_cast<SstFileManagerImpl*>(
-      immutable_db_options_.sst_file_manager.get());
   if (sfm && sfm_reserved_compact_space) {
     sfm->OnCompactionCompletion(c.get());
   }
@@ -2069,7 +2080,7 @@ Status DBImpl::CompactFilesImpl(
   mutex_.Unlock();
   TEST_SYNC_POINT("DBImpl::CompactFilesImpl:AfterInstallUnlocked");
   if (compaction_job_info != nullptr) {
-    BuildCompactionJobInfo(cfd, c.get(), s, compaction_job_stats,
+    BuildCompactionJobInfo(cfd, c.get(), status, compaction_job_stats,
                            job_context->job_id, compaction_job_info);
   }
   mutex_.Lock();
