@@ -935,16 +935,20 @@ Status DBImpl::WriteImpl(
     return Status::InvalidArgument(
         "`WriteOptions::protection_bytes_per_key` must be zero or eight");
   } else if (write_options.disableWAL &&
-             immutable_db_options_.recycle_log_file_num > 0 && seq_per_batch_ &&
+             immutable_db_options_.recycle_log_file_num > 0 &&
+             (seq_per_batch_ ||
+              log::WALIndexEnabled(
+                  immutable_db_options_.partition_wal_usage)) &&
              !(two_write_queues_ && disable_memtable)) {
     // Corruption detection in recycled WALs relies on sequential sequence
     // numbers. MaybeAddWalSeqnoGapFiller() bridges gaps left by disableWAL
-    // writes, except with seq_per_batch_ (WritePrepared and WriteUnprepared).
+    // writes, except with seq_per_batch_ (WritePrepared and WriteUnprepared)
+    // and with WAL indexing, where a filler would need a wal_index.
     // WritePreparedTxnDB still uses disableWAL internally for split writes.
     return Status::InvalidArgument(
         "WriteOptions::disableWAL option is not supported with WritePrepared "
-        "or WriteUnprepared transactions if "
-        "DBOptions::recycle_log_file_num > 0");
+        "or WriteUnprepared transactions or with partition_wal_usage other "
+        "than kNone if DBOptions::recycle_log_file_num > 0");
   }
   WriteBatch* trace_batch =
       trace_batch_override != nullptr ? trace_batch_override : my_batch;
@@ -1389,7 +1393,18 @@ Status DBImpl::WriteImpl(
 
     PERF_TIMER_STOP(write_pre_and_post_process_time);
 
+    uint64_t wal_index = 0;
     if (!two_write_queues_) {
+      if (status.ok() &&
+          log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
+        // Overwrites the last_sequence read after PreprocessWrite above; that
+        // read still serves the kNone path, which never reaches the allocator.
+        // The two agree because the allocator catches last_allocated_sequence_
+        // up to LastSequence() before reserving.
+        io_s = AllocateSequenceAndWALIndex(seq_inc, !write_options.disableWAL,
+                                           &last_sequence, &wal_index);
+        status = io_s;
+      }
       if (status.ok() && !write_options.disableWAL) {
         assert(wal_context.wal_file_number_size);
         wal_write_number = wal_context.wal_file_number_size->number;
@@ -1398,7 +1413,18 @@ Status DBImpl::WriteImpl(
         io_s = WriteGroupToWAL(write_group, wal_context.writer, wal_used,
                                wal_context.need_wal_sync,
                                wal_context.need_wal_dir_sync, last_sequence + 1,
-                               seq_inc, *wal_context.wal_file_number_size);
+                               seq_inc, wal_index,
+                               *wal_context.wal_file_number_size);
+        if (!io_s.ok()) {
+          // The index was consumed; if its record never landed, cover it
+          // before the error escapes, so the hole is declared rather than
+          // looking like data that was written and lost. Keep the write
+          // error: it is what the caller has to see.
+          const IOStatus cover_io_s =
+              CoverBurnedWALIndex(write_options, wal_context.writer, wal_index,
+                                  /*wal_mutex_held=*/false);
+          cover_io_s.PermitUncheckedError();
+        }
       }
     } else {
       if (status.ok() && !write_options.disableWAL) {
@@ -1637,10 +1663,19 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
     // This can set non-OK status if callback fail.
     last_batch_group_size_ =
         write_thread_.EnterAsBatchGroupLeader(&w, &wal_write_group);
-    const SequenceNumber current_sequence =
-        write_thread_.UpdateLastSequence(versions_->LastSequence()) + 1;
+    const bool wal_index_enabled =
+        log::WALIndexEnabled(immutable_db_options_.partition_wal_usage);
+    // With WAL index the sequence block is reserved jointly with the index,
+    // which needs total_count -- not known until the loop below has run. So
+    // that loop numbers writers from zero and they are shifted onto the
+    // reserved block once it is known, leaving the loop itself unchanged.
+    SequenceNumber current_sequence =
+        wal_index_enabled
+            ? 0
+            : write_thread_.UpdateLastSequence(versions_->LastSequence()) + 1;
     size_t total_count = 0;
     size_t total_byte_size = 0;
+    uint64_t wal_index = 0;
 
     if (w.status.ok()) {
       SequenceNumber next_sequence = current_sequence;
@@ -1654,6 +1689,28 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
                 total_byte_size, WriteBatchInternal::ByteSize(writer->batch));
             next_sequence += count;
             total_count += count;
+          }
+        }
+      }
+      if (wal_index_enabled) {
+        SequenceNumber last_sequence_before = 0;
+        w.status =
+            AllocateSequenceAndWALIndex(total_count, !write_options.disableWAL,
+                                        &last_sequence_before, &wal_index);
+        if (w.status.ok()) {
+          current_sequence = last_sequence_before + 1;
+          for (auto* writer : wal_write_group) {
+            if (!writer->CallbackFailed() && writer->ShouldWriteToMemtable()) {
+              writer->sequence += current_sequence;
+            }
+          }
+        } else {
+          // The shift never ran, so every writer still holds an offset from
+          // zero rather than a sequence. The WAL write and UpdateLastSequence
+          // below are both skipped on this path, but leave a value that cannot
+          // be mistaken for a real sequence if anything else reaches it.
+          for (auto* writer : wal_write_group) {
+            writer->sequence = kMaxSequenceNumber;
           }
         }
       }
@@ -1677,7 +1734,13 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       if (w.disable_wal) {
         has_unpersisted_data_.store(true, std::memory_order_relaxed);
       }
-      write_thread_.UpdateLastSequence(current_sequence + total_count - 1);
+      // Only the indexed path needs the guard: the allocation above can have
+      // set w.status, leaving current_sequence at 0 with no block to publish.
+      // Without WAL index this is unreachable, so the kNone path keeps its
+      // unconditional update.
+      if (!wal_index_enabled || w.status.ok()) {
+        write_thread_.UpdateLastSequence(current_sequence + total_count - 1);
+      }
     }
 
     auto stats = default_cf_internal_stats_;
@@ -1692,6 +1755,9 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
     IOStatus io_s;
     io_s.PermitUncheckedError();  // Allow io_s to be uninitialized
 
+    // Nothing between the allocation above and the append below can set
+    // w.status, so an allocated index always reaches the append and its cover.
+    assert(wal_index == 0 || w.status.ok());
     if (w.status.ok() && !write_options.disableWAL) {
       PERF_TIMER_GUARD(write_wal_time);
       stats->AddDBStats(InternalStats::kIntStatsWriteDoneBySelf, 1);
@@ -1707,7 +1773,14 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       io_s = WriteGroupToWAL(wal_write_group, wal_context.writer, wal_used,
                              wal_context.need_wal_sync,
                              wal_context.need_wal_dir_sync, current_sequence,
-                             total_count, wal_file_number_size);
+                             total_count, wal_index, wal_file_number_size);
+      if (!io_s.ok()) {
+        // As in WriteImpl: declare the burned index before the error escapes.
+        const IOStatus cover_io_s =
+            CoverBurnedWALIndex(write_options, wal_context.writer, wal_index,
+                                /*wal_mutex_held=*/false);
+        cover_io_s.PermitUncheckedError();
+      }
       w.status = io_s;
     }
 
@@ -2007,6 +2080,18 @@ Status DBImpl::WriteImplWALOnly(
     // last_sequence.
     if (!io_s.ok()) {
       WALIOStatusCheck(io_s);
+      write_thread->ExitAsBatchGroupLeader(write_group, status);
+      return status;
+    }
+  } else if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
+    uint64_t wal_index = 0;
+    IOStatus io_s = AllocateSequenceAndWALIndex(seq_inc, /*write_wal=*/false,
+                                                &last_sequence, &wal_index);
+    // write_wal=false, so no index is consumed and there is nothing that could
+    // burn -- no cover is needed on this path.
+    assert(wal_index == 0);
+    status = io_s;
+    if (!io_s.ok()) {
       write_thread->ExitAsBatchGroupLeader(write_group, status);
       return status;
     }
@@ -2327,6 +2412,90 @@ Status DBImpl::MergeBatch(const WriteThread::WriteGroup& write_group,
   return Status::OK();
 }
 
+IOStatus DBImpl::AllocateSequenceAndWALIndex(
+    size_t sequence_count, bool write_wal, SequenceNumber* last_sequence_before,
+    uint64_t* wal_index) {
+  assert(log::WALIndexEnabled(immutable_db_options_.partition_wal_usage));
+  assert(last_sequence_before != nullptr);
+  assert(wal_index != nullptr);
+
+  {
+    SequenceWalIndexLock lock(this);
+    if (write_wal && next_wal_index_ == std::numeric_limits<uint64_t>::max()) {
+      return IOStatus::Corruption("WAL index exhausted");
+    }
+
+    // Not defensive: this catch-up is what makes the allocator agree with the
+    // LastSequence() reads it replaces. WriteRecoverableState and external file
+    // ingestion advance last_sequence_ directly, without going through the
+    // allocator, so last_allocated_sequence_ can trail it. Skipping the
+    // catch-up would hand out sequences that have already been published.
+    const SequenceNumber last_sequence = versions_->LastSequence();
+    if (versions_->LastAllocatedSequence() < last_sequence) {
+      versions_->SetLastAllocatedSequence(last_sequence);
+    }
+    *last_sequence_before =
+        versions_->FetchAddLastAllocatedSequence(sequence_count);
+    *wal_index = write_wal ? next_wal_index_++ : 0;
+  }
+  TEST_SYNC_POINT("DBImpl::AllocateSequenceAndWALIndex:Allocated");
+  return IOStatus::OK();
+}
+
+IOStatus DBImpl::CoverBurnedWALIndex(const WriteOptions& write_options,
+                                     log::Writer* log_writer,
+                                     uint64_t wal_index, bool wal_mutex_held) {
+  if (wal_index == 0) {
+    // disableWAL writes and the sequence-only path never take an index.
+    return IOStatus::OK();
+  }
+  assert(log::WALIndexEnabled(immutable_db_options_.partition_wal_usage));
+  assert(log_writer != nullptr);
+  // The cover appends to the writer's buffer, so it takes wal_write_mutex_
+  // whenever WriteToWAL would: an application FlushWAL (manual_wal_flush_)
+  // flushes that buffer under it.
+  std::optional<InstrumentedMutexLock> wal_lock;
+  if (!wal_mutex_held && UNLIKELY(manual_wal_flush_ && !two_write_queues_)) {
+    wal_lock.emplace(&wal_write_mutex_);
+  } else if (wal_mutex_held) {
+    wal_write_mutex_.AssertHeld();
+  }
+  if (wal_index <= log_writer->last_wal_index_recorded()) {
+    // The record reached the file and only a later sync failed, so nothing
+    // was burned. A void here would trail the reader's index order mark.
+    return IOStatus::OK();
+  }
+
+  TEST_SYNC_POINT("DBImpl::CoverBurnedWALIndex:BeforeVoid");
+  IOStatus io_s =
+      log_writer->AddWALIndexVoidRecord(write_options, wal_index, wal_index);
+  if (!io_s.ok()) {
+    // No retry loop, no blocking, no swallowing. The index stays uncovered, so
+    // nothing above it may be acknowledged.
+    //
+    // What enforces that is the *append* failure that brought us here, not
+    // this one: every call site reaches the cover only with a non-OK append
+    // status, and it is that status the caller propagates and turns into a
+    // background error, putting the DB in read-only mode. This status is
+    // deliberately dropped by all three callers. A future path that covers an
+    // index after a *successful* append would inherit none of that protection
+    // and must establish its own.
+    //
+    // With one WAL at a time there is a second, independent guard: the IO
+    // error that usually fails the cover has already poisoned the
+    // WritableFileWriter, so every later append fails through
+    // MaybeHandleSeenFileWriterError. Log whether that one applied.
+    ROCKS_LOG_ERROR(
+        immutable_db_options_.info_log,
+        "Failed to cover burned WAL index %" PRIu64
+        "; it is allocated but absent from the WAL (writer already failed: "
+        "%d): %s",
+        wal_index, static_cast<int>(log_writer->file()->seen_error()),
+        io_s.ToString().c_str());
+  }
+  return io_s;
+}
+
 // When two_write_queues_ is disabled, this function is called from the only
 // write thread. Otherwise this must be called holding wal_write_mutex_.
 IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
@@ -2334,7 +2503,8 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
                             log::Writer* log_writer, uint64_t* wal_used,
                             uint64_t* log_size,
                             WalFileNumberSize& wal_file_number_size,
-                            SequenceNumber sequence, size_t seq_inc) {
+                            SequenceNumber sequence, size_t seq_inc,
+                            uint64_t wal_index) {
   assert(log_size != nullptr);
 
   Slice log_entry = WriteBatchInternal::Contents(&merged_batch);
@@ -2367,11 +2537,13 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
     io_s = MaybeAddWalSeqnoGapFiller(write_options, log_writer, sequence);
   }
   if (io_s.ok()) {
-    io_s = log_writer->AddRecord(write_options, log_entry, sequence);
+    io_s = log_writer->AddRecord(write_options, log_entry, sequence, wal_index);
   }
   TEST_SYNC_POINT_CALLBACK("DBImpl::WriteToWAL:AfterAddRecord", &io_s);
-  // After a failed write, what recovery will read back is unknown
-  next_seq_after_last_wal_record_ = io_s.ok() ? sequence + seq_inc : 0;
+  if (TracksWalSeqnoGaps()) {
+    // After a failed write, what recovery will read back is unknown
+    next_seq_after_last_wal_record_ = io_s.ok() ? sequence + seq_inc : 0;
+  }
 
   if (UNLIKELY(needs_locking)) {
     wal_write_mutex_.Unlock();
@@ -2390,9 +2562,11 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
 IOStatus DBImpl::MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
                                            log::Writer* log_writer,
                                            SequenceNumber sequence) {
+  if (!TracksWalSeqnoGaps()) {
+    return IOStatus::OK();
+  }
   const SequenceNumber expected_seq = next_seq_after_last_wal_record_;
-  if (immutable_db_options_.recycle_log_file_num == 0 || seq_per_batch_ ||
-      expected_seq == 0 || expected_seq >= sequence) {
+  if (expected_seq == 0 || expected_seq >= sequence) {
     return IOStatus::OK();
   }
   WriteBatch filler;
@@ -2406,6 +2580,7 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                  log::Writer* log_writer, uint64_t* wal_used,
                                  bool need_wal_sync, bool need_wal_dir_sync,
                                  SequenceNumber sequence, size_t seq_inc,
+                                 uint64_t wal_index,
                                  WalFileNumberSize& wal_file_number_size) {
   IOStatus io_s;
   assert(!two_write_queues_);
@@ -2436,8 +2611,9 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
   WriteOptions write_options;
   write_options.rate_limiter_priority =
       write_group.leader->rate_limiter_priority;
-  io_s = WriteToWAL(*merged_batch, write_options, log_writer, wal_used,
-                    &log_size, wal_file_number_size, sequence, seq_inc);
+  io_s =
+      WriteToWAL(*merged_batch, write_options, log_writer, wal_used, &log_size,
+                 wal_file_number_size, sequence, seq_inc, wal_index);
   if (to_be_cached_state) {
     cached_recoverable_state_ = *to_be_cached_state;
     cached_recoverable_state_empty_ = false;
@@ -2548,7 +2724,17 @@ IOStatus DBImpl::ConcurrentWriteGroupToWAL(
       writer->wal_used = cur_wal_number_;
     }
   }
-  *last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
+  uint64_t wal_index = 0;
+  if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
+    io_s = AllocateSequenceAndWALIndex(seq_inc, /*write_wal=*/true,
+                                       last_sequence, &wal_index);
+    if (!io_s.ok()) {
+      wal_write_mutex_.Unlock();
+      return io_s;
+    }
+  } else {
+    *last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
+  }
   auto sequence = *last_sequence + 1;
   WriteBatchInternal::SetSequence(merged_batch, sequence);
 
@@ -2563,8 +2749,19 @@ IOStatus DBImpl::ConcurrentWriteGroupToWAL(
   WriteOptions write_options;
   write_options.rate_limiter_priority =
       write_group.leader->rate_limiter_priority;
-  io_s = WriteToWAL(*merged_batch, write_options, log_writer, wal_used,
-                    &log_size, wal_file_number_size, sequence, seq_inc);
+  io_s =
+      WriteToWAL(*merged_batch, write_options, log_writer, wal_used, &log_size,
+                 wal_file_number_size, sequence, seq_inc, wal_index);
+  if (!io_s.ok()) {
+    // Reached by unordered_write writes with WAL indexing (Open() rejects
+    // two_write_queues alongside it). Covered rather than asserted, so no
+    // combination can reintroduce an uncovered hole. Still under
+    // wal_write_mutex_, which is where WAL appends on this path belong.
+    const IOStatus cover_io_s =
+        CoverBurnedWALIndex(write_options, log_writer, wal_index,
+                            /*wal_mutex_held=*/true);
+    cover_io_s.PermitUncheckedError();
+  }
   if (to_be_cached_state) {
     cached_recoverable_state_ = *to_be_cached_state;
     cached_recoverable_state_empty_ = false;

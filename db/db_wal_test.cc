@@ -9,18 +9,26 @@
 
 #include <algorithm>
 #include <future>
+#include <map>
+#include <mutex>
+#include <numeric>
 
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
 #include "db/log_reader.h"
+#include "db/log_writer.h"
 #include "file/sequence_file_reader.h"
 #include "options/options_helper.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/ldb_cmd.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
+#include "util/crc32c.h"
 #include "util/defer.h"
 #include "util/udt_util.h"
 #include "utilities/fault_injection_env.h"
@@ -3990,6 +3998,4022 @@ TEST_F(DBWALTest, WALWriteErrorNoRecovery) {
   ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
   fault_fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
   Destroy(options);
+}
+
+TEST_F(DBWALTest, PartitionWALUsageOpenValidation) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+
+  for (PartitionWALUsage usage :
+       {PartitionWALUsage::kNone,
+        PartitionWALUsage::kPartitionByColumnFamily}) {
+    options.partition_wal_usage = usage;
+    ASSERT_OK(TryReopen(options));
+  }
+}
+
+// DB-level coverage for `DBOptions::partition_wal_usage`: what DBImpl actually
+// writes to the WAL and that those WALs replay through real recovery.
+class DBWALIndexTest : public DBWALTestBase {
+ public:
+  DBWALIndexTest() : DBWALTestBase("/db_wal_index_test") {}
+
+ protected:
+  struct WALRecordMetadata {
+    SequenceNumber sequence;
+    uint64_t wal_index;
+  };
+
+  static constexpr int kNumKeys = 16;
+
+  Options WALIndexOptions(PartitionWALUsage usage) {
+    Options options = CurrentOptions();
+    options.partition_wal_usage = usage;
+    // Keep the written WAL on disk across Close()/Reopen() so it can be both
+    // inspected and replayed.
+    options.avoid_flush_during_shutdown = true;
+    options.avoid_flush_during_recovery = true;
+    return options;
+  }
+
+  void WriteKeys() {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+    }
+  }
+
+  // Writes through a protected WriteBatch so that a corrupted log entry is
+  // caught by WriteBatch::VerifyChecksum inside WriteToWAL -- a failure that
+  // happens before any append and so leaves the WAL writer usable.
+  Status WriteProtectedBatch(const std::string& key, const std::string& value) {
+    WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                     /*protection_bytes_per_key=*/8, /*default_cf_ts_sz=*/0);
+    Status s = batch.Put(key, value);
+    if (!s.ok()) {
+      return s;
+    }
+    return db_->Write(WriteOptions(), &batch);
+  }
+
+  void VerifyKeys() {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_EQ("value" + std::to_string(i), Get(Key(i)));
+    }
+  }
+
+  uint64_t LatestWALNumber() {
+    const std::vector<uint64_t> wal_numbers = ListWalNumbers();
+    EXPECT_FALSE(wal_numbers.empty());
+    return wal_numbers.empty() ? 0 : wal_numbers.back();
+  }
+
+  std::string WALPath(uint64_t wal_number) {
+    return LogFileName(dbname_, wal_number);
+  }
+
+  struct PhysicalRecord {
+    uint8_t type;
+    size_t header_offset;
+    size_t header_size;
+    size_t payload_size;
+
+    size_t payload_offset() const { return header_offset + header_size; }
+  };
+
+  static std::vector<PhysicalRecord> ScanPhysicalRecords(
+      const std::string& contents) {
+    std::vector<PhysicalRecord> records;
+    size_t offset = 0;
+    while (offset + log::kHeaderSize <= contents.size()) {
+      const size_t block_remaining =
+          log::kBlockSize - (offset % log::kBlockSize);
+      if (block_remaining < static_cast<size_t>(log::kHeaderSize)) {
+        offset += block_remaining;
+        continue;
+      }
+      const uint8_t type = static_cast<uint8_t>(contents[offset + 6]);
+      if (type == log::kZeroType) {
+        break;
+      }
+      const size_t payload_size =
+          static_cast<uint8_t>(contents[offset + 4]) |
+          (static_cast<size_t>(static_cast<uint8_t>(contents[offset + 5]))
+           << 8);
+      const size_t header_size = log::IsRecyclableRecordType(type)
+                                     ? log::kRecyclableHeaderSize
+                                     : log::kHeaderSize;
+      records.push_back({type, offset, header_size, payload_size});
+      offset += header_size + payload_size;
+    }
+    return records;
+  }
+
+  std::string ReadWALContents(const std::string& wal_path) {
+    std::string contents;
+    EXPECT_OK(ReadFileToString(env_, wal_path, &contents));
+    return contents;
+  }
+
+  void WriteWALContents(const std::string& wal_path,
+                        const std::string& contents) {
+    std::unique_ptr<WritableFile> file;
+    ASSERT_OK(env_->NewWritableFile(wal_path, &file, EnvOptions()));
+    ASSERT_OK(file->Append(contents));
+    ASSERT_OK(file->Close());
+  }
+
+  static void FixRecordChecksum(const PhysicalRecord& record,
+                                std::string* contents) {
+    const uint32_t crc =
+        crc32c::Value(&(*contents)[record.header_offset + 6],
+                      record.header_size - 6 + record.payload_size);
+    EncodeFixed32(&(*contents)[record.header_offset], crc32c::Mask(crc));
+  }
+
+  std::optional<PhysicalRecord> FindLastDataRecord(
+      const std::string& contents) {
+    std::optional<PhysicalRecord> found;
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      if (log::IsWALIndexRecordType(record.type)) {
+        found = record;
+      }
+    }
+    return found;
+  }
+
+  void CorruptLastDataRecordPayload(const std::string& wal_path) {
+    std::string contents = ReadWALContents(wal_path);
+    const std::optional<PhysicalRecord> last = FindLastDataRecord(contents);
+    ASSERT_TRUE(last.has_value());
+    ASSERT_GT(last->payload_size, 2U);
+    contents[last->payload_offset() + 2] ^= 0xff;
+    WriteWALContents(wal_path, contents);
+  }
+
+  void TruncateLastDataRecord(const std::string& wal_path) {
+    std::string contents = ReadWALContents(wal_path);
+    const std::optional<PhysicalRecord> last = FindLastDataRecord(contents);
+    ASSERT_TRUE(last.has_value());
+    ASSERT_GT(last->payload_size, 0U);
+    contents.resize(last->payload_offset() + last->payload_size - 1);
+    WriteWALContents(wal_path, contents);
+  }
+
+  void ShiftWALSequencesBackOne(const std::string& wal_path) {
+    std::string contents = ReadWALContents(wal_path);
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      if (!log::IsWALIndexRecordType(record.type)) {
+        continue;
+      }
+      ASSERT_GE(record.payload_size,
+                static_cast<size_t>(log::kWALIndexSize + sizeof(uint64_t)));
+      char* sequence = &contents[record.payload_offset() + log::kWALIndexSize];
+      const uint64_t original = DecodeFixed64(sequence);
+      ASSERT_GT(original, 0U);
+      EncodeFixed64(sequence, original - 1);
+      FixRecordChecksum(record, &contents);
+    }
+    WriteWALContents(wal_path, contents);
+  }
+
+  void OverwriteLastDataRecordWALIndex(const std::string& wal_path,
+                                       uint64_t wal_index) {
+    std::string contents = ReadWALContents(wal_path);
+    const std::optional<PhysicalRecord> last = FindLastDataRecord(contents);
+    ASSERT_TRUE(last.has_value());
+    ASSERT_GE(last->payload_size, static_cast<size_t>(log::kWALIndexSize));
+    EncodeFixed64(&contents[last->payload_offset()], wal_index);
+    FixRecordChecksum(*last, &contents);
+    WriteWALContents(wal_path, contents);
+  }
+
+  static std::optional<PhysicalRecord> FindDataRecordByOrdinal(
+      const std::string& contents, size_t ordinal) {
+    size_t seen = 0;
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      if (!log::IsWALIndexRecordType(record.type)) {
+        continue;
+      }
+      if (seen == ordinal) {
+        return record;
+      }
+      ++seen;
+    }
+    return std::nullopt;
+  }
+
+  // Rewrites the wal_index prefix of the `ordinal`-th data record (0-based),
+  // fixing its checksum so the record stays readable at its new position.
+  void OverwriteDataRecordWALIndexAt(const std::string& wal_path,
+                                     size_t ordinal, uint64_t wal_index) {
+    std::string contents = ReadWALContents(wal_path);
+    const std::optional<PhysicalRecord> record =
+        FindDataRecordByOrdinal(contents, ordinal);
+    ASSERT_TRUE(record.has_value());
+    ASSERT_GE(record->payload_size, static_cast<size_t>(log::kWALIndexSize));
+    EncodeFixed64(&contents[record->payload_offset()], wal_index);
+    FixRecordChecksum(*record, &contents);
+    WriteWALContents(wal_path, contents);
+  }
+
+  // Rewrites the type byte of the `ordinal`-th data record (0-based) to
+  // an unknown type with a fixed checksum. Unlike a checksum failure (which
+  // drops the rest of the block), the reader reports this record and reads
+  // on, so the loss is bounded on both sides.
+  void CorruptDataRecordTypeAt(const std::string& wal_path, size_t ordinal) {
+    std::string contents = ReadWALContents(wal_path);
+    const std::optional<PhysicalRecord> record =
+        FindDataRecordByOrdinal(contents, ordinal);
+    ASSERT_TRUE(record.has_value());
+    contents[record->header_offset + 6] = static_cast<char>(50);
+    FixRecordChecksum(*record, &contents);
+    WriteWALContents(wal_path, contents);
+  }
+
+  // Flips a payload byte of the `ordinal`-th data record (0-based) without
+  // fixing its checksum, so the reader reports it and skips to the next
+  // record.
+  void CorruptDataRecordPayloadAt(const std::string& wal_path, size_t ordinal) {
+    std::string contents = ReadWALContents(wal_path);
+    const std::optional<PhysicalRecord> record =
+        FindDataRecordByOrdinal(contents, ordinal);
+    ASSERT_TRUE(record.has_value());
+    ASSERT_GT(record->payload_size, 2U);
+    contents[record->payload_offset() + 2] ^= 0xff;
+    WriteWALContents(wal_path, contents);
+  }
+
+  // Adds `delta` to the wal_index prefix of every data record, fixing
+  // checksums. Sequences stay put, so the merge witness still sees them in
+  // order while the file starts wherever the test wants.
+  void ShiftWALIndices(const std::string& wal_path, uint64_t delta) {
+    std::string contents = ReadWALContents(wal_path);
+    size_t shifted = 0;
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      if (!log::IsWALIndexRecordType(record.type)) {
+        continue;
+      }
+      ASSERT_GE(record.payload_size, static_cast<size_t>(log::kWALIndexSize));
+      char* prefix = &contents[record.payload_offset()];
+      EncodeFixed64(prefix, DecodeFixed64(prefix) + delta);
+      FixRecordChecksum(record, &contents);
+      ++shifted;
+    }
+    ASSERT_GT(shifted, 0U);
+    WriteWALContents(wal_path, contents);
+  }
+
+  // Walks the physical block layout of `wal_path`, calling `visit` with each
+  // record's type byte and payload. Goes below log::Reader on purpose: the
+  // reader consumes WAL-index metadata records without exposing them.
+  template <typename Visitor>
+  void ForEachPhysicalRecord(const std::string& wal_path, Visitor visit) {
+    const std::string contents = ReadWALContents(wal_path);
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      visit(record.type, Slice(contents.data() + record.payload_offset(),
+                               record.payload_size));
+    }
+  }
+
+  // Physical record type bytes in `wal_path`, in file order.
+  std::vector<uint8_t> ReadWALRecordTypes(const std::string& wal_path) {
+    std::vector<uint8_t> types;
+    ForEachPhysicalRecord(wal_path, [&types](uint8_t type, Slice /*payload*/) {
+      types.push_back(type);
+    });
+    return types;
+  }
+
+  // Ranges declared by void records in `wal_path`, in file order. Each is the
+  // closed range of wal_index values that record covers.
+  std::vector<std::pair<uint64_t, uint64_t>> ReadWALVoidRanges(
+      const std::string& wal_path) {
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ForEachPhysicalRecord(wal_path, [&ranges](uint8_t type, Slice payload) {
+      if (type != log::kWALIndexVoidType &&
+          type != log::kRecyclableWALIndexVoidType) {
+        return;
+      }
+      EXPECT_EQ(log::kWALIndexVoidPayloadSize, payload.size());
+      if (payload.size() < log::kWALIndexVoidPayloadSize) {
+        return;
+      }
+      ranges.emplace_back(DecodeFixed64(payload.data()),
+                          DecodeFixed64(payload.data() + log::kWALIndexSize));
+    });
+    return ranges;
+  }
+
+  // Ported from GC23's losing candidate (Muse), for GC24 Q9.
+  // Moves every WAL index supersession record in `wal_path` past the last
+  // physical record, leaving all other bytes in place. Each physical record
+  // carries its own header and checksum, so every record still parses; only
+  // the declarations' position changes, from the head to after the data.
+  // Single-block files only: nothing here crosses a block boundary.
+  void MoveWALSupersessionsLast(const std::string& wal_path) {
+    std::string contents = ReadWALContents(wal_path);
+    ASSERT_LT(contents.size(), log::kBlockSize);
+    std::string kept;
+    std::string moved;
+    size_t pos = 0;
+    size_t supersessions = 0;
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      const size_t begin = record.header_offset;
+      const size_t end = record.payload_offset() + record.payload_size;
+      if (record.type == log::kWALIndexSupersessionType ||
+          record.type == log::kRecyclableWALIndexSupersessionType) {
+        moved += contents.substr(begin, end - begin);
+        ++supersessions;
+      } else {
+        kept += contents.substr(begin, end - begin);
+      }
+      pos = end;
+    }
+    ASSERT_GT(supersessions, 0U);
+    ASSERT_EQ(contents.size(), pos);
+    WriteWALContents(wal_path, kept + moved);
+  }
+
+  std::vector<std::pair<uint64_t, uint64_t>> ReadWALSupersessions(
+      const std::string& wal_path) {
+    std::vector<std::pair<uint64_t, uint64_t>> supersessions;
+    ForEachPhysicalRecord(
+        wal_path, [&supersessions](uint8_t type, Slice payload) {
+          if (type != log::kWALIndexSupersessionType &&
+              type != log::kRecyclableWALIndexSupersessionType) {
+            return;
+          }
+          EXPECT_EQ(log::kWALIndexSupersessionPayloadSize, payload.size());
+          if (payload.size() != log::kWALIndexSupersessionPayloadSize) {
+            return;
+          }
+          supersessions.emplace_back(
+              DecodeFixed64(payload.data()),
+              DecodeFixed64(payload.data() + log::kWALIndexSize));
+        });
+    return supersessions;
+  }
+
+  // wal_index of every logical record in `wal_path`, in replay order. Zero for
+  // a record that was written without an index.
+  // A reader over `wal_path` that reads as `wal_number`, so recyclable
+  // records and supersession records resolve against the right file.
+  std::unique_ptr<log::Reader> OpenWALReader(const std::string& wal_path,
+                                             uint64_t wal_number) {
+    std::unique_ptr<FSSequentialFile> file;
+    EXPECT_OK(env_->GetFileSystem()->NewSequentialFile(wal_path, FileOptions(),
+                                                       &file, /*dbg=*/nullptr));
+    std::unique_ptr<SequentialFileReader> file_reader(
+        new SequentialFileReader(std::move(file), wal_path));
+    return std::make_unique<log::Reader>(
+        /*info_log=*/nullptr, std::move(file_reader), /*reporter=*/nullptr,
+        /*checksum=*/true, wal_number);
+  }
+
+  std::vector<uint64_t> ReadWALIndices(const std::string& wal_path,
+                                       uint64_t wal_number) {
+    std::unique_ptr<log::Reader> reader = OpenWALReader(wal_path, wal_number);
+    std::vector<uint64_t> wal_indices;
+    std::string scratch;
+    Slice record;
+    while (reader->ReadRecord(&record, &scratch)) {
+      wal_indices.push_back(reader->GetLastReadWALIndex());
+    }
+    return wal_indices;
+  }
+
+  std::vector<WALRecordMetadata> ReadWALRecordMetadata(
+      const std::string& wal_path, uint64_t wal_number) {
+    std::unique_ptr<log::Reader> reader = OpenWALReader(wal_path, wal_number);
+    std::vector<WALRecordMetadata> metadata;
+    std::string scratch;
+    Slice record;
+    while (reader->ReadRecord(&record, &scratch)) {
+      WriteBatch batch;
+      const Status status = WriteBatchInternal::SetContents(&batch, record);
+      EXPECT_OK(status);
+      if (!status.ok()) {
+        continue;
+      }
+      metadata.push_back({WriteBatchInternal::Sequence(&batch),
+                          reader->GetLastReadWALIndex()});
+    }
+    return metadata;
+  }
+
+  void WriteKeyRange(int start, int count) {
+    for (int i = 0; i < count; ++i) {
+      ASSERT_OK(Put(Key(start + i), "value" + std::to_string(start + i)));
+    }
+  }
+
+  // Two WALs where the first is damaged at its tail. Point-in-time recovery
+  // stops inside the first and never reaches the second, so both files end up
+  // with an obsolete suffix while the second one stays intact on disk.
+  void SetupPointInTimeSkippedSecondWAL(const Options& options,
+                                        uint64_t* first_wal,
+                                        uint64_t* second_wal) {
+    assert(first_wal != nullptr);
+    assert(second_wal != nullptr);
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 6);
+    *first_wal = LatestWALNumber();
+    Close();
+    Reopen(options);
+    WriteKeyRange(6, 4);
+    *second_wal = LatestWALNumber();
+    ASSERT_NE(*first_wal, *second_wal);
+    Close();
+    CorruptLastDataRecordPayload(WALPath(*first_wal));
+  }
+
+  // Three WALs: keys 0-3 at indices 1-4, key 4 alone at index 5, then keys
+  // 10 and 11 at 6 and 7. Returns the WAL holding key 4.
+  uint64_t SetupLoneRecordBetweenWALs(const Options& options) {
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    Close();
+    Reopen(options);
+    WriteKeyRange(4, 1);
+    const uint64_t lone_wal = LatestWALNumber();
+    Close();
+    Reopen(options);
+    WriteKeyRange(10, 2);
+    EXPECT_NE(lone_wal, LatestWALNumber());
+    Close();
+    return lone_wal;
+  }
+
+  // Opens a byte copy of the DB directory with partition_wal_usage=kNone, so a
+  // test can hold merged recovery to the sequential path's outcome on the same
+  // files. The copy is destroyed before returning.
+  Status OpenSequentialCopy(Options options,
+                            const std::vector<std::string>& cfs = {}) {
+    const std::string copy_dir = dbname_ + "_sequential_copy";
+    DestroyDB(copy_dir, options).PermitUncheckedError();
+    EXPECT_OK(env_->CreateDirIfMissing(copy_dir));
+    std::vector<std::string> children;
+    EXPECT_OK(env_->GetChildren(dbname_, &children));
+    for (const std::string& child : children) {
+      std::string contents;
+      if (ReadFileToString(env_, dbname_ + "/" + child, &contents).ok()) {
+        EXPECT_OK(WriteStringToFile(env_, contents, copy_dir + "/" + child));
+      }
+    }
+    options.partition_wal_usage = PartitionWALUsage::kNone;
+    options.create_if_missing = false;
+    std::vector<ColumnFamilyDescriptor> descriptors = {
+        {kDefaultColumnFamilyName, options}};
+    for (const std::string& cf : cfs) {
+      descriptors.emplace_back(cf, options);
+    }
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<DB> db;
+    const Status status =
+        DB::Open(options, copy_dir, descriptors, &handles, &db);
+    for (ColumnFamilyHandle* handle : handles) {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(handle));
+    }
+    db.reset();
+    EXPECT_OK(DestroyDB(copy_dir, options));
+    return status;
+  }
+
+  // Approximates a crash under WAL recycling: a recycled WAL keeps the bytes
+  // of its previous use past what its new incarnation wrote.
+  static void KeepRecycledWALTails(bool keep) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    if (keep) {
+      SyncPoint::GetInstance()->SetCallBack(
+          "PosixWritableFile::Close",
+          [](void* arg) { *static_cast<size_t*>(arg) = 0; });
+      SyncPoint::GetInstance()->EnableProcessing();
+    }
+  }
+
+  // Log number in a recyclable record's header.
+  static uint32_t RecyclableRecordLogNumber(const std::string& contents,
+                                            const PhysicalRecord& record) {
+    return DecodeFixed32(contents.data() + record.header_offset + 7);
+  }
+};
+
+// Stops recovery after a configured number of records for WAL-index cut tests.
+class StopReplayAfterRecordsWalFilter : public WalFilter {
+ public:
+  explicit StopReplayAfterRecordsWalFilter(int stop_after)
+      : stop_after_(stop_after) {}
+
+  static const char* kClassName() { return "StopReplayAfterRecordsWalFilter"; }
+  const char* Name() const override { return kClassName(); }
+
+  WalProcessingOption LogRecordFound(unsigned long long /*log_number*/,
+                                     const std::string& /*log_file_name*/,
+                                     const WriteBatch& /*batch*/,
+                                     WriteBatch* /*new_batch*/,
+                                     bool* /*batch_changed*/) override {
+    return records_found_++ < stop_after_
+               ? WalProcessingOption::kContinueProcessing
+               : WalProcessingOption::kStopReplay;
+  }
+
+ private:
+  const int stop_after_;
+  int records_found_ = 0;
+};
+
+// Drops every record of one WAL and stops replay at the first record of a
+// later WAL. The records are ignored, or with `report_corrupted` reported
+// corrupted, which arms a point-in-time stop instead.
+class IgnoreWALWalFilter : public WalFilter {
+ public:
+  IgnoreWALWalFilter(uint64_t dropped_wal, bool report_corrupted)
+      : dropped_wal_(dropped_wal), report_corrupted_(report_corrupted) {}
+
+  const char* Name() const override { return "IgnoreWALWalFilter"; }
+
+  WalProcessingOption LogRecordFound(unsigned long long log_number,
+                                     const std::string& /*log_file_name*/,
+                                     const WriteBatch& /*batch*/,
+                                     WriteBatch* /*new_batch*/,
+                                     bool* /*batch_changed*/) override {
+    if (log_number < dropped_wal_) {
+      return WalProcessingOption::kContinueProcessing;
+    }
+    if (log_number > dropped_wal_) {
+      return report_corrupted_ ? WalProcessingOption::kContinueProcessing
+                               : WalProcessingOption::kStopReplay;
+    }
+    return report_corrupted_ ? WalProcessingOption::kCorruptedRecord
+                             : WalProcessingOption::kIgnoreCurrentRecord;
+  }
+
+ private:
+  const uint64_t dropped_wal_;
+  const bool report_corrupted_;
+};
+
+// Makes one WAL unreadable while leaving directory enumeration unchanged.
+class FailWALOpenFileSystem : public FileSystemWrapper {
+ public:
+  FailWALOpenFileSystem(const std::shared_ptr<FileSystem>& base,
+                        std::string blocked_path)
+      : FileSystemWrapper(base), blocked_path_(std::move(blocked_path)) {}
+
+  static const char* kClassName() { return "FailWALOpenFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewSequentialFile(const std::string& fname,
+                             const FileOptions& file_opts,
+                             std::unique_ptr<FSSequentialFile>* result,
+                             IODebugContext* dbg) override {
+    if (fname == blocked_path_) {
+      return IOStatus::IOError("injected WAL open failure", fname);
+    }
+    return FileSystemWrapper::NewSequentialFile(fname, file_opts, result, dbg);
+  }
+
+ private:
+  const std::string blocked_path_;
+};
+
+// Counts recovery opens of one WAL without changing the underlying I/O.
+class CountingWALOpenFileSystem : public FileSystemWrapper {
+ public:
+  CountingWALOpenFileSystem(const std::shared_ptr<FileSystem>& base,
+                            std::string counted_path)
+      : FileSystemWrapper(base), counted_path_(std::move(counted_path)) {}
+
+  static const char* kClassName() { return "CountingWALOpenFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewSequentialFile(const std::string& fname,
+                             const FileOptions& file_opts,
+                             std::unique_ptr<FSSequentialFile>* result,
+                             IODebugContext* dbg) override {
+    if (fname == counted_path_) {
+      ++open_count_;
+    }
+    return FileSystemWrapper::NewSequentialFile(fname, file_opts, result, dbg);
+  }
+
+  int open_count() const { return open_count_; }
+
+ private:
+  const std::string counted_path_;
+  int open_count_ = 0;
+};
+
+// Captures every recovery log line with the level it was emitted at, so a
+// test can assert both that a message appeared at the intended level and that
+// it did not also appear at a different one. Recording the level alongside
+// the text is what lets one helper serve the routing assertions as well as
+// the operator-facing warnings.
+class RecordingLogger : public Logger {
+ public:
+  using Logger::Logv;
+  void Logv(InfoLogLevel log_level, const char* format, va_list ap) override {
+    char buf[4096];
+    vsnprintf(buf, sizeof(buf), format, ap);
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.push_back({log_level, buf});
+  }
+
+  int count(InfoLogLevel level, const std::string& substr) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<int>(
+        std::count_if(entries_.begin(), entries_.end(), [&](const Entry& e) {
+          return e.level == level &&
+                 e.message.find(substr) != std::string::npos;
+        }));
+  }
+
+  bool saw(InfoLogLevel level, const std::string& substr) const {
+    return count(level, substr) > 0;
+  }
+
+ private:
+  struct Entry {
+    InfoLogLevel level;
+    std::string message;
+  };
+
+  mutable std::mutex mutex_;
+  std::vector<Entry> entries_;
+};
+
+TEST_F(DBWALIndexTest, TwoWriteQueuesIsRejected) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.two_write_queues = true;
+  const Status s = TryReopen(options);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+}
+
+TEST_F(DBWALIndexTest, SequenceAndWALIndexAllocationIsAtomic) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  constexpr int kThreads = 8;
+  constexpr int kAllocationsPerThread = 100;
+  constexpr size_t kTotalAllocations = kThreads * kAllocationsPerThread;
+  const SequenceNumber first_sequence = db_->GetLatestSequenceNumber() + 1;
+  std::vector<std::vector<WALRecordMetadata>> per_thread(kThreads);
+  std::vector<port::Thread> threads;
+  threads.reserve(kThreads);
+  for (int thread_index = 0; thread_index < kThreads; ++thread_index) {
+    per_thread[thread_index].reserve(kAllocationsPerThread);
+    threads.emplace_back([&, thread_index]() {
+      for (int allocation_index = 0; allocation_index < kAllocationsPerThread;
+           ++allocation_index) {
+        SequenceNumber last_sequence_before = 0;
+        uint64_t wal_index = 0;
+        const IOStatus status = dbfull()->TEST_AllocateSequenceAndWALIndex(
+            /*sequence_count=*/1, /*write_wal=*/true, &last_sequence_before,
+            &wal_index);
+        EXPECT_OK(status);
+        if (!status.ok()) {
+          return;
+        }
+        per_thread[thread_index].push_back(
+            {last_sequence_before + 1, wal_index});
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  std::vector<WALRecordMetadata> allocations;
+  allocations.reserve(kTotalAllocations);
+  for (const auto& thread_allocations : per_thread) {
+    ASSERT_EQ(static_cast<size_t>(kAllocationsPerThread),
+              thread_allocations.size());
+    allocations.insert(allocations.end(), thread_allocations.begin(),
+                       thread_allocations.end());
+  }
+  std::sort(allocations.begin(), allocations.end(),
+            [](const WALRecordMetadata& lhs, const WALRecordMetadata& rhs) {
+              return lhs.sequence < rhs.sequence;
+            });
+  ASSERT_EQ(kTotalAllocations, allocations.size());
+  for (size_t index = 0; index < allocations.size(); ++index) {
+    EXPECT_EQ(first_sequence + index, allocations[index].sequence);
+    EXPECT_EQ(log::kWALIndexStartNumber + index, allocations[index].wal_index);
+  }
+}
+
+TEST_F(DBWALIndexTest, DisableWALDoesNotConsumeWALIndex) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("key1", "value1"));
+  const SequenceNumber first_sequence = db_->GetLatestSequenceNumber();
+
+  WriteOptions disable_wal;
+  disable_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(disable_wal, "key2", "value2"));
+  const SequenceNumber sequence_after_no_wal = db_->GetLatestSequenceNumber();
+  ASSERT_GT(sequence_after_no_wal, first_sequence);
+
+  ASSERT_OK(Put("key3", "value3"));
+  const SequenceNumber third_sequence = db_->GetLatestSequenceNumber();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  const std::vector<WALRecordMetadata> metadata =
+      ReadWALRecordMetadata(wal_path, wal_number);
+  ASSERT_EQ(2U, metadata.size());
+  EXPECT_EQ(first_sequence, metadata[0].sequence);
+  EXPECT_EQ(log::kWALIndexStartNumber, metadata[0].wal_index);
+  EXPECT_EQ(third_sequence, metadata[1].sequence);
+  EXPECT_EQ(log::kWALIndexStartNumber + 1, metadata[1].wal_index);
+}
+
+TEST_F(DBWALIndexTest, IngestExternalFileDoesNotConsumeWALIndex) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  const std::string external_file = dbname_ + "/external.sst";
+  SstFileWriter sst_file_writer(EnvOptions(), options);
+  ASSERT_OK(sst_file_writer.Open(external_file));
+  ASSERT_OK(sst_file_writer.Put("key2", "value2"));
+  ExternalSstFileInfo file_info;
+  ASSERT_OK(sst_file_writer.Finish(&file_info));
+
+  ASSERT_OK(Put("key1", "value1"));
+  const SequenceNumber first_sequence = db_->GetLatestSequenceNumber();
+  {
+    ManagedSnapshot snapshot(db_.get());
+    ASSERT_OK(
+        db_->IngestExternalFile({external_file}, IngestExternalFileOptions()));
+  }
+  const SequenceNumber sequence_after_ingest = db_->GetLatestSequenceNumber();
+  ASSERT_GT(sequence_after_ingest, first_sequence);
+
+  ASSERT_OK(Put("key3", "value3"));
+  const SequenceNumber third_sequence = db_->GetLatestSequenceNumber();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  const std::vector<WALRecordMetadata> metadata =
+      ReadWALRecordMetadata(wal_path, wal_number);
+  ASSERT_EQ(2U, metadata.size());
+  EXPECT_EQ(first_sequence, metadata[0].sequence);
+  EXPECT_EQ(log::kWALIndexStartNumber, metadata[0].wal_index);
+  EXPECT_EQ(third_sequence, metadata[1].sequence);
+  EXPECT_EQ(log::kWALIndexStartNumber + 1, metadata[1].wal_index);
+}
+
+TEST_F(DBWALIndexTest, RecycledIndexedWALWritesNoSeqnoGapFiller) {
+  // A gap filler would need a wal_index below the next batch's, so indexed
+  // WALs get none: unlogged writes stay rejected with recycling, and a WAL
+  // that starts past a sequence gap left by ingestion starts without one.
+  // kNone, alongside, writes the filler.
+  for (PartitionWALUsage usage :
+       {PartitionWALUsage::kNone,
+        PartitionWALUsage::kPartitionByColumnFamily}) {
+    const bool indexed = log::WALIndexEnabled(usage);
+    SCOPED_TRACE("indexed=" + std::to_string(indexed));
+    Options options = WALIndexOptions(usage);
+    options.recycle_log_file_num = 3;
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    DestroyAndReopen(options);
+
+    std::atomic<int> gap_fillers{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::MaybeAddWalSeqnoGapFiller:Add",
+        [&](void* /*arg*/) { gap_fillers.fetch_add(1); });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    WriteOptions unlogged;
+    unlogged.disableWAL = true;
+    const Status unlogged_s = Put("unlogged", "v", unlogged);
+    if (indexed) {
+      ASSERT_TRUE(unlogged_s.IsInvalidArgument()) << unlogged_s.ToString();
+    } else {
+      ASSERT_OK(unlogged_s);
+    }
+
+    const std::string external_file =
+        dbname_ + "/external" + std::to_string(indexed) + ".sst";
+    SstFileWriter sst_file_writer(EnvOptions(), options);
+    ASSERT_OK(sst_file_writer.Open(external_file));
+    ASSERT_OK(sst_file_writer.Put("key2", "value2"));
+    ExternalSstFileInfo file_info;
+    ASSERT_OK(sst_file_writer.Finish(&file_info));
+
+    ASSERT_OK(Put("key1", "value1"));
+    const SequenceNumber before_ingest = db_->GetLatestSequenceNumber();
+    {
+      // Assigns the ingested file a sequence number of its own
+      ManagedSnapshot snapshot(db_.get());
+      ASSERT_OK(db_->IngestExternalFile({external_file},
+                                        IngestExternalFileOptions()));
+    }
+    ASSERT_GT(db_->GetLatestSequenceNumber(), before_ingest);
+    ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    ASSERT_OK(Put("key3", "value3"));
+    ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+    if (indexed) {
+      EXPECT_EQ(0, gap_fillers.load());
+    } else {
+      EXPECT_GT(gap_fillers.load(), 0);
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    Reopen(options);
+    EXPECT_EQ("value1", Get("key1"));
+    EXPECT_EQ("value2", Get("key2"));
+    EXPECT_EQ("value3", Get("key3"));
+  }
+}
+
+TEST_F(DBWALIndexTest, IndexedWALReplaysThroughRecovery) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  Reopen(options);
+
+  VerifyKeys();
+  // A second recovery replays the same indexed WAL again.
+  Reopen(options);
+  VerifyKeys();
+
+  Destroy(options);
+}
+
+// A read-only opener replays an indexed WAL, whatever its own usage.
+TEST_F(DBWALIndexTest, ReadOnlyOpenReadsIndexedWAL) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeys();
+  Close();
+  ASSERT_GT(test::CountIndexedWALFiles(env_, dbname_), 0);
+  for (const PartitionWALUsage usage :
+       {PartitionWALUsage::kPartitionByColumnFamily,
+        PartitionWALUsage::kNone}) {
+    SCOPED_TRACE(static_cast<int>(usage));
+    Options read_only = options;
+    read_only.partition_wal_usage = usage;
+    ASSERT_OK(ReadOnlyReopen(read_only));
+    VerifyKeys();
+    Close();
+  }
+  Destroy(options);
+}
+
+// Records each batch's sequence number as recovery hands it to the filter.
+class RecordSequencesWalFilter : public WalFilter {
+ public:
+  const char* Name() const override { return "RecordSequencesWalFilter"; }
+
+  WalProcessingOption LogRecordFound(unsigned long long /*log_number*/,
+                                     const std::string& /*log_file_name*/,
+                                     const WriteBatch& batch,
+                                     WriteBatch* /*new_batch*/,
+                                     bool* /*batch_changed*/) override {
+    sequences_.push_back(WriteBatchInternal::Sequence(&batch));
+    return WalProcessingOption::kContinueProcessing;
+  }
+
+  const std::vector<SequenceNumber>& sequences() const { return sequences_; }
+
+ private:
+  std::vector<SequenceNumber> sequences_;
+};
+
+// WalFilter sees every record of two indexed WALs exactly once, in sequence
+// order.
+TEST_F(DBWALIndexTest, WalFilterSeesEveryIndexedRecordOnce) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeys();
+  Reopen(options);
+  for (int i = 0; i < kNumKeys; ++i) {
+    ASSERT_OK(Put("more" + std::to_string(i), "value"));
+  }
+  Close();
+  ASSERT_GE(test::CountIndexedWALFiles(env_, dbname_), 2);
+
+  RecordSequencesWalFilter filter;
+  options.wal_filter = &filter;
+  Reopen(options);
+  std::vector<SequenceNumber> expected(2 * kNumKeys);
+  std::iota(expected.begin(), expected.end(), SequenceNumber{1});
+  EXPECT_EQ(expected, filter.sequences());
+  VerifyKeys();
+  Close();
+  options.wal_filter = nullptr;
+  Destroy(options);
+}
+
+// The index counter restarts at kWALIndexStartNumber on every open, so WALs
+// left live by different processes reuse the same values. Nothing consumes the
+// index yet, so this is a documented limitation rather than a bug -- pinned
+// here because plain writes after a reopen reach it, and a future fix should
+// have to change this test deliberately.
+// An append that fails after the index was allocated leaves the index burned.
+// It must be declared with a void record, so a later gap check reads it as a
+// deliberate hole rather than as data that was written and lost.
+//
+// The failure is injected by corrupting the log entry, which fails
+// VerifyChecksum before anything is appended. That matters: it is a real
+// non-poisoning failure, so the writer is still usable and the cover can be
+// written. See UncoveredWALIndexFailsSubsequentWrites for the IO-error case.
+TEST_F(DBWALIndexTest, BurnedWALIndexIsCovered) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+        Slice* const log_entry = static_cast<Slice*>(arg);
+        // Flip a byte past the sequence/count header so the batch fails its
+        // own checksum inside WriteToWAL, before log::Writer::AddRecord.
+        char* const data = const_cast<char*>(log_entry->data());
+        data[log_entry->size() - 1] ^= 0xff;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(WriteProtectedBatch(Key(kNumKeys), "burned"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
+
+  // The burned index is the one after the last record that did land.
+  const uint64_t burned = log::kWALIndexStartNumber + kNumKeys;
+  const std::vector<std::pair<uint64_t, uint64_t>> expected = {
+      {burned, burned}};
+  EXPECT_EQ(expected, ReadWALVoidRanges(wal_path));
+
+  Destroy(options);
+}
+
+// The void record covering a burned index is a WAL append like any other, so
+// with manual_wal_flush it has to hold the WAL write mutex, as WriteToWAL
+// does: an application FlushWAL writes the same buffer under that mutex.
+// Here the batch fails its checksum before anything is appended (a failure
+// that leaves the writer usable), and a FlushWAL starts while the cover is
+// about to write. It must wait until the cover is done. Neuter: drop the
+// mutex from CoverBurnedWALIndex; the FlushWAL finishes first and this fails.
+TEST_F(DBWALIndexTest, BurnedWALIndexCoverHoldsWALMutexWithManualFlush) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.manual_wal_flush = true;
+  DestroyAndReopen(options);
+  WriteKeys();
+  ASSERT_OK(db_->FlushWAL(/*sync=*/false));
+
+  std::atomic<bool> flush_done{false};
+  bool flush_done_during_cover = true;
+  Status flush_status;
+  port::Thread flusher;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+        Slice* const log_entry = static_cast<Slice*>(arg);
+        char* const data = const_cast<char*>(log_entry->data());
+        data[log_entry->size() - 1] ^= 0xff;
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CoverBurnedWALIndex:BeforeVoid", [&](void* /*arg*/) {
+        flusher = port::Thread([&] {
+          flush_status = db_->FlushWAL(/*sync=*/false);
+          flush_done.store(true);
+        });
+        // Long enough for an unblocked FlushWAL to finish; a blocked one
+        // waits for this cover to return.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!flush_done.load() &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        flush_done_during_cover = flush_done.load();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(WriteProtectedBatch(Key(kNumKeys), "burned"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(flusher.joinable());
+  flusher.join();
+
+  EXPECT_FALSE(flush_done_during_cover);
+  EXPECT_OK(flush_status);
+  Close();
+  const uint64_t burned = log::kWALIndexStartNumber + kNumKeys;
+  const std::vector<std::pair<uint64_t, uint64_t>> expected = {
+      {burned, burned}};
+  EXPECT_EQ(expected, ReadWALVoidRanges(WALPath(LatestWALNumber())));
+  Destroy(options);
+}
+
+// The union of what data records carry and what void records cover is exactly
+// the contiguous run the allocator handed out: nothing allocated goes missing.
+TEST_F(DBWALIndexTest, NoWALIndexIsLostWhenAppendFails) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+        Slice* const log_entry = static_cast<Slice*>(arg);
+        char* const data = const_cast<char*>(log_entry->data());
+        data[log_entry->size() - 1] ^= 0xff;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(WriteProtectedBatch(Key(kNumKeys), "burned"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
+
+  std::vector<uint64_t> accounted = ReadWALIndices(wal_path, wal_number);
+  for (const auto& [lo, hi] : ReadWALVoidRanges(wal_path)) {
+    for (uint64_t i = lo; i <= hi; i++) {
+      accounted.push_back(i);
+    }
+  }
+  std::sort(accounted.begin(), accounted.end());
+
+  std::vector<uint64_t> expected;
+  expected.reserve(kNumKeys + 1);
+  for (int i = 0; i <= kNumKeys; i++) {
+    expected.push_back(log::kWALIndexStartNumber + i);
+  }
+  EXPECT_EQ(expected, accounted);
+
+  Destroy(options);
+}
+
+// The other failure shape: a real IO error. It poisons the WritableFileWriter,
+// so the cover cannot be written either and the index stays uncovered. The
+// requirement then is that nothing above the burned index is ever
+// acknowledged, which the poisoned writer enforces -- every later append fails
+// through MaybeHandleSeenFileWriterError.
+TEST_F(DBWALIndexTest, UncoveredWALIndexFailsSubsequentWrites) {
+  // Layer the injector over the fixture's own file system, not the default
+  // one: the assertions below read the WAL back through `env_`, and under
+  // ENCRYPTED_ENV (or MEM_ENV) a WAL written straight to the default file
+  // system is not readable through it.
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_fs_env(NewCompositeEnv(fault_fs));
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.env = fault_fs_env.get();
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+
+  fault_fs->SetThreadLocalErrorContext(
+      FaultInjectionIOType::kWrite, 7 /* seed */, 1 /* one_in */,
+      true /* retryable */, false /* has_data_loss */);
+  fault_fs->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+
+  // The append fails, and so does the cover: same poisoned writer.
+  ASSERT_NOK(Put(Key(kNumKeys), "burned"));
+  // Nothing above the burned index may be acknowledged afterwards.
+  ASSERT_NOK(Put(Key(kNumKeys + 1), "after"));
+
+  fault_fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+  // Still refused with injection off, so the guarantee does not depend on the
+  // fault staying armed: the failed WAL write has already put the DB in
+  // read-only mode, on top of the poisoned writer.
+  ASSERT_NOK(Put(Key(kNumKeys + 2), "later"));
+
+  // No data record above the burned index reached the WAL. The run stops at
+  // the last index that actually landed.
+  const std::vector<uint64_t> indices = ReadWALIndices(wal_path, wal_number);
+  std::vector<uint64_t> expected;
+  expected.reserve(kNumKeys);
+  for (int i = 0; i < kNumKeys; i++) {
+    expected.push_back(log::kWALIndexStartNumber + i);
+  }
+  EXPECT_EQ(expected, indices);
+
+  Close();
+  Destroy(options);
+}
+
+// Indexing off means no void records, the same way it means no marker and no
+// indexed data types: the WAL stays byte-for-byte vanilla.
+TEST_F(DBWALIndexTest, DefaultUsageWritesNoVoidRecords) {
+  Options options = WALIndexOptions(PartitionWALUsage::kNone);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+        Slice* const log_entry = static_cast<Slice*>(arg);
+        char* const data = const_cast<char*>(log_entry->data());
+        data[log_entry->size() - 1] ^= 0xff;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(WriteProtectedBatch(Key(kNumKeys), "burned"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
+
+  for (const uint8_t type : ReadWALRecordTypes(wal_path)) {
+    EXPECT_NE(log::kWALIndexVoidType, type);
+    EXPECT_NE(log::kRecyclableWALIndexVoidType, type);
+  }
+  EXPECT_TRUE(ReadWALVoidRanges(wal_path).empty());
+
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, RecoveryModesContinueWALIndexAcrossLiveWALs) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+
+    WriteKeys();
+    const uint64_t first_wal = LatestWALNumber();
+    Reopen(options);
+    WriteKeys();
+    const uint64_t second_wal = LatestWALNumber();
+    ASSERT_NE(first_wal, second_wal);
+    Close();
+
+    std::vector<uint64_t> first_expected;
+    std::vector<uint64_t> second_expected;
+    for (int i = 0; i < kNumKeys; ++i) {
+      first_expected.push_back(log::kWALIndexStartNumber + i);
+      second_expected.push_back(log::kWALIndexStartNumber + kNumKeys + i);
+    }
+    EXPECT_EQ(first_expected, ReadWALIndices(WALPath(first_wal), first_wal));
+    EXPECT_EQ(second_expected, ReadWALIndices(WALPath(second_wal), second_wal));
+    Destroy(options);
+  }
+}
+
+TEST_F(DBWALIndexTest, ToleratedTailSeedsFromLastReplayedRecord) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t old_wal = LatestWALNumber();
+  Close();
+  TruncateLastDataRecord(WALPath(old_wal));
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(6), "value6"));
+  Close();
+
+  const std::vector<uint64_t> expected = {6};
+  EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+  const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+      {old_wal, 6}};
+  EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, ReplayedVoidRangeAdvancesRecoverySeed) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+        Slice* const log_entry = static_cast<Slice*>(arg);
+        char* const data = const_cast<char*>(log_entry->data());
+        data[log_entry->size() - 1] ^= 0xff;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(WriteProtectedBatch(Key(4), "burned"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(5), "value5"));
+  Close();
+
+  const std::vector<uint64_t> expected = {6};
+  EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, PointInTimeSeedsAtCutAndSupersedesSkippedWALs) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  uint64_t first_wal = 0;
+  uint64_t second_wal = 0;
+  SetupPointInTimeSkippedSecondWAL(options, &first_wal, &second_wal);
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(10), "value10"));
+  Close();
+
+  const std::vector<uint64_t> expected = {6, 7};
+  EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+  const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+      {first_wal, 6}, {second_wal, 7}};
+  EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+  Destroy(options);
+}
+
+// The markers recovery writes do not just exist, they resolve the reuse they
+// exist for. The skipped WAL keeps its records intact on disk, so the index
+// recovery hands out again is present in two files at once: a reader of the
+// new WAL must call the old copy obsolete and the new one live.
+TEST_F(DBWALIndexTest, RecoveryMarkersResolveReusedIndices) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  uint64_t first_wal = 0;
+  uint64_t second_wal = 0;
+  SetupPointInTimeSkippedSecondWAL(options, &first_wal, &second_wal);
+  const std::vector<uint64_t> skipped_indices =
+      ReadWALIndices(WALPath(second_wal), second_wal);
+  ASSERT_FALSE(skipped_indices.empty());
+  const uint64_t reused = skipped_indices.front();
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(10), "value10"));
+  Close();
+
+  // The collision is real: the same wal_index is readable in both files.
+  const std::vector<uint64_t> new_indices =
+      ReadWALIndices(WALPath(new_wal), new_wal);
+  ASSERT_NE(new_indices.end(),
+            std::find(new_indices.begin(), new_indices.end(), reused));
+
+  std::unique_ptr<log::Reader> reader =
+      OpenWALReader(WALPath(new_wal), new_wal);
+  std::string scratch;
+  Slice record;
+  while (reader->ReadRecord(&record, &scratch)) {
+  }
+  EXPECT_TRUE(reader->IsWALIndexSuperseded(second_wal, reused));
+  EXPECT_FALSE(reader->IsWALIndexSuperseded(new_wal, reused));
+  // The first WAL replayed up to its cut, so only the suffix above it went.
+  EXPECT_TRUE(reader->IsWALIndexSuperseded(first_wal, 6));
+  EXPECT_FALSE(reader->IsWALIndexSuperseded(first_wal, 5));
+
+  Destroy(options);
+}
+
+// The reader swallows a corrupt record under kSkipAnyCorruptedRecords, and
+// that is the contract. A failed file read is not a corrupt record: it leaves
+// the rest of the WAL unseen, so the cut recovery would compute is unknown
+// and the open has to fail rather than seed low.
+TEST_F(DBWALIndexTest, ReadIOErrorFailsRecoveryUnderSkipMode) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  Close();
+
+  bool recovering_wal = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::RecoverLogFiles:BeforeReadWal",
+      [&](void* /*arg*/) { recovering_wal = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "LogReader::ReadMore:AfterReadFile", [&](void* arg) {
+        if (recovering_wal) {
+          ASSERT_NE(nullptr, arg);
+          *static_cast<Status*>(arg) = Status::IOError("injected read error");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status status = TryReopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_TRUE(status.IsIOError()) << status.ToString();
+  Destroy(options);
+}
+
+// The first open with partition_wal_usage on, over WALs written without it,
+// replays them in file order (ProcessLogFile, indexed). A failed read there
+// has to fail the open with the read's own error, as the sequential path
+// does without indexing; it returned a generic "I/O error while recovering
+// indexed WAL" instead, which hides the cause and a fault's retryable or
+// injected marking. Every mode that fails on a read error fails with the
+// injected one, and a later open recovers every write. Neuter: return the
+// generic IOError again; the message check fails.
+TEST_F(DBWALIndexTest, SequentialIndexedReplayReadIOErrorKeepsTheReadError) {
+  DestroyAndReopen(WALIndexOptions(PartitionWALUsage::kNone));
+  WriteKeyRange(0, 4);
+  Close();
+
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  for (const WALRecoveryMode mode :
+       {WALRecoveryMode::kTolerateCorruptedTailRecords,
+        WALRecoveryMode::kAbsoluteConsistency,
+        WALRecoveryMode::kPointInTimeRecovery}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    options.wal_recovery_mode = mode;
+    bool replaying = false;
+    bool injected = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::RecoverLogFiles:BeforeReadWal",
+        [&](void* /*arg*/) { replaying = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "LogReader::ReadMore:AfterReadFile", [&](void* arg) {
+          if (replaying && !injected) {
+            ASSERT_NE(nullptr, arg);
+            *static_cast<Status*>(arg) = Status::IOError("injected read error");
+            injected = true;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const Status status = TryReopen(options);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(status.IsIOError()) << status.ToString();
+    EXPECT_NE(std::string::npos, status.ToString().find("injected read error"))
+        << status.ToString();
+  }
+
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  Reopen(options);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i)));
+  }
+  Destroy(options);
+}
+
+// The classification pass reads each WAL's head to choose the recovery path
+// (merged or sequential, partitioned or not). A failed read there leaves the
+// WAL unclassified, so the path chosen without it can be the wrong one; the
+// open fails with that read's I/O error in every mode instead, and a later
+// open without the fault recovers every write. Neuter: let the pass skip a
+// WAL whose read failed, as before; the open succeeds on the merge pass's
+// clean read and this fails on the status.
+TEST_F(DBWALIndexTest, ClassificationReadIOErrorFailsRecovery) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  Close();
+
+  for (const WALRecoveryMode mode :
+       {WALRecoveryMode::kTolerateCorruptedTailRecords,
+        WALRecoveryMode::kAbsoluteConsistency,
+        WALRecoveryMode::kPointInTimeRecovery,
+        WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    options.wal_recovery_mode = mode;
+    bool armed = false;
+    bool injected = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::CheckWALFilesCarryWALIndex:PerFile",
+        [&](void* /*arg*/) { armed = !injected; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "LogReader::ReadMore:AfterReadFile", [&](void* arg) {
+          if (armed) {
+            ASSERT_NE(nullptr, arg);
+            *static_cast<Status*>(arg) = Status::IOError("injected read error");
+            armed = false;
+            injected = true;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const Status status = TryReopen(options);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(status.IsIOError()) << status.ToString();
+    EXPECT_NE(std::string::npos, status.ToString().find("injected read error"))
+        << status.ToString();
+  }
+
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  Reopen(options);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i)));
+  }
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, PointInTimeResumeSupersedesOnlyStoppedWAL) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t first_wal = LatestWALNumber();
+  Close();
+  Reopen(options);
+  WriteKeyRange(6, 4);
+  const uint64_t second_wal = LatestWALNumber();
+  ASSERT_NE(first_wal, second_wal);
+  Close();
+
+  CorruptLastDataRecordPayload(WALPath(first_wal));
+  ShiftWALSequencesBackOne(WALPath(second_wal));
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(10), "value10"));
+  Close();
+
+  const std::vector<uint64_t> expected = {11, 12};
+  EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+  const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+      {first_wal, 6}};
+  EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, SkipCorruptionSeedsAfterLaterReplayedWAL) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t first_wal = LatestWALNumber();
+  Close();
+  Reopen(options);
+  WriteKeyRange(6, 4);
+  const uint64_t second_wal = LatestWALNumber();
+  ASSERT_NE(first_wal, second_wal);
+  Close();
+  CorruptLastDataRecordPayload(WALPath(first_wal));
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(10), "value10"));
+  Close();
+
+  const std::vector<uint64_t> expected = {11};
+  EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+  EXPECT_TRUE(ReadWALSupersessions(WALPath(new_wal)).empty());
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, WALIndexAtTypeLimitFailsRecovery) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  // A single record: the merge sees a 1-to-Max jump as a pristine hole and
+  // fails on the hole before the seed can exhaust, so the counter
+  // exhaustion this test names needs a hole-free file.
+  WriteKeyRange(0, 1);
+  const uint64_t wal_number = LatestWALNumber();
+  Close();
+
+  OverwriteLastDataRecordWALIndex(WALPath(wal_number),
+                                  std::numeric_limits<uint64_t>::max());
+  const Status status = TryReopen(options);
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  EXPECT_NE(std::string::npos, status.ToString().find("type limit"));
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, WalFilterStopWritesSupersessionAtReplayCut) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t first_wal = LatestWALNumber();
+  Close();
+  Reopen(options);
+  WriteKeyRange(6, 4);
+  const uint64_t second_wal = LatestWALNumber();
+  ASSERT_NE(first_wal, second_wal);
+  Close();
+
+  StopReplayAfterRecordsWalFilter filter(/*stop_after=*/8);
+  options.wal_filter = &filter;
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(10), "value10"));
+  Close();
+  options.wal_filter = nullptr;
+
+  const std::vector<uint64_t> expected = {9};
+  EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+  const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+      {second_wal, 9}};
+  EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+  Destroy(options);
+}
+
+// Ported from GC23's losing candidate (Muse), for GC24 Q9.
+// GC23 Q1: the writer's head-position guarantee, enforced at recovery. A
+// filter stop declares a supersession for the cut WAL; moving that
+// declaration past the declaring WAL's data hides it from the head
+// classification, so a kNone open routes sequentially. Sequential replay
+// cannot honor it, so every mode fails closed naming the misplacement
+// instead of resurrecting the dropped keys. Neuter: drop the
+// misplaced-supersession guard after ProcessLogFile's read loop; every mode
+// opens with keys 4 and 5 present.
+TEST_F(DBWALIndexTest, GC23MisplacedSupersessionFailsSequentialReplay) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 3);
+  Close();
+  Reopen(options);
+  WriteKeyRange(3, 3);
+  const uint64_t cut_wal = LatestWALNumber();
+  Close();
+
+  StopReplayAfterRecordsWalFilter filter(/*stop_after=*/4);
+  options.wal_filter = &filter;
+  Reopen(options);
+  ASSERT_EQ("value0", Get(Key(0)));
+  ASSERT_EQ("NOT_FOUND", Get(Key(5)));
+  options.wal_filter = nullptr;
+  // A three-key batch after the stop: it lands a data record in the declaring
+  // WAL (so the moved declarations below genuinely follow data) whose count
+  // covers the two dropped sequences (so no backwards-sequence trip hides the
+  // guard; a single-key reissue would fail before the guard instead).
+  {
+    WriteBatch batch;
+    ASSERT_OK(batch.Put(Key(20), "value20"));
+    ASSERT_OK(batch.Put(Key(21), "value21"));
+    ASSERT_OK(batch.Put(Key(22), "value22"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  }
+  const uint64_t declaring_wal = LatestWALNumber();
+  Close();
+  ASSERT_NE(cut_wal, declaring_wal);
+  const std::vector<std::pair<uint64_t, uint64_t>> before =
+      ReadWALSupersessions(WALPath(declaring_wal));
+  ASSERT_TRUE(
+      std::any_of(before.begin(), before.end(),
+                  [&](const std::pair<uint64_t, uint64_t>& supersession) {
+                    return supersession.first == cut_wal;
+                  }));
+
+  MoveWALSupersessionsLast(WALPath(declaring_wal));
+  // The declarations moved, not vanished: a whole-file scan still finds them.
+  EXPECT_EQ(before, ReadWALSupersessions(WALPath(declaring_wal)));
+
+  Options none = WALIndexOptions(PartitionWALUsage::kNone);
+  for (const WALRecoveryMode mode :
+       {WALRecoveryMode::kTolerateCorruptedTailRecords,
+        WALRecoveryMode::kAbsoluteConsistency,
+        WALRecoveryMode::kPointInTimeRecovery,
+        WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    none.wal_recovery_mode = mode;
+    const Status s = TryReopen(none);
+    if (s.ok()) {
+      // Without the guard the dropped keys silently come back.
+      EXPECT_EQ("value4", Get(Key(4)));
+      EXPECT_EQ("value5", Get(Key(5)));
+      FAIL() << "expected Corruption naming the misplaced supersession";
+    }
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    EXPECT_NE(std::string::npos,
+              s.ToString().find("supersession after a data record"))
+        << s.ToString();
+  }
+  Destroy(none);
+}
+
+// GC23 Q1: a supersession record after data. Supersessions are written only
+// into a new WAL's head, and routing finds them by reading heads, so one
+// after data is never honored. Here the newer WAL declares the older WAL's
+// last three records obsolete after its own data. Every open, sequential
+// (kNone) or merged (indexed), in every mode fails closed naming the WAL
+// instead of replaying the superseded records. Neuter: drop the guards in
+// ProcessLogFile and ProcessLogFilesMerged; point-in-time and skip open with
+// keys 3-5 present.
+TEST_F(DBWALIndexTest, SupersessionAfterDataFailsClosed) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t old_wal = LatestWALNumber();
+  Close();
+  Reopen(options);
+  WriteKeyRange(6, 2);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_NE(old_wal, new_wal);
+  Close();
+
+  const std::vector<uint64_t> old_indices =
+      ReadWALIndices(WALPath(old_wal), old_wal);
+  ASSERT_GE(old_indices.size(), 6U);
+  const uint64_t first_superseded = old_indices[old_indices.size() - 3];
+  std::string contents = ReadWALContents(WALPath(new_wal));
+  const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+  ASSERT_FALSE(records.empty());
+  ASSERT_FALSE(log::IsRecyclableRecordType(records.back().type));
+  ASSERT_TRUE(log::IsWALIndexRecordType(records.back().type));
+  // A whole supersession record appended after the last data record.
+  std::string record(log::kHeaderSize, '\0');
+  PutFixed64(&record, old_wal);
+  PutFixed64(&record, first_superseded);
+  record[4] = static_cast<char>(log::kWALIndexSupersessionPayloadSize);
+  record[5] = 0;
+  record[6] = static_cast<char>(log::kWALIndexSupersessionType);
+  EncodeFixed32(&record[0],
+                crc32c::Mask(crc32c::Value(
+                    &record[6], 1 + log::kWALIndexSupersessionPayloadSize)));
+  ASSERT_LE(contents.size() % log::kBlockSize + record.size(),
+            static_cast<size_t>(log::kBlockSize));
+  contents += record;
+  WriteWALContents(WALPath(new_wal), contents);
+  const std::vector<std::pair<uint64_t, uint64_t>> appended = {
+      {old_wal, first_superseded}};
+  ASSERT_EQ(appended, ReadWALSupersessions(WALPath(new_wal)));
+
+  const std::string expected = "WAL " + std::to_string(new_wal) +
+                               " declares a WAL index supersession after a "
+                               "data record";
+  for (const PartitionWALUsage usage :
+       {PartitionWALUsage::kNone,
+        PartitionWALUsage::kPartitionByColumnFamily}) {
+    for (const WALRecoveryMode mode :
+         {WALRecoveryMode::kTolerateCorruptedTailRecords,
+          WALRecoveryMode::kAbsoluteConsistency,
+          WALRecoveryMode::kPointInTimeRecovery,
+          WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+      SCOPED_TRACE("usage=" + std::to_string(static_cast<int>(usage)) +
+                   " mode=" + std::to_string(static_cast<int>(mode)));
+      Options reopen = WALIndexOptions(usage);
+      reopen.wal_recovery_mode = mode;
+      const Status s = TryReopen(reopen);
+      if (s.ok()) {
+        for (int i = 3; i < 6; ++i) {
+          EXPECT_EQ("NOT_FOUND", Get(Key(i))) << "superseded key " << i;
+        }
+        Close();
+      }
+      ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+      EXPECT_NE(std::string::npos, s.ToString().find(expected)) << s.ToString();
+    }
+  }
+  Destroy(options);
+}
+
+// GC23 Q4: a superseded-only index that an open skips as trailing (no live
+// record above it) must not turn into a frontier once later writes land
+// above it. A filter stop cuts keys 2-4 (indices 3-5); the write after it
+// reissues only index 3, so indices 4 and 5 are superseded-only. The next
+// open skips them and its write takes index 6; at the base the open after
+// that reads index 6 as a live record above a lost reissue and stops at 4
+// (point-in-time loses key 21; tolerate and absolute fail with "unexplained
+// hole at wal_index 4"). The skipping open now flushes, so the superseded
+// WAL retires before any write lands above the hole. Neuter: drop that
+// flush.
+TEST_F(DBWALIndexTest, SkippedSupersededHoleSurvivesLaterWrites) {
+  for (const WALRecoveryMode mode :
+       {WALRecoveryMode::kPointInTimeRecovery,
+        WALRecoveryMode::kTolerateCorruptedTailRecords,
+        WALRecoveryMode::kAbsoluteConsistency,
+        WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 5);
+    const uint64_t cut_wal = LatestWALNumber();
+    Close();
+    StopReplayAfterRecordsWalFilter filter(/*stop_after=*/2);
+    options.wal_filter = &filter;
+    Reopen(options);
+    options.wal_filter = nullptr;
+    ASSERT_OK(Put(Key(20), "value20"));
+    Close();
+    ASSERT_OK(env_->FileExists(WALPath(cut_wal)));
+    Reopen(options);
+    EXPECT_EQ("value20", Get(Key(20)));
+    ASSERT_OK(Put(Key(21), "value21"));
+    Close();
+    ASSERT_OK(TryReopen(options));
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+    }
+    for (int i = 2; i < 5; ++i) {
+      EXPECT_EQ("NOT_FOUND", Get(Key(i))) << "key " << i;
+    }
+    EXPECT_EQ("value20", Get(Key(20)));
+    EXPECT_EQ("value21", Get(Key(21)));
+    Close();
+    Destroy(options);
+  }
+}
+
+// After a filter or point-in-time stop, a record the drive emitted but
+// dropped sits at the next index in a WAL that finished clean. The stop must
+// cut that WAL too, or the next write reissues the index and the open after
+// that finds two live records at it. The reopen after the stop also holds the
+// recovery dummy and an empty batch, which must not trip the end-of-recovery
+// check.
+TEST_F(DBWALIndexTest, StopCutsCleanWALsHoldingDroppedRecords) {
+  for (const bool point_in_time : {false, true}) {
+    SCOPED_TRACE(point_in_time);
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    const uint64_t lone_wal = SetupLoneRecordBetweenWALs(options);
+    // The point-in-time case drops key 4 as corrupted, arming the stop; key
+    // 10 does not continue the sequence, so replay stops there.
+    IgnoreWALWalFilter filter(lone_wal, point_in_time);
+    options.wal_filter = &filter;
+    Reopen(options);
+    WriteBatch empty_batch;
+    ASSERT_OK(db_->Write(WriteOptions(), &empty_batch));
+    ASSERT_OK(Put(Key(20), "value20"));
+    Close();
+
+    options.wal_filter = nullptr;
+    Reopen(options);
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+    }
+    EXPECT_EQ("NOT_FOUND", Get(Key(4)));
+    EXPECT_EQ("NOT_FOUND", Get(Key(10)));
+    EXPECT_EQ("value20", Get(Key(20)));
+    Close();
+    Destroy(options);
+  }
+}
+
+// The end-of-recovery check refuses an open whose seed would reissue a live
+// index, at that open rather than the next. Reached by switching off the cut
+// of clean WALs holding dropped records.
+TEST_F(DBWALIndexTest, LiveIndexAtOrAboveSeedFailsTheOpen) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  const uint64_t lone_wal = SetupLoneRecordBetweenWALs(options);
+  IgnoreWALWalFilter filter(lone_wal, /*report_corrupted=*/false);
+  options.wal_filter = &filter;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::ProcessLogFilesMerged:CutPastSeed",
+      [](void* arg) { *static_cast<bool*>(arg) = false; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status status = TryReopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  EXPECT_NE(std::string::npos,
+            status.ToString().find("WAL " + std::to_string(lone_wal) +
+                                   " holds live wal_index 5"))
+      << status.ToString();
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, UnopenableIndexedWALFailsRecovery) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  // Over the fixture's file system, not the default one: the WAL above was
+  // written through `env_`, and under ENCRYPTED_ENV a default-file-system
+  // reopen would fail on unreadable bytes instead of on the injected open
+  // error this test is about.
+  auto fail_fs =
+      std::make_shared<FailWALOpenFileSystem>(env_->GetFileSystem(), wal_path);
+  std::unique_ptr<Env> fail_fs_env(NewCompositeEnv(fail_fs));
+  options.env = fail_fs_env.get();
+  const Status status = TryReopen(options);
+  Close();
+  ASSERT_NOK(status);
+  Destroy(options);
+}
+
+// A tolerated tail is the normal state after a crash, and a read-only open
+// allocates no wal_index, so it has nothing to supersede and no WAL to record
+// a supersession in. It must open and serve the records below the cut.
+TEST_F(DBWALIndexTest, ReadOnlyOpenToleratesStopWithoutSupersession) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  Close();
+  TruncateLastDataRecord(WALPath(wal_number));
+
+  std::unique_ptr<DB> read_only_db;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only_db));
+  ASSERT_NE(nullptr, read_only_db);
+  std::string value;
+  ASSERT_OK(read_only_db->Get(ReadOptions(), Key(0), &value));
+  EXPECT_EQ("value0", value);
+  read_only_db.reset();
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, SupersessionWriteFailureFailsOpen) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  Close();
+  TruncateLastDataRecord(WALPath(wal_number));
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteWALIndexSupersessions:io_s", [](void* arg) {
+        *static_cast<IOStatus*>(arg) =
+            IOStatus::IOError("injected supersession write failure");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status status = TryReopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_NOK(status);
+  Destroy(options);
+}
+
+// Recovery does not retire a superseded WAL, so the next open reads it again
+// and redeclares the same cut. The repeat must be stable: the seed still
+// clears the indices the previous open reissued in the WAL it wrote, and the
+// supersession names only the file that stopped early, never that WAL.
+TEST_F(DBWALIndexTest, SecondOpenAfterSupersessionRedeclaresTheSameCut) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t stopped_wal = LatestWALNumber();
+  Close();
+  TruncateLastDataRecord(WALPath(stopped_wal));
+
+  Reopen(options);
+  const uint64_t first_new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(6), "value6"));
+  Close();
+  const std::vector<std::pair<uint64_t, uint64_t>> expected_supersessions = {
+      {stopped_wal, 6}};
+  ASSERT_EQ(expected_supersessions,
+            ReadWALSupersessions(WALPath(first_new_wal)));
+  const std::vector<uint64_t> first_new_indices = {6};
+  ASSERT_EQ(first_new_indices,
+            ReadWALIndices(WALPath(first_new_wal), first_new_wal));
+
+  // The stopped WAL is still in the recovery set, so this open repeats the
+  // whole decision on top of a WAL that already holds index 6.
+  Reopen(options);
+  const uint64_t second_new_wal = LatestWALNumber();
+  ASSERT_NE(first_new_wal, second_new_wal);
+  ASSERT_OK(Put(Key(7), "value7"));
+  Close();
+
+  const std::vector<uint64_t> second_new_indices = {7};
+  EXPECT_EQ(second_new_indices,
+            ReadWALIndices(WALPath(second_new_wal), second_new_wal));
+  EXPECT_EQ(expected_supersessions,
+            ReadWALSupersessions(WALPath(second_new_wal)));
+
+  Reopen(options);
+  ASSERT_EQ("value0", Get(Key(0)));
+  ASSERT_EQ("value4", Get(Key(4)));
+  ASSERT_EQ("value6", Get(Key(6)));
+  ASSERT_EQ("value7", Get(Key(7)));
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, DefaultUsageWritesNoIndexedRecords) {
+  ASSERT_EQ(PartitionWALUsage::kNone, Options().partition_wal_usage);
+
+  Options options = WALIndexOptions(PartitionWALUsage::kNone);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  const std::vector<uint8_t> types = ReadWALRecordTypes(wal_path);
+  ASSERT_FALSE(types.empty());
+  for (const uint8_t type : types) {
+    EXPECT_FALSE(log::IsWALIndexRecordType(type));
+    EXPECT_NE(log::kWALIndexMarkerType, type);
+    EXPECT_NE(log::kRecyclableWALIndexMarkerType, type);
+  }
+
+  const std::vector<uint64_t> wal_indices =
+      ReadWALIndices(wal_path, wal_number);
+  ASSERT_EQ(static_cast<size_t>(kNumKeys), wal_indices.size());
+  for (const uint64_t wal_index : wal_indices) {
+    EXPECT_EQ(0U, wal_index);
+  }
+
+  Reopen(options);
+  VerifyKeys();
+
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, IndexedWALCarriesWALIndexOnDisk) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  const std::vector<uint8_t> types = ReadWALRecordTypes(wal_path);
+  ASSERT_FALSE(types.empty());
+  // The marker is written when the WAL file is started, so it precedes every
+  // data record and identifies the file as indexed to older readers.
+  EXPECT_EQ(log::kWALIndexMarkerType, types.front());
+  int num_indexed = 0;
+  for (size_t i = 1; i < types.size(); i++) {
+    EXPECT_TRUE(log::IsWALIndexRecordType(types[i]));
+    num_indexed++;
+  }
+  EXPECT_EQ(kNumKeys, num_indexed);
+
+  std::vector<uint64_t> expected_wal_indices;
+  expected_wal_indices.reserve(kNumKeys);
+  for (int i = 0; i < kNumKeys; i++) {
+    expected_wal_indices.push_back(log::kWALIndexStartNumber + i);
+  }
+  EXPECT_EQ(expected_wal_indices, ReadWALIndices(wal_path, wal_number));
+
+  Reopen(options);
+  VerifyKeys();
+
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, SwitchedWALCarriesWALIndexOnDisk) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+
+  WriteKeys();
+  const uint64_t old_wal_number = LatestWALNumber();
+  ASSERT_OK(dbfull()->TEST_SwitchWAL());
+  const uint64_t new_wal_number = LatestWALNumber();
+  ASSERT_GT(new_wal_number, old_wal_number);
+
+  WriteKeys();
+  ASSERT_EQ(new_wal_number, LatestWALNumber());
+  const std::string wal_path = WALPath(new_wal_number);
+  Close();
+
+  const std::vector<uint8_t> types = ReadWALRecordTypes(wal_path);
+  ASSERT_FALSE(types.empty());
+  EXPECT_EQ(log::kWALIndexMarkerType, types.front());
+  int num_indexed = 0;
+  for (size_t i = 1; i < types.size(); i++) {
+    EXPECT_TRUE(log::IsWALIndexRecordType(types[i]));
+    num_indexed++;
+  }
+  EXPECT_EQ(kNumKeys, num_indexed);
+
+  // The counter is DB-wide, so the switched WAL continues where the old one
+  // stopped rather than restarting.
+  std::vector<uint64_t> expected_wal_indices;
+  expected_wal_indices.reserve(kNumKeys);
+  for (int i = 0; i < kNumKeys; i++) {
+    expected_wal_indices.push_back(log::kWALIndexStartNumber + kNumKeys + i);
+  }
+  EXPECT_EQ(expected_wal_indices, ReadWALIndices(wal_path, new_wal_number));
+
+  Destroy(options);
+}
+
+TEST_F(DBWALIndexTest, ExhaustedWALIndexFailsOnlyWALWrites) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  dbfull()->TEST_SetNextWALIndex(std::numeric_limits<uint64_t>::max());
+
+  // Must precede the WAL write: its failure sets a background error that
+  // rejects every later write.
+  WriteOptions disable_wal;
+  disable_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(disable_wal, "key1", "value1"));
+
+  const Status s = Put("key2", "value2");
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_NE(std::string::npos, s.ToString().find("WAL index exhausted"))
+      << s.ToString();
+}
+
+// A point-in-time cut leaves a recovery dummy (count 0, reusing the cut
+// sequence) ahead of the reissued records in the new WAL. The next open
+// replays the dummy, so the merge witness sees the cut sequence twice and
+// must accept the repeat: an empty batch consumes an index but no sequence.
+TEST_F(DBWALIndexTest, SecondOpenAfterPointInTimeCutReplaysDummy) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  uint64_t first_wal = 0;
+  uint64_t second_wal = 0;
+  SetupPointInTimeSkippedSecondWAL(options, &first_wal, &second_wal);
+
+  Reopen(options);
+  const uint64_t new_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(10), "value10"));
+  Close();
+
+  // The dummy shares its sequence with the reissued record: the repeat the
+  // witness must accept.
+  const std::vector<WALRecordMetadata> metadata =
+      ReadWALRecordMetadata(WALPath(new_wal), new_wal);
+  ASSERT_EQ(2U, metadata.size());
+  EXPECT_EQ(6U, metadata[0].wal_index);
+  EXPECT_EQ(7U, metadata[1].wal_index);
+  EXPECT_EQ(metadata[0].sequence, metadata[1].sequence);
+
+  // The second open replays the dummy and the reissue instead of failing
+  // the witness on the repeated sequence.
+  Reopen(options);
+  EXPECT_EQ("value0", Get(Key(0)));
+  EXPECT_EQ("value10", Get(Key(10)));
+  const uint64_t second_new_wal = LatestWALNumber();
+  Close();
+
+  // The cut is redeclared, not extended. The stopped WAL keeps the first
+  // open's declaration (it finished clean, so nothing redeclares it); the
+  // skipped WAL's cut is restated.
+  const std::vector<std::pair<uint64_t, uint64_t>> redeclared = {
+      {second_wal, 7}};
+  EXPECT_EQ(redeclared, ReadWALSupersessions(WALPath(second_new_wal)));
+
+  // A third open under skip re-trusts the discard declaration instead of
+  // stopping at the superseded-only frontier.
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  Reopen(options);
+  EXPECT_EQ("value0", Get(Key(0)));
+  EXPECT_EQ("value10", Get(Key(10)));
+  const uint64_t skip_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(11), "value11"));
+  Close();
+  EXPECT_TRUE(ReadWALSupersessions(WALPath(skip_wal)).empty());
+  // The seed clears the explained-skipped suffix as well as the replayed run.
+  const std::vector<uint64_t> skip_expected = {11};
+  EXPECT_EQ(skip_expected, ReadWALIndices(WALPath(skip_wal), skip_wal));
+  Destroy(options);
+}
+
+// A checksum failure drops the rest of the reader's block, so mid-file
+// corruption reads as a torn tail: the member ends early with the loss
+// reported. Skip mode replays across it without a cut (the member finished
+// clean); point-in-time cuts at it; the strict modes fail on it.
+TEST_F(DBWALIndexTest, MidFileCorruptionMapsAcrossModes) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 6);
+    const uint64_t first_wal = LatestWALNumber();
+    Reopen(options);
+    WriteKeyRange(6, 4);
+    const uint64_t second_wal = LatestWALNumber();
+    ASSERT_NE(first_wal, second_wal);
+    Close();
+    // Destroys index 3 (key 2) with readable records on both sides.
+    CorruptDataRecordPayloadAt(WALPath(first_wal), 2);
+
+    if (recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+      Reopen(options);
+      EXPECT_EQ("value0", Get(Key(0)));
+      EXPECT_EQ("value1", Get(Key(1)));
+      EXPECT_EQ("value6", Get(Key(6)));
+      std::string missing;
+      for (int key : {2, 3, 4, 5}) {
+        EXPECT_TRUE(db_->Get(ReadOptions(), Key(key), &missing).IsNotFound())
+            << "key " << key;
+      }
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      // The torn tail leaves no cut; the seed clears the replayed run.
+      EXPECT_TRUE(ReadWALSupersessions(WALPath(new_wal)).empty());
+      const std::vector<uint64_t> expected = {11};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    if (recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+      Reopen(options);
+      EXPECT_EQ("value0", Get(Key(0)));
+      EXPECT_EQ("value1", Get(Key(1)));
+      std::string missing;
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(2), &missing).IsNotFound());
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(6), &missing).IsNotFound());
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+          {first_wal, 3}, {second_wal, 7}};
+      EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+      // The recovery dummy takes the cut index ahead of the reissued Put.
+      const std::vector<uint64_t> expected = {3, 4};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    const Status status = TryReopen(options);
+    EXPECT_TRUE(status.IsCorruption()) << status.ToString();
+    Destroy(options);
+  }
+}
+
+// A record lost to an unknown type is bounded: the member reads on past it
+// and the merge skips exactly the lost index. Skip mode replays across;
+// point-in-time cuts at it; the strict modes fail on it.
+TEST_F(DBWALIndexTest, SwallowedTypeCorruptionReplaysAcrossInSkipMode) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 6);
+    const uint64_t first_wal = LatestWALNumber();
+    Reopen(options);
+    WriteKeyRange(6, 4);
+    const uint64_t second_wal = LatestWALNumber();
+    ASSERT_NE(first_wal, second_wal);
+    Close();
+    // Destroys index 3 (key 2) with readable records on both sides.
+    CorruptDataRecordTypeAt(WALPath(first_wal), 2);
+
+    if (recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+      Reopen(options);
+      EXPECT_EQ("value0", Get(Key(0)));
+      EXPECT_EQ("value1", Get(Key(1)));
+      EXPECT_EQ("value3", Get(Key(3)));
+      EXPECT_EQ("value9", Get(Key(9)));
+      std::string missing;
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(2), &missing).IsNotFound());
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      // The swallowed index leaves no cut; the seed clears the replayed run.
+      EXPECT_TRUE(ReadWALSupersessions(WALPath(new_wal)).empty());
+      const std::vector<uint64_t> expected = {11};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    if (recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+      Reopen(options);
+      EXPECT_EQ("value0", Get(Key(0)));
+      EXPECT_EQ("value1", Get(Key(1)));
+      std::string missing;
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(2), &missing).IsNotFound());
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(6), &missing).IsNotFound());
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+          {first_wal, 3}, {second_wal, 7}};
+      EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+      const std::vector<uint64_t> expected = {3, 4};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    const Status status = TryReopen(options);
+    EXPECT_TRUE(status.IsCorruption()) << status.ToString();
+    Destroy(options);
+  }
+}
+
+// A torn tail with records above it in another file is not a tail: the hole
+// has data on both sides. The strict modes fail on it (an open the
+// sequential path used to succeed); point-in-time cuts and resumes;
+// skip replays across it, cutting the torn member.
+TEST_F(DBWALIndexTest, TailGapWithDataAboveIsNotATail) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    const uint64_t first_wal = LatestWALNumber();
+    Reopen(options);
+    WriteKeyRange(4, 2);
+    const uint64_t second_wal = LatestWALNumber();
+    ASSERT_NE(first_wal, second_wal);
+    Reopen(options);
+    WriteKeyRange(6, 2);
+    const uint64_t third_wal = LatestWALNumber();
+    ASSERT_NE(second_wal, third_wal);
+    Close();
+    // Tears index 6 (key 5) off the middle WAL; indices 7 and 8 survive
+    // above it.
+    TruncateLastDataRecord(WALPath(second_wal));
+
+    if (recovery_mode == WALRecoveryMode::kTolerateCorruptedTailRecords) {
+      const Status status = TryReopen(options);
+      ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+      EXPECT_NE(std::string::npos,
+                status.ToString().find("cannot replay across the gap"));
+      Destroy(options);
+      continue;
+    }
+    if (recovery_mode == WALRecoveryMode::kAbsoluteConsistency) {
+      const Status status = TryReopen(options);
+      ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+      EXPECT_NE(std::string::npos,
+                status.ToString().find("truncated record body"));
+      Destroy(options);
+      continue;
+    }
+    if (recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+      Reopen(options);
+      EXPECT_EQ("value0", Get(Key(0)));
+      EXPECT_EQ("value4", Get(Key(4)));
+      std::string missing;
+      for (int key : {5, 6, 7}) {
+        EXPECT_TRUE(db_->Get(ReadOptions(), Key(key), &missing).IsNotFound())
+            << "key " << key;
+      }
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+          {second_wal, 6}, {third_wal, 7}};
+      EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+      const std::vector<uint64_t> expected = {6, 7};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    Reopen(options);
+    EXPECT_EQ("value0", Get(Key(0)));
+    EXPECT_EQ("value4", Get(Key(4)));
+    EXPECT_EQ("value6", Get(Key(6)));
+    EXPECT_EQ("value7", Get(Key(7)));
+    std::string missing;
+    EXPECT_TRUE(db_->Get(ReadOptions(), Key(5), &missing).IsNotFound());
+    const uint64_t new_wal = LatestWALNumber();
+    ASSERT_OK(Put(Key(10), "value10"));
+    Close();
+    const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+        {second_wal, 6}};
+    EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+    const std::vector<uint64_t> expected = {9};
+    EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+    Destroy(options);
+  }
+}
+
+// A burn cover with live records above it: the merge skips the covered
+// index and replays both sides, in every mode. The burn bricks the writer,
+// so the records above land in the next WAL after a reopen -- the only shape
+// production can produce. Includes a user-written empty batch, which reuses
+// its sequence like the recovery dummy and pins the witness's
+// non-decreasing check from the write side.
+TEST_F(DBWALIndexTest, VoidWithRecordsAboveReplaysInAllModes) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+          Slice* const log_entry = static_cast<Slice*>(arg);
+          char* const data = const_cast<char*>(log_entry->data());
+          data[log_entry->size() - 1] ^= 0xff;
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_NOK(WriteProtectedBatch(Key(4), "burned"));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    const uint64_t burned_wal = LatestWALNumber();
+    const std::vector<std::pair<uint64_t, uint64_t>> voids = {{5, 5}};
+    EXPECT_EQ(voids, ReadWALVoidRanges(WALPath(burned_wal)));
+    Close();
+
+    Reopen(options);
+    WriteKeyRange(4, 2);
+    WriteBatch empty_batch;
+    ASSERT_OK(db_->Write(WriteOptions(), &empty_batch));
+    WriteKeyRange(6, 1);
+    Close();
+
+    Reopen(options);
+    for (int i = 0; i <= 6; ++i) {
+      EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+    }
+    const uint64_t new_wal = LatestWALNumber();
+    ASSERT_OK(Put(Key(10), "value10"));
+    Close();
+    EXPECT_TRUE(ReadWALSupersessions(WALPath(new_wal)).empty());
+    const std::vector<uint64_t> expected = {10};
+    EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+    Destroy(options);
+  }
+}
+
+// A supersession in the new WAL's head explains the old file's obsolete
+// suffix: the second open emits the reissued records, skips the abandoned
+// ones, and declares no new cut, in every mode.
+TEST_F(DBWALIndexTest, SupersededAbsenceExplainedInAllModes) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 6);
+    const uint64_t first_wal = LatestWALNumber();
+    Close();
+    Reopen(options);
+    WriteKeyRange(6, 4);
+    const uint64_t second_wal = LatestWALNumber();
+    ASSERT_NE(first_wal, second_wal);
+    Close();
+
+    StopReplayAfterRecordsWalFilter filter(/*stop_after=*/8);
+    options.wal_filter = &filter;
+    Reopen(options);
+    options.wal_filter = nullptr;
+    const uint64_t new_wal = LatestWALNumber();
+    ASSERT_OK(Put(Key(10), "value10"));
+    Close();
+    const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+        {second_wal, 9}};
+    EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+
+    Reopen(options);
+    for (int i = 0; i <= 7; ++i) {
+      EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+    }
+    EXPECT_EQ("value10", Get(Key(10)));
+    std::string missing;
+    EXPECT_TRUE(db_->Get(ReadOptions(), Key(8), &missing).IsNotFound());
+    EXPECT_TRUE(db_->Get(ReadOptions(), Key(9), &missing).IsNotFound());
+    const uint64_t newest_wal = LatestWALNumber();
+    ASSERT_OK(Put(Key(12), "value12"));
+    Close();
+    EXPECT_TRUE(ReadWALSupersessions(WALPath(newest_wal)).empty());
+    // The seed clears the explained-skipped index as well as the replayed run.
+    const std::vector<uint64_t> expected = {11};
+    EXPECT_EQ(expected, ReadWALIndices(WALPath(newest_wal), newest_wal));
+    Destroy(options);
+  }
+}
+
+// Indices below the merge's derived lower bound are never questioned: a
+// file starting at 11 recovers its records in every mode with no cut.
+TEST_F(DBWALIndexTest, ShiftedIndexStartRecoversInAllModes) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+    ShiftWALIndices(WALPath(wal_number), 10);
+
+    Reopen(options);
+    for (int i = 0; i <= 3; ++i) {
+      EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+    }
+    const uint64_t new_wal = LatestWALNumber();
+    ASSERT_OK(Put(Key(10), "value10"));
+    Close();
+    EXPECT_TRUE(ReadWALSupersessions(WALPath(new_wal)).empty());
+    const std::vector<uint64_t> expected = {15};
+    EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+    Destroy(options);
+  }
+}
+
+// A hole with live records above it and no explanation anywhere stops the
+// stream: point-in-time opens at the cut, tolerate and absolute fail. Skip
+// steps past the hole (GC26 Q4, D-10), then fails on index 4 following 30 in
+// the same file, which is a contradiction rather than a hole.
+TEST_F(DBWALIndexTest, PristineHoleFailsExceptPointInTime) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+    // Moves index 3 to 30, leaving a pristine hole with index 4 above it.
+    OverwriteDataRecordWALIndexAt(WALPath(wal_number), 2, 30);
+
+    if (recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+      Reopen(options);
+      EXPECT_EQ("value0", Get(Key(0)));
+      EXPECT_EQ("value1", Get(Key(1)));
+      std::string missing;
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(2), &missing).IsNotFound());
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(3), &missing).IsNotFound());
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+          {wal_number, 3}};
+      EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+      const std::vector<uint64_t> expected = {3, 4};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    const Status status = TryReopen(options);
+    ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+    EXPECT_EQ(recovery_mode != WALRecoveryMode::kSkipAnyCorruptedRecords,
+              status.ToString().find("unexplained hole") != std::string::npos)
+        << status.ToString();
+    Destroy(options);
+  }
+}
+
+// Damage before a file's first readable record leaves the lower bound
+// unattested: recovery fails in every mode rather than absorbing the loss.
+TEST_F(DBWALIndexTest, DamagedHeadFailsInAllModes) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+    CorruptDataRecordPayloadAt(WALPath(wal_number), 0);
+
+    const Status status = TryReopen(options);
+    ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+    EXPECT_NE(std::string::npos, status.ToString().find("head damaged"));
+    Destroy(options);
+  }
+}
+
+// A newest WAL that holds its marker and then a torn write, with no data
+// record surviving, has nothing above where it stopped: a lost tail, not a
+// damaged head. Every mode that tolerates a tail opens it read-only and
+// read-write with every flushed key, and absolute consistency fails exactly as
+// the sequential path does on the same bytes.
+TEST_F(DBWALIndexTest, DataLessTornNewestWALIsATail) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const bool torn_record : {false, true}) {
+    for (const WALRecoveryMode recovery_mode : recovery_modes) {
+      SCOPED_TRACE(std::string(torn_record ? "torn record" : "torn header") +
+                   " mode " + std::to_string(static_cast<int>(recovery_mode)));
+      Options options =
+          WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+      options.wal_recovery_mode = recovery_mode;
+      DestroyAndReopen(options);
+      WriteKeys();
+      ASSERT_OK(Flush());
+      const uint64_t wal_number = LatestWALNumber();
+      if (torn_record) {
+        ASSERT_OK(Put(Key(kNumKeys), "torn"));
+      }
+      Close();
+      const std::string wal_path = WALPath(wal_number);
+      if (torn_record) {
+        // A header and part of the first data record's payload.
+        TruncateLastDataRecord(wal_path);
+      } else {
+        // A header cut short right after the marker.
+        WriteWALContents(wal_path, ReadWALContents(wal_path) + "abc");
+      }
+
+      const Status sequential = OpenSequentialCopy(options);
+      if (recovery_mode == WALRecoveryMode::kAbsoluteConsistency) {
+        const Status status = TryReopen(options);
+        ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+        EXPECT_EQ(sequential.ToString(), status.ToString());
+        EXPECT_EQ(std::string::npos, status.ToString().find("head damaged"));
+        Destroy(options);
+        continue;
+      }
+      ASSERT_OK(sequential);
+      ASSERT_OK(ReadOnlyReopen(options));
+      VerifyKeys();
+      Close();
+      Reopen(options);
+      VerifyKeys();
+      EXPECT_EQ("NOT_FOUND", Get(Key(kNumKeys)));
+      Destroy(options);
+    }
+  }
+}
+
+// The normal crash state under recycling: the newest WAL reuses a recycled
+// file and holds its new marker, then a record from the file's previous use.
+// Point-in-time recovery stops at the old record before any new data and opens
+// read-only and read-write with every flushed key, as the sequential path
+// does.
+TEST_F(DBWALIndexTest, RecycledWALWithOnlyOldRecordsIsATail) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  options.recycle_log_file_num = 1;
+  KeepRecycledWALTails(true);
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(0), "value0"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(Key(1), "value1"));
+  ASSERT_OK(Flush());
+  const uint64_t wal_number = LatestWALNumber();
+  Close();
+  KeepRecycledWALTails(false);
+
+  const std::string contents = ReadWALContents(WALPath(wal_number));
+  const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+  ASSERT_GE(records.size(), 2U);
+  EXPECT_EQ(log::kRecyclableWALIndexMarkerType, records[0].type);
+  EXPECT_NE(wal_number, RecyclableRecordLogNumber(contents, records[1]));
+
+  ASSERT_OK(OpenSequentialCopy(options));
+  ASSERT_OK(ReadOnlyReopen(options));
+  EXPECT_EQ("value0", Get(Key(0)));
+  EXPECT_EQ("value1", Get(Key(1)));
+  Close();
+  Reopen(options);
+  EXPECT_EQ("value0", Get(Key(0)));
+  EXPECT_EQ("value1", Get(Key(1)));
+  Destroy(options);
+}
+
+// The recycled shape with a report before the old-record stop: the bytes
+// after the marker are dropped as corrupt, then the next block starts with a
+// record from the file's previous use. Either the first new record is torn
+// over old bytes, or the marker does not line up with the old records and the
+// reader parses old payload as a header. Point-in-time opens both read-only
+// and read-write, as the sequential path does, because the dropped bytes hold
+// no header of the current log. When they do, valid new records were lost
+// with the corrupt one and the head stays damaged.
+TEST_F(DBWALIndexTest, RecycledWALDroppingOnlyOldBytesIsATail) {
+  enum class Shape { kTornFirstRecord, kMisalignedMarker, kNewRecordsDropped };
+  for (const Shape shape : {Shape::kTornFirstRecord, Shape::kMisalignedMarker,
+                            Shape::kNewRecordsDropped}) {
+    SCOPED_TRACE(static_cast<int>(shape));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    options.recycle_log_file_num = 1;
+    KeepRecycledWALTails(true);
+    DestroyAndReopen(options);
+    // Spans two blocks, so the recycled file's second block starts with an
+    // old fragment.
+    ASSERT_OK(Put(Key(0), std::string(40000, 'v')));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put(Key(1), "value1"));
+    ASSERT_OK(Flush());
+    const uint64_t wal_number = LatestWALNumber();
+    const int new_records = shape == Shape::kTornFirstRecord     ? 1
+                            : shape == Shape::kNewRecordsDropped ? 3
+                                                                 : 0;
+    for (int i = 0; i < new_records; ++i) {
+      ASSERT_OK(Put(Key(2 + i), "new"));
+    }
+    Close();
+    KeepRecycledWALTails(false);
+
+    const std::string wal_path = WALPath(wal_number);
+    std::string contents = ReadWALContents(wal_path);
+    const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+    ASSERT_GE(records.size(), 2U);
+    ASSERT_EQ(log::kRecyclableWALIndexMarkerType, records[0].type);
+    if (shape == Shape::kMisalignedMarker) {
+      // Old payload where the reader expects the next header.
+      ASSERT_NE(wal_number, RecyclableRecordLogNumber(contents, records[1]));
+      contents.replace(records[1].header_offset, log::kRecyclableHeaderSize,
+                       log::kRecyclableHeaderSize, 'v');
+      WriteWALContents(wal_path, contents);
+    } else {
+      CorruptDataRecordPayloadAt(wal_path, 0);
+    }
+
+    if (shape == Shape::kNewRecordsDropped) {
+      Status status = TryReopen(options);
+      ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+      EXPECT_NE(std::string::npos, status.ToString().find("head damaged"));
+      status = ReadOnlyReopen(options);
+      ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+      Destroy(options);
+      continue;
+    }
+    ASSERT_OK(OpenSequentialCopy(options));
+    ASSERT_OK(ReadOnlyReopen(options));
+    EXPECT_EQ("value1", Get(Key(1)));
+    Close();
+    Reopen(options);
+    EXPECT_EQ(std::string(40000, 'v'), Get(Key(0)));
+    EXPECT_EQ("value1", Get(Key(1)));
+    EXPECT_EQ("NOT_FOUND", Get(Key(2)));
+    Destroy(options);
+  }
+}
+
+// A recycled WAL holding only its marker and old records, reopened under a
+// mode that stops there silently: tolerate and absolute consistency open it
+// as the sequential path does. Recycling is off in those modes, so only a
+// mode change reaches this.
+TEST_F(DBWALIndexTest, RecycledOldRecordStopOpensInStrictModes) {
+  for (const WALRecoveryMode recovery_mode :
+       {WALRecoveryMode::kTolerateCorruptedTailRecords,
+        WALRecoveryMode::kAbsoluteConsistency}) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    options.recycle_log_file_num = 1;
+    KeepRecycledWALTails(true);
+    DestroyAndReopen(options);
+    ASSERT_OK(Put(Key(0), "value0"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put(Key(1), "value1"));
+    ASSERT_OK(Flush());
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+    KeepRecycledWALTails(false);
+    const std::string contents = ReadWALContents(WALPath(wal_number));
+    const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+    ASSERT_GE(records.size(), 2U);
+    ASSERT_NE(wal_number, RecyclableRecordLogNumber(contents, records[1]));
+
+    options.wal_recovery_mode = recovery_mode;
+    ASSERT_OK(OpenSequentialCopy(options));
+    ASSERT_OK(ReadOnlyReopen(options));
+    EXPECT_EQ("value1", Get(Key(1)));
+    Close();
+    Reopen(options);
+    EXPECT_EQ("value0", Get(Key(0)));
+    EXPECT_EQ("value1", Get(Key(1)));
+    Destroy(options);
+  }
+}
+
+// A recycled member that holds new data and then stops at a checksum
+// mismatch matches the sequential path: absolute fails both, tolerate opens
+// both with every key up to the stop. Ported from D126149797.
+TEST_F(DBWALIndexTest, RecycledChecksumStopWithDataMatchesSequential) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  options.recycle_log_file_num = 1;
+  KeepRecycledWALTails(true);
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(0), "value0"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(Key(1), "value1"));
+  ASSERT_OK(Flush());
+  const uint64_t wal_number = LatestWALNumber();
+  // Save a parseable old record: the real write below overwrites the old
+  // head in place, leaving misaligned old bytes behind.
+  const std::string before = ReadWALContents(WALPath(wal_number));
+  const std::vector<PhysicalRecord> before_records =
+      ScanPhysicalRecords(before);
+  ASSERT_GE(before_records.size(), 2U);
+  ASSERT_EQ(log::kRecyclableWALIndexMarkerType, before_records[0].type);
+  ASSERT_NE(wal_number, RecyclableRecordLogNumber(before, before_records[1]));
+  const std::string first_old = before.substr(
+      before_records[1].header_offset,
+      before_records[1].header_size + before_records[1].payload_size);
+
+  // A real new record in the recycled newest WAL, so the member holds data.
+  ASSERT_OK(Put(Key(2), "value2"));
+  Close();
+  KeepRecycledWALTails(false);
+
+  const std::string contents = ReadWALContents(WALPath(wal_number));
+  const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+  ASSERT_EQ(2U, records.size());
+  ASSERT_EQ(log::kRecyclableWALIndexMarkerType, records[0].type);
+  ASSERT_EQ(wal_number, RecyclableRecordLogNumber(contents, records[1]));
+  const size_t marker_end = records[1].header_offset;
+  const std::string real_new = contents.substr(
+      marker_end, records[1].header_size + records[1].payload_size);
+
+  // The old record relabeled with this log's number, checksum repaired, then
+  // its payload corrupted: a current-log record that fails its checksum.
+  std::string corrupt = first_old;
+  const PhysicalRecord old_record = ScanPhysicalRecords(first_old).at(0);
+  EncodeFixed32(&corrupt[old_record.header_offset + 7],
+                static_cast<uint32_t>(wal_number));
+  FixRecordChecksum(old_record, &corrupt);
+  corrupt[old_record.payload_offset() + 2] ^= 0xff;
+  // Marker, the real record, the corrupt one, then the old tail at the next
+  // block: the report in block 0 ends at an old-record stop.
+  std::string spliced = contents.substr(0, marker_end) + real_new + corrupt;
+  ASSERT_LT(spliced.size(), log::kBlockSize);
+  spliced.append(log::kBlockSize - spliced.size(), '\0');
+  spliced += first_old;
+  WriteWALContents(WALPath(wal_number), spliced);
+
+  options.wal_recovery_mode = WALRecoveryMode::kAbsoluteConsistency;
+  ASSERT_TRUE(OpenSequentialCopy(options).IsCorruption());
+  ASSERT_TRUE(TryReopen(options).IsCorruption());
+
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  ASSERT_OK(OpenSequentialCopy(options));
+  ASSERT_OK(TryReopen(options));
+  EXPECT_EQ("value0", Get(Key(0)));
+  EXPECT_EQ("value1", Get(Key(1)));
+  EXPECT_EQ("value2", Get(Key(2)));
+  Destroy(options);
+}
+
+// A data-less lost tail is still a loss: when the WAL after it starts above
+// the merge's lower bound, nothing in the index stream shows the hole, so
+// point-in-time recovery arms its stop at the next WAL and resumes only if the
+// sequence continues, exactly as the sequential path does across files. Here
+// the lost record's sequence never returns, so the later WAL is not replayed.
+TEST_F(DBWALIndexTest, DataLessLossStopsPointInTimeAtTheNextWAL) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  DestroyAndReopen(options);
+  WriteKeys();
+  ASSERT_OK(Flush());
+  const uint64_t lost_wal = LatestWALNumber();
+  ASSERT_OK(Put(Key(kNumKeys), "lost"));
+  Reopen(options);
+  ASSERT_OK(Put(Key(kNumKeys + 1), "after"));
+  Close();
+  // The first WAL loses its only record after the second was written.
+  TruncateLastDataRecord(WALPath(lost_wal));
+
+  ASSERT_OK(OpenSequentialCopy(options));
+  Reopen(options);
+  VerifyKeys();
+  EXPECT_EQ("NOT_FOUND", Get(Key(kNumKeys)));
+  EXPECT_EQ("NOT_FOUND", Get(Key(kNumKeys + 1)));
+  Destroy(options);
+}
+
+// The merged path's copy of DBWALTest.kPointInTimeRecoveryCFConsistency: a
+// point-in-time stop is attributed to the WAL that reported the corruption, so
+// the column-family consistency check rejects a column family flushed past it,
+// as the sequential path does. Without that flush the same corruption opens.
+TEST_F(DBWALIndexTest, PointInTimeStopChecksColumnFamilyConsistency) {
+  for (const bool flush_past_corruption : {true, false}) {
+    SCOPED_TRACE(flush_past_corruption ? "flushed past" : "not flushed");
+    Options options = CurrentOptions();
+    options.partition_wal_usage = PartitionWALUsage::kPartitionByColumnFamily;
+    options.avoid_flush_during_recovery = true;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"one", "two"}, options);
+    ASSERT_OK(Put(1, "key1", "val1"));
+    ASSERT_OK(Put(2, "key2", "val2"));
+    const std::string fname =
+        LogFileName(dbname_, dbfull()->TEST_LogfileNumber());
+    uint64_t offset_to_corrupt = 0;
+    ASSERT_OK(env_->GetFileSize(fname, &offset_to_corrupt));
+    ASSERT_GT(offset_to_corrupt, 0);
+    ASSERT_OK(Put(1, "key3", "val3"));
+    ASSERT_OK(test::CorruptFile(env_, fname,
+                                static_cast<int>(offset_to_corrupt), 4,
+                                /*verify_checksum=*/false));
+    ASSERT_OK(Put(2, "key4", "val4"));
+    ASSERT_OK(Put(1, "key5", "val5"));
+    if (flush_past_corruption) {
+      ASSERT_OK(Flush(2));
+    }
+    Close();
+
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    const Status sequential = OpenSequentialCopy(options, {"one", "two"});
+    const Status status =
+        TryReopenWithColumnFamilies({"default", "one", "two"}, options);
+    EXPECT_EQ(sequential.ok(), status.ok()) << sequential.ToString();
+    if (flush_past_corruption) {
+      ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+      EXPECT_NE(std::string::npos,
+                status.ToString().find("Column family inconsistency"));
+    } else {
+      ASSERT_OK(status);
+      EXPECT_EQ("val1", Get(1, "key1"));
+      EXPECT_EQ("val2", Get(2, "key2"));
+      EXPECT_EQ("NOT_FOUND", Get(1, "key3"));
+    }
+    Destroy(options);
+  }
+}
+
+// Two trailing WALs both stopped and nothing later passed the second: the
+// first ends in a reported loss, the second lost its only record. Merged
+// point-in-time names the first for the column-family check, stricter than
+// the sequential path, which names the last stopping WAL. A column family
+// flushed between them is rejected here and accepted sequentially.
+TEST_F(DBWALIndexTest, TwoTrailingStopsAttributeToTheEarlierWAL) {
+  Options options = CurrentOptions();
+  options.partition_wal_usage = PartitionWALUsage::kPartitionByColumnFamily;
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one", "two"}, options);
+  ASSERT_OK(Put(1, "key1", "val1"));
+  ASSERT_OK(Put(2, "key2", "val2"));
+  ASSERT_OK(Put(1, "key3", "val3"));
+  const uint64_t first_wal = dbfull()->TEST_LogfileNumber();
+  // Switches to the second WAL, which column family two's log number names.
+  ASSERT_OK(Flush(2));
+  const uint64_t second_wal = dbfull()->TEST_LogfileNumber();
+  ASSERT_NE(first_wal, second_wal);
+  ASSERT_OK(Put(1, "key4", "val4"));
+  Close();
+  CorruptLastDataRecordPayload(WALPath(first_wal));
+  TruncateLastDataRecord(WALPath(second_wal));
+
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  ASSERT_OK(OpenSequentialCopy(options, {"one", "two"}));
+  const Status status =
+      TryReopenWithColumnFamilies({"default", "one", "two"}, options);
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  EXPECT_NE(std::string::npos,
+            status.ToString().find("Column family inconsistency"));
+  Destroy(options);
+}
+
+// A recycled WAL ends at a record from its previous use after its new data.
+// When a later WAL's records continue the stream past it, the old record is no
+// point-in-time stop, and the column-family check accepts a column family
+// flushed after it. When the recycled WAL is the last with data and the column
+// family was flushed past it, the stop stands and the check fires. Both match
+// the sequential path.
+TEST_F(DBWALIndexTest, RecycledOldRecordStopsOnlyAtTheStreamEnd) {
+  for (const bool trailing : {false, true}) {
+    SCOPED_TRACE(trailing ? "trailing" : "passed");
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    options.recycle_log_file_num = 2;
+    KeepRecycledWALTails(true);
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"x"}, options);
+    // Equal-sized records across incarnations, so the recycled WAL's new
+    // records end on a record boundary of its previous use.
+    for (int i = 0; i < 8; ++i) {
+      ASSERT_OK(Put(Key(i), "old"));
+      if (i % 4 == 3) {
+        ASSERT_OK(Flush());
+      }
+    }
+    const uint64_t recycled_wal = LatestWALNumber();
+    if (trailing) {
+      // A column family record one value byte shorter keeps the size.
+      ASSERT_OK(Put(1, Key(8), "ol"));
+      ASSERT_OK(Put(Key(9), "new"));
+      ASSERT_OK(Flush(1));
+      // The WAL the flush switched to stays empty and is trimmed on close.
+      KeepRecycledWALTails(false);
+    } else {
+      ASSERT_OK(Put(Key(8), "new"));
+      ASSERT_OK(Put(Key(9), "new"));
+    }
+    Close();
+    KeepRecycledWALTails(false);
+    const std::string contents = ReadWALContents(WALPath(recycled_wal));
+    const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+    ASSERT_GE(records.size(), 4U);
+    EXPECT_EQ(recycled_wal, RecyclableRecordLogNumber(contents, records[2]));
+    EXPECT_NE(recycled_wal, RecyclableRecordLogNumber(contents, records[3]));
+
+    if (trailing) {
+      const Status sequential = OpenSequentialCopy(options, {"x"});
+      const Status status =
+          TryReopenWithColumnFamilies({"default", "x"}, options);
+      EXPECT_TRUE(sequential.IsCorruption()) << sequential.ToString();
+      ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+      EXPECT_NE(std::string::npos,
+                status.ToString().find("Column family inconsistency"));
+      Destroy(options);
+      continue;
+    }
+    ASSERT_OK(OpenSequentialCopy(options, {"x"}));
+    ReopenWithColumnFamilies({"default", "x"}, options);
+    ASSERT_OK(Put(Key(10), "value10"));
+    ASSERT_OK(Put(1, Key(11), "value11"));
+    ASSERT_OK(Flush(1));
+    Close();
+
+    ASSERT_OK(OpenSequentialCopy(options, {"x"}));
+    ReopenWithColumnFamilies({"default", "x"}, options);
+    for (int i = 0; i < 8; ++i) {
+      EXPECT_EQ("old", Get(Key(i))) << "key " << i;
+    }
+    EXPECT_EQ("new", Get(Key(8)));
+    EXPECT_EQ("new", Get(Key(9)));
+    EXPECT_EQ("value10", Get(Key(10)));
+    EXPECT_EQ("value11", Get(1, Key(11)));
+    Destroy(options);
+  }
+}
+
+// Every truncating merged recovery leaves one warning naming the cut and each
+// superseded WAL with its first obsolete index, and every corruption warning
+// names the WAL it came from. A recovery that discards nothing adds neither.
+TEST_F(DBWALIndexTest, TruncatingRecoveryLogsWALAndCut) {
+  const std::string truncated = "Merged WAL recovery truncated";
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+
+  // A pristine hole: index 3 moved to 30 stops point-in-time at index 3.
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  Close();
+  OverwriteDataRecordWALIndexAt(WALPath(wal_number), 2, 30);
+  std::shared_ptr<RecordingLogger> logger = std::make_shared<RecordingLogger>();
+  options.info_log = logger;
+  Reopen(options);
+  EXPECT_EQ(1, logger->count(InfoLogLevel::WARN_LEVEL, truncated));
+  EXPECT_TRUE(logger->saw(InfoLogLevel::WARN_LEVEL, "cut at wal_index 3 "));
+  EXPECT_TRUE(logger->saw(InfoLogLevel::WARN_LEVEL,
+                          "superseded WALs: #" + std::to_string(wal_number) +
+                              " from wal_index 3;"));
+
+  // A destroyed record mid-file: the reader's warning names its WAL, and the
+  // cut supersedes both WALs.
+  options.info_log = nullptr;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 6);
+  const uint64_t first_wal = LatestWALNumber();
+  Reopen(options);
+  WriteKeyRange(6, 4);
+  const uint64_t second_wal = LatestWALNumber();
+  Close();
+  CorruptDataRecordPayloadAt(WALPath(first_wal), 2);
+  logger = std::make_shared<RecordingLogger>();
+  options.info_log = logger;
+  Reopen(options);
+  EXPECT_TRUE(
+      logger->saw(InfoLogLevel::WARN_LEVEL, WALPath(first_wal) + ": dropping"));
+  EXPECT_EQ(1, logger->count(InfoLogLevel::WARN_LEVEL, truncated));
+  EXPECT_TRUE(logger->saw(
+      InfoLogLevel::WARN_LEVEL,
+      "superseded WALs: #" + std::to_string(first_wal) + " from wal_index 3 #" +
+          std::to_string(second_wal) + " from wal_index 7;"));
+  Close();
+
+  // A recovery that discards nothing warns about nothing.
+  options.info_log = nullptr;
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  Close();
+  logger = std::make_shared<RecordingLogger>();
+  options.info_log = logger;
+  Reopen(options);
+  EXPECT_EQ(0, logger->count(InfoLogLevel::WARN_LEVEL, truncated));
+  EXPECT_EQ(0, logger->count(InfoLogLevel::WARN_LEVEL, "dropping"));
+  Destroy(options);
+}
+
+// The truncation summary's counts and its scope over several WALs: a
+// skip-mode tail gap and a WAL-filter stop each warn once, with the tail-gap
+// count and the discarded lower bound, and a clean recovery warns nothing and
+// logs one completion line rather than one per WAL.
+TEST_F(DBWALIndexTest, TruncationSummaryCountsAndCleanCompletion) {
+  const std::string truncated = "Merged WAL recovery truncated";
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  uint64_t first_wal = 0;
+  uint64_t second_wal = 0;
+  // Keys 0-3 at indices 1-4 in the first WAL, keys 4-7 at 5-8 in the second.
+  auto write_two_wals = [&]() {
+    options.info_log = nullptr;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    first_wal = LatestWALNumber();
+    Reopen(options);
+    WriteKeyRange(4, 4);
+    second_wal = LatestWALNumber();
+    Close();
+  };
+  std::shared_ptr<RecordingLogger> logger;
+  auto reopen_logged = [&]() {
+    logger = std::make_shared<RecordingLogger>();
+    options.info_log = logger;
+    Reopen(options);
+  };
+
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  write_two_wals();
+  reopen_logged();
+  EXPECT_EQ(0, logger->count(InfoLogLevel::WARN_LEVEL, truncated));
+  EXPECT_EQ(1,
+            logger->count(InfoLogLevel::INFO_LEVEL, "Recovered merged logs"));
+  EXPECT_TRUE(logger->saw(InfoLogLevel::INFO_LEVEL,
+                          "Recovered merged logs #" +
+                              std::to_string(first_wal) + " to #" +
+                              std::to_string(second_wal) + " next seq #9"));
+  EXPECT_EQ(0, logger->count(InfoLogLevel::INFO_LEVEL, "Recovered to log #"));
+  Close();
+
+  // The first WAL's last record, index 4, is torn.
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  write_two_wals();
+  TruncateLastDataRecord(WALPath(first_wal));
+  reopen_logged();
+  EXPECT_EQ(1, logger->count(InfoLogLevel::WARN_LEVEL, truncated));
+  EXPECT_TRUE(logger->saw(InfoLogLevel::WARN_LEVEL,
+                          "1 tail-gap indices from wal_index 4,"));
+  EXPECT_TRUE(
+      logger->saw(InfoLogLevel::WARN_LEVEL, "discarded at least 1 records"));
+  Close();
+
+  // The filter stops at key 6, index 7, which it drops.
+  StopReplayAfterRecordsWalFilter filter(/*stop_after=*/6);
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  write_two_wals();
+  options.wal_filter = &filter;
+  reopen_logged();
+  options.wal_filter = nullptr;
+  EXPECT_EQ(1, logger->count(InfoLogLevel::WARN_LEVEL, truncated));
+  EXPECT_TRUE(logger->saw(InfoLogLevel::WARN_LEVEL,
+                          "cut at wal_index 7 (0: no cut), 0 tail-gap"));
+  EXPECT_TRUE(logger->saw(InfoLogLevel::WARN_LEVEL,
+                          "superseded WALs: #" + std::to_string(second_wal) +
+                              " from wal_index 7;"));
+  EXPECT_TRUE(
+      logger->saw(InfoLogLevel::WARN_LEVEL, "discarded at least 1 records"));
+  Close();
+  Destroy(options);
+}
+
+// One drive exercising both directions: a burn cover skipped mid-stream and
+// a pristine hole stopping it. Point-in-time opens at the cut; tolerate and
+// absolute fail; skip skips the hole too and opens with every key (GC26 Q4,
+// D-10).
+TEST_F(DBWALIndexTest, MixedVoidAndHoleMapsPerMode) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 2);
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WriteToWAL:log_entry", [](void* arg) {
+          Slice* const log_entry = static_cast<Slice*>(arg);
+          char* const data = const_cast<char*>(log_entry->data());
+          data[log_entry->size() - 1] ^= 0xff;
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_NOK(WriteProtectedBatch(Key(2), "burned"));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    Close();
+
+    Reopen(options);
+    WriteKeyRange(2, 3);
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+    // Moves index 6 to 60, leaving a pristine hole above the void.
+    OverwriteDataRecordWALIndexAt(WALPath(wal_number), 2, 60);
+
+    if (recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+      Reopen(options);
+      for (int i = 0; i <= 3; ++i) {
+        EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+      }
+      std::string missing;
+      EXPECT_TRUE(db_->Get(ReadOptions(), Key(4), &missing).IsNotFound());
+      const uint64_t new_wal = LatestWALNumber();
+      ASSERT_OK(Put(Key(10), "value10"));
+      Close();
+      const std::vector<std::pair<uint64_t, uint64_t>> supersessions = {
+          {wal_number, 6}};
+      EXPECT_EQ(supersessions, ReadWALSupersessions(WALPath(new_wal)));
+      const std::vector<uint64_t> expected = {6, 7};
+      EXPECT_EQ(expected, ReadWALIndices(WALPath(new_wal), new_wal));
+      Destroy(options);
+      continue;
+    }
+    if (recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+      Reopen(options);
+      for (int i = 0; i <= 4; ++i) {
+        EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+      }
+      Close();
+      Destroy(options);
+      continue;
+    }
+    const Status status = TryReopen(options);
+    ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+    EXPECT_NE(std::string::npos, status.ToString().find("unexplained hole"));
+    Destroy(options);
+  }
+}
+
+// Enabling the option leaves every pre-existing WAL unindexed. The first
+// reopen meets an all-unindexed set; after more writes the second meets a
+// true mixed set. Both route sequential and replay every key.
+TEST_F(DBWALIndexTest, MixedRecoverySetOpensAfterEnablingWALIndex) {
+  Options none = WALIndexOptions(PartitionWALUsage::kNone);
+  DestroyAndReopen(none);
+  WriteKeyRange(0, 4);
+  const uint64_t legacy_wal = LatestWALNumber();
+  Close();
+  for (const uint8_t type : ReadWALRecordTypes(WALPath(legacy_wal))) {
+    EXPECT_FALSE(log::IsWALIndexRecordType(type));
+    EXPECT_NE(log::kWALIndexMarkerType, type);
+  }
+
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  Reopen(options);
+  for (int i = 0; i <= 3; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  WriteKeyRange(4, 4);
+  const uint64_t indexed_wal = LatestWALNumber();
+  ASSERT_NE(legacy_wal, indexed_wal);
+  Close();
+
+  Reopen(options);
+  for (int i = 0; i <= 7; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  for (const uint64_t wal_index :
+       ReadWALIndices(WALPath(indexed_wal), indexed_wal)) {
+    EXPECT_NE(0U, wal_index);
+  }
+  Destroy(options);
+}
+
+// The documented rollback: opening with kNone while indexed WALs survive.
+// The pre-pass is skipped and the sequential path replays the survivors;
+// new writes are byte-identical legacy records.
+TEST_F(DBWALIndexTest, IndexedWALsOpenAfterDisablingWALIndex) {
+  Options indexed =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(indexed);
+  WriteKeyRange(0, 4);
+  Close();
+
+  Options none = WALIndexOptions(PartitionWALUsage::kNone);
+  Reopen(none);
+  for (int i = 0; i <= 3; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  WriteKeyRange(4, 4);
+  const uint64_t new_wal = LatestWALNumber();
+  Close();
+  const std::vector<uint8_t> types = ReadWALRecordTypes(WALPath(new_wal));
+  ASSERT_FALSE(types.empty());
+  for (const uint8_t type : types) {
+    EXPECT_FALSE(log::IsWALIndexRecordType(type));
+    EXPECT_NE(log::kWALIndexMarkerType, type);
+    EXPECT_NE(log::kRecyclableWALIndexMarkerType, type);
+  }
+  Destroy(none);
+}
+
+// Runs `ldb check_wal_index` against a closed DB, returning its exit code
+// and appending its standard output to `output`.
+static int RunCheckWALIndex(const std::string& db, const Options& options,
+                            std::string* output) {
+  const std::string db_arg = "--db=" + db;
+  const char* argv[] = {"./ldb", db_arg.c_str(), "check_wal_index"};
+  testing::internal::CaptureStdout();
+  const int code = LDBCommandRunner::RunCommand(3, argv, options, LDBOptions(),
+                                                /*column_families=*/nullptr);
+  *output += testing::internal::GetCapturedStdout();
+  return code;
+}
+
+// The line `ldb check_wal_index` printed for the WAL named `file`, or "".
+static std::string CheckWALIndexLine(const std::string& output,
+                                     const std::string& file) {
+  std::istringstream lines(output);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.find("/" + file + ":") != std::string::npos) {
+      return line;
+    }
+  }
+  return "";
+}
+
+static uint64_t ManifestWALIndexGuard(Env* env, const std::string& db) {
+  uint64_t guard = 0;
+  EXPECT_OK(
+      VersionSet::ReadWALIndexGuard(db, env->GetFileSystem().get(), &guard));
+  return guard;
+}
+
+constexpr uint64_t kGuardAnyWAL = std::numeric_limits<uint64_t>::max();
+
+// The guard against older binaries is synced into the MANIFEST before Open
+// returns, so before any write can be acknowledged, and survives losing every
+// unsynced byte.
+TEST_F(DBWALIndexTest, WALIndexGuardIsDurableBeforeFirstIndexedWrite) {
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(env_));
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.env = fault_env.get();
+  DestroyAndReopen(options);
+  std::vector<uint64_t> guard_at_append;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [&](void* /*arg*/) {
+        guard_at_append.push_back(ManifestWALIndexGuard(env_, dbname_));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put(Key(0), "value0"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(1U, guard_at_append.size());
+  EXPECT_EQ(kGuardAnyWAL, guard_at_append[0]);
+
+  Close();
+  ASSERT_OK(fault_env->DropUnsyncedFileData());
+  EXPECT_EQ(kGuardAnyWAL, ManifestWALIndexGuard(env_, dbname_));
+  Reopen(options);
+  Close();
+  options.env = env_;
+  Destroy(options);
+}
+
+// Every new MANIFEST carries the guard while it is set: here one per write.
+TEST_F(DBWALIndexTest, WALIndexGuardSurvivesManifestRollover) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  options.max_manifest_file_size = 1;
+  options.max_manifest_space_amp_pct = 0;
+  DestroyAndReopen(options);
+  const uint64_t first_manifest = dbfull()->TEST_Current_Manifest_FileNo();
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  EXPECT_NE(first_manifest, dbfull()->TEST_Current_Manifest_FileNo());
+  EXPECT_EQ(kGuardAnyWAL, ManifestWALIndexGuard(env_, dbname_));
+  Reopen(options);
+  EXPECT_EQ(kGuardAnyWAL, ManifestWALIndexGuard(env_, dbname_));
+  Close();
+  Destroy(options);
+}
+
+// A DB that never enables indexing writes no guard, in any MANIFEST.
+TEST_F(DBWALIndexTest, NeverIndexedDBWritesNoWALIndexGuard) {
+  Options options = WALIndexOptions(PartitionWALUsage::kNone);
+  options.max_manifest_file_size = 1;
+  options.max_manifest_space_amp_pct = 0;
+  DestroyAndReopen(options);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+    EXPECT_EQ(0U, ManifestWALIndexGuard(env_, dbname_));
+    Reopen(options);
+  }
+  EXPECT_EQ(0U, ManifestWALIndexGuard(env_, dbname_));
+  Close();
+  Destroy(options);
+}
+
+// A kNone open whose recovery flushes the indexed WALs' contents
+// (avoid_flush_during_recovery=false) leaves none of them live, so it clears
+// the guard itself, while the obsolete files are still on disk.
+TEST_F(DBWALIndexTest, KNoneOpenThatFlushesIndexedWALsClearsTheGuard) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  Close();
+  options.partition_wal_usage = PartitionWALUsage::kNone;
+  options.avoid_flush_during_recovery = false;
+  Reopen(options);
+  EXPECT_EQ(0U, ManifestWALIndexGuard(env_, dbname_));
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  Close();
+  Destroy(options);
+}
+
+// `ldb check_wal_index` reports an empty WAL and a damaged one as such, never
+// as unindexed: a torn marker hides whether the file is indexed.
+TEST_F(DBWALIndexTest, CheckWALIndexReportsEmptyAndDamagedWALs) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  Close();
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  const std::string file = wal_path.substr(wal_path.rfind('/') + 1);
+  std::string contents = ReadWALContents(wal_path);
+  const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+  ASSERT_EQ(1U, records.size());
+  ASSERT_EQ(log::kWALIndexMarkerType, records[0].type);
+
+  std::string output;
+  EXPECT_NE(0, RunCheckWALIndex(dbname_, options, &output));
+  EXPECT_EQ("live WAL " + wal_path + ": indexed",
+            CheckWALIndexLine(output, file));
+
+  contents[0] ^= 0x1;
+  WriteWALContents(wal_path, contents);
+  output.clear();
+  EXPECT_NE(0, RunCheckWALIndex(dbname_, options, &output));
+  EXPECT_NE(std::string::npos,
+            CheckWALIndexLine(output, file)
+                .find(": damaged, may hide WAL index records"))
+      << output;
+
+  WriteWALContents(wal_path, "");
+  output.clear();
+  // Still fails: the MANIFEST keeps the guard for a DB that indexed.
+  EXPECT_NE(0, RunCheckWALIndex(dbname_, options, &output));
+  EXPECT_EQ("live WAL " + wal_path + ": empty",
+            CheckWALIndexLine(output, file));
+  EXPECT_NE(std::string::npos, output.find("WAL index guard: set, any WAL"));
+  Destroy(options);
+}
+
+// The rollback procedure in PartitionWALUsage's comment, end to end: set
+// kNone, flush every column family, let the indexed WALs go, purge the
+// archive, reopen once more, then require that `ldb check_wal_index` finds
+// nothing and the guard is clear. With an archive the check fails until the
+// archive is purged. A checkpoint taken before the rollback keeps the guard,
+// so an older binary refuses it; one taken after does not.
+TEST_F(DBWALIndexTest, RollbackProcedureLeavesNoIndexedWAL) {
+  std::vector<CompressionType> compressions = {kNoCompression};
+  if (StreamingCompressionTypeSupported(kZSTD)) {
+    compressions.push_back(kZSTD);
+  }
+  const std::string checkpoint_before = dbname_ + "_checkpoint_before";
+  const std::string checkpoint_after = dbname_ + "_checkpoint_after";
+  auto checkpoint = [this](const std::string& dir) {
+    ASSERT_OK(DestroyDB(dir, CurrentOptions()));
+    Checkpoint* raw = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw));
+    std::unique_ptr<Checkpoint> owned(raw);
+    // No flush: the checkpoint copies the live WALs.
+    ASSERT_OK(
+        owned->CreateCheckpoint(dir, /*log_size_for_flush=*/kGuardAnyWAL));
+  };
+  for (const CompressionType compression : compressions) {
+    for (const bool archive : {false, true}) {
+      SCOPED_TRACE(std::to_string(static_cast<int>(compression)) + " " +
+                   std::to_string(archive));
+      Options indexed =
+          WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+      indexed.wal_compression = compression;
+      indexed.WAL_ttl_seconds = archive ? 1000 : 0;
+      DestroyAndReopen(indexed);
+      CreateAndReopenWithCF({"one"}, indexed);
+      ASSERT_OK(Put(0, "key0", "value0"));
+      ASSERT_OK(Put(1, "key1", "value1"));
+      checkpoint(checkpoint_before);
+      Close();
+      const std::vector<uint64_t> indexed_wals = ListWalNumbers();
+      ASSERT_FALSE(indexed_wals.empty());
+      const std::string indexed_path = WALPath(indexed_wals.back());
+      const std::string indexed_file =
+          indexed_path.substr(indexed_path.rfind('/') + 1);
+      std::string output;
+      EXPECT_NE(0, RunCheckWALIndex(dbname_, indexed, &output));
+      EXPECT_EQ("live WAL " + indexed_path + ": indexed",
+                CheckWALIndexLine(output, indexed_file))
+          << output;
+
+      // 1. Set kNone. The indexed WALs stay live until the flush below
+      // (avoid_flush_during_recovery), and so does the guard.
+      Options none = indexed;
+      none.partition_wal_usage = PartitionWALUsage::kNone;
+      ReopenWithColumnFamilies({"default", "one"}, none);
+      EXPECT_EQ("value0", Get(0, "key0"));
+      EXPECT_EQ("value1", Get(1, "key1"));
+      ASSERT_OK(Put(0, "key2", "value2"));
+      const uint64_t none_wal = dbfull()->TEST_LogfileNumber();
+      const std::vector<uint8_t> none_types =
+          ReadWALRecordTypes(WALPath(none_wal));
+      ASSERT_FALSE(none_types.empty());
+      for (const uint8_t type : none_types) {
+        EXPECT_FALSE(log::IsWALIndexRecordType(type));
+        EXPECT_FALSE(log::IsWALIndexMetadataRecordType(type));
+      }
+      EXPECT_EQ(indexed_wals.back(), ManifestWALIndexGuard(env_, dbname_));
+
+      // 2. Flush every column family. 3. The indexed WALs are deleted, or
+      // moved to the archive.
+      ASSERT_OK(Flush(0));
+      ASSERT_OK(Flush(1));
+      Close();
+      for (const uint64_t wal_number : indexed_wals) {
+        EXPECT_TRUE(env_->FileExists(WALPath(wal_number)).IsNotFound());
+        EXPECT_EQ(
+            archive,
+            env_->FileExists(ArchivedLogFileName(dbname_, wal_number)).ok());
+      }
+      output.clear();
+      EXPECT_NE(0, RunCheckWALIndex(dbname_, none, &output));
+      EXPECT_EQ(archive
+                    ? "archived WAL " +
+                          ArchivedLogFileName(dbname_, indexed_wals.back()) +
+                          ": indexed"
+                    : "",
+                CheckWALIndexLine(output, indexed_file))
+          << output;
+      if (archive) {
+        // 4. Wait out WAL_ttl_seconds; the reopen below purges the archive.
+        env_->SetMockSleep();
+        env_->MockSleepForSeconds(2 *
+                                  static_cast<int64_t>(none.WAL_ttl_seconds));
+      }
+
+      // The guard clears at the first open that finds no indexed WAL live.
+      ReopenWithColumnFamilies({"default", "one"}, none);
+      checkpoint(checkpoint_after);
+      Close();
+
+      // 5. The check finds nothing. 6. The guard is clear.
+      output.clear();
+      EXPECT_EQ(0, RunCheckWALIndex(dbname_, none, &output)) << output;
+      EXPECT_NE(std::string::npos,
+                output.find("No WAL index records and no WAL index guard"));
+      EXPECT_EQ(0U, ManifestWALIndexGuard(env_, dbname_));
+      EXPECT_EQ(0U, ManifestWALIndexGuard(env_, checkpoint_after));
+      EXPECT_EQ(kGuardAnyWAL, ManifestWALIndexGuard(env_, checkpoint_before));
+      output.clear();
+      EXPECT_NE(0, RunCheckWALIndex(checkpoint_before, indexed, &output));
+      // What an older binary reads: no remaining WAL holds a WAL index type.
+      for (const uint64_t wal_number : ListWalNumbers()) {
+        for (const uint8_t type : ReadWALRecordTypes(WALPath(wal_number))) {
+          EXPECT_FALSE(log::IsWALIndexRecordType(type)) << wal_number;
+          EXPECT_FALSE(log::IsWALIndexMetadataRecordType(type)) << wal_number;
+        }
+      }
+
+      // 7. Every key is still there.
+      ReopenWithColumnFamilies({"default", "one"}, none);
+      EXPECT_EQ("value0", Get(0, "key0"));
+      EXPECT_EQ("value1", Get(1, "key1"));
+      EXPECT_EQ("value2", Get(0, "key2"));
+      Close();
+      ASSERT_OK(DestroyDB(checkpoint_before, CurrentOptions()));
+      ASSERT_OK(DestroyDB(checkpoint_after, CurrentOptions()));
+      Destroy(none);
+    }
+  }
+}
+
+// RunCheckWALIndex with one more argument, appending standard error to
+// `output` after standard output.
+static int RunCheckWALIndexWithArg(const std::string& db,
+                                   const std::string& arg,
+                                   const Options& options,
+                                   std::string* output) {
+  const std::string db_arg = "--db=" + db;
+  const char* argv[] = {"./ldb", db_arg.c_str(), "check_wal_index",
+                        arg.c_str()};
+  testing::internal::CaptureStdout();
+  testing::internal::CaptureStderr();
+  const int code = LDBCommandRunner::RunCommand(4, argv, options, LDBOptions(),
+                                                /*column_families=*/nullptr);
+  const std::string err = testing::internal::GetCapturedStderr();
+  *output += testing::internal::GetCapturedStdout() + err;
+  return code;
+}
+
+// `ldb check_wal_index` scans the wal_dir the OPTIONS file names, or the one
+// --wal_dir names, and fails rather than scanning the DB directory when that
+// directory does not exist. Rolling back per the procedure makes it pass.
+TEST_F(DBWALIndexTest, CheckWALIndexScansTheConfiguredWALDir) {
+  const std::string wal_dir = dbname_ + "_wal";
+  const std::string missing_dir = dbname_ + "_no_such_wal_dir";
+  Options indexed =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  indexed.wal_dir = wal_dir;
+  DestroyAndReopen(indexed);
+  WriteKeyRange(0, 4);
+  const std::string wal_path =
+      LogFileName(wal_dir, dbfull()->TEST_LogfileNumber());
+  const std::string file = wal_path.substr(wal_path.rfind('/') + 1);
+  Close();
+
+  // Opening ldb with the DB's own options, as the OPTIONS file holds them.
+  std::string output;
+  EXPECT_NE(0, RunCheckWALIndex(dbname_, indexed, &output));
+  EXPECT_EQ("live WAL " + wal_path + ": indexed",
+            CheckWALIndexLine(output, file))
+      << output;
+  output.clear();
+  EXPECT_NE(0, RunCheckWALIndexWithArg(dbname_, "--wal_dir=" + wal_dir, indexed,
+                                       &output));
+  EXPECT_EQ("live WAL " + wal_path + ": indexed",
+            CheckWALIndexLine(output, file))
+      << output;
+  output.clear();
+  EXPECT_NE(0, RunCheckWALIndexWithArg(dbname_, "--wal_dir=" + missing_dir,
+                                       indexed, &output));
+  EXPECT_NE(std::string::npos,
+            output.find("WAL directory " + missing_dir + " does not exist"))
+      << output;
+
+  Options none = indexed;
+  none.partition_wal_usage = PartitionWALUsage::kNone;
+  Reopen(none);
+  ASSERT_OK(Flush());
+  Close();
+  Reopen(none);
+  Close();
+  output.clear();
+  EXPECT_EQ(0, RunCheckWALIndex(dbname_, none, &output)) << output;
+  EXPECT_NE(std::string::npos,
+            output.find("No WAL index records and no WAL index guard"));
+  output.clear();
+  EXPECT_EQ(0, RunCheckWALIndexWithArg(dbname_, "--wal_dir=" + wal_dir, none,
+                                       &output))
+      << output;
+
+  // The configured WAL directory is gone, as with an unmounted volume: the
+  // check fails instead of finding no WAL in the DB directory.
+  std::vector<std::string> children;
+  ASSERT_OK(env_->GetChildren(wal_dir, &children));
+  for (const std::string& child : children) {
+    if (child != "." && child != "..") {
+      ASSERT_OK(env_->DeleteFile(wal_dir + "/" + child));
+    }
+  }
+  ASSERT_OK(env_->DeleteDir(wal_dir));
+  output.clear();
+  EXPECT_NE(
+      0, RunCheckWALIndexWithArg(dbname_, "--try_load_options", none, &output));
+  EXPECT_NE(std::string::npos,
+            output.find("WAL directory " + wal_dir + " does not exist"))
+      << output;
+  EXPECT_EQ(std::string::npos, output.find("No WAL index records")) << output;
+  ASSERT_OK(env_->CreateDirIfMissing(wal_dir));
+  Destroy(none);
+}
+
+// RunCheckWALIndex with more arguments, appending standard error to `output`
+// after standard output.
+static int RunCheckWALIndexWithArgs(const std::string& db,
+                                    const std::vector<std::string>& args,
+                                    const Options& options,
+                                    std::string* output) {
+  const std::string db_arg = "--db=" + db;
+  std::vector<const char*> argv = {"./ldb", db_arg.c_str(), "check_wal_index"};
+  for (const std::string& arg : args) {
+    argv.push_back(arg.c_str());
+  }
+  testing::internal::CaptureStdout();
+  testing::internal::CaptureStderr();
+  const int code = LDBCommandRunner::RunCommand(
+      static_cast<int>(argv.size()), argv.data(), options, LDBOptions(),
+      /*column_families=*/nullptr);
+  const std::string err = testing::internal::GetCapturedStderr();
+  *output += testing::internal::GetCapturedStdout() + err;
+  return code;
+}
+
+// Without --wal_dir, `ldb check_wal_index` finds the WAL directory in the
+// OPTIONS file. When OPTIONS loading is disabled or the file cannot be read,
+// it fails and suggests --wal_dir, rather than scanning the DB directory: here
+// that would miss the indexed WAL archived under the configured wal_dir, whose
+// guard is already clear, and pass. Explicit OPTIONS load credit: D126218376.
+TEST_F(DBWALIndexTest, CheckWALIndexFailsWithoutTheOptionsFile) {
+  const std::string wal_dir = dbname_ + "_wal";
+  Options indexed =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  indexed.wal_dir = wal_dir;
+  indexed.WAL_ttl_seconds = 1000;
+  DestroyAndReopen(indexed);
+  WriteKeyRange(0, 4);
+  const uint64_t indexed_wal = dbfull()->TEST_LogfileNumber();
+  Options none = indexed;
+  none.partition_wal_usage = PartitionWALUsage::kNone;
+  Reopen(none);
+  ASSERT_OK(Flush());
+  Close();
+  Reopen(none);
+  Close();
+  const std::string archived = ArchivedLogFileName(wal_dir, indexed_wal);
+  ASSERT_OK(env_->FileExists(archived));
+  ASSERT_EQ(0U, ManifestWALIndexGuard(env_, dbname_));
+  // What ldb is given when its caller does not know the DB's wal_dir.
+  Options unknown = none;
+  unknown.wal_dir = "";
+
+  std::string output;
+  EXPECT_NE(0, RunCheckWALIndexWithArgs(dbname_, {}, unknown, &output));
+  EXPECT_NE(std::string::npos, output.find("archived WAL " + archived))
+      << output;
+  output.clear();
+  EXPECT_NE(0, RunCheckWALIndexWithArgs(dbname_, {"--try_load_options=false"},
+                                        unknown, &output));
+  EXPECT_NE(std::string::npos, output.find("OPTIONS loading is disabled"))
+      << output;
+  EXPECT_NE(std::string::npos, output.find("--wal_dir")) << output;
+
+  std::vector<std::string> children;
+  ASSERT_OK(env_->GetChildren(dbname_, &children));
+  std::vector<std::string> options_files;
+  for (const std::string& child : children) {
+    uint64_t number = 0;
+    FileType type;
+    if (ParseFileName(child, &number, &type) && type == kOptionsFile) {
+      options_files.push_back(child);
+      ASSERT_OK(env_->RenameFile(dbname_ + "/" + child,
+                                 dbname_ + "/hidden_" + child));
+    }
+  }
+  ASSERT_FALSE(options_files.empty());
+  output.clear();
+  EXPECT_NE(0, RunCheckWALIndexWithArgs(dbname_, {}, unknown, &output));
+  EXPECT_NE(std::string::npos, output.find("Failed to load OPTIONS")) << output;
+  EXPECT_NE(std::string::npos, output.find("--wal_dir")) << output;
+  const std::string garbage = OptionsFileName(dbname_, 999999);
+  ASSERT_OK(WriteStringToFile(env_, "not an OPTIONS file", garbage));
+  output.clear();
+  EXPECT_NE(0, RunCheckWALIndexWithArgs(dbname_, {}, unknown, &output));
+  EXPECT_NE(std::string::npos, output.find("Failed to load OPTIONS")) << output;
+  ASSERT_OK(env_->DeleteFile(garbage));
+
+  // With --wal_dir all work as before, including with a corrupt OPTIONS file
+  // (ported from D126568250): they find the archived WAL, failing because it
+  // is indexed rather than over OPTIONS, and pass once it is purged.
+  for (const bool purged : {false, true}) {
+    SCOPED_TRACE(purged);
+    if (purged) {
+      ASSERT_OK(env_->DeleteFile(archived));
+    }
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{"--wal_dir=" + wal_dir},
+          std::vector<std::string>{"--wal_dir=" + wal_dir,
+                                   "--try_load_options=false"},
+          std::vector<std::string>{"--wal_dir=" + wal_dir, "corrupt"}}) {
+      const bool corrupt = args.back() == "corrupt";
+      if (corrupt) {
+        ASSERT_OK(WriteStringToFile(env_, "not an OPTIONS file", garbage));
+      }
+      output.clear();
+      const int code = RunCheckWALIndexWithArgs(
+          dbname_, corrupt ? std::vector<std::string>{args.front()} : args,
+          unknown, &output);
+      if (corrupt) {
+        ASSERT_OK(env_->DeleteFile(garbage));
+        EXPECT_EQ(std::string::npos, output.find("OPTIONS")) << output;
+      }
+      if (purged) {
+        EXPECT_EQ(0, code) << output;
+        EXPECT_NE(std::string::npos,
+                  output.find("No WAL index records and no WAL index guard"))
+            << output;
+      } else {
+        EXPECT_NE(0, code) << output;
+        EXPECT_NE(std::string::npos, output.find("archived WAL " + archived))
+            << output;
+      }
+    }
+  }
+  for (const std::string& file : options_files) {
+    ASSERT_OK(
+        env_->RenameFile(dbname_ + "/hidden_" + file, dbname_ + "/" + file));
+  }
+  Destroy(none);
+}
+
+// kNone must take the established sequential recovery path directly. Counting
+// the actual WAL open makes an accidentally enabled classification pass add a
+// second open and fail this test.
+TEST_F(DBWALIndexTest, KNoneOpensEachWALOnceDuringRecovery) {
+  Options options = WALIndexOptions(PartitionWALUsage::kNone);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  auto counting_fs = std::make_shared<CountingWALOpenFileSystem>(
+      env_->GetFileSystem(), wal_path);
+  std::unique_ptr<Env> counting_env(NewCompositeEnv(counting_fs));
+  options.env = counting_env.get();
+  Reopen(options);
+  EXPECT_EQ(1, counting_fs->open_count());
+  for (int i = 0; i <= 3; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  Destroy(options);
+}
+
+// Pins the shape of the classification pass: every live WAL is visited
+// exactly once. A second visit to the same file would make recovery cost
+// super-linear in the WAL count, and would also break the single-pull premise
+// the head-integrity reads depend on. Keyed by WAL number so a repeat visit
+// is distinguishable from an extra file being drawn into the pass.
+//
+// Scope: the hook fires once per loop iteration, so this pins visits, not
+// reads. That one visit pulls exactly one record is a property of the loop
+// body itself, not something this test can observe.
+TEST_F(DBWALIndexTest, PrePassExaminesEachLiveWALOnce) {
+  Options options =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(options);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  Close();
+
+  std::map<uint64_t, int> fires;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CheckWALFilesCarryWALIndex:PerFile",
+      [&](void* arg) { ++fires[*static_cast<uint64_t*>(arg)]; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_point([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Reopen(options);
+
+  ASSERT_EQ(1U, fires.size());
+  EXPECT_EQ(1, fires[wal_number]);
+  for (int i = 0; i <= 3; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  Destroy(options);
+}
+
+// Simulate the exact condition the merge-side gate backstops: classification
+// sees an indexed file, but the merge receives an unindexed member. This uses
+// a real DB recovery and must fail before that member can be replayed.
+//
+// Ordering dependency: the swap is driven from the :AfterClassification hook,
+// which fires once every file has been classified but before the merge opens
+// any of them. That window is what makes the substitution invisible to
+// classification and visible only to the merge. If the hook were ever moved
+// inside the classification loop, the pre-pass would see the legacy contents
+// itself and reject them, and this test would still pass -- but it would be
+// exercising the classification path, not the merge backstop it is named for.
+TEST_F(DBWALIndexTest, MergeBackstopRejectsUnindexedWALAfterClassification) {
+  Options none = WALIndexOptions(PartitionWALUsage::kNone);
+  DestroyAndReopen(none);
+  WriteKeyRange(0, 4);
+  const uint64_t legacy_wal = LatestWALNumber();
+  Close();
+  const std::string legacy_contents = ReadWALContents(WALPath(legacy_wal));
+  Destroy(none);
+
+  Options indexed =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  DestroyAndReopen(indexed);
+  WriteKeyRange(0, 4);
+  const uint64_t indexed_wal = LatestWALNumber();
+  const std::string indexed_path = WALPath(indexed_wal);
+  Close();
+
+  bool replaced_after_classification = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CheckWALFilesCarryWALIndex:AfterClassification",
+      [&](void* /*arg*/) {
+        WriteWALContents(indexed_path, legacy_contents);
+        replaced_after_classification = true;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_point([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  const Status status = TryReopen(indexed);
+  ASSERT_TRUE(replaced_after_classification);
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  EXPECT_NE(std::string::npos,
+            status.ToString().find(std::to_string(indexed_wal)));
+  EXPECT_NE(std::string::npos,
+            status.ToString().find(
+                "an unindexed file cannot be ordered in the merge"));
+  Destroy(indexed);
+}
+
+// A damaged marker-less head with unindexed data is undecidable from the WAL:
+// recovery fails open, but operators need a warning when investigating loss.
+TEST_F(DBWALIndexTest, DamagedUnindexedHeadLogsWarning) {
+  Options none = WALIndexOptions(PartitionWALUsage::kNone);
+  DestroyAndReopen(none);
+  WriteKeyRange(0, 4);
+  const uint64_t wal_number = LatestWALNumber();
+  const std::string wal_path = WALPath(wal_number);
+  Close();
+
+  std::string contents = ReadWALContents(wal_path);
+  const std::vector<PhysicalRecord> records = ScanPhysicalRecords(contents);
+  const auto first_data = std::find_if(
+      records.begin(), records.end(), [](const PhysicalRecord& record) {
+        return record.type == log::kFullType ||
+               record.type == log::kRecyclableFullType;
+      });
+  ASSERT_NE(records.end(), first_data);
+  contents[first_data->header_offset + 6] = static_cast<char>(50);
+  FixRecordChecksum(*first_data, &contents);
+  WriteWALContents(wal_path, contents);
+
+  auto logger = std::make_shared<RecordingLogger>();
+  Options indexed =
+      WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+  indexed.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  indexed.info_log = logger;
+  Reopen(indexed);
+
+  const std::string undecidable =
+      "cannot distinguish a pre-option WAL from a lost marker";
+  EXPECT_EQ(1, logger->count(InfoLogLevel::WARN_LEVEL, undecidable));
+  EXPECT_EQ(0, logger->count(InfoLogLevel::INFO_LEVEL, undecidable));
+  EXPECT_TRUE(
+      logger->saw(InfoLogLevel::WARN_LEVEL, std::to_string(wal_number)));
+  // The warning only matters if the file actually took the path it warns
+  // about, so pin the routing decision itself rather than trusting that the
+  // warning implies it.
+  EXPECT_TRUE(
+      logger->saw(InfoLogLevel::INFO_LEVEL, "Recovering WALs sequentially"));
+  EXPECT_EQ("NOT_FOUND", Get(Key(0)));
+  for (int i = 1; i <= 3; ++i) {
+    EXPECT_EQ("value" + std::to_string(i), Get(Key(i))) << "key " << i;
+  }
+  Destroy(indexed);
+}
+
+// A marker prepended to a legacy WAL promises indices the file never
+// carries. The batches stay valid, so nothing masks the contradiction and
+// recovery fails on the marker in every mode.
+TEST_F(DBWALIndexTest, MarkerWithoutIndicesFailsRecovery) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options none = WALIndexOptions(PartitionWALUsage::kNone);
+    DestroyAndReopen(none);
+    WriteKeyRange(0, 4);
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+
+    std::string marker(log::kHeaderSize, '\0');
+    marker[6] = static_cast<char>(log::kWALIndexMarkerType);
+    const uint32_t crc = crc32c::Mask(crc32c::Value(&marker[6], 1));
+    EncodeFixed32(&marker[0], crc);
+    WriteWALContents(WALPath(wal_number),
+                     marker + ReadWALContents(WALPath(wal_number)));
+
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    const Status status = TryReopen(options);
+    ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+    EXPECT_NE(std::string::npos, status.ToString().find("carry no wal_index"));
+    Destroy(options);
+  }
+}
+
+// Excising the marker from an indexed WAL leaves indexed data with no marker
+// over an intact head. The pre-pass fails the open before replay in every
+// mode, naming the file.
+TEST_F(DBWALIndexTest, IndexedDataWithoutMarkerFailsRecovery) {
+  const std::vector<WALRecoveryMode> recovery_modes = {
+      WALRecoveryMode::kTolerateCorruptedTailRecords,
+      WALRecoveryMode::kAbsoluteConsistency,
+      WALRecoveryMode::kPointInTimeRecovery,
+      WALRecoveryMode::kSkipAnyCorruptedRecords,
+  };
+  for (const WALRecoveryMode recovery_mode : recovery_modes) {
+    SCOPED_TRACE(static_cast<int>(recovery_mode));
+    Options options =
+        WALIndexOptions(PartitionWALUsage::kPartitionByColumnFamily);
+    options.wal_recovery_mode = recovery_mode;
+    DestroyAndReopen(options);
+    WriteKeyRange(0, 4);
+    const uint64_t wal_number = LatestWALNumber();
+    Close();
+
+    std::string contents = ReadWALContents(WALPath(wal_number));
+    bool excised = false;
+    for (const PhysicalRecord& record : ScanPhysicalRecords(contents)) {
+      if (record.type == log::kWALIndexMarkerType ||
+          record.type == log::kRecyclableWALIndexMarkerType) {
+        contents.erase(record.header_offset,
+                       record.header_size + record.payload_size);
+        excised = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(excised);
+    WriteWALContents(WALPath(wal_number), contents);
+
+    const Status status = TryReopen(options);
+    ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+    EXPECT_NE(std::string::npos, status.ToString().find("before replay"));
+    EXPECT_NE(std::string::npos,
+              status.ToString().find(std::to_string(wal_number)));
+    Destroy(options);
+  }
 }
 }  // namespace ROCKSDB_NAMESPACE
 
