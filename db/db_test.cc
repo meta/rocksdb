@@ -2959,6 +2959,970 @@ TEST_F(DBTest, ApproximateSizesMixOfSmallAndLarge) {
   } while (ChangeOptions(kSkipPlainTable));
 }
 
+TEST_F(DBTest, ApproximateSizesSubBlockEstimation) {
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 4096;
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  const int kNumKeys = 500;
+  const std::string val(100, 'v');
+  for (int i = 0; i < kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  // Invalid enum value is rejected.
+  {
+    SizeApproximationOptions invalid_sao;
+    invalid_sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(99);
+    const std::string k0 = Key(0);
+    const std::string k10 = Key(10);
+    Range r(k0, k10);
+    uint64_t size = 0;
+    Status s = db_->GetApproximateSizes(invalid_sao, db_->DefaultColumnFamily(),
+                                        &r, 1, &size);
+    ASSERT_EQ(s.code(), Status::kInvalidArgument);
+  }
+
+  // Locate a data-block boundary by scanning consecutive 1-key ranges under
+  // kNone: inside a block, kNone returns 0; at a block boundary, kNone jumps
+  // to roughly one data block.
+  int boundary_idx = -1;
+  for (int i = 10; i < kNumKeys - 50; i++) {
+    if (get_size(Key(i), Key(i + 1),
+                 SizeApproximationOptions::SubBlockEstimationMode::kNone) > 0) {
+      boundary_idx = i;
+      break;
+    }
+  }
+  ASSERT_GT(boundary_idx, 10);
+
+  // Pick a 10-key range well inside the block after boundary_idx.
+  const int inner_start = boundary_idx + 5;
+  ASSERT_EQ(get_size(Key(inner_start), Key(inner_start + 15),
+                     SizeApproximationOptions::SubBlockEstimationMode::kNone),
+            0U);
+
+  // 1. Same-block non-empty ranges: kNone returns 0; kReadDataBlocks produces
+  // proportional, monotonic non-zero estimates.
+  const uint64_t size_2 = get_size(
+      Key(inner_start), Key(inner_start + 2),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  const uint64_t size_10 = get_size(
+      Key(inner_start), Key(inner_start + 10),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  const uint64_t size_15 = get_size(
+      Key(inner_start), Key(inner_start + 15),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(size_2, 0U);
+  ASSERT_LT(size_2, 1000U);
+  ASSERT_GT(size_10, size_2);
+  ASSERT_GT(size_15, size_10);
+  ASSERT_LT(size_15, 3500U);
+
+  // 2. Same-block empty range (strictly between two existing keys) and
+  // zero-width range both return 0.
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start) + "a", Key(inner_start) + "b",
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      0U);
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      0U);
+
+  // 3. Adjacent-block straddle (2 keys crossing one block boundary): kNone
+  // overestimates by a full data block (~4 KB), while kReadDataBlocks refines
+  // it down to ~2 entries.
+  const uint64_t straddle_none =
+      get_size(Key(boundary_idx - 1), Key(boundary_idx + 1),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t straddle_refined = get_size(
+      Key(boundary_idx - 1), Key(boundary_idx + 1),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(straddle_none, 3000U);
+  ASSERT_GT(straddle_refined, 0U);
+  ASSERT_LT(straddle_refined, 1000U);
+
+  // 4. First-block prefix (start <= smallest key) and last-block suffix
+  // (end > largest key) are both refined.
+  ASSERT_EQ(get_size("", Key(3),
+                     SizeApproximationOptions::SubBlockEstimationMode::kNone),
+            0U);
+  const uint64_t first_block_prefix = get_size(
+      "", Key(3),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(first_block_prefix, 0U);
+  ASSERT_LT(first_block_prefix, 1500U);
+
+  const uint64_t last_block_none =
+      get_size(Key(kNumKeys - 2), Key(kNumKeys + 10),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t last_block_refined = get_size(
+      Key(kNumKeys - 2), Key(kNumKeys + 10),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(last_block_none, last_block_refined);
+  ASSERT_GT(last_block_refined, 0U);
+  ASSERT_LT(last_block_refined, 1000U);
+
+  // 5. Reopen with a fresh block cache to verify:
+  //    (a) >= 2 data blocks performs zero data-block accesses and matches kNone
+  //        exactly;
+  //    (b) kBlockCacheOnly does zero data-block I/O on cold cache and matches
+  //        kReadDataBlocks once the block is cached.
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+
+  // Warm the index block once via kNone on a multi-block range.
+  const uint64_t multi_none =
+      get_size(Key(0), Key(200),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  ASSERT_GT(multi_none, 15000U);
+
+  ASSERT_OK(options.statistics->Reset());
+  const uint64_t multi_read = get_size(
+      Key(0), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  const uint64_t multi_cache_only = get_size(
+      Key(0), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  ASSERT_EQ(multi_read, multi_none);
+  ASSERT_EQ(multi_cache_only, multi_none);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Cold cache + kBlockCacheOnly: falls back to index-block estimate (0) with
+  // no data-block read/insertion.
+  ASSERT_OK(options.statistics->Reset());
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start + 10),
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+      0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Cold cache + kReadDataBlocks: refines accurately without inserting the
+  // probed data block into the block cache (fill_cache = false).
+  ASSERT_OK(options.statistics->Reset());
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start + 10),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      size_10);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Warm the data block with a Get(), then kBlockCacheOnly hits cache and
+  // returns the exact same refined size as kReadDataBlocks.
+  ASSERT_EQ(Get(Key(inner_start)), val);
+  ASSERT_OK(options.statistics->Reset());
+  const uint64_t cached_size = get_size(
+      Key(inner_start), Key(inner_start + 10),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  ASSERT_EQ(cached_size, size_10);
+  ASSERT_GT(options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Adjacent-block partial cache hit under kBlockCacheOnly: if only one of the
+  // two boundary blocks is cached, fall back cleanly to the index-block
+  // estimate instead of mixing refined and unrefined halves.
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+  ASSERT_EQ(Get(Key(boundary_idx - 1)), val);  // Warm start block only.
+  ASSERT_EQ(
+      get_size(
+          Key(boundary_idx - 1), Key(boundary_idx + 1),
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+      straddle_none);
+  ASSERT_EQ(Get(Key(boundary_idx + 1)), val);  // Now warm end block too.
+  ASSERT_EQ(
+      get_size(
+          Key(boundary_idx - 1), Key(boundary_idx + 1),
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+      straddle_refined);
+
+  // Full strict_capacity_limit block cache: kReadDataBlocks (fill_cache=false)
+  // still succeeds even if the placeholder cache insert fails.
+  LRUCacheOptions strict_cache_opts;
+  strict_cache_opts.capacity = 1;
+  strict_cache_opts.num_shard_bits = 0;
+  strict_cache_opts.strict_capacity_limit = true;
+  table_options.cache_index_and_filter_blocks = false;
+  table_options.block_cache = strict_cache_opts.MakeSharedCache();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  Reopen(options);
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start + 10),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      size_10);
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockMonotonicity) {
+  // Verify that widening [start, end) does not shrink the estimate under
+  // kReadDataBlocks across multi-level / multi-file LSM layouts (including
+  // when a small L0 or intermediate L1 file becomes fully contained, or when
+  // one SST transitions to Case 4).
+  auto assert_monotone_right = [&](int start_i, int end_lo, int end_hi) {
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string start_k = Key(start_i);
+    uint64_t prev = 0;
+    for (int e = end_lo; e <= end_hi; e++) {
+      const std::string end_k = Key(e);
+      Range r(start_k, end_k);
+      uint64_t sz = 0;
+      ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                         &sz));
+      ASSERT_GE(sz, prev) << "start=" << start_i << " end=" << e;
+      prev = sz;
+    }
+  };
+
+  // Layout 1: Large-block L1 file + small L0 file that becomes contained as
+  // end crosses Key(60).
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 64 * 1024;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'a');
+    for (int i = 0; i < 500; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+    for (int i = 50; i < 60; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    assert_monotone_right(/*start_i=*/10, /*end_lo=*/11, /*end_hi=*/80);
+  }
+
+  // Layout 2: Dense L1 file under a sparse L0 file (every 10th key).
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'b');
+    for (int i = 0; i < 200; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+    for (int i = 0; i < 200; i += 10) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    assert_monotone_right(/*start_i=*/0, /*end_lo=*/1, /*end_hi=*/120);
+  }
+
+  // Layout 3: Three L1 files where the first file's last block has ~1 key
+  // (Key(0..72)) and the middle file has only 2 keys (Key(100..101)).
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'c');
+    for (int i = 0; i <= 72; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 100; i < 102; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 102; i < 200; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(1);
+    ASSERT_EQ(NumTableFilesAtLevel(1), 3);
+
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string k72 = Key(72);
+    const std::string k101 = Key(101);
+    const std::string k135 = Key(135);
+    Range inner_r(k101, k135);
+    Range outer_r(k72, k135);
+    uint64_t inner_sz = 0;
+    uint64_t outer_sz = 0;
+    ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(),
+                                       &inner_r, 1, &inner_sz));
+    ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(),
+                                       &outer_r, 1, &outer_sz));
+    ASSERT_GE(outer_sz, inner_sz);
+  }
+
+  // Layout 4: Compressed SST with a compressible prefix followed by
+  // incompressible runs. Extending `end` right never decreases; extending
+  // `start` left can drop when transitioning from 2 adjacent blocks (Case 3)
+  // to 3+ blocks (Case 4, which omits the end block's partial head), and any
+  // drop is bounded by the on-disk prorated size of the end block.
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    Options options = CurrentOptions();
+    options.compression =
+        ZSTD_Supported()
+            ? kZSTD
+            : (Snappy_Supported() ? kSnappyCompression : kNoCompression);
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    Random rnd(301);
+    const int kNumKeys = 240;
+    for (int i = 0; i < kNumKeys; i++) {
+      // Keys 0..79 compress into tiny on-disk blocks (~2 blocks); keys
+      // 80..239 are incompressible (~4 full 4 KB blocks on disk).
+      const std::string val =
+          (i < 80) ? std::string(100, 'z') : rnd.RandomString(100);
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    // Extending end right never decreases.
+    assert_monotone_right(/*start_i=*/20, /*end_lo=*/21, /*end_hi=*/200);
+
+    // Discover data-block boundaries and each block's prorated on-disk size
+    // via kNone.
+    SizeApproximationOptions sao_none;
+    sao_none.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kNone;
+    std::vector<int> block_starts = {0};
+    std::vector<uint64_t> block_disk_sizes;
+    for (int i = 0; i + 1 < kNumKeys; i++) {
+      const std::string k1 = Key(i);
+      const std::string k2 = Key(i + 1);
+      Range r(k1, k2);
+      uint64_t sz = 0;
+      ASSERT_OK(db_->GetApproximateSizes(sao_none, db_->DefaultColumnFamily(),
+                                         &r, 1, &sz));
+      if (sz > 0) {
+        block_disk_sizes.push_back(sz);
+        block_starts.push_back(i + 1);
+      }
+    }
+    ASSERT_GE(block_disk_sizes.size(), 4U);
+
+    // Pick an incompressible end block C whose start-2 block A is small on
+    // disk (compressible), and set `end` to the last key of C so Case 3's
+    // head(C) exceeds disk_size(A).
+    size_t end_block = 0;
+    for (size_t b = 2; b < block_disk_sizes.size(); b++) {
+      if (block_disk_sizes[b] > 2000U && block_disk_sizes[b - 2] < 1000U) {
+        end_block = b;
+        break;
+      }
+    }
+    if (options.compression != kNoCompression) {
+      ASSERT_GT(end_block, 0U);
+    } else if (end_block == 0) {
+      end_block = block_disk_sizes.size() - 1;
+    }
+
+    const int end_idx = block_starts[end_block + 1] - 1;
+    const uint64_t end_block_disk_size = block_disk_sizes[end_block];
+
+    // Extending start left: verify at least one Case 3 -> Case 4 drop occurs
+    // when compression is enabled, and every drop is bounded by the end
+    // block's prorated on-disk size.
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string end_k = Key(end_idx);
+    uint64_t prev = 0;
+    bool saw_drop = false;
+    for (int s = end_idx - 1; s >= block_starts[end_block - 2]; s--) {
+      const std::string start_k = Key(s);
+      Range r(start_k, end_k);
+      uint64_t sz = 0;
+      ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                         &sz));
+      if (sz < prev) {
+        saw_drop = true;
+        ASSERT_LE(prev - sz, end_block_disk_size) << "start=" << s;
+      }
+      prev = sz;
+    }
+    if (options.compression != kNoCompression) {
+      ASSERT_TRUE(saw_drop);
+    }
+  }
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockFormatsAndEdgeCases) {
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode,
+                      bool include_blobs = false) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.include_blob_files = include_blobs;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  // 1. Separated KV with mixed value sizes (10 B vs 2000 B in one block):
+  // value bytes must be accounted for, matching interleaved layout closely.
+  {
+    uint64_t interleaved_small = 0;
+    uint64_t interleaved_large = 0;
+    uint64_t sep_small = 0;
+    uint64_t sep_large = 0;
+    for (bool sep : {false, true}) {
+      BlockBasedTableOptions table_options;
+      table_options.block_size = 256 * 1024;
+      table_options.format_version = 8;
+      table_options.separate_key_value_in_data_block = sep;
+      Options options = CurrentOptions();
+      options.compression = kNoCompression;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+
+      const std::string small_val(10, 's');
+      const std::string large_val(2000, 'l');
+      for (int i = 0; i < 50; i++) {
+        ASSERT_OK(Put(Key(i), small_val));
+      }
+      for (int i = 50; i < 100; i++) {
+        ASSERT_OK(Put(Key(i), large_val));
+      }
+      ASSERT_OK(Flush());
+
+      // Entire table is in one block, so kNone returns 0 for both halves.
+      ASSERT_EQ(
+          get_size(Key(0), Key(50),
+                   SizeApproximationOptions::SubBlockEstimationMode::kNone),
+          0U);
+      const uint64_t s = get_size(
+          Key(0), Key(50),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      const uint64_t l = get_size(
+          Key(50), Key(100),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      if (sep) {
+        sep_small = s;
+        sep_large = l;
+      } else {
+        interleaved_small = s;
+        interleaved_large = l;
+      }
+    }
+    ASSERT_GT(sep_small, 0U);
+    ASSERT_LT(sep_small, 4000U);
+    ASSERT_GT(sep_large, 80000U);
+    // Separated KV must account for value bytes and match interleaved layout.
+    ASSERT_NEAR(static_cast<double>(sep_small),
+                static_cast<double>(interleaved_small),
+                static_cast<double>(interleaved_small) * 0.25);
+    ASSERT_NEAR(static_cast<double>(sep_large),
+                static_cast<double>(interleaved_large),
+                static_cast<double>(interleaved_large) * 0.15);
+  }
+
+  // 2. format_version=8 common-prefix accuracy: a long common prefix (200 B)
+  // must be excluded from data offset denominator so the first-key range does
+  // not get inflated relative to format_version=6 (no common prefix).
+  {
+    const std::string long_prefix(200, 'p');
+    const std::string val(20, 'v');
+    uint64_t v6_first = 0;
+    uint64_t v8_first = 0;
+    for (uint32_t fv : {6U, 8U}) {
+      BlockBasedTableOptions table_options;
+      table_options.block_size = 64 * 1024;
+      table_options.format_version = fv;
+      Options options = CurrentOptions();
+      options.compression = kNoCompression;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+
+      for (int i = 0; i < 40; i++) {
+        ASSERT_OK(Put(long_prefix + Key(i), val));
+      }
+      ASSERT_OK(Flush());
+
+      ASSERT_EQ(
+          get_size(long_prefix + Key(0), long_prefix + Key(4),
+                   SizeApproximationOptions::SubBlockEstimationMode::kNone),
+          0U);
+      const uint64_t est = get_size(
+          long_prefix + Key(0), long_prefix + Key(4),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      if (fv == 6U) {
+        v6_first = est;
+      } else {
+        v8_first = est;
+      }
+    }
+    ASSERT_GT(v8_first, 0U);
+    // First 4 of 40 equal-sized entries is ~10% of the SST, and entries 1..40
+    // is ~97.5%. If v8 failed to subtract common_prefix_size_ from the
+    // denominator, both fractions would be understated (~0.086 and ~0.843).
+    ASSERT_LT(v8_first, v6_first * 2);
+    const uint64_t v8_all = get_size(
+        long_prefix + Key(0), long_prefix + Key(40),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+    const uint64_t v8_tail = get_size(
+        long_prefix + Key(1), long_prefix + Key(40),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+    ASSERT_NEAR(static_cast<double>(v8_first) / static_cast<double>(v8_all),
+                0.10, 0.01);
+    ASSERT_NEAR(static_cast<double>(v8_tail) / static_cast<double>(v8_all),
+                0.975, 0.02);
+  }
+
+  // 3. Index types (partitioned index, kBinarySearchWithFirstKey), ZSTD
+  // compression, and ReverseBytewiseComparator.
+  struct ConfigCase {
+    BlockBasedTableOptions::IndexType index_type;
+    bool reverse_cmp;
+    CompressionType compression;
+  };
+  const ConfigCase configs[] = {
+      {BlockBasedTableOptions::kTwoLevelIndexSearch, false, kNoCompression},
+      {BlockBasedTableOptions::kBinarySearchWithFirstKey, false,
+       kNoCompression},
+      {BlockBasedTableOptions::kBinarySearch, true, kNoCompression},
+      {BlockBasedTableOptions::kBinarySearch, false,
+       ZSTD_Supported()
+           ? kZSTD
+           : (Snappy_Supported() ? kSnappyCompression : kNoCompression)},
+  };
+
+  for (const ConfigCase& tc : configs) {
+    SCOPED_TRACE("index_type=" + std::to_string(tc.index_type) +
+                 " reverse_cmp=" + std::to_string(tc.reverse_cmp));
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    table_options.index_type = tc.index_type;
+    table_options.metadata_block_size = 512;
+
+    Options options = CurrentOptions();
+    options.compression = tc.compression;
+    options.comparator =
+        tc.reverse_cmp ? ReverseBytewiseComparator() : BytewiseComparator();
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(80, 'x');
+    for (int i = 0; i < 300; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    bool found_same_block = false;
+    for (int i = 10; i < 250; i += 5) {
+      const std::string k1 = Key(tc.reverse_cmp ? i + 5 : i);
+      const std::string k2 = Key(tc.reverse_cmp ? i : i + 5);
+      if (get_size(k1, k2,
+                   SizeApproximationOptions::SubBlockEstimationMode::kNone) ==
+          0U) {
+        const uint64_t sz_read = get_size(
+            k1, k2,
+            SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+        ASSERT_GT(sz_read, 0U);
+        const std::string e1 = Key(i) + (tc.reverse_cmp ? "b" : "a");
+        const std::string e2 = Key(i) + (tc.reverse_cmp ? "a" : "b");
+        ASSERT_EQ(get_size(e1, e2,
+                           SizeApproximationOptions::SubBlockEstimationMode::
+                               kReadDataBlocks),
+                  0U);
+        found_same_block = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(found_same_block);
+  }
+
+  // 4. Blob files: sub-block SST estimate propagates to blob-size proration.
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 64 * 1024;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.enable_blob_files = true;
+    options.min_blob_size = 64;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(512, 'b');
+    for (int i = 0; i < 50; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    ASSERT_EQ(get_size(Key(10), Key(20),
+                       SizeApproximationOptions::SubBlockEstimationMode::kNone,
+                       /*include_blobs=*/true),
+              0U);
+    const uint64_t with_blobs = get_size(
+        Key(10), Key(20),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks,
+        /*include_blobs=*/true);
+    const uint64_t sst_only = get_size(
+        Key(10), Key(20),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks,
+        /*include_blobs=*/false);
+    ASSERT_GT(sst_only, 0U);
+    ASSERT_GT(with_blobs, sst_only);
+  }
+
+  // 5. Range-tombstone-only SST (data_size == 0): both new modes return the
+  // full file size monotonically on any overlapping range (avoiding kNone's
+  // non-monotonic half-file drop when crossing file boundaries).
+  {
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               Key(10), Key(90)));
+    ASSERT_OK(Flush());
+
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(live_files.size(), 1U);
+    const uint64_t expected_file_size = live_files[0].size;
+    ASSERT_GT(expected_file_size, 0U);
+
+    for (const std::pair<std::string, std::string>& bounds :
+         std::vector<std::pair<std::string, std::string>>{
+             {Key(0), Key(50)},
+             {Key(50), Key(100)},
+             {Key(20), Key(80)},
+         }) {
+      const uint64_t sz_cache = get_size(
+          bounds.first, bounds.second,
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+      const uint64_t sz_read = get_size(
+          bounds.first, bounds.second,
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      ASSERT_EQ(sz_cache, expected_file_size);
+      ASSERT_EQ(sz_read, expected_file_size);
+    }
+
+    // Empty (zero-width) range returns 0 even on a range-tombstone-only SST.
+    ASSERT_EQ(
+        get_size(
+            Key(50), Key(50),
+            SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+        0U);
+    ASSERT_EQ(
+        get_size(
+            Key(50), Key(50),
+            SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+        0U);
+  }
+
+  // 6. Data-block corruption error is surfaced to the caller rather than
+  // silently swallowed as a fallback.
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 64 * 1024;
+    table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'c');
+    for (int i = 0; i < 40; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    // Corrupt a byte near the start of the SST (inside the single data block,
+    // leaving footer and index block intact).
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(live_files.size(), 1U);
+    const std::string sst_path = dbname_ + live_files[0].name;
+    Close();
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, sst_path, &contents));
+    ASSERT_GT(contents.size(), 200U);
+    contents[100] ^= 0xff;
+    ASSERT_OK(WriteStringToFile(env_, contents, sst_path, true));
+
+    table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    Reopen(options);
+
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string k5 = Key(5);
+    const std::string k15 = Key(15);
+    Range r(k5, k15);
+    uint64_t sz = 0;
+    Status s =
+        db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1, &sz);
+    ASSERT_EQ(s.code(), Status::kCorruption);
+  }
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockSuccessorLastIndexKey) {
+  // With kShortenSeparatorsAndSuccessor on format_version 7, the last index
+  // key is FindShortSuccessor(largest_key) (e.g. "l" for "key000499"), so
+  // Seek(Key(600)) still lands on the last data block. Passing end_past_file
+  // from VersionSet ensures Case 4 keeps counting the last block (matching
+  // kNone), skips Seek(end) so a second-to-last-block suffix takes Case 4 with
+  // zero data-block reads instead of Case 3, and Case 2 still refines when
+  // start is in the last block.
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 4096;
+  table_options.format_version = 7;
+  table_options.index_shortening = BlockBasedTableOptions::IndexShorteningMode::
+      kShortenSeparatorsAndSuccessor;
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  const int kNumKeys = 500;
+  const std::string val(100, 's');
+  for (int i = 0; i < kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  // Discover data-block start keys to locate the second-to-last block.
+  std::vector<int> block_starts = {0};
+  for (int i = 0; i + 1 < kNumKeys; i++) {
+    if (get_size(Key(i), Key(i + 1),
+                 SizeApproximationOptions::SubBlockEstimationMode::kNone) > 0) {
+      block_starts.push_back(i + 1);
+    }
+  }
+  ASSERT_GE(block_starts.size(), 4U);
+  const int second_to_last_start = block_starts[block_starts.size() - 2];
+
+  // Case 4 suffix overlap spanning 3+ blocks: must count the last data block
+  // and match kNone.
+  const uint64_t sz_none =
+      get_size(Key(400), Key(600),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t sz_cache = get_size(
+      Key(400), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  const uint64_t sz_read = get_size(
+      Key(400), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(sz_none, 8000U);
+  ASSERT_EQ(sz_cache, sz_none);
+  ASSERT_EQ(sz_read, sz_none);
+
+  // Reopen with a fresh cache and verify a second-to-last-block suffix takes
+  // Case 4 with zero data-block accesses (without end_past_file skipping
+  // Seek(end), Seek(Key(600)) would land on the last block and trigger Case 3).
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+  const uint64_t prev2_none =
+      get_size(Key(second_to_last_start + 1), Key(600),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  ASSERT_OK(options.statistics->Reset());
+  const uint64_t prev2_read = get_size(
+      Key(second_to_last_start + 1), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_EQ(prev2_read, prev2_none);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Case 2 suffix overlap (start near the end of the last block): refines
+  // below kNone's full-last-block estimate.
+  const uint64_t tail_none =
+      get_size(Key(496), Key(600),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t tail_read = get_size(
+      Key(496), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(tail_read, 0U);
+  ASSERT_LT(tail_read, tail_none);
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockPlainTableFallback) {
+  // Non-block-based SST formats fall back to the kNone per-file estimate
+  // rather than returning 0 on suffix overlaps.
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.allow_mmap_reads = false;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(3));
+  options.table_factory.reset(NewPlainTableFactory());
+  DestroyAndReopen(options);
+
+  const std::string val(100, 'p');
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  for (const std::pair<std::string, std::string>& bounds :
+       std::vector<std::pair<std::string, std::string>>{
+           {Key(50), Key(200)},
+           {Key(10), Key(50)},
+           {"", Key(200)},
+       }) {
+    const uint64_t sz_none =
+        get_size(bounds.first, bounds.second,
+                 SizeApproximationOptions::SubBlockEstimationMode::kNone);
+    const uint64_t sz_cache = get_size(
+        bounds.first, bounds.second,
+        SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+    const uint64_t sz_read = get_size(
+        bounds.first, bounds.second,
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+    ASSERT_EQ(sz_cache, sz_none);
+    ASSERT_EQ(sz_read, sz_none);
+  }
+  // Specifically verify the suffix overlap returns the full file size (> 0).
+  ASSERT_GT(
+      get_size(
+          Key(50), Key(200),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      0U);
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockTableOpenFailureFallback) {
+  // When FindTable() fails to open an SST, both sub-block modes fall back to
+  // the kNone per-file estimate (counting the full file on suffix overlaps)
+  // and return OK.
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.max_open_files = 10;
+  options.skip_stats_update_on_db_open = true;
+  DestroyAndReopen(options);
+
+  const std::string val(100, 'o');
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  // Reopen with skip_stats_update_on_db_open so the SST is not yet cached in
+  // the table cache.
+  Reopen(options);
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "TableCache::GetTableReader:BeforeOpenFile", [](void* arg) {
+        Status* s = static_cast<Status*>(arg);
+        *s = Status::IOError("injected table open error");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  const uint64_t sz_none =
+      get_size(Key(50), Key(200),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t sz_cache = get_size(
+      Key(50), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  const uint64_t sz_read = get_size(
+      Key(50), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_GT(sz_none, 0U);
+  ASSERT_EQ(sz_cache, sz_none);
+  ASSERT_EQ(sz_read, sz_none);
+}
+
 TEST_F(DBTest, Snapshot) {
   env_->SetMockSleep();
   anon::OptionsOverride options_override;

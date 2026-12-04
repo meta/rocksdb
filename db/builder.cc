@@ -368,7 +368,8 @@ Status BuildTable(
             meta->compensated_range_deletion_size += versions->ApproximateSize(
                 approx_opts, tboptions.read_options, version, kv.first.Encode(),
                 tombstone_end.Encode(), 0 /* start_level */, -1 /* end_level */,
-                TableReaderCaller::kFlush);
+                TableReaderCaller::kFlush, /*blob_accounting=*/nullptr,
+                /*out_status=*/nullptr);
           }
           last_tombstone_start_user_key = range_del_it->start_key();
         }

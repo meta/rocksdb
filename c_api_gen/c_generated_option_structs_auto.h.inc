@@ -999,6 +999,14 @@ extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_size_approximation_options_get_allow_expensive_query(
     rocksdb_size_approximation_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void
+rocksdb_size_approximation_options_set_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt, int v);
+
+extern ROCKSDB_LIBRARY_API int
+rocksdb_size_approximation_options_get_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt);
+
 /* LiveFilesStorageInfoOptions */
 
 extern ROCKSDB_LIBRARY_API void

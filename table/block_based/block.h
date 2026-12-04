@@ -806,6 +806,37 @@ class BlockIter : public InternalIteratorBase<TValue> {
   // Otherwise, it's the start of the restart array.
   inline uint32_t GetKeysEndOffset() const { return keys_end_offset_; }
 
+  // Return the total byte size of key and value data stored in this block
+  // (excluding any common-prefix header and the restart array). Covers both
+  // interleaved and separated-KV block layouts because the values section
+  // immediately precedes the restart array (`restarts_`).
+  inline uint32_t GetDataSize() const {
+    return restarts_ > common_prefix_size_ ? restarts_ - common_prefix_size_
+                                           : 0;
+  }
+
+  // Return the number of key and value bytes stored before the current entry,
+  // excluding the common-prefix header and the restart array.
+  // - Interleaved layout: entry offset minus `common_prefix_size_`.
+  // - Separated-KV layout: position in the key section plus position in the
+  //   value section (bytes of all earlier keys plus bytes of all earlier
+  //   values). Both sections precede `restarts_`, so the sum ends at
+  //   GetDataSize() when `!Valid()`.
+  inline uint32_t CurrentDataOffset() const {
+    if (!Valid()) {
+      return GetDataSize();
+    }
+    const uint32_t key_offset =
+        current_ > common_prefix_size_ ? current_ - common_prefix_size_ : 0;
+    if (values_section_ != nullptr) {
+      assert(value_.data() >= values_section_);
+      const uint32_t value_offset =
+          static_cast<uint32_t>(value_.data() - values_section_);
+      return key_offset + value_offset;
+    }
+    return key_offset;
+  }
+
   uint32_t GetRestartPoint(uint32_t index) const {
     assert(index < num_restarts_);
     uint32_t offset =

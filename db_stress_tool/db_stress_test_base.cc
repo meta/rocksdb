@@ -4794,6 +4794,9 @@ Status StressTest::TestApproximateSize(
     sao.include_memtables = thread->rand.OneIn(2);
     sao.include_blob_files = thread->rand.OneIn(2);
     sao.allow_expensive_query = thread->rand.OneIn(2);
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            thread->rand.Uniform(3));
     if (sao.include_memtables || sao.include_blob_files) {
       sao.include_files = thread->rand.OneIn(2);
     }

@@ -856,6 +856,33 @@ uint64_t TableCache::ApproximateSize(
   return result;
 }
 
+bool TableCache::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, const Slice& start, const Slice& end,
+    const FileMetaData& file_meta, TableReaderCaller caller,
+    const InternalKeyComparator& internal_comparator,
+    const MutableCFOptions& mutable_cf_options, bool block_cache_only,
+    bool end_past_file, uint64_t* out_size, Status* out_status) {
+  assert(out_size != nullptr);
+  *out_size = 0;
+  bool handled = false;
+  TableReader* table_reader = nullptr;
+  TypedHandle* table_handle = nullptr;
+  Status s =
+      FindTable(read_options, file_options_, internal_comparator, file_meta,
+                &table_handle, mutable_cf_options, &table_reader);
+
+  if (s.ok() && table_reader != nullptr) {
+    handled = table_reader->ApproximateSizeSubBlock(
+        read_options, start, end, caller, block_cache_only, end_past_file,
+        out_size, out_status);
+  }
+  if (table_handle != nullptr) {
+    cache_.Release(table_handle);
+  }
+
+  return handled;
+}
+
 void TableCache::ReleaseObsolete(Cache* cache, uint64_t file_number,
                                  Cache::Handle* h,
                                  uint32_t uncache_aggressiveness) {

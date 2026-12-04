@@ -6901,6 +6901,14 @@ Status DBImpl::GetApproximateSizes(const SizeApproximationOptions& options,
       !options.include_blob_files) {
     return Status::InvalidArgument("Invalid options");
   }
+  if (options.sub_block_estimation_mode !=
+          SizeApproximationOptions::SubBlockEstimationMode::kNone &&
+      options.sub_block_estimation_mode !=
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly &&
+      options.sub_block_estimation_mode !=
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks) {
+    return Status::InvalidArgument("Invalid sub_block_estimation_mode");
+  }
 
   const Comparator* const ucmp = column_family->GetComparator();
   assert(ucmp);
@@ -7038,11 +7046,16 @@ Status DBImpl::GetApproximateSizes(const SizeApproximationOptions& options,
                                    options.allow_expensive_query &&
                                    live_blob_bytes > 0;
     if (options.include_files || options.include_blob_files) {
+      Status approx_s;
       sst_size_in_range = versions_->ApproximateSize(
           options, read_options, v, k1.Encode(), k2.Encode(),
           /*start_level=*/0,
           /*end_level=*/-1, TableReaderCaller::kUserApproximateSize,
-          use_blob_metadata ? &blob_accounting : nullptr);
+          use_blob_metadata ? &blob_accounting : nullptr, &approx_s);
+      if (!approx_s.ok()) {
+        ReturnAndCleanupSuperVersion(cfd, sv);
+        return approx_s;
+      }
     }
     const uint64_t referenced_blob_bytes_in_range =
         blob_accounting.referenced_blob_bytes;
