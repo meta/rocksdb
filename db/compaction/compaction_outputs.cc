@@ -911,7 +911,8 @@ Status CompactionOutputs::AddRangeDels(
                   approx_opts, read_options, compaction_->input_version(),
                   tombstone_start.Encode(), tombstone_end.Encode(),
                   compaction_->output_level() + 1 /* start_level */,
-                  -1 /* end_level */, kCompaction);
+                  -1 /* end_level */, kCompaction, /*blob_accounting=*/nullptr,
+                  /*out_status=*/nullptr);
           meta.compensated_range_deletion_size += approximate_covered_size;
         }
       }

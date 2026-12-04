@@ -11793,6 +11793,17 @@ unsigned char rocksdb_size_approximation_options_get_allow_expensive_query(
   return opt->rep.allow_expensive_query;
 }
 
+void rocksdb_size_approximation_options_set_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt, int v) {
+  opt->rep.sub_block_estimation_mode =
+      static_cast<decltype(opt->rep.sub_block_estimation_mode)>(v);
+}
+
+int rocksdb_size_approximation_options_get_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt) {
+  return static_cast<int>(opt->rep.sub_block_estimation_mode);
+}
+
 /* LiveFilesStorageInfoOptions */
 
 void rocksdb_livefiles_storage_info_options_set_include_checksum_info(

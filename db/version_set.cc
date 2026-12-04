@@ -8390,7 +8390,8 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
                                      Version* v, const Slice& start,
                                      const Slice& end, int start_level,
                                      int end_level, TableReaderCaller caller,
-                                     BlobSizeAccounting* blob_accounting) {
+                                     BlobSizeAccounting* blob_accounting,
+                                     Status* out_status) {
   const auto& icmp = v->cfd_->internal_comparator();
 
   if (blob_accounting != nullptr) {
@@ -8460,8 +8461,14 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
   // searching the intersecting files that is required only for a more precise
   // calculation of the total size.
 
-  autovector<FdWithKeyRange*, 32> first_files;
-  autovector<FdWithKeyRange*, 16> last_files;
+  struct IntersectingFile {
+    const FdWithKeyRange* file;
+    // kNone uses this to call the cheaper ApproximateOffsetOf(end) on a
+    // level's distinct last file. Sub-block mode ignores it because refinement
+    // needs both bounds.
+    bool is_last_file;
+  };
+  autovector<IntersectingFile, 48> intersecting_files;
 
   // scan all the levels
   for (int level = start_level; level < end_level; ++level) {
@@ -8473,10 +8480,12 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
 
     if (level == 0) {
       // level 0 files are not in sorted order, we need to iterate through
-      // the list to compute the total bytes that require scanning,
-      // so handle the case explicitly (similarly to first_files case)
+      // the list to compute the total bytes that require scanning, so handle
+      // the case explicitly (the same as the first intersecting file of other
+      // levels)
       for (size_t i = 0; i < files_brief.num_files; i++) {
-        first_files.push_back(&files_brief.files[i]);
+        intersecting_files.push_back(
+            {&files_brief.files[i], /*is_last_file=*/false});
       }
       continue;
     }
@@ -8515,10 +8524,12 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
 
     // save the first and the last files (which may be the same file), so we
     // can scan them later.
-    first_files.push_back(&files_brief.files[idx_start]);
+    intersecting_files.push_back(
+        {&files_brief.files[idx_start], /*is_last_file=*/false});
     if (idx_start != idx_end) {
       // we need to estimate size for both files, only if they are different
-      last_files.push_back(&files_brief.files[idx_end]);
+      intersecting_files.push_back(
+          {&files_brief.files[idx_end], /*is_last_file=*/true});
     }
   }
 
@@ -8544,11 +8555,8 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
       intersecting_unknown_sst_bytes += file_size;
     }
   };
-  for (const auto* file_ptr : first_files) {
-    account_intersecting_file(*file_ptr);
-  }
-  for (const auto* file_ptr : last_files) {
-    account_intersecting_file(*file_ptr);
+  for (const IntersectingFile& entry : intersecting_files) {
+    account_intersecting_file(*entry.file);
   }
   TEST_SYNC_POINT_CALLBACK(
       "VersionSet::ApproximateSize:IntersectingReferencedBlobBytes",
@@ -8569,24 +8577,35 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
           intersecting_referenced_blob_bytes / 2;
       blob_accounting->unknown_sst_bytes += intersecting_unknown_sst_bytes / 2;
     }
-  } else {
-    // Estimate for all the first files (might also be last files), at each
-    // level
-    for (const auto file_ptr : first_files) {
+  } else if (options.sub_block_estimation_mode ==
+             SizeApproximationOptions::SubBlockEstimationMode::kNone) {
+    for (const IntersectingFile& entry : intersecting_files) {
+      // For a level's distinct last file, ApproximateOffsetOf is more
+      // efficient than ApproximateSize.
       const uint64_t file_size =
-          ApproximateSize(read_options, v, *file_ptr, start, end, caller);
+          entry.is_last_file
+              ? ApproximateOffsetOf(read_options, v, *entry.file, end, caller)
+              : ApproximateSize(read_options, v, *entry.file, start, end,
+                                caller);
       total_full_size += file_size;
-      account_file(*file_ptr, file_size);
+      account_file(*entry.file, file_size);
     }
-
-    // Estimate for all the last files, at each level
-    for (const auto file_ptr : last_files) {
-      // We could use ApproximateSize here, but calling ApproximateOffsetOf
-      // directly is just more efficient.
+  } else {
+    const bool block_cache_only =
+        options.sub_block_estimation_mode ==
+        SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly;
+    // Each intersecting file decides independently whether its overlap needs
+    // sub-block refinement so widening [start, end) cannot disable refinement
+    // on another file and shrink the total estimate.
+    for (const IntersectingFile& entry : intersecting_files) {
       const uint64_t file_size =
-          ApproximateOffsetOf(read_options, v, *file_ptr, end, caller);
+          ApproximateSizeSubBlock(read_options, v, *entry.file, start, end,
+                                  caller, block_cache_only, out_status);
+      if (out_status != nullptr && !out_status->ok()) {
+        return 0;
+      }
       total_full_size += file_size;
-      account_file(*file_ptr, file_size);
+      account_file(*entry.file, file_size);
     }
   }
 
@@ -8658,6 +8677,42 @@ uint64_t VersionSet::ApproximateSize(const ReadOptions& read_options,
   const MutableCFOptions& cf_opts = v->GetMutableCFOptions();
   return table_cache->ApproximateSize(read_options, start, end,
                                       *f.file_metadata, caller, icmp, cf_opts);
+}
+
+uint64_t VersionSet::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, Version* v, const FdWithKeyRange& f,
+    const Slice& start, const Slice& end, TableReaderCaller caller,
+    bool block_cache_only, Status* out_status) {
+  assert(v);
+  const InternalKeyComparator& icmp = v->cfd_->internal_comparator();
+  assert(icmp.Compare(start, end) <= 0);
+
+  if (icmp.Compare(f.largest_key, start) <= 0 ||
+      icmp.Compare(f.smallest_key, end) > 0) {
+    return 0;
+  }
+
+  if (icmp.Compare(f.smallest_key, start) >= 0 &&
+      icmp.Compare(f.largest_key, end) <= 0) {
+    return f.fd.GetFileSize();
+  }
+
+  const bool end_past_file = icmp.Compare(f.largest_key, end) < 0;
+  TableCache* table_cache = v->cfd_->table_cache();
+  if (table_cache == nullptr) {
+    return 0;
+  }
+  const MutableCFOptions& cf_opts = v->GetMutableCFOptions();
+  uint64_t result = 0;
+  if (table_cache->ApproximateSizeSubBlock(
+          read_options, start, end, *f.file_metadata, caller, icmp, cf_opts,
+          block_cache_only, end_past_file, &result, out_status)) {
+    return result;
+  }
+  // Table format does not support sub-block refinement (e.g. PlainTable,
+  // CuckooTable) or table open / index read failed; fall back to the kNone
+  // per-file estimate.
+  return ApproximateSize(read_options, v, f, start, end, caller);
 }
 
 void VersionSet::RemoveLiveFiles(

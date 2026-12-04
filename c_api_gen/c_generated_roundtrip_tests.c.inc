@@ -1151,6 +1151,14 @@ static void rocksdb_roundtrip_test_rocksdb_size_approximation_options(void) {
   rocksdb_size_approximation_options_set_include_memtables(obj, 0);
   CheckCondition(
       rocksdb_size_approximation_options_get_include_memtables(obj) == 0);
+  rocksdb_size_approximation_options_set_sub_block_estimation_mode(obj, 1);
+  CheckCondition(
+      rocksdb_size_approximation_options_get_sub_block_estimation_mode(obj) ==
+      1);
+  rocksdb_size_approximation_options_set_sub_block_estimation_mode(obj, 0);
+  CheckCondition(
+      rocksdb_size_approximation_options_get_sub_block_estimation_mode(obj) ==
+      0);
   rocksdb_size_approximation_options_destroy(obj);
 }
 

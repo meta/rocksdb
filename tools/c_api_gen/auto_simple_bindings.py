@@ -322,6 +322,7 @@ OPTION_STRUCTS_GROUP = OutputGroup(
             c_receiver_name="opt",
             c_prefix="rocksdb_size_approximation_options",
             mode="options",
+            enum_types=("SubBlockEstimationMode",),
         ),
         FamilyConfig(
             struct_name="LiveFilesStorageInfoOptions",

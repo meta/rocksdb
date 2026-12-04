@@ -1885,7 +1885,8 @@ class VersionSet {
                            const Slice& start, const Slice& end,
                            int start_level, int end_level,
                            TableReaderCaller caller,
-                           BlobSizeAccounting* blob_accounting = nullptr);
+                           BlobSizeAccounting* blob_accounting,
+                           Status* out_status);
 
   // Return the size of the current manifest file
   uint64_t manifest_file_size() const { return manifest_file_size_; }
@@ -2065,6 +2066,13 @@ class VersionSet {
   uint64_t ApproximateSize(const ReadOptions& read_options, Version* v,
                            const FdWithKeyRange& f, const Slice& start,
                            const Slice& end, TableReaderCaller caller);
+
+  // Like ApproximateSize(), with sub-block refinement for small ranges when
+  // supported by the table reader.
+  uint64_t ApproximateSizeSubBlock(const ReadOptions& read_options, Version* v,
+                                   const FdWithKeyRange& f, const Slice& start,
+                                   const Slice& end, TableReaderCaller caller,
+                                   bool block_cache_only, Status* out_status);
 
   struct MutableCFState {
     uint64_t log_number = 0;
