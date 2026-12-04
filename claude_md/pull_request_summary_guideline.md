@@ -49,6 +49,13 @@ convinced, or to avoid being misled? If they would not miss it, cut it.
   work look worse than it was. Say where the problem shows up for users (the
   workload or scenario that hit it), and link the earlier changes that shaped
   the behavior.
+- **Fixing a plain mistake** (code that never matched its contract or intent):
+  state the symptom and who it reaches, then the cause in a sentence or two.
+  It is an oversight, not a mystery; do not build suspense. Let the scope
+  follow from the cause or the testing gap instead of listing affected and
+  unaffected cases, unless the consequences are severe (data loss,
+  corruption, stuck operations) or the scope is surprising. If the fix
+  restores the documented contract, say so.
 - **Adding something new:** keep the motivation and the description of its
   capabilities and characteristics simple, even when the implementation is
   complex. Describe what it offers and what it costs, not how each part works.
@@ -72,14 +79,18 @@ convinced, or to avoid being misled? If they would not miss it, cut it.
 ## Narrative order
 
 For a change to existing behavior, tell the story in this order, not
-necessarily with all of these nor with these exact headings:
+necessarily with all of these nor with these exact headings. If the problem
+can be understood without background, open with it: what goes wrong, for
+whom, since which release, and what is not affected. Put background first
+only when the problem depends on it, and keep it short.
 
-1. **Background** that a typical RocksDB user or developer may not know or
-   readily recall, chosen so that it leads to the problem.
-2. **The problem**: the tension, gap, or failure that the background reveals.
-3. **Current behavior** in detail: the conditions that activate it (options,
-   call ordering, storage mode, concurrency, file format, platform, workload)
-   and important cases that are not affected.
+1. **Background**, when needed, that a typical RocksDB user or developer may
+   not know or readily recall, chosen so that it leads to the problem.
+2. **The problem**: the tension, gap, or failure, and who it affects.
+3. **Current behavior**, in as much detail as readers need to understand it
+   and judge whether they are affected: the conditions that activate it
+   (options, call ordering, storage mode, concurrency, file format, platform,
+   workload) and important cases that are not affected.
 4. **New behavior**: the new contract and its externally visible effect,
    before implementation mechanics.
 5. **How and why**: the essential implementation choices, why they are
@@ -90,8 +101,8 @@ necessarily with all of these nor with these exact headings:
    especially where it is not obvious why a file is involved.
 
 A new feature whose essence makes its motivation obvious may lead with what is
-new. A focused fix often reads best as a few paragraphs in the same order:
-problem and root cause, trigger and unaffected cases, fix, evidence.
+new. A focused fix often reads best as a few short paragraphs: the problem
+and who it affects, the cause, the fix, and the evidence.
 
 Use headings once a summary grows beyond about three paragraphs. If the first
 section needs a heading, call it `Background`, not "Why the change is
@@ -168,6 +179,12 @@ rather than "creation time".
 
 - Make clear whether each statement describes the state before or after the
   change. A paragraph break between the two often helps.
+- Open each paragraph with its point. A first sentence that is true by
+  definition, or that only sets up a "However", wastes the reader's attention.
+- Give the change its own paragraph; do not tack it onto the end of the
+  paragraph explaining the cause.
+- State conclusions ("nothing inside RocksDB reads these levels") rather than
+  every check behind them, unless a surprising claim needs the evidence.
 - Do not use a bare "this" as a pronoun; write "this change" or "this option".
 - The summary must stand on its own without the title, and must explain the
   title's headline claim.
