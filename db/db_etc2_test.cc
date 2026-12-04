@@ -7841,6 +7841,24 @@ TEST_F(DBTest2, VariousFileTemperatures) {
                                            {kCurrentFile, 1},
                                            {kOptionsFile, 1}}));
 
+      // The table file written by recovery from "dog" in the WAL uses
+      // default_write_temperature, both in the FileSystem and in the DB
+      // metadata
+      {
+        TCM expected;
+        expected[options.default_write_temperature] += 2;
+        expected[options.last_level_temperature] += 1;
+        ASSERT_EQ(test_fs->CountCurrentSstFilesByTemp(), expected);
+
+        std::vector<LiveFileMetaData> metadata;
+        db_->GetLiveFilesMetaData(&metadata);
+        TCM from_metadata;
+        for (const auto& m : metadata) {
+          from_metadata[m.temperature] += 1;
+        }
+        ASSERT_EQ(from_metadata, expected);
+      }
+
       Destroy(options);
     }
   }
