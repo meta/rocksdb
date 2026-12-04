@@ -1783,6 +1783,109 @@ TEST_F(CompactionServiceTest, SuccessfulWaitWithFailedResultInstallsNoOutput) {
   EXPECT_EQ(Get("key"), "value");
 }
 
+class CompactionServiceUdtTest : public CompactionServiceTest {
+ protected:
+  static constexpr int kNumKeys = 10;
+
+  void OpenWithUdt(bool persist_user_defined_timestamps) {
+    options_ = CurrentOptions();
+    options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    options_.persist_user_defined_timestamps = persist_user_defined_timestamps;
+    options_.allow_concurrent_memtable_write = false;
+    options_.disable_auto_compactions = true;
+    ReopenWithCompactionService(&options_);
+  }
+
+  void WriteTwoVersionsAndCompactRemotely() {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(1),
+                         "old_value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(3),
+                         "new_value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    auto my_cs = GetCompactionService();
+    ASSERT_EQ(1, my_cs->GetCompactionNum());
+    ASSERT_EQ(CompactionServiceJobStatus::kSuccess,
+              my_cs->GetFinalCompactionServiceJobStatus());
+    ASSERT_EQ("0,1", FilesPerLevel(0));
+  }
+
+  const FileMetaData* RemoteOutputFile() {
+    ColumnFamilyData* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(
+                                db_->DefaultColumnFamily())
+                                ->cfd();
+    return cfd->current()->storage_info()->LevelFiles(1)[0];
+  }
+
+  void VerifyValues(uint64_t read_ts, const std::string& value_prefix) {
+    const std::string encoded_read_ts = Ts(read_ts);
+    Slice read_ts_slice = encoded_read_ts;
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    for (int i = 0; i < kNumKeys; i++) {
+      std::string value;
+      ASSERT_OK(db_->Get(ro, Key(i), &value));
+      ASSERT_EQ(value_prefix + std::to_string(i), value);
+    }
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      count++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(kNumKeys, count);
+  }
+
+  void VerifyTimestampRange() {
+    const FileMetaData* output = RemoteOutputFile();
+    ASSERT_TRUE(output->user_defined_timestamps_persisted);
+    ASSERT_EQ(Ts(1), output->min_timestamp);
+    ASSERT_EQ(Ts(3), output->max_timestamp);
+  }
+
+  void ReopenAllColumnFamilies() {
+    ASSERT_OK(TryReopenWithColumnFamilies(
+        {kDefaultColumnFamilyName, "cf_1", "cf_2", "cf_3"}, options_));
+  }
+
+  static std::string Ts(uint64_t ts) {
+    std::string encoded;
+    PutFixed64(&encoded, ts);
+    return encoded;
+  }
+
+  Options options_;
+};
+
+TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/false);
+  ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_FALSE(RemoteOutputFile()->user_defined_timestamps_persisted);
+  ASSERT_NO_FATAL_FAILURE(ReopenAllColumnFamilies());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+}
+
+TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true);
+  ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+  ASSERT_NO_FATAL_FAILURE(ReopenAllColumnFamilies());
+  ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+}
+
 namespace {
 
 // A CompressionManager that records, per GetCompressorForSST() call, whether
