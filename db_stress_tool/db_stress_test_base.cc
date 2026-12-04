@@ -854,8 +854,15 @@ bool StressTest::LazyEntityReadEnabled() const {
   //     exercise or to compare against the eager txn read (which also sees the
   //     txn's own uncommitted writes). Adding a Transaction-level lazy API is
   //     the tracked follow-up; until then this is a documented API limitation.
+  //
+  // A third exclusion is not an API limitation: in-place updates. With
+  // inplace_update_support, DB::GetSnapshot() returns nullptr, so the lazy
+  // checks (MaybeTestGetEntityLazy() and MaybeTestMultiGetEntityLazy()) cannot
+  // pin the snapshot they need. tools/db_crashtest.py also sets
+  // lazy_entity_read_one_in to 0 in that mode.
   return FLAGS_lazy_entity_read_one_in > 0 && FLAGS_open_files == -1 &&
-         FLAGS_user_timestamp_size == 0 && !FLAGS_use_txn;
+         FLAGS_user_timestamp_size == 0 && !FLAGS_use_txn &&
+         !FLAGS_inplace_update_support;
 }
 
 namespace {
@@ -881,6 +888,13 @@ void StressTest::MaybeTestGetEntityLazy(
   // resolution below always run; the eager-reference comparison is additionally
   // done only when DB verification is enabled.
   const bool verify = !FLAGS_skip_verifydb;
+  // Both reads use the same snapshot. When SnapshotReadsMayChange() is true, a
+  // compaction filter run between the two reads can turn a value that the
+  // snapshot sees into a deletion. Both reads are then correct but can differ,
+  // so the comparison with the eager read is skipped. The lazy read and its
+  // resolution still run, and their errors are still reported when DB
+  // verification is on.
+  const bool compare_with_eager = verify && !SnapshotReadsMayChange();
 
   // When the caller supplies `eager_reference`, it is the entity the caller
   // already read (and verified) under read_opts.snapshot; reuse that snapshot
@@ -915,7 +929,7 @@ void StressTest::MaybeTestGetEntityLazy(
   PinnableWideColumns own_eager;
   const WideColumns* reference = nullptr;
   EagerPresence presence = EagerPresence::kUnknown;
-  if (verify) {
+  if (compare_with_eager) {
     if (eager_reference != nullptr) {
       reference = eager_reference;
       presence = EagerPresence::kFound;
@@ -952,7 +966,8 @@ void StressTest::MaybeTestGetEntityLazy(
 
   // Lazy read found the entity: exercise the resolver, comparing against the
   // eager reference when we have one.
-  ResolveLazyEntity(thread, key.ToString(), reference, lazy);
+  ResolveLazyEntity(thread, key.ToString(), reference, /*report_errors=*/verify,
+                    lazy);
 }
 
 namespace {
@@ -1016,6 +1031,10 @@ void StressTest::MaybeTestMultiGetEntityLazy(
                                          eager_references->size() == num_keys));
 
   const bool verify = !FLAGS_skip_verifydb;
+  // See MaybeTestGetEntityLazy(): when SnapshotReadsMayChange() is true, a
+  // compaction filter run between the eager and the lazy read can change what
+  // the snapshot returns, so the comparison with the eager read is skipped.
+  const bool compare_with_eager = verify && !SnapshotReadsMayChange();
 
   ReadOptions ro = read_opts;
   std::unique_ptr<ManagedSnapshot> local_snapshot;
@@ -1044,10 +1063,10 @@ void StressTest::MaybeTestMultiGetEntityLazy(
 
   // Reference source: caller-supplied per-key columns (already read and
   // verified under the caller's snapshot) or, absent that, an eager
-  // MultiGetEntity we issue here. Only needed when verifying.
+  // MultiGetEntity we issue here. Only needed when comparing with it.
   std::vector<PinnableWideColumns> own_eager;
   std::vector<Status> own_eager_statuses;
-  if (verify && eager_references == nullptr) {
+  if (compare_with_eager && eager_references == nullptr) {
     own_eager.resize(num_keys);
     own_eager_statuses.resize(num_keys);
     db_->MultiGetEntity(ro, cfh, num_keys, keys, own_eager.data(),
@@ -1055,15 +1074,15 @@ void StressTest::MaybeTestMultiGetEntityLazy(
   }
 
   // When eager_references == nullptr the fallbacks (own_eager_statuses /
-  // own_eager) are populated only in the verify path; guard against a future
-  // caller reaching these lambdas outside it.
+  // own_eager) are populated only when comparing with the eager read; guard
+  // against a future caller reaching these lambdas outside that path.
   auto eager_status = [&](size_t i) -> const Status& {
-    assert(verify || eager_references != nullptr);
+    assert(compare_with_eager || eager_references != nullptr);
     return eager_references != nullptr ? (*eager_references)[i].status
                                        : own_eager_statuses[i];
   };
   auto eager_presence = [&](size_t i) -> EagerPresence {
-    if (!verify) {
+    if (!compare_with_eager) {
       return EagerPresence::kUnknown;
     }
     const Status& es = eager_status(i);
@@ -1076,7 +1095,7 @@ void StressTest::MaybeTestMultiGetEntityLazy(
     return EagerPresence::kUnknown;  // e.g. injected error
   };
   auto eager_columns = [&](size_t i) -> const WideColumns* {
-    assert(verify || eager_references != nullptr);
+    assert(compare_with_eager || eager_references != nullptr);
     if (!eager_status(i).ok()) {
       return nullptr;
     }
@@ -1178,13 +1197,10 @@ void StressTest::MaybeTestMultiGetEntityLazy(
   }
 
   for (size_t j = 0; j < chosen.size(); ++j) {
-    const WideColumns* reference = entity_ref[chosen[j].first];
-    if (reference == nullptr) {
-      continue;  // exercise-only entity: resolved for crash coverage, no
-                 // compare
-    }
+    // A resolve error does not depend on the eager read, so it is reported
+    // whenever DB verification is on, also for an entity with no reference.
     if (!statuses[j].ok()) {
-      if (!IsErrorInjectedAndRetryable(statuses[j])) {
+      if (verify && !IsErrorInjectedAndRetryable(statuses[j])) {
         shared->SetVerificationFailure();
         fprintf(stderr,
                 "MultiGetEntityLazy column resolve error for key %s: %s\n",
@@ -1192,6 +1208,10 @@ void StressTest::MaybeTestMultiGetEntityLazy(
                 statuses[j].ToString().c_str());
       }
       continue;
+    }
+    const WideColumns* reference = entity_ref[chosen[j].first];
+    if (reference == nullptr) {
+      continue;  // no reference: resolved without a byte comparison
     }
     const Slice expected =
         ExpectedLazySlice((*reference)[chosen[j].second].value(),
@@ -1255,14 +1275,16 @@ bool StressTest::CheckLazyEntityEnumeration(ThreadState* thread,
 
 void StressTest::ResolveLazyEntity(ThreadState* thread, const std::string& key,
                                    const WideColumns* reference,
+                                   bool report_errors,
                                    LazyWideColumns& lazy) const {
   if (!CheckLazyEntityEnumeration(thread, key, reference, lazy)) {
     return;
   }
 
   // Resolve a random subset of columns (possibly none, possibly all) in one
-  // MultiResolve call. This exercises the resolver for crash coverage; when a
-  // reference is available it also verifies the resolved bytes.
+  // MultiResolve call. This exercises the resolver for crash coverage. With
+  // report_errors it also reports resolve errors, and when a reference is
+  // available it also verifies the resolved bytes.
   std::vector<size_t> chosen;
   const size_t num_columns = lazy.size();
   for (size_t c = 0; c < num_columns; ++c) {
@@ -1298,19 +1320,16 @@ void StressTest::ResolveLazyEntity(ThreadState* thread, const std::string& key,
   SharedState* const shared = thread->shared;
   const Status ms = lazy.MultiResolve(reads);
   if (!ms.ok()) {
-    if (reference && !IsErrorInjectedAndRetryable(ms)) {
+    if (report_errors && !IsErrorInjectedAndRetryable(ms)) {
       shared->SetVerificationFailure();
       fprintf(stderr, "LazyWideColumns::MultiResolve error for key %s: %s\n",
               StringToHex(key).c_str(), ms.ToString().c_str());
     }
     return;
   }
-  if (reference == nullptr) {
-    return;  // exercise-only (e.g. skip_verifydb): nothing to compare
-  }
   for (size_t j = 0; j < chosen.size(); ++j) {
     if (!statuses[j].ok()) {
-      if (!IsErrorInjectedAndRetryable(statuses[j])) {
+      if (report_errors && !IsErrorInjectedAndRetryable(statuses[j])) {
         shared->SetVerificationFailure();
         fprintf(
             stderr,
@@ -1319,6 +1338,9 @@ void StressTest::ResolveLazyEntity(ThreadState* thread, const std::string& key,
             statuses[j].ToString().c_str());
       }
       continue;
+    }
+    if (reference == nullptr) {
+      continue;  // no reference: resolved without a byte comparison
     }
     const Slice expected = ExpectedLazySlice((*reference)[chosen[j]].value(),
                                              reads[j].offset, reads[j].length);
