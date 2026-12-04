@@ -1,0 +1,1 @@
+`CompactFiles()` now returns `InvalidArgument` for a `CompactionOptions::output_temperature_override` that is not a named `Temperature` value, instead of passing the raw value to the `FileSystem` and the MANIFEST.

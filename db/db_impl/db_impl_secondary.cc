@@ -1955,6 +1955,7 @@ Status DBImplSecondary::CompactWithoutInstallation(
 
   CompactionOptions comp_options;
   comp_options.compression = kDisableCompressionOption;
+  comp_options.output_temperature_override = input.output_temperature_override;
   comp_options.output_file_size_limit = MaxFileSizeForLevel(
       mutable_cf_options, input.output_level, cfd->ioptions().compaction_style,
       vstorage->base_level(),
