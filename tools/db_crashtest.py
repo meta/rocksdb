@@ -1057,8 +1057,6 @@ full_external_table_params = {
     "target_file_size_base": 1024 * 1024,
     "target_file_size_multiplier": 1,
     "write_buffer_size": 1024 * 1024,
-    # RocksDB permits TTL only for factories identifying as block-based.
-    "compaction_ttl": 0,
     # Exercise range deletions while keeping the workload at 100%.
     "delpercent": 4,
     "delrangepercent": 1,
@@ -1071,8 +1069,6 @@ full_external_table_params = {
     # WAL-disabled WBWI state can be lost on a crash before the ingested
     # memtable is flushed, which the expected-state recovery cannot reconstruct.
     "ingest_wbwi_one_in": 0,
-    # RocksDB permits periodic compaction only for block-based factories.
-    "periodic_compaction_seconds": 0,
     # Full external tables do not persist sequence-number-to-time mappings.
     "preclude_last_level_data_seconds": 0,
     "preserve_internal_time_seconds": 0,

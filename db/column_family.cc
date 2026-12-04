@@ -1568,24 +1568,6 @@ Status ColumnFamilyData::ValidateOptions(
         "disallow_memtable_writes");
   }
 
-  if (cf_options.ttl > 0 && cf_options.ttl != kDefaultTtl) {
-    if (!cf_options.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName())) {
-      return Status::NotSupported(
-          "TTL is only supported in Block-Based Table format. ");
-    }
-  }
-
-  if (cf_options.periodic_compaction_seconds > 0 &&
-      cf_options.periodic_compaction_seconds != kDefaultPeriodicCompSecs) {
-    if (!cf_options.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName())) {
-      return Status::NotSupported(
-          "Periodic Compaction is only supported in "
-          "Block-Based Table format. ");
-    }
-  }
-
   const auto* ucmp = cf_options.comparator;
   assert(ucmp);
   if (cf_options.enable_blob_direct_write) {
@@ -1764,6 +1746,22 @@ Status ColumnFamilyData::SetOptions(
     // FIXME: we should call SanitizeOptions() too or consolidate it with
     // ValidateOptions().
     s = ValidateOptions(db_opts, cf_opts);
+  }
+  // A switch to another table format can break a running column family:
+  // existing files are opened with the new factory, and settings derived from
+  // the old one are not updated. For compatibility, only reject a switch to a
+  // non-block-based factory with a different Name() while ttl or
+  // periodic_compaction_seconds is nonzero. Some applications switch with
+  // both options at 0.
+  if (s.ok() && cf_opts.table_factory != mutable_cf_options_.table_factory &&
+      (cf_opts.ttl > 0 || cf_opts.periodic_compaction_seconds > 0) &&
+      !cf_opts.table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName()) &&
+      strcmp(cf_opts.table_factory->Name(),
+             mutable_cf_options_.table_factory->Name()) != 0) {
+    s = Status::NotSupported(
+        "Cannot switch to a non-block-based table factory while ttl or "
+        "periodic compaction is enabled");
   }
   if (s.ok()) {
     mutable_cf_options_ = MutableCFOptions(cf_opts);

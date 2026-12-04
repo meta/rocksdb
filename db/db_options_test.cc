@@ -537,9 +537,16 @@ TEST_F(DBOptionsTest, SetMutableTableOptions) {
   ASSERT_EQ(c_bbto->block_size, 16384);
   ASSERT_EQ(c_bbto->block_restart_interval, 11);
 
-  // Trying to change the table factory fails
+  // Trying to change the table factory fails while ttl or periodic compaction
+  // is on
   ASSERT_NOK(dbfull()->SetOptions(
       cfh, {{"table_factory", TableFactory::kPlainTableName()}}));
+  ASSERT_OK(dbfull()->SetOptions(
+      cfh, {{"ttl", "0"}, {"periodic_compaction_seconds", "172800"}}));
+  ASSERT_TRUE(dbfull()
+                  ->SetOptions(
+                      cfh, {{"table_factory", TableFactory::kPlainTableName()}})
+                  .IsNotSupported());
 
   // Set some on the table and some on the Column Family
   ASSERT_OK(dbfull()->SetOptions(

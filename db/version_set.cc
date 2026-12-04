@@ -4151,9 +4151,12 @@ void VersionStorageInfo::ComputeFilesMarkedForPeriodicCompaction(
     for (auto f : files_[level]) {
       if (!f->being_compacted) {
         // Compute a file's modification time in the following order:
-        // 1. Use file_creation_time table property if it is > 0.
-        // 2. Use oldest_ancestor_time table property if it is > 0.
-        // 3. Use file's mtime metadata if the above two table properties are 0.
+        // 1. Use file_creation_time if it is known (> 0).
+        // 2. Use oldest_ancestor_time if it is known (> 0).
+        // 3. Use file's mtime metadata if neither is known.
+        // The first two come from the MANIFEST, or else from the table
+        // properties of a pinned table reader, which only block-based tables
+        // write.
         // Don't consider the file at all if the modification time cannot be
         // correctly determined based on the above conditions.
         uint64_t file_modification_time = f->TryGetFileCreationTime();
