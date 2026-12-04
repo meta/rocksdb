@@ -10,6 +10,7 @@
 #include "db/log_writer.h"
 
 #include <cstdint>
+#include <string>
 
 #include "file/writable_file_writer.h"
 #include "rocksdb/env.h"
@@ -85,13 +86,91 @@ bool Writer::PublishIfClosed() {
 }
 
 IOStatus Writer::AddRecord(const WriteOptions& write_options,
-                           const Slice& slice, const SequenceNumber& seqno) {
+                           const Slice& slice, const SequenceNumber& seqno,
+                           uint64_t wal_index) {
+  if (!WALIndexEnabled()) {
+    return EmitFragments</*kIndexed=*/false>(write_options, Slice(), slice,
+                                             seqno, /*wal_index=*/0);
+  }
   IOStatus s = MaybeHandleSeenFileWriterError();
   if (!s.ok()) {
     return s;
   }
-  const char* ptr = slice.data();
-  size_t left = slice.size();
+
+  // When WAL index is enabled, an ordering number (wal_index) precedes the
+  // logical record on disk. It counts as part of the record's payload for
+  // checksum and fragmentation, so it survives both, and the reader strips it
+  // before handing the record to upper layers. The number increases with each
+  // record and never wraps -- an exhausted counter fails the write. It is
+  // consecutive across the WAL partition as a whole, not within any single
+  // file.
+  //
+  // Keep the wal_index separate from uncompressed payloads to avoid copying
+  // the entire record. Compression still needs one contiguous input buffer,
+  // and indexed_payload owns that buffer for the loop below.
+  std::string indexed_payload;
+  char encoded_wal_index[kWALIndexSize];
+  Slice wal_index_prefix;
+  Slice payload = slice;
+  {
+    if (wal_index == 0) {
+      return IOStatus::Corruption("WAL index was not assigned");
+    }
+    // wal_index arrives from the caller, so a stale or duplicated value is
+    // reachable in production. Gap detection downstream relies on the values
+    // being strictly increasing, so reject rather than assert: an optimized
+    // build would drop the check and record the out-of-order index.
+    if (wal_index <= last_wal_index_recorded_) {
+      return IOStatus::Corruption(
+          "WAL index is not increasing: " + std::to_string(wal_index) +
+          " follows " + std::to_string(last_wal_index_recorded_));
+    }
+    // Deliberately weaker than the wal_index check above, not an oversight.
+    // last_seqno_recorded_ is a high-watermark kept with std::max below, so it
+    // stays correct whatever order seqnos arrive in, and its only consumer is
+    // the PredecessorWALInfo chain check. Nothing derives ordering from it the
+    // way gap detection derives ordering from wal_index, so a violation here
+    // is a symptom worth catching in debug rather than grounds for failing a
+    // production write.
+    assert(seqno >= last_seqno_recorded_);
+    // The index is consumed by DBImpl before this append, so the append below
+    // can still fail after it was handed out. The invariant gap detection has
+    // to be written against, in full -- all three clauses matter:
+    //
+    //   Every allocated wal_index is on a data record, or under a void record
+    //   covering it, or above every index whose write was acknowledged.
+    //
+    // The third clause is the terminal case: when neither the record nor its
+    // cover can be written, the write path fails and nothing above the burned
+    // index is ever acknowledged, so a gap check that stops at the highest
+    // acknowledged index never reaches it.
+    if (compress_) {
+      indexed_payload.reserve(kWALIndexSize + slice.size());
+      PutFixed64(&indexed_payload, wal_index);
+      indexed_payload.append(slice.data(), slice.size());
+      payload = Slice(indexed_payload);
+    } else {
+      EncodeFixed64(encoded_wal_index, wal_index);
+      wal_index_prefix = Slice(encoded_wal_index, kWALIndexSize);
+    }
+  }
+
+  return EmitFragments</*kIndexed=*/true>(write_options, wal_index_prefix,
+                                          payload, seqno, wal_index);
+}
+
+template <bool kIndexed>
+IOStatus Writer::EmitFragments(const WriteOptions& write_options, Slice prefix,
+                               const Slice& payload,
+                               const SequenceNumber& seqno,
+                               uint64_t wal_index) {
+  assert(kIndexed || prefix.empty());
+  IOStatus s = MaybeHandleSeenFileWriterError();
+  if (!s.ok()) {
+    return s;
+  }
+  const char* ptr = payload.data();
+  size_t left = prefix.size() + payload.size();
 
   // Fragment the record if necessary and emit it.  Note that if slice
   // is empty, we still want to iterate once to emit a single
@@ -137,7 +216,7 @@ IOStatus Writer::AddRecord(const WriteOptions& write_options,
       // physical records (left=0).
       if (compress_ && (compress_start || left == 0)) {
         compress_remaining = compress_->Compress(
-            slice.data(), slice.size(), compressed_buffer_.get(), &left);
+            payload.data(), payload.size(), compressed_buffer_.get(), &left);
 
         if (compress_remaining < 0) {
           // Set failure status
@@ -156,20 +235,22 @@ IOStatus Writer::AddRecord(const WriteOptions& write_options,
 
       const size_t fragment_length = (left < avail) ? left : avail;
 
-      RecordType type;
       const bool end = (left == fragment_length && compress_remaining == 0);
-      if (begin && end) {
-        type = recycle_log_files_ ? kRecyclableFullType : kFullType;
-      } else if (begin) {
-        type = recycle_log_files_ ? kRecyclableFirstType : kFirstType;
-      } else if (end) {
-        type = recycle_log_files_ ? kRecyclableLastType : kLastType;
-      } else {
-        type = recycle_log_files_ ? kRecyclableMiddleType : kMiddleType;
-      }
+      const RecordType type = SelectRecordType<kIndexed>(begin, end);
 
-      s = EmitPhysicalRecord(write_options, type, ptr, fragment_length);
-      ptr += fragment_length;
+      if constexpr (kIndexed) {
+        const size_t prefix_length = std::min(fragment_length, prefix.size());
+        const Slice prefix_fragment(prefix.data(), prefix_length);
+        const size_t payload_length = fragment_length - prefix_length;
+        s = EmitPhysicalRecord(write_options, type, prefix_fragment, ptr,
+                               payload_length);
+        prefix.remove_prefix(prefix_length);
+        ptr += payload_length;
+      } else {
+        s = EmitPhysicalRecordImpl</*kPrefixed=*/false>(
+            write_options, type, Slice(), ptr, fragment_length);
+        ptr += fragment_length;
+      }
       left -= fragment_length;
       begin = false;
     } while (s.ok() && (left > 0 || compress_remaining > 0));
@@ -182,8 +263,220 @@ IOStatus Writer::AddRecord(const WriteOptions& write_options,
 
   if (s.ok()) {
     last_seqno_recorded_ = std::max(last_seqno_recorded_, seqno);
+    if constexpr (kIndexed) {
+      last_wal_index_recorded_ = wal_index;
+    }
   }
 
+  return s;
+}
+
+template <bool kIndexed>
+RecordType Writer::SelectRecordType(bool begin, bool end) const {
+  assert(kIndexed == WALIndexEnabled());
+  if constexpr (kIndexed) {
+    if (begin && end) {
+      return recycle_log_files_ ? kRecyclableWALIndexFullType
+                                : kWALIndexFullType;
+    }
+    if (begin) {
+      return recycle_log_files_ ? kRecyclableWALIndexFirstType
+                                : kWALIndexFirstType;
+    }
+    if (end) {
+      return recycle_log_files_ ? kRecyclableWALIndexLastType
+                                : kWALIndexLastType;
+    }
+    return recycle_log_files_ ? kRecyclableWALIndexMiddleType
+                              : kWALIndexMiddleType;
+  } else {
+    if (begin && end) {
+      return recycle_log_files_ ? kRecyclableFullType : kFullType;
+    }
+    if (begin) {
+      return recycle_log_files_ ? kRecyclableFirstType : kFirstType;
+    }
+    if (end) {
+      return recycle_log_files_ ? kRecyclableLastType : kLastType;
+    }
+    return recycle_log_files_ ? kRecyclableMiddleType : kMiddleType;
+  }
+}
+
+IOStatus Writer::MaybeAddWALIndexMarkerRecord(
+    const WriteOptions& write_options) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+
+  IOStatus s = MaybeHandleSeenFileWriterError();
+  if (!s.ok()) {
+    return s;
+  }
+
+  // The record type alone identifies the file as carrying wal_index, so the
+  // marker needs no payload. The block check still matters: it reserves room
+  // for the header.
+  const std::string empty_payload;
+
+  s = MaybeSwitchToNewBlock(write_options, empty_payload);
+  if (!s.ok()) {
+    return s;
+  }
+
+  RecordType type =
+      recycle_log_files_ ? kRecyclableWALIndexMarkerType : kWALIndexMarkerType;
+  s = EmitPhysicalRecord(write_options, type, Slice(), empty_payload.data(),
+                         empty_payload.size());
+  if (!s.ok()) {
+    return s;
+  }
+
+  if (!manual_flush_) {
+    IOOptions io_opts;
+    s = WritableFileWriter::PrepareIOOptions(write_options, io_opts);
+    if (s.ok()) {
+      s = dest_->Flush(io_opts);
+    }
+  }
+  return s;
+}
+
+IOStatus Writer::AddWALIndexVoidRecord(const WriteOptions& write_options,
+                                       uint64_t lo, uint64_t hi) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+  if (lo == 0 || lo > hi) {
+    return IOStatus::Corruption("invalid WAL index void [" +
+                                std::to_string(lo) + ", " + std::to_string(hi) +
+                                "]");
+  }
+
+  std::string payload;
+  payload.reserve(kWALIndexVoidPayloadSize);
+  PutFixed64(&payload, lo);
+  PutFixed64(&payload, hi);
+  return EmitWALIndexControlRecord(
+      write_options,
+      recycle_log_files_ ? kRecyclableWALIndexVoidType : kWALIndexVoidType,
+      payload);
+}
+
+IOStatus Writer::AddWALIndexSupersessionRecord(
+    const WriteOptions& write_options, uint64_t superseded_wal_number,
+    uint64_t first_superseded_wal_index) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+  if (superseded_wal_number == 0 || superseded_wal_number >= log_number_ ||
+      first_superseded_wal_index == 0) {
+    return IOStatus::Corruption("invalid WAL index supersession of WAL " +
+                                std::to_string(superseded_wal_number) +
+                                " from wal_index " +
+                                std::to_string(first_superseded_wal_index) +
+                                " in WAL " + std::to_string(log_number_));
+  }
+
+  std::string payload;
+  payload.reserve(kWALIndexSupersessionPayloadSize);
+  PutFixed64(&payload, superseded_wal_number);
+  PutFixed64(&payload, first_superseded_wal_index);
+  return EmitWALIndexControlRecord(write_options,
+                                   recycle_log_files_
+                                       ? kRecyclableWALIndexSupersessionType
+                                       : kWALIndexSupersessionType,
+                                   payload);
+}
+
+IOStatus Writer::AddWALIndexProgressRecord(const WriteOptions& write_options,
+                                           uint64_t bound) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+  if (bound == 0) {
+    // A bound counts from 1, and the reader rejects a zero one: fail before
+    // writing rather than leave a record the next open cannot read.
+    return IOStatus::Corruption("invalid WAL index progress bound 0 in WAL " +
+                                std::to_string(log_number_));
+  }
+  if (bound < last_progress_bound_recorded_) {
+    return IOStatus::Corruption(
+        "WAL index progress bound moves backward: " + std::to_string(bound) +
+        " follows " + std::to_string(last_progress_bound_recorded_));
+  }
+
+  std::string payload;
+  payload.reserve(kWALIndexProgressPayloadSize);
+  PutFixed64(&payload, bound);
+  IOStatus s = EmitWALIndexControlRecord(write_options,
+                                         recycle_log_files_
+                                             ? kRecyclableWALIndexProgressType
+                                             : kWALIndexProgressType,
+                                         payload);
+  if (s.ok()) {
+    last_progress_bound_recorded_ = bound;
+  }
+  return s;
+}
+
+IOStatus Writer::AddWALIndexPredecessorSpanRecord(
+    const WriteOptions& write_options, uint64_t predecessor_wal_number,
+    uint64_t first_wal_index, uint64_t last_wal_index) {
+  if (!WALIndexEnabled()) {
+    return IOStatus::OK();
+  }
+  if (predecessor_wal_number == 0 || predecessor_wal_number >= log_number_ ||
+      (first_wal_index == 0) != (last_wal_index == 0) ||
+      first_wal_index > last_wal_index) {
+    return IOStatus::Corruption("invalid WAL index predecessor span of WAL " +
+                                std::to_string(predecessor_wal_number) + " [" +
+                                std::to_string(first_wal_index) + ", " +
+                                std::to_string(last_wal_index) + "] in WAL " +
+                                std::to_string(log_number_));
+  }
+
+  std::string payload;
+  payload.reserve(kWALIndexPredecessorSpanPayloadSize);
+  PutFixed64(&payload, predecessor_wal_number);
+  PutFixed64(&payload, first_wal_index);
+  PutFixed64(&payload, last_wal_index);
+  return EmitWALIndexControlRecord(write_options,
+                                   recycle_log_files_
+                                       ? kRecyclableWALIndexPredecessorSpanType
+                                       : kWALIndexPredecessorSpanType,
+                                   payload);
+}
+
+IOStatus Writer::EmitWALIndexControlRecord(const WriteOptions& write_options,
+                                           RecordType type,
+                                           const std::string& payload) {
+  IOStatus s = MaybeHandleSeenFileWriterError();
+  if (!s.ok()) {
+    return s;
+  }
+
+  s = MaybeSwitchToNewBlock(write_options, payload);
+  if (!s.ok()) {
+    return s;
+  }
+
+  // Deliberately does not touch last_wal_index_recorded_. A control record
+  // describes indices at or behind the high water mark by construction, so the
+  // strictly-increasing check that guards data records would reject it.
+  s = EmitPhysicalRecord(write_options, type, Slice(), payload.data(),
+                         payload.size());
+  if (!s.ok()) {
+    return s;
+  }
+
+  if (!manual_flush_) {
+    IOOptions io_opts;
+    s = WritableFileWriter::PrepareIOOptions(write_options, io_opts);
+    if (s.ok()) {
+      s = dest_->Flush(io_opts);
+    }
+  }
   return s;
 }
 
@@ -204,8 +497,8 @@ IOStatus Writer::AddCompressionTypeRecord(const WriteOptions& write_options) {
   CompressionTypeRecord record(compression_type_);
   std::string encode;
   record.EncodeTo(&encode);
-  s = EmitPhysicalRecord(write_options, kSetCompressionType, encode.data(),
-                         encode.size());
+  s = EmitPhysicalRecord(write_options, kSetCompressionType, Slice(),
+                         encode.data(), encode.size());
   if (s.ok()) {
     if (!manual_flush_) {
       IOOptions io_opts;
@@ -254,7 +547,8 @@ IOStatus Writer::MaybeAddPredecessorWALInfo(const WriteOptions& write_options,
 
   RecordType type = recycle_log_files_ ? kRecyclePredecessorWALInfoType
                                        : kPredecessorWALInfoType;
-  s = EmitPhysicalRecord(write_options, type, encode.data(), encode.size());
+  s = EmitPhysicalRecord(write_options, type, Slice(), encode.data(),
+                         encode.size());
 
   if (!s.ok()) {
     return s;
@@ -299,33 +593,49 @@ IOStatus Writer::MaybeAddUserDefinedTimestampSizeRecord(
     return s;
   }
 
-  return EmitPhysicalRecord(write_options, type, encoded.data(),
+  return EmitPhysicalRecord(write_options, type, Slice(), encoded.data(),
                             encoded.size());
 }
 
 bool Writer::BufferIsEmpty() { return dest_->BufferIsEmpty(); }
 
 IOStatus Writer::EmitPhysicalRecord(const WriteOptions& write_options,
-                                    RecordType t, const char* ptr, size_t n) {
-  assert(n <= 0xffff);  // Must fit in two bytes
+                                    RecordType t, const Slice& prefix,
+                                    const char* ptr, size_t payload_size) {
+  if (prefix.empty()) {
+    return EmitPhysicalRecordImpl</*kPrefixed=*/false>(write_options, t, prefix,
+                                                       ptr, payload_size);
+  }
+  return EmitPhysicalRecordImpl</*kPrefixed=*/true>(write_options, t, prefix,
+                                                    ptr, payload_size);
+}
+
+template <bool kPrefixed>
+IOStatus Writer::EmitPhysicalRecordImpl(const WriteOptions& write_options,
+                                        RecordType t, const Slice& prefix,
+                                        const char* ptr, size_t payload_size) {
+  assert(kPrefixed == !prefix.empty());
+  const size_t total_payload_size =
+      kPrefixed ? prefix.size() + payload_size : payload_size;
+  assert(total_payload_size <= 0xffff);  // Must fit in two bytes
 
   size_t header_size;
   char buf[kRecyclableHeaderSize];
 
   // Format the header
-  buf[4] = static_cast<char>(n & 0xff);
-  buf[5] = static_cast<char>(n >> 8);
+  buf[4] = static_cast<char>(total_payload_size & 0xff);
+  buf[5] = static_cast<char>(total_payload_size >> 8);
   buf[6] = static_cast<char>(t);
 
   uint32_t crc = type_crc_[t];
-  if (t < kRecyclableFullType || t == kSetCompressionType ||
-      t == kPredecessorWALInfoType || t == kUserDefinedTimestampSizeType) {
+  if (!IsRecyclableRecordType(t)) {
     // Legacy record format
-    assert(block_offset_ + kHeaderSize + n <= kBlockSize);
+    assert(block_offset_ + kHeaderSize + total_payload_size <= kBlockSize);
     header_size = kHeaderSize;
   } else {
     // Recyclable record format
-    assert(block_offset_ + kRecyclableHeaderSize + n <= kBlockSize);
+    assert(block_offset_ + kRecyclableHeaderSize + total_payload_size <=
+           kBlockSize);
     header_size = kRecyclableHeaderSize;
 
     // Only encode low 32-bits of the 64-bit log number.  This means
@@ -338,8 +648,17 @@ IOStatus Writer::EmitPhysicalRecord(const WriteOptions& write_options,
   }
 
   // Compute the crc of the record type and the payload.
-  uint32_t payload_crc = crc32c::Value(ptr, n);
-  crc = crc32c::Crc32cCombine(crc, payload_crc, n);
+  // Avoid passing a potentially null pointer for an empty payload.
+  const uint32_t payload_crc =
+      payload_size == 0 ? 0 : crc32c::Value(ptr, payload_size);
+  uint32_t combined_payload_crc = payload_crc;
+  uint32_t prefix_crc = 0;
+  if constexpr (kPrefixed) {
+    prefix_crc = crc32c::Value(prefix.data(), prefix.size());
+    combined_payload_crc =
+        crc32c::Crc32cCombine(prefix_crc, payload_crc, payload_size);
+  }
+  crc = crc32c::Crc32cCombine(crc, combined_payload_crc, total_payload_size);
   crc = crc32c::Mask(crc);  // Adjust for storage
   TEST_SYNC_POINT_CALLBACK("LogWriter::EmitPhysicalRecord:BeforeEncodeChecksum",
                            &crc);
@@ -351,10 +670,17 @@ IOStatus Writer::EmitPhysicalRecord(const WriteOptions& write_options,
   if (s.ok()) {
     s = dest_->Append(Slice(buf, header_size), opts);
   }
-  if (s.ok()) {
-    s = dest_->Append(Slice(ptr, n), opts, Crc32cChecksum(payload_crc));
+  if constexpr (kPrefixed) {
+    if (s.ok()) {
+      s = dest_->Append(prefix, opts, Crc32cChecksum(prefix_crc));
+    }
   }
-  block_offset_ += header_size + n;
+  // Preserve the original zero-length Append for unprefixed empty records.
+  if (s.ok() && (!kPrefixed || payload_size > 0)) {
+    s = dest_->Append(Slice(ptr, payload_size), opts,
+                      Crc32cChecksum(payload_crc));
+  }
+  block_offset_ += header_size + total_payload_size;
   return s;
 }
 

@@ -4742,6 +4742,9 @@ Status StressTest::PrepareOptionsForRestoredDB(Options* options) {
   }
 
   *options = Options(db_options, cf_options);
+  // Not serialized, so the string round trip above drops it.
+  options->experimental_allow_wal_partitions_for_testing =
+      options_.experimental_allow_wal_partitions_for_testing;
   options->best_efforts_recovery = false;
   options->listeners.clear();
   // Avoid dangling/shared file descriptors, for reliable destroy
@@ -7407,6 +7410,26 @@ void InitializeOptionsFromFlags(
 
   options.wal_compression =
       StringToCompressionType(FLAGS_wal_compression.c_str());
+
+  // Go through the registered option parser rather than duplicating the
+  // string->enum mapping, so db_stress accepts exactly what DBOptions does.
+  {
+    DBOptions parsed_db_options;
+    ConfigOptions config_options;
+    config_options.ignore_unknown_options = false;
+    const Status s = GetDBOptionsFromString(
+        config_options, DBOptions(),
+        "partition_wal_usage=" + FLAGS_partition_wal_usage, &parsed_db_options);
+    if (!s.ok()) {
+      fprintf(stderr, "Cannot parse partition_wal_usage: %s\n",
+              FLAGS_partition_wal_usage.c_str());
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
+    }
+    options.partition_wal_usage = parsed_db_options.partition_wal_usage;
+  }
+  options.wal_partitions = FLAGS_wal_partitions;
+  options.experimental_allow_wal_partitions_for_testing =
+      FLAGS_wal_partitions > 1;
 
   options.last_level_temperature =
       StringToTemperature(FLAGS_last_level_temperature.c_str());

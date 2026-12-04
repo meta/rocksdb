@@ -77,6 +77,7 @@
 #include "util/coro_utils.h"
 #include "util/hash.h"
 #include "util/hash_containers.h"
+#include "util/mutexlock.h"
 #include "util/repeatable_thread.h"
 #include "util/stop_watch.h"
 #include "util/thread_local.h"
@@ -283,6 +284,12 @@ class DBImpl : public DB
   void operator=(DBImpl&&) = delete;
 
   ~DBImpl() override;
+
+  // Largest DBOptions::wal_partitions Open() accepts. Each partition owns a
+  // write thread, a WAL file and a merge buffer, sized at construction, and
+  // appends gain nothing once partitions outnumber the device's queue depth;
+  // 64 is four times the most any test or the crash test runs.
+  static constexpr uint32_t kMaxWalPartitions = 64;
 
   // ---- Implementations of the DB interface ----
 
@@ -1188,7 +1195,7 @@ class DBImpl : public DB
   // Whether the WAL is still in logs_, i.e. its writer may still be open. Such
   // a WAL must not be recycled yet: closing the old writer truncates the file
   // to its old size.
-  // REQUIRES: wal_write_mutex_ not held
+  // REQUIRES: no WAL write mutex held
   bool IsWalInLogs(uint64_t wal_number);
 
   // Returns the lower bound file number for SSTs that won't be deleted, even if
@@ -1495,7 +1502,7 @@ class DBImpl : public DB
   bool TEST_UnableToReleaseOldestLog() { return unable_to_release_oldest_log_; }
 
   bool TEST_IsLogGettingFlushed() {
-    return alive_wal_files_.begin()->getting_flushed;
+    return AliveWalFiles(0).begin()->getting_flushed;
   }
 
   Status TEST_SwitchMemtable(ColumnFamilyData* cfd = nullptr);
@@ -1595,8 +1602,10 @@ class DBImpl : public DB
 
   uint64_t TEST_LogfileNumber();
 
-  uint64_t TEST_wals_total_size() const {
-    return wals_total_size_.LoadRelaxed();
+  uint64_t TEST_wals_total_size() const { return WalsTotalSize(); }
+
+  bool TEST_CachedRecoverableStateEmpty() const {
+    return cached_recoverable_state_empty_.load();
   }
 
   void TEST_GetAllBlockCaches(std::unordered_set<const Cache*>* cache_set);
@@ -1625,8 +1634,31 @@ class DBImpl : public DB
 
   uint64_t TEST_GetCurrentLogNumber() {
     InstrumentedMutexLock l(&wal_write_mutex_);
-    assert(!logs_.empty());
-    return logs_.back().number;
+    return CurrentWal().number;
+  }
+
+  size_t TEST_NumWalPartitions() const { return NumWalPartitions(); }
+
+  // As WalPartitionForWrite, with deferred PutEntity ops given by column
+  // family id (the only field routing reads). Null means no deferred ops.
+  static Status TEST_WalPartitionForWrite(
+      const WriteBatch& batch, size_t num_partitions, size_t* wal_partition,
+      const std::vector<uint32_t>* deferred_cf_ids = nullptr);
+
+  // Returns the reusable merge buffer for a WAL partition.
+  const WriteBatch* TEST_GetWalMergeBuffer(size_t partition) {
+    return &WalMergeBuffer(partition);
+  }
+
+  // Acquisitions of sequence_wal_index_mutex_ so far. Tests use it to prove
+  // only the issuing of sequences and WAL indices takes it.
+  uint64_t TEST_SequenceWalIndexMutexTakes() const {
+    return sequence_wal_index_mutex_takes_.load(std::memory_order_relaxed);
+  }
+
+  // The inclusive WAL-number cutoff a file-scoped WAL failure quarantines.
+  uint64_t TEST_WalRecoveryCutoff() const {
+    return wal_recovery_cutoff_.load(std::memory_order_acquire);
   }
 
   void TEST_DeleteObsoleteFiles();
@@ -1639,6 +1671,19 @@ class DBImpl : public DB
 
   static Status TEST_ValidateOptions(const DBOptions& db_options) {
     return ValidateOptions(db_options);
+  }
+
+  // Exposes sequence and optional WAL-index allocation for concurrency tests.
+  IOStatus TEST_AllocateSequenceAndWALIndex(
+      size_t sequence_count, bool write_wal,
+      SequenceNumber* last_sequence_before, uint64_t* wal_index) {
+    return AllocateSequenceAndWALIndex(sequence_count, write_wal,
+                                       last_sequence_before, wal_index);
+  }
+
+  void TEST_SetNextWALIndex(uint64_t next_wal_index) {
+    SequenceWalIndexLock lock(this);
+    next_wal_index_ = next_wal_index;
   }
 #endif  // NDEBUG
 
@@ -1820,7 +1865,7 @@ class DBImpl : public DB
 
   // State below is protected by mutex_
   // With two_write_queues enabled, some of the variables that accessed during
-  // WriteToWAL need different synchronization: wal_empty_, alive_wal_files_,
+  // WriteToWAL need different synchronization: wal_empties_, alive_wal_files_,
   // logs_, cur_wal_number_. Refer to the definition of each variable below for
   // more description.
   //
@@ -1887,8 +1932,14 @@ class DBImpl : public DB
   // all background jobs then attempts to close when close_db_ option is true.
   bool reject_new_background_jobs_ = false;
 
-  // RecoveryContext struct stores the context about version edits along
-  // with corresponding column_family_data and column_family_options.
+  // Identifies an open-ended obsolete suffix in one WAL file.
+  struct WALIndexSupersession {
+    uint64_t wal_number;
+    uint64_t first_obsolete_wal_index;
+  };
+
+  // Stores recovery version edits and the WAL supersessions that must be
+  // persisted before the recovered database becomes writable.
   class RecoveryContext {
    public:
     RecoveryContext() = default;
@@ -1937,6 +1988,7 @@ class DBImpl : public DB
     // All existing data files (SST files and Blob files) found during DB::Open.
     std::vector<std::string> existing_data_files_;
     bool is_new_db_ = false;
+    std::vector<WALIndexSupersession> wal_index_supersessions_;
   };
 
   // Persist options to options file. Must be holding options_mutex_.
@@ -2198,7 +2250,7 @@ class DBImpl : public DB
       const BlobDirectWriteContext& blob_direct_write_ctx);
 
   Status PipelinedWriteImpl(const WriteOptions& options, WriteBatch* updates,
-                            WriteBatch* trace_batch,
+                            WriteBatch* trace_batch, size_t wal_partition,
                             WriteCallback* callback = nullptr,
                             UserWriteCallback* user_write_cb = nullptr,
                             uint64_t* wal_used = nullptr, uint64_t log_ref = 0,
@@ -2225,13 +2277,16 @@ class DBImpl : public DB
   // of the write batch that does not have duplicate keys. When seq_per_batch is
   // not set, each key is a separate sub_batch. Otherwise each duplicate key
   // marks start of a new sub-batch.
-  Status WriteImplWALOnly(
-      WriteThread* write_thread, const WriteOptions& options,
-      WriteBatch* updates, WriteBatch* trace_batch, WriteCallback* callback,
-      UserWriteCallback* user_write_cb, uint64_t* wal_used,
-      const uint64_t log_ref, uint64_t* seq_used, const size_t sub_batch_cnt,
-      PreReleaseCallback* pre_release_callback, const AssignOrder assign_order,
-      const PublishLastSeq publish_last_seq, const bool disable_memtable);
+  Status WriteImplWALOnly(WriteThread* write_thread,
+                          const WriteOptions& options, WriteBatch* updates,
+                          WriteBatch* trace_batch, WriteCallback* callback,
+                          UserWriteCallback* user_write_cb, uint64_t* wal_used,
+                          const uint64_t log_ref, uint64_t* seq_used,
+                          const size_t sub_batch_cnt,
+                          PreReleaseCallback* pre_release_callback,
+                          const AssignOrder assign_order,
+                          const PublishLastSeq publish_last_seq,
+                          const bool disable_memtable, size_t wal_partition);
 
   // write cached_recoverable_state_ to memtable if it is not empty
   // The writer must be the leader in write_thread_ and holding mutex_
@@ -2329,6 +2384,11 @@ class DBImpl : public DB
   // recovery.
   Status LogAndApplyForRecovery(RecoveryContext& recovery_ctx);
 
+  // Sets, lowers or clears the MANIFEST's WAL index guard to match the WALs
+  // that may carry WAL index records once recovery edits are applied. Runs
+  // before Open returns, so before any write can be acknowledged.
+  Status UpdateWALIndexGuard();
+
   // Schedule background work to open and validate SST files asynchronously.
   // Called when open_files_async is enabled.
   void ScheduleAsyncFileOpening();
@@ -2381,6 +2441,7 @@ class DBImpl : public DB
 #ifndef NDEBUG
   friend class DedicatedCompactionPoolTest;
   friend class DBTest_ConcurrentFlushWAL_Test;
+  friend class DBWritePartitionTest;
   friend class DBTest_MixedSlowdownOptionsStop_Test;
   friend class DBCompactionTest_CompactBottomLevelFilesWithDeletions_Test;
   friend class
@@ -2529,9 +2590,13 @@ class DBImpl : public DB
         : need_wal_sync(need_sync), need_wal_dir_sync(need_sync) {}
     bool need_wal_sync = false;
     bool need_wal_dir_sync = false;
+    size_t wal_partition = 0;
     log::Writer* writer = nullptr;
     WalFileNumberSize* wal_file_number_size = nullptr;
     uint64_t prev_size = SIZE_MAX;
+    // Sync writes only. The WAL whose leadership-time fsync failed, which at
+    // N > 1 may belong to another partition; 0 if none failed.
+    uint64_t sync_failed_wal_number = 0;
   };
 
   // PurgeFileInfo is a structure to hold information of files to be deleted in
@@ -2790,6 +2855,11 @@ class DBImpl : public DB
                          bool is_retry, bool* corrupted_wal_found,
                          RecoveryContext* recovery_ctx);
 
+  Status SetNextWALIndexAfterRecovery(uint64_t wal_index);
+  IOStatus WriteWALIndexSupersessions(
+      const WriteOptions& write_options, log::Writer* new_log,
+      const std::vector<WALIndexSupersession>& supersessions);
+
   void SetupLogFilesRecovery(
       const std::vector<uint64_t>& wal_numbers,
       std::unordered_map<int, VersionEdit>* version_edits, int* job_id,
@@ -2800,17 +2870,44 @@ class DBImpl : public DB
                          int job_id, SequenceNumber* next_sequence,
                          std::unordered_map<int, VersionEdit>* version_edits,
                          bool* corrupted_wal_found,
-                         RecoveryContext* recovery_ctx);
+                         RecoveryContext* recovery_ctx,
+                         std::vector<WALIndexSupersession>* supersessions);
 
-  Status ProcessLogFile(
-      uint64_t wal_number, uint64_t min_wal_number, bool is_retry,
-      bool read_only, int job_id, SequenceNumber* next_sequence,
-      bool* stop_replay_for_corruption, bool* stop_replay_by_wal_filter,
-      uint64_t* corrupted_wal_number, bool* corrupted_wal_found,
-      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-      PredecessorWALInfo& predecessor_wal_info);
+  // Indexed-WAL recovery through the N-file merge: one ordered stream feeds
+  // the same per-record path as ProcessLogFile. Predecessor chaining is
+  // absent (track_and_verify_wals falls back to ProcessLogFiles), so this
+  // takes no predecessor info.
+  Status ProcessLogFilesMerged(
+      const std::vector<uint64_t>& wal_numbers, bool read_only, bool is_retry,
+      uint64_t min_wal_number, int job_id, SequenceNumber* next_sequence,
+      std::unordered_map<int, VersionEdit>* version_edits,
+      bool* corrupted_wal_found, RecoveryContext* recovery_ctx,
+      std::vector<WALIndexSupersession>* supersessions);
+
+  // Pre-replay peek at each WAL head: sets *all_indexed unless some live WAL
+  // carries no index, in which case the set must replay sequentially. Fails
+  // fast on indexed data without a marker over an intact head; a damaged
+  // head stays merge-side for the attestation path.
+  Status CheckWALFilesCarryWALIndex(const std::vector<uint64_t>& wal_numbers,
+                                    uint64_t min_wal_number, bool is_retry,
+                                    bool* all_indexed);
+
+  Status ProcessLogFile(uint64_t wal_number, uint64_t min_wal_number,
+                        bool is_retry, bool read_only, int job_id,
+                        SequenceNumber* next_sequence,
+                        bool* stop_replay_for_corruption,
+                        bool* stop_replay_by_wal_filter,
+                        uint64_t* corrupted_wal_number,
+                        bool* corrupted_wal_found,
+                        std::unordered_map<int, VersionEdit>* version_edits,
+                        bool* flushed, PredecessorWALInfo& predecessor_wal_info,
+                        std::vector<WALIndexSupersession>* supersessions);
 
   void SetupLogFileProcessing(uint64_t wal_number);
+
+  // Opens the physical stream shared by every recovery-time WAL reader.
+  Status OpenWALForRecovery(const std::string& fname, bool is_retry,
+                            std::unique_ptr<SequentialFileReader>* file_reader);
 
   Status InitializeLogReader(uint64_t wal_number, bool is_retry,
                              std::string& fname,
@@ -2831,7 +2928,8 @@ class DBImpl : public DB
       SequenceNumber* last_seqno_observed, SequenceNumber* next_sequence,
       bool* stop_replay_for_corruption, Status* status,
       bool* stop_replay_by_wal_filter,
-      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed);
+      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+      bool* applied);
 
   Status InitializeWriteBatchForLogRecord(
       Slice record, const std::unique_ptr<log::Reader>& reader,
@@ -2908,9 +3006,62 @@ class DBImpl : public DB
   Status DelayWrite(uint64_t num_bytes, WriteThread& write_thread,
                     const WriteOptions& write_options);
 
-  // Begin stalling of writes when memory usage increases beyond a certain
-  // threshold.
-  Status WriteBufferManagerStallWrites(WriteContext* write_context);
+  // Begin stalling of writes to `wal_partition` when memory usage increases
+  // beyond a certain threshold.
+  Status WriteBufferManagerStallWrites(size_t wal_partition,
+                                       WriteContext* write_context);
+
+  // Whether `write_thread` is one of the per-partition main write queues
+  // rather than a nonmem queue.
+  bool IsMainWriteThread(const WriteThread& write_thread) {
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      if (&write_thread == &PartitionWriteThread(p)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Memtable-switch gate, used only with more than one WAL partition. Leaders
+  // of different partitions append and insert into the shared memtables
+  // concurrently, so a leader that must switch memtables or WALs in
+  // PreprocessWrite() first closes the gate and waits for the leaders already
+  // past it to exit their groups; leaders arriving while it is closed wait at
+  // it. Callers outside the write path exclude every leader by entering all
+  // partitions' queues unbatched instead.
+  //
+  // A closing leader has not entered the gate itself, and a leader past the
+  // gate never closes it, so no leader waits on itself.
+  // REQUIRES: mutex_ held; it is released while waiting.
+  void CloseMemTableSwitchGate();
+  // REQUIRES: mutex_ held.
+  void OpenMemTableSwitchGate();
+  // Called by PreprocessWrite() after any switch, before it binds a WAL.
+  // REQUIRES: mutex_ not held.
+  void EnterMemTableSwitchGate(size_t wal_partition);
+  // Called once per group that entered, by whichever thread exits the group,
+  // with the partition it entered for.
+  void ExitMemTableSwitchGate(size_t wal_partition);
+
+  // Publishes `seq` as the last visible sequence. With more than one WAL
+  // partition, leaders publish out of sequence order; a publish that a higher
+  // one has already overtaken is skipped rather than moving LastSequence()
+  // backwards.
+  void PublishLastSequence(SequenceNumber seq) {
+    if (NumWalPartitions() == 1) {
+      versions_->SetLastSequence(seq);
+    } else {
+      versions_->SetLastSequenceAtLeast(seq);
+    }
+  }
+
+  // N>1, debug only. For code holding every write queue (or the closed
+  // memtable switch gate) before it assigns or stamps LastSequence() + 1:
+  // every group publishes before it leaves its queue, so no live write holds
+  // a sequence above LastSequence(). Only a range a failure pinned stays
+  // unpublished, and it comes with a background error.
+  // REQUIRES: mutex_ held.
+  void AssertLastSequenceCoversAllocated();
 
   Status ThrottleLowPriWritesIfNeeded(const WriteOptions& write_options,
                                       WriteBatch* my_batch);
@@ -3034,7 +3185,9 @@ class DBImpl : public DB
       // Memtable writers may call DB::Get in case max_successive_merges > 0,
       // which may lock mutex. Unlocking mutex here to avoid deadlock.
       mutex_.Unlock();
-      write_thread_.WaitForMemTableWriters();
+      for (size_t p = 0; p < NumWalPartitions(); ++p) {
+        PartitionWriteThread(p).WaitForMemTableWriters();
+      }
       mutex_.Lock();
     }
 
@@ -3080,13 +3233,19 @@ class DBImpl : public DB
   // DBs. REQUIRES: mutex_ held.
   bool WouldBlockJoiningWriteThread() {
     mutex_.AssertHeld();
-    return write_thread_.GetBegunCountOfOutstandingStall() != 0 ||
-           (two_write_queues_ &&
-            nonmem_write_thread_.GetBegunCountOfOutstandingStall() != 0);
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      if (PartitionWriteThread(p).GetBegunCountOfOutstandingStall() != 0 ||
+          (two_write_queues_ &&
+           NonmemWriteThread(p).GetBegunCountOfOutstandingStall() != 0)) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  Status EnterWriteThreadForNonBlockingFlush(WriteThread::Writer* w,
-                                             WriteThread::Writer* nonmem_w);
+  class AllPartitionsWriter;
+  Status EnterWriteThreadForNonBlockingFlush(AllPartitionsWriter* w,
+                                             AllPartitionsWriter* nonmem_w);
 
   // REQUIRES: mutex locked and in write thread.
   void AssignAtomicFlushSeq(const autovector<ColumnFamilyData*>& cfds);
@@ -3096,6 +3255,18 @@ class DBImpl : public DB
 
   // REQUIRES: mutex locked and in write thread.
   Status HandleWriteBufferManagerFlush(WriteContext* write_context);
+
+  // Runs HandleWriteBufferManagerFlush() with every partition quiesced.
+  // Above one partition that stops every partition, so it quiesces only if
+  // the flush will switch a memtable or request a flush; otherwise only the
+  // flush's accounting refresh and scheduling run.
+  // REQUIRES: mutex locked and in write thread.
+  Status QuiescedWriteBufferManagerFlush(WriteContext* write_context);
+
+  // Whether HandleWriteBufferManagerFlush() would select a column family to
+  // switch or flush now. Changes nothing.
+  // REQUIRES: mutex locked.
+  bool WriteBufferManagerFlushWouldAct();
 
   // Column families and memory eligible for a WriteBufferManager flush.
   struct FlushableCFs {
@@ -3124,7 +3295,8 @@ class DBImpl : public DB
 
   // REQUIRES: mutex locked
   Status PreprocessWrite(const WriteOptions& write_options,
-                         WalContext* log_context, WriteContext* write_context);
+                         size_t wal_partition, WalContext* log_context,
+                         WriteContext* write_context);
 
   // Merge write batches in the write group into merged_batch.
   // Returns OK if merge is successful.
@@ -3133,14 +3305,77 @@ class DBImpl : public DB
                     WriteBatch* tmp_batch, WriteBatch** merged_batch,
                     size_t* write_with_wal, WriteBatch** to_be_cached_state);
 
+  // Reserves a sequence block and, when a WAL record will be written, its
+  // wal_index in one DB-wide critical section. The mutex is released before
+  // batch merging, WAL append, or any other I/O. The future durability
+  // watermark's RegisterPending operation belongs in this same section.
+  //
+  // Rule for that watermark diff: a failed append leaves its entry in
+  // pending_low[p], and the cover for the burned index must be written and
+  // synced before that entry may be popped. Popping first would advance the
+  // watermark past an uncovered hole and acknowledge writes above it. With
+  // one WAL at a time (the only layout today) no extra sync is needed --
+  // appends to one file are ordered, so the cover inherits the durability of
+  // whatever is synced after it.
+  IOStatus AllocateSequenceAndWALIndex(size_t sequence_count, bool write_wal,
+                                       SequenceNumber* last_sequence_before,
+                                       uint64_t* wal_index);
+
+  // Writes a void record covering `wal_index`, which was allocated but whose
+  // data record never reached the WAL. Every allocated index must end up
+  // either on a data record or under a cover, so that a later gap check can
+  // tell a deliberate hole from a lost record and does not truncate on it.
+  // No-op when `wal_index` is 0, meaning nothing was consumed.
+  //
+  // A failed cover leaves the index uncovered, and no write above it may then
+  // be acknowledged. See the implementation for why that holds today.
+  //
+  // Taking a single writer means the cover can only go to the one that just
+  // failed. That is the whole story with one WAL at a time, but under
+  // partitioning a poisoned writer for partition p may want to fall back to a
+  // healthy partition, so this signature needs revisiting then -- unless the
+  // durability watermark rule above makes the fallback unnecessary.
+  // Takes WalWriteMutex(wal_partition) unless `wal_mutex_held`, whenever
+  // WriteToWAL would take it.
+  IOStatus CoverBurnedWALIndex(const WriteOptions& write_options,
+                               log::Writer* log_writer, uint64_t wal_index,
+                               size_t wal_partition, bool wal_mutex_held);
+
+  // Binds `wal_context` to the WAL that writes should be appended to, and to
+  // that WAL's file-number/size accounting.
+  //
+  // This remains the single seam that binds a resolved route to a WAL. The
+  // route is resolved once, before group formation, and carried here by the
+  // group leader.
+  //
+  // REQUIRES: WalWriteMutex(wal_partition) held, or called from
+  // Open() before the DB is visible to other threads. See the synchronization
+  // notes on logs_ and alive_wal_files_.
+  // Inline: it runs once per write group. With two_write_queues_ disabled
+  // the only write thread calls it.
+  void SelectWalForWrite(size_t wal_partition, WalContext* wal_context) {
+    assert(wal_context != nullptr);
+    assert(!WalLogs(wal_partition).empty());
+    assert(!AliveWalFiles(wal_partition).empty());
+
+    wal_context->wal_partition = wal_partition;
+    wal_context->writer = WalLogs(wal_partition).back().writer;
+    wal_context->wal_file_number_size =
+        std::addressof(AliveWalFiles(wal_partition).back());
+
+    assert(wal_context->writer->get_log_number() ==
+           wal_context->wal_file_number_size->number);
+  }
+
+  // `wal_context` names the WAL these writes go to and carries the sync
+  // requirements for it. It is populated by PreprocessWrite().
   // `sequence` is the sequence number of `merged_batch` and `seq_inc` is how
   // many sequence numbers WAL recovery advances by when replaying it.
   IOStatus WriteToWAL(const WriteBatch& merged_batch,
                       const WriteOptions& write_options,
-                      log::Writer* log_writer, uint64_t* wal_used,
-                      uint64_t* log_size,
-                      WalFileNumberSize& wal_file_number_size,
-                      SequenceNumber sequence, size_t seq_inc);
+                      WalContext& wal_context, uint64_t* wal_used,
+                      uint64_t* log_size, SequenceNumber sequence,
+                      size_t seq_inc, uint64_t wal_index);
 
   // With recycle_log_file_num > 0, point-in-time recovery treats a record left
   // over from a previous incarnation of a recycled WAL as possible corruption,
@@ -3149,17 +3384,25 @@ class DBImpl : public DB
   // record (e.g. disableWAL writes or external file ingestion) would break
   // that check. So before the first WriteBatch of a WAL whose `sequence` skips
   // ahead of `next_seq_after_last_wal_record_`, this writes an empty WriteBatch
-  // with the expected sequence number. Not done with seq_per_batch_.
+  // with the expected sequence number. Not done with seq_per_batch_, nor with
+  // WAL indexing: a filler would need a wal_index below the batch's, so indexed
+  // WALs keep rejecting disableWAL with recycling (see WriteImpl()).
   // REQUIRES: same synchronization as WriteToWAL()
   IOStatus MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
                                      log::Writer* log_writer,
                                      SequenceNumber sequence);
 
+  // Whether WAL writes keep next_seq_after_last_wal_record_ for gap fillers:
+  // with recycling, without seq_per_batch_ and without WAL indexing.
+  bool TracksWalSeqnoGaps() const {
+    return immutable_db_options_.recycle_log_file_num > 0 && !seq_per_batch_ &&
+           !log::WALIndexEnabled(immutable_db_options_.partition_wal_usage);
+  }
+
   IOStatus WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
-                           log::Writer* log_writer, uint64_t* wal_used,
-                           bool need_wal_sync, bool need_wal_dir_sync,
+                           WalContext& wal_context, uint64_t* wal_used,
                            SequenceNumber sequence, size_t seq_inc,
-                           WalFileNumberSize& wal_file_number_size);
+                           uint64_t wal_index);
 
   IOStatus ConcurrentWriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                      uint64_t* wal_used,
@@ -3437,11 +3680,13 @@ class DBImpl : public DB
                        bool error_recovery_in_prog);
 
   // helper function to call after some of the logs_ were synced
+  // REQUIRES: all N WAL write mutexes held (see LockWalWriteMutexes()).
   void MarkLogsSynced(uint64_t up_to, bool synced_dir, VersionEdit* edit);
   Status ApplyWALToManifest(const ReadOptions& read_options,
                             const WriteOptions& write_options,
                             VersionEdit* edit);
   // WALs with log number up to up_to are not synced successfully.
+  // REQUIRES: all N WAL write mutexes held (see LockWalWriteMutexes()).
   void MarkLogsNotSynced(uint64_t up_to);
 
   enum class SnapshotLockMode {
@@ -3867,13 +4112,111 @@ class DBImpl : public DB
   std::shared_ptr<LiveTuner> live_tuner_;
   bool live_tune_closed_ = false;
 
-  // In addition to mutex_, wal_write_mutex_ protects writes to logs_ and
-  // cur_wal_number_. With two_write_queues it also protects alive_wal_files_,
-  // and wal_empty_. Refer to the definition of each variable below for more
+  // WAL-write exclusion, one mutex per WAL partition: WalWriteMutex(p)
+  // serializes appends to, rotation of, and bookkeeping for partition p's
+  // WALs, and WalSyncCV(p) is the condition variable bound to it. In
+  // addition to mutex_, these protect writes to logs_ and cur_wal_number_.
+  // With two_write_queues they also protect alive_wal_files_ and
+  // wal_empties_. Refer to the definition of each variable below for more
   // details.
-  // Note: to avoid deadlock, if needed to acquire both wal_write_mutex_ and
-  // mutex_, the order should be first mutex_ and then wal_write_mutex_.
-  InstrumentedMutex wal_write_mutex_;
+  //
+  // LOCK ORDER (acyclic by construction):
+  //  1. mutex_ (the DB mutex) comes before every WAL write mutex.
+  //  2. WAL write mutexes are taken in ascending partition-index order, and
+  //     a thread holding more than one always took them in that order.
+  //  3. sequence_wal_index_mutex_ is a leaf below the WAL write mutexes: it
+  //     is only ever acquired alone or while already holding a WAL write
+  //     mutex, and nothing acquired under it takes a WAL write mutex.
+  // A write binds to and appends to exactly one partition, so the resolve
+  // step (SelectWalForWrite) and the append (WriteToWAL) hold exactly that
+  // partition's mutex and never a second. Operations that span partitions
+  // (sync, obsolete-file cleanup, close, the manual-flush API surface) hold
+  // all N, taken in index order. There is exactly one implementation of that
+  // order, LockWalWriteMutexes()/UnlockWalWriteMutexes() (and the
+  // AllWalWriteMutexesLock RAII wrapper); every multi-partition acquisition
+  // goes through it, and single-partition takes use WalWriteMutexLock on
+  // WalWriteMutex(p) directly. Debug builds check rule 2 on every Lock()
+  // (see WalWriteMutexType).
+  // A Wait() on WalSyncCV(p) holds WalWriteMutex(p) and no other partition
+  // mutex: pthread_cond_wait releases only the mutex the condvar is bound
+  // to, so waiting while holding others would keep them held while asleep,
+  // and the thread that signals (a sync completion holding all N) would
+  // block on them forever. Multi-partition waits are therefore sequential:
+  // take one partition's mutex, wait, mark, release, then move to the next.
+  //
+  // Private inheritance keeps InstrumentedMutexLock/InstrumentedMutexUnlock,
+  // which would bypass the check, from compiling against these mutexes.
+  // Cache-line aligned: every partition's leader takes its own on each
+  // append, so adjacent partitions' mutexes must not share a line.
+  class ALIGN_AS(CACHE_LINE_SIZE) WalWriteMutexType
+      : private InstrumentedMutex {
+   public:
+    // Debug builds assert the calling thread holds no WAL write mutex of the
+    // same DB at an equal or higher partition index (LOCK ORDER rule 2).
+    void Lock() {
+      AssertLockOrder();
+      InstrumentedMutex::Lock();
+      NoteHeld();
+    }
+    void Unlock() {
+      NoteReleased();
+      InstrumentedMutex::Unlock();
+    }
+    using InstrumentedMutex::AssertHeld;
+    using InstrumentedMutex::ConfigureSlowHoldLogging;
+
+    // Only for binding this partition's WalSyncCV.
+    InstrumentedMutex* CondVarMutex() { return this; }
+
+#ifndef NDEBUG
+    void SetPartition(const DBImpl* db, size_t partition) {
+      db_ = db;
+      partition_ = partition;
+    }
+
+   private:
+    void AssertLockOrder() const;
+    void NoteHeld();
+    void NoteReleased();
+    // WAL write mutexes the calling thread holds, across all DBs.
+    static std::vector<const WalWriteMutexType*>& HeldByThisThread();
+    const DBImpl* db_ = nullptr;
+    size_t partition_ = 0;
+#else
+    void SetPartition(const DBImpl* /*db*/, size_t /*partition*/) {}
+
+   private:
+    void AssertLockOrder() const {}
+    void NoteHeld() {}
+    void NoteReleased() {}
+#endif
+  };
+  static_assert(alignof(WalWriteMutexType) >= CACHE_LINE_SIZE);
+  static_assert(sizeof(WalWriteMutexType) % CACHE_LINE_SIZE == 0);
+  std::vector<WalWriteMutexType> wal_write_mutexes_ =
+      std::vector<WalWriteMutexType>(1);
+
+  // One sync condition variable per WAL partition, each bound to its own
+  // partition's mutex (see the LOCK ORDER note above for why a Wait() must
+  // never hold a second partition mutex). Signaled when getting_synced
+  // becomes false for some of that partition's logs_. Filled in the DBImpl
+  // constructor, once wal_write_mutexes_ exists to bind to; never resized
+  // after that, like every other partition vector.
+  std::vector<InstrumentedCondVar> wal_sync_cvs_;
+
+  // Serializes sequence-block and WAL-index allocation across all WAL
+  // partitions: held only to issue a sequence block with its WAL index,
+  // register the block in both trackers (so no frontier scan can miss it),
+  // and read or seed next_wal_index_. It is never held across batch
+  // merging or I/O, and nothing is taken under it but a tracker
+  // partition's mutex. On its own cache line with next_wal_index_, the
+  // state it guards.
+  ALIGN_AS(CACHE_LINE_SIZE) InstrumentedMutex sequence_wal_index_mutex_;
+  uint64_t next_wal_index_ = log::kWALIndexStartNumber;
+#ifndef NDEBUG
+  // Every acquisition of sequence_wal_index_mutex_ (SequenceWalIndexLock).
+  std::atomic<uint64_t> sequence_wal_index_mutex_takes_{0};
+#endif  // NDEBUG
 
   // If zero, manual compactions are allowed to proceed. If non-zero, manual
   // compactions may still be running, but will quickly fail with
@@ -3923,10 +4266,12 @@ class DBImpl : public DB
 
   bool persistent_stats_cfd_exists_ = true;
 
-  // Writes are protected by locking both mutex_ and wal_write_mutex_, and reads
-  // must be under either mutex_ or wal_write_mutex_. Since after ::Open,
-  // cur_wal_number_ is currently updated only in write_thread_, it can be read
-  // from the same write_thread_ without any locks.
+  // Writes are protected by locking both mutex_ and the rotated partition's
+  // WalWriteMutex, and reads must be under either mutex_ or all N WAL write
+  // mutexes (a reader holding all N shares the rotated partition's mutex
+  // with any writer). Since after ::Open, cur_wal_number_ is currently
+  // updated only in write_thread_, it can be read from the same write_thread_
+  // without any locks.
   uint64_t cur_wal_number_ = 0;
 
   // Log files that we can recycle. Must be protected by db mutex_.
@@ -3942,101 +4287,172 @@ class DBImpl : public DB
   // last WriteBatch successfully written to a WAL by this DB instance, or 0 if
   // unknown, such as before the first WAL write or after a failed one.
   // Accessed only by WriteToWAL() and its callees (see the synchronization
-  // comment there).
+  // comment there), and only while TracksWalSeqnoGaps(), which implies one
+  // WAL partition, so always under partition 0's WAL write mutex.
   SequenceNumber next_seq_after_last_wal_record_ = 0;
 
-  // Protected by wal_write_mutex_.
+  // Written under mutex_ plus all N WAL write mutexes (by rotation), under
+  // all N (MarkLogsSynced), or under partition 0's mutex (a gate sync's
+  // finish, N > 1); read under all N or partition 0's mutex, so every reader
+  // shares a mutex with every writer.
   bool wal_dir_synced_ = false;
 
-  // Without two_write_queues, read and writes to wal_empty_ are protected by
-  // mutex_. Since it is currently updated/read only in write_thread_, it can be
-  // accessed from the same write_thread_ without any locks. With
+  // Whether partition p's current WAL has received no append since it was
+  // created. One entry per partition: SwitchMemtable()'s create-vs-reuse
+  // decision and WriteToWAL()'s mark-non-empty each concern one partition's
+  // WAL, and per-partition entries keep writers to different partitions on
+  // different cache lines: every leader writes its own entry on each append.
+  // Without two_write_queues, reads and writes to WalEmpty(p) are protected
+  // by mutex_. Since it is currently updated/read only in write_thread_, it
+  // can be accessed from the same write_thread_ without any locks. With
   // two_write_queues writes, where it can be updated in different threads,
-  // read and writes are protected by wal_write_mutex_ instead. This is to avoid
-  // expensive mutex_ lock during WAL write, which update wal_empty_.
-  bool wal_empty_ = true;
+  // reads and writes are protected by WalWriteMutex(p) instead. This is to
+  // avoid expensive mutex_ lock during WAL write, which updates WalEmpty(p).
+  // (uint8_t rather than bool: std::vector<bool> is bit-packed, so its
+  // elements are not independently addressable mutex-protected bytes.)
+  std::vector<CacheAlignedWrapper<uint8_t>> wal_empties_ =
+      std::vector<CacheAlignedWrapper<uint8_t>>(
+          1, CacheAlignedWrapper<uint8_t>{1});
+  static_assert(sizeof(CacheAlignedWrapper<uint8_t>) >= CACHE_LINE_SIZE);
 
   // The current WAL file and those that have not been found obsolete from
   // memtable flushes. A WAL not on this list might still be pending writer
-  // flush and/or sync and close and might still be in logs_. alive_wal_files_
-  // is protected by mutex_ and wal_write_mutex_ with details as follows:
+  // flush and/or sync and close and might still be in logs_. One deque per
+  // WAL partition, in partition-index order; today there is exactly one
+  // partition (wal_partitions > 1 is rejected at Open).
+  //
+  // Locking has two levels. The vector itself is sized at construction and
+  // never resized, so it needs no lock. Each numbered case below is a
+  // statement about one partition's deque and holds per partition under that
+  // partition's WalWriteMutex; a cross-partition walk holds all N in
+  // ascending partition-index order via LockWalWriteMutexes(). Each
+  // partition's deque owns its entries' lifetime bookkeeping independently,
+  // and removal stays per-entry, so a future reference-driven lifetime
+  // scheme can replace per-entry removal without reshaping the containers.
+  // alive_wal_files_ is protected by mutex_ and the WAL write mutexes with
+  // details as follows (each case: partition p's deque):
   // 1. read by FindObsoleteFiles() which can be called in either application
-  //    thread or RocksDB bg threads, both mutex_ and wal_write_mutex_ are
-  //    held.
-  // 2. pop_front() by FindObsoleteFiles(), both mutex_ and wal_write_mutex_
-  //    are held.
+  //    thread or RocksDB bg threads, both mutex_ and all N WAL write
+  //    mutexes are held.
+  // 2. pop_front() by FindObsoleteFiles(), both mutex_ and all N WAL write
+  //    mutexes are held.
   // 3. push_back() by DBImpl::Open() and DBImpl::RestoreAliveLogFiles()
   //    (actually called by Open()), only mutex_ is held because at this point,
   //    the DB::Open() call has not returned success to application, and the
   //    only other thread(s) that can conflict are bg threads calling
-  //    FindObsoleteFiles() which ensure that both mutex_ and wal_write_mutex_
-  //    are held when accessing alive_wal_files_.
+  //    FindObsoleteFiles() which ensure that both mutex_ and all N WAL write
+  //    mutexes are held when accessing alive_wal_files_.
   // 4. read by DBImpl::Open() is protected by mutex_.
-  // 5. push_back() by SwitchMemtable(). Both mutex_ and wal_write_mutex_ are
-  //    held. This is done by the write group leader. Note that in the case of
+  // 5. push_back() by SwitchMemtable(). Both mutex_ and all N WAL write
+  //    mutexes are held; every partition rotates together. This is done
+  //    by the write group leader. Note that in the case of
   //    two-write-queues, another WAL-only write thread can be writing to the
   //    WAL concurrently. See 9.
-  // 6. read by SwitchWAL() with both mutex_ and wal_write_mutex_ held. This is
-  //    done by write group leader.
+  // 6. read by SwitchWAL() with only mutex_ held. This is done by the write
+  //    group leader. Every writer of this deque also holds mutex_ (cases 2,
+  //    3, 5), so no WAL write mutex is needed here.
   // 7. read by ConcurrentWriteToWAL() by the write group leader in the case of
-  //    two-write-queues. Only wal_write_mutex_ is held to protect concurrent
-  //    pop_front() by FindObsoleteFiles().
-  // 8. read by PreprocessWrite() by the write group leader. wal_write_mutex_
-  //    is held to protect the data structure from concurrent pop_front() by
-  //    FindObsoleteFiles().
+  //    two-write-queues. Only the selected partition's WalWriteMutex is held
+  //    to protect concurrent pop_front() by FindObsoleteFiles().
+  // 8. read by PreprocessWrite() by the write group leader. Only the
+  //    selected partition's WalWriteMutex is held to protect the data
+  //    structure from concurrent pop_front() by FindObsoleteFiles().
   // 9. read by ConcurrentWriteToWAL() by a WAL-only write thread in the case
-  //    of two-write-queues. Only wal_write_mutex_ is held. This suffices to
-  //    protect the data structure from concurrent push_back() by current
-  //    write group leader as well as pop_front() by FindObsoleteFiles().
-  std::deque<WalFileNumberSize> alive_wal_files_;
+  //    of two-write-queues. Only the selected partition's WalWriteMutex is
+  //    held. This suffices to protect the data structure from concurrent
+  //    push_back() by current write group leader as well as pop_front() by
+  //    FindObsoleteFiles().
+  std::vector<std::deque<WalFileNumberSize>> alive_wal_files_ =
+      std::vector<std::deque<WalFileNumberSize>>(1);
 
-  // Total size of all "alive" WALs (for easy access without synchronization)
+  // Total size of all "alive" WALs (for easy access without synchronization).
+  // Above one partition this is partition 0's share, and each other
+  // partition p accounts its own WALs in wal_partition_sizes_[p - 1], on its
+  // own cache line, so appends on different partitions write no shared line;
+  // readers sum them (WalsTotalSize()).
   RelaxedAtomic<uint64_t> wals_total_size_{0};
+  std::vector<CacheAlignedWrapper<RelaxedAtomic<uint64_t>>>
+      wal_partition_sizes_;
+  RelaxedAtomic<uint64_t>& WalsTotalSizeCounter(size_t partition) {
+    return partition == 0 ? wals_total_size_
+                          : wal_partition_sizes_[partition - 1].obj_;
+  }
+  // The live WALs' total size, summed over the partitions with relaxed loads:
+  // like the single relaxed load at one partition, it may lag appends in
+  // flight.
+  uint64_t WalsTotalSize() const {
+    if (NumWalPartitions() == 1) {
+      return wals_total_size_.LoadRelaxed();
+    }
+    uint64_t total = wals_total_size_.LoadRelaxed();
+    for (const auto& size : wal_partition_sizes_) {
+      total += size.obj_.LoadRelaxed();
+    }
+    return total;
+  }
 
-  // Log files that aren't fully synced, and the current log file.
-  // Synchronization:
+  // Log files that aren't fully synced, and the current log file. One deque
+  // per WAL partition, in partition-index order; today there is exactly one
+  // partition (wal_partitions > 1 is rejected at Open).
+  // Synchronization (same two levels as alive_wal_files_ above: the vector
+  // is sized at construction and never resized, so it needs no lock; each
+  // numbered case below is a statement about one partition's deque and holds
+  // per partition under that partition's WalWriteMutex; a cross-partition
+  // walk holds all N in ascending partition-index order via
+  // LockWalWriteMutexes()):
   // 1. read by FindObsoleteFiles() which can be called either in application
-  //    thread or RocksDB bg threads. wal_write_mutex_ is always held, while
-  //    some reads are performed without mutex_.
-  // 2. pop_front() by FindObsoleteFiles() with only wal_write_mutex_ held.
-  // 3. read by DBImpl::Open() with both mutex_ and wal_write_mutex_.
-  // 4. emplace_back() by DBImpl::Open() with both mutex_ and wal_write_mutex.
+  //    thread or RocksDB bg threads. All N WAL write mutexes are held in the
+  //    first phase (with mutex_); the second phase visits partitions
+  //    sequentially holding one partition's WalWriteMutex at a time, without
+  //    mutex_.
+  // 2. pop_front() by FindObsoleteFiles() with only that partition's
+  //    WalWriteMutex held, visiting partitions sequentially.
+  // 3. read by DBImpl::Open() with both mutex_ and WalWriteMutex(0).
+  // 4. emplace_back() by DBImpl::Open() with both mutex_ and WalWriteMutex(0).
   //    Note that at this point, DB::Open() has not returned success to
   //    application, thus the only other thread(s) that can conflict are bg
   //    threads calling FindObsoleteFiles(). See 1.
-  // 5. iteration and clear() from CloseHelper() always hold wal_write_mutex
-  //    and mutex_.
-  // 6. back() called by APIs FlushWAL() and LockWAL() are protected by only
-  //    wal_write_mutex_. These two can be called by application threads after
-  //    DB::Open() returns success to applications.
-  // 7. read by SyncWAL(), another API, protected by only wal_write_mutex_.
+  // 5. iteration and clear() from CloseHelper() always hold all N WAL write
+  //    mutexes and mutex_.
+  // 6. back() called by APIs FlushWAL() and LockWAL() are protected by all N
+  //    WAL write mutexes (LockWAL transitively, through FlushWAL). These two
+  //    can be called by application threads after DB::Open() returns success
+  //    to applications.
+  // 7. read by SyncWAL(), another API, protected by all N WAL write mutexes.
   // 8. read by MarkLogsNotSynced() and MarkLogsSynced() are protected by
-  //    wal_write_mutex_.
-  // 9. erase() by MarkLogsSynced() protected by wal_write_mutex_.
-  // 10. read by SyncClosedWals() protected by only wal_write_mutex_. This can
-  //     happen in bg flush threads after DB::Open() returns success to
+  //    all N WAL write mutexes.
+  // 9. erase() by MarkLogsSynced() protected by all N WAL write mutexes.
+  // 10. read by SyncClosedWals() protected by all N WAL write mutexes. This
+  //     can happen in bg flush threads after DB::Open() returns success to
   //     applications.
   // 11. reads, e.g. front(), iteration, and back() called by PreprocessWrite()
-  //     holds only the wal_write_mutex_. This is done by the write group
-  //     leader. A bg thread calling FindObsoleteFiles() or MarkLogsSynced()
-  //     can happen concurrently. This is fine because wal_write_mutex_ is used
-  //     by all parties. See 2, 5, 9.
+  //     hold one partition's WalWriteMutex at a time: the sync-wait claim
+  //     visits partitions sequentially, and the bind holds only the selected
+  //     partition's mutex. This is done by the write group leader. A bg
+  //     thread calling FindObsoleteFiles() or MarkLogsSynced() can happen
+  //     concurrently. This is fine because every party holds the touched
+  //     partition's mutex. See 2, 5, 9.
   // 12. reads, empty(), back() called by SwitchMemtable() hold both mutex_ and
-  //     wal_write_mutex_. This happens in the write group leader.
-  // 13. emplace_back() by SwitchMemtable() hold both mutex_ and
-  //     wal_write_mutex_. This happens in the write group leader. Can conflict
-  //     with bg threads calling FindObsoleteFiles(), MarkLogsSynced(),
-  //     SyncClosedWals(), etc. as well as application threads calling
-  //     FlushWAL(), SyncWAL(), LockWAL(). This is fine because all parties
-  //     require at least wal_write_mutex_.
-  // 14. iteration called in WriteToWAL(write_group) protected by
-  //     wal_write_mutex_. This is done by write group leader when
-  //     two-write-queues is disabled and write needs to sync logs.
-  // 15. back() called in ConcurrentWriteToWAL() protected by wal_write_mutex_.
-  //     This can be done by the write group leader if two-write-queues is
-  //     enabled. It can also be done by another WAL-only write thread.
+  //     all N WAL write mutexes. This happens in the write group leader.
+  // 13. emplace_back() by SwitchMemtable() hold both mutex_ and all N WAL
+  //     write mutexes; every partition rotates together. This happens in the
+  //     write group leader. Can conflict with bg threads calling
+  //     FindObsoleteFiles(), MarkLogsSynced(), SyncClosedWals(), etc. as well
+  //     as application threads calling FlushWAL(), SyncWAL(), LockWAL().
+  //     This is fine because all parties hold the touched partition's mutex:
+  //     single-partition operations hold exactly it, spanning operations hold
+  //     all N.
+  // 14. iteration called in WriteToWAL(write_group) protected by all N WAL
+  //     write mutexes when manual_wal_flush_ && !two_write_queues_, else by
+  //     none (same condition as before the split). This is done by the write
+  //     group leader when two-write-queues is disabled and write needs to
+  //     sync logs.
+  // 15. back() called in ConcurrentWriteToWAL() protected by the selected
+  //     partition's WalWriteMutex. This can be done by the write group
+  //     leader if two-write-queues is enabled. It can also be done by
+  //     another WAL-only write thread.
   //
-  // Other observations:
+  // Other observations (each about one partition's deque):
   //  - back() and items with getting_synced=true are not popped,
   //  - The same thread that sets getting_synced=true will reset it.
   //  - it follows that the object referred by back() can be safely read from
@@ -4046,23 +4462,319 @@ class DBImpl : public DB
   //  Generally, do not access stl containers without proper synchronization.
   //  - it follows that the items with getting_synced=true can be safely read
   //  from the same thread that has set getting_synced=true
-  std::deque<LogWriterNumber> logs_;
+  std::vector<std::deque<LogWriterNumber>> logs_ =
+      std::vector<std::deque<LogWriterNumber>>(1);
 
-  // Signaled when getting_synced becomes false for some of the logs_.
-  InstrumentedCondVar wal_sync_cv_;
+  // Each WAL partition reuses its own merge buffer.
+  // WriteBatchInternal::Contents borrows this storage through WriteToWAL(), so
+  // a partition must not clear or reuse its buffer until that append returns.
+  // The two-write-queues path keeps its invocation-local buffer because its
+  // write groups are not partition leaders.
+  std::vector<WriteBatch> wal_merge_buffers_ = std::vector<WriteBatch>(1);
+
+  // Partition access. An interim chokepoint, not the container abstraction
+  // (that gets extracted once real N-partition usage is known): every use
+  // names its partition explicitly so a future change cannot silently mix
+  // partitions, and the asserts pin the layout (all nine vectors always have
+  // one entry per partition). Do not touch the vectors directly; use these.
+  // Element addresses are stable: deque elements never move, and none of the
+  // vectors is ever resized, so references and pointers into a partition's
+  // state stay valid.
+  std::deque<LogWriterNumber>& WalLogs(size_t partition) {
+    assert(partition < logs_.size());
+    return logs_[partition];
+  }
+  const std::deque<LogWriterNumber>& WalLogs(size_t partition) const {
+    assert(partition < logs_.size());
+    return logs_[partition];
+  }
+  std::deque<WalFileNumberSize>& AliveWalFiles(size_t partition) {
+    assert(partition < alive_wal_files_.size());
+    return alive_wal_files_[partition];
+  }
+  const std::deque<WalFileNumberSize>& AliveWalFiles(size_t partition) const {
+    assert(partition < alive_wal_files_.size());
+    return alive_wal_files_[partition];
+  }
+  // Number of partition p's newest live-file entry, which is its current WAL
+  // once open has installed one, or zero when p tracks none. The number never
+  // changes after the push, and pushes hold mutex_.
+  // REQUIRES: mutex_ held.
+  uint64_t NewestAliveWalNumber(size_t partition) {
+    mutex_.AssertHeld();
+    assert(partition < alive_wal_files_.size());
+    if (alive_wal_files_[partition].empty()) {
+      return 0;
+    }
+    return alive_wal_files_[partition].back().number;
+  }
+  WriteBatch& WalMergeBuffer(size_t partition) {
+    assert(partition < wal_merge_buffers_.size());
+    return wal_merge_buffers_[partition];
+  }
+  WalWriteMutexType& WalWriteMutex(size_t partition) {
+    assert(partition < wal_write_mutexes_.size());
+    return wal_write_mutexes_[partition];
+  }
+  InstrumentedCondVar& WalSyncCV(size_t partition) {
+    assert(partition < wal_sync_cvs_.size());
+    return wal_sync_cvs_[partition];
+  }
+  uint8_t& WalEmpty(size_t partition) {
+    assert(partition < wal_empties_.size());
+    return wal_empties_[partition].obj_;
+  }
+  autovector<log::Writer*>& WalsToFree(size_t partition) {
+    assert(partition < wals_to_free_.size());
+    return wals_to_free_[partition];
+  }
+  WriteThread& PartitionWriteThread(size_t partition) {
+    assert(partition < write_threads_.size());
+    return *write_threads_[partition];
+  }
+  WriteThread& NonmemWriteThread(size_t partition) {
+    assert(partition < nonmem_write_threads_.size());
+    return *nonmem_write_threads_[partition];
+  }
+  // Number of WAL partitions. All nine vectors always have this many
+  // entries.
+  size_t NumWalPartitions() const {
+    assert(logs_.size() == alive_wal_files_.size());
+    assert(logs_.size() == wal_merge_buffers_.size());
+    assert(logs_.size() == wal_write_mutexes_.size());
+    assert(logs_.size() == wal_sync_cvs_.size());
+    assert(logs_.size() == wal_empties_.size());
+    assert(logs_.size() == wals_to_free_.size());
+    assert(logs_.size() == write_threads_.size());
+    assert(logs_.size() == nonmem_write_threads_.size());
+    return logs_.size();
+  }
+
+  // The partitioned-WAL histograms record only above one partition, so at
+  // N=1 these read no clock and record nothing. WalPartitionStats() is for
+  // StopWatch; WalPartitionTimerStart() returns 0, without reading the clock,
+  // unless timers record, and WalPartitionTimerElapsed(0) is 0.
+  Statistics* WalPartitionStats() const {
+    return NumWalPartitions() > 1 ? stats_ : nullptr;
+  }
+  // For JOIN_BATCH_GROUP_WAIT_MICROS, recorded only above
+  // kExceptDetailedTimers so the default level reads no clock around
+  // JoinBatchGroup, at any N.
+  void JoinBatchGroupTimed(WriteThread& write_thread, WriteThread::Writer* w) {
+    Statistics* const join_stats = JoinWaitStats();
+    if (join_stats == nullptr) {
+      write_thread.JoinBatchGroup(w);
+    } else {
+      JoinBatchGroupWithTimer(write_thread, w, join_stats);
+    }
+  }
+  void JoinBatchGroupWithTimer(WriteThread& write_thread,
+                               WriteThread::Writer* w, Statistics* join_stats);
+  Statistics* JoinWaitStats() const {
+    return stats_ != nullptr &&
+                   stats_->get_stats_level() > StatsLevel::kExceptDetailedTimers
+               ? stats_
+               : nullptr;
+  }
+  bool WalPartitionTimersEnabled() const {
+    return NumWalPartitions() > 1 && stats_ != nullptr &&
+           stats_->get_stats_level() > StatsLevel::kExceptTimers;
+  }
+  uint64_t WalPartitionTimerStart() const {
+    return WalPartitionTimersEnabled()
+               ? immutable_db_options_.clock->NowMicros()
+               : 0;
+  }
+  uint64_t WalPartitionTimerElapsed(uint64_t start) const {
+    return start == 0 ? 0 : immutable_db_options_.clock->NowMicros() - start;
+  }
+
+  // One Writer per WAL partition, for entering every partition's main (or
+  // nonmem) write queue unbatched. Queues are entered in ascending partition
+  // order and exited in reverse. A leader only ever occupies its own
+  // partition's queue, so callers that follow this order exclude all writers
+  // without deadlocking against leaders or against each other.
+  class AllPartitionsWriter {
+   public:
+    AllPartitionsWriter(DBImpl* db, bool nonmem) : db_(db), nonmem_(nonmem) {}
+    // REQUIRES: db mutex held; it is released while waiting.
+    void EnterUnbatched() {
+      AllocateWriters();
+      for (size_t p = 0; p < db_->NumWalPartitions(); ++p) {
+        Queue(p).EnterUnbatched(&Writer(p), &db_->mutex_);
+      }
+    }
+    // Refuses a stall on any partition's queue. Call ExitUnbatched() only when
+    // this returns true; false leaves no queue entered.
+    // REQUIRES: db mutex held; it is released while waiting.
+    bool EnterUnbatchedNonBlocking(bool through_timed_stall = false) {
+      AllocateWriters();
+      for (size_t p = 0; p < db_->NumWalPartitions(); ++p) {
+        if (!Queue(p).EnterUnbatchedNonBlocking(&Writer(p), &db_->mutex_,
+                                                through_timed_stall)) {
+          for (; p > 0; --p) {
+            Queue(p - 1).ExitUnbatched(&Writer(p - 1));
+          }
+          return false;
+        }
+      }
+      return true;
+    }
+    void ExitUnbatched() {
+      for (size_t p = db_->NumWalPartitions(); p > 0; --p) {
+        Queue(p - 1).ExitUnbatched(&Writer(p - 1));
+      }
+    }
+
+   private:
+    void AllocateWriters() {
+      const size_t num_partitions = db_->NumWalPartitions();
+      if (num_partitions > 1) {
+        other_writers_.reset(new WriteThread::Writer[num_partitions - 1]);
+      }
+    }
+    WriteThread& Queue(size_t p) {
+      return nonmem_ ? db_->NonmemWriteThread(p) : db_->PartitionWriteThread(p);
+    }
+    WriteThread::Writer& Writer(size_t p) {
+      return p == 0 ? first_writer_ : other_writers_[p - 1];
+    }
+    DBImpl* const db_;
+    const bool nonmem_;
+    WriteThread::Writer first_writer_;
+    std::unique_ptr<WriteThread::Writer[]> other_writers_;
+  };
+
+  // Resolves a write's partition before group formation. Data-bearing batches
+  // use a stable hash of their smallest column-family id. This explicit
+  // smallest-id rule makes multi-CF routing independent of record order.
+  // CF-less transaction markers hash their smallest XID so commits do not all
+  // become partition-0 stragglers; genuinely XID-less batches use partition 0.
+  // Sequence numbers, keys, values, and caller threads are not inputs.
+  // Never fails: a malformed batch still routes deterministically, and the
+  // write path reports it. REQUIRES: num_partitions > 0.
+  static size_t WalPartitionForWrite(
+      const WriteBatch& batch,
+      const DeferredPutEntityBatch* deferred_put_entities,
+      size_t num_partitions);
+
+  // Takes every WAL write mutex in ascending partition-index order. This and
+  // UnlockWalWriteMutexes() are the only implementation of the multi-take
+  // order; see the LOCK ORDER note above. Never wait on a WalSyncCV while
+  // holding the result (see the note).
+  void LockWalWriteMutexes() {
+    StopWatch sw(immutable_db_options_.clock, WalPartitionStats(),
+                 WAL_WRITE_MUTEX_ALL_WAIT_MICROS);
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      WalWriteMutex(p).Lock();
+    }
+  }
+  void UnlockWalWriteMutexes() {
+    for (size_t p = NumWalPartitions(); p > 0; --p) {
+      WalWriteMutex(p - 1).Unlock();
+    }
+  }
+
+  // RAII hold of a single partition's WAL write mutex.
+  class WalWriteMutexLock {
+   public:
+    explicit WalWriteMutexLock(WalWriteMutexType* mutex) : mutex_(mutex) {
+      mutex_->Lock();
+    }
+    ~WalWriteMutexLock() { mutex_->Unlock(); }
+    WalWriteMutexLock(const WalWriteMutexLock&) = delete;
+    WalWriteMutexLock& operator=(const WalWriteMutexLock&) = delete;
+
+   private:
+    WalWriteMutexType* const mutex_;
+  };
+
+  // Takes sequence_wal_index_mutex_, counting the acquisition in debug
+  // builds (TEST_SequenceWalIndexMutexTakes).
+  class SequenceWalIndexLock {
+   public:
+    explicit SequenceWalIndexLock(DBImpl* db)
+        : lock_(&db->sequence_wal_index_mutex_) {
+#ifndef NDEBUG
+      db->sequence_wal_index_mutex_takes_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+#endif  // NDEBUG
+    }
+    SequenceWalIndexLock(const SequenceWalIndexLock&) = delete;
+    SequenceWalIndexLock& operator=(const SequenceWalIndexLock&) = delete;
+
+   private:
+    InstrumentedMutexLock lock_;
+  };
+
+  // RAII wrapper around LockWalWriteMutexes()/UnlockWalWriteMutexes().
+  class AllWalWriteMutexesLock {
+   public:
+    explicit AllWalWriteMutexesLock(DBImpl* db) : db_(db) {
+      db_->LockWalWriteMutexes();
+    }
+    ~AllWalWriteMutexesLock() { db_->UnlockWalWriteMutexes(); }
+    AllWalWriteMutexesLock(const AllWalWriteMutexesLock&) = delete;
+    AllWalWriteMutexesLock& operator=(const AllWalWriteMutexesLock&) = delete;
+
+   private:
+    DBImpl* db_;
+  };
+
+  // The WAL currently being appended to -- the newest entry in partition 0's
+  // deque.
+  //
+  // There is exactly one partition today, so this is the only current WAL.
+  // Named rather than spelled `WalLogs(0).back()` at each use because "the
+  // current WAL" is the concept the callers actually want, and because it is
+  // the set of accesses that takes a partition index once wal_partitions > 1
+  // is reachable (which WAL to write to is selected by SelectWalForWrite,
+  // not here).
+  //
+  // REQUIRES: WalWriteMutex(0) held, per the synchronization notes above.
+  // Note that back() itself is not safe to call unsynchronized:
+  // implementations may touch other deque members.
+  LogWriterNumber& CurrentWal() {
+    assert(!WalLogs(0).empty());
+    return WalLogs(0).back();
+  }
+  const LogWriterNumber& CurrentWal() const {
+    assert(!WalLogs(0).empty());
+    return WalLogs(0).back();
+  }
+
   // This is the app-level state that is written to the WAL but will be used
   // only during recovery. Using this feature enables not writing the state to
   // memtable on normal writes and hence improving the throughput. Each new
   // write of the state will replace the previous state entirely even if the
   // keys in the two consecutive states do not overlap.
-  // It is protected by wal_write_mutex_ when two_write_queues_ is enabled.
-  // Otherwise only the heaad of write_thread_ can access it.
+  // It is protected by the selected partition's WalWriteMutex when
+  // two_write_queues_ is enabled. Otherwise only the heaad of write_thread_
+  // can access it. Both write queues select partition 0 today, so concurrent
+  // WAL writers share that mutex; N-partition selection with two_write_queues
+  // (a future change) must keep a common mutex for this state.
   WriteBatch cached_recoverable_state_;
   std::atomic<bool> cached_recoverable_state_empty_ = {true};
+  // Above one partition, leaders cache the state concurrently, each into its
+  // partition's slot, which only that partition's leader writes (replacing
+  // a state cached at a lower sequence). WriteRecoverableState(), with every
+  // leader excluded, takes the highest-sequence slot into
+  // cached_recoverable_state_ and empties every slot; the others are
+  // superseded. cached_recoverable_state_empty_ is false while any slot or
+  // cached_recoverable_state_ holds a state.
+  struct ALIGN_AS(CACHE_LINE_SIZE) RecoverableStateSlot {
+    WriteBatch state;
+    SequenceNumber sequence = 0;
+    bool empty = true;
+  };
+  std::vector<RecoverableStateSlot> recoverable_state_slots_;
 
-  // If this is non-empty, we need to delete these log files in background
-  // threads. Protected by wal_write_mutex_.
-  autovector<log::Writer*> wals_to_free_;
+  // If partition p's list is non-empty, we need to delete these log files in
+  // background threads. Every access holds WalWriteMutex(p): the takeover
+  // into a JobContext (FindObsoleteFiles) holds it alone, and the drain
+  // (CloseHelper) holds all N.
+  std::vector<autovector<log::Writer*>> wals_to_free_ =
+      std::vector<autovector<log::Writer*>>(1);
 
   // Written with mutex_ held. Read without mutex_ when creating a snapshot.
   std::atomic<bool> is_snapshot_supported_{true};
@@ -4077,19 +4789,32 @@ class DBImpl : public DB
 
   WriteBufferManager* write_buffer_manager_;
 
-  WriteThread write_thread_;
-  WriteBatch tmp_batch_;
-  // The write thread when the writers have no memtable write. This will be used
-  // in 2PC to batch the prepares separately from the serial commit.
-  WriteThread nonmem_write_thread_;
+  // One write queue per WAL partition, indexed like the partition vectors: a
+  // writer joins the queue of the partition it was routed to, so leaders of
+  // different partitions run concurrently and share no queue state. Sized in
+  // the constructor and never resized.
+  std::vector<std::unique_ptr<WriteThread>> write_threads_;
+  // The per-partition write queues for writers that have no memtable write.
+  // These are used in 2PC to batch the prepares separately from the serial
+  // commit.
+  std::vector<std::unique_ptr<WriteThread>> nonmem_write_threads_;
+
+  // See CloseMemTableSwitchGate(). One counter per partition, each on its own
+  // cache line, so leaders of different partitions never write a shared
+  // line; the closer sums them. N>1 only.
+  std::vector<CacheAlignedWrapper<std::atomic<size_t>>>
+      leaders_past_switch_gate_;
+  std::atomic<bool> switch_gate_closed_{false};
 
   WriteController write_controller_;
 
-  // Size of the last batch group. In slowdown mode, next write needs to
-  // sleep if it uses up the quota.
+  // Size of the last batch group, per WAL partition. In slowdown mode, next
+  // write needs to sleep if it uses up the quota. Each partition's leader
+  // charges its own partition's last group, as the only leader does at N=1.
   // Note: This is to protect memtable and compaction. If the batch only writes
   // to the WAL its size need not to be included in this.
-  uint64_t last_batch_group_size_ = 0;
+  std::vector<RelaxedAtomic<uint64_t>> last_batch_group_size_ =
+      std::vector<RelaxedAtomic<uint64_t>>(1);
 
   FlushScheduler flush_scheduler_;
 
@@ -4448,8 +5173,13 @@ class DBImpl : public DB
 
   BlobFileCompletionCallback blob_callback_;
 
-  // Pointer to WriteBufferManager stalling interface.
-  std::unique_ptr<StallInterface> wbm_stall_;
+  // WriteBufferManager stalling interfaces, one per WAL partition: each
+  // partition's leader stalls on its own, so the manager queues, signals and
+  // removes every stalled leader separately.
+  std::vector<std::unique_ptr<StallInterface>> wbm_stall_;
+  // Stalled leaders currently hiding wbm_flush_initiator_; the DB is marked
+  // flushable again only when the last of them leaves. Guarded by mutex_.
+  size_t wbm_leaders_hiding_flush_initiator_ = 0;
 
   // seqno_to_time_mapping_ stores the sequence number to time mapping, it's not
   // thread safe, both read and write need db mutex hold.

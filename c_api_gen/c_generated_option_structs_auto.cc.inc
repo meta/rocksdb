@@ -582,6 +582,24 @@ uint64_t rocksdb_options_get_max_write_batch_group_size_bytes(
   return opt->rep.max_write_batch_group_size_bytes;
 }
 
+void rocksdb_options_set_wal_partitions(rocksdb_options_t* opt, uint32_t v) {
+  opt->rep.wal_partitions = v;
+}
+
+uint32_t rocksdb_options_get_wal_partitions(rocksdb_options_t* opt) {
+  return opt->rep.wal_partitions;
+}
+
+void rocksdb_options_set_experimental_allow_wal_partitions_for_testing(
+    rocksdb_options_t* opt, unsigned char v) {
+  opt->rep.experimental_allow_wal_partitions_for_testing = v;
+}
+
+unsigned char rocksdb_options_get_experimental_allow_wal_partitions_for_testing(
+    rocksdb_options_t* opt) {
+  return opt->rep.experimental_allow_wal_partitions_for_testing;
+}
+
 void rocksdb_options_set_write_thread_max_yield_usec(rocksdb_options_t* opt,
                                                      uint64_t v) {
   opt->rep.write_thread_max_yield_usec = v;
@@ -701,6 +719,15 @@ void rocksdb_options_set_wal_compression(rocksdb_options_t* opt, int v) {
 
 int rocksdb_options_get_wal_compression(rocksdb_options_t* opt) {
   return static_cast<int>(opt->rep.wal_compression);
+}
+
+void rocksdb_options_set_partition_wal_usage(rocksdb_options_t* opt, int v) {
+  opt->rep.partition_wal_usage =
+      static_cast<decltype(opt->rep.partition_wal_usage)>(v);
+}
+
+int rocksdb_options_get_partition_wal_usage(rocksdb_options_t* opt) {
+  return static_cast<int>(opt->rep.partition_wal_usage);
 }
 
 void rocksdb_options_set_background_close_inactive_wals(rocksdb_options_t* opt,

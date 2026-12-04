@@ -35,6 +35,22 @@ static std::unordered_map<std::string, WALRecoveryMode>
         {"kSkipAnyCorruptedRecords",
          WALRecoveryMode::kSkipAnyCorruptedRecords}};
 
+// Construct-on-first-use accessor (CERT ERR58-CPP). A namespace-scope static
+// unordered_map may throw during dynamic initialization before main(), where
+// the exception cannot be caught. A function-local static is initialized on
+// first use, so any exception propagates to the caller.
+static const std::unordered_map<std::string, PartitionWALUsage>&
+GetPartitionWALUsageStringMap() {
+  static const std::unordered_map<std::string, PartitionWALUsage> kMap = {
+      {"none", PartitionWALUsage::kNone},
+      {"kNone", PartitionWALUsage::kNone},
+      {"partition_by_column_family",
+       PartitionWALUsage::kPartitionByColumnFamily},
+      {"kPartitionByColumnFamily",
+       PartitionWALUsage::kPartitionByColumnFamily}};
+  return kMap;
+}
+
 static std::unordered_map<std::string, CacheTier> cache_tier_string_map = {
     {"kVolatileTier", CacheTier::kVolatileTier},
     {"kVolatileCompressedTier", CacheTier::kVolatileCompressedTier},
@@ -409,6 +425,15 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, max_write_batch_group_size_bytes),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"wal_partitions",
+         {offsetof(struct ImmutableDBOptions, wal_partitions),
+          OptionType::kUInt32T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"experimental_allow_wal_partitions_for_testing",
+         {offsetof(struct ImmutableDBOptions,
+                   experimental_allow_wal_partitions_for_testing),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kDontSerialize | OptionTypeFlags::kCompareNever}},
         {"write_thread_max_yield_usec",
          {offsetof(struct ImmutableDBOptions, write_thread_max_yield_usec),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
@@ -455,6 +480,25 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, wal_compression),
           OptionType::kCompressionType, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"partition_wal_usage",
+         OptionTypeInfo::Enum<PartitionWALUsage>(
+             offsetof(struct ImmutableDBOptions, partition_wal_usage),
+             &GetPartitionWALUsageStringMap())
+             .SetSerializeFunc([](const ConfigOptions&, const std::string& name,
+                                  const void* addr, std::string* value) {
+               // The map parses two spellings of each value; serializing
+               // through it would write whichever one its hash order reaches
+               // first. Always write the enumerator's own name.
+               switch (*static_cast<const PartitionWALUsage*>(addr)) {
+                 case PartitionWALUsage::kNone:
+                   *value = "kNone";
+                   return Status::OK();
+                 case PartitionWALUsage::kPartitionByColumnFamily:
+                   *value = "kPartitionByColumnFamily";
+                   return Status::OK();
+               }
+               return Status::InvalidArgument("No mapping for enum ", name);
+             })},
         {"background_close_inactive_wals",
          {offsetof(struct ImmutableDBOptions, background_close_inactive_wals),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -831,6 +875,9 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       WAL_size_limit_MB(options.WAL_size_limit_MB),
       max_write_batch_group_size_bytes(
           options.max_write_batch_group_size_bytes),
+      wal_partitions(options.wal_partitions),
+      experimental_allow_wal_partitions_for_testing(
+          options.experimental_allow_wal_partitions_for_testing),
       allow_mmap_reads(options.allow_mmap_reads),
       allow_mmap_writes(options.allow_mmap_writes),
       use_direct_reads(options.use_direct_reads),
@@ -866,6 +913,7 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       two_write_queues(options.two_write_queues),
       manual_wal_flush(options.manual_wal_flush),
       wal_compression(options.wal_compression),
+      partition_wal_usage(options.partition_wal_usage),
       background_close_inactive_wals(options.background_close_inactive_wals),
       atomic_flush(options.atomic_flush),
       avoid_unnecessary_blocking_io(options.avoid_unnecessary_blocking_io),
@@ -992,6 +1040,12 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                    "                       "
                    "Options.max_write_batch_group_size_bytes: %" PRIu64,
                    max_write_batch_group_size_bytes);
+  ROCKS_LOG_HEADER(log,
+                   "                         Options.wal_partitions: %" PRIu32,
+                   wal_partitions);
+  ROCKS_LOG_HEADER(log,
+                   "Options.experimental_allow_wal_partitions_for_testing: %d",
+                   experimental_allow_wal_partitions_for_testing);
   ROCKS_LOG_HEADER(log, "                    Options.is_fd_close_on_exec: %d",
                    is_fd_close_on_exec);
   ROCKS_LOG_HEADER(log, "                  Options.advise_random_on_open: %d",
@@ -1051,6 +1105,8 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                    manual_wal_flush);
   ROCKS_LOG_HEADER(log, "            Options.wal_compression: %d",
                    wal_compression);
+  ROCKS_LOG_HEADER(log, "            Options.partition_wal_usage: %d",
+                   static_cast<int>(partition_wal_usage));
   ROCKS_LOG_HEADER(log,
                    "            Options.background_close_inactive_wals: %d",
                    background_close_inactive_wals);

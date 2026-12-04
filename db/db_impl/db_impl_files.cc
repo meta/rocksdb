@@ -124,10 +124,12 @@ uint64_t DBImpl::MinLogNumberToKeep() {
 uint64_t DBImpl::MinLogNumberToRecycle() { return min_wal_number_to_recycle_; }
 
 bool DBImpl::IsWalInLogs(uint64_t wal_number) {
-  InstrumentedMutexLock wal_lock(&wal_write_mutex_);
-  for (const auto& wal : logs_) {
-    if (wal.number == wal_number) {
-      return true;
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalWriteMutexLock wal_lock(&WalWriteMutex(p));
+    for (const auto& wal : WalLogs(p)) {
+      if (wal.number == wal_number) {
+        return true;
+      }
     }
   }
   return false;
@@ -404,94 +406,131 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
     }
   });
 
-  // logs_ is empty when called during recovery, in which case there can't yet
-  // be any tracked obsolete logs
-  wal_write_mutex_.Lock();
+  // The deques are empty when called during recovery, in which case there
+  // can't yet be any tracked obsolete logs
+  // Accepted cost: all N, once per background job, off the write path.
+  LockWalWriteMutexes();
 
-  if (alive_wal_files_.empty() || logs_.empty()) {
+  // Partitions are visited in ascending index order (see the locking notes on
+  // alive_wal_files_); a partition with nothing tracked is skipped.
+  bool any_partition_has_wals = false;
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    if (!AliveWalFiles(p).empty() && !WalLogs(p).empty()) {
+      any_partition_has_wals = true;
+      break;
+    }
+  }
+  if (!any_partition_has_wals) {
     mutex_.AssertHeld();
     // We may reach here if the db is DBImplSecondary
-    wal_write_mutex_.Unlock();
+    UnlockWalWriteMutexes();
     return;
   }
 
   bool mutex_unlocked = false;
-  if (!alive_wal_files_.empty() && !logs_.empty()) {
+  if (any_partition_has_wals) {
     uint64_t min_log_number = job_context->log_number;
-    size_t num_alive_wal_files = alive_wal_files_.size();
-    // find newly obsoleted log files
-    while (alive_wal_files_.begin()->number < min_log_number) {
-      auto& earliest = *alive_wal_files_.begin();
-      if (immutable_db_options_.recycle_log_file_num >
-              wal_recycle_files_.size() &&
-          earliest.number >= MinLogNumberToRecycle()) {
-        ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                       "adding log %" PRIu64 " to recycle list\n",
-                       earliest.number);
-        wal_recycle_files_.push_back(earliest.number);
-      } else {
-        job_context->log_delete_files.push_back(earliest.number);
-      }
-      if (job_context->size_log_to_delete == 0) {
-        job_context->prev_wals_total_size = wals_total_size_.LoadRelaxed();
-        job_context->num_alive_wal_files = num_alive_wal_files;
-      }
-      job_context->size_log_to_delete += earliest.size;
-      wals_total_size_.FetchSubRelaxed(earliest.size);
-      alive_wal_files_.pop_front();
-
-      // Current log should always stay alive since it can't have
-      // number < MinLogNumber().
-      assert(alive_wal_files_.size());
+    size_t num_alive_wal_files = 0;
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      num_alive_wal_files += AliveWalFiles(p).size();
     }
-    wal_write_mutex_.Unlock();
+    // find newly obsoleted log files
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      if (AliveWalFiles(p).empty() || WalLogs(p).empty()) {
+        continue;
+      }
+      while (AliveWalFiles(p).begin()->number < min_log_number) {
+        auto& earliest = *AliveWalFiles(p).begin();
+        if (immutable_db_options_.recycle_log_file_num >
+                wal_recycle_files_.size() &&
+            earliest.number >= MinLogNumberToRecycle()) {
+          ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                         "adding log %" PRIu64 " to recycle list\n",
+                         earliest.number);
+          wal_recycle_files_.push_back(earliest.number);
+        } else {
+          job_context->log_delete_files.push_back(earliest.number);
+        }
+        if (job_context->size_log_to_delete == 0) {
+          job_context->prev_wals_total_size = WalsTotalSize();
+          job_context->num_alive_wal_files = num_alive_wal_files;
+        }
+        job_context->size_log_to_delete += earliest.size;
+        WalsTotalSizeCounter(p).FetchSubRelaxed(earliest.size);
+        AliveWalFiles(p).pop_front();
+
+        // Current log should always stay alive since it can't have
+        // number < MinLogNumber().
+        assert(AliveWalFiles(p).size());
+      }
+    }
+    UnlockWalWriteMutexes();
     mutex_.Unlock();
     mutex_unlocked = true;
     TEST_SYNC_POINT_CALLBACK("FindObsoleteFiles::PostMutexUnlock", nullptr);
-    wal_write_mutex_.Lock();
-    while (!logs_.empty() && logs_.front().number < min_log_number) {
-      auto& log = logs_.front();
-      if (log.IsSyncing()) {
-        wal_sync_cv_.Wait();
-        // logs_ could have changed while we were waiting.
+    // Second phase visits partitions sequentially, holding one partition's
+    // mutex at a time: the wait below must never hold a second partition
+    // mutex (see the LOCK ORDER note).
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      // Only WalLogs(p) is consulted here: this phase holds only
+      // WalWriteMutex(p), and alive_wal_files_ reads require both mutexes.
+      WalWriteMutexLock wal_lock(&WalWriteMutex(p));
+      if (WalLogs(p).empty()) {
         continue;
       }
-      // This WAL file is not live, so it's OK if we never sync the rest of it.
-      // If it's already closed, then it's been fully synced. If
-      // !background_close_inactive_wals then we need to Close it before
-      // removing from logs_ but not blocking while holding wal_write_mutex_.
-      // A WAL that may be recycled must also be closed before it leaves
-      // logs_, because it can be reused as soon as it is gone from there.
-      if ((!immutable_db_options_.background_close_inactive_wals ||
-           immutable_db_options_.recycle_log_file_num > 0) &&
-          log.writer->file()) {
-        // We are taking ownership of and pinning the front entry, so we can
-        // expect it to be the same after releasing and re-acquiring the lock
-        log.PrepareForSync();
-        wal_write_mutex_.Unlock();
-        // TODO: maybe check the return value of Close.
-        // TODO: plumb Env::IOActivity, Env::IOPriority
-        auto s = log.writer->file()->Close({});
-        s.PermitUncheckedError();
-        wal_write_mutex_.Lock();
-        log.writer->PublishIfClosed();
-        assert(&log == &logs_.front());
-        log.FinishSync();
-        wal_sync_cv_.SignalAll();
+      while (!WalLogs(p).empty() &&
+             WalLogs(p).front().number < min_log_number) {
+        auto& log = WalLogs(p).front();
+        if (log.IsSyncing()) {
+          WalSyncCV(p).Wait();
+          // WalLogs(p) could have changed while we were waiting.
+          continue;
+        }
+        // This WAL file is not live, so it's OK if we never sync the rest of
+        // it. If it's already closed, then it's been fully synced. If
+        // !background_close_inactive_wals then we need to Close it before
+        // removing from WalLogs(p) but not blocking while holding
+        // WalWriteMutex(p). A WAL that may be recycled must also be closed
+        // before it leaves WalLogs(p), because it can be reused as soon as it
+        // is gone from there.
+        if ((!immutable_db_options_.background_close_inactive_wals ||
+             immutable_db_options_.recycle_log_file_num > 0) &&
+            log.writer->file()) {
+          // We are taking ownership of and pinning the front entry, so we can
+          // expect it to be the same after releasing and re-acquiring the lock
+          log.PrepareForSync();
+          WalWriteMutex(p).Unlock();
+          // TODO: maybe check the return value of Close.
+          // TODO: plumb Env::IOActivity, Env::IOPriority
+          auto s = log.writer->file()->Close({});
+          s.PermitUncheckedError();
+          WalWriteMutex(p).Lock();
+          log.writer->PublishIfClosed();
+          assert(&log == &WalLogs(p).front());
+          log.FinishSync();
+          WalSyncCV(p).SignalAll();
+        }
+        WalsToFree(p).push_back(log.ReleaseWriter());
+        WalLogs(p).pop_front();
       }
-      wals_to_free_.push_back(log.ReleaseWriter());
-      logs_.pop_front();
+      // Current log cannot be obsolete.
+      assert(!WalLogs(p).empty());
     }
-    // Current log cannot be obsolete.
-    assert(!logs_.empty());
   }
 
   // We're just cleaning up for DB::Write().
   assert(job_context->wals_to_free.empty());
-  job_context->wals_to_free = wals_to_free_;
-
-  wals_to_free_.clear();
-  wal_write_mutex_.Unlock();
+  // Take over each partition's free list under that partition's mutex
+  // alone: every writer of WalsToFree(p) (a sync's finish, the second phase
+  // above) holds WalWriteMutex(p), and appends to the other partitions need
+  // not wait for this.
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalWriteMutexLock wal_lock(&WalWriteMutex(p));
+    for (auto* writer : WalsToFree(p)) {
+      job_context->wals_to_free.push_back(writer);
+    }
+    WalsToFree(p).clear();
+  }
   if (mutex_unlocked) {
     mutex_.Lock();
   }

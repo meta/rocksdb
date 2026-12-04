@@ -229,10 +229,7 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
       seq_per_batch_(seq_per_batch),
       batch_per_txn_(batch_per_txn),
       bg_cv_(&mutex_),
-      wal_sync_cv_(&wal_write_mutex_),
       write_buffer_manager_(immutable_db_options_.write_buffer_manager.get()),
-      write_thread_(immutable_db_options_),
-      nonmem_write_thread_(immutable_db_options_),
       write_controller_(mutable_db_options_.delayed_write_rate),
       delete_obsolete_files_last_run_(immutable_db_options_.clock->NowMicros()),
       wal_manager_(immutable_db_options_, file_options_, io_tracer_,
@@ -266,6 +263,45 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   }
 #endif  // USE_COROUTINES
 
+  // Read-only instances never write, so they keep one partition whatever the
+  // option says; writable opens validate wal_partitions before getting here.
+  const size_t num_wal_partitions =
+      read_only ? 1 : std::max<size_t>(1, immutable_db_options_.wal_partitions);
+  if (num_wal_partitions > 1) {
+    logs_ = decltype(logs_)(num_wal_partitions);
+    alive_wal_files_ = decltype(alive_wal_files_)(num_wal_partitions);
+    wal_merge_buffers_ = decltype(wal_merge_buffers_)(num_wal_partitions);
+    wal_write_mutexes_ = decltype(wal_write_mutexes_)(num_wal_partitions);
+    wal_empties_ = decltype(wal_empties_)(num_wal_partitions,
+                                          CacheAlignedWrapper<uint8_t>{1});
+    wals_to_free_ = decltype(wals_to_free_)(num_wal_partitions);
+    last_batch_group_size_ =
+        decltype(last_batch_group_size_)(num_wal_partitions);
+    leaders_past_switch_gate_ =
+        decltype(leaders_past_switch_gate_)(num_wal_partitions);
+    wal_partition_sizes_ =
+        decltype(wal_partition_sizes_)(num_wal_partitions - 1);
+    recoverable_state_slots_ =
+        decltype(recoverable_state_slots_)(num_wal_partitions);
+  }
+  for (size_t p = 0; p < num_wal_partitions; ++p) {
+    write_threads_.emplace_back(
+        std::make_unique<WriteThread>(immutable_db_options_));
+    nonmem_write_threads_.emplace_back(
+        std::make_unique<WriteThread>(immutable_db_options_));
+  }
+
+  // Bind one sync condvar to each WAL partition's mutex. This is the only
+  // partition vector filled here rather than at declaration: a condvar needs
+  // its mutex's address, which only exists once wal_write_mutexes_ is
+  // constructed. Sized from wal_write_mutexes_ directly (not
+  // NumWalPartitions(), whose layout assert expects this vector filled).
+  wal_sync_cvs_.reserve(wal_write_mutexes_.size());
+  for (size_t p = 0; p < wal_write_mutexes_.size(); ++p) {
+    WalWriteMutex(p).SetPartition(this, p);
+    wal_sync_cvs_.emplace_back(WalWriteMutex(p).CondVarMutex());
+  }
+
   // !batch_per_trx_ implies seq_per_batch_ because it is only unset for
   // WriteUnprepared, which should use seq_per_batch_.
   assert(batch_per_txn_ || seq_per_batch_);
@@ -291,8 +327,10 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
         stats_, immutable_db_options_.clock, env_,
         immutable_db_options_.info_log, GetMutexHoldLogThreshold());
     mutex_.ConfigureSlowHoldLogging(slow_mutex_logging_, "DBImpl::mutex_");
-    wal_write_mutex_.ConfigureSlowHoldLogging(slow_mutex_logging_,
-                                              "DBImpl::wal_write_mutex_");
+    for (WalWriteMutexType& wal_write_mutex : wal_write_mutexes_) {
+      wal_write_mutex.ConfigureSlowHoldLogging(slow_mutex_logging_,
+                                               "DBImpl::wal_write_mutexes_");
+    }
     logs_with_prep_tracker_.ConfigureSlowHoldLogging(slow_mutex_logging_);
   }
 
@@ -337,7 +375,9 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   max_total_wal_size_.store(mutable_db_options_.max_total_wal_size,
                             std::memory_order_relaxed);
   if (write_buffer_manager_) {
-    wbm_stall_.reset(new WBMStallInterface());
+    for (size_t p = 0; p < write_threads_.size(); ++p) {
+      wbm_stall_.emplace_back(new WBMStallInterface());
+    }
   }
 }
 
@@ -369,17 +409,21 @@ Status DBImpl::Resume() {
 void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
   mutex_.AssertHeld();
   assert(two_write_queues_);
+  // two_write_queues admits only one WAL partition.
+  assert(NumWalPartitions() == 1);
+  WriteThread& write_thread = PartitionWriteThread(0);
+  WriteThread& nonmem_write_thread = NonmemWriteThread(0);
   for (;;) {
     WriteThread::Writer w;
-    const bool entered = write_thread_.EnterUnbatchedNonBlocking(&w, &mutex_);
+    const bool entered = write_thread.EnterUnbatchedNonBlocking(&w, &mutex_);
     const uint64_t stall =
-        entered ? 0 : write_thread_.GetBegunCountOfOutstandingStall();
+        entered ? 0 : write_thread.GetBegunCountOfOutstandingStall();
     WriteThread::Writer nonmem_w;
     const bool nonmem_entered =
-        nonmem_write_thread_.EnterUnbatchedNonBlocking(&nonmem_w, &mutex_);
+        nonmem_write_thread.EnterUnbatchedNonBlocking(&nonmem_w, &mutex_);
     const uint64_t nonmem_stall =
         nonmem_entered ? 0
-                       : nonmem_write_thread_.GetBegunCountOfOutstandingStall();
+                       : nonmem_write_thread.GetBegunCountOfOutstandingStall();
     WaitForPendingWrites();
 
     // A queue that was not entered must still be in the same stall, so that
@@ -387,19 +431,19 @@ void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
     const bool no_writer_in_flight =
         (entered ||
          (stall != 0 &&
-          write_thread_.GetBegunCountOfOutstandingStall() == stall)) &&
+          write_thread.GetBegunCountOfOutstandingStall() == stall)) &&
         (nonmem_entered ||
          (nonmem_stall != 0 &&
-          nonmem_write_thread_.GetBegunCountOfOutstandingStall() ==
+          nonmem_write_thread.GetBegunCountOfOutstandingStall() ==
               nonmem_stall));
     if (no_writer_in_flight) {
       versions_->SyncLastSequenceWithAllocated();
     }
     if (nonmem_entered) {
-      nonmem_write_thread_.ExitUnbatched(&nonmem_w);
+      nonmem_write_thread.ExitUnbatched(&nonmem_w);
     }
     if (entered) {
-      write_thread_.ExitUnbatched(&w);
+      write_thread.ExitUnbatched(&w);
     }
     if (no_writer_in_flight) {
       return;
@@ -680,25 +724,41 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
     // deletion is disabled so no later SyncWAL() can touch a poisoned handle.
     mutex_.Unlock();
     {
-      InstrumentedMutexLock wal_lock(&wal_write_mutex_);
       size_t retired_wal_count = 0;
-      if (logs_.empty() || logs_.back().number <= context.failed_wal_number) {
+      bool replacement_installed;
+      {
+        // The replacement WAL is installed by rotation, which targets
+        // partition 0.
+        WalWriteMutexLock wal_lock(&WalWriteMutex(0));
+        replacement_installed = !WalLogs(0).empty() &&
+                                CurrentWal().number > context.failed_wal_number;
+      }
+      if (!replacement_installed) {
         s = Status::Corruption(
             "WAL write error recovery did not install a replacement WAL "
             "after WAL " +
             std::to_string(context.failed_wal_number));
       } else {
-        for (auto it = logs_.begin();
-             it != logs_.end() && it->number <= context.failed_wal_number;) {
-          if (it->IsSyncing()) {
-            wal_sync_cv_.Wait();
-            it = logs_.begin();
-            continue;
+        // One partition at a time: the wait on WalSyncCV(p) must hold only
+        // WalWriteMutex(p) (see the LOCK ORDER note).
+        for (size_t p = 0; p < NumWalPartitions(); ++p) {
+          WalWriteMutexLock wal_lock(&WalWriteMutex(p));
+          for (auto it = WalLogs(p).begin();
+               it != WalLogs(p).end() &&
+               it->number <= context.failed_wal_number;) {
+            if (it->IsSyncing()) {
+              WalSyncCV(p).Wait();
+              it = WalLogs(p).begin();
+              continue;
+            }
+            WalsToFree(p).push_back(it->ReleaseWriter());
+            it = WalLogs(p).erase(it);
+            ++retired_wal_count;
           }
-          wals_to_free_.push_back(it->ReleaseWriter());
-          it = logs_.erase(it);
-          ++retired_wal_count;
         }
+        // No WAL write mutex is needed to clear the cutoff: no partition still
+        // holds a WAL through it, and every sync that claimed one has
+        // finished, since the loop above waited for it.
         uint64_t expected_cutoff = context.failed_wal_number;
         // A failed compare-exchange means a concurrent WAL failure extended the
         // cutoff. That failure also sets recovery_error_, so the background
@@ -1028,14 +1088,14 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose() {
   mutex_.AssertHeld();
   if (!mutable_db_options_.optimize_manifest_for_recovery ||
       !opened_successfully_ || read_only_ || versions_ == nullptr ||
-      logs_.empty()) {
+      WalLogs(0).empty()) {
     return Status::OK();
   }
 
   TEST_SYNC_POINT("DBImpl::CloseHelper:WriteWalMarkersOnCloseEntered");
   const ReadOptions read_options(Env::IOActivity::kUnknown);
   const WriteOptions write_options(Env::IOActivity::kUnknown);
-  uint64_t max_wal_number = logs_.back().number;
+  uint64_t max_wal_number = CurrentWal().number;
   TEST_SYNC_POINT_CALLBACK("DBImpl::CloseHelper:CapturedMaxWal",
                            &max_wal_number);
   const uint64_t new_log_num = max_wal_number + 1;
@@ -1298,10 +1358,11 @@ Status DBImpl::CloseHelper() {
     mutex_.Lock();
   }
   // Best-effort warm-reopen optimization: after obsolete-file cleanup and
-  // before logs_.clear(), persist close-time WAL markers that can reduce
-  // recovery work on the next open. This matters most when some CFs have no
-  // unflushed writes and/or the newest WAL is empty, since recovery would
-  // otherwise append marker-only MANIFEST edits on reopen.
+  // before clearing WalLogs for each partition, persist close-time WAL
+  // markers that can reduce recovery work on the next open. This matters
+  // most when some CFs have no unflushed writes and/or the newest WAL is
+  // empty, since recovery would otherwise append marker-only MANIFEST edits
+  // on reopen.
   Status manifest_s = MaybeWriteWalMarkersToManifestOnClose();
   if (!manifest_s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -1309,26 +1370,31 @@ Status DBImpl::CloseHelper() {
                    manifest_s.ToString().c_str());
   }
   {
-    InstrumentedMutexLock lock(&wal_write_mutex_);
-    for (auto l : wals_to_free_) {
-      delete l;
-    }
-    for (auto& log : logs_) {
-      uint64_t log_number = log.writer->get_log_number();
-      Status s = log.ClearWriter();
-      if (!s.ok()) {
-        ROCKS_LOG_WARN(
-            immutable_db_options_.info_log,
-            "Unable to clear writer for WAL %s with error -- %s",
-            LogFileName(immutable_db_options_.GetWalDir(), log_number).c_str(),
-            s.ToString().c_str());
-        // Retain the first error
-        if (ret.ok()) {
-          ret = s;
-        }
+    AllWalWriteMutexesLock lock(this);
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      for (auto l : WalsToFree(p)) {
+        delete l;
       }
     }
-    logs_.clear();
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      for (auto& log : WalLogs(p)) {
+        uint64_t log_number = log.writer->get_log_number();
+        Status s = log.ClearWriter();
+        if (!s.ok()) {
+          ROCKS_LOG_WARN(
+              immutable_db_options_.info_log,
+              "Unable to clear writer for WAL %s with error -- %s",
+              LogFileName(immutable_db_options_.GetWalDir(), log_number)
+                  .c_str(),
+              s.ToString().c_str());
+          // Retain the first error
+          if (ret.ok()) {
+            ret = s;
+          }
+        }
+      }
+      WalLogs(p).clear();
+    }
   }
 
   for (auto& txn_entry : recovered_transactions_) {
@@ -1425,8 +1491,10 @@ Status DBImpl::CloseHelper() {
     }
   }
 
-  if (write_buffer_manager_ && wbm_stall_) {
-    write_buffer_manager_->RemoveDBFromQueue(wbm_stall_.get());
+  if (write_buffer_manager_) {
+    for (const auto& wbm_stall : wbm_stall_) {
+      write_buffer_manager_->RemoveDBFromQueue(wbm_stall.get());
+    }
   }
 
   IOStatus io_s = directories_.Close(IOOptions(), nullptr /* dbg */);
@@ -2455,10 +2523,10 @@ Status DBImpl::SetDBOptions(
       TEST_SYNC_POINT_CALLBACK("DBImpl::SetDBOptions:FileOptionsForCompaction",
                                &file_options_for_compaction_);
       if (wal_other_option_changed || wal_size_option_changed) {
-        WriteThread::Writer w;
-        write_thread_.EnterUnbatched(&w, &mutex_);
+        AllPartitionsWriter w(this, /*nonmem=*/false);
+        w.EnterUnbatched();
         if (wal_other_option_changed ||
-            wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+            WalsTotalSize() > GetMaxTotalWalSize()) {
           Status purge_wal_status = SwitchWAL(&write_context);
           if (!purge_wal_status.ok()) {
             ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -2466,7 +2534,7 @@ Status DBImpl::SetDBOptions(
                            purge_wal_status.ToString().c_str());
           }
         }
-        write_thread_.ExitUnbatched(&w);
+        w.ExitUnbatched();
       }
       persist_options_status =
           WriteOptionsFile(WriteOptions(), true /*db_mutex_already_held*/);
@@ -2527,18 +2595,31 @@ Status DBImpl::FlushWAL(const FlushWALOptions& options) {
 Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
   if (manual_wal_flush_) {
     IOStatus io_s;
+    uint64_t failed_wal_number = 0;
     {
-      // We need to lock wal_write_mutex_ since logs_ might change concurrently
-      InstrumentedMutexLock wl(&wal_write_mutex_);
-      log::Writer* cur_log_writer = logs_.back().writer;
-      io_s = cur_log_writer->WriteBuffer(write_options);
+      // We need to lock since logs_ might change concurrently. Every
+      // partition's current WAL is flushed: the application-visible "flush
+      // the buffered WAL data" covers all partitions, and holding all N
+      // excludes a concurrent AddRecord on any of them (see WriteToWAL).
+      AllWalWriteMutexesLock wl(this);
+      for (size_t p = 0; p < NumWalPartitions(); ++p) {
+        if (WalLogs(p).empty()) {
+          continue;
+        }
+        log::Writer* cur_log_writer = WalLogs(p).back().writer;
+        io_s = cur_log_writer->WriteBuffer(write_options);
+        if (!io_s.ok()) {
+          failed_wal_number = WalLogs(p).back().number;
+          break;
+        }
+      }
     }
     if (!io_s.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log, "WAL flush error %s",
                       io_s.ToString().c_str());
       // In case there is a fs error we should set it globally to prevent the
       // future writes
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, failed_wal_number);
       // whether sync or not, we should abort the rest of function upon error
       return static_cast<Status>(io_s);
     }
@@ -2556,19 +2637,27 @@ Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
 }
 
 bool DBImpl::WALBufferIsEmpty() {
-  InstrumentedMutexLock l(&wal_write_mutex_);
-  log::Writer* cur_log_writer = logs_.back().writer;
-  auto res = cur_log_writer->BufferIsEmpty();
-  return res;
+  AllWalWriteMutexesLock l(this);
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    if (WalLogs(p).empty()) {
+      continue;
+    }
+    if (!WalLogs(p).back().writer->BufferIsEmpty()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Status DBImpl::GetOpenWalSizes(std::map<uint64_t, uint64_t>& number_to_size) {
   assert(number_to_size.empty());
-  InstrumentedMutexLock l(&wal_write_mutex_);
-  for (auto& log : logs_) {
-    auto* open_file = log.writer->file();
-    if (open_file) {
-      number_to_size[log.number] = open_file->GetFlushedSize();
+  AllWalWriteMutexesLock l(this);
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    for (auto& log : WalLogs(p)) {
+      auto* open_file = log.writer->file();
+      if (open_file) {
+        number_to_size[log.number] = open_file->GetFlushedSize();
+      }
     }
   }
   return Status::OK();
@@ -2601,6 +2690,32 @@ Status DBImpl::SyncWAL() {
   return s;
 }
 
+#ifndef NDEBUG
+std::vector<const DBImpl::WalWriteMutexType*>&
+DBImpl::WalWriteMutexType::HeldByThisThread() {
+  thread_local std::vector<const WalWriteMutexType*> held;
+  return held;
+}
+
+void DBImpl::WalWriteMutexType::AssertLockOrder() const {
+  assert(db_ != nullptr);
+  for (const WalWriteMutexType* held : HeldByThisThread()) {
+    assert(held->db_ != db_ || held->partition_ < partition_);
+  }
+}
+
+void DBImpl::WalWriteMutexType::NoteHeld() {
+  HeldByThisThread().push_back(this);
+}
+
+void DBImpl::WalWriteMutexType::NoteReleased() {
+  auto& held = HeldByThisThread();
+  auto it = std::find(held.rbegin(), held.rend(), this);
+  assert(it != held.rend());
+  held.erase(std::next(it).base());
+}
+#endif  // NDEBUG
+
 IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                              const WriteOptions& write_options,
                              JobContext* job_context, VersionEdit* synced_wals,
@@ -2614,29 +2729,77 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
   uint64_t up_to_number;
 
   {
-    InstrumentedMutexLock l(&wal_write_mutex_);
-    assert(!logs_.empty());
+    // Snapshot the sync horizon under all N: cur_wal_number_ is only ever
+    // updated while holding the rotated partition's mutex (plus mutex_), so
+    // holding all N excludes every rotation. The mmap safety verdict is a
+    // property of the WAL file implementation chosen from immutable options,
+    // so it is the same for every WAL, and checking it here covers the WALs
+    // claimed below even if a rotation swaps the current WAL in between.
+    // Nothing else inspected here is carried past the release: the claim
+    // loop re-checks emptiness under WalWriteMutex(p), and because this block
+    // marks nothing and the claim loop has no early exit, the return below
+    // cannot leave a partition marked getting_synced. Accepted cost: all N
+    // once per SyncWAL or background sync, off the write path.
+    AllWalWriteMutexesLock l(this);
 
+    // maybe_active_number and need_wal_dir_sync are consumed after the claim
+    // loop with every WAL write mutex released in between, a deliberately
+    // wider window than one continuous hold (the claims must be sequential).
+    // A rotation in it only adds WALs past up_to_number, so the assert at the
+    // SyncWithoutFlush call still holds and is the tripwire if that bound is
+    // ever broken. A stale need_wal_dir_sync costs at most a redundant
+    // directory fsync: MarkLogsSynced() records the directory as synced only
+    // if cur_wal_number_ is still up_to_number.
     maybe_active_number = cur_wal_number_;
     up_to_number =
         include_current_wal ? maybe_active_number : maybe_active_number - 1;
 
-    while (logs_.front().number <= up_to_number && logs_.front().IsSyncing()) {
-      wal_sync_cv_.Wait();
+    // Safety-check every partition before marking any: an early return must
+    // not leave some partitions marked getting_synced with no sync to
+    // follow.
+    for (size_t p = 0; p < NumWalPartitions(); ++p) {
+      if (WalLogs(p).empty()) {
+        continue;
+      }
+      // First check that logs are safe to sync in background.
+      log::Writer* cur_log_writer = WalLogs(p).back().writer;
+      if (include_current_wal &&
+          !cur_log_writer->file()->writable_file()->IsSyncThreadSafe()) {
+        return IOStatus::NotSupported(
+            "SyncWAL() is not supported for this implementation of WAL file",
+            immutable_db_options_.allow_mmap_writes
+                ? "try setting Options::allow_mmap_writes to false"
+                : Slice());
+      }
     }
-    // First check that logs are safe to sync in background.
-    if (include_current_wal &&
-        !logs_.back().writer->file()->writable_file()->IsSyncThreadSafe()) {
-      return IOStatus::NotSupported(
-          "SyncWAL() is not supported for this implementation of WAL file",
-          immutable_db_options_.allow_mmap_writes
-              ? "try setting Options::allow_mmap_writes to false"
-              : Slice());
+
+    need_wal_dir_sync = !wal_dir_synced_;
+  }
+
+  // Claim each partition sequentially: the wait on WalSyncCV(p) holds only
+  // WalWriteMutex(p) (see the LOCK ORDER note). A rotation landing between
+  // the claims of two partitions only adds a WAL numbered past up_to_number,
+  // which the horizon bound below excludes from this sync.
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalWriteMutexLock l(&WalWriteMutex(p));
+    if (WalLogs(p).empty()) {
+      continue;
     }
-    for (auto it = logs_.begin();
-         it != logs_.end() && it->number <= up_to_number; ++it) {
+    while (WalLogs(p).front().number <= up_to_number &&
+           WalLogs(p).front().IsSyncing()) {
+      TEST_SYNC_POINT("DBImpl::ClaimWalPartitionForSyncWalImpl:Wait");
+      WalSyncCV(p).Wait();
+    }
+    if (NumWalPartitions() == 1) {
+      // One partition: its mutex is all N. Read after the wait, as the
+      // single-WAL SyncWAL did, so a directory another SyncWAL has just
+      // synced is not synced again.
+      need_wal_dir_sync = !wal_dir_synced_;
+    }
+    for (auto it = WalLogs(p).begin();
+         it != WalLogs(p).end() && it->number <= up_to_number; ++it) {
       auto& log = *it;
-      // Ensure the head of logs_ is marked as getting_synced if any is.
+      // Ensure the head of WalLogs(p) is marked as getting_synced if any is.
       log.PrepareForSync();
       if (log.number <= wal_recovery_cutoff_.load(std::memory_order_acquire)) {
         // The failed file handle is permanently unusable. Recovery will make
@@ -2656,8 +2819,6 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
         wals_to_sync.push_back(log.writer);
       }
     }
-
-    need_wal_dir_sync = !wal_dir_synced_;
   }
 
   if (include_current_wal) {
@@ -2752,7 +2913,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                              /*arg=*/nullptr);
   }
   {
-    InstrumentedMutexLock l(&wal_write_mutex_);
+    AllWalWriteMutexesLock l(this);
     for (auto* wal : wals_internally_closed) {
       // We can only modify the state of log::Writer under the mutex
       bool was_closed = wal->PublishIfClosed();
@@ -2800,11 +2961,11 @@ Status DBImpl::LockWAL() {
       // the naive way, we could deadlock by locking the two queues in different
       // orders.
 
-      WriteThread::Writer w;
-      write_thread_.EnterUnbatched(&w, &mutex_);
-      WriteThread::Writer nonmem_w;
+      AllPartitionsWriter w(this, /*nonmem=*/false);
+      w.EnterUnbatched();
+      AllPartitionsWriter nonmem_w(this, /*nonmem=*/true);
       if (two_write_queues_) {
-        nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
+        nonmem_w.EnterUnbatched();
       }
 
       // NOTE: releasing mutex in EnterUnbatched might mean we are actually
@@ -2817,9 +2978,9 @@ Status DBImpl::LockWAL() {
       ++lock_wal_owner_thread_id_counts_[thread_id];
 
       if (two_write_queues_) {
-        nonmem_write_thread_.ExitUnbatched(&nonmem_w);
+        nonmem_w.ExitUnbatched();
       }
-      write_thread_.ExitUnbatched(&w);
+      w.ExitUnbatched();
     }
   }
   // NOTE: avoid I/O holding DB mutex
@@ -2834,8 +2995,8 @@ Status DBImpl::LockWAL() {
 Status DBImpl::UnlockWAL() {
   const uint64_t thread_id = env_->GetThreadID();
   bool signal = false;
-  uint64_t maybe_stall_begun_count = 0;
-  uint64_t nonmem_maybe_stall_begun_count = 0;
+  std::vector<uint64_t> maybe_stall_begun_counts(NumWalPartitions(), 0);
+  std::vector<uint64_t> nonmem_maybe_stall_begun_counts(NumWalPartitions(), 0);
   {
     InstrumentedMutexLock lock(&mutex_);
     const auto owner = lock_wal_owner_thread_id_counts_.find(thread_id);
@@ -2852,10 +3013,13 @@ Status DBImpl::UnlockWAL() {
       // until the thread(s) that called BeginWriteStall() have had a chance to
       // call EndWriteStall(), so that no_slowdown writes after UnlockWAL() are
       // guaranteed to succeed if there's no other source of stall.
-      maybe_stall_begun_count = write_thread_.GetBegunCountOfOutstandingStall();
-      if (two_write_queues_) {
-        nonmem_maybe_stall_begun_count =
-            nonmem_write_thread_.GetBegunCountOfOutstandingStall();
+      for (size_t p = 0; p < NumWalPartitions(); ++p) {
+        maybe_stall_begun_counts[p] =
+            PartitionWriteThread(p).GetBegunCountOfOutstandingStall();
+        if (two_write_queues_) {
+          nonmem_maybe_stall_begun_counts[p] =
+              NonmemWriteThread(p).GetBegunCountOfOutstandingStall();
+        }
       }
     }
   }
@@ -2864,73 +3028,89 @@ Status DBImpl::UnlockWAL() {
     bg_cv_.SignalAll();
   }
   // Ensure stalls have cleared
-  if (maybe_stall_begun_count) {
-    write_thread_.WaitForStallEndedCount(maybe_stall_begun_count);
-  }
-  if (nonmem_maybe_stall_begun_count) {
-    nonmem_write_thread_.WaitForStallEndedCount(nonmem_maybe_stall_begun_count);
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    if (maybe_stall_begun_counts[p]) {
+      PartitionWriteThread(p).WaitForStallEndedCount(
+          maybe_stall_begun_counts[p]);
+    }
+    if (nonmem_maybe_stall_begun_counts[p]) {
+      NonmemWriteThread(p).WaitForStallEndedCount(
+          nonmem_maybe_stall_begun_counts[p]);
+    }
   }
   return Status::OK();
 }
 
 void DBImpl::MarkLogsSynced(uint64_t up_to, bool synced_dir,
                             VersionEdit* synced_wals) {
-  wal_write_mutex_.AssertHeld();
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalWriteMutex(p).AssertHeld();
+  }
   if (synced_dir && cur_wal_number_ == up_to) {
     wal_dir_synced_ = true;
   }
-  for (auto it = logs_.begin(); it != logs_.end() && it->number <= up_to;) {
-    auto& wal = *it;
-    assert(wal.IsSyncing());
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    for (auto it = WalLogs(p).begin();
+         it != WalLogs(p).end() && it->number <= up_to;) {
+      auto& wal = *it;
+      assert(wal.IsSyncing());
 
-    if (wal.number <= wal_recovery_cutoff_.load(std::memory_order_acquire)) {
-      wal.FinishSync();
-      ++it;
-      continue;
-    }
-
-    if (wal.number < logs_.back().number) {
-      // Inactive WAL
-      if (immutable_db_options_.track_and_verify_wals_in_manifest &&
-          wal.GetPreSyncSize() > 0) {
-        synced_wals->AddWal(wal.number, WalMetadata(wal.GetPreSyncSize()));
+      if (wal.number <= wal_recovery_cutoff_.load(std::memory_order_acquire)) {
+        wal.FinishSync();
+        ++it;
+        continue;
       }
-      // Reclaim closed WALs (wal.writer->file() == nullptr), and if we don't
-      // need to close before that (background_close_inactive_wals without WAL
-      // recycling) we can opportunistically reclaim WALs that happen to be
-      // fully synced.
-      // (Probably not worth extra code and mutex release to opportunistically
-      // close WALs that became eligible since last holding the mutex.
-      // FindObsoleteFiles can take care of it.)
-      if (wal.writer->file() == nullptr ||
-          (immutable_db_options_.background_close_inactive_wals &&
-           immutable_db_options_.recycle_log_file_num == 0 &&
-           wal.GetPreSyncSize() == wal.writer->file()->GetFlushedSize())) {
-        // Fully synced
-        wals_to_free_.push_back(wal.ReleaseWriter());
-        it = logs_.erase(it);
+
+      if (wal.number < WalLogs(p).back().number) {
+        // Inactive WAL
+        if (immutable_db_options_.track_and_verify_wals_in_manifest &&
+            wal.GetPreSyncSize() > 0) {
+          synced_wals->AddWal(wal.number, WalMetadata(wal.GetPreSyncSize()));
+        }
+        // Reclaim closed WALs (wal.writer->file() == nullptr), and if we
+        // don't need to close before that (background_close_inactive_wals
+        // without WAL recycling) we can opportunistically reclaim WALs that
+        // happen to be fully synced. (Probably not worth extra code and mutex
+        // release to opportunistically close WALs that became eligible since
+        // last holding the mutex. FindObsoleteFiles can take care of it.)
+        if (wal.writer->file() == nullptr ||
+            (immutable_db_options_.background_close_inactive_wals &&
+             immutable_db_options_.recycle_log_file_num == 0 &&
+             wal.GetPreSyncSize() == wal.writer->file()->GetFlushedSize())) {
+          // Fully synced
+          WalsToFree(p).push_back(wal.ReleaseWriter());
+          it = WalLogs(p).erase(it);
+        } else {
+          wal.FinishSync();
+          ++it;
+        }
       } else {
+        assert(wal.number == WalLogs(p).back().number);
+        // Active WAL
         wal.FinishSync();
         ++it;
       }
-    } else {
-      assert(wal.number == logs_.back().number);
-      // Active WAL
-      wal.FinishSync();
-      ++it;
     }
   }
-  wal_sync_cv_.SignalAll();
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalSyncCV(p).SignalAll();
+  }
 }
 
 void DBImpl::MarkLogsNotSynced(uint64_t up_to) {
-  wal_write_mutex_.AssertHeld();
-  for (auto it = logs_.begin(); it != logs_.end() && it->number <= up_to;
-       ++it) {
-    auto& wal = *it;
-    wal.FinishSync();
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalWriteMutex(p).AssertHeld();
   }
-  wal_sync_cv_.SignalAll();
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    for (auto it = WalLogs(p).begin();
+         it != WalLogs(p).end() && it->number <= up_to; ++it) {
+      auto& wal = *it;
+      wal.FinishSync();
+    }
+  }
+  for (size_t p = 0; p < NumWalPartitions(); ++p) {
+    WalSyncCV(p).SignalAll();
+  }
 }
 
 SequenceNumber DBImpl::GetLatestSequenceNumber() const {
@@ -2996,18 +3176,18 @@ Status DBImpl::GetNewestUserDefinedTimestamp(ColumnFamilyHandle* column_family,
   {
     InstrumentedMutexLock l(&mutex_);
     bool enter_write_thread = sv->mem == cfd->mem();
-    WriteThread::Writer w;
+    AllPartitionsWriter w(this, /*nonmem=*/false);
     // Enter write thread to read the mutable memtable to avoid racing access
     // with concurrent writes. No need to enter nonmem_write_thread_ since this
     // call only care about memtable writes, not WAL writes.
     if (enter_write_thread) {
-      write_thread_.EnterUnbatched(&w, &mutex_);
+      w.EnterUnbatched();
       WaitForPendingWrites();
     }
     *newest_timestamp = sv->mem->GetNewestUDT().ToString();
     assert(!newest_timestamp->empty() || sv->mem->IsEmpty());
     if (enter_write_thread) {
-      write_thread_.ExitUnbatched(&w);
+      w.ExitUnbatched();
     }
   }
   // Read from immutable memtables if nothing found in mutable memtable.
@@ -5374,12 +5554,12 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
     // LogAndApply will both write the creation in MANIFEST and create
     // ColumnFamilyData object
     {  // write thread
-      WriteThread::Writer w;
-      write_thread_.EnterUnbatched(&w, &mutex_);
+      AllPartitionsWriter w(this, /*nonmem=*/false);
+      w.EnterUnbatched();
       s = versions_->LogAndApplyColumnFamilyAddWithSanitizedOptions(
           read_options, write_options, &edit, &mutex_, directories_.GetDbDir(),
           sanitized_cf_options);
-      write_thread_.ExitUnbatched(&w);
+      w.ExitUnbatched();
     }
     if (s.ok() && options_file_number != 0) {
       versions_->options_file_size_ = options_file_size;
@@ -5598,12 +5778,12 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
     }
     if (s.ok()) {
       // we drop column family from a single write thread
-      WriteThread::Writer w;
-      write_thread_.EnterUnbatched(&w, &mutex_);
+      AllPartitionsWriter w(this, /*nonmem=*/false);
+      w.EnterUnbatched();
       WaitForPendingWrites();
       s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                  &mutex_, directories_.GetDbDir());
-      write_thread_.ExitUnbatched(&w);
+      w.ExitUnbatched();
       if (s.ok() &&
           immutable_db_options_.track_options_file_number_in_manifest) {
         // A drop without a snapshot leaves the OPTIONS file stale. Record its
@@ -8726,12 +8906,13 @@ Status DBImpl::CommitFileIngestionHandles(
     InstrumentedMutexLock l(&mutex_);
     TEST_SYNC_POINT("DBImpl::AddFile:MutexLock");
 
+    const uint64_t stall_start = WalPartitionTimerStart();
     // Stop writes to the DB by entering both write threads
-    WriteThread::Writer w;
-    write_thread_.EnterUnbatched(&w, &mutex_);
-    WriteThread::Writer nonmem_w;
+    AllPartitionsWriter w(this, /*nonmem=*/false);
+    w.EnterUnbatched();
+    AllPartitionsWriter nonmem_w(this, /*nonmem=*/true);
     if (two_write_queues_) {
-      nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
+      nonmem_w.EnterUnbatched();
     }
     PERF_TIMER_GUARD(file_ingestion_blocking_live_writes_nanos);
 
@@ -8741,6 +8922,8 @@ Status DBImpl::CommitFileIngestionHandles(
     // memtable flush.
     // So wait here to ensure there is no pending write to memtable.
     WaitForPendingWrites();
+    // The jobs below assign sequences from LastSequence() + 1.
+    AssertLastSequenceCoversAllocated();
 
     num_running_ingest_file_ += static_cast<int>(num_jobs);
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter");
@@ -8982,9 +9165,13 @@ Status DBImpl::CommitFileIngestionHandles(
 
     // Resume writes to the DB
     if (two_write_queues_) {
-      nonmem_write_thread_.ExitUnbatched(&nonmem_w);
+      nonmem_w.ExitUnbatched();
     }
-    write_thread_.ExitUnbatched(&w);
+    w.ExitUnbatched();
+    if (stall_start != 0) {
+      RecordTimeToHistogram(stats_, WAL_PARTITION_INGESTION_STALL_MICROS,
+                            WalPartitionTimerElapsed(stall_start));
+    }
     PERF_TIMER_STOP(file_ingestion_blocking_live_writes_nanos);
 
     if (status.ok()) {
@@ -9158,12 +9345,13 @@ Status DBImpl::CreateColumnFamilyWithImport(
       // Lock db mutex
       InstrumentedMutexLock l(&mutex_);
 
+      const uint64_t stall_start = WalPartitionTimerStart();
       // Stop writes to the DB by entering both write threads
-      WriteThread::Writer w;
-      write_thread_.EnterUnbatched(&w, &mutex_);
-      WriteThread::Writer nonmem_w;
+      AllPartitionsWriter w(this, /*nonmem=*/false);
+      w.EnterUnbatched();
+      AllPartitionsWriter nonmem_w(this, /*nonmem=*/true);
       if (two_write_queues_) {
-        nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
+        nonmem_w.EnterUnbatched();
       }
 
       num_running_ingest_file_++;
@@ -9187,9 +9375,13 @@ Status DBImpl::CreateColumnFamilyWithImport(
 
       // Resume writes to the DB
       if (two_write_queues_) {
-        nonmem_write_thread_.ExitUnbatched(&nonmem_w);
+        nonmem_w.ExitUnbatched();
       }
-      write_thread_.ExitUnbatched(&w);
+      w.ExitUnbatched();
+      if (stall_start != 0) {
+        RecordTimeToHistogram(stats_, WAL_PARTITION_INGESTION_STALL_MICROS,
+                              WalPartitionTimerElapsed(stall_start));
+      }
 
       num_running_ingest_file_--;
       if (num_running_ingest_file_ == 0) {
