@@ -1170,16 +1170,24 @@ void Compaction::FilterInputsForCompactionIterator() {
 }
 
 Temperature Compaction::GetOutputTemperature(bool is_proximal_level) const {
-  if (output_temperature_override_ != Temperature::kUnknown) {
-    return output_temperature_override_;
+  return ComputeOutputTemperature(mutable_cf_options_,
+                                  output_temperature_override_,
+                                  is_last_level() && !is_proximal_level);
+}
+
+Temperature Compaction::ComputeOutputTemperature(
+    const MutableCFOptions& mutable_cf_options,
+    Temperature output_temperature_override, bool last_level_output) {
+  if (output_temperature_override != Temperature::kUnknown) {
+    return output_temperature_override;
   }
 
-  if (is_last_level() && !is_proximal_level &&
-      mutable_cf_options_.last_level_temperature != Temperature::kUnknown) {
-    return mutable_cf_options_.last_level_temperature;
+  if (last_level_output &&
+      mutable_cf_options.last_level_temperature != Temperature::kUnknown) {
+    return mutable_cf_options.last_level_temperature;
   }
 
-  return mutable_cf_options_.default_write_temperature;
+  return mutable_cf_options.default_write_temperature;
 }
 
 }  // namespace ROCKSDB_NAMESPACE
