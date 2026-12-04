@@ -68,6 +68,14 @@ void ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter::operator()(
   }
   assert(db_impl != nullptr);
 
+  // While the column family is live, other owners keep the count above 2, so
+  // this drops the reference without the DB mutex. Dropping one of the last
+  // two references can free the column family, so that takes the DB mutex.
+  if (cfd->UnrefIfNotLastTwo()) {
+    return;
+  }
+  TEST_SYNC_POINT(
+      "ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter:BeforeDBMutexLock");
   InstrumentedMutexLock lock(db_impl->mutex());
   cfd->UnrefAndTryDelete();
 }

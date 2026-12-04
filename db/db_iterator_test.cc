@@ -8,7 +8,9 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -1848,6 +1850,82 @@ TEST_P(DBIteratorTest, IteratorSeekAfterCfDrop) {
   iter->SeekToFirst();
   ASSERT_EQ(IterStatus(iter), "foo->drop-cf-then-seek-iter");
   delete iter;
+}
+
+namespace {
+// A passing run never waits this long: each wait ends as soon as its event
+// happens. The limit is long so that a slow or loaded host does not fail by
+// accident. Only a regression waits the full time, and then the test fails
+// instead of hanging.
+constexpr std::chrono::minutes kDBMutexTestTimeout{5};
+
+// Holds the DB mutex on this thread while `work` runs on another thread,
+// until `event` is ready or kDBMutexTestTimeout passes. Then releases the
+// mutex, joins the other thread, and returns whether `event` was ready while
+// the mutex was held. The caller must not hold the DB mutex.
+bool RunWhileHoldingDBMutex(DBImpl* db, std::function<void()> work,
+                            std::future<void> event) {
+  db->TEST_LockMutex();
+  port::Thread worker(std::move(work));
+  const bool ready =
+      event.wait_for(kDBMutexTestTimeout) == std::future_status::ready;
+  db->TEST_UnlockMutex();
+  worker.join();
+  return ready;
+}
+}  // namespace
+
+// While the iterator's column family is live, the column family set, the
+// column family handle and the current SuperVersion each hold a reference to
+// it, so the iterator never drops one of the last two references and its
+// destruction does not wait for the DB mutex.
+TEST_F(DBIteratorBaseTest, IteratorDestroyDoesNotWaitForDBMutex) {
+  CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
+  ASSERT_OK(Put(1, "foo", "v"));
+
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[1]));
+  iter->SeekToFirst();
+  ASSERT_EQ(IterStatus(iter.get()), "foo->v");
+
+  std::promise<void> destroyed;
+  const bool destroyed_while_held = RunWhileHoldingDBMutex(
+      dbfull(),
+      [&] {
+        iter.reset();
+        destroyed.set_value();
+      },
+      destroyed.get_future());
+  ASSERT_TRUE(destroyed_while_held);
+}
+
+// After the column family is dropped and its handle destroyed, only the
+// current SuperVersion and the iterator hold references to it, so destroying
+// the iterator drops one of the last two references. It must take the DB
+// mutex. This test asserts that iterator destruction reaches the pre-lock hook.
+// It does not assert that the SuperVersion or column family is freed.
+TEST_F(DBIteratorBaseTest, IteratorDestroyAfterCfDropWaitsForDBMutex) {
+  CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
+  ASSERT_OK(Put(1, "foo", "v"));
+
+  ColumnFamilyHandle* cf = handles_[1];
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cf));
+  iter->SeekToFirst();
+  ASSERT_EQ(IterStatus(iter.get()), "foo->v");
+
+  ASSERT_OK(db_->DropColumnFamily(cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  handles_.erase(std::begin(handles_) + 1);
+
+  std::promise<void> reached_lock;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter:BeforeDBMutexLock",
+      [&](void*) { reached_lock.set_value(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const bool reached_lock_while_held = RunWhileHoldingDBMutex(
+      dbfull(), [&] { iter.reset(); }, reached_lock.get_future());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(reached_lock_while_held);
 }
 
 // SetOptions not defined in ROCKSDB LITE
