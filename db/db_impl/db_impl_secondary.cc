@@ -702,7 +702,7 @@ void DBImplSecondary::MaybeWarnAboutRetainedMemtables(
 // The primary keeps min_log_number_to_keep at or below every unresolved prepare
 // and every prepare with unflushed committed data. A recovered transaction
 // entirely below it is therefore committed and flushed, or rolled back; see
-// PrecomputeMinLogNumberToKeep2PC(). FindNewLogNumbers() uses the same
+// VersionSet::SetWalFieldsOfFlushCommit(). FindNewLogNumbers() uses the same
 // threshold, so no marker below it can be replayed. If a resolution marker
 // appears in a later WAL, its handler tolerates missing recovery state.
 // Committed writes are skipped because the column family's log number is

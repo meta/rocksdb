@@ -2806,6 +2806,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     if (s.ok()) {
       InstrumentedMutexLock wl(&impl->wal_write_mutex_);
       impl->cur_wal_number_ = new_log_number;
+      impl->versions_->SetCurrentWalNumber(new_log_number);
       assert(new_log != nullptr);
       assert(impl->logs_.empty());
       impl->logs_.emplace_back(new_log_number, new_log);
