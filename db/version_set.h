@@ -1656,6 +1656,17 @@ class VersionSet {
   virtual void ApplyCommittedOptionsFileNumber(uint64_t number);
   void ApplyLegacyOptionsFileNumber(uint64_t number);
 
+  // Highest WAL number that may carry WAL index records, or zero when none
+  // may (see VersionEdit::SetWALIndexGuard). Every new MANIFEST carries it.
+  uint64_t wal_index_guard() const { return wal_index_guard_; }
+  // Only for a caller about to write a new MANIFEST without the guard: an
+  // edit cannot clear it from the current MANIFEST.
+  void ClearWALIndexGuard() { wal_index_guard_ = 0; }
+
+  // Reads the guard from the MANIFEST that CURRENT names in `dbname`.
+  static Status ReadWALIndexGuard(const std::string& dbname, FileSystem* fs,
+                                  uint64_t* guard);
+
   uint64_t pending_manifest_file_number() const {
     return pending_manifest_file_number_;
   }
@@ -1711,9 +1722,26 @@ class VersionSet {
   // Set the last sequence number to s.
   void SetLastSequence(uint64_t s) {
     assert(s >= last_sequence_);
-    // Last visible sequence must always be less than last written seq
-    assert(!db_options_->two_write_queues || s <= last_allocated_sequence_);
+    // Last visible sequence must always be less than last written seq. Every
+    // publisher with two write queues or more than one WAL partition
+    // allocates before it publishes.
+    assert(
+        (!db_options_->two_write_queues && db_options_->wal_partitions <= 1) ||
+        s <= last_allocated_sequence_);
     last_sequence_.store(s, std::memory_order_release);
+  }
+
+  // Like SetLastSequence(), but for concurrent publishers: raises the last
+  // sequence to `s` and leaves it alone if it is already at or past `s`.
+  void SetLastSequenceAtLeast(uint64_t s) {
+    assert(
+        (!db_options_->two_write_queues && db_options_->wal_partitions <= 1) ||
+        s <= last_allocated_sequence_);
+    uint64_t current = last_sequence_.load(std::memory_order_acquire);
+    while (current < s && !last_sequence_.compare_exchange_weak(
+                              current, s, std::memory_order_release,
+                              std::memory_order_acquire)) {
+    }
   }
 
   // Note: memory_order_release must be sufficient
@@ -2157,11 +2185,15 @@ class VersionSet {
   uint64_t options_file_number_;
   uint64_t options_file_size_;
   bool has_committed_options_file_number_;
+  uint64_t wal_index_guard_ = 0;
   uint64_t pending_manifest_file_number_;
   // The last seq visible to reads. It normally indicates the last sequence in
   // the memtable but when using two write queues it could also indicate the
   // last sequence in the WAL visible to reads.
-  std::atomic<uint64_t> last_sequence_;
+  // Written on every publication and read by every reader; above one WAL
+  // partition last_allocated_sequence_ below is written on every allocation,
+  // so each starts its own cache line.
+  ALIGN_AS(CACHE_LINE_SIZE) std::atomic<uint64_t> last_sequence_;
   // The last sequence number of data committed to the descriptor (manifest
   // file).
   SequenceNumber descriptor_last_sequence_ = 0;
@@ -2172,7 +2204,7 @@ class VersionSet {
   // two write queues. In that case seq might or might not have appreated in
   // memtable but it is expected to appear in the WAL.
   // We have last_sequence <= last_allocated_sequence_
-  std::atomic<uint64_t> last_allocated_sequence_;
+  ALIGN_AS(CACHE_LINE_SIZE) std::atomic<uint64_t> last_allocated_sequence_;
   // The last allocated sequence that is also published to the readers. This is
   // applicable only when last_seq_same_as_publish_seq_ is not set. Otherwise
   // last_sequence_ also indicates the last published seq.

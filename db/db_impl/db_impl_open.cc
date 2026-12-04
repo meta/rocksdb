@@ -8,12 +8,14 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include <algorithm>
 #include <cinttypes>
+#include <deque>
 #include <memory>
 
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
+#include "db/log_merge.h"
 #include "db/periodic_task_scheduler.h"
 #include "db/version_util.h"
 #include "env/composite_env_wrapper.h"
@@ -30,6 +32,8 @@
 #include "rocksdb/table.h"
 #include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
+#include "util/defer.h"
 #include "util/rate_limiter_impl.h"
 #include "util/string_util.h"
 #include "util/udt_util.h"
@@ -204,6 +208,33 @@ Status ValidateOptionsByTable(
   }
   return Status::OK();
 }
+
+// Classification and merged replay both enter the logical WAL reader here,
+// so their parsing options cannot drift apart.
+std::unique_ptr<log::WALIndexMerger::ReaderMember> NewWALIndexRecoveryMember(
+    uint64_t wal_number, uint64_t min_wal_number,
+    std::unique_ptr<SequentialFileReader> file_reader,
+    const ImmutableDBOptions& db_options, log::Reader::Reporter* reporter,
+    bool stop_on_report) {
+  log::WALIndexMerger::ReaderMemberOptions options;
+  options.wal_number = wal_number;
+  options.file = std::move(file_reader);
+  options.checksum = true;
+  // Plain readers only: recovery never uses fragment-buffered readers,
+  // whose tailing semantic reports torn tails as clean ends.
+  options.fragment_buffered = false;
+  options.wal_recovery_mode = db_options.wal_recovery_mode;
+  options.track_and_verify_wals = false;
+  // No running stop flag: merged recovery has no previous file. The flag
+  // only gates predecessor verification, which is off here.
+  options.stop_replay_for_corruption = false;
+  options.min_wal_number_to_keep = min_wal_number;
+  options.info_log = db_options.info_log;
+  options.outer_reporter = reporter;
+  options.stop_on_report = stop_on_report;
+  return std::make_unique<log::WALIndexMerger::ReaderMember>(
+      std::move(options));
+}
 }  // namespace
 
 Status DBImpl::ValidateOptions(
@@ -235,6 +266,28 @@ Status DBImpl::ValidateOptions(
   return s;
 }
 
+// Dispositions by (partition_wal_usage, wal_partitions), as Open
+// enforces them without the test hook. "Indexed" is any usage that writes WAL
+// index records. "N>1 rejection" is the NotSupported "wal_partitions > 1 is
+// not supported yet (for any partition_wal_usage)" below. "Option rejection"
+// is a NotSupported naming wal_partitions and the option, checked before the
+// N>1 rejection and kept with the test hook.
+//
+//   Option                  (kNone, 1)    (indexed, 1)  (any, >1)
+//   manual_wal_flush        Open OK       Open OK       N>1 rejection
+//   recycle_log_file_num    Open OK (a)   Open OK (a)   Option rejection (b)
+//   unordered_write         Open OK       Open OK       Option rejection
+//   enable_pipelined_write  Open OK       Open OK       Option rejection
+//   track_and_verify_wals   Open OK       Open OK       Option rejection
+//   two_write_queues        Open OK       NotSupported  Option rejection
+//                                         (c)
+//
+// With the test hook, (kNone, >1) stays rejected after the N>1 rejection.
+//
+// (a) SanitizeOptions zeroes it under WAL_ttl_seconds, WAL_size_limit_MB,
+//     kTolerateCorruptedTailRecords and kAbsoluteConsistency, for any usage.
+// (b) Checked before SanitizeOptions, so also when it would be zeroed.
+// (c) "partition_wal_usage is not supported with two_write_queues. " below.
 Status DBImpl::ValidateOptions(const DBOptions& db_options) {
   if (db_options.read_io_executor_threads < 0) {
     return Status::InvalidArgument(
@@ -244,6 +297,20 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
   if (db_options.db_paths.size() > 4) {
     return Status::NotSupported(
         "More than four DB paths are not supported yet. ");
+  }
+
+  if (db_options.wal_partitions > 1 && db_options.two_write_queues) {
+    // N>1 needs indexed WALs, which the check below rejects with two write
+    // queues.
+    return Status::NotSupported(
+        "wal_partitions > 1 is not supported with two_write_queues (for any "
+        "partition_wal_usage)");
+  }
+
+  if (log::WALIndexEnabled(db_options.partition_wal_usage) &&
+      db_options.two_write_queues) {
+    return Status::NotSupported(
+        "partition_wal_usage is not supported with two_write_queues. ");
   }
 
   if (db_options.allow_mmap_reads && db_options.use_direct_reads) {
@@ -274,6 +341,97 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
 
   if (db_options.keep_log_file_num == 0) {
     return Status::InvalidArgument("keep_log_file_num must be greater than 0");
+  }
+
+  if (db_options.wal_partitions == 0) {
+    return Status::InvalidArgument("wal_partitions must be greater than 0");
+  }
+
+  if (db_options.wal_partitions > kMaxWalPartitions) {
+    return Status::InvalidArgument("wal_partitions must be at most " +
+                                   std::to_string(kMaxWalPartitions));
+  }
+
+  if (db_options.wal_partitions > 1 &&
+      !db_options.allow_concurrent_memtable_write) {
+    // Each partition has its own write group leader, and the leaders insert
+    // into the shared memtables concurrently.
+    return Status::NotSupported(
+        "wal_partitions > 1 requires allow_concurrent_memtable_write");
+  }
+
+  if (db_options.wal_partitions > 1 && db_options.enable_pipelined_write) {
+    // The completion gate runs between promotion and follower completion in
+    // the single-queue exit. The pipelined exit completes WAL-only followers
+    // before promoting and hands memtable followers to the memtable queue, so
+    // it has nowhere to run the gate; reject rather than complete ungated.
+    // Unconditional: pipelined writes over N WALs are unsafe even for tests.
+    return Status::NotSupported(
+        "wal_partitions > 1 is not supported with enable_pipelined_write: "
+        "the completion gate does not cover the split WAL/memtable queues");
+  }
+
+  if (db_options.wal_partitions > 1 && db_options.track_and_verify_wals) {
+    // The predecessor check compares each WAL with the one before it in file
+    // number order, which at N>1 belongs to another partition.
+    return Status::NotSupported(
+        "wal_partitions > 1 is not supported with track_and_verify_wals");
+  }
+
+  if (db_options.wal_partitions > 1 && db_options.unordered_write) {
+    // unordered_write publishes the sequence before the completion gate.
+    return Status::NotSupported(
+        "wal_partitions > 1 is not supported with unordered_write");
+  }
+
+  if (db_options.wal_partitions > 1 && db_options.recycle_log_file_num > 0) {
+    // Checked on the caller's options: SanitizeOptions may zero it later.
+    return Status::NotSupported(
+        "wal_partitions > 1 is not supported with recycle_log_file_num > 0");
+  }
+
+  if (db_options.wal_partitions > 1) {
+    // The partitioned write path, its completion gate, and stalled-partition
+    // handling exist, but unindexed multi-WAL recovery and WAL rotation do
+    // not, so production opens stay rejected. Tests reach the write path
+    // through this sync point; test tools through the experimental opt-in,
+    // which admits indexed WALs only.
+    bool allow_wal_partitions =
+        db_options.experimental_allow_wal_partitions_for_testing &&
+        log::WALIndexEnabled(db_options.partition_wal_usage);
+    TEST_SYNC_POINT_CALLBACK("DBImpl::ValidateOptions:AllowWalPartitions",
+                             &allow_wal_partitions);
+    if (!allow_wal_partitions) {
+      return Status::NotSupported(
+          "wal_partitions > 1 is not supported yet: unindexed multi-WAL "
+          "recovery and WAL rotation are not implemented (for any "
+          "partition_wal_usage)");
+    }
+  }
+
+  if (db_options.wal_partitions > 1 &&
+      !log::WALIndexEnabled(db_options.partition_wal_usage)) {
+    // Recovery orders N WALs only by their WAL index records; unindexed WALs
+    // cannot be merged. Permanent, whatever the sync point above allows.
+    return Status::NotSupported(
+        "wal_partitions > 1 requires partition_wal_usage other than kNone");
+  }
+
+  if (db_options.wal_partitions > 1 &&
+      !db_options.track_and_verify_wals_in_manifest) {
+    // Recovery takes the WALs that must exist from the MANIFEST; without
+    // tracking, a missing partition WAL would read as the durability
+    // frontier.
+    return Status::NotSupported(
+        "wal_partitions > 1 requires track_and_verify_wals_in_manifest");
+  }
+
+  if (db_options.wal_partitions > 1 && !db_options.paranoid_checks) {
+    // A failed WAL append must stop the DB: without a background error
+    // its range pins every partition's completion gates, and point-in-time
+    // recovery would apply records above the hole it leaves.
+    return Status::NotSupported(
+        "wal_partitions > 1 requires paranoid_checks=true");
   }
 
   if (db_options.unordered_write &&
@@ -784,6 +942,10 @@ Status DBImpl::Recover(
     default_cf_handle_ = new ColumnFamilyHandleImpl(
         versions_->GetColumnFamilySet()->GetDefault(), this, &mutex_);
     default_cf_internal_stats_ = default_cf_handle_->cfd()->internal_stats();
+    if (NumWalPartitions() > 1) {
+      // Each partition's leaders add the hot DB stats to their own shard.
+      default_cf_internal_stats_->SetNumDBStatsShards(NumWalPartitions());
+    }
 
     // Recover from all newer log files than the ones named in the
     // descriptor (new log files may have been added by the previous
@@ -1098,6 +1260,61 @@ Status DBImpl::LogAndApplyForRecovery(RecoveryContext& recovery_ctx) {
   return s;
 }
 
+Status DBImpl::UpdateWALIndexGuard() {
+  mutex_.AssertHeld();
+  const uint64_t guard = versions_->wal_index_guard();
+  uint64_t new_guard = guard;
+  if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
+    new_guard = std::numeric_limits<uint64_t>::max();
+  } else if (guard != 0) {
+    // This instance writes no index, so only a WAL an earlier instance
+    // created, numbered below this instance's first WAL, may hold one.
+    std::vector<std::string> files;
+    IOOptions io_opts;
+    io_opts.do_not_recurse = true;
+    Status s = immutable_db_options_.fs->GetChildren(
+        immutable_db_options_.GetWalDir(), io_opts, &files,
+        /*IODebugContext*=*/nullptr);
+    if (!s.ok()) {
+      return s;
+    }
+    new_guard = 0;
+    for (const std::string& file : files) {
+      uint64_t number = 0;
+      FileType type = kWalFile;
+      if (ParseFileName(file, &number, &type) && type == kWalFile &&
+          number < min_wal_number_to_recycle_ && number <= guard) {
+        new_guard = std::max(new_guard, number);
+      }
+    }
+    // Recovery, in this binary or an older one, reads no WAL below this.
+    uint64_t min_wal_number = MinLogNumberToKeep();
+    if (!allow_2pc()) {
+      min_wal_number =
+          std::max(min_wal_number, versions_->MinLogNumberWithUnflushedData());
+    }
+    if (new_guard < min_wal_number) {
+      new_guard = 0;
+    }
+  }
+  if (new_guard == guard) {
+    return Status::OK();
+  }
+  VersionEdit edit;
+  if (new_guard == 0) {
+    // The current MANIFEST already holds the guard, so only a new one, whose
+    // snapshot omits it, clears it.
+    versions_->ClearWALIndexGuard();
+  } else {
+    edit.SetWALIndexGuard(new_guard);
+  }
+  const ReadOptions read_options(Env::IOActivity::kDBOpen);
+  const WriteOptions write_options(Env::IOActivity::kDBOpen);
+  return versions_->LogAndApplyToDefaultColumnFamily(
+      read_options, write_options, &edit, &mutex_, directories_.GetDbDir(),
+      /*new_descriptor_log=*/new_guard == 0);
+}
+
 void DBImpl::InvokeWalFilterIfNeededOnColumnFamilyToWalNumberMap() {
   if (immutable_db_options_.wal_filter == nullptr) {
     return;
@@ -1231,6 +1448,100 @@ void DBOpenLogRecordReadReporter::OldLogRecord(size_t bytes) {
                  static_cast<int>(bytes));
 }
 
+Status DBImpl::CheckWALFilesCarryWALIndex(
+    const std::vector<uint64_t>& wal_numbers, uint64_t min_wal_number,
+    bool is_retry, bool* all_indexed) {
+  assert(all_indexed != nullptr);
+  *all_indexed = true;
+  for (uint64_t wal_number : wal_numbers) {
+    if (wal_number < min_wal_number) {
+      continue;
+    }
+    TEST_SYNC_POINT_CALLBACK("DBImpl::CheckWALFilesCarryWALIndex:PerFile",
+                             &wal_number);
+    const std::string fname =
+        LogFileName(immutable_db_options_.GetWalDir(), wal_number);
+    std::unique_ptr<SequentialFileReader> file_reader;
+    Status open_status = OpenWALForRecovery(fname, is_retry, &file_reader);
+    if (!open_status.ok()) {
+      // Same as the merged path: indexed recovery fails on an unopenable WAL.
+      return open_status;
+    }
+    std::unique_ptr<log::WALIndexMerger::ReaderMember> reader =
+        NewWALIndexRecoveryMember(wal_number, min_wal_number,
+                                  std::move(file_reader), immutable_db_options_,
+                                  /*reporter=*/nullptr,
+                                  /*stop_on_report=*/false);
+
+    // This is the classification pass's only pull from this WAL. Therefore,
+    // any corruption the member has observed occurred at or before the first
+    // returned data record and is head damage. Both marker-less decisions
+    // below rely on that bound.
+    const log::WALIndexMerger::Member::PulledRecord pulled = reader->PullNext();
+    if (pulled.kind == log::WALIndexMerger::Member::Pull::kFailedIO) {
+      // The read failed, so this WAL's marker, partition and supersessions
+      // are unknown, and the path chosen without them could be the wrong
+      // one. Fail with the read's error, as the merge does on one.
+      const Status read_error = reader->ReadError();
+      return read_error.IsIOError()
+                 ? read_error
+                 : Status::IOError("I/O error while classifying WAL", fname);
+    }
+    if (pulled.kind != log::WALIndexMerger::Member::Pull::kRecord &&
+        pulled.kind != log::WALIndexMerger::Member::Pull::kUnindexed) {
+      // No data: an empty or metadata-only file contributes nothing either
+      // way.
+      //
+      // kIdle cannot arrive here, which is why this treats "not a data
+      // record" as "no data" rather than retrying: idling is a merge-side
+      // concept for waiting on a member that may yet produce a record, and
+      // the plain recovery member this pass builds reads its file straight
+      // through -- it either yields a record or finishes. The merge re-pulls
+      // its own idles, so the case never crosses into classification.
+      continue;
+    }
+    if (reader->SawWALIndexMarker()) {
+      continue;
+    }
+    const bool head_intact = reader->HeadIntact();
+    if (pulled.kind == log::WALIndexMerger::Member::Pull::kRecord) {
+      if (!head_intact) {
+        // The head is damaged, so the marker may have been lost to the
+        // damage: the merge's attestation path owns that question.
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                       "WAL #%" PRIu64
+                       " bears indexed data without a marker after head "
+                       "damage; merging so attestation can bound the loss",
+                       wal_number);
+        continue;
+      }
+      return Status::Corruption(
+          "WAL " + std::to_string(wal_number) +
+          " bears indexed data without a WAL index marker (detected before "
+          "replay); the marker is the file's first record, so an intact "
+          "head would show it");
+    }
+    // No marker and an unindexed first record: the file has no position in
+    // the merged order, so the set replays sequentially instead.
+    if (head_intact) {
+      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                     "WAL #%" PRIu64
+                     " carries no WAL index (predates partition_wal_usage)",
+                     wal_number);
+    } else {
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "WAL #%" PRIu64
+                     " has a damaged head with no marker or wal_index; "
+                     "cannot distinguish a pre-option WAL from a lost "
+                     "marker, recovering sequentially",
+                     wal_number);
+    }
+    *all_indexed = false;
+  }
+  TEST_SYNC_POINT("DBImpl::CheckWALFilesCarryWALIndex:AfterClassification");
+  return Status::OK();
+}
+
 // REQUIRES: wal_numbers are sorted in ascending order
 Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
                                SequenceNumber* next_sequence, bool read_only,
@@ -1238,17 +1549,132 @@ Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
                                RecoveryContext* recovery_ctx) {
   mutex_.AssertHeld();
 
+  std::vector<WALIndexSupersession> wal_index_supersessions;
+  if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
+    next_wal_index_ = log::kWALIndexStartNumber;
+  }
+
   std::unordered_map<int, VersionEdit> version_edits;
   int job_id = 0;
   uint64_t min_wal_number = 0;
   SetupLogFilesRecovery(wal_numbers, &version_edits, &job_id, &min_wal_number);
 
-  Status status = ProcessLogFiles(
-      wal_numbers, read_only, is_retry, min_wal_number, job_id, next_sequence,
-      &version_edits, corrupted_wal_found, recovery_ctx);
+  Status status;
+  if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage) &&
+      !immutable_db_options_.track_and_verify_wals) {
+    // Indexed WALs recover through the N-file merge, which reconstructs the
+    // single ordered history across files. Predecessor verification chains
+    // one file's replay into the next, which the merge's concurrent pulls
+    // cannot reproduce, so that combination keeps the sequential path.
+    bool all_indexed = true;
+    status = CheckWALFilesCarryWALIndex(wal_numbers, min_wal_number, is_retry,
+                                        &all_indexed);
+    if (status.ok()) {
+      if (all_indexed) {
+        status = ProcessLogFilesMerged(wal_numbers, read_only, is_retry,
+                                       min_wal_number, job_id, next_sequence,
+                                       &version_edits, corrupted_wal_found,
+                                       recovery_ctx, &wal_index_supersessions);
+      } else {
+        // Both option transitions leave a mixed set on disk, and the files
+        // without indices have no position in the merged order. The set
+        // replays sequentially instead, which is the correct order while
+        // one WAL is written at a time.
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                       "Recovering WALs sequentially: the recovery set mixes "
+                       "indexed and unindexed files");
+        status = ProcessLogFiles(wal_numbers, read_only, is_retry,
+                                 min_wal_number, job_id, next_sequence,
+                                 &version_edits, corrupted_wal_found,
+                                 recovery_ctx, &wal_index_supersessions);
+      }
+    }
+  } else {
+    status = ProcessLogFiles(wal_numbers, read_only, is_retry, min_wal_number,
+                             job_id, next_sequence, &version_edits,
+                             corrupted_wal_found, recovery_ctx,
+                             &wal_index_supersessions);
+  }
+
+  // A read-only or secondary open has no recovery context because it creates
+  // no WAL. It also allocates no wal_index and so reissues nothing, leaving
+  // the supersessions nothing to protect: drop them rather than fail an open
+  // over a tolerated tail, which is the normal state after a crash.
+  assert(!read_only || recovery_ctx == nullptr);
+  if (status.ok() && !wal_index_supersessions.empty() &&
+      recovery_ctx != nullptr) {
+    recovery_ctx->wal_index_supersessions_ = std::move(wal_index_supersessions);
+  }
 
   FinishLogFilesRecovery(job_id, status);
   return status;
+}
+
+// Scoped to the live recovery set. `WAL_ttl_seconds` and `WAL_size_limit_MB`
+// move retired WALs to `archive/` rather than deleting them; those files keep
+// the indices they were written with while sitting below
+// `min_log_number_to_keep` and outside `wal_numbers`, and scanning them would
+// mean reading the whole archive on every open. A consumer that merges
+// wal_index streams must therefore read the live set only: an archived WAL can
+// repeat an index the live set reissues.
+Status DBImpl::SetNextWALIndexAfterRecovery(uint64_t wal_index) {
+  if (wal_index == 0) {
+    return Status::OK();
+  }
+  if (wal_index == std::numeric_limits<uint64_t>::max()) {
+    return Status::Corruption(
+        "Recovered a wal_index at the type limit, which has no successor");
+  }
+  next_wal_index_ = wal_index + 1;
+  return Status::OK();
+}
+
+IOStatus DBImpl::WriteWALIndexSupersessions(
+    const WriteOptions& write_options, log::Writer* new_log,
+    const std::vector<WALIndexSupersession>& supersessions) {
+  // The declaration itself needs no flush to retire the superseded files:
+  // the record here is the declaration, so it does not need those files
+  // gone. Recovery flushes anyway, whatever avoid_flush_during_recovery says,
+  // when the merge skipped an unexplained discard, and when an opener that
+  // writes no WAL index (kNone) merges an indexed set (one written with more
+  // than one partition, or declaring supersessions; see
+  // ProcessLogFilesMerged). Otherwise a superseded WAL stays in the recovery
+  // set until an ordinary flush retires it, and every open until then
+  // re-reads it and redeclares the same cut. That repeat is idempotent: the
+  // declaration names one file and one lower bound, and a reader folds the
+  // minimum per file.
+  assert(new_log != nullptr);
+  // Recovery finds supersessions by reading WAL heads only, so they must
+  // precede this file's first data record.
+  assert(new_log->last_wal_index_recorded() == 0);
+  // The merge takes a void in a WAL numbered below the declaring WAL to
+  // predate the cut. That holds because the declaring WAL is partition 0's
+  // new WAL, the lowest-numbered WAL this open creates: every other
+  // partition's new WAL is numbered above it (asserted where Open creates
+  // them), and so is every later WAL.
+  assert(supersessions.empty() || new_log->get_log_number() == cur_wal_number_);
+  for (const WALIndexSupersession& supersession : supersessions) {
+    IOStatus io_s = new_log->AddWALIndexSupersessionRecord(
+        write_options, supersession.wal_number,
+        supersession.first_obsolete_wal_index);
+    TEST_SYNC_POINT_CALLBACK("DBImpl::WriteWALIndexSupersessions:io_s", &io_s);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
+  if (supersessions.empty()) {
+    return IOStatus::OK();
+  }
+  // Durable before Open returns, so before any index it makes reusable: with
+  // more than one partition, a reissued record lands in another partition's
+  // WAL, which could otherwise become durable first.
+  IOOptions opts;
+  IOStatus io_s = WritableFileWriter::PrepareIOOptions(write_options, opts);
+  if (io_s.ok()) {
+    io_s = immutable_db_options_.use_fsync ? new_log->file()->Fsync(opts)
+                                           : new_log->file()->Sync(opts);
+  }
+  return io_s;
 }
 
 void DBImpl::SetupLogFilesRecovery(
@@ -1293,7 +1719,9 @@ Status DBImpl::ProcessLogFiles(
     const std::vector<uint64_t>& wal_numbers, bool read_only, bool is_retry,
     uint64_t min_wal_number, int job_id, SequenceNumber* next_sequence,
     std::unordered_map<int, VersionEdit>* version_edits,
-    bool* corrupted_wal_found, RecoveryContext* recovery_ctx) {
+    bool* corrupted_wal_found, RecoveryContext* recovery_ctx,
+    std::vector<WALIndexSupersession>* supersessions) {
+  assert(supersessions != nullptr);
   Status status;
 
   bool stop_replay_by_wal_filter = false;
@@ -1311,11 +1739,12 @@ Status DBImpl::ProcessLogFiles(
     }
     SequenceNumber prev_next_sequence = *next_sequence;
     if (status.ok()) {
-      status = ProcessLogFile(
-          wal_number, min_wal_number, is_retry, read_only, job_id,
-          next_sequence, &stop_replay_for_corruption,
-          &stop_replay_by_wal_filter, &corrupted_wal_number,
-          corrupted_wal_found, version_edits, &flushed, predecessor_wal_info);
+      status =
+          ProcessLogFile(wal_number, min_wal_number, is_retry, read_only,
+                         job_id, next_sequence, &stop_replay_for_corruption,
+                         &stop_replay_by_wal_filter, &corrupted_wal_number,
+                         corrupted_wal_found, version_edits, &flushed,
+                         predecessor_wal_info, supersessions);
     }
     if (status.ok()) {
       status = CheckSeqnoNotSetBackDuringRecovery(prev_next_sequence,
@@ -1335,17 +1764,712 @@ Status DBImpl::ProcessLogFiles(
   return status;
 }
 
+// Supersessions are written only into a new WAL's head, ahead of its first
+// data record (WriteWALIndexSupersessions), and routing finds them by reading
+// heads (CheckWALFilesCarryWALIndex). One after data was never honored, and
+// the records it names may already be applied, so recovery fails in every
+// mode.
+static Status MisplacedSupersessionStatus(uint64_t wal_number) {
+  return Status::Corruption(
+      "WAL " + std::to_string(wal_number) +
+      " declares a WAL index supersession after a data record; recovery "
+      "cannot honor it");
+}
+
+// Projects the witness sequence number from a merged record's payload. The
+// merge checks it strictly increases across indexed emissions; sequence zero
+// (an empty record) skips the check and is dropped by recovery. A batch with
+// no entries claims no sequence, so it is no witness either: the recovery
+// dummy repeats the sequence a record below it may have consumed.
+static Status MergedSequenceOf(Slice payload, SequenceNumber* seq) {
+  if (payload.size() < WriteBatchInternal::kHeader) {
+    return Status::Corruption("merged record too small for a sequence");
+  }
+  *seq = DecodeFixed32(payload.data() + 8) == 0 ? 0
+                                                : DecodeFixed64(payload.data());
+  return Status::OK();
+}
+
+Status DBImpl::ProcessLogFilesMerged(
+    const std::vector<uint64_t>& wal_numbers, bool read_only, bool is_retry,
+    uint64_t min_wal_number, int job_id, SequenceNumber* next_sequence,
+    std::unordered_map<int, VersionEdit>* version_edits,
+    bool* corrupted_wal_found, RecoveryContext* recovery_ctx,
+    std::vector<WALIndexSupersession>* supersessions) {
+  assert(supersessions != nullptr);
+
+  Status status;
+  // A return of any other status reports a failure that supersedes a
+  // reader report left in `status`; every return of `status` checks it.
+  // (No NRVO: other statuses are returned too.)
+  Defer consume_report([&status] { status.PermitUncheckedError(); });
+  bool old_log_record = false;
+  bool stop_replay_for_corruption = false;
+  bool stop_replay_by_wal_filter = false;
+  bool flushed = false;
+  uint64_t corrupted_wal_number = kMaxSequenceNumber;
+
+  // One reporter per member, so every warning names its WAL. They share
+  // recovery state: reports accumulate in `status` and are consumed per tail
+  // gap, per passed loss and at the end of the drive, unlike the per-file
+  // status of the sequential path. Members stop at their first observed
+  // report exactly when reports are wired into recovery state, mirroring the
+  // sequential path breaking before processing the record whose read
+  // reported.
+  const bool stop_on_report = immutable_db_options_.paranoid_checks &&
+                              immutable_db_options_.wal_recovery_mode !=
+                                  WALRecoveryMode::kSkipAnyCorruptedRecords;
+  std::deque<std::string> reporter_fnames;
+  std::deque<DBOpenLogRecordReadReporter> reporters;
+  std::unordered_map<uint64_t, DBOpenLogRecordReadReporter*> reporter_of;
+
+  std::vector<std::unique_ptr<log::WALIndexMerger::Member>> members;
+  std::vector<uint64_t> held_wals;
+  std::vector<const log::WALIndexMerger::ReaderMember*> readers;
+  for (uint64_t wal_number : wal_numbers) {
+    if (wal_number < min_wal_number) {
+      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                     "Skipping log #%" PRIu64
+                     " since it is older than min log to keep #%" PRIu64,
+                     wal_number, min_wal_number);
+      continue;
+    }
+    SetupLogFileProcessing(wal_number);
+    const std::string fname =
+        LogFileName(immutable_db_options_.GetWalDir(), wal_number);
+    std::unique_ptr<SequentialFileReader> file_reader;
+    Status open_status = OpenWALForRecovery(fname, is_retry, &file_reader);
+    if (!open_status.ok()) {
+      // Indexed recovery fails on an unopenable WAL.
+      return open_status;
+    }
+    reporter_fnames.push_back(fname);
+    reporters.emplace_back();
+    DBOpenLogRecordReadReporter& reporter = reporters.back();
+    reporter.env = env_;
+    reporter.info_log = immutable_db_options_.info_log.get();
+    reporter.fname = reporter_fnames.back().c_str();
+    reporter.status = stop_on_report ? &status : nullptr;
+    reporter.old_log_record = &old_log_record;
+    reporter_of.emplace(wal_number, &reporter);
+    auto member = NewWALIndexRecoveryMember(
+        wal_number, min_wal_number, std::move(file_reader),
+        immutable_db_options_, &reporter, stop_on_report);
+    readers.push_back(
+        static_cast<const log::WALIndexMerger::ReaderMember*>(member.get()));
+    members.push_back(std::move(member));
+    held_wals.push_back(wal_number);
+    TEST_SYNC_POINT_CALLBACK("DBImpl::RecoverLogFiles:BeforeReadWal",
+                             /*cb_arg=*/nullptr);
+  }
+
+  // Under skip, superseded-only holes re-trust the earlier recovery's
+  // discard declaration instead of stopping, extracting the surviving
+  // stream; every other mode stops at them.
+  // With MANIFEST WAL tracking, every synced WAL the MANIFEST names at or
+  // above the bound must be held. WALs it does not track (never synced) are
+  // checked only through what the files attest.
+  std::vector<uint64_t> expected_wals = held_wals;
+  if (immutable_db_options_.track_and_verify_wals_in_manifest) {
+    expected_wals.clear();
+    for (const auto& [wal_number, wal_meta] :
+         versions_->GetWalSet().GetWals()) {
+      if (wal_number >= min_wal_number && wal_meta.HasSyncedSize()) {
+        expected_wals.push_back(wal_number);
+      }
+    }
+  }
+  log::WALIndexMerger merger(std::move(members), expected_wals,
+                             MergedSequenceOf,
+                             immutable_db_options_.wal_recovery_mode ==
+                                 WALRecoveryMode::kSkipAnyCorruptedRecords);
+  // Skip mode skips an unexplained hole and applies the records above it, as
+  // it skips unreadable records with one WAL; every other mode stops
+  // there.
+  merger.SetSkipUnexplainedHoles(immutable_db_options_.wal_recovery_mode ==
+                                 WALRecoveryMode::kSkipAnyCorruptedRecords);
+  // Recovery reads every WAL at or above min_wal_number, so an attested
+  // predecessor there that the merge does not hold is missing from disk.
+  merger.SetRetirementBound(min_wal_number);
+
+  const UnorderedMap<uint32_t, size_t>& running_ts_sz =
+      versions_->GetRunningColumnFamiliesTimestampSize();
+  const WALRecoveryMode wal_recovery_mode =
+      immutable_db_options_.wal_recovery_mode;
+
+  // Highest applied index per WAL, for cuts. A record is applied when
+  // ProcessLogRecord says its replay inserted it, a WriteCommitted prepare
+  // included; emitted-but-dropped records (point-in-time stops, filter
+  // drops, reported or empty records) do not advance it.
+  std::unordered_map<uint64_t, uint64_t> applied_max;
+  std::unordered_set<uint64_t> superseded;
+  auto record_cut = [&](uint64_t wal_number) {
+    if (!superseded.insert(wal_number).second) {
+      return;
+    }
+    uint64_t first_obsolete = log::kWALIndexStartNumber;
+    for (const auto* reader : readers) {
+      if (reader->wal_number() == wal_number) {
+        first_obsolete = std::max(first_obsolete, reader->FirstIndexed());
+        break;
+      }
+    }
+    const auto it = applied_max.find(wal_number);
+    if (it != applied_max.end()) {
+      first_obsolete = std::max(first_obsolete, it->second + 1);
+    }
+    supersessions->push_back({wal_number, first_obsolete});
+  };
+
+  // WALs whose loss the drive has accounted for: a tail gap consumed it, or a
+  // record from a later WAL passed it with the point-in-time stop armed.
+  std::unordered_set<uint64_t> passed;
+  // A finished member that ended early on a report or on an old-incarnation
+  // record, which nothing has accounted for yet.
+  auto unpassed_loss = [&](const log::WALIndexMerger::ReaderMember* reader) {
+    const uint64_t wal_number = reader->wal_number();
+    return passed.count(wal_number) == 0 &&
+           merger.GetMemberEnd(wal_number) !=
+               log::WALIndexMerger::MemberEnd::kUnfinished &&
+           (reader->SawOldLogRecord() ||
+            (stop_on_report && reader->TailReported()));
+  };
+  // Arms the point-in-time stop at `wal_number`, keeping an earlier WAL only
+  // while a stop is still in effect.
+  auto stop_at = [&](uint64_t wal_number) {
+    corrupted_wal_number = stop_replay_for_corruption
+                               ? std::min(corrupted_wal_number, wal_number)
+                               : wal_number;
+    stop_replay_for_corruption = true;
+    if (corrupted_wal_found != nullptr) {
+      *corrupted_wal_found = true;
+    }
+  };
+
+  auto map_tail_gap = [&](const log::WALIndexMerger::TailGap& gap) {
+    if (!status.ok()) {
+      if (wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+        stop_replay_for_corruption = true;
+        if (corrupted_wal_found != nullptr) {
+          *corrupted_wal_found = true;
+        }
+        corrupted_wal_number =
+            *std::min_element(gap.members.begin(), gap.members.end());
+        for (uint64_t wal_number : gap.members) {
+          record_cut(wal_number);
+          passed.insert(wal_number);
+        }
+        // Consumed: later pulls re-set status on fresh reports, so the
+        // per-record and end-of-drive handling sees only what no gap
+        // accounted for.
+        status.PermitUncheckedError();
+        status = Status::OK();
+        return status;
+      }
+      if (wal_recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+        // Unreachable: reports are unwired under skip, so status stays OK.
+        return status;
+      }
+      return status;
+    }
+    // A reported gap stops replay even when its report was already consumed:
+    // a record from a later WAL passed the loss and reset status, and its
+    // continuing sequence resumed the stop before the gap surfaced.
+    if (wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery &&
+        (old_log_record || (stop_on_report && gap.reported))) {
+      stop_replay_for_corruption = true;
+      if (corrupted_wal_found != nullptr) {
+        *corrupted_wal_found = true;
+      }
+      corrupted_wal_number =
+          *std::min_element(gap.members.begin(), gap.members.end());
+      for (uint64_t wal_number : gap.members) {
+        record_cut(wal_number);
+        passed.insert(wal_number);
+      }
+      return status;
+    }
+    if (wal_recovery_mode == WALRecoveryMode::kTolerateCorruptedTailRecords ||
+        wal_recovery_mode == WALRecoveryMode::kAbsoluteConsistency) {
+      // A tail gap always has members holding records above it: a trailing
+      // gap with every member finished ends the stream instead of surfacing
+      // here. The hole is therefore not a tail and recovery must fail,
+      // even when nothing reported (a silent torn stop). Opens that
+      // previously succeeded by replaying across the gap now fail, as
+      // WALRecoveryMode and the partitioned-WAL recovery modes release note
+      // document.
+      return Status::Corruption(
+          "WAL index merge: tail gap at wal_index " +
+          std::to_string(gap.index) +
+          " with records above it; cannot replay across the gap");
+    }
+    if (wal_recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+      // Swallowed corruption leaves no cut; torn stops still obsolete
+      // their unseen tails, as in the sequential path.
+      for (uint64_t wal_number : gap.members) {
+        if (merger.GetMemberEnd(wal_number) ==
+            log::WALIndexMerger::MemberEnd::kStop) {
+          record_cut(wal_number);
+        }
+      }
+      return status;
+    }
+    // Point-in-time without a corruption report on the gap: cut the torn
+    // members and resume past them when the sequences continue.
+    for (uint64_t wal_number : gap.members) {
+      record_cut(wal_number);
+    }
+    return status;
+  };
+
+  // Mirrors the sequential path's end-of-file handling for corruption the
+  // filter or the batch parser reported on one record. Returns non-OK when
+  // recovery must fail; on success clears status for point-in-time and
+  // skip so later handling sees only fresh reports.
+  auto handle_fresh_status = [&](uint64_t wal_number) {
+    if (status.IsNotSupported()) {
+      return status;
+    }
+    if (wal_recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+      status.PermitUncheckedError();
+      status = Status::OK();
+      return status;
+    }
+    if (wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+      if (status.IsIOError()) {
+        return status;
+      }
+      stop_replay_for_corruption = true;
+      corrupted_wal_number = wal_number;
+      if (corrupted_wal_found != nullptr) {
+        *corrupted_wal_found = true;
+      }
+      status.PermitUncheckedError();
+      status = Status::OK();
+      return status;
+    }
+    return status;
+  };
+
+  SequenceNumber last_seqno_observed = 0;
+  Slice record;
+  log::WALIndexMerger::Result result = log::WALIndexMerger::Result::kWaiting;
+  bool broke_early = false;
+  // Readers below this position have been passed by a later WAL's record.
+  size_t next_to_pass = 0;
+  // For the truncation summary. Zero `cut_index` means no cut.
+  uint64_t cut_index = 0;
+  // A point-in-time frontier at a pending superseded-only index, or zero.
+  uint64_t pending_discard_stop = 0;
+  uint64_t discarded = 0;
+  uint64_t tail_gaps = 0;
+  uint64_t first_tail_gap = 0;
+  while ((result = merger.Next(&record)) ==
+             log::WALIndexMerger::Result::kRecord ||
+         result == log::WALIndexMerger::Result::kTailGap) {
+    if (result == log::WALIndexMerger::Result::kTailGap) {
+      if (tail_gaps++ == 0) {
+        first_tail_gap = merger.GetTailGap().index;
+      }
+      status = map_tail_gap(merger.GetTailGap());
+      if (!status.ok()) {
+        return status;
+      }
+      // Gaps never break the drive: point-in-time resumes past them when
+      // the sequences continue, exactly as across files sequentially.
+      continue;
+    }
+    if (stop_replay_by_wal_filter) {
+      broke_early = true;
+      break;
+    }
+    const log::WALIndexMerger::Member* member = merger.GetLastEmittedMember();
+    assert(member != nullptr);
+    const auto* reader_member =
+        static_cast<const log::WALIndexMerger::ReaderMember*>(member);
+    const uint64_t wal_number = member->wal_number();
+    const uint64_t emitted_index = merger.GetLastEmittedWALIndex();
+    DBOpenLogRecordReadReporter& reporter = *reporter_of.at(wal_number);
+    const std::string fname =
+        LogFileName(immutable_db_options_.GetWalDir(), wal_number);
+    auto log_file_dropped = [this, &fname]() {
+      uint64_t bytes;
+      if (env_->GetFileSize(fname, &bytes).ok()) {
+        auto info_log = immutable_db_options_.info_log.get();
+        ROCKS_LOG_WARN(info_log, "%s: dropping %d bytes", fname.c_str(),
+                       static_cast<int>(bytes));
+      }
+    };
+
+    uint64_t batch_seq = 0;
+    uint32_t batch_count = 0;
+    const bool has_header = record.size() >= WriteBatchInternal::kHeader;
+    if (has_header) {
+      batch_seq = DecodeFixed64(record.data());
+      batch_count = DecodeFixed32(record.data() + 8);
+    }
+    const bool empty_record = has_header && batch_seq == 0 && batch_count == 0;
+    if (wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery &&
+        !empty_record) {
+      // A record from a later WAL passes every earlier WAL's loss, as the
+      // sequential path moves on to its next file: the stop arms, and replay
+      // resumes only if this record's sequence continues.
+      for (; next_to_pass < readers.size() &&
+             readers[next_to_pass]->wal_number() < wal_number &&
+             merger.GetMemberEnd(readers[next_to_pass]->wal_number()) !=
+                 log::WALIndexMerger::MemberEnd::kUnfinished;
+           ++next_to_pass) {
+        const log::WALIndexMerger::ReaderMember* earlier =
+            readers[next_to_pass];
+        if (unpassed_loss(earlier)) {
+          stop_at(earlier->wal_number());
+          status.PermitUncheckedError();
+          status = Status::OK();
+        }
+        passed.insert(earlier->wal_number());
+      }
+    }
+    const bool stop_before = stop_replay_for_corruption;
+    const bool filter_before = stop_replay_by_wal_filter;
+    // A member's report can sit in the shared status, its gap not surfaced
+    // yet, when this record fails on its own. Point-in-time
+    // recovery must stop at the record either way: set the report aside while
+    // the record is processed, and put it back for its gap to consume.
+    Status pending_report;
+    // A record that fails on its own returns its own error instead.
+    Defer consume_pending(
+        [&pending_report] { pending_report.PermitUncheckedError(); });
+    if (wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery &&
+        !status.ok()) {
+      pending_report = status;
+      status = Status::OK();
+    }
+    const bool status_before_ok = status.ok();
+    const SequenceNumber prev_next_sequence = *next_sequence;
+    uint64_t record_checksum = merger.GetLastEmittedChecksum();
+    bool dropped = true;
+    if (empty_record) {
+      // An empty record reaches the WAL filter like any other record, then
+      // drops before the memtable: there is nothing to insert and
+      // next_sequence must not move.
+      WriteBatch empty_batch;
+      Status empty_status =
+          WriteBatchInternal::SetContents(&empty_batch, record);
+      if (!empty_status.ok()) {
+        return empty_status;
+      }
+      if (InvokeWalFilterIfNeededOnWalRecord(wal_number, fname, reporter,
+                                             status, stop_replay_by_wal_filter,
+                                             empty_batch)) {
+        status.PermitUncheckedError();
+      }
+      if (status_before_ok && !status.ok()) {
+        status = handle_fresh_status(wal_number);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+    } else {
+      bool applied = false;
+      Status process_status = ProcessLogRecord(
+          record, reader_member->reader(), running_ts_sz, wal_number, fname,
+          read_only, job_id, log_file_dropped, &reporter, &record_checksum,
+          &last_seqno_observed, next_sequence, &stop_replay_for_corruption,
+          &status, &stop_replay_by_wal_filter, version_edits, &flushed,
+          &applied);
+      if (!process_status.ok()) {
+        return process_status;
+      }
+      if (Status seqno_check_status = CheckSeqnoNotSetBackDuringRecovery(
+              prev_next_sequence, *next_sequence);
+          !seqno_check_status.ok()) {
+        return seqno_check_status;
+      }
+      // Applied when its replay inserted it: it was not too small, not
+      // stopped by point-in-time, not ignored by the WAL filter, and its
+      // insert did not fail. Sequence movement cannot tell: a WriteCommitted
+      // prepare is applied (it rebuilds its recovered transaction) without
+      // moving next_sequence.
+      dropped = !applied;
+      // The sequences this record's writer allocated, as its replay advanced
+      // them. seq_per_batch writers allocate per batch, not per entry, so
+      // those openers keep the first-sequence rule.
+      if (!seq_per_batch_ && !dropped && emitted_index != 0 && has_header &&
+          batch_seq != 0 && *next_sequence > batch_seq) {
+        merger.NoteConsumed(*next_sequence - batch_seq);
+      }
+      if (status_before_ok && !status.ok()) {
+        // The filter or the batch parser reported on this record.
+        status = handle_fresh_status(wal_number);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+    }
+    if (!pending_report.ok()) {
+      status.PermitUncheckedError();
+      status = pending_report;
+    }
+    if (!dropped && emitted_index != 0) {
+      auto applied_it = applied_max.find(wal_number);
+      if (applied_it == applied_max.end()) {
+        applied_max.emplace(wal_number, emitted_index);
+      } else {
+        applied_it->second = std::max(applied_it->second, emitted_index);
+      }
+      Status seed_status = SetNextWALIndexAfterRecovery(emitted_index);
+      if (!seed_status.ok()) {
+        return seed_status;
+      }
+    }
+    // Break when the stop survived the record unreset (point-in-time
+    // declined to resume, so the record dropped) or the filter stopped
+    // replay, mirroring the sequential file break.
+    if ((stop_before && stop_replay_for_corruption) ||
+        (!filter_before && stop_replay_by_wal_filter)) {
+      cut_index = dropped ? emitted_index : emitted_index + 1;
+      discarded += dropped ? 1 : 0;
+      broke_early = true;
+      break;
+    }
+  }
+
+  for (const auto* reader : readers) {
+    if (reader->reader()->SawMisplacedWALIndexSupersession()) {
+      return MisplacedSupersessionStatus(reader->wal_number());
+    }
+  }
+
+  if (broke_early) {
+    // Point-in-time or filter stop: cut every member that did not finish
+    // clean, covering tails the drive never reached, and every member holding
+    // an index at or above the seed. Those records were dropped, and the next
+    // write reissues their indices.
+    bool cut_past_seed = true;
+    TEST_SYNC_POINT_CALLBACK("DBImpl::ProcessLogFilesMerged:CutPastSeed",
+                             &cut_past_seed);
+    for (const auto* reader : readers) {
+      if (merger.GetMemberEnd(reader->wal_number()) !=
+          log::WALIndexMerger::MemberEnd::kClean) {
+        record_cut(reader->wal_number());
+      } else if (cut_past_seed && reader->LastIndexed() >= next_wal_index_) {
+        // A clean member was read to its end, so its records below the seed
+        // were all emitted; the unapplied ones (empty or filter-ignored)
+        // stay live, as the sequential path keeps them. Cutting below the
+        // seed would leave them as holes only supersession explains.
+        record_cut(reader->wal_number());
+        if (supersessions->back().wal_number == reader->wal_number()) {
+          supersessions->back().first_obsolete_wal_index = std::max(
+              supersessions->back().first_obsolete_wal_index, next_wal_index_);
+        }
+      }
+    }
+  } else if (result == log::WALIndexMerger::Result::kError) {
+    return merger.GetError();
+  } else if (result == log::WALIndexMerger::Result::kWaiting) {
+    // Unreachable with plain readers, which never idle: fail closed.
+    return Status::Corruption("WAL index merge stalled waiting for a member");
+  } else if (result == log::WALIndexMerger::Result::kFrontier) {
+    const uint64_t frontier = merger.GetFrontier();
+    if (wal_recovery_mode != WALRecoveryMode::kPointInTimeRecovery) {
+      std::string msg = "WAL index merge: unexplained hole at wal_index " +
+                        std::to_string(frontier) +
+                        " with records above it; cannot bound";
+      if (merger.GetLostPredecessor() != 0) {
+        msg += "; WAL " + std::to_string(merger.GetLostPredecessor()) +
+               " is attested by its successor but missing";
+      }
+      return Status::Corruption(msg);
+    }
+    if (merger.FrontierIsPendingDiscard()) {
+      pending_discard_stop = frontier;
+    }
+    // Seed before cutting: the cuts below clamp to the seed, and the frontier
+    // is the seed. Cutting first would clamp to a stale seed and obsolete
+    // explained records below the frontier.
+    if (frontier != 0) {
+      Status seed_status = SetNextWALIndexAfterRecovery(frontier - 1);
+      if (!seed_status.ok()) {
+        return seed_status;
+      }
+    }
+    // Point-in-time opens at the cut, attributed no later than any loss the
+    // drive has not accounted for.
+    cut_index = frontier;
+    uint64_t cut_wal = kMaxSequenceNumber;
+    for (const auto* reader : readers) {
+      const uint64_t wal_number = reader->wal_number();
+      const auto end = merger.GetMemberEnd(wal_number);
+      if (end == log::WALIndexMerger::MemberEnd::kUnfinished ||
+          unpassed_loss(reader)) {
+        cut_wal = std::min(cut_wal, wal_number);
+      }
+      if (end != log::WALIndexMerger::MemberEnd::kClean) {
+        record_cut(wal_number);
+      }
+    }
+    stop_at(cut_wal);
+  } else {
+    assert(result == log::WALIndexMerger::Result::kCleanEnd);
+    const uint64_t frontier = merger.GetFrontier();
+    // The frontier sits one past the highest explained index, covering
+    // trailing voids the per-record seeding below never saw.
+    if (frontier != 0) {
+      Status seed_status = SetNextWALIndexAfterRecovery(frontier - 1);
+      if (!seed_status.ok()) {
+        return seed_status;
+      }
+    }
+    for (const auto* reader : readers) {
+      if (merger.GetMemberEnd(reader->wal_number()) ==
+          log::WALIndexMerger::MemberEnd::kStop) {
+        record_cut(reader->wal_number());
+      }
+    }
+    cut_index = frontier;
+    if (merger.SkippedUnexplainedDiscard()) {
+      // The next write lands above the skipped index, and the next merge
+      // would take it for a live record above a lost reissue. Flush, so the
+      // WALs holding the superseded copies retire first.
+      flushed = true;
+    }
+  }
+
+  if (wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {
+    // Mirror the sequential path's end-of-file handling once for the merged
+    // stream. Only a loss nothing later passed ends it, and the earliest such
+    // WAL is where replay stopped.
+    if (status.IsNotSupported() || status.IsIOError()) {
+      return status;
+    }
+    uint64_t trailing_wal = kMaxSequenceNumber;
+    for (const auto* reader : readers) {
+      if (unpassed_loss(reader)) {
+        trailing_wal = std::min(trailing_wal, reader->wal_number());
+      }
+    }
+    if (trailing_wal != kMaxSequenceNumber) {
+      stop_at(trailing_wal);
+    }
+    status.PermitUncheckedError();
+    status = Status::OK();
+  } else if (!status.ok() || old_log_record) {
+    // Tail reports no gap consumed.
+    if (status.IsNotSupported()) {
+      return status;
+    }
+    if (wal_recovery_mode != WALRecoveryMode::kSkipAnyCorruptedRecords) {
+      return status;
+    }
+    status.PermitUncheckedError();
+    status = Status::OK();
+  }
+
+  if (merger.GetSkippedHoles() > 0) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Merged WAL recovery skipped %" PRIu64
+                   " unexplained hole(s) from wal_index %" PRIu64
+                   " under kSkipAnyCorruptedRecords",
+                   merger.GetSkippedHoles(), merger.GetFirstSkippedHole());
+  }
+  if (stop_replay_for_corruption || stop_replay_by_wal_filter ||
+      tail_gaps > 0 || !supersessions->empty()) {
+    std::string superseded_wals;
+    for (const WALIndexSupersession& supersession : *supersessions) {
+      superseded_wals += " #" + std::to_string(supersession.wal_number) +
+                         " from wal_index " +
+                         std::to_string(supersession.first_obsolete_wal_index);
+    }
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Merged WAL recovery truncated: cut at wal_index %" PRIu64
+                   " (0: no cut), %" PRIu64
+                   " tail-gap indices from wal_index %" PRIu64
+                   ", superseded WALs:%s; discarded at least %" PRIu64
+                   " records (records above the cut that recovery never read "
+                   "are not counted)",
+                   cut_index, tail_gaps, first_tail_gap,
+                   superseded_wals.empty() ? " none" : superseded_wals.c_str(),
+                   discarded + tail_gaps);
+  }
+
+  // Writes after this open take next_wal_index_ and up, so a record there
+  // must be cut, or the next open finds two live records at one index.
+  // Indices increase within a file: a cut at the lowest one a WAL can hold at
+  // or above the seed covers them all. Read-only opens write nothing.
+  // A point-in-time stop at a pending superseded-only index (a void burned
+  // after its cut leaves it unexplained) is named: only a read-only open can
+  // read the prefix below it.
+  const std::string pending_stop =
+      pending_discard_stop == 0
+          ? std::string()
+          : "; point-in-time recovery stopped at superseded-only wal_index " +
+                std::to_string(pending_discard_stop) +
+                ", which no void older than its cut explains; open read-only "
+                "to read the prefix below it";
+  if (status.ok() && !read_only) {
+    for (const auto* reader : readers) {
+      const uint64_t wal_number = reader->wal_number();
+      if (reader->LastIndexed() < next_wal_index_ &&
+          merger.GetMemberEnd(wal_number) !=
+              log::WALIndexMerger::MemberEnd::kUnfinished) {
+        continue;
+      }
+      const uint64_t lowest = std::max(next_wal_index_, reader->FirstIndexed());
+      bool cut = false;
+      for (const WALIndexSupersession& supersession : *supersessions) {
+        cut |= supersession.wal_number == wal_number &&
+               supersession.first_obsolete_wal_index <= lowest;
+      }
+      if (!cut) {
+        return Status::Corruption(
+            "WAL index recovery: WAL " + std::to_string(wal_number) +
+            " holds live wal_index " + std::to_string(reader->LastIndexed()) +
+            " at or above the next wal_index " +
+            std::to_string(next_wal_index_) + "; a write would reissue it" +
+            pending_stop);
+      }
+    }
+  }
+
+  if (status.ok()) {
+    status = MaybeHandleStopReplayForCorruptionForInconsistency(
+        stop_replay_for_corruption, corrupted_wal_number);
+  }
+
+  if (status.ok()) {
+    status = MaybeFlushFinalMemtableOrRestoreActiveLogFiles(
+        wal_numbers, read_only, job_id, flushed, version_edits, recovery_ctx);
+  }
+
+  if (!held_wals.empty()) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Recovered merged logs #%" PRIu64 " to #%" PRIu64
+                   " next seq #%" PRIu64,
+                   held_wals.front(), held_wals.back(), *next_sequence);
+  }
+
+  FinishLogFileProcessing(status, next_sequence);
+
+  return status;
+}
+
 Status DBImpl::ProcessLogFile(
     uint64_t wal_number, uint64_t min_wal_number, bool is_retry, bool read_only,
     int job_id, SequenceNumber* next_sequence, bool* stop_replay_for_corruption,
     bool* stop_replay_by_wal_filter, uint64_t* corrupted_wal_number,
     bool* corrupted_wal_found,
     std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-    PredecessorWALInfo& predecessor_wal_info) {
+    PredecessorWALInfo& predecessor_wal_info,
+    std::vector<WALIndexSupersession>* supersessions) {
   assert(stop_replay_by_wal_filter);
+  assert(supersessions != nullptr);
 
   // Variable initialization starts
   Status status;
+  // A return of any other status reports a failure that supersedes a
+  // reader report left in `status`; every return of `status` checks it.
+  // (No NRVO: other statuses are returned too.)
+  Defer consume_report([&status] { status.PermitUncheckedError(); });
   bool old_log_record = false;
 
   DBOpenLogRecordReadReporter reporter;
@@ -1373,6 +2497,11 @@ Status DBImpl::ProcessLogFile(
   // `last_seqno_observed != *next_sequence` when there are multiple key-value
   // pairs in one WAL entry
   SequenceNumber last_seqno_observed = 0;
+  const bool wal_index_enabled =
+      log::WALIndexEnabled(immutable_db_options_.partition_wal_usage);
+  bool has_replayed_indexed_record = false;
+  uint64_t last_replayed_or_void_wal_index = 0;
+  uint64_t first_obsolete_wal_index = 0;
   // Variable initialization ends
 
   if (wal_number < min_wal_number) {
@@ -1388,6 +2517,9 @@ Status DBImpl::ProcessLogFile(
 
   if (*stop_replay_by_wal_filter) {
     logFileDropped();
+    if (wal_index_enabled) {
+      supersessions->push_back({wal_number, log::kWALIndexStartNumber});
+    }
     assert(status.ok());
     return status;
   }
@@ -1404,8 +2536,10 @@ Status DBImpl::ProcessLogFile(
   } else if (reader == nullptr) {
     // TODO(hx235): remove this case since it's confusing
     assert(status.ok());
-    // Fail initializing log reader for one log file with an ok status.
-    // Try next one.
+    if (wal_index_enabled) {
+      return Status::IOError("Indexed WAL reader was not initialized", fname);
+    }
+    // Fail initializing an unindexed log reader with an ok status. Try next.
     return status;
   }
 
@@ -1424,6 +2558,9 @@ Status DBImpl::ProcessLogFile(
     // when a corruption is encountered
     // FIXME(hx235): consolidate `read_record` and `status`
     if (!read_record || !status.ok()) {
+      if (wal_index_enabled && !status.ok()) {
+        first_obsolete_wal_index = next_wal_index_;
+      }
       break;
     }
 
@@ -1433,18 +2570,72 @@ Status DBImpl::ProcessLogFile(
         record, reader, running_ts_sz, wal_number, fname, read_only, job_id,
         logFileDropped, &reporter, &record_checksum, &last_seqno_observed,
         next_sequence, stop_replay_for_corruption, &status,
-        stop_replay_by_wal_filter, version_edits, flushed);
+        stop_replay_by_wal_filter, version_edits, flushed,
+        /*applied=*/nullptr);
 
     if (!process_status.ok()) {
       return process_status;
-    } else if (Status seqno_check_status = CheckSeqnoNotSetBackDuringRecovery(
-                   prev_next_sequence, *next_sequence);
-               !seqno_check_status.ok()) {
+    }
+    if (Status seqno_check_status = CheckSeqnoNotSetBackDuringRecovery(
+            prev_next_sequence, *next_sequence);
+        !seqno_check_status.ok()) {
       // Sequence number being set back indicates a serious software bug, the DB
       // should not be opened in this case.
       return seqno_check_status;
-    } else if (*stop_replay_for_corruption) {
+    }
+    if (!status.ok() || *stop_replay_for_corruption ||
+        *stop_replay_by_wal_filter) {
+      if (wal_index_enabled) {
+        first_obsolete_wal_index = reader->GetLastReadWALIndex();
+        if (first_obsolete_wal_index == 0) {
+          first_obsolete_wal_index = next_wal_index_;
+        }
+      }
       break;
+    }
+    if (wal_index_enabled) {
+      last_replayed_or_void_wal_index = std::max(
+          {last_replayed_or_void_wal_index, reader->GetLastReadWALIndex(),
+           reader->GetMaxVoidWALIndexHi()});
+      Status wal_index_status =
+          SetNextWALIndexAfterRecovery(last_replayed_or_void_wal_index);
+      if (!wal_index_status.ok()) {
+        return wal_index_status;
+      }
+      has_replayed_indexed_record |= reader->GetLastReadWALIndex() != 0;
+    }
+  }
+
+  if (reader->SawMisplacedWALIndexSupersession()) {
+    return MisplacedSupersessionStatus(wal_number);
+  }
+
+  if (wal_index_enabled) {
+    if (reader->hasReadError()) {
+      // The read's own error, as the unindexed path returns it: its message
+      // and attributes tell a caller what failed.
+      if (status.IsIOError()) {
+        return status;
+      }
+      return Status::IOError("I/O error while recovering indexed WAL", fname);
+    }
+    last_replayed_or_void_wal_index = std::max(last_replayed_or_void_wal_index,
+                                               reader->GetMaxVoidWALIndexHi());
+    Status wal_index_status =
+        SetNextWALIndexAfterRecovery(last_replayed_or_void_wal_index);
+    if (!wal_index_status.ok()) {
+      return wal_index_status;
+    }
+    if (first_obsolete_wal_index != 0 ||
+        reader->WALRecoveryStoppedBeforeEndOfFile() || old_log_record ||
+        *stop_replay_for_corruption || *stop_replay_by_wal_filter ||
+        !status.ok()) {
+      if (first_obsolete_wal_index == 0) {
+        first_obsolete_wal_index = has_replayed_indexed_record
+                                       ? next_wal_index_
+                                       : log::kWALIndexStartNumber;
+      }
+      supersessions->push_back({wal_number, first_obsolete_wal_index});
     }
   }
 
@@ -1479,6 +2670,23 @@ void DBImpl::SetupLogFileProcessing(uint64_t wal_number) {
                  static_cast<int>(immutable_db_options_.wal_recovery_mode));
 }
 
+Status DBImpl::OpenWALForRecovery(
+    const std::string& fname, bool is_retry,
+    std::unique_ptr<SequentialFileReader>* file_reader) {
+  assert(file_reader != nullptr);
+  std::unique_ptr<FSSequentialFile> file;
+  Status status = fs_->NewSequentialFile(
+      fname, fs_->OptimizeForLogRead(file_options_), &file, nullptr);
+  if (!status.ok()) {
+    return status;
+  }
+  file_reader->reset(new SequentialFileReader(
+      std::move(file), fname, immutable_db_options_.log_readahead_size,
+      io_tracer_, /*listeners=*/{}, /*rate_limiter=*/nullptr,
+      /*verify_and_reconstruct_read=*/is_retry));
+  return status;
+}
+
 Status DBImpl::InitializeLogReader(
     uint64_t wal_number, bool is_retry, std::string& fname,
     bool stop_replay_for_corruption, uint64_t min_wal_number,
@@ -1492,18 +2700,13 @@ Status DBImpl::InitializeLogReader(
   Status status;
 
   std::unique_ptr<SequentialFileReader> file_reader;
-  {
-    std::unique_ptr<FSSequentialFile> file;
-    status = fs_->NewSequentialFile(
-        fname, fs_->OptimizeForLogRead(file_options_), &file, nullptr);
-    if (!status.ok()) {
-      MaybeIgnoreError(&status);
+  status = OpenWALForRecovery(fname, is_retry, &file_reader);
+  if (!status.ok()) {
+    if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
       return status;
     }
-    file_reader.reset(new SequentialFileReader(
-        std::move(file), fname, immutable_db_options_.log_readahead_size,
-        io_tracer_, /*listeners=*/{}, /*rate_limiter=*/nullptr,
-        /*verify_and_reconstruct_read=*/is_retry));
+    MaybeIgnoreError(&status);
+    return status;
   }
 
   // Create the log reader.
@@ -1539,7 +2742,8 @@ Status DBImpl::ProcessLogRecord(
     SequenceNumber* last_seqno_observed, SequenceNumber* next_sequence,
     bool* stop_replay_for_corruption, Status* status,
     bool* stop_replay_by_wal_filter,
-    std::unordered_map<int, VersionEdit>* version_edits, bool* flushed) {
+    std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+    bool* applied) {
   assert(reporter);
   assert(last_seqno_observed);
   assert(stop_replay_for_corruption);
@@ -1611,6 +2815,12 @@ Status DBImpl::ProcessLogRecord(
     reporter->Corruption(record.size(), process_status);
     process_status = Status::OK();
     return process_status;
+  }
+  // Inserted, or its insert error ignored (paranoid_checks off). A
+  // WriteCommitted prepare counts: it rebuilds its recovered transaction
+  // instead.
+  if (applied != nullptr) {
+    *applied = true;
   }
 
   process_status = MaybeWriteLevel0TableForRecovery(
@@ -2100,7 +3310,10 @@ Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers) {
   // Mark these as alive so they'll be considered for deletion later by
   // FindObsoleteFiles()
   wals_total_size_.StoreRelaxed(0);
-  wal_empty_ = false;
+  for (auto& size : wal_partition_sizes_) {
+    size.obj_.StoreRelaxed(0);
+  }
+  WalEmpty(0) = false;
   uint64_t min_wal_with_unflushed_data =
       versions_->MinLogNumberWithUnflushedData();
   const bool preallocation_supported = fs_->IsPreallocationSupported();
@@ -2122,7 +3335,7 @@ Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers) {
       break;
     }
     wals_total_size_.FetchAddRelaxed(log.size);
-    alive_wal_files_.push_back(log);
+    AliveWalFiles(0).push_back(log);
   }
   return s;
 }
@@ -2524,6 +3737,10 @@ IOStatus DBImpl::CreateWALWriter(const DBOptions& db_options,
         immutable_db_options_.manual_wal_flush,
         immutable_db_options_.wal_compression,
         immutable_db_options_.track_and_verify_wals);
+    if (log::WALIndexEnabled(immutable_db_options_.partition_wal_usage)) {
+      new_wal->writer->SetPartitionWALUsage(
+          immutable_db_options_.partition_wal_usage);
+    }
   }
 
   return io_s;
@@ -2536,6 +3753,9 @@ IOStatus DBImpl::StartWALFile(const WriteOptions& write_options,
   IOStatus io_s = new_log->AddCompressionTypeRecord(write_options);
   TEST_SYNC_POINT_CALLBACK("DBImpl::StartWALFile:AfterCompressionTypeRecord",
                            &io_s);
+  if (io_s.ok()) {
+    io_s = new_log->MaybeAddWALIndexMarkerRecord(write_options);
+  }
   if (io_s.ok()) {
     io_s = new_log->MaybeAddPredecessorWALInfo(write_options,
                                                predecessor_wal_info);
@@ -2712,6 +3932,22 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
         "(WritePrepared and WriteUnprepared transactions)");
   }
 
+  // WritePrepared/WriteUnprepared (seq_per_batch) with two_write_queues keeps
+  // a contiguous published prefix via callbacks that assume a single write
+  // queue ("once a seq is published all the seq prior to that are also
+  // publishable"). With N partitions publishing out of order the premise is
+  // gone and a CAS-max would only silence the assert while leaving
+  // non-repeatable reads. Without two_write_queues reads use LastSequence()
+  // (last_seq_same_as_publish_seq_), which N partitions publish only up to
+  // the contiguous applied, WAL-durable prefix (PublishAppliedPrefix).
+  if (db_options.wal_partitions > 1 && seq_per_batch &&
+      db_options.two_write_queues) {
+    return Status::NotSupported(
+        "wal_partitions > 1 is not supported with seq_per_batch and "
+        "two_write_queues (WritePrepared/WriteUnprepared with two write "
+        "queues publish a contiguous prefix that N queues would break)");
+  }
+
   *dbptr = nullptr;
   assert(handles);
   handles->clear();
@@ -2804,15 +4040,37 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
       impl->min_wal_number_to_recycle_ = new_log_number;
     }
     if (s.ok()) {
-      InstrumentedMutexLock wl(&impl->wal_write_mutex_);
+      DBImpl::WalWriteMutexLock wl(&impl->WalWriteMutex(0));
       impl->cur_wal_number_ = new_log_number;
       assert(new_log != nullptr);
-      assert(impl->logs_.empty());
-      impl->logs_.emplace_back(new_log_number, new_log);
+      assert(impl->WalLogs(0).empty());
+      impl->WalLogs(0).emplace_back(new_log_number, new_log);
+    }
+    // One WAL per remaining partition, numbered above partition 0's so that
+    // cur_wal_number_ is the lowest live WAL number, as SwitchMemtable keeps
+    // it.
+    for (size_t p = 1; s.ok() && p < impl->NumWalPartitions(); ++p) {
+      const uint64_t partition_log_number = impl->versions_->NewFileNumber();
+      assert(impl->cur_wal_number_ == new_log_number);
+      assert(partition_log_number > impl->cur_wal_number_);
+      log::Writer* partition_log = nullptr;
+      s = impl->CreateWAL(db_options_snapshot, write_options,
+                          partition_log_number, 0 /*recycle_log_number*/,
+                          preallocate_block_size, PredecessorWALInfo(),
+                          &partition_log);
+      if (s.ok()) {
+        DBImpl::WalWriteMutexLock wl(&impl->WalWriteMutex(p));
+        impl->WalLogs(p).emplace_back(partition_log_number, partition_log);
+        impl->AliveWalFiles(p).emplace_back(partition_log_number);
+      }
     }
 
     if (s.ok()) {
-      impl->alive_wal_files_.emplace_back(impl->cur_wal_number_);
+      impl->AliveWalFiles(0).emplace_back(impl->cur_wal_number_);
+      s = impl->WriteWALIndexSupersessions(
+          write_options, new_log, recovery_ctx.wal_index_supersessions_);
+    }
+    if (s.ok()) {
       // In WritePrepared there could be gap in sequence numbers. This breaks
       // the trick we use in kPointInTimeRecovery which assumes the first seq in
       // the log right after the corrupted log is one larger than the last seq
@@ -2827,14 +4085,32 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
         WriteBatchInternal::SetSequence(&empty_batch, recovered_seq);
         uint64_t wal_used;
         uint64_t log_size;
-        log::Writer* log_writer = impl->logs_.back().writer;
-        WalFileNumberSize& wal_file_number_size = impl->alive_wal_files_.back();
-
-        assert(log_writer->get_log_number() == wal_file_number_size.number);
+        WalContext wal_context;
+        const size_t wal_partition = impl->WalPartitionForWrite(
+            empty_batch, /*deferred_put_entities=*/nullptr,
+            impl->NumWalPartitions());
+        {
+          impl->SelectWalForWrite(wal_partition, &wal_context);
+        }
         impl->mutex_.AssertHeld();
-        s = impl->WriteToWAL(empty_batch, write_options, log_writer, &wal_used,
-                             &log_size, wal_file_number_size, recovered_seq,
-                             /*seq_inc=*/0);
+        uint64_t wal_index = 0;
+        if (s.ok() && log::WALIndexEnabled(
+                          impl->immutable_db_options_.partition_wal_usage)) {
+          SequenceNumber last_sequence_before = 0;
+          s = impl->AllocateSequenceAndWALIndex(
+              /*sequence_count=*/0, /*write_wal=*/true, &last_sequence_before,
+              &wal_index, wal_partition, /*register_durability=*/false);
+        }
+        if (s.ok()) {
+          // No cover on this path, deliberately: a failure here fails Open(),
+          // so the DB never becomes writable and nothing can be acknowledged
+          // above the burned index. The file is discarded with the failed
+          // open rather than left holding an undeclared hole.
+          s = impl->WriteToWAL(empty_batch, write_options, wal_context,
+                               &wal_used, &log_size, recovered_seq,
+                               /*seq_inc=*/0, wal_index,
+                               /*wal_mutex_held=*/false);
+        }
         if (s.ok()) {
           // Need to fsync, otherwise it might get lost after a power reset.
           s = impl->FlushWAL(write_options, false);
@@ -2845,8 +4121,8 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
           }
           if (s.ok()) {
             s = impl->immutable_db_options_.use_fsync
-                    ? log_writer->file()->Fsync(opts)
-                    : log_writer->file()->Sync(opts);
+                    ? wal_context.writer->file()->Fsync(opts)
+                    : wal_context.writer->file()->Sync(opts);
           }
         }
       }
@@ -2854,6 +4130,9 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   }
   if (s.ok()) {
     s = impl->LogAndApplyForRecovery(recovery_ctx);
+  }
+  if (s.ok()) {
+    s = impl->UpdateWALIndexGuard();
   }
 
   if (s.ok() && !impl->immutable_db_options_.write_identity_file) {
@@ -3051,7 +4330,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
       if (s.ok()) {
         // Sync is needed otherwise WAL buffered data might get lost after a
         // power reset.
-        log::Writer* log_writer = impl->logs_.back().writer;
+        log::Writer* log_writer = impl->CurrentWal().writer;
         IOOptions opts;
         s = WritableFileWriter::PrepareIOOptions(write_options, opts);
         if (s.ok()) {

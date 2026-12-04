@@ -437,23 +437,102 @@ enum class WALRecoveryMode : char {
   // detected during recovery, this mode will refuse to open the DB. Whereas,
   // `kPointInTimeRecovery` will stop recovery just before the corruption since
   // that is a valid point-in-time to which to recover.
+  //
+  // With a `partition_wal_usage` other than `kNone`, the WAL index shows a
+  // record lost before the last one: a hole, with records above it in the same
+  // or another WAL. This mode refuses to open the DB on a hole even when no
+  // corruption was reported, where with `kNone` such a loss between files
+  // goes unnoticed.
   kTolerateCorruptedTailRecords = 0x00,
   // Recover from clean shutdown
   // We don't expect to find any corruption in the WAL
   // Use case : This is ideal for unit tests and rare applications that
   // can require high consistency guarantee
+  //
+  // With a `partition_wal_usage` other than `kNone`, a hole (see
+  // `kTolerateCorruptedTailRecords`) also fails the open.
   kAbsoluteConsistency = 0x01,
   // Recover to point-in-time consistency (default)
   // We stop the WAL playback on discovering WAL inconsistency
   // Use case : Ideal for systems that have disk controller cache like
   // hard disk, SSD without super capacitor that store related data
+  //
+  // With a `partition_wal_usage` other than `kNone`, playback stops at the
+  // first hole (see `kTolerateCorruptedTailRecords`) and the DB opens with
+  // the records below it. The cut also holds for every record and void above
+  // it in any WAL, so the next open, in any mode, opens with that prefix and
+  // the writes made after it.
   kPointInTimeRecovery = 0x02,
   // Recovery after a disaster
   // We ignore any corruption in the WAL and try to salvage as much data as
   // possible
   // Use case : Ideal for last ditch effort to recover data or systems that
   // operate with low grade unrelated data
+  //
+  // With a `partition_wal_usage` other than `kNone`, a hole (see
+  // `kTolerateCorruptedTailRecords`) is skipped and the records above it are
+  // applied, as unreadable records are with `kNone`. Records that an earlier
+  // recovery discarded are still never applied.
   kSkipAnyCorruptedRecords = 0x03,
+};
+
+// EXPERIMENTAL. Controls whether WAL records carry a persisted monotonically
+// increasing ordering number (internally: wal_index), and how WAL files are
+// laid out. Every value other than `kNone` prefixes each WAL record with that
+// ordering number and tags the file with an identifying marker record; both
+// change the on-disk WAL format. A RocksDB version that predates this option
+// only reports such records: under kPointInTimeRecovery (the default),
+// kSkipAnyCorruptedRecords, or with paranoid_checks=false, it opens the DB and
+// discards the contents of those WALs, including acknowledged writes not yet
+// flushed.
+// So while a live WAL may be in the new format, the MANIFEST carries a record
+// that older versions reject, and their DB::Open fails in every recovery mode
+// instead. Backups and checkpoints taken in that state carry it too: restoring
+// them needs a version that supports this option.
+//
+// This option and `DBOptions::wal_partitions` are two independent settings.
+// `partition_wal_usage` chooses the WAL record format: `kNone` is the vanilla
+// format, and `kPartitionByColumnFamily` writes indexed records, which more
+// than one WAL requires. `wal_partitions` chooses how many WAL files writes
+// spread across (1 by default; above 1 requires the indexed format). So
+// `kPartitionByColumnFamily` with `wal_partitions = 1` writes one WAL in the
+// indexed format; it does not partition anything.
+//
+// To roll back:
+//   1. Reopen with this option set to `kNone` and `DBOptions::wal_partitions`
+//      set to 1 (Open() rejects `kNone` with more than one partition).
+//   2. Flush every column family.
+//   3. Commit or roll back every prepared transaction (a WAL holding an
+//      unresolved prepare, and every WAL written before step 1 with it, stays
+//      live). If any was outstanding, flush again, after at least one write
+//      if no memtable holds data (a flush with nothing to write records no
+//      progress). Wait for the WAL files written before step 1 to be deleted:
+//      `DB::GetSortedWalFiles()` lists no live WAL numbered below
+//      `DB::GetCurrentWalFile()` as of the end of step 1.
+//   4. If `WAL_ttl_seconds` or `WAL_size_limit_MB` keeps an archive, purge
+//      `archive/` or wait until those limits expire the same WAL files there.
+//   5. Close, reopen once more with `kNone`, and close. The MANIFEST record
+//      is cleared by the first open that finds none of those WALs live, which
+//      may already be step 1's (avoid_flush_during_recovery=false flushes at
+//      open).
+//   6. On the closed DB, run `ldb check_wal_index` and require that it reports
+//      no live or archived WAL in the new format.
+//   7. Require that it also reports `WAL index guard: clear`; it exits 0 only
+//      when 6 and 7 both hold.
+//   8. Downgrade the RocksDB binary.
+// Do not set this option back to a value other than `kNone` until step 7
+// holds: if a prepare still keeps a WAL written before step 1 live, the open
+// after re-enabling finds unindexed WALs between indexed ones and fails in
+// every recovery mode.
+enum class PartitionWALUsage : char {
+  // Disabled. The WAL keeps the vanilla on-disk format so that files stay
+  // readable by (and are bit-for-bit compatible with) older RocksDB versions.
+  kNone = 0x00,
+  // Every WAL record carries the ordering number (wal_index), and every WAL
+  // file starts with the marker record. The number of WAL files written at a
+  // time is set by `DBOptions::wal_partitions`, not by this value. How writes
+  // are assigned to WAL files is internal and unspecified.
+  kPartitionByColumnFamily = 0x02,
 };
 
 struct DbPath {
@@ -1032,7 +1111,8 @@ struct DBOptions {
   // use.  This is more efficient because the blocks are already
   // allocated and fdatasync does not need to update the inode after
   // each write.
-  // With a WritePrepared or WriteUnprepared TransactionDB, writes with
+  // With a WritePrepared or WriteUnprepared TransactionDB, or with
+  // partition_wal_usage other than kNone, writes with
   // WriteOptions::disableWAL return Status::InvalidArgument when this is
   // non-zero.
   // Default: 0
@@ -1518,6 +1598,87 @@ struct DBOptions {
   // Default: 1 MB
   uint64_t max_write_batch_group_size_bytes = 1 << 20;
 
+  // EXPERIMENTAL
+  //
+  // The number of WAL files ("partitions") that writes are spread across.
+  //
+  // This and `partition_wal_usage` are two independent settings:
+  // `partition_wal_usage` chooses the WAL record format (`kNone`: the vanilla
+  // format; `kPartitionByColumnFamily`: indexed records), and
+  // `wal_partitions` chooses how many WAL files writes spread across, 1 by
+  // default. Values above 1 require the indexed format.
+  //
+  // A single WAL file admits only one append in flight at a time, because
+  // durability granularity is per file descriptor. On storage where append
+  // latency is high relative to bandwidth, that single outstanding I/O bounds
+  // write throughput no matter how fast the device is. Spreading writes over N
+  // WAL files allows N concurrent appends. Recovery merges the partitions back
+  // into a single sequence-ordered stream, so the logical log is unchanged.
+  //
+  // Recovery reads the partitions as one stream in WAL index order, so a
+  // record lost from one partition while another holds later records is a
+  // hole in that stream, not a torn tail. kTolerateCorruptedTailRecords and
+  // kAbsoluteConsistency refuse to open on it, kPointInTimeRecovery opens with
+  // the records below it, and kSkipAnyCorruptedRecords skips it and applies
+  // the records above it; see WALRecoveryMode. A loss at the end of the
+  // stream is a tail, handled as each mode handles a torn tail with one WAL.
+  // A point-in-time cut is durable before the open returns: the new WAL
+  // supersedes every record and void above the cut in every WAL, so the next
+  // open, in any mode, recovers the prefix below the cut and the writes made
+  // after it. An open with track_and_verify_wals merges a WAL set written
+  // with more than one partition like any other opener, and verifies no
+  // predecessor WAL information for it.
+  //
+  // manual_wal_flush is supported with more than one partition. FlushWAL()
+  // writes each partition's buffer in turn, holding only that partition's
+  // WAL write lock, and a sync write writes only the buffers of the
+  // partitions holding records ordered before it.
+  //
+  // With more than one partition, writes become visible in sequence order,
+  // and a sync write becomes visible only once its record, and every record
+  // ordered before it on any partition, is synced, as with one WAL. A sync
+  // write syncs only the partitions holding such records, so records
+  // ordered after it may stay unsynced, as any async write does. An
+  // async write batched with a sync write is ordered before it and returns
+  // without waiting for its sync; a write ordered after a pending sync write
+  // becomes visible, and returns, only after that sync. If the sync fails,
+  // the sync write returns the error and is never visible, every write
+  // ordered after it that has not returned fails with the background error,
+  // and writes stop until DB::Resume().
+  // As with one WAL, a reopen without DB::Resume() after a failed sync or WAL
+  // append may recover a failed write whose record reached the WAL, and so
+  // may a backup or checkpoint taken before DB::Resume(). The same holds for
+  // a write that Close() or CancelAllBackgroundWork() fails with
+  // ShutdownInProgress before its sync or before the writes ordered ahead of
+  // it publish: it is never visible in the session, but its record may be
+  // recovered on reopen.
+  //
+  // Not dynamically changeable via SetOptions().
+  //
+  // Values greater than 1 are not implemented yet and are rejected at Open()
+  // with Status::NotSupported, except for testing through
+  // experimental_allow_wal_partitions_for_testing. With the default of 1 the
+  // WAL is byte-for-byte identical to a build without this option. Values
+  // above 64 are rejected with Status::InvalidArgument.
+  //
+  // To go back to one WAL in the vanilla format, follow the rollback
+  // procedure in the `PartitionWALUsage` comment.
+  //
+  // Default: 1
+  uint32_t wal_partitions = 1;
+
+  // EXPERIMENTAL, for testing only. Not for production use; it will be
+  // removed once wal_partitions > 1 is supported.
+  //
+  // Lets Open() accept wal_partitions > 1 when partition_wal_usage is not
+  // kNone, instead of rejecting it with Status::NotSupported. Every other
+  // rejection of wal_partitions > 1 still applies. It is not written to the
+  // OPTIONS file, so a DB reopened from its OPTIONS file never gets it. It has
+  // no effect when wal_partitions is 1.
+  //
+  // Default: false
+  bool experimental_allow_wal_partitions_for_testing = false;
+
   // The maximum number of microseconds that a write operation will use
   // a yielding spin loop to coordinate with other write threads before
   // blocking on a mutex.  (Assuming write_thread_slow_yield_usec is
@@ -1638,6 +1799,15 @@ struct DBOptions {
   // versions (>= RocksDB 7.4.0 for ZSTD) regardless of this setting when
   // the WAL is read.
   CompressionType wal_compression = kNoCompression;
+
+  // Controls whether each WAL record carries an extra monotonically increasing
+  // ordering number persisted on disk, and how WAL files are laid out. `kNone`
+  // (default) keeps the vanilla WAL format for downgrade safety; see
+  // `PartitionWALUsage` for the on-disk format change every other value
+  // implies. Leaves the per-key sequence number and SST format untouched.
+  // Every other value also lets recovery find a record lost from the middle of
+  // the WAL; see `WALRecoveryMode` for what each mode does then.
+  PartitionWALUsage partition_wal_usage = PartitionWALUsage::kNone;
 
   // Set to true to re-instate an old behavior of keeping complete, synced WAL
   // files open for write until they are collected for deletion by a

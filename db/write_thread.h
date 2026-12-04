@@ -10,7 +10,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -79,6 +81,11 @@ class WriteThread {
     // by calling SetMemWritersEachStride. After doing
     // this, it will also write to memtable.
     STATE_PARALLEL_MEMTABLE_CALLER = 64,
+
+    // The state used to hand the exit of a parallel group whose exit must run
+    // on its leader's thread (WriteGroup::leader_exits) to that leader, once
+    // every other writer of the group has finished its memtable write.
+    STATE_PARALLEL_GROUP_EXIT = 128,
   };
 
   struct Writer;
@@ -86,11 +93,85 @@ class WriteThread {
   struct WriteGroup {
     Writer* leader = nullptr;
     Writer* last_writer = nullptr;
+    // The group's sequences are [first_sequence, last_sequence], set by the
+    // leader before parallel memtable writes; first_sequence > last_sequence
+    // when the group consumed none.
+    SequenceNumber first_sequence = 0;
     SequenceNumber last_sequence;
     // before running goes to zero, status needs leader->StateMutex()
     Status status;
     std::atomic<size_t> running;
     size_t size = 0;
+    // Writers excluded from this group by max_write_batch_group_size_bytes:
+    // writers compatible with the leader in every way except that adding them
+    // would exceed the cap. Set by EnterAsBatchGroupLeader only.
+    size_t num_cap_excluded = 0;
+    // Above one WAL partition, a group led by a sync write gives its async
+    // writers its lower sequences, in group order, and its sync writers the
+    // rest, from sync_first_sequence on; the merged WAL batch follows that
+    // order. kMaxSequenceNumber in every other group. Set by DBImpl.
+    SequenceNumber sync_first_sequence = kMaxSequenceNumber;
+    // Set by DBImpl on a group whose exit must run on its leader's thread
+    // (above one WAL partition, a group led by a sync write, whose exit runs
+    // the fsync): the last other writer to finish its memtable write hands
+    // the exit to the leader (STATE_PARALLEL_GROUP_EXIT) instead of running
+    // it.
+    bool leader_exits = false;
+    // Set by DBImpl on every group above one WAL partition. A follower that
+    // exits such a group hands the leader any failed group status; at one
+    // partition the follower exit is upstream's.
+    bool multi_partition = false;
+
+    // A group's gates and the statuses they report. Engaged only on a group
+    // that installs a gate or records a WAL status (above one WAL partition,
+    // and disableWAL groups that wait for publication), so a single-partition
+    // group constructs and destroys none of them.
+    struct Gates {
+      Gates() {
+        gate_status.PermitUncheckedError();
+        wal_status.PermitUncheckedError();
+      }
+      // Optional completion gate, installed by DBImpl on write groups whose WAL
+      // record participates in the cross-partition durability frontier, and on
+      // disableWAL groups that must wait for publication. Runs
+      // inside ExitAsBatchGroupLeader after the next leader is promoted and
+      // before followers complete, so the wait costs acknowledgment latency and
+      // never blocks the next append. Empty for groups that need no gate (any
+      // single-WAL group, groups that consume no sequence without a record,
+      // ingestion), which exit exactly as before.
+      std::function<Status()> completion_gate;
+      // Set by DBImpl on such a group that has async writers. Runs before
+      // completion_gate, which fsyncs: once it returns, ExitAsBatchGroupLeader
+      // completes the async writers with its outcome and leaves only the
+      // leader and the sync writers in the group.
+      std::function<Status()> async_writers_gate;
+      // Outcome of completion_gate, set by ExitAsBatchGroupLeader when it runs
+      // the gate. Lets ExitAsBatchGroupFollower hand the gate outcome to the
+      // leader, whose own status is otherwise untouched by the exit.
+      Status gate_status;
+      // Above one WAL partition the leader appends the group's WAL record
+      // while the parallel memtable writers insert. Outcome of that append and
+      // of the leader's steps after it, set by the leader before it completes
+      // its own memtable write, so whichever thread exits the group reads it.
+      // Non-OK: the leader classified the failure, and the exit publishes
+      // nothing of the group.
+      Status wal_status;
+    };
+    std::optional<Gates> gates;
+    Gates& MutableGates() {
+      if (!gates) {
+        gates.emplace();
+      }
+      return *gates;
+    }
+    bool HasCompletionGate() const { return gates && gates->completion_gate; }
+    bool HasAsyncWritersGate() const {
+      return gates && gates->async_writers_gate;
+    }
+    // OK unless the leader recorded a failed WAL append or later step.
+    Status WalStatus() const {
+      return gates ? gates->wal_status : Status::OK();
+    }
 
     struct Iterator {
       Writer* writer;
@@ -121,7 +202,15 @@ class WriteThread {
   };
 
   // Information kept for every waiting writer.
-  struct Writer {
+  struct alignas(CACHE_LINE_SIZE) Writer {
+    // First, with fields the leader reads: a follower spins on state, so
+    // leader-written fields should not share its cache line. On LP64 targets
+    // with 64-byte lines they do not, except `batch`, which blob direct write
+    // rewrites before releasing the follower. Larger lines (128 bytes on POWER
+    // and aarch64, 256 on s390x) also hold the leader-written fields from
+    // wal_used on, as before this layout: starting those on the next line
+    // instead measured 4-5% slower with pipelining off.
+    std::atomic<uint8_t> state;  // write under StateMutex() or pre-link
     WriteBatch* batch;
     // The logical user batch to record in query traces. This can differ from
     // `batch` when the write path rewrites the applied batch, and preserved-
@@ -130,6 +219,9 @@ class WriteThread {
     bool sync;
     bool no_slowdown;
     bool non_blocking_join;
+    // With non_blocking_join: wait through a timed-delay stall instead of
+    // refusing it; any other stall (a stop) is still refused.
+    bool through_timed_stall;
     bool disable_wal;
     Env::IOPriority rate_limiter_priority;
     bool disable_memtable;
@@ -137,12 +229,14 @@ class WriteThread {
     size_t protection_bytes_per_key;
     PreReleaseCallback* pre_release_callback;
     PostMemTableCallback* post_memtable_callback;
+    // Resolved before this writer joins a batch group. A write group may not
+    // span WAL partitions because it is serialized as one WAL record.
+    size_t wal_partition;
     uint64_t wal_used;  // log number that this batch was inserted into
     uint64_t log_ref;   // log number that memtable insert should reference
     WriteCallback* callback;
     UserWriteCallback* user_write_cb;
-    bool made_waitable;          // records lazy construction of mutex and cv
-    std::atomic<uint8_t> state;  // write under StateMutex() or pre-link
+    bool made_waitable;  // records lazy construction of mutex and cv
     WriteGroup* write_group;
     SequenceNumber sequence;  // the sequence number to use for the first key
     Status status;
@@ -156,11 +250,13 @@ class WriteThread {
     bool ingest_wbwi = false;
 
     Writer()
-        : batch(nullptr),
+        : state(STATE_INIT),
+          batch(nullptr),
           trace_batch(nullptr),
           sync(false),
           no_slowdown(false),
           non_blocking_join(false),
+          through_timed_stall(false),
           disable_wal(false),
           rate_limiter_priority(Env::IOPriority::IO_TOTAL),
           disable_memtable(false),
@@ -168,12 +264,12 @@ class WriteThread {
           protection_bytes_per_key(0),
           pre_release_callback(nullptr),
           post_memtable_callback(nullptr),
+          wal_partition(0),
           wal_used(0),
           log_ref(0),
           callback(nullptr),
           user_write_cb(nullptr),
           made_waitable(false),
-          state(STATE_INIT),
           write_group(nullptr),
           sequence(kMaxSequenceNumber),
           link_older(nullptr),
@@ -185,13 +281,15 @@ class WriteThread {
            PreReleaseCallback* _pre_release_callback = nullptr,
            PostMemTableCallback* _post_memtable_callback = nullptr,
            bool _ingest_wbwi = false, WriteBatch* _trace_batch = nullptr)
-        : batch(_batch),
+        : state(STATE_INIT),
+          batch(_batch),
           trace_batch(_trace_batch != nullptr ? _trace_batch : _batch),
           // TODO: store a copy of WriteOptions instead of its separated data
           // members
           sync(write_options.sync),
           no_slowdown(write_options.no_slowdown),
           non_blocking_join(false),
+          through_timed_stall(false),
           disable_wal(write_options.disableWAL),
           rate_limiter_priority(write_options.rate_limiter_priority),
           disable_memtable(_disable_memtable),
@@ -199,12 +297,12 @@ class WriteThread {
           protection_bytes_per_key(_batch->GetProtectionBytesPerKey()),
           pre_release_callback(_pre_release_callback),
           post_memtable_callback(_post_memtable_callback),
+          wal_partition(0),
           wal_used(0),
           log_ref(_log_ref),
           callback(_callback),
           user_write_cb(_user_write_cb),
           made_waitable(false),
-          state(STATE_INIT),
           write_group(nullptr),
           sequence(kMaxSequenceNumber),
           link_older(nullptr),
@@ -394,8 +492,11 @@ class WriteThread {
   void EnterUnbatched(Writer* w, InstrumentedMutex* mu);
 
   // Refuses an existing or newly started stall. Call ExitUnbatched() only when
-  // this returns true; false leaves `w` unlinked with Incomplete status.
-  bool EnterUnbatchedNonBlocking(Writer* w, InstrumentedMutex* mu);
+  // this returns true; false leaves `w` unlinked with Incomplete status. With
+  // through_timed_stall, waits out a timed-delay stall instead and refuses only
+  // the others (stops), including one that begins while it waits.
+  bool EnterUnbatchedNonBlocking(Writer* w, InstrumentedMutex* mu,
+                                 bool through_timed_stall = false);
 
   // Completes a Writer begun with EnterUnbatched, unblocking subsequent
   // writers.
@@ -415,7 +516,8 @@ class WriteThread {
   // Insert a dummy writer at the tail of the write queue to indicate a write
   // stall, and fail any writers in the queue with no_slowdown set to true
   // REQUIRES: db mutex held, no other stall on this queue outstanding
-  void BeginWriteStall();
+  // timed: the stall is a write-controller delay that ends on its own.
+  void BeginWriteStall(bool timed = false);
 
   // Remove the dummy writer and wake up waiting writers
   // REQUIRES: db mutex held
@@ -476,6 +578,9 @@ class WriteThread {
   // Because of the contract on BeginWriteStall() / EndWriteStall(),
   // stall_ended_count_ <= stall_begun_count_ <= stall_ended_count_ + 1.
   uint64_t stall_begun_count_ = 0;
+  // Whether the outstanding (or last) stall is a timed delay. Set before the
+  // stall's dummy writer is linked; read by joiners that see the dummy.
+  std::atomic<bool> stall_is_timed_{false};
   // Count the number of stalls ended, so that we can check whether
   // a particular stall has cleared (even if caught in another stall).
   // Writes controlled by DB mutex + stall_mu_, signalled by stall_cv_.
@@ -494,6 +599,10 @@ class WriteThread {
 
   // Set writer state and wake the writer up if it is waiting.
   void SetState(Writer* w, uint8_t new_state);
+
+  // Completes every async writer of an exiting group with `status`, and
+  // relinks the rest (the leader and the sync writers) as the group.
+  void CompleteAsyncWriters(WriteGroup& write_group, const Status& status);
 
   // Links w into the newest_writer list. Return true if w was linked directly
   // into the leader position.  Safe to call from multiple threads without
