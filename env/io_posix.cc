@@ -135,11 +135,14 @@ namespace {
 // cutting the buffer in 1GB chunks. We use this chunk size to be sure to keep
 // the writes aligned.
 
-bool PosixWrite(int fd, const char* buf, size_t nbyte) {
+// `*written` receives the number of bytes written, which is less than `nbyte`
+// when write() fails part-way, for example once the file system is full.
+bool PosixWrite(int fd, const char* buf, size_t nbyte, size_t* written) {
   const size_t kLimit1Gb = 1UL << 30;
 
   const char* src = buf;
   size_t left = nbyte;
+  *written = 0;
 
   while (left != 0) {
     size_t bytes_to_write = std::min(left, kLimit1Gb);
@@ -153,6 +156,7 @@ bool PosixWrite(int fd, const char* buf, size_t nbyte) {
     }
     left -= done;
     src += done;
+    *written += done;
   }
   return true;
 }
@@ -1725,11 +1729,14 @@ IOStatus PosixWritableFile::Append(const Slice& data, const IOOptions& /*opts*/,
   const char* src = data.data();
   size_t nbytes = data.size();
 
-  if (!PosixWrite(fd_, src, nbytes)) {
+  size_t written = 0;
+  const bool ok = PosixWrite(fd_, src, nbytes, &written);
+  // What write() accepted is in the file even if it then failed, and Close()
+  // truncates the file to filesize_
+  filesize_ += written;
+  if (!ok) {
     return IOError("While appending to file", filename_, errno);
   }
-
-  filesize_ += nbytes;
   return IOStatus::OK();
 }
 
