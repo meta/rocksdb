@@ -7,8 +7,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -1011,6 +1014,183 @@ TEST_F(DBSecondaryTest, OpenAsSecondary) {
 
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   verify_db_func("new_foo_value", "new_bar_value");
+}
+
+// A secondary shares the primary's DB folder, which only the primary may write.
+// A column family create on a secondary must not write a MANIFEST or CURRENT
+// there, because the primary would then reopen from that MANIFEST and lose its
+// later writes. A create or drop must not write an OPTIONS file there either.
+// So every column family change on a secondary must return NotSupported and
+// leave the primary's folder as it was.
+TEST_F(DBSecondaryTest, ColumnFamilyChangesNotSupported) {
+  // With track_options_file_number_in_manifest, a create or drop writes an
+  // OPTIONS file before its MANIFEST record, so both values are checked.
+  for (bool track_options_file : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track_options_file));
+    CloseSecondary();
+    Options options = CurrentOptions();
+    options.env = env_;
+    options.track_options_file_number_in_manifest = track_options_file;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    ASSERT_OK(Put("foo", "v1"));
+    ASSERT_OK(Flush());
+
+    Options secondary_options = options;
+    secondary_options.max_open_files = -1;
+    OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+    ASSERT_EQ(2, handles_secondary_.size());
+    ColumnFamilyHandle* secondary_pikachu = handles_secondary_[1];
+
+    const auto read_primary_folder = [&](std::vector<std::string>* children,
+                                         std::string* current) {
+      ASSERT_OK(env_->GetChildren(dbname_, children));
+      std::sort(children->begin(), children->end());
+      ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), current));
+    };
+    std::vector<std::string> children_before;
+    std::string current_before;
+    read_primary_folder(&children_before, &current_before);
+
+    ExportImportFilesMetaData import_metadata;
+    import_metadata.db_comparator_name = options.comparator->Name();
+    const std::vector<const ExportImportFilesMetaData*> import_metadatas{
+        &import_metadata};
+    DBImplSecondary* secondary = db_secondary_full();
+    // A call that wrongly creates a column family returns a handle. The test
+    // destroys it, so the test fails at the asserts below and the DB still
+    // closes cleanly.
+    const auto expect_no_handle = [&](ColumnFamilyHandle* handle) {
+      EXPECT_EQ(nullptr, handle);
+      if (handle != nullptr) {
+        EXPECT_OK(secondary->DestroyColumnFamilyHandle(handle));
+      }
+    };
+    const std::vector<std::pair<std::string, std::function<Status()>>> calls = {
+        {"CreateColumnFamily",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamily(options, "new_cf", &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamily with ReadOptions",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamily(
+               ReadOptions(), WriteOptions(), options, "new_cf", &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamilies by names",
+         [&]() {
+           std::vector<ColumnFamilyHandle*> handles;
+           Status s =
+               secondary->CreateColumnFamilies(options, {"new_cf"}, &handles);
+           EXPECT_TRUE(handles.empty());
+           for (ColumnFamilyHandle* handle : handles) {
+             expect_no_handle(handle);
+           }
+           return s;
+         }},
+        {"CreateColumnFamilies by descriptors",
+         [&]() {
+           std::vector<ColumnFamilyHandle*> handles;
+           Status s = secondary->CreateColumnFamilies(
+               {ColumnFamilyDescriptor("new_cf", options)}, &handles);
+           EXPECT_TRUE(handles.empty());
+           for (ColumnFamilyHandle* handle : handles) {
+             expect_no_handle(handle);
+           }
+           return s;
+         }},
+        {"CreateColumnFamilyWithImport",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamilyWithImport(
+               options, "new_cf", ImportColumnFamilyOptions(), import_metadata,
+               &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamilyWithImport of several exports",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamilyWithImport(
+               options, "new_cf", ImportColumnFamilyOptions(), import_metadatas,
+               &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"DropColumnFamily",
+         [&]() { return secondary->DropColumnFamily(secondary_pikachu); }},
+        {"DropColumnFamilies",
+         [&]() { return secondary->DropColumnFamilies({secondary_pikachu}); }},
+    };
+    for (const auto& [name, call] : calls) {
+      SCOPED_TRACE(name);
+      Status s = call();
+      ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+      std::vector<std::string> children_after;
+      std::string current_after;
+      read_primary_folder(&children_after, &current_after);
+      ASSERT_EQ(children_before, children_after);
+      ASSERT_EQ(current_before, current_after);
+    }
+
+    // The primary's later writes survive its reopen, and the secondary still
+    // follows the primary.
+    ASSERT_OK(Put("foo", "v2"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    VerifySecondaryValue("foo", "v2");
+    CloseSecondary();
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+    ASSERT_EQ("v2", Get("foo"));
+  }
+}
+
+// ClipColumnFamily() first flushes the memtable and waits for that flush. A
+// secondary never schedules a flush, so ClipColumnFamily() must return
+// NotSupported before that step. The secondary's memtable holds data replayed
+// from the primary's WAL, so a call that reaches the flush would wait forever.
+// If the call reaches the flush, the sync point callback below cancels the
+// secondary's background work. This ends the wait, so the test fails instead of
+// hanging.
+TEST_F(DBSecondaryTest, ClipColumnFamilyNotSupported) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  // "b" is only in the primary's WAL, so the secondary replays it into its
+  // memtable.
+  ASSERT_OK(Put("b", "v2"));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("b", "v2");
+
+  std::atomic<int> flush_waits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushMemTable:BeforeWaitForBgFlush", [&](void* /*arg*/) {
+        ++flush_waits;
+        CancelAllBackgroundWork(db_secondary_.get(), /*wait=*/false);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Status s = db_secondary_->ClipColumnFamily(
+      db_secondary_->DefaultColumnFamily(), "a", "c");
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(0, flush_waits.load());
+  VerifySecondaryValue("a", "v1");
+  VerifySecondaryValue("b", "v2");
 }
 
 TEST_F(DBSecondaryTest, WaitForCompactAfterSnapshotRelease) {

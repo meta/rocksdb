@@ -1519,6 +1519,48 @@ class VersionSetTest : public VersionSetTestBase, public testing::Test {
   VersionSetTest() : VersionSetTestBase("version_set_test") {}
 };
 
+// A secondary's ReactiveVersionSet must never write a MANIFEST record. The
+// column family add path calls LogAndApplyImpl() directly, past the
+// LogAndApply() override, so ReactiveVersionSet overrides the add path too. A
+// column family add on a ReactiveVersionSet returns NotSupported, adds no
+// column family and leaves CURRENT unchanged.
+TEST_F(VersionSetTest, ReactiveVersionSetRejectsColumnFamilyAdd) {
+  NewDB();
+  std::unique_ptr<log::FragmentBufferedReader> manifest_reader;
+  std::unique_ptr<log::Reader::Reporter> manifest_reporter;
+  std::unique_ptr<Status> manifest_reader_status;
+  ASSERT_OK(reactive_versions_->Recover(column_families_, &manifest_reader,
+                                        &manifest_reporter,
+                                        &manifest_reader_status));
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
+
+  VersionEdit new_cf;
+  new_cf.AddColumnFamily("new_cf");
+  new_cf.SetColumnFamily(
+      reactive_versions_->GetColumnFamilySet()->GetNextColumnFamilyID());
+  new_cf.SetLogNumber(0);
+  new_cf.SetComparatorName(cf_options_.comparator->Name());
+  // VersionEdit::EncodeTo() asserts that an edit with a comparator name also
+  // sets this field.
+  new_cf.SetPersistUserDefinedTimestamps(true);
+  // The override is private in ReactiveVersionSet, so the test calls it
+  // through the VersionSet interface, as DBImpl does.
+  VersionSet* versions = reactive_versions_.get();
+  mutex_.Lock();
+  Status s = versions->LogAndApplyColumnFamilyAddWithSanitizedOptions(
+      read_options_, write_options_, &new_cf, &mutex_,
+      /*dir_contains_current_file=*/nullptr, cf_options_);
+  mutex_.Unlock();
+
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(nullptr, reactive_versions_->GetColumnFamilySet()->GetColumnFamily(
+                         "new_cf"));
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  ASSERT_EQ(current_before, current_after);
+}
+
 TEST_F(VersionSetTest, SameColumnFamilyGroupCommit) {
   NewDB();
   const int kGroupSize = 5;
