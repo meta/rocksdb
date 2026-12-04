@@ -1,0 +1,1 @@
+Fixed a bug where `Iterator::Refresh()`, or an automatic refresh with `ReadOptions::auto_refresh_iterator_with_snapshot`, on an iterator with `ReadOptions::timestamp` could have read history that `full_history_ts_low` had already collapsed, returning values written after the read timestamp, instead of failing with InvalidArgument as `NewIterator()` does.
