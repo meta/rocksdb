@@ -5733,6 +5733,9 @@ Status DBImpl::BackgroundCompaction(
     InstallSuperVersionAndScheduleWork(
         c->column_family_data(), job_context->superversion_contexts.data(),
         /*defer_snapshot_refresh=*/false);
+    if (status.ok()) {
+      ProtectRangeConversionAfterFileDrop(c->column_family_data());
+    }
     ROCKS_LOG_BUFFER(log_buffer, "[%s] Deleted %d files\n",
                      c->column_family_data()->GetName().c_str(),
                      c->num_input_files(0));

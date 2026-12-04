@@ -27,6 +27,7 @@
 #include "rocksdb/env.h"
 #include "rocksdb/options.h"
 #include "trace_replay/block_cache_tracer.h"
+#include "util/atomic.h"
 #include "util/cast_util.h"
 #include "util/hash_containers.h"
 #include "util/mutexlock.h"
@@ -568,6 +569,23 @@ class ColumnFamilyData {
   uint64_t GetSuperVersionNumberRelaxed() const {
     return super_version_number_.load(std::memory_order_relaxed);
   }
+
+  // The number of the Version that installed the latest successful file
+  // ingestion or file drop (see DBImpl::ProtectRangeConversionAfterFileDrop()),
+  // or 0. See DBImpl::SuperVersionMissesIngestion().
+  uint64_t GetLastIngestVersionNumber() const {
+    return last_ingest_version_number_.LoadRelaxed();
+  }
+
+  // Called under the DB mutex by the ingestion, after LogAndApply() and before
+  // the ingested sequence numbers are published. Also called by
+  // DBImpl::ProtectRangeConversionAfterFileDrop().
+  void SetLastIngestVersionNumber(uint64_t version_number) {
+    if (last_ingest_version_number_.LoadRelaxed() < version_number) {
+      last_ingest_version_number_.StoreRelaxed(version_number);
+    }
+  }
+
   // Only intended for use by DBImpl::InstallSuperVersion() and variants
   void InstallSuperVersion(SuperVersionContext* sv_context,
                            InstrumentedMutex* db_mutex,
@@ -779,6 +797,17 @@ class ColumnFamilyData {
   // InstallSuperVersion(), i.e. incremented every time super_version_
   // changes.
   std::atomic<uint64_t> super_version_number_;
+
+  // See GetLastIngestVersionNumber(). Written under the DB mutex and read
+  // without it. Readers load it after they load the last sequence number
+  // (acquire), and the ingestion stores it before it publishes the sequence
+  // number (release), so a reader that sees an ingested sequence number also
+  // sees this value. A file drop publishes no sequence number, so the drop
+  // and the reader each use a seq_cst fence instead: the drop between its
+  // store of this value and its load of the sequence number, and the reader
+  // between its load of the sequence number and its load of this value. See
+  // DBImpl::ProtectRangeConversionAfterFileDrop().
+  RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
 
   // Thread's local copy of SuperVersion pointer
   // This needs to be destructed before mutex_

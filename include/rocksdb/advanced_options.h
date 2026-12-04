@@ -1436,21 +1436,28 @@ struct AdvancedColumnFamilyOptions {
   // EXPERIMENTAL
   //
   // During forward or reverse iteration, when this many or more strictly
-  // contiguous point tombstones (kTypeDeletion, kTypeDeletionWithTimestamp,
-  // kTypeSingleDeletion) are encountered with no live keys between them,
-  // a range tombstone [first_tombstone_key, next_live_key) is inserted into
-  // the current mutable memtable (only if memtable is not empty). This is a
-  // logically redundant entry that does not change any data, but optimizes
-  // future iterators by potentially skipping a large number of tombstone scans.
+  // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
+  // encountered with no live keys between them, a range tombstone
+  // [first_tombstone_key, next_live_key) is inserted into the current mutable
+  // memtable. This is a logically redundant entry that does not change any
+  // data, but optimizes future iterators by potentially skipping a large
+  // number of tombstone scans.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
-  // * user-defined timestamp reads without full visibility (for example,
-  //   ReadOptions::iter_start_ts or a non-max ReadOptions::timestamp)
   // * prefix extractor reads that are neither total-order
   //   (ReadOptions::total_order_seek / ReadOptions::auto_prefix_mode) nor
   //   bounded by ReadOptions::prefix_same_as_start
   // * reads with ReadOptions::read_tier other than kReadAllTier
+  // * DBs opened with DBOptions::unordered_write, because a write can be in
+  //   the read snapshot before it is in the memtable
+  // * reads through the base DB (for example, TransactionDB::GetBaseDB()) of
+  //   a WritePrepared or WriteUnprepared TransactionDB, because such reads
+  //   see uncommitted transaction data as committed; iterators from
+  //   TransactionDB::NewIterator(), TransactionDB::NewIterators() and
+  //   Transaction::GetIterator() can still convert
+  //
+  // It is also disabled in column families with user-defined timestamps.
   //
   // Even if the above restrictions are met, there are still scenarios where a
   // converted range tombstone may be discarded:
@@ -1465,6 +1472,12 @@ struct AdvancedColumnFamilyOptions {
   //     family OR the inserted range tombstone seqno would be lower than the
   //     ingested file seqno OR the iterator's Version predates a file
   //     ingested while the active memtable was current.
+  //   * An IngestExternalFile call with atomic_replace_range that assigned no
+  //     new sequence number was made while the active memtable was current,
+  //     and no write has happened in the DB since then.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and no write has
+  //     happened in the DB since then.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
