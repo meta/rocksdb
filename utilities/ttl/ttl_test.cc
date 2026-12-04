@@ -808,6 +808,62 @@ TEST_F(TtlTest, TtlFiftenYears) {
   CloseTtl();
 }
 
+// Values written after 2038-01-19T03:14:07Z, when the time no longer fits in
+// int32_t, must stay readable.
+TEST_F(TtlTest, ReadAfterYear2038) {
+  int64_t now = 0;
+  ASSERT_OK(env_->GetCurrentTime(&now));
+  const int64_t kYear2038 = int64_t{1} << 31;  // 2038-01-19T03:14:08Z
+  OpenTtl(3600);
+  for (int64_t t : {kYear2038 - 1, kYear2038, kYear2038 + 86400 * 365}) {
+    SCOPED_TRACE("t=" + std::to_string(t));
+    env_->Sleep(t - now);
+    now = t;
+    const std::string key = "key" + std::to_string(t);
+    ASSERT_OK(db_ttl_->Put(WriteOptions(), key, "value"));
+
+    std::string value;
+    ASSERT_OK(db_ttl_->Get(ReadOptions(), key, &value));
+    ASSERT_EQ(value, "value");
+
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        db_ttl_->MultiGet(ReadOptions(), {Slice(key)}, &values);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ(values[0], "value");
+
+    bool value_found = false;
+    ASSERT_TRUE(db_ttl_->KeyMayExist(ReadOptions(), key, &value, &value_found));
+
+    std::unique_ptr<Iterator> it(db_ttl_->NewIterator(ReadOptions()));
+    it->Seek(key);
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->value().ToString(), "value");
+    ASSERT_OK(it->status());
+  }
+  CloseTtl();
+}
+
+// After 2038, compaction keeps fresh values and drops expired ones.
+TEST_F(TtlTest, CompactionAfterYear2038) {
+  int64_t now = 0;
+  ASSERT_OK(env_->GetCurrentTime(&now));
+  env_->Sleep((int64_t{1} << 31) + 1000 - now);
+  OpenTtl(100);
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key1", "value"));
+  ASSERT_OK(db_ttl_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  std::string value;
+  ASSERT_OK(db_ttl_->Get(ReadOptions(), "key1", &value));
+  ASSERT_EQ(value, "value");
+
+  env_->Sleep(200);
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key2", "value"));
+  ASSERT_OK(db_ttl_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_TRUE(db_ttl_->Get(ReadOptions(), "key1", &value).IsNotFound());
+  ASSERT_OK(db_ttl_->Get(ReadOptions(), "key2", &value));
+  CloseTtl();
+}
+
 TEST_F(TtlTest, ColumnFamiliesTest) {
   std::unique_ptr<DB> db;
   Options options;
