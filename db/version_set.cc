@@ -29,6 +29,7 @@
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_source.h"
 #include "db/compaction/compaction.h"
+#include "db/compaction/compaction_picker_fifo.h"
 #include "db/compaction/file_pri.h"
 #include "db/dbformat.h"
 #include "db/internal_stats.h"
@@ -3796,7 +3797,8 @@ bool ShouldChangeFileTemperature(const ImmutableOptions& ioptions,
             target_temp = ages[i].temperature;
           }
         }
-        if (cur_file->temperature != target_temp) {
+        if (FIFOCompactionPicker::NeedsTemperatureChange(
+                mutable_cf_options, cur_file->temperature, target_temp)) {
           return true;
         }
       }
