@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>

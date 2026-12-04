@@ -523,6 +523,76 @@ class TransactionTestBase : public ::testing::Test {
       ASSERT_EQ(kv.second, value);
     }
   }
+
+  // db.h promises that MultiGet reads all its keys at one point in time, even
+  // without a snapshot. WritePreparedTxnDB::MultiGet, which
+  // WriteUnpreparedTxnDB inherits, reads one key at a time through
+  // DBImpl::GetImpl. This commits a new value of "b" from inside the read of
+  // "a", after that read has picked the sequence number it reads at, and
+  // checks that the read of "b" in the same MultiGet doesn't see it. It also
+  // counts the DB's snapshots during the read of "a": without a snapshot in
+  // the read options MultiGet holds one for two keys and none for one key,
+  // which is read at one point in time anyway, and it takes none of its own
+  // when the caller passes one.
+  void TestMultiGetWithoutSnapshotReadsOnePointInTime() {
+    ASSERT_OK(db->Put(WriteOptions(), "a", "v1"));
+    ASSERT_OK(db->Put(WriteOptions(), "b", "v1"));
+
+    int reads = 0;
+    std::string write_between_reads;
+    uint64_t snapshots_during_read = 0;
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::GetImpl:3", [&](void*) {
+      if (reads++ == 0) {
+        ASSERT_TRUE(db->GetIntProperty(DB::Properties::kNumSnapshots,
+                                       &snapshots_during_read));
+        if (!write_between_reads.empty()) {
+          ASSERT_OK(db->Put(WriteOptions(), "b", write_between_reads));
+        }
+      }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    write_between_reads = "v2";
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        db->MultiGet(ReadOptions(), {Slice("a"), Slice("b")}, &values);
+    ASSERT_EQ(2, reads);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("v1", values[0]);
+    ASSERT_EQ("v1", values[1]);
+    ASSERT_EQ(1, snapshots_during_read);
+
+    reads = 0;
+    write_between_reads.clear();
+    statuses = db->MultiGet(ReadOptions(), {Slice("b")}, &values);
+    ASSERT_EQ(1, reads);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ("v2", values[0]);
+    ASSERT_EQ(0, snapshots_during_read);
+
+    {
+      ManagedSnapshot snapshot(db);
+      ASSERT_OK(db->Put(WriteOptions(), "b", "v3"));
+      ReadOptions read_options;
+      read_options.snapshot = snapshot.snapshot();
+      reads = 0;
+      write_between_reads = "v4";
+      statuses = db->MultiGet(read_options, {Slice("a"), Slice("b")}, &values);
+      ASSERT_EQ(2, reads);
+      ASSERT_OK(statuses[0]);
+      ASSERT_OK(statuses[1]);
+      ASSERT_EQ("v1", values[0]);
+      ASSERT_EQ("v2", values[1]);
+      ASSERT_EQ(1, snapshots_during_read);
+    }
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    uint64_t snapshots = 0;
+    ASSERT_TRUE(db->GetIntProperty(DB::Properties::kNumSnapshots, &snapshots));
+    ASSERT_EQ(0, snapshots);
+  }
 };
 
 class TransactionTest

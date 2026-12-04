@@ -1,0 +1,1 @@
+Fixed `MultiGet()` on a WritePrepared or WriteUnprepared `TransactionDB` reading each key at the latest sequence number when its turn came, so that a write committed during the call could be seen by some of its keys and not others. Without `ReadOptions::snapshot`, it now holds a snapshot for the call when it reads two or more keys, so all of them are read at one point in time.

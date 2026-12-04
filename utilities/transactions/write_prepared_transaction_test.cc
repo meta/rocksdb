@@ -872,6 +872,11 @@ TEST_P(WritePreparedTransactionTest, CoroutineReadsDoNotExposeUncommittedData) {
 }
 #endif  // USE_COROUTINES
 
+TEST_P(WritePreparedTransactionTest,
+       MultiGetWithoutSnapshotReadsOnePointInTime) {
+  TestMultiGetWithoutSnapshotReadsOnePointInTime();
+}
+
 TEST_P(WritePreparedTransactionTest, CommitMap) {
   WritePreparedTxnDB* wp_db = dynamic_cast<WritePreparedTxnDB*>(db);
   ASSERT_NE(wp_db, nullptr);

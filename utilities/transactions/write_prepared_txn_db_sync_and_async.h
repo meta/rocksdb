@@ -212,6 +212,17 @@ DEFINE_SYNC_AND_ASYNC(void, WritePreparedTxnDB::MultiGet)
     read_options.io_activity = Env::IOActivity::kMultiGet;
   }
 
+  // Without a snapshot in the read options, GetImpl reads each key at the
+  // latest sequence number when its turn comes, so a write committed between
+  // two keys' reads would be seen by one and not the other. MultiGet promises
+  // one point in time for all its keys, so hold a snapshot for the call. A
+  // single key is read at one point in time anyway.
+  std::optional<ManagedSnapshot> snapshot;
+  if (read_options.snapshot == nullptr && num_keys > 1) {
+    snapshot.emplace(this);
+    read_options.snapshot = snapshot->snapshot();
+  }
+
   for (size_t i = 0; i < num_keys; ++i) {
     statuses[i] = CO_AWAIT(GetImpl, read_options, column_families[i], keys[i],
                            &values[i]);

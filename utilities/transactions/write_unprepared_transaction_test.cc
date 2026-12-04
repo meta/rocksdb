@@ -121,6 +121,11 @@ INSTANTIATE_TEST_CASE_P(
                        ::testing::Values(VERIFY_GET, VERIFY_NEXT, VERIFY_PREV),
                        ::testing::Bool(), ::testing::Values(0, 1000)));
 
+TEST_P(WriteUnpreparedTransactionTest,
+       MultiGetWithoutSnapshotReadsOnePointInTime) {
+  TestMultiGetWithoutSnapshotReadsOnePointInTime();
+}
+
 TEST_P(WriteUnpreparedTransactionTest, ReadYourOwnWrite) {
   // The following tests checks whether reading your own write for
   // a transaction works for write unprepared, when there are uncommitted
