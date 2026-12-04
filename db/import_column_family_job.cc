@@ -48,6 +48,21 @@ Status ImportColumnFamilyJob::Prepare(uint64_t next_file_number,
     std::vector<IngestedFileInfo> files_to_import_per_cf;
     for (size_t i = 0; i < metadata_per_cf.size(); i++) {
       auto file_metadata = *metadata_per_cf[i];
+      // A file is imported at its level, which must be a level of the column
+      // family. A file at or above num_levels would be left out of the
+      // imported Version without an error.
+      if (file_metadata.level < 0 ||
+          file_metadata.level >= cfd_->NumberLevels()) {
+        std::string msg = "File ";
+        msg.append(file_metadata.name)
+            .append(" has level ")
+            .append(std::to_string(file_metadata.level))
+            .append(", but the column family has ")
+            .append(std::to_string(cfd_->NumberLevels()))
+            .append(" levels");
+        status = Status::InvalidArgument(msg);
+        return status;
+      }
       const auto file_path = file_metadata.db_path + "/" + file_metadata.name;
       IngestedFileInfo file_to_import;
       status = GetIngestedFileInfo(file_path, next_file_number++, sv,

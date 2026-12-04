@@ -5738,6 +5738,53 @@ TEST_F(DBBasicTest, BestEffortsRecoveryWithVersionBuildingFailure) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+// Recovery replays the MANIFEST onto an empty base Version, so the recovered
+// LSM shape is only checked when the final Version is built. That failure has
+// to fail DB::Open; if it is lost, the column family opens with no files and
+// they become deletion candidates.
+TEST_F(DBBasicTest, OpenFailsWhenRecoveredVersionFailsConsistencyCheck) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "value_a"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "value_b"));
+  ASSERT_OK(Flush());
+  Close();
+
+  // The file-pair hook only fires for a level holding at least two files.
+  // During recovery that is the recovered Version, never the empty replay base,
+  // so it targets the one check that runs after the edits are applied. An
+  // injection on every check would fail replay itself and never reach that
+  // check.
+  bool armed = false;
+  bool injected = false;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack("VersionBuilder::CheckConsistency0",
+                                        [&](void*) { armed = !injected; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn", [&](void* arg) {
+        if (armed) {
+          ASSERT_NE(nullptr, arg);
+          *static_cast<Status*>(arg) = Status::Corruption("Inject corruption");
+          armed = false;
+          injected = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status s = TryReopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  ASSERT_TRUE(injected);
+
+  Reopen(options);
+  ASSERT_EQ("value_a", Get("a"));
+  ASSERT_EQ("value_b", Get("b"));
+}
+
 namespace {
 class TableFileListener : public EventListener {
  public:
