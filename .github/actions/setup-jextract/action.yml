@@ -1,0 +1,20 @@
+name: 'Setup jextract'
+description: 'Download and install jextract'
+inputs:
+  url:
+    description: 'Download URL for the jextract archive'
+    required: true
+  sha256:
+    description: 'Verify the downloaded file checksum'
+    required: true
+runs:
+  using: 'composite'
+  steps:
+    - name: Download and extract jextract
+      shell: bash
+      run: |
+        curl -fL "${{ inputs.url }}" -o jextract.tar.gz
+        echo "${{ inputs.sha256 }} jextract.tar.gz" | sha256sum -c -
+        tar zxf jextract.tar.gz
+        rm jextract.tar.gz
+        echo "$(pwd)/jextract-25/bin" >> $GITHUB_PATH
