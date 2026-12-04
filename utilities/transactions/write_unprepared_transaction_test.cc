@@ -121,6 +121,23 @@ INSTANTIATE_TEST_CASE_P(
                        ::testing::Values(VERIFY_GET, VERIFY_NEXT, VERIFY_PREV),
                        ::testing::Bool(), ::testing::Values(0, 1000)));
 
+// See TestBaseDBScanOverUncommittedDelete() in transaction_test.h.
+TEST_P(WriteUnpreparedTransactionTest,
+       RangeTombstoneInsertionOverUnpreparedDeleteFromBaseDB) {
+  TestBaseDBScanOverUncommittedDelete(/*prepare=*/false);
+}
+
+TEST_P(WriteUnpreparedTransactionTest,
+       RangeTombstoneInsertionOverPreparedDeleteFromBaseDB) {
+  TestBaseDBScanOverUncommittedDelete(/*prepare=*/true);
+}
+
+// See TestBaseDBScanSkipsPendingPrepare() in transaction_test.h.
+TEST_P(WriteUnpreparedTransactionTest,
+       RangeTombstoneInsertionSkipsPendingPrepareFromBaseDB) {
+  TestBaseDBScanSkipsPendingPrepare();
+}
+
 TEST_P(WriteUnpreparedTransactionTest, ReadYourOwnWrite) {
   // The following tests checks whether reading your own write for
   // a transaction works for write unprepared, when there are uncommitted
