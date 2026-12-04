@@ -438,6 +438,52 @@ TEST_P(LogTest, BadRecordType) {
   ASSERT_EQ("OK", MatchError("unknown record type"));
 }
 
+TEST_P(LogTest, RecyclableTypeInNonRecycledLog) {
+  if (std::get<0>(GetParam()) != 0) {
+    ROCKSDB_GTEST_BYPASS("A recycled log may contain recyclable types");
+    return;
+  }
+  Write("foo");
+  Write("bar");
+  // Fill the rest of the first block, so that "baz" starts the second one
+  Write(std::string(kBlockSize - 3 * kHeaderSize - 2 * 3, 'x'));
+  Write("baz");
+  // Type is stored in header[6]. A log that did not start with a recyclable
+  // record cannot contain one later, so the header of "bar" is corrupt and
+  // its length cannot be trusted. The reader must drop the rest of the block
+  // and continue with the next one, not read the same header again forever.
+  SetByte(kHeaderSize + 3 + 6, static_cast<char>(kRecyclableFullType));
+  ASSERT_EQ("foo", Read());
+  ASSERT_EQ("baz", Read());
+  ASSERT_EQ("EOF", Read());
+  ASSERT_EQ(kBlockSize - kHeaderSize - 3, DroppedBytes());
+  ASSERT_EQ("OK", MatchError("recyclable record type in non-recycled log"));
+}
+
+TEST_P(LogTest, RecyclableTypeInNonRecycledLogMidRecord) {
+  if (std::get<0>(GetParam()) != 0) {
+    ROCKSDB_GTEST_BYPASS("A recycled log may contain recyclable types");
+    return;
+  }
+  Write("foo");
+  // The first fragment of "bar" fills the rest of the first block, and its
+  // last fragment, with the remaining 3 bytes, starts the second block
+  const size_t first_fragment = kBlockSize - 2 * kHeaderSize - 3;
+  Write(BigString("bar", first_fragment + 3));
+  // Fill the rest of the second block, so that "baz" starts the third one
+  Write(std::string(kBlockSize - 2 * kHeaderSize - 3, 'x'));
+  Write("baz");
+  // Corrupt the type of the last fragment of "bar"
+  SetByte(kBlockSize + 6, static_cast<char>(kRecyclableLastType));
+  ASSERT_EQ("foo", Read());
+  ASSERT_EQ("baz", Read());
+  ASSERT_EQ("EOF", Read());
+  // The second block, and the first fragment that was waiting for its end
+  ASSERT_EQ(kBlockSize + first_fragment, DroppedBytes());
+  ASSERT_EQ("OK", MatchError("recyclable record type in non-recycled log"));
+  ASSERT_EQ("OK", MatchError("error in middle of record"));
+}
+
 TEST_P(LogTest, IgnorableRecordType) {
   Write("foo");
   // Type is stored in header[6]
