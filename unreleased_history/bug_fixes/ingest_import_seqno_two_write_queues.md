@@ -1,0 +1,1 @@
+Fixed `IngestExternalFile()` and `CreateColumnFamilyWithImport()` with `two_write_queues` or `unordered_write`, which could have assigned sequence numbers that an existing snapshot already covered (WritePrepared and WriteUnprepared transactions) or that a failed write had already used.

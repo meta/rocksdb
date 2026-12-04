@@ -809,8 +809,9 @@ Status ExternalSstFileIngestionJob::Run() {
     // if the don't overlap with any ranges since we have snapshots
     force_global_seqno = db_snapshots_->AnySnapshotWhileNewBlocked();
   }
-  // It is safe to use this instead of LastAllocatedSequence since we are
-  // the only active writer, and hence they are equal
+  // No allocated sequence number is above this: the caller stopped all writes
+  // and, where writes allocate sequence numbers before they complete, synced
+  // LastSequence() with LastAllocatedSequence().
   SequenceNumber last_seqno = versions_->LastSequence();
   edit_.SetColumnFamily(cfd_->GetID());
 

@@ -16,10 +16,13 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "db/snapshot_impl.h"
 #include "db/version_set.h"
+#include "file/file_util.h"
 #include "port/stack_trace.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
@@ -126,8 +129,8 @@ class WritePreparedTransactionSeqnoTest : public ::testing::Test {
 // sequence range but before it publishes that range with SetLastSequence().
 // While the prepare is paused, a WAL-only commit on the nonmem write queue
 // advances LastAllocatedSequence(). ResumeImpl() must enter both write queues
-// before SyncLastSequenceWithAllocated(); otherwise recovery can publish the
-// newer allocation first, and the paused prepare later trips the
+// before SyncLastAndPublishedSequenceWithAllocated(); otherwise recovery can
+// publish the newer allocation first, and the paused prepare later trips the
 // s >= last_sequence_ assertion in SetLastSequence().
 TEST_F(WritePreparedTransactionSeqnoTest,
        WriteUnpreparedInFlightPrepareDoesNotRaceWithRecoverySeqnoSync) {
@@ -695,8 +698,8 @@ TEST_F(WritePreparedTransactionSeqnoTest, SeqnoDiscrepancyDuringErrorRecovery) {
   Close();
 }
 
-// Test that verifies SyncLastSequenceWithAllocated is called during ResumeImpl
-// by checking sequence numbers before and after the sync point.
+// Test that verifies SyncLastAndPublishedSequenceWithAllocated is called during
+// ResumeImpl by checking sequence numbers before and after the sync point.
 TEST_F(WritePreparedTransactionSeqnoTest, ConcurrentWritesDuringErrorRecovery) {
   ASSERT_OK(Open());
 
@@ -814,6 +817,322 @@ TEST_F(WritePreparedTransactionSeqnoTest, ConcurrentWritesDuringErrorRecovery) {
 
   Close();
 }
+
+// A write on the main write queue can fail after it has allocated its sequence
+// numbers: its WAL record is written, and then SyncWAL() for
+// WriteOptions::sync fails to record a synced closed WAL in the MANIFEST. The
+// failed write skips its PreReleaseCallback, so its sequence numbers are never
+// added to prepared_txns_ and are never published. A snapshot takes the
+// sequence number LastPublishedSequence(), and SmallestUnCommittedSeq() can
+// return LastSequence() + 1, so LastSequence() must not move past those
+// sequence numbers unless LastPublishedSequence() moves too. Otherwise every
+// GetSnapshot() fails the `min_uncommitted <= snapshot->number_ + 1` assertion
+// in WritePreparedTxnDB::EnhanceSnapshot() until a later commit publishes past
+// them. The parameter selects unordered_write, in which WriteImplWALOnly()
+// sets LastSequence() for its write group; without it, the recovery fences of
+// DB::Resume() are what move LastSequence() past the failed write.
+class WritePreparedTransactionSeqnoFailedSyncTest
+    : public WritePreparedTransactionSeqnoTest,
+      public ::testing::WithParamInterface<bool> {
+ protected:
+  void CheckSnapshotMinUncommitted() {
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    const SnapshotImpl* snapshot_impl =
+        static_cast_with_check<const SnapshotImpl>(snapshot);
+    EXPECT_LE(snapshot_impl->min_uncommitted_,
+              snapshot_impl->GetSequenceNumber() + 1);
+    db_->ReleaseSnapshot(snapshot);
+  }
+
+  void CheckValue(const std::string& key, const std::string& expected) {
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), key, &value));
+    ASSERT_EQ(value, expected);
+  }
+
+  // Makes the WAL sync of a Put() with WriteOptions::sync fail after its WAL
+  // write. With paranoid_checks=false, the failure sets no background error,
+  // so the DB keeps running without DB::Resume().
+  void FailWalSyncOfSyncPut(const std::string& key, const std::string& value) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::SyncWalImpl:AfterSyncWAL", [](void* arg) {
+          auto* wal_and_status =
+              static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+          *wal_and_status->second =
+              IOStatus::IOError("Injected WAL sync error");
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    WriteOptions sync_write_options;
+    sync_write_options.sync = true;
+    const Status s = db_->Put(sync_write_options, key, value);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(s.code(), Status::Code::kIOError);
+  }
+
+  void WriteSstFile(const std::string& path, const std::string& key,
+                    const std::string& value) {
+    SstFileWriter sst_file_writer(EnvOptions(), options_);
+    ASSERT_OK(sst_file_writer.Open(path));
+    ASSERT_OK(sst_file_writer.Put(key, value));
+    ASSERT_OK(sst_file_writer.Finish());
+  }
+};
+
+TEST_P(WritePreparedTransactionSeqnoFailedSyncTest,
+       SnapshotAfterFailedSyncWrite) {
+  options_.unordered_write = GetParam();
+  options_.track_and_verify_wals_in_manifest = true;
+  // No automatic flush may sync the closed WAL before the sync write does.
+  options_.write_buffer_size = 1 << 20;
+  options_.max_write_buffer_number = 4;
+  // Recover only through the Resume() call below.
+  options_.max_bgerror_resume_count = 0;
+  ASSERT_OK(Open());
+
+  ASSERT_OK(db_->Put(WriteOptions(), "key0", "value0"));
+  // Leave a closed WAL with data, which the next SyncWAL() records in the
+  // MANIFEST.
+  ASSERT_OK(dbimpl()->TEST_SwitchMemtable());
+
+  VersionSet& versions = AssertNotNull(dbimpl()->GetVersionSet());
+  const SequenceNumber published_before_failure =
+      versions.LastPublishedSequence();
+
+  IOStatus error_to_inject = IOStatus::IOError("Injected MANIFEST write error");
+  error_to_inject.SetRetryable(true);
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void*) { fault_fs_->SetFilesystemActive(false, error_to_inject); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  WriteOptions sync_write_options;
+  sync_write_options.sync = true;
+  const Status s = db_->Put(sync_write_options, "key1", "value1");
+  ASSERT_EQ(s.code(), Status::Code::kIOError);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+
+  // The failed write allocated sequence numbers that nothing published.
+  ASSERT_GT(versions.LastAllocatedSequence(), published_before_failure);
+  ASSERT_EQ(versions.LastPublishedSequence(), published_before_failure);
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+
+  ASSERT_OK(db_->Resume());
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+  ASSERT_EQ(versions.LastPublishedSequence(), versions.LastAllocatedSequence());
+  ASSERT_EQ(versions.LastSequence(), versions.LastAllocatedSequence());
+
+  // The outcome of the failed write is indeterminate, so key1 is not checked.
+  ASSERT_OK(db_->Put(WriteOptions(), "key2", "value2"));
+  ASSERT_NO_FATAL_FAILURE(CheckValue("key0", "value0"));
+  ASSERT_NO_FATAL_FAILURE(CheckValue("key2", "value2"));
+
+  Close();
+  ASSERT_OK(Open());
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+  ASSERT_NO_FATAL_FAILURE(CheckValue("key0", "value0"));
+  ASSERT_NO_FATAL_FAILURE(CheckValue("key2", "value2"));
+  Close();
+}
+
+// File ingestion takes sequence numbers relative to LastSequence() while all
+// writes are stopped. After a failed write, LastSequence() can be behind
+// LastAllocatedSequence(). An ingestion without a global sequence number must
+// still publish the failed write's sequence numbers along with LastSequence(),
+// and one with a global sequence number must not reuse them.
+TEST_P(WritePreparedTransactionSeqnoFailedSyncTest,
+       IngestionAfterFailedSyncWrite) {
+  options_.unordered_write = GetParam();
+  options_.paranoid_checks = false;
+  ASSERT_OK(Open());
+  ASSERT_OK(db_->Put(WriteOptions(), "key0", "value0"));
+  const std::string sst_file1 =
+      test::PerThreadDBPath("write_prepared_seqno_test_ingest1.sst");
+  const std::string sst_file2 =
+      test::PerThreadDBPath("write_prepared_seqno_test_ingest2.sst");
+  ASSERT_NO_FATAL_FAILURE(WriteSstFile(sst_file1, "key3", "value3"));
+  ASSERT_NO_FATAL_FAILURE(WriteSstFile(sst_file2, "key4", "value4"));
+  VersionSet& versions = AssertNotNull(dbimpl()->GetVersionSet());
+
+  // Without a snapshot or an overlap, the file gets no global sequence number.
+  ASSERT_NO_FATAL_FAILURE(FailWalSyncOfSyncPut("key1", "value1"));
+  const SequenceNumber allocated_before_first =
+      versions.LastAllocatedSequence();
+  ASSERT_GT(allocated_before_first, versions.LastSequence());
+  ASSERT_OK(db_->IngestExternalFile({sst_file1}, IngestExternalFileOptions()));
+  ASSERT_EQ(versions.LastAllocatedSequence(), allocated_before_first);
+  ASSERT_EQ(versions.LastPublishedSequence(), allocated_before_first);
+  ASSERT_EQ(versions.LastSequence(), allocated_before_first);
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+
+  // With a live snapshot, the file gets a global sequence number.
+  ASSERT_NO_FATAL_FAILURE(FailWalSyncOfSyncPut("key2", "value2"));
+  const SequenceNumber allocated_before_second =
+      versions.LastAllocatedSequence();
+  ASSERT_GT(allocated_before_second, versions.LastSequence());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->IngestExternalFile({sst_file2}, IngestExternalFileOptions()));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_GT(versions.LastAllocatedSequence(), allocated_before_second);
+  ASSERT_EQ(versions.LastPublishedSequence(), versions.LastAllocatedSequence());
+  ASSERT_EQ(versions.LastSequence(), versions.LastAllocatedSequence());
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+  ASSERT_OK(env_->DeleteFile(sst_file1));
+  ASSERT_OK(env_->DeleteFile(sst_file2));
+
+  ASSERT_OK(db_->Put(WriteOptions(), "key5", "value5"));
+  for (int reopen = 0; reopen < 2; ++reopen) {
+    if (reopen) {
+      Close();
+      ASSERT_OK(Open());
+      ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+    }
+    ASSERT_NO_FATAL_FAILURE(CheckValue("key0", "value0"));
+    ASSERT_NO_FATAL_FAILURE(CheckValue("key3", "value3"));
+    ASSERT_NO_FATAL_FAILURE(CheckValue("key4", "value4"));
+    ASSERT_NO_FATAL_FAILURE(CheckValue("key5", "value5"));
+  }
+  Close();
+}
+
+// With two write queues, WritePrepared writes its commits on the second write
+// queue, which moves LastAllocatedSequence() and LastPublishedSequence() but
+// not LastSequence(). An ingested file must still get a sequence number above
+// every published one. After one commit, it would otherwise get the sequence
+// number of the latest snapshot, which then sees the file or not depending on
+// whether it was taken before or after the ingestion; after two commits,
+// ingestion would also lower LastAllocatedSequence().
+TEST_P(WritePreparedTransactionSeqnoFailedSyncTest, IngestionAfterCommits) {
+  options_.unordered_write = GetParam();
+  ASSERT_OK(Open());
+  VersionSet& versions = AssertNotNull(dbimpl()->GetVersionSet());
+  for (int num_commits = 1; num_commits <= 2; ++num_commits) {
+    SCOPED_TRACE("num_commits=" + std::to_string(num_commits));
+    const std::string suffix = std::to_string(num_commits);
+    std::vector<std::unique_ptr<Transaction>> txns;
+    for (int i = 0; i < num_commits; ++i) {
+      txns.emplace_back(db_->BeginTransaction(WriteOptions()));
+      const std::string name = "txn" + suffix + "_" + std::to_string(i);
+      ASSERT_OK(txns.back()->SetName(name));
+      ASSERT_OK(txns.back()->Put("key_" + name, "value"));
+      ASSERT_OK(txns.back()->Prepare());
+    }
+    for (auto& txn : txns) {
+      ASSERT_OK(txn->Commit());
+    }
+    ASSERT_GE(versions.LastAllocatedSequence(),
+              versions.LastSequence() + num_commits);
+
+    const std::string ingested_key = "ingested" + suffix;
+    const std::string sst_file =
+        test::PerThreadDBPath("write_prepared_seqno_test_ingest.sst");
+    ASSERT_NO_FATAL_FAILURE(WriteSstFile(sst_file, ingested_key, "value"));
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ASSERT_OK(db_->IngestExternalFile({sst_file}, IngestExternalFileOptions()));
+    ASSERT_OK(env_->DeleteFile(sst_file));
+
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    SequenceNumber ingested_seqno = 0;
+    for (const LiveFileMetaData& file : files) {
+      if (file.smallestkey == ingested_key) {
+        ingested_seqno = file.largest_seqno;
+      }
+    }
+    ASSERT_GT(ingested_seqno, snapshot->GetSequenceNumber());
+    ReadOptions snapshot_read_options;
+    snapshot_read_options.snapshot = snapshot;
+    std::string value;
+    ASSERT_EQ(db_->Get(snapshot_read_options, ingested_key, &value).code(),
+              Status::Code::kNotFound);
+    db_->ReleaseSnapshot(snapshot);
+    ASSERT_NO_FATAL_FAILURE(CheckValue(ingested_key, "value"));
+
+    ASSERT_EQ(versions.LastPublishedSequence(),
+              versions.LastAllocatedSequence());
+    ASSERT_EQ(versions.LastSequence(), versions.LastAllocatedSequence());
+    ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+  }
+  Close();
+}
+
+// CreateColumnFamilyWithImport() keeps the imported files' sequence numbers and
+// raises the DB's sequence numbers to the largest one if it is above
+// LastSequence(). After a failed write, LastSequence() can be behind
+// LastAllocatedSequence(); an imported sequence number in between must not
+// lower LastAllocatedSequence().
+TEST_P(WritePreparedTransactionSeqnoFailedSyncTest,
+       ImportAfterFailedSyncWrite) {
+  options_.unordered_write = GetParam();
+  options_.paranoid_checks = false;
+  ASSERT_OK(Open());
+  ASSERT_OK(db_->Put(WriteOptions(), "key0", "value0"));
+
+  ASSERT_NO_FATAL_FAILURE(FailWalSyncOfSyncPut("key1", "value1"));
+  VersionSet& versions = AssertNotNull(dbimpl()->GetVersionSet());
+  const SequenceNumber last_before_import = versions.LastSequence();
+  const SequenceNumber allocated_before_import =
+      versions.LastAllocatedSequence();
+  ASSERT_GE(allocated_before_import, last_before_import + 2);
+
+  // Export a column family whose largest sequence number lies strictly between
+  // LastSequence() and LastAllocatedSequence() of the transaction DB.
+  const std::string source_dbname =
+      test::PerThreadDBPath("write_prepared_seqno_test_export_source");
+  const std::string export_dir =
+      test::PerThreadDBPath("write_prepared_seqno_test_export");
+  Options source_options;
+  source_options.create_if_missing = true;
+  source_options.env = env_.get();
+  ASSERT_OK(DestroyDB(source_dbname, source_options));
+  if (env_->FileExists(export_dir).ok()) {
+    ASSERT_OK(DestroyDir(env_.get(), export_dir));
+  }
+  ExportImportFilesMetaData* metadata = nullptr;
+  {
+    std::unique_ptr<DB> source_db;
+    ASSERT_OK(DB::Open(source_options, source_dbname, &source_db));
+    for (SequenceNumber i = 0; i <= last_before_import; ++i) {
+      ASSERT_OK(source_db->Put(WriteOptions(), "import_key" + std::to_string(i),
+                               "value"));
+    }
+    Checkpoint* checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(source_db.get(), &checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+    ASSERT_OK(checkpoint->ExportColumnFamily(source_db->DefaultColumnFamily(),
+                                             export_dir, &metadata));
+  }
+  ASSERT_NE(metadata, nullptr);
+  std::unique_ptr<ExportImportFilesMetaData> metadata_guard(metadata);
+  ASSERT_EQ(metadata->files.size(), 1U);
+  ASSERT_EQ(metadata->files[0].largest_seqno, last_before_import + 1);
+
+  ColumnFamilyHandle* import_cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamilyWithImport(
+      ColumnFamilyOptions(options_), "imported", ImportColumnFamilyOptions(),
+      *metadata, &import_cf));
+  handles_.push_back(import_cf);
+
+  ASSERT_EQ(versions.LastAllocatedSequence(), allocated_before_import);
+  ASSERT_EQ(versions.LastPublishedSequence(), allocated_before_import);
+  ASSERT_EQ(versions.LastSequence(), allocated_before_import);
+  ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), import_cf, "import_key0", &value));
+  ASSERT_EQ(value, "value");
+
+  Close();
+  ASSERT_OK(DestroyDB(source_dbname, source_options));
+  ASSERT_OK(DestroyDir(env_.get(), export_dir));
+}
+
+INSTANTIATE_TEST_CASE_P(WritePreparedTransactionSeqnoFailedSyncTest,
+                        WritePreparedTransactionSeqnoFailedSyncTest,
+                        ::testing::Bool());
 
 }  // namespace ROCKSDB_NAMESPACE
 
