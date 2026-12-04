@@ -1629,6 +1629,12 @@ class DBImpl : public DB
     return logs_.back().number;
   }
 
+  // Acquisitions of sequence_wal_index_mutex_ so far. Tests use it to prove
+  // only the issuing of sequences and WAL indices takes it.
+  uint64_t TEST_SequenceWalIndexMutexTakes() const {
+    return sequence_wal_index_mutex_takes_.load(std::memory_order_relaxed);
+  }
+
   void TEST_DeleteObsoleteFiles();
 
   const std::unordered_set<uint64_t>& TEST_GetFilesGrabbedForPurge() const {
@@ -1639,6 +1645,19 @@ class DBImpl : public DB
 
   static Status TEST_ValidateOptions(const DBOptions& db_options) {
     return ValidateOptions(db_options);
+  }
+
+  // Exposes sequence and optional WAL-index allocation for concurrency tests.
+  IOStatus TEST_AllocateSequenceAndWALIndex(
+      size_t sequence_count, bool write_wal,
+      SequenceNumber* last_sequence_before, uint64_t* wal_index) {
+    return AllocateSequenceAndWALIndex(sequence_count, write_wal,
+                                       last_sequence_before, wal_index);
+  }
+
+  void TEST_SetNextWALIndex(uint64_t next_wal_index) {
+    SequenceWalIndexLock lock(this);
+    next_wal_index_ = next_wal_index;
   }
 #endif  // NDEBUG
 
@@ -1887,8 +1906,14 @@ class DBImpl : public DB
   // all background jobs then attempts to close when close_db_ option is true.
   bool reject_new_background_jobs_ = false;
 
-  // RecoveryContext struct stores the context about version edits along
-  // with corresponding column_family_data and column_family_options.
+  // Identifies an open-ended obsolete suffix in one WAL file.
+  struct WALIndexSupersession {
+    uint64_t wal_number;
+    uint64_t first_obsolete_wal_index;
+  };
+
+  // Stores recovery version edits and the WAL supersessions that must be
+  // persisted before the recovered database becomes writable.
   class RecoveryContext {
    public:
     RecoveryContext() = default;
@@ -1937,6 +1962,7 @@ class DBImpl : public DB
     // All existing data files (SST files and Blob files) found during DB::Open.
     std::vector<std::string> existing_data_files_;
     bool is_new_db_ = false;
+    std::vector<WALIndexSupersession> wal_index_supersessions_;
   };
 
   // Persist options to options file. Must be holding options_mutex_.
@@ -2790,6 +2816,11 @@ class DBImpl : public DB
                          bool is_retry, bool* corrupted_wal_found,
                          RecoveryContext* recovery_ctx);
 
+  Status SetNextWALIndexAfterRecovery(uint64_t wal_index);
+  IOStatus WriteWALIndexSupersessions(
+      const WriteOptions& write_options, log::Writer* new_log,
+      const std::vector<WALIndexSupersession>& supersessions);
+
   void SetupLogFilesRecovery(
       const std::vector<uint64_t>& wal_numbers,
       std::unordered_map<int, VersionEdit>* version_edits, int* job_id,
@@ -2800,15 +2831,19 @@ class DBImpl : public DB
                          int job_id, SequenceNumber* next_sequence,
                          std::unordered_map<int, VersionEdit>* version_edits,
                          bool* corrupted_wal_found,
-                         RecoveryContext* recovery_ctx);
+                         RecoveryContext* recovery_ctx,
+                         std::vector<WALIndexSupersession>* supersessions);
 
-  Status ProcessLogFile(
-      uint64_t wal_number, uint64_t min_wal_number, bool is_retry,
-      bool read_only, int job_id, SequenceNumber* next_sequence,
-      bool* stop_replay_for_corruption, bool* stop_replay_by_wal_filter,
-      uint64_t* corrupted_wal_number, bool* corrupted_wal_found,
-      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-      PredecessorWALInfo& predecessor_wal_info);
+  Status ProcessLogFile(uint64_t wal_number, uint64_t min_wal_number,
+                        bool is_retry, bool read_only, int job_id,
+                        SequenceNumber* next_sequence,
+                        bool* stop_replay_for_corruption,
+                        bool* stop_replay_by_wal_filter,
+                        uint64_t* corrupted_wal_number,
+                        bool* corrupted_wal_found,
+                        std::unordered_map<int, VersionEdit>* version_edits,
+                        bool* flushed, PredecessorWALInfo& predecessor_wal_info,
+                        std::vector<WALIndexSupersession>* supersessions);
 
   void SetupLogFileProcessing(uint64_t wal_number);
 
@@ -3133,6 +3168,41 @@ class DBImpl : public DB
                     WriteBatch* tmp_batch, WriteBatch** merged_batch,
                     size_t* write_with_wal, WriteBatch** to_be_cached_state);
 
+  // Reserves a sequence block and, when a WAL record will be written, its
+  // wal_index in one DB-wide critical section. The mutex is released before
+  // batch merging, WAL append, or any other I/O. The future durability
+  // watermark's RegisterPending operation belongs in this same section.
+  //
+  // Rule for that watermark diff: a failed append leaves its entry in
+  // pending_low[p], and the cover for the burned index must be written and
+  // synced before that entry may be popped. Popping first would advance the
+  // watermark past an uncovered hole and acknowledge writes above it. With
+  // one WAL at a time (the only layout today) no extra sync is needed --
+  // appends to one file are ordered, so the cover inherits the durability of
+  // whatever is synced after it.
+  IOStatus AllocateSequenceAndWALIndex(size_t sequence_count, bool write_wal,
+                                       SequenceNumber* last_sequence_before,
+                                       uint64_t* wal_index);
+
+  // Writes a void record covering `wal_index`, which was allocated but whose
+  // data record never reached the WAL. Every allocated index must end up
+  // either on a data record or under a cover, so that a later gap check can
+  // tell a deliberate hole from a lost record and does not truncate on it.
+  // No-op when `wal_index` is 0, meaning nothing was consumed.
+  //
+  // A failed cover leaves the index uncovered, and no write above it may then
+  // be acknowledged. See the implementation for why that holds today.
+  //
+  // Taking a single writer means the cover can only go to the one that just
+  // failed. That is the whole story with one WAL at a time, but under
+  // partitioning a poisoned writer for partition p may want to fall back to a
+  // healthy partition, so this signature needs revisiting then -- unless the
+  // durability watermark rule above makes the fallback unnecessary.
+  // `wal_mutex_held`: the caller already holds wal_write_mutex_.
+  IOStatus CoverBurnedWALIndex(const WriteOptions& write_options,
+                               log::Writer* log_writer, uint64_t wal_index,
+                               bool wal_mutex_held);
+
   // `sequence` is the sequence number of `merged_batch` and `seq_inc` is how
   // many sequence numbers WAL recovery advances by when replaying it.
   IOStatus WriteToWAL(const WriteBatch& merged_batch,
@@ -3140,7 +3210,8 @@ class DBImpl : public DB
                       log::Writer* log_writer, uint64_t* wal_used,
                       uint64_t* log_size,
                       WalFileNumberSize& wal_file_number_size,
-                      SequenceNumber sequence, size_t seq_inc);
+                      SequenceNumber sequence, size_t seq_inc,
+                      uint64_t wal_index);
 
   // With recycle_log_file_num > 0, point-in-time recovery treats a record left
   // over from a previous incarnation of a recycled WAL as possible corruption,
@@ -3149,16 +3220,26 @@ class DBImpl : public DB
   // record (e.g. disableWAL writes or external file ingestion) would break
   // that check. So before the first WriteBatch of a WAL whose `sequence` skips
   // ahead of `next_seq_after_last_wal_record_`, this writes an empty WriteBatch
-  // with the expected sequence number. Not done with seq_per_batch_.
+  // with the expected sequence number. Not done with seq_per_batch_, nor with
+  // WAL indexing: a filler would need a wal_index below the batch's, so indexed
+  // WALs keep rejecting disableWAL with recycling (see WriteImpl()).
   // REQUIRES: same synchronization as WriteToWAL()
   IOStatus MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
                                      log::Writer* log_writer,
                                      SequenceNumber sequence);
 
+  // Whether WAL writes keep next_seq_after_last_wal_record_ for gap fillers:
+  // with recycling, without seq_per_batch_ and without WAL indexing.
+  bool TracksWalSeqnoGaps() const {
+    return immutable_db_options_.recycle_log_file_num > 0 && !seq_per_batch_ &&
+           !log::WALIndexEnabled(immutable_db_options_.partition_wal_usage);
+  }
+
   IOStatus WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                            log::Writer* log_writer, uint64_t* wal_used,
                            bool need_wal_sync, bool need_wal_dir_sync,
                            SequenceNumber sequence, size_t seq_inc,
+                           uint64_t wal_index,
                            WalFileNumberSize& wal_file_number_size);
 
   IOStatus ConcurrentWriteGroupToWAL(const WriteThread::WriteGroup& write_group,
@@ -3875,6 +3956,20 @@ class DBImpl : public DB
   // mutex_, the order should be first mutex_ and then wal_write_mutex_.
   InstrumentedMutex wal_write_mutex_;
 
+  // Serializes sequence-block and WAL-index allocation across all WAL
+  // partitions: held only to issue a sequence block with its WAL index,
+  // register the block in both trackers (so no frontier scan can miss it),
+  // and read or seed next_wal_index_. It is never held across batch
+  // merging or I/O, and nothing is taken under it but a tracker
+  // partition's mutex. On its own cache line with next_wal_index_, the
+  // state it guards.
+  ALIGN_AS(CACHE_LINE_SIZE) InstrumentedMutex sequence_wal_index_mutex_;
+  uint64_t next_wal_index_ = log::kWALIndexStartNumber;
+#ifndef NDEBUG
+  // Every acquisition of sequence_wal_index_mutex_ (SequenceWalIndexLock).
+  std::atomic<uint64_t> sequence_wal_index_mutex_takes_{0};
+#endif  // NDEBUG
+
   // If zero, manual compactions are allowed to proceed. If non-zero, manual
   // compactions may still be running, but will quickly fail with
   // `Status::Incomplete`. The value indicates how many threads have paused
@@ -3942,7 +4037,7 @@ class DBImpl : public DB
   // last WriteBatch successfully written to a WAL by this DB instance, or 0 if
   // unknown, such as before the first WAL write or after a failed one.
   // Accessed only by WriteToWAL() and its callees (see the synchronization
-  // comment there).
+  // comment there), and only while TracksWalSeqnoGaps().
   SequenceNumber next_seq_after_last_wal_record_ = 0;
 
   // Protected by wal_write_mutex_.
@@ -4047,6 +4142,24 @@ class DBImpl : public DB
   //  - it follows that the items with getting_synced=true can be safely read
   //  from the same thread that has set getting_synced=true
   std::deque<LogWriterNumber> logs_;
+
+  // Takes sequence_wal_index_mutex_, counting the acquisition in debug
+  // builds (TEST_SequenceWalIndexMutexTakes).
+  class SequenceWalIndexLock {
+   public:
+    explicit SequenceWalIndexLock(DBImpl* db)
+        : lock_(&db->sequence_wal_index_mutex_) {
+#ifndef NDEBUG
+      db->sequence_wal_index_mutex_takes_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+#endif  // NDEBUG
+    }
+    SequenceWalIndexLock(const SequenceWalIndexLock&) = delete;
+    SequenceWalIndexLock& operator=(const SequenceWalIndexLock&) = delete;
+
+   private:
+    InstrumentedMutexLock lock_;
+  };
 
   // Signaled when getting_synced becomes false for some of the logs_.
   InstrumentedCondVar wal_sync_cv_;
