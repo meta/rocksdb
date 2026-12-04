@@ -530,6 +530,8 @@ architectures.
     tried to build elaborate release notes with implementation details and
     elsewhere-documented nuance. That wastes time. Fight the bias that
     "my change" is important so must be worthy of release note mention.
+* Avoid past participle for actual past behaviors: "Version X could lose data"
+    is better than "Version X could have lost data"
 * If more than single markdown line, consider how their formatting will be
     integrated into HISTORY.md.
 
