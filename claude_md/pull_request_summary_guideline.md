@@ -223,11 +223,18 @@ Make the test plan evidence, in proportion to risk.
 
 ## Formatting for both GitHub and Phabricator
 
-The same text renders differently in the two tools. Surround tables with
-blank lines, and check them after GitHub converts the commit message into a
-pull request description. A paragraph indented to continue a list item after
-its nested list renders as part of that item on GitHub but not on
-Phabricator, so avoid relying on it.
+Tables particularly have different rules and rendering in the two tools.
+* Surround tables with blank lines, and check them after GitHub converts
+the commit message into a pull request description.
+* Do not indent tables, even as part of list items, as this completely breaks
+  phabricator rendering.
+* Each row cannot be interrupted by line breaks.
+* The delineator line of `|---|` must be included under the first row for
+  rendering on GitHub. As a result, the first row must be treated as a header
+  row.
+
+Avoid a paragraph indented to continue a list item after a nested list.
+This does not render as expected on Phabricator, so avoid it.
 
 Both tools render a collapsible section, which suits long supporting material
 such as in-depth explanations, thorough benchmark reports, detailed
