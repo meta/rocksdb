@@ -6172,6 +6172,7 @@ SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
   if (result == ShardedSnapshotList::NewResult::kRetryWithDBMutex) {
     assert(lock_mode == SnapshotLockMode::kTryWithoutDBMutex);
     mutex_.Lock();
+    WaitForIngestionCommitsBeforeSnapshot();
     result = try_new(/*db_mutex_held=*/true);
     mutex_.Unlock();
   }
@@ -6180,6 +6181,15 @@ SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
     return nullptr;
   }
   return s;
+}
+
+void DBImpl::WaitForIngestionCommitsBeforeSnapshot() {
+  mutex_.AssertHeld();
+  while (num_ingestion_commits_blocking_snapshots_ > 0 &&
+         !VersionSet::InManifestCommit()) {
+    TEST_SYNC_POINT("DBImpl::WaitForIngestionCommitsBeforeSnapshot:Wait");
+    bg_cv_.Wait();
+  }
 }
 
 std::pair<Status, std::shared_ptr<const SnapshotImpl>>
@@ -6195,6 +6205,7 @@ DBImpl::CreateTimestampedSnapshotImpl(SequenceNumber snapshot_seq, uint64_t ts,
 
   if (lock) {
     mutex_.Lock();
+    WaitForIngestionCommitsBeforeSnapshot();
   } else {
     mutex_.AssertHeld();
   }
@@ -8809,11 +8820,30 @@ Status DBImpl::CommitFileIngestionHandles(
     // snapshot exists, and the last sequence number is published before the
     // new SuperVersion is installed. Snapshot creation does not normally take
     // mutex_, so make it fall back to mutex_ until the SuperVersion is
-    // installed. A snapshot can still be created while LogAndApply releases
-    // mutex_, matching the old serialization.
+    // installed. LogAndApply releases mutex_, so a creator that gets mutex_
+    // then also waits for num_ingestion_commits_blocking_snapshots_ to drop
+    // to 0, if this commit counts there. See
+    // WaitForIngestionCommitsBeforeSnapshot().
     const bool snapshots_blocked = status.ok();
+    // Only a job with snapshot_consistency = true and ingest_behind = false
+    // lets Run() react to the snapshots that exist. The other jobs ignore
+    // snapshots, so a snapshot created while they commit behaves like one
+    // created before Run().
+    bool blocks_snapshot_creators = false;
+    for (auto* job : ingestion_jobs) {
+      const IngestExternalFileOptions& opts = job->GetIngestionOptions();
+      if (opts.snapshot_consistency && !opts.ingest_behind) {
+        blocks_snapshot_creators = true;
+        break;
+      }
+    }
+    const bool counted_for_snapshot_wait =
+        snapshots_blocked && blocks_snapshot_creators;
     if (snapshots_blocked) {
       snapshots_.BlockNew();
+    }
+    if (counted_for_snapshot_wait) {
+      ++num_ingestion_commits_blocking_snapshots_;
     }
     // Run ingestion jobs.
     if (status.ok()) {
@@ -8898,9 +8928,12 @@ Status DBImpl::CommitFileIngestionHandles(
       }
       assert(snapshots_blocked);
       TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeLogAndApply");
-      // LogAndApply releases mutex_ while writing the MANIFEST. GetSnapshot()
-      // can acquire it then even though snapshot creation remains blocked from
-      // the lock-free path.
+      // LogAndApply releases mutex_ while it waits in the MANIFEST queue and
+      // while it writes the MANIFEST. GetSnapshot() and
+      // CreateTimestampedSnapshot() can acquire it then. If this commit is
+      // counted in num_ingestion_commits_blocking_snapshots_, they wait until
+      // the SuperVersion is installed, unless they run on a thread that runs
+      // a LogAndApply() call.
       status = versions_->LogAndApply(
           cfds_to_commit, read_options, write_options, edit_lists, &mutex_,
           directories_.GetDbDir(), false /* new_descriptor_log */,
@@ -8964,6 +8997,10 @@ Status DBImpl::CommitFileIngestionHandles(
     }
     if (snapshots_blocked) {
       snapshots_.UnblockNew();
+    }
+    if (counted_for_snapshot_wait &&
+        --num_ingestion_commits_blocking_snapshots_ == 0) {
+      bg_cv_.SignalAll();
     }
     if (!status.ok() && versions_->io_status().IsIOError()) {
       // Error while writing to MANIFEST.

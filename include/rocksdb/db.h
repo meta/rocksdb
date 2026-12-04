@@ -1627,6 +1627,24 @@ class DB {
   //
   // nullptr will be returned if the DB fails to take a snapshot or does
   // not support snapshot (eg: inplace_update_support enabled).
+  //
+  // This call can wait while an external file ingestion commits, so that the
+  // new snapshot does not see the ingested files appear later. It waits only
+  // for an ingestion where at least one column family uses
+  // IngestExternalFileOptions::snapshot_consistency = true (the default)
+  // without ingest_behind. With the other options, the ingestion ignores
+  // snapshots, so a new snapshot behaves like one created before the
+  // ingestion started.
+  // Do not hold a lock while calling this if an EventListener, FileSystem,
+  // Env, Logger or Cache callback may need that lock. The same rule applies to
+  // DB writes such as Put(), to Flush() with wait, and to IngestExternalFile().
+  //
+  // A thread that does work for a MANIFEST commit of any DB in the process
+  // does not wait, because the ingestion commit may wait for that thread.
+  // Such threads include a thread that writes the MANIFEST or waits to write
+  // it, and a thread that opens table readers for the commit. A callback that
+  // runs on such a thread gets a snapshot that is not protected: it can see
+  // the files of an ingestion that is committing appear later.
   virtual const Snapshot* GetSnapshot() = 0;
 
   // Release a previously acquired snapshot.  The caller must not
