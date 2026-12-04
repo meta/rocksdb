@@ -1358,9 +1358,6 @@ ts_params = {
     # TrieIndexFactory requires plain BytewiseComparator, but timestamps use
     # BytewiseComparator.u64ts.
     "use_trie_index": 0,
-    # when test_best_efforts_recovery == true, disable_wal becomes 0.
-    # TODO: Re-enable this once we fix WAL + Remote Compaction in Stress Test
-    "remote_compaction_worker_threads": 0,
 }
 
 tiered_params = {

@@ -597,6 +597,7 @@ static CompactionServiceOptionsOverride CreateOverrideOptions(
   CompactionServiceOptionsOverride override_options{
       .env = options.env,
       .file_checksum_gen_factory = options.file_checksum_gen_factory,
+      .comparator = options.comparator,
       .merge_operator = options.merge_operator,
       .compaction_filter = options.compaction_filter,
       .compaction_filter_factory = options.compaction_filter_factory,

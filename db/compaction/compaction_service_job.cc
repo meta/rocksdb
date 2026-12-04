@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "db/blob/blob_log_format.h"
+#include "db/builder.h"
 #include "db/compaction/compaction_job.h"
 #include "db/compaction/compaction_state.h"
 #include "file/file_util.h"
@@ -1017,6 +1018,9 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     meta.temperature = file.file_temperature;
     meta.tail_size =
         FileMetaData::CalculateTailSize(file_size, file.table_properties);
+    meta.user_defined_timestamps_persisted = static_cast<bool>(
+        file.table_properties.user_defined_timestamps_persisted);
+    ExtractTimestampFromTableProperties(file.table_properties, &meta);
     auto cfd = compaction->column_family_data();
     CompactionOutputs* compaction_outputs =
         sub_compact->Outputs(file.is_proximal_level_output);
