@@ -5154,6 +5154,11 @@ const char* VersionStorageInfo::LevelSummary(
       snprintf(scratch->buffer + len, sizeof(scratch->buffer) - len,
                "] max score %.2f, estimated pending compaction bytes %" PRIu64,
                compaction_score_[0], estimated_compaction_needed_bytes_);
+  // The snprintf above can be truncated while still returning the full
+  // would-be length, which may push len past the end of the buffer. Clamp it so
+  // the append below never computes a negative size that wraps to a huge
+  // size_t and writes out of bounds.
+  len = std::min(len, static_cast<int>(sizeof(scratch->buffer)));
 
   if (!files_marked_for_compaction_.empty()) {
     snprintf(scratch->buffer + len, sizeof(scratch->buffer) - len,
