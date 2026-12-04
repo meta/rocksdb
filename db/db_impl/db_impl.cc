@@ -1024,7 +1024,8 @@ void DBImpl::UnregisterBlobDirectWriteColumnFamily() {
   assert(false);
 }
 
-Status DBImpl::MaybeWriteWalMarkersToManifestOnClose() {
+Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
+    uint64_t precreated_wal_number) {
   mutex_.AssertHeld();
   if (!mutable_db_options_.optimize_manifest_for_recovery ||
       !opened_successfully_ || read_only_ || versions_ == nullptr ||
@@ -1035,7 +1036,19 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose() {
   TEST_SYNC_POINT("DBImpl::CloseHelper:WriteWalMarkersOnCloseEntered");
   const ReadOptions read_options(Env::IOActivity::kUnknown);
   const WriteOptions write_options(Env::IOActivity::kUnknown);
-  uint64_t max_wal_number = logs_.back().number;
+  // At the next open, recovery takes the largest WAL file number it finds on
+  // disk and sets each CF's LogNumber to that number plus 1. The unused
+  // precreated WAL file is on disk but not in logs_, so count it here too.
+  // Otherwise the marker is too small and the next open writes a MANIFEST
+  // edit. The precreated file has no records, so moving past it loses no data.
+  // The precreated WAL number is taken after the newest live WAL got its
+  // number. A memtable switch waits for a scheduled precreation and takes its
+  // WAL, and takes a new number only when precreation was not scheduled or
+  // failed. So the precreated WAL has a larger number than every WAL in logs_.
+  assert(precreated_wal_number == 0 ||
+         precreated_wal_number > logs_.back().number);
+  uint64_t max_wal_number =
+      std::max(logs_.back().number, precreated_wal_number);
   TEST_SYNC_POINT_CALLBACK("DBImpl::CloseHelper:CapturedMaxWal",
                            &max_wal_number);
   const uint64_t new_log_num = max_wal_number + 1;
@@ -1094,6 +1107,40 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose() {
       global_edit.DeleteWalsBefore(new_log_num);
       persist_global_edit = true;
     }
+  }
+
+  // When no other edit is written (for example, every CF has unflushed data),
+  // the MANIFEST keeps the NextFileNumber of its last write. Files created
+  // after that write, such as the WAL that this DB opened, have larger
+  // numbers. At the next open, MaybeUpdateNextFileNumber() finds them in the
+  // DB paths and writes a NextFileNumber edit, even on a clean reopen. Write
+  // that edit here instead, so the next open has nothing to update.
+  // LogAndApply() stamps the final counter on the edit. The edit usually costs
+  // one small record and a MANIFEST sync. If the MANIFEST has reached its size
+  // limit, this write starts a new MANIFEST, as any write would.
+  //
+  // The edit is skipped in these cases. The options of this DB stand in for
+  // the options of the next open.
+  // - No MANIFEST file is open for appending. LogAndApply() would then write a
+  //   whole new MANIFEST, so the next open does that work.
+  // - avoid_flush_during_recovery is off. The next open flushes the unflushed
+  //   data and writes the MANIFEST anyway.
+  // - Best-efforts recovery is on. It always writes the NextFileNumber edit at
+  //   open.
+  // - Neither the newest live WAL nor the unused precreated WAL has a number
+  //   above the NextFileNumber in the MANIFEST, so this edit would not save an
+  //   open-time edit. Other files, such as a WAL that a failed creation left
+  //   on disk, are not counted.
+  // - The WALs are in a wal_dir that the next open does not list.
+  if (!persist_global_edit && cfds.empty() &&
+      immutable_db_options_.avoid_flush_during_recovery &&
+      !immutable_db_options_.UsesBestEffortsRecoveryPath() &&
+      max_wal_number > versions_->committed_next_file_number() &&
+      versions_->has_manifest_writer() &&
+      CollectAllDBPaths().count(
+          NormalizePath(immutable_db_options_.GetWalDir())) > 0) {
+    global_edit.SetNextFile(versions_->current_next_file_number());
+    persist_global_edit = true;
   }
 
   if (persist_global_edit) {
@@ -1220,6 +1267,10 @@ Status DBImpl::CloseHelper() {
   // tolerates it and marks its file number used if observed.
   UnpublishedWAL unused_async_wal = std::move(async_wal_precreate_wal_);
   async_wal_precreate_state_ = AsyncWALPrecreateState::kNotScheduled;
+  // A writer exists only when the precreated file was created. Remember its
+  // number for the close-time WAL markers below.
+  const uint64_t precreated_wal_number =
+      unused_async_wal.writer ? unused_async_wal.log_number : 0;
   if (unused_async_wal.writer) {
     mutex_.Unlock();
     unused_async_wal.Reset();
@@ -1302,7 +1353,8 @@ Status DBImpl::CloseHelper() {
   // recovery work on the next open. This matters most when some CFs have no
   // unflushed writes and/or the newest WAL is empty, since recovery would
   // otherwise append marker-only MANIFEST edits on reopen.
-  Status manifest_s = MaybeWriteWalMarkersToManifestOnClose();
+  Status manifest_s =
+      MaybeWriteWalMarkersToManifestOnClose(precreated_wal_number);
   if (!manifest_s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
                    "optimize_manifest_for_recovery close-time write failed: %s",

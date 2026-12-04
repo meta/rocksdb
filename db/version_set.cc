@@ -5987,6 +5987,7 @@ void VersionSet::Reset() {
   }
   db_id_.clear();
   next_file_number_.store(2);
+  committed_next_file_number_ = 0;
   min_log_number_to_keep_.store(0);
   manifest_file_number_ = 0;
   options_file_number_ = 0;
@@ -6724,6 +6725,10 @@ Status VersionSet::ProcessManifestWrites(
         if (edit->HasCommittedOptionsFileNumber()) {
           ApplyCommittedOptionsFileNumber(
               edit->GetCommittedOptionsFileNumber());
+        }
+        if (edit->HasNextFile()) {
+          committed_next_file_number_ =
+              std::max(committed_next_file_number_, edit->GetNextFile());
         }
       }
       assert(max_last_sequence >= descriptor_last_sequence_);
