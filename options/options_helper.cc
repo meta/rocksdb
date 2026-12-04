@@ -366,6 +366,7 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
   cf_opts->level0_stop_writes_trigger = moptions.level0_stop_writes_trigger;
   cf_opts->max_compaction_bytes = moptions.max_compaction_bytes;
   cf_opts->target_file_size_base = moptions.target_file_size_base;
+  cf_opts->last_level_target_file_size = moptions.last_level_target_file_size;
   cf_opts->target_file_size_multiplier = moptions.target_file_size_multiplier;
   cf_opts->target_file_size_is_upper_bound =
       moptions.target_file_size_is_upper_bound;

@@ -100,6 +100,7 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
       {"level0_stop_writes_trigger", "10"},
       {"target_file_size_base", "12"},
       {"target_file_size_multiplier", "13"},
+      {"last_level_target_file_size", "256"},
       {"max_bytes_for_level_base", "14"},
       {"level_compaction_dynamic_level_bytes", "true"},
       {"max_bytes_for_level_multiplier", "15.0"},
@@ -252,6 +253,7 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
   ASSERT_EQ(new_cf_opt.level0_stop_writes_trigger, 10);
   ASSERT_EQ(new_cf_opt.target_file_size_base, static_cast<uint64_t>(12));
   ASSERT_EQ(new_cf_opt.target_file_size_multiplier, 13);
+  ASSERT_EQ(new_cf_opt.last_level_target_file_size, static_cast<uint64_t>(256));
   ASSERT_EQ(new_cf_opt.max_bytes_for_level_base, 14U);
   ASSERT_EQ(new_cf_opt.level_compaction_dynamic_level_bytes, true);
   ASSERT_EQ(new_cf_opt.max_bytes_for_level_multiplier, 15.0);
@@ -2720,6 +2722,7 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
       {"level0_stop_writes_trigger", "10"},
       {"target_file_size_base", "12"},
       {"target_file_size_multiplier", "13"},
+      {"last_level_target_file_size", "256"},
       {"max_bytes_for_level_base", "14"},
       {"level_compaction_dynamic_level_bytes", "true"},
       {"level_compaction_dynamic_file_size", "true"},
@@ -2873,6 +2876,7 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
   ASSERT_EQ(new_cf_opt.level0_stop_writes_trigger, 10);
   ASSERT_EQ(new_cf_opt.target_file_size_base, static_cast<uint64_t>(12));
   ASSERT_EQ(new_cf_opt.target_file_size_multiplier, 13);
+  ASSERT_EQ(new_cf_opt.last_level_target_file_size, static_cast<uint64_t>(256));
   ASSERT_EQ(new_cf_opt.max_bytes_for_level_base, 14U);
   ASSERT_EQ(new_cf_opt.level_compaction_dynamic_level_bytes, true);
   ASSERT_EQ(new_cf_opt.max_bytes_for_level_multiplier, 15.0);
@@ -5599,6 +5603,126 @@ TEST_F(ConfigOptionsTest, ConfiguringOptionsDoesNotRevertRateLimiterBandwidth) {
 
   ASSERT_OK(GetOptionsFromString(base_options, "", &copy_options));
   ASSERT_EQ(2 << 20, base_options.rate_limiter->GetBytesPerSecond());
+}
+
+TEST_F(OptionsTest, LastLevelTargetFileSizeDerivation) {
+  const uint64_t kMB = 1024 * 1024;
+  constexpr int kNumLevels = 7;
+
+  // Table-driven check of top-down derivation from Lmax = num_levels - 1.
+  struct Case {
+    uint64_t base;
+    int mult;
+    uint64_t last_level;
+    std::vector<uint64_t> expected;
+  };
+  const Case cases[] = {
+      // Standard 32MB floor, 2x multiplier, 256MB Lmax -> L6=256, L5=128,
+      // L4=64, L3..L0=32.
+      {32 * kMB,
+       2,
+       256 * kMB,
+       {32 * kMB, 32 * kMB, 32 * kMB, 32 * kMB, 64 * kMB, 128 * kMB,
+        256 * kMB}},
+      // 3x multiplier -> integer division floored at 32MB.
+      {32 * kMB,
+       3,
+       256 * kMB,
+       {32 * kMB, 32 * kMB, 32 * kMB, 32 * kMB, 32 * kMB, (256 * kMB) / 3,
+        256 * kMB}},
+      // Multiplier <= 1 -> uniform last_level_target_file_size across levels
+      // (also exercises the non-positive multiplier guard in the loop).
+      {32 * kMB,
+       1,
+       256 * kMB,
+       {256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB,
+        256 * kMB}},
+      {32 * kMB,
+       0,
+       256 * kMB,
+       {256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB,
+        256 * kMB}},
+      {32 * kMB,
+       -2,
+       256 * kMB,
+       {256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB, 256 * kMB,
+        256 * kMB}},
+      // last_level < base -> floor clamped to last_level (never exceeds Lmax).
+      {128 * kMB,
+       2,
+       64 * kMB,
+       {64 * kMB, 64 * kMB, 64 * kMB, 64 * kMB, 64 * kMB, 64 * kMB, 64 * kMB}},
+  };
+
+  for (const Case& c : cases) {
+    Options opts;
+    opts.num_levels = kNumLevels;
+    opts.compaction_style = kCompactionStyleLevel;
+    opts.target_file_size_base = c.base;
+    opts.target_file_size_multiplier = c.mult;
+    opts.last_level_target_file_size = c.last_level;
+    MutableCFOptions mcf(opts);
+
+    // Must remain invariant across dynamic base_level shifts (e.g. 1..6) and
+    // whether level_compaction_dynamic_level_bytes is true or false.
+    for (bool dynamic : {false, true}) {
+      for (int base_level = 1; base_level < kNumLevels; ++base_level) {
+        for (int lvl = 0; lvl < kNumLevels; ++lvl) {
+          ASSERT_EQ(MaxFileSizeForLevel(mcf, lvl, kCompactionStyleLevel,
+                                        base_level, dynamic),
+                    c.expected[lvl]);
+        }
+      }
+    }
+  }
+
+  // Disabled (last_level_target_file_size == 0) preserves legacy behavior.
+  Options legacy;
+  legacy.num_levels = kNumLevels;
+  legacy.target_file_size_base = 32 * kMB;
+  legacy.target_file_size_multiplier = 2;
+  legacy.last_level_target_file_size = 0;
+  MutableCFOptions mcf_legacy(legacy);
+  // With dynamic_level_bytes and base_level=3, L6 uses index (6-3)=3 -> 128MB.
+  ASSERT_EQ(MaxFileSizeForLevel(mcf_legacy, 6, kCompactionStyleLevel,
+                                /*base_level=*/3,
+                                /*level_compaction_dynamic_level_bytes=*/true),
+            128 * kMB);
+  // With base_level=2, L6 shifts to index (6-2)=4 -> 256MB.
+  ASSERT_EQ(MaxFileSizeForLevel(mcf_legacy, 6, kCompactionStyleLevel,
+                                /*base_level=*/2,
+                                /*level_compaction_dynamic_level_bytes=*/true),
+            256 * kMB);
+
+  // Non-leveled compaction ignores last_level_target_file_size.
+  Options univ;
+  univ.num_levels = kNumLevels;
+  univ.compaction_style = kCompactionStyleUniversal;
+  univ.target_file_size_base = 32 * kMB;
+  univ.target_file_size_multiplier = 2;
+  univ.last_level_target_file_size = 256 * kMB;
+  MutableCFOptions mcf_univ(univ);
+  ASSERT_EQ(MaxFileSizeForLevel(mcf_univ, 0, kCompactionStyleUniversal,
+                                /*base_level=*/1,
+                                /*level_compaction_dynamic_level_bytes=*/false),
+            ULLONG_MAX);
+  ASSERT_EQ(MaxFileSizeForLevel(mcf_univ, 1, kCompactionStyleUniversal,
+                                /*base_level=*/1,
+                                /*level_compaction_dynamic_level_bytes=*/false),
+            32 * kMB);
+
+  // Single-level DB edge case.
+  Options single;
+  single.num_levels = 1;
+  single.compaction_style = kCompactionStyleLevel;
+  single.target_file_size_base = 32 * kMB;
+  single.target_file_size_multiplier = 2;
+  single.last_level_target_file_size = 256 * kMB;
+  MutableCFOptions mcf_single(single);
+  ASSERT_EQ(MaxFileSizeForLevel(mcf_single, 0, kCompactionStyleLevel,
+                                /*base_level=*/0,
+                                /*level_compaction_dynamic_level_bytes=*/false),
+            256 * kMB);
 }
 
 INSTANTIATE_TEST_CASE_P(OptionsSanityCheckTest, OptionsSanityCheckTest,

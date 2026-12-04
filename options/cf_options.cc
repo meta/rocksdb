@@ -497,6 +497,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct MutableCFOptions, target_file_size_multiplier),
           OptionType::kInt, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"last_level_target_file_size",
+         {offsetof(struct MutableCFOptions, last_level_target_file_size),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"target_file_size_is_upper_bound",
          {offsetof(struct MutableCFOptions, target_file_size_is_upper_bound),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -1197,14 +1201,17 @@ uint64_t MultiplyCheckOverflow(uint64_t op1, double op2) {
   return op1;
 }
 
-// when level_compaction_dynamic_level_bytes is true and leveled compaction
-// is used, the base level is not always L1, so precomupted max_file_size can
-// no longer be used. Recompute file_size_for_level from base level.
+// When level_compaction_dynamic_level_bytes is true and leveled compaction
+// is used (without last_level_target_file_size), the base level is not always
+// L1, so index into precomputed max_file_size relative to base_level.
+// When last_level_target_file_size > 0, max_file_size is anchored top-down
+// from num_levels - 1 and is used directly regardless of base_level.
 uint64_t MaxFileSizeForLevel(const MutableCFOptions& cf_options, int level,
                              CompactionStyle compaction_style, int base_level,
                              bool level_compaction_dynamic_level_bytes) {
   if (!level_compaction_dynamic_level_bytes || level < base_level ||
-      compaction_style != kCompactionStyleLevel) {
+      compaction_style != kCompactionStyleLevel ||
+      cf_options.last_level_target_file_size > 0) {
     assert(level >= 0);
     assert(level < (int)cf_options.max_file_size.size());
     return cf_options.max_file_size[level];
@@ -1230,6 +1237,18 @@ size_t MaxFileSizeForL0MetaPin(const MutableCFOptions& cf_options) {
 void MutableCFOptions::RefreshDerivedOptions(int num_levels,
                                              CompactionStyle compaction_style) {
   max_file_size.resize(num_levels);
+  if (last_level_target_file_size > 0 &&
+      compaction_style == kCompactionStyleLevel && num_levels > 0) {
+    const uint64_t floor_size =
+        std::min(target_file_size_base, last_level_target_file_size);
+    const uint64_t mult =
+        lossless_cast<uint64_t>(std::max(1, target_file_size_multiplier));
+    max_file_size[num_levels - 1] = last_level_target_file_size;
+    for (int i = num_levels - 2; i >= 0; --i) {
+      max_file_size[i] = std::max(floor_size, max_file_size[i + 1] / mult);
+    }
+    return;
+  }
   for (int i = 0; i < num_levels; ++i) {
     if (i == 0 && compaction_style == kCompactionStyleUniversal) {
       max_file_size[i] = ULLONG_MAX;
@@ -1289,6 +1308,8 @@ void MutableCFOptions::Dump(Logger* log) const {
                  target_file_size_base);
   ROCKS_LOG_INFO(log, "              target_file_size_multiplier: %d",
                  target_file_size_multiplier);
+  ROCKS_LOG_INFO(log, "              last_level_target_file_size: %" PRIu64,
+                 last_level_target_file_size);
   ROCKS_LOG_INFO(log, "         target_file_size_is_upper_bound: %d",
                  target_file_size_is_upper_bound);
   ROCKS_LOG_INFO(log, "                 max_bytes_for_level_base: %" PRIu64,

@@ -562,14 +562,53 @@ struct AdvancedColumnFamilyOptions {
   // target_file_size_multiplier is 10, then each file on level-1 will
   // be 2MB, and each file on level 2 will be 20MB,
   // and each file on level-3 will be 200MB.
+  // When last_level_target_file_size > 0 in leveled compaction, this option
+  // acts as the lower bound for top-down per-level sizing, capped at
+  // last_level_target_file_size.
   //
   // Default: 64MB.
   //
   // Dynamically changeable through SetOptions() API
   uint64_t target_file_size_base = 64 * 1048576;
 
+  // Optional target SST file size for the last level (num_levels - 1) in
+  // leveled compaction. Designed for level_compaction_dynamic_level_bytes=true;
+  // ignored when compaction_style != kCompactionStyleLevel.
+  //
+  // When > 0, per-level target file sizes are anchored top-down from the last
+  // level instead of bottom-up from base_level:
+  //   size(num_levels - 1) = last_level_target_file_size
+  //   size(L) = max(floor, size(L + 1) / max(1, target_file_size_multiplier))
+  // where floor = min(target_file_size_base, last_level_target_file_size).
+  //
+  // For example, with num_levels=7, target_file_size_base=32MB,
+  // target_file_size_multiplier=2, and last_level_target_file_size=256MB:
+  //   L6 = 256MB, L5 = 128MB, L4 = 64MB, L3..L0 = 32MB,
+  // regardless of how base_level shifts under
+  // level_compaction_dynamic_level_bytes as the DB grows.
+  //
+  // Notes:
+  // - With target_file_size_multiplier <= 1 (including the default of 1), every
+  //   level receives last_level_target_file_size (replacing
+  //   target_file_size_base). Similarly, if last_level_target_file_size <
+  //   target_file_size_base, every level shrinks to
+  //   last_level_target_file_size.
+  // - When level_compaction_dynamic_level_bytes=false, sizes are still anchored
+  //   at num_levels - 1, so shallower non-empty levels receive smaller targets
+  //   down to floor.
+  // - Like target_file_size_base, these are target sizes; non-last-level
+  //   compaction outputs may still expand up to 2x their target size.
+  //
+  // Default: 0 (disabled; per-level sizes use target_file_size_base and
+  // target_file_size_multiplier).
+  //
+  // Dynamically changeable through SetOptions() API
+  uint64_t last_level_target_file_size = 0;
+
   // By default target_file_size_multiplier is 1, which means
   // by default files in different levels will have similar size.
+  // When last_level_target_file_size > 0 in leveled compaction, this acts as
+  // the top-down divisor between adjacent levels from num_levels - 1 upward.
   //
   // Dynamically changeable through SetOptions() API
   int target_file_size_multiplier = 1;
