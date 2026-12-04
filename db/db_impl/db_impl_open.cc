@@ -2179,6 +2179,10 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
     bool paranoid_file_checks =
         cfd->GetLatestMutableCFOptions().paranoid_file_checks;
 
+    meta.temperature = mutable_cf_options_copy.default_write_temperature;
+    FileOptions file_options = file_options_for_compaction_;
+    file_options.temperature = meta.temperature;
+
     int64_t _current_time = 0;
     immutable_db_options_.clock->GetCurrentTime(&_current_time)
         .PermitUncheckedError();  // ignore error
@@ -2239,7 +2243,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
       TableProperties temp_table_proerties;
       s = BuildTable(
           dbname_, versions_.get(), immutable_db_options_, tboptions,
-          file_options_for_compaction_, cfd->table_cache(), iter.get(),
+          file_options, cfd->table_cache(), iter.get(),
           std::move(range_del_iters), &meta, &blob_file_additions,
           snapshot_seqs, earliest_snapshot, earliest_write_conflict_snapshot,
           kMaxSequenceNumber, snapshot_checker, paranoid_file_checks,
