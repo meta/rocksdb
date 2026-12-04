@@ -869,16 +869,19 @@ struct AdvancedColumnFamilyOptions {
   //    updated from the file system.
   //
   // FIFO: Files with all keys older than TTL will be deleted. TTL is only
-  //    supported if option max_open_files is set to -1.
+  //    supported if option max_open_files is set to -1. With table formats
+  //    other than block based table, a file's age comes from its creation
+  //    time in the MANIFEST. So a file that FIFO rewrites (intra-L0 or
+  //    temperature change compaction) counts from the rewrite, and a file
+  //    without a creation time (such as one written before RocksDB 6.6) stops
+  //    TTL deletion of itself and every newer file. Deletion can then be late,
+  //    but never early.
   //
   // Universal: users should only set the option `periodic_compaction_seconds`
   //    below instead. For backward compatibility, this option has the same
   //    meaning as `periodic_compaction_seconds`. See more in comments for
   //    `periodic_compaction_seconds` on the interaction between these two
   //    options.
-  //
-  // This option only supports block based table format for any compaction
-  // style.
   //
   // unit: seconds. Ex: 1 day = 1 * 24 * 60 * 60
   // 0 means disabling.
@@ -912,7 +915,8 @@ struct AdvancedColumnFamilyOptions {
   //    UniversalCompactionBuilder::PickPeriodicCompaction().
   //    For backward compatibility, the effective value of this option takes
   //    into account the value of option `ttl`. The logic is as follows:
-  //    - both options are set to 30 days if they have the default value.
+  //    - both options are set to 30 days if they have the default value and
+  //    the table format is block based table.
   //    - if both options are zero, zero is picked. Otherwise, we take the min
   //    value among non-zero options values (i.e. takes the stricter limit).
   //
@@ -920,19 +924,17 @@ struct AdvancedColumnFamilyOptions {
   // filters periodically. Users can also use the feature to clear up SST
   // files using old format.
   //
-  // A file's age is computed by looking at file_creation_time or
-  // oldest_ancestor_time table properties in order, if they have valid
-  // non-zero values; if not, the age is based on the file's last modified time
-  // (given by the underlying Env).
+  // A file's age is computed from its file_creation_time or, if that is not
+  // known, its oldest_ancestor_time. Both are recorded in the MANIFEST, and
+  // block based tables also store them in table properties. If neither is
+  // known, the age is based on the file's last modified time (given by the
+  // underlying Env).
   //
   // For a file added by IngestExternalFile() or CreateColumnFamilyWithImport(),
   // the age is based on the creation time recorded in the file or import
   // metadata (when known and not in the future), not on when it was added, so
   // such a file can be compacted soon after it is added. See also
   // IngestExternalFileOptions::reject_too_old_file.
-  //
-  // This option only supports block based table format for any compaction
-  // style.
   //
   // unit: seconds. Ex: 7 days = 7 * 24 * 60 * 60
   //

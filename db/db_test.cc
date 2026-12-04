@@ -5185,7 +5185,7 @@ TEST_F(DBTest, FIFOCompactionWithTTLAndMaxOpenFilesTest) {
   ASSERT_OK(TryReopen(options));
 }
 
-// Check that FIFO-with-TTL is supported only with BlockBasedTableFactory.
+// Check that FIFO-with-TTL works with table formats other than block-based.
 TEST_F(DBTest, FIFOCompactionWithTTLAndVariousTableFormatsTest) {
   Options options;
   options.compaction_style = kCompactionStyleFIFO;
@@ -5193,16 +5193,34 @@ TEST_F(DBTest, FIFOCompactionWithTTLAndVariousTableFormatsTest) {
   options.ttl = 600;  // seconds
 
   options = CurrentOptions(options);
+  options.max_open_files = -1;
   options.table_factory.reset(NewBlockBasedTableFactory());
   ASSERT_OK(TryReopen(options));
 
   Destroy(options);
-  options.table_factory.reset(NewPlainTableFactory());
-  ASSERT_TRUE(TryReopen(options).IsNotSupported());
-
-  Destroy(options);
   options.table_factory.reset(NewAdaptiveTableFactory());
-  ASSERT_TRUE(TryReopen(options).IsNotSupported());
+  ASSERT_OK(TryReopen(options));
+
+  // With plain table, files expire by their MANIFEST file_creation_time.
+  Destroy(options);
+  options.table_factory.reset(NewPlainTableFactory());
+  options.prefix_extractor.reset(NewNoopTransform());
+  options.allow_mmap_reads = IsMemoryMappedAccessSupported();
+  options.env = env_;
+  env_->SetMockSleep();
+  ASSERT_OK(TryReopen(options));
+  for (int i = 0; i < 2; i++) {
+    ASSERT_OK(Put("old" + std::to_string(i), "v"));
+    ASSERT_OK(Flush());
+  }
+  env_->MockSleepForSeconds(options.ttl + 100);
+  ASSERT_OK(Put("new", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(1, NumTableFilesAtLevel(0));
+  ASSERT_EQ("NOT_FOUND", Get("old0"));
+  ASSERT_EQ("NOT_FOUND", Get("old1"));
+  ASSERT_EQ("v", Get("new"));
 }
 
 TEST_F(DBTest, FIFOCompactionWithTTLTest) {

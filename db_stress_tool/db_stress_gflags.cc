@@ -803,9 +803,7 @@ DEFINE_string(table_factory_uri, "",
               "TableFactory::CreateFromString(), such as one registered with "
               "ObjectLibrary. Replaces the block-based table factory, so the "
               "block-based table flags, the shared block cache and the filter "
-              "policy do not apply to it. A non-block-based factory requires "
-              "--compaction_ttl=0 and --periodic_compaction_seconds=0. Empty "
-              "means none.");
+              "policy do not apply to it. Empty means none.");
 
 DEFINE_bool(structured_key_value, false,
             "Generate schema-like keys and versioned row values instead of "

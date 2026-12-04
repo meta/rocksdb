@@ -5889,6 +5889,46 @@ TEST_F(DBCompactionTest, LevelTtlCompactionOutputCuttingIteractingWithOther) {
   ASSERT_EQ("0,0,2,0,0,0,1", FilesPerLevel());
 }
 
+TEST_F(DBCompactionTest, LevelTtlCompactionNonBlockBasedTable) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.table_factory.reset(NewPlainTableFactory());
+  options.prefix_extractor.reset(NewNoopTransform());
+  options.allow_mmap_reads = IsMemoryMappedAccessSupported();
+  // So that only TTL picks a file below.
+  options.level_compaction_dynamic_level_bytes = false;
+  options.num_levels = 3;
+  options.ttl = 24 * 60 * 60;  // 1 day
+  env_->SetMockSleep();
+  DestroyAndReopen(options);
+
+  int ttl_compactions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr && c->compaction_reason() == CompactionReason::kTtl) {
+          ttl_compactions++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Leveled TTL doesn't pick files in the last non-empty level, so put one
+  // file in L2 and one in L1.
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  ASSERT_OK(Put("foo", "bar"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  ASSERT_EQ("0,1,1", FilesPerLevel());
+  env_->MockSleepForSeconds(options.ttl + 100);
+  ASSERT_OK(Put("foo", "bar2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_GE(ttl_compactions, 1);
+  ASSERT_EQ("bar2", Get("foo"));
+}
+
 TEST_F(DBCompactionTest, LevelTtlCascadingCompactions) {
   env_->SetMockSleep();
   const int kValueSize = 100;
