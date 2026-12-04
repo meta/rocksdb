@@ -1217,7 +1217,8 @@ struct AdvancedColumnFamilyOptions {
 
   // When enabled, values >= min_blob_size are written directly to blob files
   // during the write path and replaced in WAL and memtable with BlobIndex
-  // references.
+  // references. Direct write does not move merge operands to blob files. A
+  // merge on top of a value in a blob file reads that value as its base value.
   //
   // Requires enable_blob_files = true.
   // Experimental reduced-scope v1 restrictions. These limitations keep the v1
@@ -1266,7 +1267,7 @@ struct AdvancedColumnFamilyOptions {
 
   // Custom partition strategy for blob direct writes.
   // If null, uses the default round-robin strategy.
-  // Put()/Merge-style value separation uses SelectPartition(..., Slice value),
+  // Put() value separation uses SelectPartition(..., Slice value),
   // while PutEntity() wide-column separation calls
   // SelectPartition(..., WideColumns columns) once per entity and reuses the
   // selected partition for all blob-backed columns in that entity.

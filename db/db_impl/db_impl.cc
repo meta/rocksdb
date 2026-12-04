@@ -5683,6 +5683,11 @@ bool DBImpl::KeyMayExist(const ReadOptions& read_options,
   get_impl_options.value_found = value_found;
   get_impl_options.timestamp = timestamp;
   auto s = GetImpl(roptions, key, get_impl_options);
+  if (s.IsIncomplete() && value_found != nullptr) {
+    // The read needed I/O, for example to read the blob base value of a merge
+    // from a memtable, so it has no value to return.
+    *value_found = false;
+  }
   if (value_found && *value_found && value) {
     value->assign(pinnable_val.data(), pinnable_val.size());
   }

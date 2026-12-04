@@ -1399,6 +1399,46 @@ struct Saver {
     return true;
   }
 };
+
+// Handles a blob reference in the memtable that is the base value of a merge
+// read. Blob direct write puts these references into the memtable before
+// flush, and its read paths pass `s->blob_fetcher`, which can also read blob
+// files that direct write still has open. A Get applies the merge operands to
+// the fetched base value. GetMergeOperands() (`s->do_merge` false) returns the
+// fetched base value as the oldest operand, or as the only operand when no
+// merge operand is on top, without merging.
+//
+// A lookup that needs only the sequence number, such as
+// GetLatestSequenceForKey(), passes no value and no columns. It skips the blob
+// read, because HandleTypeValue() then does not use the base value.
+//
+// `stored_user_key` is the user key of the memtable entry. The blob file
+// records the key that was written, and the blob read checks that key byte by
+// byte when checksums are verified. The lookup key can differ in its bytes
+// and still compare equal, so it would fail that check. The merge operator
+// still gets the lookup key, as for any other base value.
+void HandleBlobIndexMergeBase(Saver* s, const Slice& stored_user_key,
+                              const Slice& blob_index) {
+  assert(s->blob_fetcher != nullptr);
+
+  PinnableSlice base_value;
+  if (!s->do_merge || s->value != nullptr || s->columns != nullptr) {
+    *(s->status) = s->blob_fetcher->FetchBlob(
+        stored_user_key, blob_index, nullptr /* prefetch_buffer */, &base_value,
+        nullptr /* bytes_read */);
+    if (!s->status->ok()) {
+      return;
+    }
+  }
+
+  // `base_value` lives on this stack frame, so a GetMergeOperands() operand
+  // must be copied instead of pinned.
+  ReadOnlyMemTable::HandleTypeValue(
+      s->key->user_key(), base_value, false /* value_pinned */, s->do_merge,
+      *(s->merge_in_progress), s->merge_context, s->merge_operator, s->clock,
+      s->statistics, s->logger, s->status, s->value, s->columns,
+      s->is_blob_index);
+}
 }  // anonymous namespace
 
 static bool SaveValue(void* arg, const char* entry) {
@@ -1500,6 +1540,30 @@ static bool SaveValue(void* arg, const char* entry) {
     }
     switch (type) {
       case kTypeBlobIndex: {
+        // Reads that can see blob direct write data pass a blob fetcher, so
+        // they read the base value of a merge here. The stacked BlobDB passes
+        // no blob fetcher and does not support merge.
+        if (s->blob_fetcher != nullptr &&
+            (!s->do_merge || *(s->merge_in_progress))) {
+          Slice blob_index = GetLengthPrefixedSlice(key_ptr + key_length);
+          // The blob read can do file I/O, so it must not hold the lock that
+          // in-place updates of this key take. Copy the blob reference first,
+          // because an in-place update can rewrite the entry's value bytes
+          // once the lock is released. The key bytes of an entry never change.
+          std::string blob_index_copy;
+          if (read_lock.has_value()) {
+            blob_index_copy.assign(blob_index.data(), blob_index.size());
+            blob_index = blob_index_copy;
+            read_lock.reset();
+          }
+          HandleBlobIndexMergeBase(s, user_key_slice, blob_index);
+          // The base value ends the lookup. If the blob read failed, the
+          // lookup still ends here and returns that error, because older
+          // entries of the key must not be read in place of this base value.
+          *(s->found_final_value) = true;
+          return false;
+        }
+
         if (!s->do_merge) {
           *(s->status) = Status::NotSupported(
               "GetMergeOperands not supported by stacked BlobDB");
