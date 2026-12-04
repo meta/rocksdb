@@ -239,6 +239,13 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
                    seq_per_batch),
       two_write_queues_(options.two_write_queues),
       manual_wal_flush_(options.manual_wal_flush),
+      replace_wal_after_write_error_(
+          !immutable_db_options_.paranoid_checks && !two_write_queues_ &&
+          !immutable_db_options_.enable_pipelined_write &&
+          !immutable_db_options_.unordered_write &&
+          !immutable_db_options_.allow_2pc &&
+          immutable_db_options_.recycle_log_file_num == 0 &&
+          !immutable_db_options_.track_and_verify_wals),
       // last_sequencee_ is always maintained by the main queue that also writes
       // to the memtable. When two_write_queues_ is disabled last seq in
       // memtable is the same as last seq published to the readers. When it is
@@ -2531,11 +2538,20 @@ Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
       // We need to lock wal_write_mutex_ since logs_ might change concurrently
       InstrumentedMutexLock wl(&wal_write_mutex_);
       log::Writer* cur_log_writer = logs_.back().writer;
+      const bool had_buffered_data = !cur_log_writer->file()->BufferIsEmpty();
       io_s = cur_log_writer->WriteBuffer(write_options);
+      // A failed write of the buffer drops it. An error seen before writing,
+      // as after a failed sync not reported yet, keeps the buffer, and the
+      // WAL is not damaged.
+      if (!io_s.ok() && had_buffered_data &&
+          cur_log_writer->file()->BufferIsEmpty()) {
+        MarkWALDamaged(cur_log_writer);
+      }
     }
     if (!io_s.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log, "WAL flush error %s",
                       io_s.ToString().c_str());
+      TEST_SYNC_POINT("DBImpl::FlushWAL:WriteBufferFailed");
       // In case there is a fs error we should set it globally to prevent the
       // future writes
       WALIOStatusCheck(io_s);

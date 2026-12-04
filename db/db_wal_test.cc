@@ -2070,6 +2070,561 @@ TEST_F(DBWALTest, SyncWalPartialFailure) {
   ASSERT_EQ("val3", Get("key3"));
 }
 
+// With paranoid_checks == false a failed WAL write does not stop writes. A
+// file system whose WAL files fail on request, for the tests below. Each
+// failure applies to the next matching call on any WAL, except
+// appends_land_then_fail_, which holds until cleared. WAL files reused for
+// WAL recycling are not wrapped; no test below reuses one.
+class WalFaultFs : public FileSystemWrapper {
+ public:
+  explicit WalFaultFs(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+
+  static const char* kClassName() { return "WalFaultFs"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewWritableFile(const std::string& fname,
+                           const FileOptions& file_opts,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    IOStatus s = target()->NewWritableFile(fname, file_opts, result, dbg);
+    uint64_t number = 0;
+    FileType type = kWalFile;
+    if (s.ok() &&
+        ParseFileName(fname.substr(fname.rfind('/') + 1), &number, &type) &&
+        type == kWalFile) {
+      if (create_fails_.exchange(false)) {
+        // The file exists, as when a WAL is created but not started
+        result->reset();
+        return IOStatus::NoSpace("injected");
+      }
+      *result = std::make_unique<File>(std::move(*result), *this);
+    }
+    return s;
+  }
+
+  // Append() writes this many bytes of its data, then fails with NoSpace
+  std::atomic<int64_t> append_lands_then_fails_{-1};
+  // Every Append() writes up to this many bytes of its data, then fails with
+  // NoSpace
+  std::atomic<int64_t> appends_land_then_fail_{-1};
+  // Flush() or Sync() succeeds, then reports an error
+  std::atomic<bool> flush_lands_then_fails_{false};
+  std::atomic<bool> sync_lands_then_fails_{false};
+  // Sync() fails without syncing
+  std::atomic<bool> sync_fails_{false};
+  // Creating a WAL fails
+  std::atomic<bool> create_fails_{false};
+
+ private:
+  class File : public FSWritableFileOwnerWrapper {
+   public:
+    File(std::unique_ptr<FSWritableFile>&& file, WalFaultFs& fs)
+        : FSWritableFileOwnerWrapper(std::move(file)), fs_(fs) {}
+
+    IOStatus Append(const Slice& data, const IOOptions& options,
+                    IODebugContext* dbg) override {
+      int64_t landed = fs_.appends_land_then_fail_.load();
+      if (landed < 0) {
+        landed = fs_.append_lands_then_fails_.exchange(-1);
+      }
+      if (landed < 0) {
+        return target()->Append(data, options, dbg);
+      }
+      const size_t n = std::min(static_cast<size_t>(landed), data.size());
+      IOStatus s = target()->Append(Slice(data.data(), n), options, dbg);
+      if (!s.ok()) {
+        return s;
+      }
+      return IOStatus::NoSpace("injected");
+    }
+    IOStatus Append(const Slice& data, const IOOptions& options,
+                    const DataVerificationInfo& /*verification_info*/,
+                    IODebugContext* dbg) override {
+      return Append(data, options, dbg);
+    }
+    IOStatus Flush(const IOOptions& options, IODebugContext* dbg) override {
+      IOStatus s = target()->Flush(options, dbg);
+      if (s.ok() && fs_.flush_lands_then_fails_.exchange(false)) {
+        return IOStatus::IOError("injected");
+      }
+      return s;
+    }
+    IOStatus Sync(const IOOptions& options, IODebugContext* dbg) override {
+      if (fs_.sync_fails_.exchange(false)) {
+        return IOStatus::IOError("injected");
+      }
+      IOStatus s = target()->Sync(options, dbg);
+      if (s.ok() && fs_.sync_lands_then_fails_.exchange(false)) {
+        return IOStatus::IOError("injected");
+      }
+      return s;
+    }
+
+   private:
+    WalFaultFs& fs_;
+  };
+};
+
+class DBWALWriteErrorTest : public DBWALTestBase {
+ protected:
+  DBWALWriteErrorTest()
+      : DBWALTestBase("/db_wal_write_error_test"),
+        fs_(std::make_shared<WalFaultFs>(env_->GetFileSystem())),
+        fault_env_(NewCompositeEnv(fs_)) {}
+
+  // Close the DB while its Env still exists
+  void TearDown() override {
+    Close();
+    DBWALTestBase::TearDown();
+  }
+
+  Options WriteErrorOptions() {
+    Options options = CurrentOptions();
+    options.env = fault_env_.get();
+    options.paranoid_checks = false;
+    options.avoid_flush_during_shutdown = true;
+    return options;
+  }
+
+  uint64_t CurrentWal() { return dbfull()->TEST_LogfileNumber(); }
+
+  size_t CountWalFiles() {
+    std::vector<std::string> files;
+    EXPECT_OK(env_->GetChildren(dbname_, &files));
+    size_t count = 0;
+    for (const auto& f : files) {
+      uint64_t number = 0;
+      FileType type = kWalFile;
+      if (ParseFileName(f, &number, &type) && type == kWalFile) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  uint64_t WalSize(uint64_t number) {
+    uint64_t size = 0;
+    EXPECT_OK(env_->GetFileSize(LogFileName(dbname_, number), &size));
+    return size;
+  }
+
+  std::shared_ptr<WalFaultFs> fs_;
+  std::unique_ptr<Env> fault_env_;
+};
+
+// Writes that follow a failed WAL write must be readable on recovery. The
+// failed write can leave part of a record in the WAL, as write(2) does when
+// the file system fills up part-way through a request, and the WAL writer's
+// position in its 32 KiB block no longer matches the file. So the writes that
+// follow go to a new WAL.
+TEST_F(DBWALWriteErrorTest, WritesAfterFailedWalWriteAreRecovered) {
+  for (bool manual_wal_flush : {false, true}) {
+    for (bool track_wals : {false, true}) {
+      for (int64_t landed : {0, 5}) {
+        SCOPED_TRACE(
+            "manual_wal_flush=" + std::to_string(manual_wal_flush) +
+            " track_and_verify_wals_in_manifest=" + std::to_string(track_wals) +
+            " landed=" + std::to_string(landed));
+        Options options = WriteErrorOptions();
+        options.manual_wal_flush = manual_wal_flush;
+        options.track_and_verify_wals_in_manifest = track_wals;
+        DestroyAndReopen(options);
+
+        ASSERT_OK(Put("k0", "v0"));
+        if (manual_wal_flush) {
+          ASSERT_OK(db_->FlushWAL(/*sync=*/false));
+        }
+        const uint64_t failed_wal = CurrentWal();
+        fs_->append_lands_then_fails_.store(landed);
+        if (manual_wal_flush) {
+          // Accepted into the WAL buffer; writing the buffer fails
+          ASSERT_OK(Put("k1", "v1"));
+          ASSERT_TRUE(db_->FlushWAL(/*sync=*/false).IsNoSpace());
+        } else {
+          ASSERT_TRUE(Put("k1", "v1").IsNoSpace());
+        }
+        const uint64_t failed_wal_size = WalSize(failed_wal);
+
+        // Long enough to cross several WAL blocks
+        const std::string value(10000, 'v');
+        WriteOptions sync_write;
+        sync_write.sync = true;
+        for (int i = 0; i < 10; ++i) {
+          ASSERT_OK(db_->Put(sync_write, Key(i), value));
+        }
+        if (manual_wal_flush) {
+          ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+        }
+        EXPECT_GT(CurrentWal(), failed_wal);
+        EXPECT_EQ(failed_wal_size, WalSize(failed_wal));
+
+        options.avoid_flush_during_recovery = true;
+        for (WALRecoveryMode mode :
+             {WALRecoveryMode::kAbsoluteConsistency,
+              WALRecoveryMode::kTolerateCorruptedTailRecords,
+              WALRecoveryMode::kPointInTimeRecovery,
+              WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+          SCOPED_TRACE("wal_recovery_mode=" +
+                       std::to_string(static_cast<int>(mode)));
+          options.wal_recovery_mode = mode;
+          ASSERT_OK(TryReopen(options));
+          ASSERT_EQ("v0", Get("k0"));
+          int recovered = 0;
+          for (int i = 0; i < 10; ++i) {
+            recovered += Get(Key(i)) == value ? 1 : 0;
+          }
+          ASSERT_EQ(10, recovered);
+        }
+      }
+    }
+  }
+}
+
+// While WAL writes keep failing, as when the file system stays full, each
+// failed write does not leave a WAL file behind.
+TEST_F(DBWALWriteErrorTest, WalFilesBoundedWhileWritesFail) {
+  for (bool manual_wal_flush : {false, true}) {
+    for (int64_t landed : {0, 5}) {
+      if (manual_wal_flush && landed > 0) {
+        // Kept: the old WAL can hold part of an acknowledged write
+        continue;
+      }
+      SCOPED_TRACE("manual_wal_flush=" + std::to_string(manual_wal_flush) +
+                   " landed=" + std::to_string(landed));
+      Options options = WriteErrorOptions();
+      options.manual_wal_flush = manual_wal_flush;
+      // A deleted WAL must not be one that the MANIFEST tracks
+      options.track_and_verify_wals_in_manifest = true;
+      DestroyAndReopen(options);
+
+      ASSERT_OK(Put("k0", "v0"));
+      ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+      fs_->appends_land_then_fail_.store(landed);
+      for (int i = 0; i < 20; ++i) {
+        if (manual_wal_flush) {
+          ASSERT_OK(Put("lost" + std::to_string(i), "v"));
+          ASSERT_TRUE(db_->FlushWAL(/*sync=*/false).IsNoSpace());
+        } else {
+          ASSERT_TRUE(Put("lost" + std::to_string(i), "v").IsNoSpace());
+        }
+        ASSERT_OK(db_->SyncWAL());
+        ASSERT_LE(CountWalFiles(), size_t{2});
+      }
+      fs_->appends_land_then_fail_.store(-1);
+
+      const std::string value(10000, 'v');
+      WriteOptions sync_write;
+      sync_write.sync = true;
+      for (int i = 0; i < 10; ++i) {
+        ASSERT_OK(db_->Put(sync_write, Key(i), value));
+      }
+      if (manual_wal_flush) {
+        ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+      }
+      ASSERT_OK(TryReopen(options));
+      ASSERT_EQ("v0", Get("k0"));
+      for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(value, Get(Key(i)));
+      }
+    }
+  }
+}
+
+// If the new WAL cannot be created, the write fails and leaves no file, and
+// a later write tries again.
+TEST_F(DBWALWriteErrorTest, NewWalCreationFails) {
+  Options options = WriteErrorOptions();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k0", "v0"));
+  fs_->append_lands_then_fails_.store(0);
+  ASSERT_TRUE(Put("k1", "v1").IsNoSpace());
+  const size_t wal_files = CountWalFiles();
+  fs_->create_fails_.store(true);
+  ASSERT_TRUE(Put("k2", "v2").IsNoSpace());
+  ASSERT_EQ(wal_files, CountWalFiles());
+
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "k3", "v3"));
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ("v3", Get("k3"));
+}
+
+// A failed write can reach the file in full. The old WAL then holds
+// acknowledged writes and is kept.
+TEST_F(DBWALWriteErrorTest, FailedWalWriteThatLandedIsKept) {
+  Options options = WriteErrorOptions();
+  options.manual_wal_flush = true;
+  DestroyAndReopen(options);
+
+  // Acknowledged in the WAL buffer; the first write of the buffer to the new
+  // WAL reaches the file in full but reports an error
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(Put("k1", "v1"));
+  const uint64_t failed_wal = CurrentWal();
+  fs_->append_lands_then_fails_.store(1 << 20);
+  ASSERT_TRUE(db_->FlushWAL(/*sync=*/false).IsNoSpace());
+
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "k2", "v2"));
+  EXPECT_GT(CurrentWal(), failed_wal);
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("v2", Get("k2"));
+}
+
+// A write can switch WALs after a failed FlushWAL() has marked the WAL but
+// before FlushWAL() has reported the error. Syncing the old WAL along with the
+// new one must still succeed.
+TEST_F(DBWALWriteErrorTest, WalSwitchBeforeFlushWalReportsError) {
+  Options options = WriteErrorOptions();
+  options.manual_wal_flush = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/false));
+  ASSERT_OK(Put("k1", "v1"));
+  const uint64_t failed_wal = CurrentWal();
+
+  std::promise<void> flush_failed;
+  std::promise<void> write_done;
+  std::shared_future<void> write_done_future = write_done.get_future();
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::FlushWAL:WriteBufferFailed",
+                                        [&](void* /*arg*/) {
+                                          flush_failed.set_value();
+                                          write_done_future.wait();
+                                        });
+  SyncPoint::GetInstance()->EnableProcessing();
+  fs_->append_lands_then_fails_.store(0);
+  port::Thread flusher(
+      [&]() { ASSERT_TRUE(db_->FlushWAL(/*sync=*/false).IsNoSpace()); });
+  flush_failed.get_future().wait();
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  const Status s = db_->Put(sync_write, "k2", "v2");
+  write_done.set_value();
+  flusher.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+
+  ASSERT_GT(CurrentWal(), failed_wal);
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ("v2", Get("k2"));
+}
+
+// After a switch, a sync also syncs the old WAL. If that fails once, later
+// syncs must succeed again.
+TEST_F(DBWALWriteErrorTest, FailedSyncOfOldWalIsRetried) {
+  Options options = WriteErrorOptions();
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k0", "v0"));
+  const uint64_t failed_wal = CurrentWal();
+  fs_->append_lands_then_fails_.store(0);
+  ASSERT_TRUE(Put("k1", "v1").IsNoSpace());
+  ASSERT_OK(Put("k2", "v2"));
+  ASSERT_GT(CurrentWal(), failed_wal);
+
+  // The old WAL is synced first, and fails
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  fs_->sync_fails_.store(true);
+  ASSERT_TRUE(db_->Put(sync_write, "k3", "v3").IsIOError());
+  ASSERT_OK(db_->Put(sync_write, "k4", "v4"));
+  ASSERT_OK(db_->SyncWAL());
+
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ("v2", Get("k2"));
+  ASSERT_EQ("v4", Get("k4"));
+}
+
+// A failed sync leaves the WAL's contents as they were, so writes continue in
+// the same WAL, and data accepted before the failure is kept.
+TEST_F(DBWALWriteErrorTest, FailedWalSyncKeepsWal) {
+  Options options = WriteErrorOptions();
+  options.manual_wal_flush = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k0", "v0"));
+  const uint64_t wal = CurrentWal();
+  fs_->sync_fails_.store(true);
+  ASSERT_TRUE(db_->FlushWAL(/*sync=*/true).IsIOError());
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  ASSERT_EQ(wal, CurrentWal());
+
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ("v1", Get("k1"));
+}
+
+// A failed sync leaves an error on the WAL file until it is reported, and a
+// FlushWAL() or a write in that window returns that error without writing.
+// That does not damage the WAL: the acknowledged writes in its buffer are
+// still written, and later writes go to the same WAL.
+TEST_F(DBWALWriteErrorTest, FailedSyncSeenBeforeItIsReportedKeepsWal) {
+  for (bool flush_wal : {true, false}) {
+    SCOPED_TRACE("flush_wal=" + std::to_string(flush_wal));
+    Options options = WriteErrorOptions();
+    options.manual_wal_flush = true;
+    DestroyAndReopen(options);
+
+    // Acknowledged, and only in the WAL buffer: the WAL file is still empty
+    ASSERT_OK(Put("k0", "v0"));
+    const uint64_t wal = CurrentWal();
+    ASSERT_EQ(0, WalSize(wal));
+
+    Status seen_s;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
+          auto* wal_and_status =
+              static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+          if (!wal_and_status->second->ok()) {
+            seen_s =
+                flush_wal ? db_->FlushWAL(/*sync=*/false) : Put("k1", "v1");
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    fs_->sync_fails_.store(true);
+    ASSERT_TRUE(db_->SyncWAL().IsIOError());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_TRUE(seen_s.IsIOError());
+
+    ASSERT_OK(Put("k2", "v2"));
+    ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+    const uint64_t wal_after = CurrentWal();
+
+    ASSERT_OK(TryReopen(options));
+    EXPECT_EQ("v0", Get("k0"));
+    EXPECT_EQ("v2", Get("k2"));
+    EXPECT_EQ(wal, wal_after);
+  }
+}
+
+// A WAL marked damaged by an error that dropped nothing still holds its
+// buffer, which with manual_wal_flush holds acknowledged writes. The switch
+// writes that buffer first and keeps the WAL, even though nothing of it
+// reached the file before. If writing the buffer fails, the write that would
+// switch returns the error, and the next write switches.
+TEST_F(DBWALWriteErrorTest, DamagedWalBufferIsWrittenBeforeSwitch) {
+  for (bool buffer_write_fails : {false, true}) {
+    SCOPED_TRACE("buffer_write_fails=" + std::to_string(buffer_write_fails));
+    Options options = WriteErrorOptions();
+    options.manual_wal_flush = true;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("k0", "v0"));
+    const uint64_t wal = CurrentWal();
+    ASSERT_EQ(0, WalSize(wal));
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord",
+        [&](void* arg) {
+          *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_TRUE(Put("k1", "v1").IsIOError());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    if (buffer_write_fails) {
+      fs_->append_lands_then_fails_.store(0);
+      EXPECT_TRUE(Put("k2", "v2").IsNoSpace());
+      EXPECT_EQ(wal, CurrentWal());
+    }
+    ASSERT_OK(Put("k3", "v3"));
+    ASSERT_NE(wal, CurrentWal());
+    ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+    const size_t wal_files = CountWalFiles();
+
+    ASSERT_OK(TryReopen(options));
+    if (!buffer_write_fails) {
+      EXPECT_EQ("v0", Get("k0"));
+    }
+    EXPECT_EQ("v3", Get("k3"));
+    // A failed write of the buffer dropped it, leaving the old WAL empty
+    EXPECT_EQ(buffer_write_fails ? 1 : 2, wal_files);
+  }
+}
+
+// The configurations that do not switch WALs keep writing to the same WAL
+// after a failed write.
+TEST_F(DBWALWriteErrorTest, WalNotSwitchedInOtherConfigurations) {
+  for (int config = 0; config < 6; ++config) {
+    SCOPED_TRACE("config=" + std::to_string(config));
+    Options options = WriteErrorOptions();
+    options.enable_pipelined_write = config == 0;
+    options.two_write_queues = config == 1;
+    options.unordered_write = config == 2;
+    if (config == 3) {
+      // WAL recycling requires this recovery mode
+      options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+      options.recycle_log_file_num = 2;
+    }
+    options.allow_2pc = config == 4;
+    options.track_and_verify_wals = config == 5;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("k0", "v0"));
+    const uint64_t wal = CurrentWal();
+    fs_->append_lands_then_fails_.store(0);
+    ASSERT_TRUE(Put("k1", "v1").IsNoSpace());
+    ASSERT_OK(Put("k2", "v2"));
+    ASSERT_EQ(wal, CurrentWal());
+  }
+}
+
+// With manual_wal_flush, a FlushWAL() can fail between the moment a write
+// chooses the WAL and the moment it adds its record. The write must not add
+// its record to that WAL.
+TEST_F(DBWALWriteErrorTest, FlushWalFailsWhileWriteIsInProgress) {
+  Options options = WriteErrorOptions();
+  options.manual_wal_flush = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/false));
+  ASSERT_OK(Put("k1", "v1"));
+  const uint64_t failed_wal = CurrentWal();
+  std::atomic<bool> flush_wal{true};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry", [&](void* /*arg*/) {
+        if (flush_wal.exchange(false)) {
+          fs_->append_lands_then_fails_.store(0);
+          ASSERT_TRUE(db_->FlushWAL(/*sync=*/false).IsNoSpace());
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(Put("k2", std::string(40000, 'v')));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  const uint64_t failed_wal_size = WalSize(failed_wal);
+
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "k3", std::string(40000, 'w')));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  ASSERT_GT(CurrentWal(), failed_wal);
+  ASSERT_EQ(failed_wal_size, WalSize(failed_wal));
+
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ(std::string(40000, 'w'), Get("k3"));
+}
+
 // Github issue 1339. Prior the fix we read sequence id from the first log to
 // a local variable, then keep increase the variable as we replay logs,
 // ignoring actual sequence id of the records. This is incorrect if some writes
