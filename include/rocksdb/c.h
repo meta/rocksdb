@@ -3920,7 +3920,16 @@ extern ROCKSDB_LIBRARY_API void rocksdb_try_catch_up_with_primary(
 
 /* in_domain may be NULL, in which case every key is treated as in the domain
    and transform must accept any key (including zero-length keys, seek targets,
-   and iterator bounds) while preserving prefix ordering invariants. */
+   and iterator bounds) while preserving prefix ordering invariants.
+
+   Each SST file records the extractor's name. When the current extractor has
+   the same name, RocksDB uses the file's prefix filter as if the extractor
+   still had the domain and prefixes it had when the file was written. Keep a
+   name only if the domain and every key's prefix are unchanged. For example,
+   NULL can replace an in_domain that returns 1 for every key under the same
+   name, but replacing one that returns 0 for some keys needs a new name: under
+   the old name, a lookup of such a key can skip an SST file that holds it,
+   because that file's prefix filter has no entry for it. */
 extern ROCKSDB_LIBRARY_API rocksdb_slicetransform_t*
 rocksdb_slicetransform_create(void* state, void (*destructor)(void*),
                               char* (*transform)(void*, const char* key,
