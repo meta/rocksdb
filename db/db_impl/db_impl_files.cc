@@ -215,6 +215,45 @@ bool DBImpl::IsFileDeletionsEnabled() const {
   return 0 == disable_delete_obsolete_files_;
 }
 
+void DBImpl::DeleteOrKeepUnstartedWAL(uint64_t wal_number) {
+  {
+    InstrumentedMutexLock l(&mutex_);
+    // With track_and_verify_wals, the file is never kept. After a crash, the
+    // open would replay a file that stayed between two published WALs, and the
+    // next WAL names the earlier one as its predecessor, so the predecessor
+    // check would fail or drop later writes.
+    if (!IsFileDeletionsEnabled() &&
+        !immutable_db_options_.track_and_verify_wals) {
+      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                     "Keeping unstarted WAL #%" PRIu64
+                     " because file deletions are disabled",
+                     wal_number);
+      return;
+    }
+    // Count the delete as a pending purge. GetSortedWalFilesImpl() disables
+    // deletions and then waits for pending purges before it lists the WAL
+    // files, so a listing through it cannot see the file while it is being
+    // deleted.
+    ++pending_purge_obsolete_files_;
+  }
+  TEST_SYNC_POINT("DBImpl::DeleteOrKeepUnstartedWAL:BeforeDelete");
+  const std::string fname =
+      LogFileName(immutable_db_options_.GetWalDir(), wal_number);
+  Status delete_s = env_->DeleteFile(fname);
+  if (!delete_s.ok() && !delete_s.IsNotFound()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Failed to delete unstarted WAL #%" PRIu64 ": %s",
+                   wal_number, delete_s.ToString().c_str());
+  }
+  delete_s.PermitUncheckedError();
+  InstrumentedMutexLock l(&mutex_);
+  --pending_purge_obsolete_files_;
+  assert(pending_purge_obsolete_files_ >= 0);
+  if (pending_purge_obsolete_files_ == 0) {
+    bg_cv_.SignalAll();
+  }
+}
+
 // * Returns the list of live files in 'sst_live' and 'blob_live'.
 // If it's doing full scan:
 // * Returns the list of all files in the filesystem in
@@ -260,10 +299,7 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   job_context->min_pending_output = MinObsoleteSstNumberToKeep();
   job_context->files_to_quarantine = error_handler_.GetFilesToQuarantine();
   job_context->min_options_file_number = MinOptionsFileNumberToKeep();
-  job_context->manifest_options_file_number =
-      versions_->has_committed_options_file_number()
-          ? versions_->options_file_number()
-          : 0;
+  job_context->current_options_file_number = versions_->options_file_number();
   job_context->min_blob_file_number_to_keep =
       versions_->current_next_file_number();
   for (auto* cfd : *versions_->GetColumnFamilySet()) {
@@ -774,8 +810,12 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
         }
         break;
       case kOptionsFile:
+        // An OPTIONS write that fails after the rename leaves a higher-numbered
+        // OPTIONS file on disk, but the current OPTIONS file stays the older
+        // one. So the two highest numbers alone do not always include the
+        // current file.
         keep = (number >= optsfile_num2) ||
-               (number == state.manifest_options_file_number);
+               (number == state.current_options_file_number);
         break;
       case kCompactionProgressFile:
         // Keep compaction progress files - they are managed
