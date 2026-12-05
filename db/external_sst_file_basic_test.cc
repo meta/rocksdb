@@ -3173,6 +3173,260 @@ TEST_F(ExternalSSTFileBasicTest, StandaloneRangeDeletionEndKeyIsExclusive) {
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
 }
 
+// Background: in universal compaction, a compaction that starts with a
+// standalone range deletion file leaves out the input files of the other levels
+// that the deletion fully covers. The compaction then reads only the kept
+// files, and it cuts the range tombstones of each kept file to the atomic
+// compaction unit boundary of that file. These tests check that each kept file
+// uses its own boundary, so that its range tombstone keeps hiding older data.
+class ExternalSSTFileStandaloneRangeDelTest : public ExternalSSTFileBasicTest {
+ protected:
+  struct L5File {
+    std::vector<std::pair<std::string, std::string>> puts;
+    std::pair<std::string, std::string> range_tombstone;
+  };
+
+  // Writes an external SST file with `puts` (in key order) and at most one
+  // range tombstone, and returns its path.
+  std::string WriteFile(
+      const Options& options, const std::string& name,
+      const std::vector<std::pair<std::string, std::string>>& puts,
+      const std::pair<std::string, std::string>& range_tombstone = {}) {
+    SstFileWriter writer(EnvOptions(), options);
+    const std::string path = sst_files_dir_ + name;
+    EXPECT_OK(writer.Open(path));
+    for (const auto& kv : puts) {
+      EXPECT_OK(writer.Put(kv.first, kv.second));
+    }
+    if (!range_tombstone.first.empty()) {
+      EXPECT_OK(
+          writer.DeleteRange(range_tombstone.first, range_tombstone.second));
+    }
+    EXPECT_OK(writer.Finish());
+    return path;
+  }
+
+  // Ingests a standalone range deletion [`del_begin`, `del_end`), waits for the
+  // compaction it triggers, and checks that the compaction read
+  // `expected_num_input_files` files and left nothing in L4.
+  void IngestDeletionAndCompact(const Options& options,
+                                const std::string& del_begin,
+                                const std::string& del_end,
+                                size_t expected_num_input_files) {
+    num_input_files_ = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+        [this](void* arg) { num_input_files_ = *static_cast<size_t*>(arg); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const std::string rangedel =
+        WriteFile(options, "rangedel.sst", {}, {del_begin, del_end});
+    Status s = db_->IngestExternalFile({rangedel}, IngestExternalFileOptions());
+    if (s.ok()) {
+      s = dbfull()->TEST_WaitForCompact();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(s);
+    // The range deletion file plus the kept files.
+    ASSERT_EQ(expected_num_input_files, num_input_files_);
+    ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  }
+
+  // Ingests `l6` into L6 and `l5_files` together into L5, then runs
+  // IngestDeletionAndCompact(). The compaction writes into L5, so L6 keeps
+  // the old values.
+  void BuildAndCompact(
+      const std::vector<std::pair<std::string, std::string>>& l6,
+      const std::vector<L5File>& l5_files, const std::string& del_begin,
+      const std::string& del_end, size_t expected_num_input_files) {
+    Options options = CurrentOptions();
+    options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+    DestroyAndReopen(options);
+    ASSERT_OK(db_->IngestExternalFile({WriteFile(options, "l6.sst", l6)},
+                                      IngestExternalFileOptions()));
+    ASSERT_EQ(1, NumTableFilesAtLevel(6));
+    std::vector<std::string> l5_names;
+    l5_names.reserve(l5_files.size());
+    for (size_t i = 0; i < l5_files.size(); i++) {
+      l5_names.push_back(WriteFile(options, "l5_" + std::to_string(i) + ".sst",
+                                   l5_files[i].puts,
+                                   l5_files[i].range_tombstone));
+    }
+    ASSERT_OK(db_->IngestExternalFile(l5_names, IngestExternalFileOptions()));
+    ASSERT_EQ(static_cast<int>(l5_files.size()), NumTableFilesAtLevel(5));
+    ASSERT_NO_FATAL_FAILURE(IngestDeletionAndCompact(
+        options, del_begin, del_end, expected_num_input_files));
+    ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  }
+
+  // Written by the sync point callback, so it lives as long as the fixture.
+  size_t num_input_files_ = 0;
+};
+
+// L5 file 1 ["a", "b"] is covered by the deletion ["a", "d") and left out. File
+// 2 ["c", "z"] is kept and has the range tombstone ["d", "e"), which hides "d0"
+// in L6.
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, FirstFileFilteredOut) {
+  ASSERT_NO_FATAL_FAILURE(
+      BuildAndCompact({{"a", "a0"}, {"d", "d0"}, {"z", "z0"}},
+                      {{{{"a", "a1"}, {"b", "b1"}}, {}},
+                       {{{"c", "c1"}, {"z", "z1"}}, {"d", "e"}}},
+                      "a", "d", /*expected_num_input_files=*/2));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// L5 file 2 ["c", "d"] is covered by the deletion ["b", "f") and left out. File
+// 1 ["a", "b"] and file 3 ["e", "z"] are kept. File 3 has the range tombstone
+// ["g", "h"), which hides "g0" in L6.
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, MiddleFileFilteredOut) {
+  ASSERT_NO_FATAL_FAILURE(
+      BuildAndCompact({{"a", "a0"}, {"g", "g0"}, {"z", "z0"}},
+                      {{{{"a", "a1"}, {"b", "b1"}}, {}},
+                       {{{"c", "c1"}, {"d", "d1"}}, {}},
+                       {{{"e", "e1"}, {"z", "z1"}}, {"g", "h"}}},
+                      "b", "f", /*expected_num_input_files=*/3));
+  EXPECT_EQ("a1", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("NOT_FOUND", Get("e"));
+  EXPECT_EQ("NOT_FOUND", Get("g"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// Control: the deletion ["aa", "d") covers no L5 file fully, so no file is
+// left out.
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, NoFileFilteredOut) {
+  ASSERT_NO_FATAL_FAILURE(
+      BuildAndCompact({{"a", "a0"}, {"d", "d0"}, {"z", "z0"}},
+                      {{{{"a", "a1"}, {"b", "b1"}}, {}},
+                       {{{"c", "c1"}, {"z", "z1"}}, {"d", "e"}}},
+                      "aa", "d", /*expected_num_input_files=*/3));
+  EXPECT_EQ("a1", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// The compaction writes into the last level, so no older data lies below it.
+// The kept L6 file ["c", "z"] still holds an older version of "x" under its own
+// range tombstone ["w", "y"), because a snapshot kept it when the file was
+// written. The snapshot is released before the deletion ["a", "cc") leaves out
+// the L6 file ["a", "b"]. The kept file's tombstone must still hide "x".
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, LastLevelFilteredOut) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteFile(options, "l6.sst", {{"a", "a0"}, {"b", "b0"}})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+
+  ASSERT_OK(Put("c", "c0"));
+  ASSERT_OK(Put("x", "x0"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "w", "y"));
+  ASSERT_OK(Put("z", "z0"));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> metas;
+  db_->GetLiveFilesMetaData(&metas);
+  std::string l0_name;
+  for (const auto& meta : metas) {
+    if (meta.level == 0) {
+      l0_name = meta.name;
+    }
+  }
+  ASSERT_FALSE(l0_name.empty());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), {l0_name}, 6));
+  ASSERT_EQ(2, NumTableFilesAtLevel(6));
+  ASSERT_EQ("x0", Get("x", snapshot));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ("NOT_FOUND", Get("x"));
+
+  ASSERT_NO_FATAL_FAILURE(IngestDeletionAndCompact(
+      options, "a", "cc", /*expected_num_input_files=*/2));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("x"));
+  EXPECT_EQ("z0", Get("z"));
+}
+
+// A kept file is in one atomic compaction unit with a file that the deletion
+// leaves out. In this example, L5 holds three files: ["b", "c"], then
+// ["d", "e"@new] and ["e"@old, "m"]. The last two share the user key "e", so
+// they form one unit ["d", "m"]. The third file has the range tombstone
+// ["j", "l"), which hides "k0" in L6. The deletion ["b", "f") leaves out the
+// first two files. The kept third file keeps the boundary of its whole unit
+// ["d", "m"], which is wider than the file. The tombstone still hides "k0".
+TEST_F(ExternalSSTFileStandaloneRangeDelTest, KeptFileInUnitWithFilteredFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteFile(options, "l6.sst", {{"a", "a0"}, {"k", "k0"}, {"z", "z0"}})},
+      IngestExternalFileOptions()));
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteFile(options, "l5_0.sst", {{"b", "b1"}, {"c", "c1"}})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(5));
+
+  // The snapshot keeps "e"@old, so the compaction below can cut its output
+  // between the two versions of "e".
+  ASSERT_OK(Put("d", "d1"));
+  ASSERT_OK(Put("e", "e_old"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "j", "l"));
+  ASSERT_OK(Put("m", "m1"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  const SequenceNumber e_old_seqno = snapshot->GetSequenceNumber() - 2;
+  ASSERT_OK(Put("e", "e_new"));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> metas;
+  db_->GetLiveFilesMetaData(&metas);
+  std::string l0_name;
+  for (const auto& meta : metas) {
+    if (meta.level == 0) {
+      l0_name = meta.name;
+    }
+  }
+  ASSERT_FALSE(l0_name.empty());
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
+        auto* pair = static_cast<std::pair<bool*, const Slice>*>(arg);
+        if (ExtractUserKey(pair->second) == "e" &&
+            GetInternalKeySeqno(pair->second) == e_old_seqno) {
+          *(pair->first) = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db_->CompactFiles(CompactionOptions(), {l0_name}, 5);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(3, NumTableFilesAtLevel(5));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ("NOT_FOUND", Get("k"));
+
+  ASSERT_NO_FATAL_FAILURE(IngestDeletionAndCompact(
+      options, "b", "f", /*expected_num_input_files=*/2));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("a0", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("NOT_FOUND", Get("e"));
+  EXPECT_EQ("NOT_FOUND", Get("k"));
+  EXPECT_EQ("m1", Get("m"));
+  EXPECT_EQ("z0", Get("z"));
+}
+
 TEST_F(ExternalSSTFileBasicTest, IngestFileAfterDBPut) {
   // Repro https://github.com/meta/rocksdb/issues/6245.
   // Flush three files to L0. Ingest one more file to trigger L0->L1 compaction
