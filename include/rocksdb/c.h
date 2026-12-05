@@ -4764,6 +4764,11 @@ extern ROCKSDB_LIBRARY_API int rocksdb_optimistictransactiondb_property_int(
 // to free memory that was malloc()ed
 extern ROCKSDB_LIBRARY_API void rocksdb_free(void* ptr);
 
+// Returns the version of the loaded RocksDB library as "major.minor.patch",
+// e.g. "11.14.0". The string is owned by the library and stays valid for the
+// life of the process: do not free it.
+extern ROCKSDB_LIBRARY_API const char* rocksdb_version_string(void);
+
 extern ROCKSDB_LIBRARY_API rocksdb_pinnableslice_t* rocksdb_get_pinned(
     rocksdb_t* db, const rocksdb_readoptions_t* options, const char* key,
     size_t keylen, char** errptr);
