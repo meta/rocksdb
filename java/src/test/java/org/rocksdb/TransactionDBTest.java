@@ -5,14 +5,13 @@
 
 package org.rocksdb;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.util.*;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-
-import java.util.*;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 public class TransactionDBTest {
 
@@ -26,6 +25,22 @@ public class TransactionDBTest {
          final TransactionDB tdb = TransactionDB.open(options, txnDbOptions,
                  dbFolder.getRoot().getAbsolutePath())) {
       assertThat(tdb).isNotNull();
+    }
+  }
+
+  @Test
+  public void timestampedWritesAreNotSupported() throws RocksDBException {
+    try (final Options options = new Options().setCreateIfMissing(true).setComparator(
+             BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
+            BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final WriteOptions write = new WriteOptions();
+        final TransactionDBOptions transactionOptions = new TransactionDBOptions();
+        final RocksDB db =
+            TransactionDB.open(options, transactionOptions, dbFolder.getRoot().getAbsolutePath());
+        final ColumnFamilyHandle cf = db.createColumnFamily(
+            new ColumnFamilyDescriptor("versions".getBytes(UTF_8), cfOptions))) {
+      TimestampedWriteTestHelper.assertTimestampedWritesAreNotSupported(db, cf, write);
     }
   }
 

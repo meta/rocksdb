@@ -39,6 +39,20 @@ public class TtlDBTest {
   }
 
   @Test
+  public void timestampedWritesAreNotSupported() throws RocksDBException {
+    try (final Options options = new Options().setCreateIfMissing(true).setComparator(
+             BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
+            BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final WriteOptions write = new WriteOptions();
+        final RocksDB db = TtlDB.open(options, dbFolder.getRoot().getAbsolutePath());
+        final ColumnFamilyHandle cf = db.createColumnFamily(
+            new ColumnFamilyDescriptor("versions".getBytes(StandardCharsets.UTF_8), cfOptions))) {
+      TimestampedWriteTestHelper.assertTimestampedWritesAreNotSupported(db, cf, write);
+    }
+  }
+
+  @Test
   public void ttlDBOpenWithTtl() throws RocksDBException, InterruptedException {
     try (final Options options = new Options().setCreateIfMissing(true).setMaxCompactionBytes(0);
          final TtlDB ttlDB = TtlDB.open(options, dbFolder.getRoot().getAbsolutePath(), 1, false)) {
