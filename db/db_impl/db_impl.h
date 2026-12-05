@@ -3186,6 +3186,32 @@ class DBImpl : public DB
   // Used by WriteImpl to update bg_error_ in case of memtable insert error.
   void HandleMemTableInsertFailure(const Status& nonok_memtable_insert_status);
 
+  // Used by WriteImpl, PipelinedWriteImpl and SyncWALAndApplyToManifest()
+  // instead of ApplyWALToManifest() after a sync write group wrote its record
+  // to the WAL. Commits the synced WAL sizes in `synced_wals` to the MANIFEST.
+  // If that fails, the group skips the memtable insert, but its record stays
+  // in the WAL file `wal_number` with the sequence numbers `first_sequence` to
+  // `last_sequence`. Then this sets a background error, so that writes stop
+  // and recovery retires that WAL, and hides the record from
+  // GetUpdatesSince(). Caller must hold mutex_.
+  Status ApplyWALToManifestAfterWALWrite(const ReadOptions& read_options,
+                                         const WriteOptions& write_options,
+                                         VersionEdit* synced_wals,
+                                         uint64_t wal_number,
+                                         SequenceNumber first_sequence,
+                                         SequenceNumber last_sequence);
+
+  // Shared by SyncWAL() and the sync write path of WriteImpl() with
+  // two_write_queues. Syncs all WALs, including the current one, and commits
+  // their synced sizes to the MANIFEST. `written_wal_number` is 0 for
+  // SyncWAL(). For a write, it is the WAL file that holds the write group's
+  // record, with the sequence numbers `first_sequence` to `last_sequence`. A
+  // failed MANIFEST commit then goes through ApplyWALToManifestAfterWALWrite(),
+  // the same as the group's first MANIFEST commit.
+  Status SyncWALAndApplyToManifest(uint64_t written_wal_number,
+                                   SequenceNumber first_sequence,
+                                   SequenceNumber last_sequence);
+
   Status CompactFilesImpl(const CompactionOptions& compact_options,
                           ColumnFamilyData* cfd, Version* version,
                           const std::vector<std::string>& input_file_names,

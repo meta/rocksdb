@@ -66,6 +66,59 @@ class DBErrorHandlingFSTest : public DBTestBase {
     return "";
   }
 
+  // Used by the tests of a sync write whose MANIFEST commit of synced WAL
+  // sizes fails after the write's WAL record is written. Opens the DB with the
+  // column family "pikachu" (handle 1), writes "a" to the default column
+  // family and "c0" to "pikachu", and switches to a new WAL. The old WAL is
+  // then inactive and not synced, so the next sync write records its synced
+  // size in the MANIFEST. Then it makes that MANIFEST commit fail with
+  // `error` for a sync write batch with "b1" and "b2" in the default column
+  // family and "c1" in "pikachu". The error is injected after LogAndApply(),
+  // so VersionSet::io_status() stays OK, as when another edit in the same
+  // MANIFEST group commit fails before the MANIFEST write. Returns the status
+  // of the failed write. The caller enables sync point processing before the
+  // call, so that it can hold the recovery that the failure starts.
+  //
+  // `failed_commit` says which MANIFEST commit of the write fails. With
+  // two_write_queues, a sync write commits the synced WAL sizes twice, and
+  // `failed_commit` 2 fails the second commit. Otherwise it is 1. With
+  // `wal_termination_point`, the batch has a WAL termination point after its
+  // last entry, as a WriteCommitted transaction commit has. Then the write
+  // path copies the batch before the WAL write, and the WAL record still holds
+  // all three entries.
+  Status OpenAndFailWalManifestCommitOfSyncWrite(
+      const Options& options, const IOStatus& error, int failed_commit = 1,
+      bool wal_termination_point = false) {
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    EXPECT_OK(Put(0, "a", "va"));
+    EXPECT_OK(Put(1, "c0", "vc0"));
+    EXPECT_OK(dbfull()->TEST_SwitchMemtable());
+
+    std::atomic<int> commit_count{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply",
+        [&](void* arg) {
+          if (++commit_count == failed_commit) {
+            *static_cast<Status*>(arg) = error;
+          }
+        });
+    WriteBatch batch;
+    EXPECT_OK(batch.Put(handles_[0], "b1", "vb1"));
+    EXPECT_OK(batch.Put(handles_[0], "b2", "vb2"));
+    EXPECT_OK(batch.Put(handles_[1], "c1", "vc1"));
+    if (wal_termination_point) {
+      batch.MarkWalTerminationPoint();
+    }
+    WriteOptions write_options;
+    write_options.sync = true;
+    Status s = db_->Write(write_options, &batch);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply");
+    EXPECT_EQ(commit_count.load(), failed_commit);
+    return s;
+  }
+
   // Holds automatic recovery from starting until ActivateFSAndRecover(), so
   // the first auto resume attempt does not run against the failed FS.
   void HoldAutoRecovery() {
@@ -2257,7 +2310,9 @@ TEST_F(DBErrorHandlingFSTest, AutoRecoveryEscalationSwitchesWAL) {
   Status delete_status = db_->Delete(write_options, Key(0));
   ASSERT_TRUE(delete_status.IsIOError()) << delete_status.ToString();
   ASSERT_TRUE(state->manifest_error_injected.load());
-  ASSERT_EQ(sequence_before_delete, db_->GetLatestSequenceNumber());
+  // The failed write used up its sequence number, because its record is in
+  // the WAL.
+  ASSERT_EQ(sequence_before_delete + 1, db_->GetLatestSequenceNumber());
   ASSERT_EQ(Status::Severity::kHardError,
             dbfull()->TEST_GetBGError().severity());
   ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
@@ -2427,6 +2482,157 @@ class QuarantineTestListener : public EventListener {
   bool ended_ = false;
   std::string end_error_;
 };
+
+// A sync write batch spans two column families. Its WAL record is written,
+// and then the MANIFEST commit of the synced WAL sizes fails with a retryable
+// error, while VersionSet::io_status() stays OK. The write path sets a hard
+// error, and automatic recovery flushes every column family and switches to a
+// new WAL. After the recovery, Get(), iterators and GetUpdatesSince() do not
+// return any part of the failed write. A later flush of only one column family
+// and a reopen do not bring back any part of it either. Obsolete WALs are kept
+// in the archive, so GetUpdatesSince() can still read the failed record. The
+// test runs with the default write path, with enable_pipelined_write and with
+// two_write_queues. With two_write_queues, it fails the first and, in another
+// run, the second of the two MANIFEST commits of the sync write. Each mode
+// runs with and without a WAL termination point in the batch.
+TEST_F(DBErrorHandlingFSTest, FailedWalManifestCommitWriteGoneAfterRecovery) {
+  // Mode 0 is the default write path, mode 1 enable_pipelined_write, mode 2
+  // two_write_queues with a failed first commit, and mode 3 two_write_queues
+  // with a failed second commit.
+  for (int run = 0; run < 8; ++run) {
+    const int mode = run / 2;
+    const bool wal_termination_point = (run % 2) == 1;
+    SCOPED_TRACE("mode=" + std::to_string(mode) + " wal_termination_point=" +
+                 std::to_string(wal_termination_point));
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.track_and_verify_wals_in_manifest = true;
+    options.avoid_flush_during_shutdown = true;
+    options.max_bgerror_resume_count = 3;
+    options.bgerror_resume_retry_interval = 1000;
+    options.WAL_ttl_seconds = 1000;
+    options.enable_pipelined_write = (mode == 1);
+    options.two_write_queues = (mode >= 2);
+
+    // Hold the automatic recovery until the test has checked the background
+    // error, then wait until the recovery succeeds.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"FailedWalManifestCommitWriteGoneAfterRecovery:ReleaseRecovery",
+          "RecoverFromRetryableBGIOError:BeforeStart"},
+         {"RecoverFromRetryableBGIOError:RecoverSuccess",
+          "FailedWalManifestCommitWriteGoneAfterRecovery:RecoveryDone"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    IOStatus error = IOStatus::IOError("injected retryable MANIFEST error");
+    error.SetRetryable(true);
+    // The helper writes "a" and "c0" with sequence numbers 1 and 2, so the
+    // failed write has 3 to 5.
+    Status write_status = OpenAndFailWalManifestCommitOfSyncWrite(
+        options, error, /*failed_commit=*/mode == 3 ? 2 : 1,
+        wal_termination_point);
+    ASSERT_EQ(write_status.code(), Status::Code::kIOError)
+        << write_status.ToString();
+    ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
+              Status::Severity::kHardError);
+    constexpr SequenceNumber kFailedFirstSeq = 3;
+
+    TEST_SYNC_POINT(
+        "FailedWalManifestCommitWriteGoneAfterRecovery:ReleaseRecovery");
+    TEST_SYNC_POINT(
+        "FailedWalManifestCommitWriteGoneAfterRecovery:RecoveryDone");
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->LoadDependency({});
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+
+    auto check_failed_write_gone = [&]() {
+      ASSERT_EQ(Get(0, "b1"), "NOT_FOUND");
+      ASSERT_EQ(Get(0, "b2"), "NOT_FOUND");
+      ASSERT_EQ(Get(1, "c1"), "NOT_FOUND");
+      ASSERT_EQ(Contents(0), "(a->va)");
+      ASSERT_EQ(Contents(1), "(c0->vc0)");
+    };
+    check_failed_write_gone();
+
+    // A later write gets a sequence number above the failed write.
+    WriteOptions sync_write_options;
+    sync_write_options.sync = true;
+    ASSERT_OK(db_->Put(sync_write_options, "d", "vd"));
+    ASSERT_EQ(db_->GetLatestSequenceNumber(), kFailedFirstSeq + 3);
+
+    // A WAL iterator stops before the failed record. One that starts after
+    // the failed write returns the later write.
+    std::unique_ptr<WalIterator> gap_iter;
+    Status gap_status = db_->GetUpdatesSince(kFailedFirstSeq, &gap_iter);
+    ASSERT_EQ(gap_status.code(), Status::Code::kNotFound)
+        << gap_status.ToString();
+    ASSERT_NE(gap_iter, nullptr);
+    ASSERT_FALSE(gap_iter->Valid());
+    gap_iter.reset();
+    std::unique_ptr<WalIterator> after_iter;
+    ASSERT_OK(db_->GetUpdatesSince(kFailedFirstSeq + 3, &after_iter));
+    ASSERT_TRUE(after_iter->Valid());
+    ASSERT_EQ(after_iter->GetBatch().sequence, kFailedFirstSeq + 3);
+    after_iter.reset();
+
+    ASSERT_OK(Flush(1));
+    ReopenWithColumnFamilies({"default", "pikachu"}, options);
+    ASSERT_EQ(Get(0, "d"), "vd");
+    ASSERT_OK(Delete(0, "d"));
+    check_failed_write_gone();
+    Destroy(options);
+  }
+}
+
+// Same failed write as in FailedWalManifestCommitWriteGoneAfterRecovery, but
+// the DB is reopened before recovery retires the WAL with the failed record.
+// The test runs twice: with a retryable error and automatic recovery turned
+// off, and with a non-retryable error, which is a fatal error. In both runs,
+// writes and flushes stay stopped, so a flush of only one column family
+// cannot make the reopen bring back only part of the failed write. The reopen
+// replays the whole failed write, like any write that returned an error but
+// reached the WAL before a crash.
+TEST_F(DBErrorHandlingFSTest, FailedWalManifestCommitReopenBeforeRecovery) {
+  for (bool retryable : {true, false}) {
+    SCOPED_TRACE("retryable=" + std::to_string(retryable));
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.track_and_verify_wals_in_manifest = true;
+    options.avoid_flush_during_shutdown = true;
+    options.max_bgerror_resume_count = 0;
+    IOStatus error = IOStatus::IOError("injected MANIFEST error");
+    error.SetRetryable(retryable);
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status write_status =
+        OpenAndFailWalManifestCommitOfSyncWrite(options, error);
+    SyncPoint::GetInstance()->DisableProcessing();
+    ASSERT_EQ(write_status.code(), Status::Code::kIOError)
+        << write_status.ToString();
+    ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
+              retryable ? Status::Severity::kHardError
+                        : Status::Severity::kFatalError);
+    ASSERT_EQ(Get(0, "b1"), "NOT_FOUND");
+    ASSERT_EQ(Get(1, "c1"), "NOT_FOUND");
+
+    Status flush_status = Flush(1);
+    ASSERT_EQ(flush_status.code(), Status::Code::kIOError)
+        << flush_status.ToString();
+    Status put_status = Put(0, "d", "vd");
+    ASSERT_EQ(put_status.code(), Status::Code::kIOError)
+        << put_status.ToString();
+
+    Close();
+    ASSERT_OK(TryReopenWithColumnFamilies({"default", "pikachu"}, options));
+    ASSERT_EQ(Get(0, "a"), "va");
+    ASSERT_EQ(Get(1, "c0"), "vc0");
+    ASSERT_EQ(Get(0, "b1"), "vb1");
+    ASSERT_EQ(Get(0, "b2"), "vb2");
+    ASSERT_EQ(Get(1, "c1"), "vc1");
+    ASSERT_EQ(Get(0, "d"), "NOT_FOUND");
+    Destroy(options);
+  }
+}
 
 // Tests for the quarantine of the files of a failed MANIFEST write.
 // Background: when a MANIFEST write fails, the failed record can still be in

@@ -2571,6 +2571,13 @@ Status DBImpl::GetOpenWalSizes(std::map<uint64_t, uint64_t>& number_to_size) {
 }
 
 Status DBImpl::SyncWAL() {
+  return SyncWALAndApplyToManifest(/*written_wal_number=*/0,
+                                   /*first_sequence=*/0, /*last_sequence=*/0);
+}
+
+Status DBImpl::SyncWALAndApplyToManifest(uint64_t written_wal_number,
+                                         SequenceNumber first_sequence,
+                                         SequenceNumber last_sequence) {
   TEST_SYNC_POINT("DBImpl::SyncWAL:Begin");
   WriteOptions write_options;
   VersionEdit synced_wals;
@@ -2582,7 +2589,13 @@ Status DBImpl::SyncWAL() {
     InstrumentedMutexLock l(&mutex_);
     // TODO: plumb Env::IOActivity, Env::IOPriority
     const ReadOptions read_options;
-    s = ApplyWALToManifest(read_options, write_options, &synced_wals);
+    if (written_wal_number == 0) {
+      s = ApplyWALToManifest(read_options, write_options, &synced_wals);
+    } else {
+      s = ApplyWALToManifestAfterWALWrite(read_options, write_options,
+                                          &synced_wals, written_wal_number,
+                                          first_sequence, last_sequence);
+    }
   }
 
   if (s.ok() && wal_recovery_cutoff_.load(std::memory_order_acquire) != 0) {
