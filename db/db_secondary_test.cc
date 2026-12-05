@@ -625,6 +625,250 @@ TEST_F(DBSecondaryTest, InternalCompactionMultiLevels) {
   //  cfh, input1, &result));
 }
 
+// The parameter is whether the secondary opens after the primary deleted the
+// newer blob file (open path) instead of before it (catch-up path).
+class DBSecondaryObsoleteMissingBlobFileTest
+    : public DBSecondaryTestBase,
+      public testing::WithParamInterface<bool> {
+ public:
+  DBSecondaryObsoleteMissingBlobFileTest()
+      : DBSecondaryTestBase("db_secondary_obsolete_missing_blob_file_test") {}
+};
+
+TEST_P(DBSecondaryObsoleteMissingBlobFileTest, AcceptsUnlinkedGarbageBlobFile) {
+  // An SST keeps linking an older blob file, while a newer blob file loses its
+  // only linked SST and all its values become garbage. The primary deletes the
+  // newer file as obsolete. The secondary reads a MANIFEST that has the newer
+  // file's addition. It must still accept the newest point, because the
+  // Version would not keep that file anyway.
+  const bool open_secondary_after_delete = GetParam();
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "value-a"));
+  ASSERT_OK(Flush());
+  const uint64_t live_blob = GetBlobFileNumbers().back();
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  if (!open_secondary_after_delete) {
+    // No catch-up runs between the newer file's addition and its deletion,
+    // so the catch-up below applies the addition when the file is gone.
+    OpenSecondary(secondary_options);
+  }
+
+  ASSERT_OK(Put("z", "value-z"));
+  ASSERT_OK(Flush());
+  const uint64_t garbage_blob = GetBlobFileNumbers().back();
+  ASSERT_GT(garbage_blob, live_blob);
+  ASSERT_OK(Delete("z"));
+  ASSERT_OK(Flush());
+  // The compaction reads only the two SSTs of "z". It drops the value and the
+  // tombstone, so every value of the newer blob file counts as garbage and no
+  // SST links it. The primary deletes the two SSTs of "z" too. The secondary
+  // finds them missing when it applies their additions, and the compaction's
+  // MANIFEST edit removes them again.
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  const Slice begin("y");
+  const Slice end("zz");
+  ASSERT_OK(db_->CompactRange(compact, &begin, &end));
+  // CompactRange() can return before the compaction thread purges the
+  // obsolete files, so wait for the purge too.
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, garbage_blob)).code(),
+            Status::kNotFound);
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, live_blob)));
+  ASSERT_OK(Put("late", "value-late"));
+  ASSERT_OK(Flush());
+
+  if (open_secondary_after_delete) {
+    OpenSecondary(secondary_options);
+  } else {
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  }
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "late", &value));
+  ASSERT_EQ(value, "value-late");
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "a", &value));
+  ASSERT_EQ(value, "value-a");
+  ASSERT_EQ(db_secondary_->Get(ReadOptions(), "z", &value).code(),
+            Status::kNotFound);
+}
+
+INSTANTIATE_TEST_CASE_P(DBSecondaryObsoleteMissingBlobFileTest,
+                        DBSecondaryObsoleteMissingBlobFileTest,
+                        ::testing::Bool());
+
+TEST_F(DBSecondaryTest, CatchUpAfterPrimaryDeletesOnlyBlobFile) {
+  // The only blob value is overwritten by an inline value, and a compaction
+  // drops the blob value. Then no SST references any blob file, and the
+  // primary deletes the blob file as obsolete before the secondary catches
+  // up. The Version keeps no blob file, so catch-up must accept the newest
+  // point.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  ASSERT_OK(Put("a", "blob-value"));
+  ASSERT_OK(Flush());
+  const uint64_t blob_file = GetBlobFileNumbers().back();
+  ASSERT_OK(dbfull()->SetOptions({{"min_blob_size", "1000"}}));
+  ASSERT_OK(Put("a", "inline-value"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_TRUE(GetBlobFileNumbers().empty());
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, blob_file)).code(),
+            Status::kNotFound);
+  ASSERT_OK(Put("late", "value-late"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("a", "inline-value");
+  VerifySecondaryValue("late", "value-late");
+}
+
+TEST_F(DBSecondaryTest, CatchUpAfterDeleteFilesInRangeDropsLiveBlobFile) {
+  // DeleteFilesInRange() drops the only SST, which links the only blob file.
+  // The blob file still holds live values, because deleting an SST adds no
+  // garbage. No SST references any blob file, so the primary deletes the blob
+  // file as obsolete before the secondary catches up. The Version keeps no
+  // blob file, so catch-up must accept the newest point even though the
+  // missing blob file is not all garbage.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  ASSERT_OK(Put("a", "blob-value"));
+  ASSERT_OK(Flush());
+  const uint64_t blob_file = GetBlobFileNumbers().back();
+  // DeleteFilesInRange() skips L0 files.
+  MoveFilesToLevel(1);
+  const Slice begin("a");
+  const Slice end("b");
+  ASSERT_OK(
+      DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(), &begin, &end));
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_TRUE(GetBlobFileNumbers().empty());
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, blob_file)).code(),
+            Status::kNotFound);
+  // Store "late" inline, so that no SST references a blob file. A newer
+  // linked blob file would make the missing blob file obsolete by number.
+  ASSERT_OK(dbfull()->SetOptions({{"min_blob_size", "1000"}}));
+  ASSERT_OK(Put("late", "value-late"));
+  ASSERT_OK(Flush());
+  ASSERT_TRUE(GetBlobFileNumbers().empty());
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("late", "value-late");
+  std::string value;
+  ASSERT_EQ(db_secondary_->Get(ReadOptions(), "a", &value).code(),
+            Status::kNotFound);
+}
+
+TEST_F(DBSecondaryTest, MissingUnlinkedBlobFileWithLiveValuesStaysMissing) {
+  // A compaction merges two SSTs into one that links only the older blob file
+  // but also keeps live values in the newer blob file. No SST links the newer
+  // file, but the Version keeps it. When it is missing, the newest point is
+  // incomplete.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "value-a"));
+  ASSERT_OK(Flush());
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  ASSERT_OK(Put("b", "value-b"));
+  ASSERT_OK(Flush());
+  const uint64_t newer_blob = GetBlobFileNumbers().back();
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  ASSERT_EQ(GetBlobFileNumbers().size(), 2U);
+  const std::string blob_path = BlobFileName(dbname_, newer_blob);
+  Close();
+  const std::string aside_path = MoveFileAside(blob_path);
+  Defer restore_file(
+      [&] { EXPECT_OK(env_->RenameFile(aside_path, blob_path)); });
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(1U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("a", "value-a");
+}
+
+TEST_F(DBSecondaryTest, OpenAfterBlobRepairReportsMissingReferencedBlobFile) {
+  // A compaction merges two SSTs into one whose oldest blob file is the older
+  // blob file. The SST also keeps live values in the newer blob file, which
+  // no SST links. Best-efforts BlobDB repair then records the older blob file
+  // as dropped and keeps the SST, so the SST's oldest blob file has no
+  // metadata. When the newer blob file is missing for a secondary, the
+  // secondary must report the newest point as incomplete.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "value-a"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "value-b"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  const std::vector<uint64_t> blob_files = GetBlobFileNumbers();
+  ASSERT_EQ(blob_files.size(), 2U);
+  Close();
+  ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, blob_files.front())));
+  Options repair_options = options;
+  repair_options.best_efforts_blob_db_repair = true;
+  Reopen(repair_options);
+  ASSERT_EQ(GetBlobFileNumbers(), std::vector<uint64_t>{blob_files.back()});
+  ASSERT_EQ(Get("a"), "NOT_FOUND");
+  ASSERT_EQ(Get("b"), "value-b");
+  Close();
+
+  const std::string blob_path = BlobFileName(dbname_, blob_files.back());
+  const std::string aside_path = MoveFileAside(blob_path);
+  Defer restore_file(
+      [&] { EXPECT_OK(env_->RenameFile(aside_path, blob_path)); });
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  ASSERT_EQ(1U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+}
+
 TEST_F(DBSecondaryTest, GetMergeOperands) {
   Options options;
   options.merge_operator = MergeOperators::CreateStringAppendOperator();
