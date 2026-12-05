@@ -1229,6 +1229,7 @@ Status DBImpl::WriteImpl(
   Status pre_release_cb_status;
   size_t seq_inc = 0;
   uint64_t wal_write_number = 0;
+  CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
   // Set when the group's WAL record was written, but a later step failed
   // before the memtable insert. See the use below.
   bool wal_written_without_memtable_insert = false;
@@ -1401,7 +1402,8 @@ Status DBImpl::WriteImpl(
         io_s = WriteGroupToWAL(write_group, wal_context.writer, wal_used,
                                wal_context.need_wal_sync,
                                wal_context.need_wal_dir_sync, last_sequence + 1,
-                               seq_inc, *wal_context.wal_file_number_size);
+                               seq_inc, *wal_context.wal_file_number_size,
+                               &current_wal_state);
       }
     } else {
       if (status.ok() && !write_options.disableWAL) {
@@ -1540,7 +1542,7 @@ Status DBImpl::WriteImpl(
   if (!io_s.ok()) {
     // Check WriteToWAL status
     TEST_SYNC_POINT_CALLBACK("DBImpl::WriteImpl:BeforeWALIOStatusCheck", &io_s);
-    WALIOStatusCheck(io_s, wal_write_number, last_sequence,
+    WALIOStatusCheck(io_s, current_wal_state, wal_write_number, last_sequence,
                      last_sequence + 1 - seq_inc);
   }
   if (!w.CallbackFailed()) {
@@ -1725,6 +1727,7 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
 
     IOStatus io_s;
     io_s.PermitUncheckedError();  // Allow io_s to be uninitialized
+    CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
 
     if (w.status.ok() && !write_options.disableWAL) {
       PERF_TIMER_GUARD(write_wal_time);
@@ -1741,13 +1744,14 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       io_s = WriteGroupToWAL(wal_write_group, wal_context.writer, wal_used,
                              wal_context.need_wal_sync,
                              wal_context.need_wal_dir_sync, current_sequence,
-                             total_count, wal_file_number_size);
+                             total_count, wal_file_number_size,
+                             &current_wal_state);
       w.status = io_s;
     }
 
     if (!io_s.ok()) {
       // Check WriteToWAL status
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, current_wal_state);
     } else if (!w.CallbackFailed()) {
       WriteStatusCheck(w.status);
     }
@@ -2043,7 +2047,7 @@ Status DBImpl::WriteImplWALOnly(
     // This error checking and return is moved up to avoid using uninitialized
     // last_sequence.
     if (!io_s.ok()) {
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, CurrentWALState::kMayHaveLostRecords);
       write_thread->ExitAsBatchGroupLeader(write_group, status);
       return status;
     }
@@ -2142,15 +2146,31 @@ void DBImpl::WriteStatusCheck(const Status& status) {
 }
 
 void DBImpl::WALIOStatusCheck(const IOStatus& io_status,
+                              CurrentWALState current_wal_state,
                               uint64_t failed_wal_number,
                               SequenceNumber failed_wal_sequence,
                               SequenceNumber failed_wal_sequence_start) {
   // Is setting bg_error_ enough here?  This will at least stop
   // compaction and fail any further writes.
-  if ((immutable_db_options_.paranoid_checks && !io_status.ok() &&
-       !io_status.IsBusy() && !io_status.IsIncomplete()) ||
-      io_status.IsIOFenced()) {
+  if (WALErrorBecomesBGError(io_status)) {
     mutex_.Lock();
+    // Mark only a failure that may have lost records of the current WAL.
+    // FlushWAL() writes only the current WAL. A closed WAL had its buffer
+    // written at the memtable switch that closed it, so a failed sync or
+    // close of a closed WAL drops no buffered records and must not block
+    // FlushWAL() on the healthy current WAL. SyncWAL(), the flush that syncs
+    // closed WALs, and a write with sync=true can fail on a closed WAL. A
+    // write with sync=true can also fail at the WAL directory fsync, after its
+    // WAL files were written and synced. The caller reports such failures as
+    // CurrentWALState::kHealthy. A WAL that was current when the caller
+    // started can be closed by now, so also compare failed_wal_number (0
+    // means the current WAL). The DB mutex is held, so cur_wal_number_ can be
+    // read here.
+    if (immutable_db_options_.manual_wal_flush &&
+        current_wal_state != CurrentWALState::kHealthy &&
+        (failed_wal_number == 0 || failed_wal_number >= cur_wal_number_)) {
+      error_handler_.MarkManualWALWriteFailed();
+    }
     // Maybe change the return status to void?
     if (io_status.IsIOError() && !io_status.IsIOFenced()) {
       DBRecoverContext context;
@@ -2490,7 +2510,10 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                  log::Writer* log_writer, uint64_t* wal_used,
                                  bool need_wal_sync, bool need_wal_dir_sync,
                                  SequenceNumber sequence, size_t seq_inc,
-                                 WalFileNumberSize& wal_file_number_size) {
+                                 WalFileNumberSize& wal_file_number_size,
+                                 CurrentWALState* current_wal_state) {
+  assert(current_wal_state != nullptr);
+  *current_wal_state = CurrentWALState::kMayHaveLostRecords;
   IOStatus io_s;
   assert(!two_write_queues_);
   assert(!write_group.leader->disable_wal);
@@ -2562,6 +2585,11 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
           io_s =
               immutable_db_options_.use_fsync ? f->Fsync(opts) : f->Sync(opts);
           if (!io_s.ok()) {
+            if (log.writer != log_writer) {
+              // A closed WAL failed. Its buffer was written when it was
+              // closed.
+              *current_wal_state = CurrentWALState::kHealthy;
+            }
             break;
           }
         }
@@ -2579,6 +2607,12 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
       io_s = directories_.GetWalDir()->FsyncWithDirOptions(
           IOOptions(), nullptr,
           DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+      if (!io_s.ok()) {
+        // The WAL files were written and synced above, so the current WAL
+        // lost no records. The WAL directory stays marked as not synced, so
+        // the next WAL sync tries the directory fsync again.
+        *current_wal_state = CurrentWALState::kHealthy;
+      }
     }
   }
 
@@ -3560,13 +3594,41 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
                        " with WAL #%" PRIu64,
                        cfd->GetName().c_str(), cur_log_writer->get_log_number(),
                        new_log_number);
-      } else if (error_handler_.IsRecoveryInProgress()) {
-        // In recovery path, we force another try of writing WAL buffer.
+      } else if (error_handler_.CanRetryFailedWALWrites()) {
+        // During a recovery that can still succeed, try the WAL buffer write
+        // again. With manual_wal_flush, a failed buffer write dropped the
+        // buffer, so this writes an empty buffer. The dropped records are
+        // still in the memtables, and the atomic recovery flush keeps them.
+        // A failed write that becomes a background error sets
+        // ErrorHandler::ManualWALWriteFailed(), so until the recovery clears
+        // the error, FlushWAL() returns it instead of reporting success on the
+        // new WAL.
+        // Known gap: FlushWAL() refuses to write the buffer because of that
+        // mark only while the DB is stopped. During a soft-error recovery,
+        // which does not stop the DB, a FlushWAL() call can fail its buffer
+        // write and set the mark, and this switch can run before that call
+        // records its error. The reset then lets a later FlushWAL() write and
+        // sync the new WAL and return OK, although the dropped records are in
+        // no WAL file. If the error of the failed call is fatal, the recovery
+        // cannot keep them. The writer is reset anyway. Without the reset, this
+        // switch would fail on the writer with "Seen error", an IOError, which
+        // is a fatal error with manual_wal_flush. The switch must record that
+        // error, because MarkImmutable() above has already marked the active
+        // memtable immutable, and only a stopped DB keeps writes out of it. So
+        // the recovery would lose the dropped records also when the error of
+        // the failed call is only a hard error, which a recovery can clear. See
+        // the TODO in ErrorHandler::SetBGErrorImpl().
         cur_log_writer->file()->reset_seen_error();
       }
       if (!abandon_current_wal) {
         io_s = cur_log_writer->WriteBuffer(write_options);
         current_wal_write_buffer_failed = !io_s.ok();
+        if (current_wal_write_buffer_failed &&
+            immutable_db_options_.manual_wal_flush) {
+          // The failure is always recorded as a background error below, so
+          // mark it for any status.
+          error_handler_.MarkManualWALWriteFailed();
+        }
       }
       if (s.ok()) {
         s = io_s;

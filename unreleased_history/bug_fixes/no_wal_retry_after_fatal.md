@@ -1,0 +1,1 @@
+Fixed a bug with `manual_wal_flush` where `FlushWAL()` could return OK after a failed WAL write had lost buffered writes, if an automatic recovery from a retryable error that stops writes (such as a retryable MANIFEST write error during an external file ingestion) was in progress or started later.

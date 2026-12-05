@@ -12,7 +12,9 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <utility>
 
@@ -23,6 +25,8 @@
 #include "rocksdb/io_status.h"
 #include "rocksdb/sst_file_manager.h"
 #include "rocksdb/system_clock.h"
+#include "rocksdb/utilities/backup_engine.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/defer.h"
@@ -4457,6 +4461,1535 @@ TEST_F(DBErrorHandlingFSTest, ManifestWriteRetryableErrorAutoRecover) {
   ASSERT_EQ("val", Get(Key(0)));
   ASSERT_EQ("val", Get(Key(1)));
   Close();
+}
+
+// With manual_wal_flush, Put() returns OK while its WAL record is still in the
+// WAL write buffer. If writing that buffer fails with an IOError,
+// ErrorHandler sets a fatal error, because the buffered records may be lost
+// (see ErrorHandler::SetBGErrorImpl()). The tests below check that a
+// retryable error, before, during or racing that failure, does not hide the
+// loss. During a recovery, a memtable switch resets the error of a failed WAL
+// writer and moves to a new WAL (DBImpl::SwitchMemtable()). A later
+// FlushWAL() must then not report success on the new WAL, unless the recovery
+// flush has kept the dropped records.
+class DBErrorHandlingManualWALFlushTest : public DBErrorHandlingFSTest {
+ public:
+  // Counts the listener calls for the start and the end of an automatic
+  // recovery, and lets a test wait for the end of one.
+  class RecoveryCountListener : public EventListener {
+   public:
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      bg_error.PermitUncheckedError();
+      std::lock_guard<std::mutex> lock(mutex_);
+      begin_count_++;
+    }
+
+    void OnErrorRecoveryEnd(
+        const BackgroundErrorRecoveryInfo& /*info*/) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      end_count_++;
+      cv_.notify_all();
+    }
+
+    void WaitForRecoveryEnd() {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait(lock, [this] { return end_count_ > 0; });
+    }
+
+    int begin_count() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return begin_count_;
+    }
+
+    int end_count() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return end_count_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    int begin_count_ = 0;
+    int end_count_ = 0;
+  };
+
+  Options GetManualWALFlushOptions() {
+    Options options = GetDefaultOptions();
+    options.env = fault_env_.get();
+    options.create_if_missing = true;
+    options.manual_wal_flush = true;
+    options.listeners.emplace_back(recovery_listener_);
+    // With this option, SetOptions() writes the OPTIONS file number to the
+    // MANIFEST. The tests fail that MANIFEST write to get a retryable error.
+    options.track_options_file_number_in_manifest = true;
+    options.max_bgerror_resume_count = 2;
+    return options;
+  }
+
+  // Holds the automatic recovery thread, if one starts, before it runs, until
+  // the test reaches kReleaseRecovery.
+  void HoldRecoveryThread() {
+    SyncPoint::GetInstance()->LoadDependency(
+        {{kReleaseRecovery, "RecoverFromRetryableBGIOError:BeforeStart"}});
+  }
+
+  // Runs SetOptions() with a retryable error on its MANIFEST write.
+  void SetOptionsWithRetryableManifestError() {
+    IOStatus retryable = IOStatus::IOError("injected retryable MANIFEST error");
+    retryable.SetRetryable(true);
+    SetOptionsWithManifestError(retryable);
+  }
+
+  // Runs SetOptions() with the given error on its MANIFEST write.
+  void SetOptionsWithManifestError(const IOStatus& manifest_error) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest",
+        [&](void*) { fault_fs_->SetFilesystemActive(false, manifest_error); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_TRUE(
+        dbfull()->SetOptions({{"max_successive_merges", "2"}}).IsIOError());
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+  }
+
+  // Runs a manual flush whose memtable switch fails to write the WAL buffer.
+  // The new WAL file is created before the fault starts.
+  void FlushWithWALBufferWriteError() {
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::SwitchMemtable:AfterCreateWAL", [&](void*) {
+          fault_fs_->SetFilesystemActive(
+              false, IOStatus::IOError("injected WAL error"));
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_TRUE(dbfull()->Flush(FlushOpts()).IsIOError());
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(Status::Severity::kFatalError,
+              dbfull()->TEST_GetBGError().severity());
+    // The fatal error stops writes, so FlushWAL() fails.
+    ASSERT_TRUE(dbfull()->FlushWAL(/*sync=*/false).IsIOError());
+  }
+
+  // Switches the memtable again, then checks that FlushWAL() still fails and
+  // that the first Put() is lost after reopen.
+  void CheckLostWriteStaysVisible(Options options) {
+    // Writes stay stopped.
+    ASSERT_TRUE(Put(Key(2), "val2").IsIOError());
+    ASSERT_TRUE(dbfull()->Flush(FlushOpts()).IsIOError());
+    Status flush_wal_s = dbfull()->FlushWAL(/*sync=*/false);
+    // The memtable switch of the Flush() above must not reset the failed WAL
+    // writer. So a direct SyncWAL(), which writes no buffer, fails on it too.
+    Status sync_wal_s = dbfull()->SyncWAL();
+    TEST_SYNC_POINT(kReleaseRecovery);
+    SyncPoint::GetInstance()->DisableProcessing();
+    EXPECT_TRUE(flush_wal_s.IsIOError())
+        << "FlushWAL() must fail after the WAL buffer that held an "
+           "acknowledged write was dropped, but returned "
+        << flush_wal_s.ToString();
+    EXPECT_TRUE(sync_wal_s.IsIOError()) << sync_wal_s.ToString();
+    ASSERT_EQ(Status::Severity::kFatalError,
+              dbfull()->TEST_GetBGError().severity());
+
+    // The flush at close fails because of the fatal error, and the WAL record
+    // of the first Put() was dropped. So the first Put() is lost after reopen.
+    Close();
+    options.env = env_;
+    Reopen(options);
+    // This check records the loss that a fatal WAL buffer error causes. It is
+    // not the point of the test, and it would change if RocksDB learns to
+    // recover the dropped records. The point of the test is the FlushWAL()
+    // check above.
+    ASSERT_EQ("NOT_FOUND", Get(Key(1)));
+    Close();
+  }
+
+  // The results of one lost-buffer case (see the tests for the cases).
+  struct LostBufferResult {
+    // The status of a FlushWAL(sync=true) call made after the failed buffer
+    // write.
+    Status flush_wal;
+    // The background error severity after that call.
+    Status::Severity severity = Status::Severity::kNoError;
+    // The value of Key(1) after a reopen. Close() does not flush the
+    // memtables, so the reopen keeps only what is in WAL and SST files, as
+    // after a crash.
+    std::string value;
+  };
+
+  // Fails the buffer write of a FlushWAL() call. Before that call records its
+  // error, a retryable MANIFEST error starts a recovery. The recovery then
+  // runs to its end before the error is recorded, or, when
+  // record_after_switch is true, only through its memtable switch.
+  void FailFlushWALBeforeRecovery(bool record_after_switch) {
+    std::vector<SyncPoint::SyncPointPair> deps = {
+        {kReleaseRecovery, "RecoverFromRetryableBGIOError:BeforeStart"}};
+    if (record_after_switch) {
+      deps.push_back({"DBImpl::AtomicFlushMemTables:AfterScheduleFlush",
+                      "DBErrorHandlingManualWALFlushTest:SwitchDone"});
+      // The recovery flush starts only after the WAL error is recorded.
+      deps.push_back({"DBErrorHandlingManualWALFlushTest:WALErrorRecorded",
+                      "DBImpl::BackgroundCallFlush:Start:1"});
+    }
+    SyncPoint::GetInstance()->LoadDependency(deps);
+    std::atomic<bool> fail_manifest{false};
+    IOStatus retryable = IOStatus::IOError("injected retryable MANIFEST error");
+    retryable.SetRetryable(true);
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+          if (fail_manifest.load()) {
+            fault_fs_->SetFilesystemActive(false, retryable);
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::FlushWAL:BeforeWALIOStatusCheck", [&](void*) {
+          fault_fs_->SetFilesystemActive(true);
+          fail_manifest.store(true);
+          Status s = dbfull()->SetOptions({{"max_successive_merges", "2"}});
+          fail_manifest.store(false);
+          fault_fs_->SetFilesystemActive(true);
+          EXPECT_TRUE(s.IsIOError()) << s.ToString();
+          TEST_SYNC_POINT(kReleaseRecovery);
+          if (record_after_switch) {
+            TEST_SYNC_POINT("DBErrorHandlingManualWALFlushTest:SwitchDone");
+          } else {
+            recovery_listener_->WaitForRecoveryEnd();
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    fault_fs_->SetFilesystemActive(false,
+                                   IOStatus::IOError("injected WAL error"));
+    ASSERT_TRUE(dbfull()->FlushWAL(/*sync=*/false).IsIOError());
+    fault_fs_->SetFilesystemActive(true);
+    TEST_SYNC_POINT("DBErrorHandlingManualWALFlushTest:WALErrorRecorded");
+    recovery_listener_->WaitForRecoveryEnd();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // Fails the buffer write of a FlushWAL() call with the given status, which
+  // must start a recovery. Waits for the end of the recovery.
+  void FailFlushWALWithRecoverableStatus(const IOStatus& wal_error) {
+    HoldRecoveryThread();
+    SyncPoint::GetInstance()->EnableProcessing();
+    fault_fs_->SetFilesystemActive(false, wal_error);
+    Status s = dbfull()->FlushWAL(/*sync=*/false);
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(wal_error.code(), s.code()) << s.ToString();
+    ASSERT_EQ(Status::Severity::kHardError,
+              dbfull()->TEST_GetBGError().severity());
+    ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+    TEST_SYNC_POINT(kReleaseRecovery);
+    recovery_listener_->WaitForRecoveryEnd();
+    SyncPoint::GetInstance()->DisableProcessing();
+  }
+
+  // Calls FlushWAL(sync=true), closes the DB without a flush, reopens it, and
+  // reads Key(1).
+  LostBufferResult FinishLostBufferCase(Options options) {
+    LostBufferResult result;
+    result.flush_wal = dbfull()->FlushWAL(/*sync=*/true);
+    result.severity = dbfull()->TEST_GetBGError().severity();
+    Close();
+    options.env = env_;
+    Reopen(options);
+    result.value = Get(Key(1));
+    Close();
+    // A FlushWAL() that returns OK must not hide a lost write.
+    EXPECT_TRUE(!result.flush_wal.ok() || result.value == "val1")
+        << "FlushWAL() returned OK, but Key(1) is lost";
+    return result;
+  }
+
+  // Runs a manual flush whose SST write fails with a retryable error. That
+  // gives a soft error: a recovery starts, but the DB is not stopped, and
+  // writes go on. The sync point holds the recovery thread until the test
+  // reaches kReleaseRecovery, so the recovery stays in progress. Flush() can
+  // return before the error handler marks the recovery as in progress, so
+  // the helper waits for that mark.
+  void FlushWithRetryableSSTWriteError() {
+    SyncPoint::GetInstance()->LoadDependency(
+        {{kReleaseRecovery, "RecoverFromRetryableBGIOError:BeforeStart"},
+         {"StartRecoverFromRetryableBGIOError:RecoveryInProgress",
+          "DBErrorHandlingManualWALFlushTest:RecoveryInProgress"}});
+    IOStatus retryable = IOStatus::IOError("injected retryable SST error");
+    retryable.SetRetryable(true);
+    SyncPoint::GetInstance()->SetCallBack(
+        "BuildTable:BeforeFinishBuildTable",
+        [&](void*) { fault_fs_->SetFilesystemActive(false, retryable); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status s = dbfull()->Flush(FlushOpts());
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(Status::Severity::kSoftError, s.severity()) << s.ToString();
+    ASSERT_EQ(Status::Severity::kSoftError,
+              dbfull()->TEST_GetBGError().severity());
+    TEST_SYNC_POINT("DBErrorHandlingManualWALFlushTest:RecoveryInProgress");
+    ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+  }
+
+  // Opens a new DB, gets a soft error from FlushWithRetryableSSTWriteError(),
+  // and puts Key(1) in the WAL buffer. Then a FlushWAL() call (call A) fails
+  // its buffer write with wal_error, which drops the record of Key(1). The
+  // window of call A is the time after its failed write and before it
+  // records the error. `in_window` runs in that window, inside A's call.
+  // `after_a` runs after A returns. Then the helper sets
+  // *severity_after_a, releases the recovery and waits for its end.
+  // `options` must come from GetManualWALFlushOptions(), called after the
+  // test sets recovery_listener_ for this case.
+  void FailFlushWALDuringSoftError(const Options& options,
+                                   const IOStatus& wal_error,
+                                   const std::function<void()>& in_window,
+                                   const std::function<void()>& after_a,
+                                   Status::Severity* severity_after_a) {
+    DestroyAndReopen(options);
+    ASSERT_OK(Put(Key(0), "val0"));
+    ASSERT_NO_FATAL_FAILURE(FlushWithRetryableSSTWriteError());
+    // The record of this Put() is in the WAL buffer.
+    ASSERT_OK(Put(Key(1), "val1"));
+
+    std::atomic<bool> window_seen{false};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::FlushWAL:BeforeWALIOStatusCheck", [&](void*) {
+          // Only A's failed FlushWAL() runs this.
+          if (window_seen.exchange(true)) {
+            return;
+          }
+          fault_fs_->SetFilesystemActive(true);
+          in_window();
+        });
+    fault_fs_->SetFilesystemActive(false, wal_error);
+    Status a_status = dbfull()->FlushWAL(/*sync=*/false);
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(wal_error.code(), a_status.code()) << a_status.ToString();
+    ASSERT_TRUE(window_seen.load());
+    after_a();
+    *severity_after_a = dbfull()->TEST_GetBGError().severity();
+    TEST_SYNC_POINT(kReleaseRecovery);
+    recovery_listener_->WaitForRecoveryEnd();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // A retryable TimedOut, which is only a hard error.
+  static IOStatus RetryableTimedOut() {
+    IOStatus timed_out = IOStatus::TimedOut("injected retryable WAL error");
+    timed_out.SetRetryable(true);
+    return timed_out;
+  }
+
+  static FlushOptions FlushOpts() {
+    FlushOptions flush_opts;
+    flush_opts.allow_write_stall = true;
+    return flush_opts;
+  }
+
+  static constexpr const char* kReleaseRecovery =
+      "DBErrorHandlingManualWALFlushTest:ReleaseRecovery";
+
+  std::shared_ptr<RecoveryCountListener> recovery_listener_ =
+      std::make_shared<RecoveryCountListener>();
+};
+
+// The fatal WAL error comes first. A later retryable error must not start a
+// recovery.
+TEST_F(DBErrorHandlingManualWALFlushTest, RetryableErrorAfterLostWALBuffer) {
+  Options options = GetManualWALFlushOptions();
+  DestroyAndReopen(options);
+  HoldRecoveryThread();
+
+  // The record of this Put() stays in the WAL write buffer.
+  ASSERT_OK(Put(Key(1), "val1"));
+  FlushWithWALBufferWriteError();
+
+  SetOptionsWithRetryableManifestError();
+  // The retryable error is less severe, so the fatal error stays, and no
+  // recovery starts.
+  ASSERT_EQ(Status::Severity::kFatalError,
+            dbfull()->TEST_GetBGError().severity());
+  EXPECT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+  // The listeners are not told that a recovery begins.
+  EXPECT_EQ(0, recovery_listener_->begin_count());
+
+  CheckLostWriteStaysVisible(options);
+  EXPECT_EQ(0, recovery_listener_->begin_count());
+  EXPECT_EQ(0, recovery_listener_->end_count());
+}
+
+// The retryable error comes first and starts a recovery, which the sync point
+// holds. The fatal WAL error then comes while that recovery is still marked
+// as in progress.
+TEST_F(DBErrorHandlingManualWALFlushTest, LostWALBufferDuringRecovery) {
+  Options options = GetManualWALFlushOptions();
+  DestroyAndReopen(options);
+  HoldRecoveryThread();
+
+  // The record of this Put() stays in the WAL write buffer.
+  ASSERT_OK(Put(Key(1), "val1"));
+  SetOptionsWithRetryableManifestError();
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+  ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+
+  FlushWithWALBufferWriteError();
+  ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+
+  CheckLostWriteStaysVisible(options);
+  // One recovery began, and it ended when the sync point released it.
+  EXPECT_EQ(1, recovery_listener_->begin_count());
+  EXPECT_EQ(1, recovery_listener_->end_count());
+}
+
+// The flush of a recovery syncs the WALs that its memtable switch closed
+// (DBImpl::SyncClosedWals()). During a recovery that can still succeed, that
+// sync resets the error of a failed closed WAL and tries again. Once the
+// background error is fatal, no recovery can succeed, so the sync must keep
+// the error. In this test, the recovery flush waits after the switch. Then a
+// SyncWAL() call fails on the closed WAL, which makes the error fatal.
+TEST_F(DBErrorHandlingManualWALFlushTest, NoClosedWALSyncRetryAfterFatalError) {
+  // Holds the first recovery flush in OnFlushBegin(), which runs after the
+  // memtable switch and before the flush syncs the closed WALs.
+  class HoldRecoveryFlushListener : public EventListener {
+   public:
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      bg_error.PermitUncheckedError();
+    }
+
+    void OnFlushBegin(DB* /*db*/, const FlushJobInfo& info) override {
+      if ((info.flush_reason == FlushReason::kErrorRecovery ||
+           info.flush_reason == FlushReason::kErrorRecoveryRetryFlush) &&
+          !held_.exchange(true)) {
+        TEST_SYNC_POINT("NoClosedWALSyncRetryAfterFatalError:FlushBegin");
+        TEST_SYNC_POINT("NoClosedWALSyncRetryAfterFatalError:FlushContinue");
+      }
+    }
+
+   private:
+    std::atomic<bool> held_{false};
+  };
+
+  Options options = GetManualWALFlushOptions();
+  options.listeners.emplace_back(std::make_shared<HoldRecoveryFlushListener>());
+  DestroyAndReopen(options);
+  SyncPoint::GetInstance()->LoadDependency(
+      {{kReleaseRecovery, "RecoverFromRetryableBGIOError:BeforeStart"},
+       {"NoClosedWALSyncRetryAfterFatalError:FlushBegin",
+        "NoClosedWALSyncRetryAfterFatalError:WaitForFlushBegin"},
+       {"NoClosedWALSyncRetryAfterFatalError:SyncFailed",
+        "NoClosedWALSyncRetryAfterFatalError:FlushContinue"}});
+
+  ASSERT_OK(Put(Key(1), "val1"));
+  SetOptionsWithRetryableManifestError();
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  std::atomic<int> closed_wal_sync_failed{0};
+  std::atomic<int> closed_wal_sync_ok{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Failed",
+      [&](void*) { closed_wal_sync_failed++; });
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::SyncClosedWals:end",
+                                        [&](void*) { closed_wal_sync_ok++; });
+
+  // Let the recovery run until its flush begins. Its memtable switch has
+  // written the WAL buffer and closed the WAL, which is not synced yet.
+  TEST_SYNC_POINT(kReleaseRecovery);
+  TEST_SYNC_POINT("NoClosedWALSyncRetryAfterFatalError:WaitForFlushBegin");
+  // The sync of the closed WAL fails. The WAL writer keeps the error, and the
+  // background error becomes fatal (manual_wal_flush).
+  fault_fs_->SetFilesystemActive(false,
+                                 IOStatus::IOError("injected WAL sync error"));
+  ASSERT_TRUE(dbfull()->SyncWAL().IsIOError());
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_EQ(Status::Severity::kFatalError,
+            dbfull()->TEST_GetBGError().severity());
+
+  // The recovery flush continues. It must not reset the error of the closed
+  // WAL, so its sync fails instead of reporting success.
+  TEST_SYNC_POINT("NoClosedWALSyncRetryAfterFatalError:SyncFailed");
+  recovery_listener_->WaitForRecoveryEnd();
+  // The recovery can end before its flush syncs the closed WALs.
+  ASSERT_NOK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  EXPECT_EQ(1, closed_wal_sync_failed.load());
+  EXPECT_EQ(0, closed_wal_sync_ok.load());
+  ASSERT_EQ(Status::Severity::kFatalError,
+            dbfull()->TEST_GetBGError().severity());
+  Close();
+}
+
+// FlushWAL() writes only the current WAL. A closed WAL had its buffer written
+// by the memtable switch that closed it. So a failed sync of a closed WAL drops
+// no buffered records, and FlushWAL() must still write the buffer of the
+// healthy current WAL. In this test, the flush job waits, so the closed WAL
+// stays in the WAL list. Then a sync fails on that closed WAL. Three callers
+// sync the closed WALs first: SyncWAL(), and a write with sync=true, with and
+// without enable_pipelined_write. The error is fatal (manual_wal_flush). Then
+// the file system fails all writes while the DB closes, as a crash would, and
+// the record that FlushWAL() wrote must be kept.
+TEST_F(DBErrorHandlingManualWALFlushTest, ClosedWALSyncErrorKeepsFlushWAL) {
+  enum class SyncCaller { kSyncWAL, kSyncWrite, kPipelinedSyncWrite };
+  for (SyncCaller caller : {SyncCaller::kSyncWAL, SyncCaller::kSyncWrite,
+                            SyncCaller::kPipelinedSyncWrite}) {
+    SCOPED_TRACE("caller=" + std::to_string(static_cast<int>(caller)));
+    Options options = GetManualWALFlushOptions();
+    options.enable_pipelined_write = caller == SyncCaller::kPipelinedSyncWrite;
+    DestroyAndReopen(options);
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"ClosedWALSyncErrorKeepsFlushWAL:ReleaseFlush",
+          "DBImpl::BackgroundCallFlush:start"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    ASSERT_OK(Put(Key(0), "val0"));
+    // The memtable switch writes the WAL buffer and closes the WAL. The flush
+    // job waits, so the closed WAL is not synced and stays in the WAL list.
+    FlushOptions no_wait = FlushOpts();
+    no_wait.wait = false;
+    ASSERT_OK(dbfull()->Flush(no_wait));
+    // The record of this Put() is in the buffer of the current WAL.
+    ASSERT_OK(Put(Key(1), "val1"));
+
+    // The sync of the closed WAL fails first, so the current WAL is not
+    // synced.
+    fault_fs_->SetFilesystemActive(false,
+                                   IOStatus::IOError("injected sync error"));
+    if (caller == SyncCaller::kSyncWAL) {
+      ASSERT_TRUE(dbfull()->SyncWAL().IsIOError());
+    } else {
+      // The record of this write also goes to the buffer of the current WAL
+      // before the sync fails. The test does not check it.
+      WriteOptions sync_write;
+      sync_write.sync = true;
+      ASSERT_TRUE(db_->Put(sync_write, Key(2), "val2").IsIOError());
+    }
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(Status::Severity::kFatalError,
+              dbfull()->TEST_GetBGError().severity());
+
+    // The current WAL is healthy, so FlushWAL() writes its buffer.
+    Status flush_wal_s = dbfull()->FlushWAL(/*sync=*/false);
+    EXPECT_OK(flush_wal_s);
+    EXPECT_TRUE(dbfull()->WALBufferIsEmpty());
+
+    // The flush job fails because of the fatal error.
+    TEST_SYNC_POINT("ClosedWALSyncErrorKeepsFlushWAL:ReleaseFlush");
+    ASSERT_NOK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+
+    // Nothing can be written while the DB closes, so Key(1) is kept only if
+    // FlushWAL() wrote it to the WAL file.
+    fault_fs_->SetFilesystemActive(false,
+                                   IOStatus::IOError("injected close error"));
+    Close();
+    fault_fs_->SetFilesystemActive(true);
+    options.env = env_;
+    Reopen(options);
+    EXPECT_EQ("val1", Get(Key(1)));
+    Close();
+  }
+}
+
+// In the lost-buffer cases below, the record of a Put() of Key(1) is in the
+// WAL buffer when a buffer write fails, so the record is dropped. A recovery
+// that succeeds still keeps Key(1): its atomic flush writes all memtables to
+// SST files. The cases check that a later FlushWAL(sync=true) does not report
+// OK while Key(1) is lost, and that Key(1) is kept when the recovery can
+// succeed.
+
+// A retryable MANIFEST error starts a recovery first. A FlushWAL() during
+// that recovery writes the buffer, the write fails and drops the buffer, and
+// the error becomes fatal. The recovery then fails, so Key(1) is lost, and
+// FlushWAL() fails. This is the same result as without this change. Keeping
+// the buffer for the recovery switch would need FlushWAL() to fail during
+// every recovery, also with a healthy WAL.
+TEST_F(DBErrorHandlingManualWALFlushTest, LostBufferWhenRecoveryRunsFirst) {
+  Options options = GetManualWALFlushOptions();
+  DestroyAndReopen(options);
+  HoldRecoveryThread();
+  ASSERT_OK(Put(Key(1), "val1"));
+  SetOptionsWithRetryableManifestError();
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  fault_fs_->SetFilesystemActive(false,
+                                 IOStatus::IOError("injected WAL error"));
+  Status s = dbfull()->FlushWAL(/*sync=*/false);
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  TEST_SYNC_POINT(kReleaseRecovery);
+  recovery_listener_->WaitForRecoveryEnd();
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_TRUE(result.flush_wal.IsIOError()) << result.flush_wal.ToString();
+  EXPECT_EQ(Status::Severity::kFatalError, result.severity);
+  // This check records the loss. It would change if FlushWAL() learns to
+  // leave the buffer to the recovery switch.
+  EXPECT_EQ("NOT_FOUND", result.value);
+}
+
+// A FlushWAL() whose buffer write fails records its error only after it
+// releases wal_write_mutex_. Here, a recovery switches the memtable in that
+// window, and the error is recorded right after the switch, before the
+// recovery flush. The recovery fails, and Key(1) is lost. FlushWAL() must not
+// report OK.
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       LostBufferRecordedAfterRecoverySwitch) {
+  Options options = GetManualWALFlushOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  FailFlushWALBeforeRecovery(/*record_after_switch=*/true);
+
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_TRUE(result.flush_wal.IsIOError()) << result.flush_wal.ToString();
+  // This check records the loss. It would change if RocksDB learns to
+  // recover the dropped records.
+  EXPECT_EQ("NOT_FOUND", result.value);
+  EXPECT_EQ(Status::Severity::kFatalError, result.severity);
+}
+
+// The same window, but the whole recovery runs before the error is recorded.
+// The recovery flush keeps Key(1). The recorded error is fatal, so FlushWAL()
+// fails.
+TEST_F(DBErrorHandlingManualWALFlushTest, LostBufferRecordedAfterRecovery) {
+  Options options = GetManualWALFlushOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  FailFlushWALBeforeRecovery(/*record_after_switch=*/false);
+
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_TRUE(result.flush_wal.IsIOError()) << result.flush_wal.ToString();
+  EXPECT_EQ(Status::Severity::kFatalError, result.severity);
+  EXPECT_EQ("val1", result.value);
+}
+
+// The same case with paranoid_checks=false. A failed WAL write then sets no
+// background error, so the recovery succeeds and FlushWAL() returns OK. The
+// recovery flush keeps Key(1).
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       LostBufferRecordedAfterRecoveryNoParanoidChecks) {
+  Options options = GetManualWALFlushOptions();
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  FailFlushWALBeforeRecovery(/*record_after_switch=*/false);
+
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_OK(result.flush_wal);
+  EXPECT_EQ(Status::Severity::kNoError, result.severity);
+  EXPECT_EQ("val1", result.value);
+}
+
+// A buffer write fails with a status that is not an IOError, so the error is
+// a hard error, not a fatal one (see ErrorHandler::SetBGErrorImpl()). The
+// recovery succeeds and keeps Key(1).
+TEST_F(DBErrorHandlingManualWALFlushTest, RecoverableBufferWriteErrors) {
+  IOStatus timed_out = IOStatus::TimedOut("injected retryable WAL error");
+  timed_out.SetRetryable(true);
+  IOStatus aborted = IOStatus::Aborted("injected file-scoped WAL error");
+  aborted.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFile);
+  for (const IOStatus& wal_error : {timed_out, aborted}) {
+    SCOPED_TRACE(wal_error.ToString());
+    recovery_listener_ = std::make_shared<RecoveryCountListener>();
+    Options options = GetManualWALFlushOptions();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put(Key(1), "val1"));
+    FailFlushWALWithRecoverableStatus(wal_error);
+
+    LostBufferResult result = FinishLostBufferCase(options);
+    EXPECT_OK(result.flush_wal);
+    EXPECT_EQ(Status::Severity::kNoError, result.severity);
+    EXPECT_EQ("val1", result.value);
+  }
+}
+
+// A FlushWAL() takes the DB mutex for its stop check, and wal_write_mutex_
+// for the buffer write. Here, thread B passes the stop check before A's
+// buffer write fails, and waits. A recovery then resets A's failed WAL writer
+// and moves to a new WAL, and A records its error before the recovery flush,
+// so Key(1) is lost. When B continues, it must check again after it takes
+// wal_write_mutex_, and fail instead of syncing the new WAL with OK.
+TEST_F(DBErrorHandlingManualWALFlushTest, FlushWALChecksAgainUnderWALMutex) {
+  Options options = GetManualWALFlushOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+
+  SyncPoint::GetInstance()->LoadDependency(
+      {{kReleaseRecovery, "RecoverFromRetryableBGIOError:BeforeStart"},
+       {"DBImpl::AtomicFlushMemTables:AfterScheduleFlush",
+        "FlushWALChecksAgainUnderWALMutex:SwitchDone"},
+       {"FlushWALChecksAgainUnderWALMutex:WALErrorRecorded",
+        "DBImpl::BackgroundCallFlush:Start:1"},
+       {"FlushWALChecksAgainUnderWALMutex:BAfterCheck",
+        "FlushWALChecksAgainUnderWALMutex:WaitForB"},
+       {"FlushWALChecksAgainUnderWALMutex:ReleaseB",
+        "FlushWALChecksAgainUnderWALMutex:BContinue"}});
+  std::atomic<bool> b_held{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushWAL:AfterStopCheck", [&](void*) {
+        // Only the first FlushWAL() call, which is B's, waits here.
+        if (!b_held.exchange(true)) {
+          TEST_SYNC_POINT("FlushWALChecksAgainUnderWALMutex:BAfterCheck");
+          TEST_SYNC_POINT("FlushWALChecksAgainUnderWALMutex:BContinue");
+        }
+      });
+  std::atomic<bool> fail_manifest{false};
+  IOStatus retryable = IOStatus::IOError("injected retryable MANIFEST error");
+  retryable.SetRetryable(true);
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (fail_manifest.load()) {
+          fault_fs_->SetFilesystemActive(false, retryable);
+        }
+      });
+  std::promise<void> b_done;
+  std::future<void> b_done_future = b_done.get_future();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushWAL:BeforeWALIOStatusCheck", [&](void*) {
+        // A's buffer write failed. A retryable MANIFEST error starts a
+        // recovery, which runs through its memtable switch.
+        fault_fs_->SetFilesystemActive(true);
+        fail_manifest.store(true);
+        Status s = dbfull()->SetOptions({{"max_successive_merges", "2"}});
+        fail_manifest.store(false);
+        fault_fs_->SetFilesystemActive(true);
+        EXPECT_TRUE(s.IsIOError()) << s.ToString();
+        TEST_SYNC_POINT(kReleaseRecovery);
+        TEST_SYNC_POINT("FlushWALChecksAgainUnderWALMutex:SwitchDone");
+        // B continues after the switch and finishes before A records its
+        // error.
+        TEST_SYNC_POINT("FlushWALChecksAgainUnderWALMutex:ReleaseB");
+        b_done_future.wait();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status b_status;
+  port::Thread b_thread([&] {
+    b_status = dbfull()->FlushWAL(/*sync=*/true);
+    b_done.set_value();
+  });
+  TEST_SYNC_POINT("FlushWALChecksAgainUnderWALMutex:WaitForB");
+  fault_fs_->SetFilesystemActive(false,
+                                 IOStatus::IOError("injected WAL error"));
+  ASSERT_TRUE(dbfull()->FlushWAL(/*sync=*/false).IsIOError());
+  fault_fs_->SetFilesystemActive(true);
+  TEST_SYNC_POINT("FlushWALChecksAgainUnderWALMutex:WALErrorRecorded");
+  b_thread.join();
+  recovery_listener_->WaitForRecoveryEnd();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  EXPECT_TRUE(b_status.IsIOError())
+      << "FlushWAL() must fail after the WAL buffer that held an "
+         "acknowledged write was dropped, but returned "
+      << b_status.ToString();
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_TRUE(result.flush_wal.IsIOError()) << result.flush_wal.ToString();
+  EXPECT_EQ(Status::Severity::kFatalError, result.severity);
+  // This check records the loss. It would change if RocksDB learns to
+  // recover the dropped records.
+  EXPECT_EQ("NOT_FOUND", result.value);
+}
+
+// A memtable switch records every failed WAL buffer write as a background
+// error, also with paranoid_checks=false. Here, the switch fails with a
+// retryable TimedOut, which gives a hard error. The recovery memtable switch
+// resets the failed writer and moves to a new WAL, but every recovery flush
+// fails at its MANIFEST write. So the record of Key(1), which the failed
+// switch dropped, is in no WAL file and no SST file. FlushWAL() must not
+// report success on the new WAL.
+TEST_F(DBErrorHandlingManualWALFlushTest, SwitchBufferErrorNoParanoidChecks) {
+  Options options = GetManualWALFlushOptions();
+  options.paranoid_checks = false;
+  // One recovery attempt, with no wait after it.
+  options.max_bgerror_resume_count = 1;
+  options.bgerror_resume_retry_interval = 1;
+  DestroyAndReopen(options);
+  HoldRecoveryThread();
+
+  // The record of this Put() is in the WAL write buffer when the memtable
+  // switch of the flush fails to write it.
+  ASSERT_OK(Put(Key(1), "val1"));
+  IOStatus timed_out = IOStatus::TimedOut("injected retryable WAL error");
+  timed_out.SetRetryable(true);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SwitchMemtable:AfterCreateWAL",
+      [&](void*) { fault_fs_->SetFilesystemActive(false, timed_out); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(dbfull()->Flush(FlushOpts()));
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  // Every MANIFEST write of the recovery fails.
+  IOStatus retryable = IOStatus::IOError("injected retryable MANIFEST error");
+  retryable.SetRetryable(true);
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void*) { fault_fs_->SetFilesystemActive(false, retryable); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestDone",
+      [&](void*) { fault_fs_->SetFilesystemActive(true); });
+  TEST_SYNC_POINT(kReleaseRecovery);
+  recovery_listener_->WaitForRecoveryEnd();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_NOK(result.flush_wal);
+  EXPECT_GE(result.severity, Status::Severity::kHardError);
+}
+
+// Known gap. A soft error does not stop the DB, so FlushWAL() does not look
+// at the WAL-failure mark then. Here, a retryable SST write error gives a
+// soft error, and its recovery is held. Call A, a FlushWAL(), fails its
+// buffer write with an IOError, which drops the record of Key(1). Before A
+// records the error, a user Flush() switches the memtable. Then, still inside
+// A's call, FlushWAL(sync=true) runs (call B). The switch resets A's failed
+// WAL writer and moves to a new WAL, so B syncs the new WAL and returns OK.
+// A then records a fatal error, so the recovery fails, and Key(1) is in no
+// WAL file and no SST file. The switch cannot keep the failed writer: it
+// would then fail with a fatal "Seen error" and lose Key(1) also when A's
+// error is only a hard error (see SoftErrorHardWALErrorInWindow). The test
+// checks that a FlushWAL() after A records its error fails.
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       SoftErrorSwitchResetsFailedWALWriter) {
+  recovery_listener_ = std::make_shared<RecoveryCountListener>();
+  Options options = GetManualWALFlushOptions();
+  Status switch_status;
+  Status b_status;
+  Status::Severity severity_after_a = Status::Severity::kNoError;
+  ASSERT_NO_FATAL_FAILURE(FailFlushWALDuringSoftError(
+      options, IOStatus::IOError("injected WAL error"),
+      [&] {
+        switch_status = dbfull()->Flush(FlushOpts());
+        b_status = dbfull()->FlushWAL(/*sync=*/true);
+      },
+      [] {}, &severity_after_a));
+
+  // Flush() switches the memtable, then returns the soft error, because
+  // flush jobs wait for the recovery.
+  EXPECT_EQ(Status::Severity::kSoftError, switch_status.severity())
+      << switch_status.ToString();
+  // This OK hides the loss of Key(1).
+  EXPECT_OK(b_status);
+  EXPECT_EQ(Status::Severity::kFatalError, severity_after_a);
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_TRUE(result.flush_wal.IsIOError()) << result.flush_wal.ToString();
+  EXPECT_EQ(Status::Severity::kFatalError, result.severity);
+  EXPECT_EQ("NOT_FOUND", result.value);
+}
+
+// A WAL buffer write failure that does not become a background error
+// (paranoid_checks off, or a Busy or Incomplete status) sets no WAL-failure
+// mark. Here a retryable SST write error gives a soft error, and its recovery
+// is held. Call A, a FlushWAL(), fails its buffer write with such an error,
+// which drops the record of Key(1). Before A resets its WAL writer in
+// WALIOStatusCheck(), a user Flush() switches the memtable. The switch resets
+// the failed writer and moves to a new WAL, so it does not record a new error.
+// Key(1) is still in the memtable, and the recovery flush writes it to an SST
+// file. After the recovery, FlushWAL(sync=true) returns OK, and Key(1) is kept
+// after reopen.
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       SoftErrorSwitchResetsUnrecordedWALError) {
+  struct UnrecordedErrorCase {
+    bool paranoid_checks;
+    IOStatus wal_error;
+  };
+  const UnrecordedErrorCase cases[] = {
+      {false, IOStatus::IOError("injected WAL error")},
+      {true, IOStatus::Busy("injected WAL error")},
+      {true, status_to_io_status(Status::Incomplete("injected WAL error"))},
+  };
+  for (const UnrecordedErrorCase& c : cases) {
+    SCOPED_TRACE("paranoid_checks=" + std::to_string(c.paranoid_checks) + " " +
+                 c.wal_error.ToString());
+    recovery_listener_ = std::make_shared<RecoveryCountListener>();
+    Options options = GetManualWALFlushOptions();
+    options.paranoid_checks = c.paranoid_checks;
+    // During the soft error, the memtables wait for the recovery flush. Allow
+    // more of them, so that writes do not stall.
+    options.max_write_buffer_number = 4;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put(Key(0), "val0"));
+    ASSERT_NO_FATAL_FAILURE(FlushWithRetryableSSTWriteError());
+    // The record of this Put() is in the WAL buffer.
+    ASSERT_OK(Put(Key(1), "val1"));
+
+    Status switch_status;
+    std::atomic<bool> in_window{false};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::FlushWAL:BeforeWALIOStatusCheck", [&](void*) {
+          // Only A's failed FlushWAL() runs this.
+          if (in_window.exchange(true)) {
+            return;
+          }
+          fault_fs_->SetFilesystemActive(true);
+          switch_status = dbfull()->Flush(FlushOpts());
+        });
+    fault_fs_->SetFilesystemActive(false, c.wal_error);
+    Status a_status = dbfull()->FlushWAL(/*sync=*/false);
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(c.wal_error.code(), a_status.code()) << a_status.ToString();
+    ASSERT_TRUE(in_window.load());
+    // Flush() switches the memtable, then returns the soft error, because
+    // flush jobs wait for the recovery.
+    EXPECT_EQ(Status::Severity::kSoftError, switch_status.severity())
+        << switch_status.ToString();
+    ASSERT_EQ(Status::Severity::kSoftError,
+              dbfull()->TEST_GetBGError().severity());
+    TEST_SYNC_POINT(kReleaseRecovery);
+    recovery_listener_->WaitForRecoveryEnd();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+
+    LostBufferResult result = FinishLostBufferCase(options);
+    EXPECT_OK(result.flush_wal);
+    EXPECT_EQ("val1", result.value);
+  }
+}
+
+// A retryable SST write error gives a soft error, and its recovery is held.
+// Call A, a FlushWAL(), fails its buffer write with a retryable TimedOut or a
+// file-scoped Aborted, which is only a hard error, and the write drops the
+// record of Key(1). In A's window (before A records its error), a user
+// Flush() switches the memtable, a FlushWAL(sync=true) runs (call B), or
+// both, or a Put() of Key(2) follows the switch, with or without disableWAL.
+// - The switch resets A's failed WAL writer and moves to a new WAL. So call
+//   B and the Put() after the switch succeed.
+// - Without a switch, call B writes A's failed WAL writer, which gives a
+//   "Seen error" IOError, a fatal error with manual_wal_flush. B returns that
+//   error but does not record it.
+// In all cases, A records its own hard error, and the recovery keeps Key(1)
+// and Key(2).
+// Every case uses a write buffer manager. Its memory usage, and the part it
+// counts for mutable memtables, must be zero after the DB is closed. A write
+// into a memtable that a failed switch has marked immutable but left active
+// adds memory that is never taken out of the mutable part.
+TEST_F(DBErrorHandlingManualWALFlushTest, SoftErrorHardWALErrorInWindow) {
+  enum class PutAfterSwitch { kNone, kLogged, kUnlogged };
+  struct WindowCase {
+    const char* name;
+    // Whether a user Flush() switches the memtable in A's window.
+    bool switch_in_window;
+    // Whether call B runs in A's window, after the switch if there is one.
+    bool flush_wal_in_window;
+    // The Put() of Key(2) in A's window, after the switch.
+    PutAfterSwitch put;
+    // The expected severity of the switch status, if there is a switch.
+    Status::Severity switch_severity;
+    // The expected code of the status of call B, if it runs.
+    Status::Code b_code;
+  };
+  const WindowCase cases[] = {
+      {"switch", true, false, PutAfterSwitch::kNone,
+       Status::Severity::kSoftError, Status::Code::kOk},
+      {"switch, then call B", true, true, PutAfterSwitch::kNone,
+       Status::Severity::kSoftError, Status::Code::kOk},
+      {"call B", false, true, PutAfterSwitch::kNone, Status::Severity::kNoError,
+       Status::Code::kIOError},
+      {"switch, then Put()", true, false, PutAfterSwitch::kLogged,
+       Status::Severity::kSoftError, Status::Code::kOk},
+      {"switch, then unlogged Put()", true, false, PutAfterSwitch::kUnlogged,
+       Status::Severity::kSoftError, Status::Code::kOk},
+  };
+  IOStatus aborted = IOStatus::Aborted("injected file-scoped WAL error");
+  aborted.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFile);
+  // A large value makes the memtable allocate a new memory block, which the
+  // write buffer manager counts.
+  const std::string value2(1 << 20, 'v');
+  for (const IOStatus& wal_error : {RetryableTimedOut(), aborted}) {
+    for (const WindowCase& c : cases) {
+      SCOPED_TRACE(wal_error.ToString() + " " + c.name);
+      recovery_listener_ = std::make_shared<RecoveryCountListener>();
+      Options options = GetManualWALFlushOptions();
+      // During the soft error, the memtables wait for the recovery flush.
+      // Allow more of them, so that writes do not stall.
+      options.max_write_buffer_number = 4;
+      auto write_buffer_manager =
+          std::make_shared<WriteBufferManager>(/*buffer_size=*/64 << 20);
+      options.write_buffer_manager = write_buffer_manager;
+
+      Status switch_status;
+      Status b_status;
+      Status put_status;
+      Status::Severity severity_in_window = Status::Severity::kNoError;
+      Status::Severity severity_after_a = Status::Severity::kNoError;
+      ASSERT_NO_FATAL_FAILURE(FailFlushWALDuringSoftError(
+          options, wal_error,
+          [&] {
+            if (c.switch_in_window) {
+              switch_status = dbfull()->Flush(FlushOpts());
+            }
+            if (c.flush_wal_in_window) {
+              b_status = dbfull()->FlushWAL(/*sync=*/true);
+            }
+            if (c.put != PutAfterSwitch::kNone) {
+              WriteOptions write_options;
+              write_options.disableWAL = c.put == PutAfterSwitch::kUnlogged;
+              put_status = dbfull()->Put(write_options, Key(2), value2);
+            }
+            severity_in_window = dbfull()->TEST_GetBGError().severity();
+          },
+          [] {}, &severity_after_a));
+
+      if (c.switch_in_window) {
+        EXPECT_EQ(c.switch_severity, switch_status.severity())
+            << switch_status.ToString();
+      } else {
+        ASSERT_OK(switch_status);
+      }
+      EXPECT_EQ(c.b_code, b_status.code()) << b_status.ToString();
+      EXPECT_OK(put_status);
+      EXPECT_EQ(Status::Severity::kSoftError, severity_in_window);
+      EXPECT_EQ(Status::Severity::kHardError, severity_after_a);
+
+      LostBufferResult result = FinishLostBufferCase(options);
+      EXPECT_OK(result.flush_wal);
+      EXPECT_EQ(Status::Severity::kNoError, result.severity);
+      EXPECT_EQ("val1", result.value);
+      EXPECT_EQ(0, write_buffer_manager->memory_usage());
+      EXPECT_EQ(0, write_buffer_manager->mutable_memtable_memory_usage());
+      if (c.put != PutAfterSwitch::kNone) {
+        options.env = env_;
+        Reopen(options);
+        // Compare without printing a 1 MB value on a failure.
+        const std::string value_after_reopen = Get(Key(2));
+        EXPECT_TRUE(value_after_reopen == value2)
+            << "Key(2) has " << value_after_reopen.size() << " bytes";
+        Close();
+      }
+    }
+  }
+}
+
+// A retryable SST write error gives a soft error, and its recovery is held.
+// Call A, a FlushWAL(), fails its buffer write with a retryable TimedOut,
+// which is only a hard error, and the write drops the record of Key(1). In
+// A's window, call B, a FlushWAL(sync=true) in another thread, passes both
+// stop checks while the DB is not stopped. Then A records its hard error,
+// which stops the DB, and only then B writes A's failed WAL writer and gets
+// "Seen error". B must leave the recording to A, even though the DB is
+// stopped now, because A has already recorded its own error. Otherwise, B
+// records a fatal error, and the recovery cannot keep Key(1).
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       FlushWALLeavesErrorToFailedCallAfterDBStops) {
+  recovery_listener_ = std::make_shared<RecoveryCountListener>();
+  Options options = GetManualWALFlushOptions();
+  options.max_write_buffer_number = 4;
+  // FailFlushWALDuringSoftError() loads its own sync point dependencies and
+  // clears the callbacks before call A, so the threads wait on these
+  // promises in a callback that is set in A's window.
+  std::promise<void> b_passed_stop_checks;
+  std::promise<void> a_recorded_error;
+  std::shared_future<void> a_recorded_future =
+      a_recorded_error.get_future().share();
+  std::atomic<bool> b_waited{false};
+  Status b_status;
+  port::Thread b_thread;
+  // Lets B go on and joins it. It runs after A records its error, and on
+  // every early return, so that a failed check does not leave B joinable.
+  bool b_released = false;
+  auto release_b = [&] {
+    if (!b_released) {
+      b_released = true;
+      a_recorded_error.set_value();
+    }
+    if (b_thread.joinable()) {
+      b_thread.join();
+    }
+  };
+  Defer release_b_at_exit([&] { release_b(); });
+  Status::Severity severity_after_a = Status::Severity::kNoError;
+  ASSERT_NO_FATAL_FAILURE(FailFlushWALDuringSoftError(
+      options, RetryableTimedOut(),
+      [&] {
+        // Call B is the first FlushWAL() to reach this point from now on. It
+        // holds wal_write_mutex_ here.
+        SyncPoint::GetInstance()->SetCallBack(
+            "DBImpl::FlushWAL:BeforeWriteBuffer", [&](void*) {
+              if (b_waited.exchange(true)) {
+                return;
+              }
+              b_passed_stop_checks.set_value();
+              a_recorded_future.wait();
+            });
+        b_thread =
+            port::Thread([&] { b_status = dbfull()->FlushWAL(/*sync=*/true); });
+        // The timeout makes a regression fail instead of hang.
+        EXPECT_EQ(std::future_status::ready,
+                  b_passed_stop_checks.get_future().wait_for(
+                      std::chrono::seconds(30)));
+      },
+      release_b, &severity_after_a));
+
+  EXPECT_EQ(Status::Code::kIOError, b_status.code()) << b_status.ToString();
+  // A's hard error stays. B does not record a fatal error.
+  EXPECT_EQ(Status::Severity::kHardError, severity_after_a);
+  LostBufferResult result = FinishLostBufferCase(options);
+  EXPECT_OK(result.flush_wal);
+  EXPECT_EQ(Status::Severity::kNoError, result.severity);
+  EXPECT_EQ("val1", result.value);
+}
+
+// Without manual_wal_flush, every write puts its record into the WAL file at
+// once, so the WAL-failure mark is never set. Here a retryable SST write error
+// gives a soft error, and its recovery is held. A SyncWAL() fails on the
+// current WAL. Before SyncWAL() records the error, a user Flush() switches the
+// memtable. The switch resets the failed writer and moves to a new WAL, so it
+// does not record a new, fatal error. The recovery then clears the error, and
+// writes work again. The test runs with paranoid_checks off, where the sync
+// error sets no background error, and with a retryable sync error, which gives
+// a hard error.
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       SoftErrorSwitchAfterWALSyncErrorNoManualFlush) {
+  IOStatus retryable = IOStatus::IOError("injected retryable WAL sync error");
+  retryable.SetRetryable(true);
+  struct SyncErrorCase {
+    bool paranoid_checks;
+    IOStatus sync_error;
+  };
+  const SyncErrorCase cases[] = {
+      {false, IOStatus::IOError("injected WAL sync error")},
+      {true, retryable},
+  };
+  for (const SyncErrorCase& c : cases) {
+    SCOPED_TRACE("paranoid_checks=" + std::to_string(c.paranoid_checks) + " " +
+                 c.sync_error.ToString());
+    recovery_listener_ = std::make_shared<RecoveryCountListener>();
+    Options options = GetManualWALFlushOptions();
+    options.manual_wal_flush = false;
+    options.paranoid_checks = c.paranoid_checks;
+    options.max_write_buffer_number = 4;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put(Key(0), "val0"));
+    ASSERT_NO_FATAL_FAILURE(FlushWithRetryableSSTWriteError());
+    ASSERT_OK(Put(Key(1), "val1"));
+
+    // SyncWAL() also syncs the closed WAL that the failed flush left. Only
+    // the first sync of the current WAL fails.
+    const uint64_t current_wal = dbfull()->TEST_GetCurrentLogNumber();
+    Status switch_status;
+    std::atomic<bool> fail_sync{true};
+    std::atomic<bool> in_window{false};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void* arg) {
+          if (static_cast<log::Writer*>(arg)->get_log_number() == current_wal &&
+              fail_sync.exchange(false)) {
+            fault_fs_->SetFilesystemActive(false, c.sync_error);
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
+          auto* wal_and_status =
+              static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+          if (wal_and_status->first->get_log_number() != current_wal ||
+              in_window.exchange(true)) {
+            return;
+          }
+          fault_fs_->SetFilesystemActive(true);
+          EXPECT_EQ(c.sync_error.code(), wal_and_status->second->code())
+              << wal_and_status->second->ToString();
+          switch_status = dbfull()->Flush(FlushOpts());
+        });
+    Status sync_status = dbfull()->SyncWAL();
+    ASSERT_EQ(c.sync_error.code(), sync_status.code())
+        << sync_status.ToString();
+    ASSERT_TRUE(in_window.load());
+    EXPECT_EQ(Status::Severity::kSoftError, switch_status.severity())
+        << switch_status.ToString();
+    ASSERT_LT(dbfull()->TEST_GetBGError().severity(),
+              Status::Severity::kFatalError);
+    TEST_SYNC_POINT(kReleaseRecovery);
+    recovery_listener_->WaitForRecoveryEnd();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+
+    ASSERT_OK(Put(Key(2), "val2"));
+    Close();
+    options.env = env_;
+    Reopen(options);
+    ASSERT_EQ("val1", Get(Key(1)));
+    ASSERT_EQ("val2", Get(Key(2)));
+    Close();
+  }
+}
+
+// After a WAL buffer write fails, FlushWAL() returns the background error, so
+// LockWAL(), checkpoints and backups fail too and leave nothing behind. Here
+// the error is a hard error (a retryable TimedOut is not an IOError), with no
+// automatic recovery. A manual Resume() recovers, and its flush keeps the
+// record whose buffer was dropped. Then all these calls succeed.
+TEST_F(DBErrorHandlingManualWALFlushTest,
+       FlushWALCallersFailAfterWALWriteError) {
+  Options options = GetManualWALFlushOptions();
+  // No automatic recovery, so the hard error stays until Resume().
+  options.max_bgerror_resume_count = 0;
+  DestroyAndReopen(options);
+  const std::string checkpoint_dir =
+      test::PerThreadDBPath(env_, "manual_wal_flush_checkpoint");
+  const std::string backup_dir =
+      test::PerThreadDBPath(env_, "manual_wal_flush_backup");
+  ASSERT_OK(DestroyDir(env_, checkpoint_dir));
+  ASSERT_OK(DestroyDir(env_, checkpoint_dir + ".tmp"));
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+
+  // The record of this Put() is in the WAL write buffer when its write fails.
+  ASSERT_OK(Put(Key(1), "val1"));
+  IOStatus timed_out = IOStatus::TimedOut("injected retryable WAL error");
+  timed_out.SetRetryable(true);
+  fault_fs_->SetFilesystemActive(false, timed_out);
+  ASSERT_TRUE(dbfull()->FlushWAL(/*sync=*/false).IsTimedOut());
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  ASSERT_NOK(dbfull()->FlushWAL(/*sync=*/false));
+  ASSERT_NOK(dbfull()->FlushWAL(/*sync=*/true));
+  // LockWAL() undoes its lock when FlushWAL() fails.
+  ASSERT_NOK(dbfull()->LockWAL());
+
+  Checkpoint* checkpoint_ptr = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint_ptr));
+  std::unique_ptr<Checkpoint> checkpoint(checkpoint_ptr);
+  // A log_size_for_flush this large skips the memtable flush, which would
+  // fail first because of the background error.
+  const uint64_t kNoFlush = std::numeric_limits<uint64_t>::max();
+  ASSERT_NOK(checkpoint->CreateCheckpoint(checkpoint_dir, kNoFlush));
+  ASSERT_TRUE(env_->FileExists(checkpoint_dir).IsNotFound());
+  ASSERT_TRUE(env_->FileExists(checkpoint_dir + ".tmp").IsNotFound());
+
+  BackupEngine* backup_engine_ptr = nullptr;
+  ASSERT_OK(BackupEngine::Open(env_, BackupEngineOptions(backup_dir),
+                               &backup_engine_ptr));
+  std::unique_ptr<BackupEngine> backup_engine(backup_engine_ptr);
+  ASSERT_NOK(backup_engine->CreateNewBackup(db_.get()));
+  std::vector<BackupInfo> backup_infos;
+  backup_engine->GetBackupInfo(&backup_infos);
+  ASSERT_TRUE(backup_infos.empty());
+
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_EQ(Status::Severity::kNoError, dbfull()->TEST_GetBGError().severity());
+  ASSERT_OK(dbfull()->FlushWAL(/*sync=*/true));
+  ASSERT_OK(dbfull()->LockWAL());
+  ASSERT_OK(dbfull()->UnlockWAL());
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir, kNoFlush));
+  ASSERT_OK(backup_engine->CreateNewBackup(db_.get()));
+  backup_engine->GetBackupInfo(&backup_infos);
+  ASSERT_EQ(1U, backup_infos.size());
+  ASSERT_OK(backup_engine->VerifyBackup(backup_infos[0].backup_id));
+  backup_engine.reset();
+  checkpoint.reset();
+
+  // The DB and the checkpoint keep the record.
+  Close();
+  options.env = env_;
+  Reopen(options);
+  ASSERT_EQ("val1", Get(Key(1)));
+  Close();
+  std::unique_ptr<DB> checkpoint_db;
+  ASSERT_OK(DB::OpenForReadOnly(options, checkpoint_dir, &checkpoint_db));
+  std::string value;
+  ASSERT_OK(checkpoint_db->Get(ReadOptions(), Key(1), &value));
+  ASSERT_EQ("val1", value);
+  checkpoint_db.reset();
+  ASSERT_OK(DestroyDir(env_, checkpoint_dir));
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+}
+
+// While the DB is stopped by an error that does not come from the WAL, and no
+// recovery is in progress, the WAL is healthy. FlushWAL(sync=true), LockWAL(),
+// checkpoints and backups then work, and the synced record survives a crash.
+// The test drops all unsynced data at close, as a crash would.
+class DBErrorHandlingManualWALFlushHealthyWALTest
+    : public DBErrorHandlingManualWALFlushTest {
+ public:
+  // Puts Key(1), whose record stays in the WAL write buffer, then calls
+  // FlushWAL(sync=true) and the other FlushWAL() callers while the DB is
+  // stopped, and checks that Key(1) survives the crash.
+  void CheckFlushWALWorks(Options options) {
+    ASSERT_OK(dbfull()->FlushWAL(/*sync=*/true));
+    ASSERT_OK(dbfull()->LockWAL());
+    ASSERT_OK(dbfull()->UnlockWAL());
+    const std::string backup_dir =
+        test::PerThreadDBPath(env_, "manual_wal_flush_healthy_backup");
+    ASSERT_OK(DestroyDir(env_, backup_dir));
+    BackupEngine* backup_engine_ptr = nullptr;
+    ASSERT_OK(BackupEngine::Open(env_, BackupEngineOptions(backup_dir),
+                                 &backup_engine_ptr));
+    std::unique_ptr<BackupEngine> backup_engine(backup_engine_ptr);
+    ASSERT_OK(backup_engine->CreateNewBackup(db_.get()));
+    backup_engine.reset();
+    ASSERT_OK(DestroyDir(env_, backup_dir));
+
+    // The close drops all unsynced data.
+    Close();
+    options.env = env_;
+    Reopen(options);
+    ASSERT_EQ("val1", Get(Key(1)));
+    Close();
+  }
+
+  Options GetHealthyWALOptions() {
+    Options options = GetManualWALFlushOptions();
+    fault_fs_->SetInjectUnsyncedDataLoss(true);
+    return options;
+  }
+};
+
+// A retryable MANIFEST error gives a hard error, and every recovery attempt
+// fails. Once the recovery gives up, FlushWAL(sync=true) syncs the record.
+TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest, HardErrorRecoveryFails) {
+  Options options = GetHealthyWALOptions();
+  options.bgerror_resume_retry_interval = 1;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+
+  // Every MANIFEST write fails until the recovery gives up.
+  IOStatus retryable = IOStatus::IOError("injected retryable MANIFEST error");
+  retryable.SetRetryable(true);
+  std::atomic<bool> fail_manifest{true};
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (fail_manifest.load()) {
+          fault_fs_->SetFilesystemActive(false, retryable);
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestDone",
+      [&](void*) { fault_fs_->SetFilesystemActive(true); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_TRUE(
+      dbfull()->SetOptions({{"max_successive_merges", "2"}}).IsIOError());
+  fault_fs_->SetFilesystemActive(true);
+  recovery_listener_->WaitForRecoveryEnd();
+  fail_manifest.store(false);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_GE(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kHardError);
+  ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+
+  CheckFlushWALWorks(options);
+}
+
+// With paranoid_checks=false, a failed WAL buffer write sets no background
+// error. WALIOStatusCheck() resets the WAL writer, and the WAL stays in use. A
+// later memtable switch, with or without a soft-error recovery in progress,
+// then works as usual. A later Put() and FlushWAL(sync=true) succeed, and the
+// synced record survives a crash.
+TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest,
+       IgnoredWALErrorThenMemtableSwitch) {
+  for (bool soft_error : {false, true}) {
+    SCOPED_TRACE(soft_error ? "soft-error recovery" : "no recovery");
+    recovery_listener_ = std::make_shared<RecoveryCountListener>();
+    Options options = GetHealthyWALOptions();
+    options.paranoid_checks = false;
+    // During the soft error, two memtables wait for the recovery flush. Allow
+    // more, so that writes do not stall.
+    options.max_write_buffer_number = 4;
+    DestroyAndReopen(options);
+    if (soft_error) {
+      ASSERT_OK(Put(Key(0), "val0"));
+      ASSERT_NO_FATAL_FAILURE(FlushWithRetryableSSTWriteError());
+    }
+    ASSERT_OK(Put(Key(1), "val1"));
+    fault_fs_->SetFilesystemActive(false,
+                                   IOStatus::IOError("injected WAL error"));
+    ASSERT_TRUE(dbfull()->FlushWAL(/*sync=*/false).IsIOError());
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_EQ(
+        soft_error ? Status::Severity::kSoftError : Status::Severity::kNoError,
+        dbfull()->TEST_GetBGError().severity());
+
+    // The memtable switch writes the buffer of the reset WAL writer and moves
+    // to a new WAL. During the soft error, Flush() still switches the
+    // memtable, but it returns the soft error, because flush jobs wait for the
+    // recovery.
+    Status flush_s = dbfull()->Flush(FlushOpts());
+    if (soft_error) {
+      ASSERT_EQ(Status::Severity::kSoftError, flush_s.severity())
+          << flush_s.ToString();
+    } else {
+      ASSERT_OK(flush_s);
+    }
+    ASSERT_OK(Put(Key(2), "val2"));
+    ASSERT_OK(dbfull()->FlushWAL(/*sync=*/true));
+    if (soft_error) {
+      TEST_SYNC_POINT(kReleaseRecovery);
+      recovery_listener_->WaitForRecoveryEnd();
+      SyncPoint::GetInstance()->DisableProcessing();
+      ASSERT_EQ(Status::Severity::kNoError,
+                dbfull()->TEST_GetBGError().severity());
+    }
+
+    // The close drops all unsynced data.
+    Close();
+    options.env = env_;
+    Reopen(options);
+    ASSERT_EQ("val2", Get(Key(2)));
+    // The flush (or the recovery flush) wrote Key(1) to an SST file.
+    ASSERT_EQ("val1", Get(Key(1)));
+    Close();
+    fault_fs_->SetInjectUnsyncedDataLoss(false);
+  }
+}
+
+// A MANIFEST write error that is not retryable gives a fatal error, which has
+// no recovery. FlushWAL(sync=true) syncs the record.
+TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest, FatalError) {
+  Options options = GetHealthyWALOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        fault_fs_->SetFilesystemActive(
+            false, IOStatus::IOError("injected MANIFEST error"));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_TRUE(
+      dbfull()->SetOptions({{"max_successive_merges", "2"}}).IsIOError());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_EQ(Status::Severity::kFatalError,
+            dbfull()->TEST_GetBGError().severity());
+
+  CheckFlushWALWorks(options);
+}
+
+// A WAL buffer write failure that does not become a background error
+// (paranoid_checks off, or a Busy or Incomplete status) only resets the WAL
+// writer, and the WAL stays in use. So it must not make a later FlushWAL()
+// fail when an unrelated fatal error stops the DB.
+TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest,
+       IgnoredWALErrorThenFatalError) {
+  struct IgnoredErrorCase {
+    bool paranoid_checks;
+    IOStatus wal_error;
+  };
+  const IgnoredErrorCase cases[] = {
+      {false, IOStatus::IOError("injected WAL error")},
+      {true, IOStatus::Busy("injected WAL error")},
+      {true, status_to_io_status(Status::Incomplete("injected WAL error"))},
+  };
+  for (const IgnoredErrorCase& c : cases) {
+    SCOPED_TRACE("paranoid_checks=" + std::to_string(c.paranoid_checks) + " " +
+                 c.wal_error.ToString());
+    Options options = GetHealthyWALOptions();
+    options.paranoid_checks = c.paranoid_checks;
+    DestroyAndReopen(options);
+
+    // The buffer write fails and drops the record of Key(0). No background
+    // error is set.
+    ASSERT_OK(Put(Key(0), "val0"));
+    fault_fs_->SetFilesystemActive(false, c.wal_error);
+    ASSERT_NOK(dbfull()->FlushWAL(/*sync=*/false));
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+
+    // The record of this Put() stays in the WAL write buffer. Then a MANIFEST
+    // write error that is not retryable gives a fatal error.
+    ASSERT_OK(Put(Key(1), "val1"));
+    SetOptionsWithManifestError(IOStatus::IOError("injected MANIFEST error"));
+    ASSERT_EQ(Status::Severity::kFatalError,
+              dbfull()->TEST_GetBGError().severity());
+
+    CheckFlushWALWorks(options);
+  }
+}
+
+// A write with sync=true writes and syncs its WAL record, then fsyncs the WAL
+// directory the first time. When only that directory fsync fails, the current
+// WAL lost no records, so the error must not block FlushWAL(). The WAL
+// directory stays marked as not synced, so FlushWAL(sync=true) tries the
+// directory fsync again.
+TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest, WALDirFsyncError) {
+  Options options = GetHealthyWALOptions();
+  DestroyAndReopen(options);
+  // Only the directory fsync of this thread fails. The thread is the write
+  // group leader, so it runs the directory fsync of the write below.
+  fault_fs_->SetThreadLocalErrorContext(
+      FaultInjectionIOType::kMetadataWrite, /*seed=*/7, /*one_in=*/1,
+      /*retryable=*/false, /*has_data_loss=*/false);
+  fault_fs_->EnableThreadLocalErrorInjection(
+      FaultInjectionIOType::kMetadataWrite);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  Status s = dbfull()->Put(sync_write, Key(1), "val1");
+  fault_fs_->DisableThreadLocalErrorInjection(
+      FaultInjectionIOType::kMetadataWrite);
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  ASSERT_GE(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kHardError);
+
+  ASSERT_OK(dbfull()->FlushWAL(/*sync=*/false));
+  // FlushWAL(sync=true) tries the directory fsync again, so it fails while
+  // the directory fsync fails.
+  fault_fs_->EnableThreadLocalErrorInjection(
+      FaultInjectionIOType::kMetadataWrite);
+  s = dbfull()->FlushWAL(/*sync=*/true);
+  fault_fs_->DisableThreadLocalErrorInjection(
+      FaultInjectionIOType::kMetadataWrite);
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  ASSERT_OK(dbfull()->FlushWAL(/*sync=*/true));
+  ASSERT_OK(dbfull()->LockWAL());
+  ASSERT_OK(dbfull()->UnlockWAL());
+
+  // The close drops all unsynced data. The record was synced before the
+  // first directory fsync failed.
+  Close();
+  options.env = env_;
+  Reopen(options);
+  ASSERT_EQ("val1", Get(Key(1)));
+  Close();
+}
+
+// A retryable MANIFEST error starts a recovery, and every recovery attempt
+// fails. While the recovery waits for its next attempt, FlushWAL(sync=true)
+// syncs the record.
+TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest,
+       FlushWALDuringFailingRecovery) {
+  Options options = GetHealthyWALOptions();
+  options.max_bgerror_resume_count = std::numeric_limits<int>::max();
+  // The recovery waits this long before its next attempt. The close ends the
+  // wait.
+  options.bgerror_resume_retry_interval = 600 * 1000 * 1000;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val1"));
+
+  // Every MANIFEST write fails.
+  IOStatus retryable = IOStatus::IOError("injected retryable MANIFEST error");
+  retryable.SetRetryable(true);
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void*) { fault_fs_->SetFilesystemActive(false, retryable); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestDone",
+      [&](void*) { fault_fs_->SetFilesystemActive(true); });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"RecoverFromRetryableBGIOError:BeforeWait1",
+        "FlushWALDuringFailingRecovery:FirstAttemptFailed"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_TRUE(
+      dbfull()->SetOptions({{"max_successive_merges", "2"}}).IsIOError());
+  fault_fs_->SetFilesystemActive(true);
+  TEST_SYNC_POINT("FlushWALDuringFailingRecovery:FirstAttemptFailed");
+  ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  CheckFlushWALWorks(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 TEST_F(DBErrorHandlingFSTest, ManifestWriteNoWALRetryableErrorAutoRecover) {

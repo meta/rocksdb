@@ -2522,19 +2522,92 @@ Status DBImpl::FlushWAL(const FlushWALOptions& options) {
 
 Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
   if (manual_wal_flush_) {
-    IOStatus io_s;
-    {
+    // Do not write the buffer when ErrorHandler::
+    // GetErrorBlockingManualWALFlush() says so. The check reads the atomic
+    // IsDBStopped() first, so it takes the DB mutex only while the DB is
+    // stopped. DB::Open() calls FlushWAL() with the DB mutex held, but no
+    // background error stops the DB then. The DB mutex must be taken before
+    // wal_write_mutex_, so the check runs again after wal_write_mutex_ is
+    // taken: a recovery memtable switch can reset a failed WAL writer and move
+    // to a new WAL between the first check and the buffer write.
+    // wal_write_mutex_ stays held from the second check through the buffer
+    // write, and is released before WALIOStatusCheck(), which takes the DB
+    // mutex.
+    std::optional<InstrumentedMutexLock> wl;
+    bool checked_while_stopped = false;
+    while (true) {
+      if (error_handler_.IsDBStopped()) {
+        InstrumentedMutexLock l(&mutex_);
+        Status block_s = error_handler_.GetErrorBlockingManualWALFlush();
+        if (!block_s.ok()) {
+          return block_s;
+        }
+        checked_while_stopped = true;
+      }
+      // This sync point also runs inside DB::Open(), with the DB mutex held.
+      // So a test callback here must not take the DB mutex.
+      TEST_SYNC_POINT("DBImpl::FlushWAL:AfterStopCheck");
       // We need to lock wal_write_mutex_ since logs_ might change concurrently
-      InstrumentedMutexLock wl(&wal_write_mutex_);
-      log::Writer* cur_log_writer = logs_.back().writer;
-      io_s = cur_log_writer->WriteBuffer(write_options);
+      wl.emplace(&wal_write_mutex_);
+      if (error_handler_.IsDBStopped() &&
+          (!checked_while_stopped || error_handler_.ManualWALWriteFailed())) {
+        // The DB stopped, or a WAL write failed, after the check above.
+        checked_while_stopped = false;
+        wl.reset();
+        continue;
+      }
+      break;
+    }
+    // wal_write_mutex_ is held here. Inside DB::Open(), the DB mutex is held
+    // too. So a test callback must take neither.
+    TEST_SYNC_POINT("DBImpl::FlushWAL:BeforeWriteBuffer");
+    log::Writer* cur_log_writer = logs_.back().writer;
+    // Another call can fail on this writer and set the WAL-failure mark
+    // before it records its error. For example, another FlushWAL() call
+    // (call A) fails its buffer write and sets the mark at once, under
+    // wal_write_mutex_. It records the error only later, in
+    // WALIOStatusCheck(), which takes the DB mutex. Every call that sets the
+    // mark records its own error as a background error (see
+    // ErrorHandler::MarkManualWALWriteFailed()).
+    // When the mark is set and this writer has an error, the write below
+    // fails with "Seen error. Skip writing buffer.", an IOError, and does no
+    // I/O. With manual_wal_flush, that IOError would be recorded as a fatal
+    // error, whatever the error of call A was. So this call returns the
+    // error but does not record it, and leaves the recording to call A. For
+    // example, a retryable TimedOut of call A stays a hard error, and the
+    // recovery can keep the dropped records.
+    // The DB can be stopped here, because call A can record its error after
+    // the checks above. The checks let this call through with the DB stopped
+    // only when the mark was clear, so the mark still comes from a call that
+    // records its own error. An OnBackgroundError() listener can lower that
+    // error so that the DB does not stop. Then the mark stays until
+    // ClearBGError(), and the writer error stays until a memtable switch
+    // during a recovery resets the writer. While both stay, this call returns
+    // an error without recording it.
+    const bool leave_error_to_other_call =
+        error_handler_.ManualWALWriteFailed() &&
+        cur_log_writer->file()->seen_error();
+    IOStatus io_s = cur_log_writer->WriteBuffer(write_options);
+    if (!io_s.ok() && !leave_error_to_other_call &&
+        WALErrorBecomesBGError(io_s)) {
+      // Mark the failure before WALIOStatusCheck() records it. See
+      // ErrorHandler::MarkManualWALWriteFailed().
+      error_handler_.MarkManualWALWriteFailed();
+    }
+    wl.reset();
+    if (!io_s.ok() && leave_error_to_other_call) {
+      ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                      "WAL flush error %s, left for the call that failed first",
+                      io_s.ToString().c_str());
+      return static_cast<Status>(io_s);
     }
     if (!io_s.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log, "WAL flush error %s",
                       io_s.ToString().c_str());
+      TEST_SYNC_POINT("DBImpl::FlushWAL:BeforeWALIOStatusCheck");
       // In case there is a fs error we should set it globally to prevent the
       // future writes
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, CurrentWALState::kMayHaveLostRecords);
       // whether sync or not, we should abort the rest of function upon error
       return static_cast<Status>(io_s);
     }
@@ -2583,7 +2656,7 @@ Status DBImpl::SyncWALAndApplyToManifest(uint64_t written_wal_number,
   VersionEdit synced_wals;
   Status s = SyncWalImpl(/*include_current_wal=*/true, write_options,
                          /*job_context=*/nullptr, &synced_wals,
-                         /*error_recovery_in_prog=*/false);
+                         /*retry_failed_wals=*/false);
 
   if (s.ok() && synced_wals.IsWalAddition()) {
     InstrumentedMutexLock l(&mutex_);
@@ -2613,7 +2686,7 @@ Status DBImpl::SyncWALAndApplyToManifest(uint64_t written_wal_number,
 IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                              const WriteOptions& write_options,
                              JobContext* job_context, VersionEdit* synced_wals,
-                             bool error_recovery_in_prog) {
+                             bool retry_failed_wals) {
   autovector<log::Writer*, 1> wals_to_sync;
   bool need_wal_dir_sync;
   // Number of a WAL that was active at the start of call and maybe is by
@@ -2690,7 +2763,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                        "[JOB %d] Syncing log #%" PRIu64, job_context->job_id,
                        log->get_log_number());
       }
-      if (error_recovery_in_prog) {
+      if (retry_failed_wals) {
         log->file()->reset_seen_error();
       }
       if (log->get_log_number() >= maybe_active_number) {
@@ -2719,7 +2792,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
       if (log->get_log_number() < maybe_active_number &&
           (immutable_db_options_.recycle_log_file_num > 0 ||
            !immutable_db_options_.background_close_inactive_wals)) {
-        if (error_recovery_in_prog) {
+        if (retry_failed_wals) {
           log->file()->reset_seen_error();
         }
         io_s = log->file()->Close(opts);
@@ -2744,7 +2817,12 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
     // paranoid checks disabled, WALIOStatusCheck() instead preserves the
     // legacy behavior of resetting the writer so a later operation can retry.
     if (!failed_with_previous_error || !immutable_db_options_.paranoid_checks) {
-      WALIOStatusCheck(io_s, failed_wal_number);
+      WALIOStatusCheck(
+          io_s,
+          failed_wal_number != 0 && failed_wal_number < maybe_active_number
+              ? CurrentWALState::kHealthy
+              : CurrentWALState::kMayHaveLostRecords,
+          failed_wal_number);
     }
   }
   if (io_s.ok() && need_wal_dir_sync) {

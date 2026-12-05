@@ -2760,7 +2760,7 @@ class DBImpl : public DB
   // Sets bg error if there is an error writing to WAL.
   IOStatus SyncClosedWals(const WriteOptions& write_options,
                           JobContext* job_context, VersionEdit* synced_wals,
-                          bool error_recovery_in_prog);
+                          bool retry_failed_wals);
 
   // Flush the in-memory write buffer to storage.  Switches to a new
   // log-file/memtable and writes a new descriptor iff successful. Then
@@ -3155,11 +3155,31 @@ class DBImpl : public DB
                                      log::Writer* log_writer,
                                      SequenceNumber sequence);
 
+  // The state of the current WAL after a WAL I/O error, as far as the caller
+  // knows. With manual_wal_flush, WALIOStatusCheck() marks a failure that may
+  // have lost records of the current WAL (see
+  // ErrorHandler::MarkManualWALWriteFailed()).
+  // - kMayHaveLostRecords: a buffer write of the current WAL failed, which
+  //   drops the buffer, or a sync of the current WAL failed, which leaves its
+  //   unsynced records in an unknown state. Callers also use it when they do
+  //   not know which WAL failed.
+  // - kHealthy: the current WAL lost no records. Either the sync or close of
+  //   a WAL that a memtable switch already closed failed (that switch wrote
+  //   the buffer of the closed WAL), or the WAL directory fsync failed after
+  //   the WAL files were written and synced. The failure does not set the
+  //   mark, so FlushWAL() keeps writing and syncing the current WAL.
+  enum class CurrentWALState { kMayHaveLostRecords, kHealthy };
+
+  // Sets *current_wal_state to the state of the current WAL when the write
+  // fails. With need_wal_sync, it syncs every WAL in logs_, closed WALs
+  // first, so a failed sync can be on a closed WAL. Then, with
+  // need_wal_dir_sync, it fsyncs the WAL directory.
   IOStatus WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                            log::Writer* log_writer, uint64_t* wal_used,
                            bool need_wal_sync, bool need_wal_dir_sync,
                            SequenceNumber sequence, size_t seq_inc,
-                           WalFileNumberSize& wal_file_number_size);
+                           WalFileNumberSize& wal_file_number_size,
+                           CurrentWALState* current_wal_state);
 
   IOStatus ConcurrentWriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                      uint64_t* wal_used,
@@ -3175,9 +3195,20 @@ class DBImpl : public DB
 
   // Used by WriteImpl to update bg_error_ when IO error happens, e.g., write
   // WAL, sync WAL fails, if paranoid check is enabled.
-  void WALIOStatusCheck(const IOStatus& status, uint64_t failed_wal_number = 0,
+  void WALIOStatusCheck(const IOStatus& status,
+                        CurrentWALState current_wal_state,
+                        uint64_t failed_wal_number = 0,
                         SequenceNumber failed_wal_sequence = 0,
                         SequenceNumber failed_wal_sequence_start = 0);
+
+  // Whether WALIOStatusCheck() records a WAL I/O error as a background error.
+  // If it does not (paranoid_checks is off, or the status is Busy or
+  // Incomplete), it resets the WAL writer and keeps using the WAL.
+  bool WALErrorBecomesBGError(const IOStatus& io_status) const {
+    return (immutable_db_options_.paranoid_checks && !io_status.ok() &&
+            !io_status.IsBusy() && !io_status.IsIncomplete()) ||
+           io_status.IsIOFenced();
+  }
 
   // Extends the inclusive WAL-number cutoff that must not receive more I/O.
   // This is lock-free because a WAL error can race with public SyncWAL().
@@ -3460,7 +3491,7 @@ class DBImpl : public DB
   IOStatus SyncWalImpl(bool include_current_wal,
                        const WriteOptions& write_options,
                        JobContext* job_context, VersionEdit* synced_wals,
-                       bool error_recovery_in_prog);
+                       bool retry_failed_wals);
 
   // helper function to call after some of the logs_ were synced
   void MarkLogsSynced(uint64_t up_to, bool synced_dir, VersionEdit* edit);
