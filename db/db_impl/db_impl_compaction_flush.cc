@@ -183,11 +183,11 @@ bool DBImpl::ShouldRescheduleFlushRequestToRetainUDT(
 IOStatus DBImpl::SyncClosedWals(const WriteOptions& write_options,
                                 JobContext* job_context,
                                 VersionEdit* synced_wals,
-                                bool error_recovery_in_prog) {
+                                bool retry_failed_wals) {
   TEST_SYNC_POINT("DBImpl::SyncClosedWals:Start");
 
   IOStatus io_s = SyncWalImpl(/*include_current_wal*/ false, write_options,
-                              job_context, synced_wals, error_recovery_in_prog);
+                              job_context, synced_wals, retry_failed_wals);
   if (!io_s.ok()) {
     TEST_SYNC_POINT("DBImpl::SyncClosedWals:Failed");
   } else {
@@ -274,10 +274,10 @@ Status DBImpl::FlushMemTableToOutputFile(
     // SyncClosedWals() may unlock and re-lock the wal_write_mutex multiple
     // times.
     VersionEdit synced_wals;
-    bool error_recovery_in_prog = error_handler_.IsRecoveryInProgress();
+    bool retry_failed_wals = error_handler_.CanRetryFailedWALWrites();
     mutex_.Unlock();
     log_io_s = SyncClosedWals(write_options, job_context, &synced_wals,
-                              error_recovery_in_prog);
+                              retry_failed_wals);
     mutex_.Lock();
     if (log_io_s.ok() && synced_wals.IsWalAddition()) {
       log_io_s = status_to_io_status(
@@ -641,10 +641,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     // TODO (yanqin) investigate whether we should sync the closed logs for
     // single column family case.
     VersionEdit synced_wals;
-    bool error_recovery_in_prog = error_handler_.IsRecoveryInProgress();
+    bool retry_failed_wals = error_handler_.CanRetryFailedWALWrites();
     mutex_.Unlock();
     log_io_s = SyncClosedWals(write_options, job_context, &synced_wals,
-                              error_recovery_in_prog);
+                              retry_failed_wals);
     mutex_.Lock();
     if (log_io_s.ok() && synced_wals.IsWalAddition()) {
       log_io_s = status_to_io_status(

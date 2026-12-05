@@ -580,7 +580,10 @@ void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
       return;
     }
     CheckAndSetRecoveryAndBGError(bg_err, context);
-    bool auto_recovery = auto_resume_enabled;
+    // StartRecoverFromRetryableBGIOError() below starts no recovery when
+    // bg_error_ is fatal, so do not tell the listeners that one begins.
+    bool auto_recovery = auto_resume_enabled &&
+                         bg_error_.severity() < Status::Severity::kFatalError;
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
                                           &new_bg_io_err, db_mutex_,
                                           &auto_recovery);
@@ -690,6 +693,7 @@ Status ErrorHandler::ClearBGError() {
     old_bg_error.PermitUncheckedError();
     // Clear and check the recovery IO and BG error
     is_db_stopped_.store(false, std::memory_order_release);
+    manual_wal_write_failed_.store(false, std::memory_order_release);
     bg_error_ = Status::OK();
     recovery_error_ = IOStatus::OK();
     // Recovery facts belong to one background-error episode. Keeping a
@@ -875,6 +879,13 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
   if (bg_error_.ok() || io_error.ok()) {
     return;
   }
+  if (bg_error_.severity() >= Status::Severity::kFatalError) {
+    // A retryable error can come after a fatal or unrecoverable error. Its
+    // severity is lower, so bg_error_ keeps the fatal error. No recovery can
+    // clear that error: RecoverFromRetryableBGIOError() stops after its first
+    // ResumeImpl() call. So no recovery thread starts here.
+    return;
+  }
   if (db_options_.max_bgerror_resume_count <= 0 || recovery_in_prog_) {
     // Auto resume BG error is not enabled
     return;
@@ -894,6 +905,12 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
   // Needs to be set in the same lock hold as setting BG error, otherwise
   // intervening writes could see a BG error without a recovery and bail out.
   recovery_in_prog_ = true;
+  // This sync point runs with the DB mutex held. So a test callback here must
+  // not take the DB mutex (for example, through TEST_IsRecoveryInProgress()
+  // or TEST_GetBGError()), and a test must not make this point wait for
+  // another point in a dependency. Use it only as the point that others wait
+  // for.
+  TEST_SYNC_POINT("StartRecoverFromRetryableBGIOError:RecoveryInProgress");
 
   if (recovery_thread_) {
     // Ensure only one thread can execute the join().
