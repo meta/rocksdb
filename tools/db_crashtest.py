@@ -263,6 +263,7 @@ _INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 
 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
+    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     "backup_max_size": 100 * 1024 * 1024,
     # Consider larger number when backups considered more stable
     "backup_one_in": lambda: random.choice([1000, 100000]),
@@ -279,6 +280,7 @@ default_params = {
     "charge_filter_construction": lambda: random.choice([0, 1]),
     "charge_table_reader": lambda: random.choice([0, 1]),
     "charge_file_metadata": lambda: random.choice([0, 1]),
+    "charge_readahead_buffer": lambda: random.choice([0, 1]),
     "checkpoint_one_in": lambda: random.choice([0, 0, 10000, 1000000]),
     "checkpoint_engine_max_background_operations": lambda: random.choice([4, 8]),
     "checkpoint_engine_use_link_file_when_available": lambda: random.randint(0, 1),
@@ -328,18 +330,11 @@ default_params = {
     "merge_before_filter_change_one_in": lambda: random.choice([0, 1, 10, 100]),
     "merge_before_filter_remove_deleted": lambda: random.randint(0, 1),
     "enable_compaction_on_deletion_trigger": lambda: random.choice([0, 0, 0, 1]),
-    # `inplace_update_support` is incompatible with a wide range of features.
-    # The current sanitization process is not sufficient to reliably handle
-    # this. While inplace_update_support is intended to stay on across runs
-    # in default_params, in certain runs it can be toggled off by
-    # sanitization due to some incompatible features being enabled. When
-    # inplace_update_support is off, other incompatible features such as
-    # delete range may be enabled and leave state in the DB. A later run
-    # reads default_params again with inplace_update_support on, but now
-    # operates on a DB containing delete range data from the previous run,
-    # causing stress test failures. Temporarily disabled until the
-    # sanitization can account for cross-run incompatibility.
-    "inplace_update_support": 0,
+    # inplace_update_support is chosen once per crash test series, hence no
+    # lambda; resolve_inplace_update_support() and finalize_and_sanitize() keep
+    # the features incompatible with it off for the whole series. Switching it
+    # between runs of a series has not been tested.
+    "inplace_update_support": random.choice([0] * 9 + [1]),
     "flush_one_in": lambda: random.choice([1000, 1000000]),
     "manual_wal_flush_one_in": lambda: random.choice([0, 1000]),
     "sync_wal_one_in": 0,
@@ -376,6 +371,7 @@ default_params = {
     "max_key": random.choice([100000, 25000000]),
     "max_sequential_skip_in_iterations": lambda: random.choice([1, 2, 8, 16]),
     "max_write_buffer_number": 3,
+    "metadata_block_size": lambda: random.choice([128, 512, 4096]),
     "mmap_read": lambda: random.choice([0, 0, 1]),
     # Setting `nooverwritepercent > 0` is only possible because we do not vary
     # the random seed, so the same keys are chosen by every run for disallowing
@@ -398,7 +394,8 @@ default_params = {
     "prefixpercent": 5,
     "progress_reports": 0,
     "readpercent": 45,
-    # See disabled DBWALTest.RecycleMultipleWalsCrash
+    # Disabled for recovery data loss reproduced by
+    # DBWALTest.RecycleMultipleWalsCrash. TODO: enable at random again.
     "recycle_log_file_num": 0,
     "snapshot_hold_ops": 100000,
     "sqfc_name": lambda: random.choice(["foo", "bar"]),
@@ -512,6 +509,7 @@ default_params = {
     "write_dbid_to_manifest": random.randint(0, 1),
     "track_options_file_number_in_manifest": lambda: random.randint(0, 1),
     "write_identity_file": random.randint(0, 1),
+    "prefix_seek_opt_in_only": lambda: random.randint(0, 1),
     "optimize_manifest_for_recovery": lambda: 1 if random.randint(1, 5) == 1 else 0,
     "reuse_manifest_on_open": lambda: 1 if random.randint(1, 5) == 1 else 0,
     "avoid_flush_during_recovery": lambda: random.choice(
@@ -644,9 +642,7 @@ default_params = {
     "default_temperature": lambda: random.choice(
         ["kUnknown", "kHot", "kWarm", "kCool", "kCold", "kIce"]
     ),
-    # TODO(hx235): enable `enable_memtable_insert_with_hint_prefix_extractor`
-    # after fixing the surfaced issue with delete range
-    "enable_memtable_insert_with_hint_prefix_extractor": 0,
+    "enable_memtable_insert_with_hint_prefix_extractor": lambda: random.choice([0, 1]),
     "check_multiget_consistency": lambda: random.choice([0, 0, 0, 1]),
     "check_multiget_entity_consistency": lambda: random.choice([0, 0, 0, 1]),
     "use_timed_put_one_in": lambda: random.choice([0] * 7 + [1, 5, 10]),
@@ -670,6 +666,9 @@ default_params = {
     "memtable_op_scan_flush_trigger": lambda: random.choice([0, 10, 100, 1000]),
     "memtable_avg_op_scan_flush_trigger": lambda: random.choice([0, 2, 20, 200]),
     "min_tombstones_for_range_conversion": lambda: random.choice([0, 2, 2, 4, 16]),
+    "range_tombstone_conversion_cache_invalidation_threshold": lambda: random.choice(
+        [0, 1, 16, 100, 1024]
+    ),
     "ingest_wbwi_one_in": lambda: random.choice([0, 0, 100, 500]),
     "universal_reduce_file_locking": lambda: random.randint(0, 1),
     "compression_manager": lambda: random.choice(
@@ -990,10 +989,39 @@ def apply_liveness_remote_defaults(params, args):
             DEFAULT_LIVENESS_NO_PROGRESS_TIMEOUT_SEC
             * REMOTE_DB_LIVENESS_TIMEOUT_MULTIPLIER
         )
+    # Run fewer CompactRange calls, so that queued manual compactions do not
+    # starve automatic compaction for longer than the no-progress timeout.
+    #
+    # Background: while an exclusive manual compaction waits in the queue,
+    # RocksDB schedules no automatic compaction for any column family. About
+    # half of the db_stress CompactRange calls are exclusive. On a remote DB,
+    # manual compactions are slow. In one observed run, each one took about 40
+    # to 100 seconds. By default, default_params picks compact_range_one_in
+    # from 1000 and 1000000. At 1000, CompactRange calls arrive about 10 times
+    # faster than the exclusive ones can run one at a time (an estimate from
+    # the same run). The queue then never empties, the number of L0 files
+    # reaches level0_stop_writes_trigger, and writes stay blocked until the
+    # liveness watchdog aborts the test.
+    #
+    # 20000 makes CompactRange 20 times less frequent than 1000. By the same
+    # estimate, exclusive manual compactions then keep their one-at-a-time
+    # queue busy about half of the time, so the queue drains and CompactRange
+    # still gets coverage. The other value, 1000000, is the same as in
+    # default_params.
+    if getattr(args, "compact_range_one_in", None) is None:
+        params["compact_range_one_in"] = lambda: random.choice([20000, 1000000])
+    # A very low periodic_compaction_seconds makes compaction rewrite young files in
+    # a loop, and on a remote DB deleting the obsolete files blocks flushes until
+    # the liveness watchdog aborts. At 1800, each file is rewritten at most about
+    # every half hour. An offpeak window would mark files just rewritten as due
+    # again, so daily_offpeak_time_utc is cleared too.
+    if getattr(args, "periodic_compaction_seconds", None) is None:
+        params["periodic_compaction_seconds"] = lambda: random.choice([0, 1800])
+    if getattr(args, "daily_offpeak_time_utc", None) is None:
+        params["daily_offpeak_time_utc"] = ""
 
 
 simple_default_params = {
-    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     "column_families": 1,
     # TODO: re-enable once internal task T124324915 is fixed.
     # "experimental_mempurge_threshold": lambda: 10.0*random.random(),
@@ -1029,8 +1057,6 @@ full_external_table_params = {
     "target_file_size_base": 1024 * 1024,
     "target_file_size_multiplier": 1,
     "write_buffer_size": 1024 * 1024,
-    # RocksDB permits TTL only for factories identifying as block-based.
-    "compaction_ttl": 0,
     # Exercise range deletions while keeping the workload at 100%.
     "delpercent": 4,
     "delrangepercent": 1,
@@ -1043,8 +1069,6 @@ full_external_table_params = {
     # WAL-disabled WBWI state can be lost on a crash before the ingested
     # memtable is flushed, which the expected-state recovery cannot reconstruct.
     "ingest_wbwi_one_in": 0,
-    # RocksDB permits periodic compaction only for block-based factories.
-    "periodic_compaction_seconds": 0,
     # Full external tables do not persist sequence-number-to-time mappings.
     "preclude_last_level_data_seconds": 0,
     "preserve_internal_time_seconds": 0,
@@ -1082,7 +1106,7 @@ cf_consistency_params = {
     "ingest_external_file_one_in": 0,
     # `CfConsistencyStressTest::TestIterateAgainstExpected()` is not implemented.
     "verify_iterator_with_expected_state_one_in": 0,
-    "memtablerep": random.choice(["skip_list"] * 9 + ["vector"]),
+    "memtablerep": random.choice(["skip_list"] * 8 + ["vector", "sorted_hash"]),
 }
 
 cf_lifecycle_params = {
@@ -1207,6 +1231,11 @@ txn_params = {
     # frequency low to reduce stalls
     "commit_bypass_memtable_one_in": random.choice([0] * 2 + [500, 1000]),
     "two_write_queues": lambda: random.choice([0, 1]),
+    # txn_write_batch_flush_threshold stays at 0; see its db_stress help text.
+
+    # Sets TransactionDBOptions::rollback_merge_operands. Both values are
+    # tested: true makes rollbacks undo merge operands, false is the default.
+    "txn_rollback_merge_operands": lambda: random.choice([0, 1]),
 }
 
 # For optimistic transaction db
@@ -1313,7 +1342,6 @@ ts_params = {
     "user_timestamp_size": 8,
     # Below flag is randomly picked once and kept consistent in following runs.
     "persist_user_defined_timestamps": random.choice([0, 1, 1]),
-    "use_merge": 0,
     # Causing failures and not yet compatible
     "use_multiscan": 0,
     "use_full_merge_v1": 0,
@@ -1326,9 +1354,6 @@ ts_params = {
     # TrieIndexFactory requires plain BytewiseComparator, but timestamps use
     # BytewiseComparator.u64ts.
     "use_trie_index": 0,
-    # when test_best_efforts_recovery == true, disable_wal becomes 0.
-    # TODO: Re-enable this once we fix WAL + Remote Compaction in Stress Test
-    "remote_compaction_worker_threads": 0,
 }
 
 tiered_params = {
@@ -1421,14 +1446,117 @@ multiops_txn_params = {
     "commit_bypass_memtable_one_in": random.choice([0] * 4 + [100]),
 }
 
+# Settings that select a test profile, fixed for a whole crash test series by a
+# preset or the command line, that cannot be combined with
+# inplace_update_support.
+_INPLACE_UPDATE_INCOMPATIBLE_PROFILE_PARAMS = (
+    "best_efforts_recovery",
+    "enable_blob_direct_write",
+    "file_scope_wal_write_faults",
+    "test_cf_consistency",
+    "test_multi_ops_txns",
+    "use_optimistic_txn",
+    "use_txn",
+)
+# Features that finalize_and_sanitize() turns off in every run of a series with
+# inplace_update_support. Explicitly enabling one of them on the command line
+# keeps inplace_update_support off for the series instead.
+_INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS = (
+    "acquire_snapshot_one_in",
+    "allow_concurrent_memtable_write",
+    "check_multiget_consistency",
+    "check_multiget_entity_consistency",
+    "compact_range_one_in",
+    "disable_wal",
+    "iterpercent",
+    "lazy_entity_read_one_in",
+    "manual_wal_flush_one_in",
+    "memtable_verify_per_key_checksum_on_seek",
+    "prefixpercent",
+    "remote_compaction_worker_threads",
+    "sync_fault_injection",
+    "test_batches_snapshots",
+    "unordered_write",
+)
+
+
+def inplace_update_support_profile_conflicts(params):
+    conflicts = [
+        name
+        for name in _INPLACE_UPDATE_INCOMPATIBLE_PROFILE_PARAMS
+        if callable(params.get(name)) or params.get(name) not in (None, 0)
+    ]
+    memtablerep = params.get("memtablerep")
+    if callable(memtablerep) or memtablerep in ("vector", "sorted_hash"):
+        conflicts.append("memtablerep")
+    return conflicts
+
+
+def resolve_inplace_update_support(params, args, unknown_params):
+    # Called once per crash test series, after presets and command line
+    # arguments are merged into `params`, so that every run uses the same
+    # inplace_update_support.
+    if params.get("inplace_update_support", 0) != 1:
+        return
+    conflicts = inplace_update_support_profile_conflicts(params)
+    conflicts += [
+        name
+        for name in _INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS
+        if getattr(args, name, None) not in (None, 0)
+    ]
+    # Unknown arguments are forwarded to db_stress without being checked here,
+    # so only use inplace_update_support with them when explicitly requested.
+    if unknown_params and getattr(args, "inplace_update_support", None) is None:
+        conflicts.append("unparsed db_stress arguments")
+    if conflicts:
+        print(
+            "inplace_update_support is off for all runs as it is incompatible "
+            "with: " + ", ".join(conflicts) + "\n"
+        )
+        params["inplace_update_support"] = 0
+
 
 def finalize_and_sanitize(src_params):
     dest_params = {k: v() if callable(v) else v for (k, v) in src_params.items()}
     apply_cache_and_write_buffer_size_multiplier(dest_params)
+    # inplace_update_support is fixed for the whole series, so turn off the
+    # features incompatible with it in every run rather than turning it off in
+    # some runs. Profiles that cannot be turned off here must have been ruled
+    # out by resolve_inplace_update_support().
+    if dest_params.get("inplace_update_support", 0) == 1:
+        profile_conflicts = inplace_update_support_profile_conflicts(dest_params)
+        if profile_conflicts:
+            raise ValueError(
+                "inplace_update_support=1 is incompatible with "
+                + ", ".join(profile_conflicts)
+            )
+        # Iterators and seek-time key checksum verification can see an entry
+        # while it is being updated in place.
+        dest_params["readpercent"] += dest_params["prefixpercent"]
+        dest_params["prefixpercent"] = 0
+        dest_params["memtable_verify_per_key_checksum_on_seek"] = 0
+        # Rejected together with inplace_update_support by db_stress or
+        # RocksDB, or otherwise unsupported with it.
+        dest_params["test_batches_snapshots"] = 0
+        dest_params["allow_concurrent_memtable_write"] = 0
+        dest_params["unordered_write"] = 0
+        dest_params["remote_compaction_worker_threads"] = 0
+        # Lazy entity reads are checked against eager reads under a snapshot,
+        # but DB::GetSnapshot() returns nullptr with inplace_update_support.
+        dest_params["lazy_entity_read_one_in"] = 0
+        # inplace_update_support does not update sequence number. Our stress test recovery
+        # logic for unsynced data loss relies on max sequence number stored
+        # in MANIFEST, so they don't work together.
+        dest_params["sync_fault_injection"] = 0
+        dest_params["disable_wal"] = 0
+        dest_params["manual_wal_flush_one_in"] = 0
     # Merge-before-filter is only interesting with merges, so use them in about
-    # 3/4 of those runs. Later rules can still turn merges off.
+    # 3/4 of those runs. Do this only when the profile leaves use_merge random:
+    # some profiles, such as cf_lifecycle_params, set use_merge=0 on purpose.
+    # Later rules can still turn merges off.
     if (
-        dest_params.get("enable_compaction_filter", 0) == 1
+        callable(src_params.get("use_merge"))
+        and dest_params.get("enable_compaction_filter", 0) == 1
         and dest_params.get("merge_before_compaction_filter", 0) == 1
         and dest_params.get("use_merge", 0) == 0
     ):
@@ -1452,8 +1580,6 @@ def finalize_and_sanitize(src_params):
         # range tombstone conversion is enabled, because conversion must see
         # the full relevant SST set before synthesizing a memtable tombstone.
         dest_params["use_sqfc_for_range_queries"] = 0
-        # Delete range not compatible with inplace_update_support
-        dest_params["inplace_update_support"] = 0
     if (
         dest_params["use_direct_io_for_flush_and_compaction"] == 1
         or dest_params["use_direct_reads"] == 1
@@ -1496,7 +1622,7 @@ def finalize_and_sanitize(src_params):
         # Unsupported here:
         #   * WAL replay / best-efforts recovery
         #   * broad dynamic blob option changes and blob GC
-        #   * merge / transaction variants and parallel write queue modes
+        #   * transaction variants and parallel write queue modes
         #   * secondary / backup / checkpoint / ingest style APIs that reason
         #     about active files directly
         dest_params["enable_blob_files"] = 1
@@ -1511,10 +1637,6 @@ def finalize_and_sanitize(src_params):
         dest_params["enable_pipelined_write"] = 0
         dest_params["two_write_queues"] = 0
         dest_params["unordered_write"] = 0
-        # Keep inplace updates off. The later inplace_update_support
-        # sanitization intentionally forces disable_wal=0 for its own recovery
-        # assumptions, which would silently undo the BDW crash-test profile.
-        dest_params["inplace_update_support"] = 0
         # Direct write is implemented only for integrated BlobDB, without
         # dynamic blob option changes or background blob GC.
         dest_params["use_blob_db"] = 0
@@ -1524,8 +1646,6 @@ def finalize_and_sanitize(src_params):
         dest_params["blob_garbage_collection_force_threshold"] = 1.0
         dest_params["blob_compaction_readahead_size"] = 0
         dest_params["blob_file_starting_level"] = 0
-        dest_params["use_merge"] = 0
-        dest_params["use_full_merge_v1"] = 0
         dest_params["use_timed_put_one_in"] = 0
         # Wide-column PutEntity/GetEntity/MultiGetEntity are now compatible
         # with this profile. AttributeGroup exercises a different path that
@@ -1580,8 +1700,12 @@ def finalize_and_sanitize(src_params):
         dest_params["ingest_external_file_one_in"] = 0
         dest_params["ingest_wbwi_one_in"] = 0
 
-    if dest_params.get("memtablerep") == "vector":
-        dest_params["inplace_update_support"] = 0
+    if dest_params.get("memtablerep") == "sorted_hash":
+        dest_params["user_timestamp_size"] = 0
+    # The hash skip list memtable does not support concurrent inserts. The
+    # skip list, vector and sorted hash memtables do.
+    if dest_params.get("memtablerep") == "prefix_hash":
+        dest_params["allow_concurrent_memtable_write"] = 0
 
     # only skip list memtable representation supports paranoid memory checks
     if dest_params.get("memtablerep") != "skip_list":
@@ -1590,7 +1714,6 @@ def finalize_and_sanitize(src_params):
 
     if dest_params["test_batches_snapshots"] == 1:
         dest_params["enable_compaction_filter"] = 0
-        dest_params["inplace_update_support"] = 0
         # TODO(hx235): enable test_batches_snapshots with fault injection after stabilizing the CI
         dest_params["write_fault_one_in"] = 0
         dest_params["metadata_write_fault_one_in"] = 0
@@ -1605,7 +1728,6 @@ def finalize_and_sanitize(src_params):
     # incompatible, so force blob-related toggles off even if they came from
     # command-line overrides or another preset.
     if dest_params.get("best_efforts_recovery") == 1:
-        dest_params["inplace_update_support"] = 0
         dest_params["enable_blob_files"] = 0
         dest_params["enable_blob_garbage_collection"] = 0
         dest_params["allow_setting_blob_options_dynamically"] = 0
@@ -1614,7 +1736,6 @@ def finalize_and_sanitize(src_params):
     # Remote Compaction Incompatible Tests and Features
     if dest_params.get("remote_compaction_worker_threads", 0) > 0:
         # Disable Incompatible Ones
-        dest_params["inplace_update_support"] = 0
         dest_params["checkpoint_one_in"] = 0
         dest_params["use_timed_put_one_in"] = 0
         dest_params["test_secondary"] = 0
@@ -1679,22 +1800,6 @@ def finalize_and_sanitize(src_params):
     ):
         dest_params["delpercent"] += dest_params["delrangepercent"]
         dest_params["delrangepercent"] = 0
-    # Since the value of inplace_update_support needs to be fixed across runs,
-    # we disable other incompatible options here instead of disabling
-    # inplace_update_support based on other option values, which may change
-    # across runs.
-    if dest_params["inplace_update_support"] == 1:
-        dest_params["delpercent"] += dest_params["delrangepercent"]
-        dest_params["delrangepercent"] = 0
-        dest_params["readpercent"] += dest_params["prefixpercent"]
-        dest_params["prefixpercent"] = 0
-        dest_params["allow_concurrent_memtable_write"] = 0
-        # inplace_update_support does not update sequence number. Our stress test recovery
-        # logic for unsynced data loss relies on max sequence number stored
-        # in MANIFEST, so they don't work together.
-        dest_params["sync_fault_injection"] = 0
-        dest_params["disable_wal"] = 0
-        dest_params["manual_wal_flush_one_in"] = 0
     if (
         dest_params.get("sync_fault_injection") == 1
         or dest_params.get("disable_wal") == 1
@@ -1736,9 +1841,6 @@ def finalize_and_sanitize(src_params):
         dest_params["write_fault_one_in"] = 0
         dest_params["reopen"] = 0
         dest_params["manual_wal_flush_one_in"] = 0
-        # disableWAL and recycle_log_file_num options are not mutually
-        # compatible at the moment
-        dest_params["recycle_log_file_num"] = 0
     if dest_params.get("open_files", 1) != -1:
         # Compaction TTL and periodic compactions are only compatible
         # with open_files = -1
@@ -1746,7 +1848,8 @@ def finalize_and_sanitize(src_params):
         dest_params["periodic_compaction_seconds"] = 0
     if dest_params.get("compaction_style", 0) == 2:
         # Disable compaction TTL in FIFO compaction, because right
-        # now assertion failures are triggered.
+        # now assertion failures are triggered. FIFO would also delete files
+        # older than the TTL, which the expected state cannot track.
         dest_params["compaction_ttl"] = 0
         dest_params["periodic_compaction_seconds"] = 0
         # FIFO compaction is not supported with open_files_async
@@ -1814,20 +1917,36 @@ def finalize_and_sanitize(src_params):
         dest_params["commit_bypass_memtable_one_in"] = 0
         # not compatible with Remote Compaction yet
         dest_params["remote_compaction_worker_threads"] = 0
+        # Pipelined write does not support seq_per_batch, which WritePrepared
+        # and WriteUnprepared use.
+        dest_params["enable_pipelined_write"] = 0
+    # txn_write_batch_flush_threshold applies only to pessimistic transactions
+    # with the WRITE_UNPREPARED write policy, and txn_rollback_merge_operands
+    # only to pessimistic transactions.
+    is_pessimistic_txn = (
+        dest_params.get("use_txn", 0) == 1
+        and dest_params.get("use_optimistic_txn", 0) != 1
+    )
+    if not is_pessimistic_txn or dest_params.get("txn_write_policy", 0) != 2:
+        dest_params["txn_write_batch_flush_threshold"] = 0
+    if not is_pessimistic_txn:
+        dest_params["txn_rollback_merge_operands"] = 0
     # TODO(hx235): enable test_multi_ops_txns with fault injection after stabilizing the CI
     if dest_params.get("test_multi_ops_txns") == 1:
         dest_params["write_fault_one_in"] = 0
         dest_params["metadata_write_fault_one_in"] = 0
         dest_params["read_fault_one_in"] = 0
         dest_params["metadata_read_fault_one_in"] = 0
+        dest_params["open_write_fault_one_in"] = 0
+        dest_params["open_metadata_write_fault_one_in"] = 0
+        dest_params["open_read_fault_one_in"] = 0
+        dest_params["open_metadata_read_fault_one_in"] = 0
         if dest_params.get("txn_write_policy", 0) != 0:
             # TODO: should any of this change for WUP (txn_write_policy==2)?
             dest_params["wp_snapshot_cache_bits"] = 1
             # try small wp_commit_cache_bits, e.g. 0 once we explore storing full
             # commit sequence numbers in commit cache
             dest_params["wp_commit_cache_bits"] = 10
-            # pipeline write is not currnetly compatible with WritePrepared txns
-            dest_params["enable_pipelined_write"] = 0
             # OpenReadOnly after checkpoint is not currently compatible with WritePrepared txns
             dest_params["checkpoint_one_in"] = 0
             # Required to be 1 in order to use commit-time-batch
@@ -2106,11 +2225,6 @@ def finalize_and_sanitize(src_params):
     if dest_params.get("skip_stats_update_on_db_open", 0) == 0:
         dest_params["open_files_async"] = 0
 
-    # inplace update and key checksum verification during seek would cause race condition
-    # Therefore, when inplace_update_support is enabled, disable memtable_verify_per_key_checksum_on_seek
-    if dest_params["inplace_update_support"] == 1:
-        dest_params["memtable_verify_per_key_checksum_on_seek"] = 0
-
     # allow_resumption requires remote compaction
     if dest_params.get("remote_compaction_worker_threads", 0) == 0:
         dest_params["allow_resumption_one_in"] = 0
@@ -2265,26 +2379,51 @@ def gen_cmd_params(args, unknown_params=None):
         and params.get("test_secondary", 0) == 0
         and random.choice([0] * 9 + [1]) == 1
     ):
-        params.update(
-            random.choice(
-                [
-                    blob_params,
-                    blob_direct_write_params,
-                    blob_direct_write_get_entity_params,
-                    blob_direct_write_multi_get_entity_params,
-                ]
-            )
-        )
+        blob_profiles = [blob_params]
+        # Blob direct write turns off transactions and user-defined timestamps,
+        # so it would silently drop the feature these flavors exist to test.
+        if not (
+            args.txn or args.optimistic_txn or args.test_multiops_txn or args.enable_ts
+        ) and getattr(args, "inplace_update_support", None) != 1:
+            blob_profiles += [
+                blob_direct_write_params,
+                blob_direct_write_get_entity_params,
+                blob_direct_write_multi_get_entity_params,
+            ]
+        params.update(random.choice(blob_profiles))
 
     if "compaction_style" not in params:
-        # Default to leveled compaction
-        # TODO: Fix "Unsafe to store Seq later" with tiered+leveled and
-        # enable that combination rather than falling back to universal.
-        params["compaction_style"] = 0 if not args.test_tiered_storage else 1
+        # Fixed for the series, so that each run reopens the DB with the
+        # compaction style that wrote it. (Whitebox check modes 1 and 2 switch
+        # to universal and FIFO on a fresh DB.)
+        if args.test_tiered_storage:
+            params["compaction_style"] = random.choice([0, 1])
+        elif (
+            args.test_type == "liveness"
+            or args.cf_lifecycle
+            or args.test_full_external_table
+        ):
+            # These profiles do not kill and verify (liveness), do not verify
+            # data (CF lifecycle), or fix their own table setup.
+            params["compaction_style"] = 0
+        else:
+            # 70% leveled, 25% universal, 5% FIFO. finalize_and_sanitize()
+            # keeps FIFO from dropping files, which the expected state cannot
+            # track.
+            params["compaction_style"] = random.choice([0] * 14 + [1] * 5 + [2])
 
     for k, v in vars(args).items():
         if v is not None:
             params[k] = v
+
+    if (
+        params["compaction_style"] == 1
+        and not args.test_tiered_storage
+        and random.randint(0, 1) == 1
+    ):
+        # Single-level universal has a lot of special logic. num_levels must
+        # not shrink between runs of a series.
+        params["num_levels"] = 1
 
     # With the default 16 KiB blocks an SST has only a few dozen separators.
     # Smaller blocks give the trie more buckets and nodes, and user keys whose
@@ -2329,6 +2468,7 @@ def gen_cmd_params(args, unknown_params=None):
         "open_metadata_write_fault_one_in",
         "open_read_fault_one_in",
         "open_write_fault_one_in",
+        "inplace_update_support",
     ]
     has_explicit_file_scope_conflict = any(
         getattr(args, flag, None) not in (None, 0)
@@ -2365,6 +2505,7 @@ def gen_cmd_params(args, unknown_params=None):
     if args.test_type == "liveness":
         apply_liveness_remote_defaults(params, args)
         params.update(no_fault_injection_params)
+    resolve_inplace_update_support(params, args, unknown_params)
 
     # DB paths must not change between the crash and recovery processes.
     wbm_flush_policy = params["wbm_flush_policy"]
@@ -3350,6 +3491,8 @@ def main():
 
     for k, v in all_params.items():
         parser.add_argument("--" + k, type=type(v() if callable(v) else v))
+    # Parsed so that sanitization sees an explicit compaction style.
+    parser.add_argument("--compaction_style", type=int, choices=[0, 1, 2])
     # unknown_args are passed directly to db_stress
 
     args, unknown_args = parser.parse_known_args(remain_args)

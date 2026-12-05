@@ -10,7 +10,11 @@
 #include "util/compression_context_cache.h"
 
 #include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <utility>
 
+#include "port/port.h"
 #include "util/compression.h"
 #include "util/core_local.h"
 
@@ -32,7 +36,7 @@ struct ZSTDCachedData {
   char
       padding[(CACHE_LINE_SIZE -
                (sizeof(ZSTDUncompressCachedData) + sizeof(std::atomic<void*>)) %
-                   CACHE_LINE_SIZE)];  // unused padding field
+                   CACHE_LINE_SIZE)]{};  // unused padding field
 
   ZSTDCachedData() : zstd_uncomp_sentinel_(&uncomp_cached_data_) {}
   ~ZSTDCachedData() = default;

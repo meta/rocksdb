@@ -597,6 +597,7 @@ static CompactionServiceOptionsOverride CreateOverrideOptions(
   CompactionServiceOptionsOverride override_options{
       .env = options.env,
       .file_checksum_gen_factory = options.file_checksum_gen_factory,
+      .comparator = options.comparator,
       .merge_operator = options.merge_operator,
       .compaction_filter = options.compaction_filter,
       .compaction_filter_factory = options.compaction_filter_factory,
@@ -711,6 +712,9 @@ static void ProcessCompactionResult(
       // primary db instance failure.
       fprintf(stdout, "Failed to run OpenAndCompact(%s): %s\n",
               job_info.db_name.c_str(), s.ToString().c_str());
+      // stdout is block-buffered when it is a pipe (as in the crash test).
+      // Flush it, so the line is not lost if the process aborts later.
+      fflush(stdout);
     }
   } else {
     // Track successful completion time
@@ -894,6 +898,9 @@ std::vector<int64_t> GenerateNKeys(ThreadState* thread, int num_keys,
 }
 
 size_t GenerateValue(uint32_t rand, char* v, size_t max_sz) {
+  if (FLAGS_structured_key_value) {
+    return GenerateStructuredValue(rand, v, max_sz);
+  }
   size_t value_sz =
       ((rand % kRandomValueMaxFactor) + 1) * FLAGS_value_size_mult;
   assert(value_sz <= max_sz && value_sz >= sizeof(uint32_t));

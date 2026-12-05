@@ -5,15 +5,28 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
+#include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "rocksdb/data_structure.h"
 #include "rocksdb/db.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
 
 namespace ROCKSDB_NAMESPACE {
+class FileSystem;
+
 namespace experimental {
 
 // Supported only for Leveled compaction
@@ -41,6 +54,50 @@ Status PromoteL0(DB* db, ColumnFamilyHandle* column_family,
 Status GetFileChecksumsFromCurrentManifest(FileSystem* fs,
                                            const std::string& dbname,
                                            FileChecksumList* checksum_list);
+
+// Reads the DB ID (see DB::GetDbIdentity()) that a MANIFEST file records,
+// without opening the DB. manifest_path is the path of one MANIFEST file, not a
+// DB directory, so no CURRENT file is needed. While
+// DBOptions::write_dbid_to_manifest is true, RocksDB writes the DB ID as the
+// first record of each new MANIFEST file. The DB ID stays the same when the DB
+// reopens or starts a new MANIFEST file, and a physical copy of the DB keeps
+// it. RepairDB() gives the DB a new DB ID.
+//
+// The file is read until the first record that has a DB ID. Returns NotFound
+// when no record has one, for example in a MANIFEST file written with
+// write_dbid_to_manifest=false. A record that is truncated at the end of the
+// file counts as the end of the file, so an empty or truncated file also
+// returns NotFound. Returns the first error when the file cannot be read, a
+// record fails its checksum, or a record cannot be decoded. Damaged records are
+// never skipped.
+//
+// This function does not write. It can read the MANIFEST file of an open DB:
+// the DB ID is in the first record of a new MANIFEST file, so records that the
+// DB appends later do not change the result.
+Status GetDbIdentityFromManifest(FileSystem* fs,
+                                 const std::string& manifest_path,
+                                 std::string* db_id);
+
+// Reads the column families that a MANIFEST file records, without opening the
+// DB, as a map from column family ID (see ColumnFamilyHandle::GetID()) to name.
+// manifest_path is the path of one MANIFEST file, not a DB directory. The map
+// holds the default column family (ID 0) and each column family that a record
+// adds and no later record drops, so the whole file is read.
+//
+// A record that is truncated at the end of the file counts as the end of the
+// file, and the records of an atomic group that the file does not complete are
+// not applied. Returns Corruption when no record of the file is applied, for
+// example when the file is empty or its only record is truncated. Returns
+// the first error when the file cannot be read, a record fails its checksum, a
+// record cannot be decoded, the records of an atomic group are not consistent,
+// or a record adds a column family ID that the file already has or drops one
+// that it does not have.
+//
+// This function does not write. It can read the MANIFEST file of an open DB,
+// but the result can then be out of date on return.
+Status GetColumnFamiliesFromManifest(
+    FileSystem* fs, const std::string& manifest_path,
+    std::map<uint32_t, std::string>* column_families);
 
 struct UpdateManifestForFilesStateOptions {
   // When true, read current file temperatures from FileSystem and update in

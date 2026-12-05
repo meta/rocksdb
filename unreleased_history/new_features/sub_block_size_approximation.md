@@ -1,0 +1,1 @@
+Added `SizeApproximationOptions::sub_block_estimation_mode` (`kNone`, `kBlockCacheOnly`, `kReadDataBlocks`) to refine `DB::GetApproximateSizes()` estimates for per-SST ranges within one data block, in the last data block past EOF, or across two adjacent data blocks.

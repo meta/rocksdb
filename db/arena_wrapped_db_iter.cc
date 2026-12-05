@@ -12,6 +12,7 @@
 #include "memory/arena.h"
 #include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
 #include "table/internal_iterator.h"
 #include "table/iterator_wrapper.h"
@@ -67,6 +68,14 @@ void ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter::operator()(
   }
   assert(db_impl != nullptr);
 
+  // While the column family is live, other owners keep the count above 2, so
+  // this drops the reference without the DB mutex. Dropping one of the last
+  // two references can free the column family, so that takes the DB mutex.
+  if (cfd->UnrefIfNotLastTwo()) {
+    return;
+  }
+  TEST_SYNC_POINT(
+      "ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter:BeforeDBMutexLock");
   InstrumentedMutexLock lock(db_impl->mutex());
   cfd->UnrefAndTryDelete();
 }
@@ -277,8 +286,12 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
     }
   }
 
+  // Keeping the current internal iterator and only advancing its sequence
+  // number relies on the memtable iterator seeing later inserts.
+  const bool memtable_iter_sees_new_writes =
+      cfd->ioptions().memtable_factory->IsTailingIteratorSupported();
   while (true) {
-    if (sv_number_ != cur_sv_number) {
+    if (sv_number_ != cur_sv_number || !memtable_iter_sees_new_writes) {
       DoRefresh(snapshot, cur_sv_number);
       break;
     } else {

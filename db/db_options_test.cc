@@ -337,6 +337,28 @@ TEST_F(DBOptionsTest, SanitizeAsyncWalPrecreateWithWalRecycle) {
   ASSERT_TRUE(sanitized_options.async_wal_precreate);
 }
 
+TEST_F(DBOptionsTest, PipelinedWriteIncompatibleOptions) {
+  // Each option opens on its own but is rejected at open together with
+  // enable_pipelined_write, rather than failing every write after open.
+  const std::vector<std::pair<std::string, std::function<void(Options*)>>>
+      cases = {
+          {"unordered_write", [](Options* o) { o->unordered_write = true; }},
+          {"atomic_flush", [](Options* o) { o->atomic_flush = true; }},
+          {"two_write_queues", [](Options* o) { o->two_write_queues = true; }},
+      };
+  for (const auto& [name, set_option] : cases) {
+    SCOPED_TRACE(name);
+    Options options;
+    options.env = env_;
+    set_option(&options);
+    Reopen(options);
+    ASSERT_OK(Put("key", "value"));
+
+    options.enable_pipelined_write = true;
+    ASSERT_EQ(TryReopen(options).code(), Status::Code::kInvalidArgument);
+  }
+}
+
 TEST_F(DBOptionsTest, ImmutableVerifySstUniqueIdInManifest) {
   Options options;
   options.env = env_;
@@ -515,9 +537,16 @@ TEST_F(DBOptionsTest, SetMutableTableOptions) {
   ASSERT_EQ(c_bbto->block_size, 16384);
   ASSERT_EQ(c_bbto->block_restart_interval, 11);
 
-  // Trying to change the table factory fails
+  // Trying to change the table factory fails while ttl or periodic compaction
+  // is on
   ASSERT_NOK(dbfull()->SetOptions(
       cfh, {{"table_factory", TableFactory::kPlainTableName()}}));
+  ASSERT_OK(dbfull()->SetOptions(
+      cfh, {{"ttl", "0"}, {"periodic_compaction_seconds", "172800"}}));
+  ASSERT_TRUE(dbfull()
+                  ->SetOptions(
+                      cfh, {{"table_factory", TableFactory::kPlainTableName()}})
+                  .IsNotSupported());
 
   // Set some on the table and some on the Column Family
   ASSERT_OK(dbfull()->SetOptions(
@@ -560,7 +589,7 @@ TEST_F(DBOptionsTest, SetWithCustomMemTableFactory) {
   options.env = env_;
   options.disable_auto_compactions = false;
 
-  options.memtable_factory.reset(new DummySkipListFactory());
+  options.memtable_factory = std::make_shared<DummySkipListFactory>();
   Reopen(options);
 
   ColumnFamilyHandle* cfh = dbfull()->DefaultColumnFamily();
@@ -1039,8 +1068,9 @@ TEST_F(DBOptionsTest, SetStatsDumpPeriodSec) {
   Reopen(options);
   ASSERT_EQ(5u, dbfull()->GetDBOptions().stats_dump_period_sec);
 
+  Random rnd(301);
   for (int i = 0; i < 20; i++) {
-    unsigned int num = rand() % 5000 + 1;
+    unsigned int num = rnd.Uniform(5000) + 1;
     ASSERT_OK(dbfull()->SetDBOptions(
         {{"stats_dump_period_sec", std::to_string(num)}}));
     ASSERT_EQ(num, dbfull()->GetDBOptions().stats_dump_period_sec);
@@ -1053,6 +1083,7 @@ TEST_F(DBOptionsTest, SetStatsDumpPeriodSecRace) {
   // state of the option and the behavior in effect for the DB, after the last
   // modification to that option (indefinite inconsistency).
   std::vector<std::thread> threads;
+  threads.reserve(12);
   for (int i = 0; i < 12; i++) {
     threads.emplace_back([this, i]() {
       ASSERT_OK(dbfull()->SetDBOptions(
@@ -1076,6 +1107,7 @@ TEST_F(DBOptionsTest, SetOptionsAndFileRace) {
   // state of the option and what is persisted in the options file, after the
   // last modification to that option (indefinite inconsistency).
   std::vector<std::thread> threads;
+  threads.reserve(12);
   for (int i = 0; i < 12; i++) {
     threads.emplace_back([this, i]() {
       ASSERT_OK(dbfull()->SetOptions({{"ttl", std::to_string(i * 100)}}));
@@ -1851,7 +1883,7 @@ TEST_F(DBOptionsTest, TempOptionsFailTest) {
   std::shared_ptr<FaultInjectionTestFS> fs;
   std::unique_ptr<Env> env;
 
-  fs.reset(new FaultInjectionTestFS(env_->GetFileSystem()));
+  fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
   env = NewCompositeEnv(fs);
   Options options = CurrentOptions();
   options.env = env.get();
@@ -2245,6 +2277,27 @@ TEST_F(DBOptionsTest, TrackedColumnFamilyChangeCommitsCurrentSnapshot) {
               write_buffer_size);
     ASSERT_FALSE(SetOptionsWritesOptionsFile(default_cfh, opts));
   }
+}
+
+TEST_F(DBOptionsTest, ReadIoExecutorThreadsNotSavedInOptionsFile) {
+  // A positive value also checks that the OPTIONS file written at open still
+  // verifies against the options that opened the DB.
+  Options options = CurrentOptions();
+  options.read_io_executor_threads = 1;
+  Reopen(options);
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, dbname_ + "/" + LatestOptionsFileName(),
+                             &contents));
+  ASSERT_EQ(contents.find("read_io_executor_threads"), std::string::npos);
+
+  ConfigOptions config_options;
+  config_options.env = env_;
+  DBOptions loaded;
+  std::vector<ColumnFamilyDescriptor> cf_descs;
+  ASSERT_OK(LoadLatestOptions(config_options, dbname_, &loaded, &cf_descs));
+  ASSERT_EQ(loaded.read_io_executor_threads,
+            DBOptions().read_io_executor_threads);
 }
 
 // Confirms the default value and serialization/parse round-trip of the new

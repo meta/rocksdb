@@ -3,9 +3,13 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <functional>
+#include <memory>
+
 #include "db/db_test_util.h"
 #include "db/version_set.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
 #include "test_util/testutil.h"
 #include "util/random.h"
@@ -26,6 +30,403 @@ class DBRangeDelTest : public DBTestBase {
     return str;
   }
 };
+
+// Tests for a TimedPut entry and a range tombstone in adjacent files of one
+// atomic compaction unit (a run of files of one level that a compaction reads
+// together, see Compaction::PopulateWithAtomicBoundaries()).
+//
+// Background: a compaction may swap a TimedPut entry (kTypeValuePreferredSeqno)
+// to its preferred seqno, which is smaller than its own seqno. The swap must
+// not let an older range tombstone cover the value. The compaction reads each
+// non-L0 level through a LevelIterator, which adds the range tombstones of a
+// file only when it opens that file.
+//
+// BuildLsm() builds this LSM for the first four tests (the seqnos are an
+// example):
+//   L6: [Key(1)] and [Key(6) .. Key(9)]. No L6 file holds Key(5), so a
+//       compaction may swap the TimedPut of Key(5). Key(6) keeps the range
+//       tombstone alive in the L5 -> L5 compaction below, which is not
+//       bottommost.
+//   L5, from one L0 file: an optional DeleteRange [Key(5), Key(7)) at seqno
+//       104, then the value of Key(5) at seqno 105 (a TimedPut with a very old
+//       write time, so its preferred seqno is below 104, or a Put), then
+//       Key(8).
+// A snapshot taken before the value of Key(5) keeps the L0 -> L5 compaction
+// from swapping it. With `split`, that compaction cuts its output at the start
+// of the range tombstone, so file A holds only Key(5)@105 and file B starts
+// with the tombstone at Key(5). Then those tests compact all L5 files into L5
+// with no snapshot. The other tests build their own LSM with cuts between two
+// versions of one user key.
+//
+// The test parameter turns on blob files. A TimedPut value stays in the SST
+// file until a compaction swaps it, and the swap happens before the value can
+// move to a blob file, so the tests expect the same results with blob files.
+class DBRangeDelTimedPutTest : public DBRangeDelTest,
+                               public testing::WithParamInterface<bool> {
+ protected:
+  struct LsmShape {
+    bool timed_put;
+    bool range_tombstone;
+    bool split;
+  };
+
+  // Opens an empty DB with 7 levels and no automatic compactions.
+  void Reopen() {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.num_levels = 7;
+    // Gives TimedPut entries a preferred seqno from the seqno-to-time mapping.
+    options.preserve_internal_time_seconds = 36000;
+    // A min_blob_size of 0 moves every Put value to a blob file at flush, and
+    // every swapped TimedPut value at compaction.
+    options.enable_blob_files = GetParam();
+    options.min_blob_size = 0;
+    DestroyAndReopen(options);
+  }
+
+  // Returns the type of a Put value, or of a swapped TimedPut value, in an SST
+  // file: kTypeBlobIndex when blob files are on, otherwise kTypeValue.
+  ValueType PutType() const { return GetParam() ? kTypeBlobIndex : kTypeValue; }
+
+  // Compacts all L0 files into L5. The compaction starts a new output file
+  // before each entry for which `cut_before` returns true.
+  void CompactL0ToL5(
+      const std::function<bool(const ParsedInternalKey&)>& cut_before) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
+          auto* decision = static_cast<std::pair<bool*, const Slice>*>(arg);
+          ParsedInternalKey ikey;
+          ASSERT_OK(ParseInternalKey(decision->second, &ikey,
+                                     /*log_err_key=*/true));
+          if (cut_before(ikey)) {
+            *decision->first = true;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    EXPECT_OK(db_->CompactFiles(CompactionOptions(), LevelFileNames(0),
+                                /*output_level=*/5));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // Builds the LSM described above and returns the L5 file names.
+  std::vector<std::string> BuildLsm(const LsmShape& shape) {
+    Reopen();
+    EXPECT_OK(Put(Key(1), "l6"));
+    EXPECT_OK(Flush());
+    MoveFilesToLevel(6);
+    EXPECT_OK(Put(Key(6), "l6"));
+    EXPECT_OK(Put(Key(9), "l6"));
+    EXPECT_OK(Flush());
+    MoveFilesToLevel(6);
+    EXPECT_EQ("0,0,0,0,0,0,2", FilesPerLevel());
+
+    if (shape.range_tombstone) {
+      EXPECT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                                 Key(5), Key(7)));
+    }
+    const Snapshot* snapshot = db_->GetSnapshot();
+    if (shape.timed_put) {
+      EXPECT_OK(TimedPut(Key(5), "v", /*write_unix_time=*/1, WriteOptions()));
+    } else {
+      EXPECT_OK(Put(Key(5), "v"));
+    }
+    EXPECT_OK(Put(Key(8), "l5"));
+    EXPECT_OK(Flush());
+
+    CompactL0ToL5([&](const ParsedInternalKey& ikey) {
+      return ikey.user_key == Key(8) ||
+             (shape.split && ikey.user_key == Key(5) &&
+              ikey.type == kTypeRangeDeletion);
+    });
+    db_->ReleaseSnapshot(snapshot);
+    return LevelFileNames(5);
+  }
+
+  // Builds an L5 unit of two files and one more L5 file, over L6 = [Key(6)]:
+  //   file A: Key(3) (a TimedPut with a very old write time), Key(4) new
+  //   file B: Key(4) old, Key(7), and the range tombstone [Key(2), Key(8))
+  //   file C: Key(9) (a TimedPut with a very old write time)
+  // The L0 -> L5 compaction cuts between the two versions of Key(4), which a
+  // snapshot keeps, so A and B form one unit. It drops the tombstone from A,
+  // because no L6 data is under the range of A, and keeps it in B, because L6
+  // has Key(6). C is a unit of its own. Snapshots keep that compaction from
+  // swapping the TimedPuts. Without `point_split`, A and B are one file.
+  void BuildTwoFileUnit(bool point_split) {
+    Reopen();
+    ASSERT_OK(Put(Key(6), "l6"));
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(6);
+    ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               Key(2), Key(8)));
+    const Snapshot* s1 = db_->GetSnapshot();
+    ASSERT_OK(TimedPut(Key(3), "v", /*write_unix_time=*/1, WriteOptions()));
+    ASSERT_OK(Put(Key(4), "old"));
+    const Snapshot* s2 = db_->GetSnapshot();
+    ASSERT_OK(Put(Key(4), "new"));
+    ASSERT_OK(Put(Key(7), "l5"));
+    ASSERT_OK(TimedPut(Key(9), "w", /*write_unix_time=*/1, WriteOptions()));
+    ASSERT_OK(Flush());
+
+    int key4_seen = 0;
+    CompactL0ToL5([&](const ParsedInternalKey& ikey) {
+      if (ikey.user_key == Key(9)) {
+        return true;
+      }
+      // Cut before the second (older) version of Key(4).
+      return ikey.user_key == Key(4) && ikey.type == PutType() &&
+             ++key4_seen == 2 && point_split;
+    });
+    db_->ReleaseSnapshot(s2);
+    db_->ReleaseSnapshot(s1);
+    ASSERT_EQ(point_split ? "0,0,0,0,0,3,1" : "0,0,0,0,0,2,1", FilesPerLevel());
+    ASSERT_EQ("v", Get(Key(3)));
+    ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(3)));
+    ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(9)));
+  }
+
+  std::vector<std::string> LevelFileNames(int level) {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    std::vector<std::string> names;
+    for (const LiveFileMetaData& file : files) {
+      if (file.level == level) {
+        names.push_back(file.name);
+      }
+    }
+    return names;
+  }
+
+  // Returns the type of the newest internal entry of `key`.
+  ValueType NewestType(const std::string& key) {
+    std::vector<KeyVersion> versions;
+    EXPECT_OK(GetAllKeyVersions(db_.get(), key, key, /*max_num_ikeys=*/10,
+                                &versions));
+    EXPECT_FALSE(versions.empty());
+    return versions.empty() ? kTypeDeletion
+                            : static_cast<ValueType>(versions.front().type);
+  }
+};
+
+// The TimedPut sits alone at the end of file A, and the range tombstone starts
+// at the same user key in file B. The swap must not happen.
+TEST_P(DBRangeDelTimedPutTest, NoSwapWhenTombstoneStartsInNextInputFile) {
+  const std::vector<std::string> l5 =
+      BuildLsm({/*timed_put=*/true, /*range_tombstone=*/true, /*split=*/true});
+  // File A (only Key(5)), file B (from the tombstone start), and Key(8).
+  ASSERT_EQ("0,0,0,0,0,3,2", FilesPerLevel());
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(5)));
+
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), l5, /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(5)));
+}
+
+// Control: the same entries in one file. The tombstone is in range_del_agg_
+// when the swap is checked, so the existing check keeps the entry as is.
+TEST_P(DBRangeDelTimedPutTest, NoSwapWhenTombstoneInSameInputFile) {
+  const std::vector<std::string> l5 =
+      BuildLsm({/*timed_put=*/true, /*range_tombstone=*/true, /*split=*/false});
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(5)));
+
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), l5, /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(5)));
+}
+
+// Control: the same split with a Put. A Put keeps its seqno, which is newer
+// than the tombstone.
+TEST_P(DBRangeDelTimedPutTest, PutKeptWhenTombstoneStartsInNextInputFile) {
+  const std::vector<std::string> l5 =
+      BuildLsm({/*timed_put=*/false, /*range_tombstone=*/true, /*split=*/true});
+  ASSERT_EQ("0,0,0,0,0,3,2", FilesPerLevel());
+  ASSERT_EQ("v", Get(Key(5)));
+
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), l5, /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(PutType(), NewestType(Key(5)));
+}
+
+// Control: without a tombstone and without a split, the L5 -> L5 compaction
+// swaps the TimedPut to its preferred seqno.
+TEST_P(DBRangeDelTimedPutTest, SwapWithoutTombstone) {
+  const std::vector<std::string> l5 = BuildLsm(
+      {/*timed_put=*/true, /*range_tombstone=*/false, /*split=*/false});
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(5)));
+
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), l5, /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(5)));
+  ASSERT_EQ(PutType(), NewestType(Key(5)));
+}
+
+// The TimedPut of Key(3) is not at the split key. In the L5 -> L5 compaction
+// of BuildTwoFileUnit(), the tombstone of file B is truncated to the unit
+// start, which is in file A, so it would cover Key(3) after a swap. The
+// TimedPut of Key(9) in file C is outside the unit and is still swapped. The
+// loop also runs the same entries without the cut, as a control.
+TEST_P(DBRangeDelTimedPutTest, NoSwapForKeyBeforeSplitKeyInSameUnit) {
+  for (bool point_split : {true, false}) {
+    SCOPED_TRACE(point_split ? "point_split" : "no_split");
+    ASSERT_NO_FATAL_FAILURE(BuildTwoFileUnit(point_split));
+
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), LevelFileNames(5),
+                                /*output_level=*/5));
+    ASSERT_EQ("v", Get(Key(3)));
+    ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(3)));
+    ASSERT_EQ("w", Get(Key(9)));
+    ASSERT_EQ(PutType(), NewestType(Key(9)));
+  }
+}
+
+// The same unit, compacted with L6 into L6. A bottommost compaction swaps the
+// TimedPut of Key(3): the tombstone is older than the TimedPut and no snapshot
+// needs it, so the bottommost output drops it and it cannot cover the swapped
+// value.
+TEST_P(DBRangeDelTimedPutTest, SwapForKeyInUnitInBottommostCompaction) {
+  ASSERT_NO_FATAL_FAILURE(BuildTwoFileUnit(/*point_split=*/true));
+
+  std::vector<std::string> inputs = LevelFileNames(5);
+  for (const std::string& name : LevelFileNames(6)) {
+    inputs.push_back(name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), inputs, /*output_level=*/6));
+  ASSERT_EQ("v", Get(Key(3)));
+  ASSERT_EQ(PutType(), NewestType(Key(3)));
+  ASSERT_EQ("w", Get(Key(9)));
+}
+
+// The TimedPut comes from another input level. The L5 inputs are one atomic
+// compaction unit, file A = [Key(2), Key(4) new] and file B = [Key(4) old,
+// ..., Key(7)], made the same way as in BuildTwoFileUnit(). A dropped the
+// range tombstone [Key(1), Key(8)), and B kept it. The TimedPut of Key(3) is
+// in L4. An L4 + L5 -> L5 compaction must not swap it, because B's tombstone,
+// truncated to the unit start, would cover it.
+TEST_P(DBRangeDelTimedPutTest, NoSwapForKeyFromOtherLevelInUnitRange) {
+  Reopen();
+  ASSERT_OK(Put(Key(6), "l6"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(1),
+                             Key(8)));
+  const Snapshot* s1 = db_->GetSnapshot();
+  ASSERT_OK(Put(Key(2), "a"));
+  ASSERT_OK(Put(Key(4), "old"));
+  const Snapshot* s2 = db_->GetSnapshot();
+  ASSERT_OK(Put(Key(4), "new"));
+  ASSERT_OK(Put(Key(7), "l5"));
+  ASSERT_OK(Flush());
+  int key4_seen = 0;
+  CompactL0ToL5([&](const ParsedInternalKey& ikey) {
+    // Cut before the second (older) version of Key(4).
+    return ikey.user_key == Key(4) && ikey.type == PutType() &&
+           ++key4_seen == 2;
+  });
+  db_->ReleaseSnapshot(s2);
+  db_->ReleaseSnapshot(s1);
+  ASSERT_EQ("0,0,0,0,0,2,1", FilesPerLevel());
+
+  ASSERT_OK(TimedPut(Key(3), "v", /*write_unix_time=*/1, WriteOptions()));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), LevelFileNames(0),
+                              /*output_level=*/4));
+  ASSERT_EQ("0,0,0,0,1,2,1", FilesPerLevel());
+  ASSERT_EQ("v", Get(Key(3)));
+
+  std::vector<std::string> inputs = LevelFileNames(4);
+  for (const std::string& name : LevelFileNames(5)) {
+    inputs.push_back(name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), inputs, /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(3)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(3)));
+}
+
+// A unit of three files: the L0 -> L5 compaction cuts between the two versions
+// of Key(4) and between the two versions of Key(5), which a snapshot keeps.
+// File 1 holds the TimedPut of Key(3), and only file 3 keeps the range
+// tombstone [Key(2), Key(8)) (L6 has Key(6) under its range). The tombstone of
+// file 3, truncated to the unit start, would cover Key(3) after a swap.
+TEST_P(DBRangeDelTimedPutTest, NoSwapForKeyInFirstFileOfThreeFileUnit) {
+  Reopen();
+  ASSERT_OK(Put(Key(6), "l6"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(2),
+                             Key(8)));
+  const Snapshot* s1 = db_->GetSnapshot();
+  ASSERT_OK(TimedPut(Key(3), "v", /*write_unix_time=*/1, WriteOptions()));
+  ASSERT_OK(Put(Key(4), "old"));
+  ASSERT_OK(Put(Key(5), "old"));
+  const Snapshot* s2 = db_->GetSnapshot();
+  ASSERT_OK(Put(Key(4), "new"));
+  ASSERT_OK(Put(Key(5), "new"));
+  ASSERT_OK(Put(Key(7), "l5"));
+  ASSERT_OK(Flush());
+
+  int key4_seen = 0;
+  int key5_seen = 0;
+  CompactL0ToL5([&](const ParsedInternalKey& ikey) {
+    // Cut before the second (older) version of Key(4) and of Key(5).
+    if (ikey.type != PutType()) {
+      return false;
+    }
+    return (ikey.user_key == Key(4) && ++key4_seen == 2) ||
+           (ikey.user_key == Key(5) && ++key5_seen == 2);
+  });
+  db_->ReleaseSnapshot(s2);
+  db_->ReleaseSnapshot(s1);
+  ASSERT_EQ("0,0,0,0,0,3,1", FilesPerLevel());
+  ASSERT_EQ("v", Get(Key(3)));
+
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), LevelFileNames(5),
+                              /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(3)));
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(3)));
+}
+
+// Two files that are separate units, although the first file ends at the user
+// key where the second one starts. The range tombstone [Key(2), Key(8)) spans
+// the cut before Key(5), so file A ends with a tombstone sentinel at Key(5),
+// which keeps A and B in separate units. The TimedPut of Key(1) in A is
+// outside the tombstone, and the L5 -> L5 compaction still swaps it.
+TEST_P(DBRangeDelTimedPutTest, SwapForKeyBeforeTombstoneSentinelCut) {
+  Reopen();
+  ASSERT_OK(Put(Key(3), "l6"));
+  ASSERT_OK(Put(Key(6), "l6"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(TimedPut(Key(1), "v", /*write_unix_time=*/1, WriteOptions()));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(2),
+                             Key(8)));
+  ASSERT_OK(Put(Key(5), "l5"));
+  ASSERT_OK(Put(Key(9), "l5"));
+  ASSERT_OK(Flush());
+  CompactL0ToL5([&](const ParsedInternalKey& ikey) {
+    return ikey.user_key == Key(5) && ikey.type == PutType();
+  });
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ("0,0,0,0,0,2,1", FilesPerLevel());
+  ASSERT_EQ(kTypeValuePreferredSeqno, NewestType(Key(1)));
+
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), LevelFileNames(5),
+                              /*output_level=*/5));
+  ASSERT_EQ("v", Get(Key(1)));
+  ASSERT_EQ(PutType(), NewestType(Key(1)));
+  ASSERT_EQ("NOT_FOUND", Get(Key(3)));
+  ASSERT_EQ("l5", Get(Key(5)));
+}
+
+INSTANTIATE_TEST_CASE_P(DBRangeDelTimedPutTest, DBRangeDelTimedPutTest,
+                        testing::Bool());
 
 TEST_F(DBRangeDelTest, NonBlockBasedTableNotSupported) {
   // TODO: figure out why MmapReads trips the iterator pinning assertion in
@@ -1303,7 +1704,7 @@ TEST_F(DBRangeDelTest, KeyAtOverlappingEndpointReappears) {
   Options options = CurrentOptions();
   options.compression = kNoCompression;
   options.disable_auto_compactions = true;
-  options.merge_operator.reset(new MockMergeOperator());
+  options.merge_operator = std::make_shared<MockMergeOperator>();
   options.target_file_size_base = kFileBytes;
   Reopen(options);
 
@@ -1390,7 +1791,7 @@ TEST_F(DBRangeDelTest, UntruncatedTombstoneDoesNotDeleteNewerKey) {
   Options options = CurrentOptions();
   options.compression = kNoCompression;
   options.disable_auto_compactions = true;
-  options.merge_operator.reset(new MockMergeOperator());
+  options.merge_operator = std::make_shared<MockMergeOperator>();
   options.num_levels = 2;
   options.target_file_size_base = kFileBytes;
   Reopen(options);
@@ -1490,7 +1891,7 @@ TEST_F(DBRangeDelTest, DeletedMergeOperandReappearsIterPrev) {
   Options options = CurrentOptions();
   options.compression = kNoCompression;
   options.disable_auto_compactions = true;
-  options.merge_operator.reset(new MockMergeOperator());
+  options.merge_operator = std::make_shared<MockMergeOperator>();
   options.target_file_size_base = kFileBytes;
   Reopen(options);
 
@@ -1815,6 +2216,148 @@ TEST_F(DBRangeDelTest, CompactionEmitRangeTombstoneToSSTPartitioner) {
   // it. Note that the range tombstone [2, 5) itself span multiple keys, but we
   // are not able to partition within its range yet.
   ASSERT_EQ(2, NumTableFilesAtLevel(1));
+}
+
+namespace {
+// Records the compaction output files that were started, and how many of them
+// were empty and not kept.
+class CompactionOutputListener : public EventListener {
+ public:
+  void OnTableFileCreationStarted(
+      const TableFileCreationBriefInfo& info) override {
+    if (info.reason == TableFileCreationReason::kCompaction) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      started_paths_.push_back(info.file_path);
+    }
+  }
+
+  void OnTableFileCreated(const TableFileCreationInfo& info) override {
+    if (info.reason == TableFileCreationReason::kCompaction &&
+        info.status.IsAborted()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++num_not_kept_;
+    }
+  }
+
+  std::vector<std::string> TakeStartedPaths() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(started_paths_, {});
+  }
+
+  int TakeNumNotKept() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(num_not_kept_, 0);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::string> started_paths_;
+  int num_not_kept_ = 0;
+};
+}  // namespace
+
+TEST_F(DBRangeDelTest, BottommostCompactionEmitRangeTombstoneToSSTPartitioner) {
+  // A range tombstone after the last point key must reach the SSTPartitioner
+  // at the bottommost level too. Otherwise the tombstone is appended to the
+  // file holding the point key and extends that file across the partition
+  // boundary, so no file starting at the boundary fits in the level.
+  // The fixed-prefix factory exercises the partitioner's prefix fast path,
+  // and SingleKeySstPartitionerFactory its per-key ShouldPartition() path.
+  // Each Key(i) is 9 bytes, so a 9-byte prefix puts every key in its own
+  // partition.
+  for (const auto& factory :
+       std::vector<std::shared_ptr<SstPartitionerFactory>>{
+           NewSstPartitionerFixedPrefixFactory(9),
+           std::make_shared<SingleKeySstPartitionerFactory>()}) {
+    SCOPED_TRACE(factory->Name());
+    Options options = CurrentOptions();
+    options.sst_partitioner_factory = factory;
+    options.disable_auto_compactions = true;
+    options.level_compaction_dynamic_level_bytes = true;
+    auto listener = std::make_shared<CompactionOutputListener>();
+    options.listeners.push_back(listener);
+    DestroyAndReopen(options);
+    const int bottommost_level = options.num_levels - 1;
+
+    ASSERT_OK(Put(Key(1), "val"));
+    // Keeps the tombstone from being dropped at the bottommost level
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               Key(2), Key(5)));
+    ASSERT_OK(Flush());
+
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    const std::vector<SstFileMetaData>& files =
+        cf_meta.levels[bottommost_level].files;
+    ASSERT_EQ(2, files.size());
+    ASSERT_EQ(Key(1), files[0].largestkey);
+    ASSERT_EQ(Key(2), files[1].smallestkey);
+    ASSERT_EQ(0, listener->TakeNumNotKept());
+    listener->TakeStartedPaths();
+
+    // Once nothing pins it, the tombstone is dropped. The file cut for it is
+    // still created, but it is empty, so the compaction deletes it before
+    // installing its outputs: it is never part of the LSM.
+    db_->ReleaseSnapshot(snapshot);
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+    ASSERT_EQ(1, NumTableFilesAtLevel(bottommost_level));
+    ASSERT_EQ(1, listener->TakeNumNotKept());
+    const std::vector<std::string> started = listener->TakeStartedPaths();
+    ASSERT_EQ(2, started.size());
+    int num_on_disk = 0;
+    for (const auto& path : started) {
+      const Status exists = env_->FileExists(path);
+      if (exists.ok()) {
+        ++num_on_disk;
+      } else {
+        ASSERT_TRUE(exists.IsNotFound()) << exists.ToString();
+      }
+    }
+    ASSERT_EQ(1, num_on_disk);
+  }
+}
+
+TEST_F(DBRangeDelTest, BottommostRangeTombstoneAtSameUserKeyAsPointKey) {
+  // At the bottommost level a point key's seqno can be zeroed, so it sorts
+  // after a range tombstone that starts at the same user key. The partitioner
+  // must not cut between them, even one that requires a cut for every key.
+  Options options = CurrentOptions();
+  options.sst_partitioner_factory =
+      std::make_shared<SingleKeySstPartitionerFactory>();
+  options.disable_auto_compactions = true;
+  options.level_compaction_dynamic_level_bytes = true;
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+
+  // The tombstone is dropped.
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "val"));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(2),
+                             Key(5)));
+  ASSERT_OK(Put(Key(2), "val"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_EQ("val", Get(Key(2)));
+
+  // A newer tombstone covering the same user key is kept by a snapshot, so it
+  // is written to every output file that overlaps it.
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(2),
+                             Key(5)));
+  ASSERT_OK(Put(Key(2), "val"));
+  ASSERT_OK(Flush());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(1),
+                             Key(4)));
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_EQ("NOT_FOUND", Get(Key(2)));
+  ASSERT_EQ("val", Get(Key(2), snapshot));
+  db_->ReleaseSnapshot(snapshot);
 }
 
 TEST_F(DBRangeDelTest, OversizeCompactionGapBetweenPointKeyAndTombstone) {
@@ -3021,6 +3564,172 @@ TEST_F(DBRangeDelTest, PrefixSentinelKey) {
   delete iter;
 }
 
+namespace {
+Options PrefixFilterOptions(const Options& base) {
+  Options options = base;
+  options.disable_auto_compactions = true;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(4));
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  table_options.whole_key_filtering = false;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  return options;
+}
+
+// Scans the whole DB from SeekToFirst() (or SeekToLast() if !forward).
+std::vector<std::string> ScanAllKeys(DB* db, const ReadOptions& ro,
+                                     bool forward) {
+  std::vector<std::string> keys;
+  std::unique_ptr<Iterator> iter(db->NewIterator(ro));
+  if (forward) {
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      keys.push_back(iter->key().ToString());
+    }
+  } else {
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      keys.push_back(iter->key().ToString());
+    }
+  }
+  EXPECT_OK(iter->status());
+  return keys;
+}
+}  // namespace
+
+// Older data with prefixes aaaa, kkkk and xxxx only; newer tombstones whose
+// boundary keys have prefixes cccc and pppp, which the older data lacks.
+class DBRangeDelCrossPrefixTest : public DBRangeDelTest {
+ protected:
+  void Populate(const Options& options, int older_level) {
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("aaaa1", "v"));
+    ASSERT_OK(Put("kkkk1", "v"));
+    ASSERT_OK(Put("kkkk5", "v"));
+    ASSERT_OK(Put("xxxx1", "v"));
+    ASSERT_OK(Flush());
+    if (older_level > 0) {
+      MoveFilesToLevel(older_level);
+      ASSERT_EQ(1, NumTableFilesAtLevel(older_level));
+    }
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               "aaaa", "cccc2"));
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               "pppp", "zzzz"));
+  }
+  const std::vector<std::string> kLiveKeys = {"kkkk1", "kkkk5"};
+  const std::vector<std::string> kLiveKeysReversed = {"kkkk5", "kkkk1"};
+};
+
+TEST_F(DBRangeDelCrossPrefixTest, PrefixSameAsStartOptInRequiresSeekPrefix) {
+  // Under prefix_seek_opt_in_only, a prefix_same_as_start scan must take its
+  // prefix from an in-domain seek key, with or without bounds. With upper
+  // bound "kkkl", SeekToLast() would otherwise take prefix "kkkl" from the
+  // bound and return no keys.
+  Options options = PrefixFilterOptions(CurrentOptions());
+  options.prefix_seek_opt_in_only = true;
+  Populate(options, /*older_level=*/1);
+
+  const Slice lower_bound("kkkk");
+  // The immediate successor of prefix "kkkk".
+  const Slice upper_bound("kkkl");
+  for (bool with_bounds : {false, true}) {
+    SCOPED_TRACE(with_bounds ? "with bounds" : "without bounds");
+    ReadOptions ro;
+    ro.prefix_same_as_start = true;
+    if (with_bounds) {
+      ro.iterate_lower_bound = &lower_bound;
+      ro.iterate_upper_bound = &upper_bound;
+    }
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsNotSupported());
+    iter->SeekToLast();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsNotSupported());
+    // "kkk" is shorter than the 4-byte prefix, so it is out of domain.
+    iter->Seek("kkk");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsInvalidArgument());
+    iter->SeekForPrev("kkk");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsInvalidArgument());
+
+    // Seek() and SeekForPrev() to a key in the prefix still work.
+    std::vector<std::string> keys;
+    for (iter->Seek("kkkk"); iter->Valid(); iter->Next()) {
+      keys.push_back(iter->key().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(kLiveKeys, keys);
+    keys.clear();
+    for (iter->SeekForPrev("kkkk9"); iter->Valid(); iter->Prev()) {
+      keys.push_back(iter->key().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(kLiveKeysReversed, keys);
+  }
+
+  // Total order and auto_prefix_mode iterators are not affected.
+  ReadOptions total_order;
+  ASSERT_EQ(kLiveKeys, ScanAllKeys(db_.get(), total_order, /*forward=*/true));
+  ReadOptions auto_prefix;
+  auto_prefix.auto_prefix_mode = true;
+  ASSERT_EQ(kLiveKeys, ScanAllKeys(db_.get(), auto_prefix, /*forward=*/true));
+}
+
+TEST_F(DBRangeDelCrossPrefixTest, AutoPrefixModeFullScanCrossPrefixTombstone) {
+  ReadOptions auto_prefix;
+  auto_prefix.auto_prefix_mode = true;
+  for (int older_level : {0, 1}) {
+    SCOPED_TRACE("older_level=" + std::to_string(older_level));
+    Populate(PrefixFilterOptions(CurrentOptions()), older_level);
+    ASSERT_EQ(kLiveKeys, ScanAllKeys(db_.get(), auto_prefix, /*forward=*/true));
+    ASSERT_EQ(kLiveKeysReversed,
+              ScanAllKeys(db_.get(), auto_prefix, /*forward=*/false));
+  }
+}
+
+TEST_F(DBRangeDelTest, PrefixSameAsStartUnboundedScanNoRangeConversion) {
+  // A prefix_same_as_start scan with no prefix to bound it (unbounded
+  // SeekToFirst(), or a seek target outside the prefix extractor's domain) can
+  // skip live keys, so it must not convert point deletes into a range
+  // tombstone.
+  Options options = PrefixFilterOptions(CurrentOptions());
+  options.min_tombstones_for_range_conversion = 2;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("kkkk1", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Delete("aaaa1"));
+  ASSERT_OK(Delete("aaaa2"));
+  ASSERT_OK(Delete("aaaa3"));
+
+  ReadOptions ro;
+  ro.prefix_same_as_start = true;
+  for (bool seek_to_first : {true, false}) {
+    SCOPED_TRACE(seek_to_first ? "SeekToFirst" : "out-of-domain Seek");
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    if (seek_to_first) {
+      iter->SeekToFirst();
+    } else {
+      // "aaa" is shorter than the 4-byte prefix, so it is out of domain.
+      iter->Seek("aaa");
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  }
+  // A scan started by an in-domain Seek() still converts the same deletes.
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->Seek("aaaa");
+    ASSERT_OK(iter->status());
+    ASSERT_FALSE(iter->Valid());
+  }
+  ASSERT_EQ(1, options.statistics->getTickerCount(
+                   READ_PATH_RANGE_TOMBSTONES_INSERTED));
+}
+
 TEST_F(DBRangeDelTest, RefreshMemtableIter) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
@@ -3133,6 +3842,47 @@ TEST_F(DBRangeDelTest, RangetombesoneCompensateFilesize) {
   ASSERT_EQ(level_to_files[1][0].compensated_range_deletion_size, l2_size);
   ASSERT_EQ(level_to_files[2].size(), 1);
   ASSERT_EQ(level_to_files[2][0].compensated_range_deletion_size, 0);
+}
+
+TEST_F(DBRangeDelTest, CompensatedSizeCountsEmptyStartKeyOnce) {
+  Options opts = CurrentOptions();
+  opts.disable_auto_compactions = true;
+  DestroyAndReopen(opts);
+
+  Random rnd(301);
+  ASSERT_OK(Put("a", rnd.RandomString(1 << 10)));
+  ASSERT_OK(Put("b", rnd.RandomString(1 << 10)));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+
+  // The snapshot keeps both range tombstones, so the flush and the compaction
+  // output two tombstone fragments that start at the empty user key.
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "", "c"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "", "c"));
+  ASSERT_OK(Flush());
+
+  std::vector<std::vector<FileMetaData>> level_to_files;
+  dbfull()->TEST_GetFilesMetaData(dbfull()->DefaultColumnFamily(),
+                                  &level_to_files);
+  ASSERT_EQ(level_to_files[0].size(), 1);
+  ASSERT_EQ(level_to_files[2].size(), 1);
+  const uint64_t l2_size = level_to_files[2][0].fd.GetFileSize();
+  ASSERT_GT(l2_size, 0);
+  // Computed at flush time
+  ASSERT_EQ(level_to_files[0][0].compensated_range_deletion_size, l2_size);
+
+  // Computed at compaction time
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                        true /* disallow_trivial_move */));
+  dbfull()->TEST_GetFilesMetaData(dbfull()->DefaultColumnFamily(),
+                                  &level_to_files);
+  ASSERT_EQ(level_to_files[0].size(), 0);
+  ASSERT_EQ(level_to_files[1].size(), 1);
+  ASSERT_EQ(level_to_files[1][0].compensated_range_deletion_size, l2_size);
+  db_->ReleaseSnapshot(snapshot);
 }
 
 TEST_F(DBRangeDelTest, RangetombesoneCompensateFilesizePersistDuringReopen) {

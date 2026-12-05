@@ -200,8 +200,8 @@ Status BuildTable(
         EventHelpers::LogAndNotifyTableFileCreationFinished(
             event_logger, ioptions.listeners, dbname,
             tboptions.column_family_name, fname, job_id, meta->fd,
-            kInvalidBlobFileNumber, tp, tboptions.reason, s, file_checksum,
-            file_checksum_func_name);
+            kInvalidBlobFileNumber, meta->temperature, tp, tboptions.reason, s,
+            file_checksum, file_checksum_func_name);
         return s;
       }
 
@@ -345,7 +345,9 @@ Status BuildTable(
 
     if (s.ok()) {
       auto range_del_it = range_del_agg->NewIterator();
-      Slice last_tombstone_start_user_key{};
+      // The empty user key is a valid start key, so "no previous tombstone"
+      // needs its own state.
+      OptSlice last_tombstone_start_user_key;
       for (range_del_it->SeekToFirst(); range_del_it->Valid();
            range_del_it->Next()) {
         auto tombstone = range_del_it->Tombstone();
@@ -358,15 +360,16 @@ Status BuildTable(
         meta->UpdateBoundariesForRange(kv.first, tombstone_end, tombstone.seq_,
                                        tboptions.internal_comparator);
         if (version) {
-          if (last_tombstone_start_user_key.empty() ||
-              ucmp->CompareWithoutTimestamp(last_tombstone_start_user_key,
+          if (!last_tombstone_start_user_key ||
+              ucmp->CompareWithoutTimestamp(*last_tombstone_start_user_key,
                                             range_del_it->start_key()) < 0) {
             SizeApproximationOptions approx_opts;
             approx_opts.files_size_error_margin = 0.1;
             meta->compensated_range_deletion_size += versions->ApproximateSize(
                 approx_opts, tboptions.read_options, version, kv.first.Encode(),
                 tombstone_end.Encode(), 0 /* start_level */, -1 /* end_level */,
-                TableReaderCaller::kFlush);
+                TableReaderCaller::kFlush, /*blob_accounting=*/nullptr,
+                /*out_status=*/nullptr);
           }
           last_tombstone_start_user_key = range_del_it->start_key();
         }
@@ -400,7 +403,7 @@ Status BuildTable(
             std::min(meta->fd.smallest_seqno, smallest_preferred_seqno),
             meta->fd.largest_seqno);
         relevant_mapping.SetCapacity(kMaxSeqnoTimePairsPerSST);
-        relevant_mapping.Enforce(tboptions.file_creation_time);
+        relevant_mapping.Enforce(meta->file_creation_time);
       }
       builder->SetSeqnoTimeTableProperties(
           relevant_mapping,
@@ -522,7 +525,8 @@ Status BuildTable(
           MaxFileSizeForL0MetaPin(mutable_cf_options),
           /*smallest_compaction_key=*/nullptr,
           /*largest_compaction_key*/ nullptr,
-          /*allow_unprepared_value*/ false,
+          /*allow_unprepared_value*/ false, /*seek_target=*/nullptr,
+          /*prefix_filtered_table=*/nullptr,
           /*range_del_read_seqno=*/nullptr,
           /*range_del_iter=*/nullptr,
           /*maybe_pin_table_handle=*/false, file_open_metadata_ptr));
@@ -605,8 +609,8 @@ Status BuildTable(
   // Output to event logger and fire events.
   EventHelpers::LogAndNotifyTableFileCreationFinished(
       event_logger, ioptions.listeners, dbname, tboptions.column_family_name,
-      fname, job_id, meta->fd, meta->oldest_blob_file_number, tp,
-      tboptions.reason, status_for_listener, file_checksum,
+      fname, job_id, meta->fd, meta->oldest_blob_file_number, meta->temperature,
+      tp, tboptions.reason, status_for_listener, file_checksum,
       file_checksum_func_name);
 
   return s;

@@ -23,7 +23,9 @@
 #include "table/block_based/block_based_table_builder.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_iterator.h"
+#include "table/block_based/partitioned_filter_block.h"
 #include "table/block_based/partitioned_index_iterator.h"
+#include "table/block_based/partitioned_index_reader.h"
 #include "table/format.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -217,7 +219,7 @@ class BlockBasedTableReaderBaseTest : public testing::Test {
   std::string Path(const std::string& fname) { return test_dir_ + "/" + fname; }
 
   std::string test_dir_;
-  Env* env_;
+  Env* env_ = nullptr;
   std::shared_ptr<FileSystem> fs_;
   Options options_;
   uint64_t table_num_{0};
@@ -481,13 +483,13 @@ class BlockBasedTableReaderTest
         std::shared_ptr<const SliceTransform>(NewFixedPrefixTransform(3));
   }
 
-  CompressionType compression_type_;
-  bool use_direct_reads_;
-  bool udt_enabled_;
-  bool persist_udt_;
-  uint32_t compression_parallel_threads_;
-  uint32_t compression_dict_bytes_;
-  bool same_key_diff_ts_;
+  CompressionType compression_type_ = kNoCompression;
+  bool use_direct_reads_ = false;
+  bool udt_enabled_ = false;
+  bool persist_udt_ = false;
+  uint32_t compression_parallel_threads_ = 0;
+  uint32_t compression_dict_bytes_ = 0;
+  bool same_key_diff_ts_ = false;
   const Comparator* comparator_{};
 };
 
@@ -803,13 +805,14 @@ class ChargeTableReaderTest
     options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
   }
 
-  CacheEntryRoleOptions::Decision charge_table_reader_;
+  CacheEntryRoleOptions::Decision charge_table_reader_ =
+      CacheEntryRoleOptions::Decision::kFallback;
   std::shared_ptr<
       TargetCacheChargeTrackingCache<CacheEntryRole::kBlockBasedTableReader>>
       table_reader_charge_tracking_cache_;
-  std::size_t approx_table_reader_mem_;
+  std::size_t approx_table_reader_mem_ = 0;
   std::vector<std::pair<std::string, std::string>> kv_;
-  CompressionType compression_type_;
+  CompressionType compression_type_ = kNoCompression;
 
  private:
   std::size_t ApproximateTableReaderMem() {
@@ -936,10 +939,11 @@ class StrictCapacityLimitReaderTest : public BlockBasedTableReaderTest {
   void ConfigureTableFactory() override {
     BlockBasedTableOptions table_options;
 
-    table_options.block_cache = std::make_shared<
+    strict_cache_ = std::make_shared<
         TargetCacheChargeTrackingCache<CacheEntryRole::kBlockBasedTableReader>>(
         (NewLRUCache(4 * 1024, 0 /* num_shard_bits */,
                      true /* strict_capacity_limit */)));
+    table_options.block_cache = strict_cache_;
 
     table_options.cache_index_and_filter_blocks = false;
     table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
@@ -948,6 +952,8 @@ class StrictCapacityLimitReaderTest : public BlockBasedTableReaderTest {
 
     options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
   }
+
+  std::shared_ptr<Cache> strict_cache_;
 };
 
 TEST_P(StrictCapacityLimitReaderTest, Get) {
@@ -1120,6 +1126,857 @@ TEST_P(StrictCapacityLimitReaderTest, MultiGet) {
   }
   ASSERT_TRUE(hit_memory_limit);
 }
+
+TEST_P(StrictCapacityLimitReaderTest, GetAndMultiGetFillCacheFalse) {
+  Options options;
+  ReadOptions read_opts;
+  read_opts.fill_cache = false;
+  size_t ts_sz = options.comparator->timestamp_size();
+  std::vector<std::pair<std::string, std::string>> kv =
+      BlockBasedTableReaderBaseTest::GenerateKVMap(
+          4 /* num_block */, true /* mixed_with_human_readable_string_value */,
+          ts_sz, false);
+
+  std::string table_name = "StrictCapacityLimitReaderTest_FillCacheFalse" +
+                           CompressionTypeToString(compression_type_);
+  ImmutableOptions ioptions(options);
+  CreateTable(table_name, ioptions, compression_type_, kv);
+
+  std::unique_ptr<BlockBasedTable> table;
+  FileOptions foptions;
+  InternalKeyComparator comparator(options.comparator);
+  NewBlockBasedTableReader(foptions, ioptions, comparator, table_name, &table,
+                           false /* prefetch_index_and_filter_in_cache */,
+                           nullptr /* status */);
+
+  // Force every cache insert (including fill_cache=false placeholder entries)
+  // to fail with Status::MemoryLimit.
+  strict_cache_->SetCapacity(0);
+
+  // fill_cache=false Get() must still succeed even though placeholder insert
+  // fails on the strict cache.
+  for (size_t i = 0; i < kv.size(); ++i) {
+    Slice key = kv[i].first;
+    PinnableSlice value;
+    GetContext get_context(options.comparator, nullptr, nullptr, nullptr,
+                           GetContext::kNotFound, ExtractUserKey(key), &value,
+                           nullptr, nullptr, nullptr, nullptr,
+                           true /* do_merge */, nullptr, nullptr, nullptr,
+                           nullptr, nullptr, nullptr);
+    Status s = table->Get(read_opts, key, &get_context, nullptr);
+    ASSERT_OK(s);
+    ASSERT_EQ(value.ToString(), kv[i].second);
+  }
+
+  // fill_cache=false MultiGet() must also succeed across all keys.
+  const size_t batch_sz =
+      std::min(kv.size(), static_cast<size_t>(MultiGetContext::MAX_BATCH_SIZE));
+  autovector<Slice, MultiGetContext::MAX_BATCH_SIZE> keys;
+  autovector<Slice, MultiGetContext::MAX_BATCH_SIZE> keys_without_ts;
+  autovector<PinnableSlice, MultiGetContext::MAX_BATCH_SIZE> values;
+  autovector<Status, MultiGetContext::MAX_BATCH_SIZE> statuses;
+  autovector<GetContext, MultiGetContext::MAX_BATCH_SIZE> get_contexts;
+  autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_contexts;
+  autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
+  for (size_t i = 0; i < batch_sz; ++i) {
+    keys.emplace_back(kv[i].first);
+    Slice ukey = ExtractUserKey(kv[i].first);
+    keys_without_ts.emplace_back(ukey.data(), ukey.size() - ts_sz);
+    values.emplace_back();
+    statuses.emplace_back();
+  }
+  for (size_t i = 0; i < batch_sz; ++i) {
+    get_contexts.emplace_back(options.comparator, nullptr, nullptr, nullptr,
+                              GetContext::kNotFound, ExtractUserKey(keys[i]),
+                              &values[i], nullptr, nullptr, nullptr, nullptr,
+                              true /* do_merge */, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, nullptr);
+    key_contexts.emplace_back(nullptr, keys_without_ts[i], &values[i], nullptr,
+                              nullptr, &statuses[i]);
+    key_contexts.back().get_context = &get_contexts.back();
+  }
+  for (KeyContext& key_ctx : key_contexts) {
+    sorted_keys.emplace_back(&key_ctx);
+  }
+  MultiGetContext ctx(&sorted_keys, 0, sorted_keys.size(), 0, read_opts,
+                      fs_.get(), nullptr);
+  MultiGetContext::Range range = ctx.GetMultiGetRange();
+  table->MultiGet(read_opts, &range, nullptr);
+  for (size_t i = 0; i < batch_sz; ++i) {
+    ASSERT_OK(statuses[i]);
+    ASSERT_EQ(values[i].ToString(), kv[i].second);
+  }
+
+  // kBlockCacheTier must still surface Status::Incomplete when partitions are
+  // not cached.
+  ReadOptions cache_only_opts = read_opts;
+  cache_only_opts.read_tier = ReadTier::kBlockCacheTier;
+  PinnableSlice value;
+  GetContext get_context(options.comparator, nullptr, nullptr, nullptr,
+                         GetContext::kNotFound, ExtractUserKey(kv[0].first),
+                         &value, nullptr, nullptr, nullptr, nullptr,
+                         true /* do_merge */, nullptr, nullptr, nullptr,
+                         nullptr, nullptr, nullptr);
+  Status s = table->Get(cache_only_opts, kv[0].first, &get_context, nullptr);
+  ASSERT_EQ(s.code(), Status::kIncomplete);
+}
+
+class PartitionedFastReaderTest : public BlockBasedTableReaderBaseTest,
+                                  public ::testing::WithParamInterface<
+                                      BlockBasedTableOptions::BlockSearchType> {
+ protected:
+  void SetUp() override {
+    BlockBasedTableReaderBaseTest::SetUp();
+    search_type_ = GetParam();
+  }
+
+  void ConfigureTableFactory() override {}
+
+  void OpenReaderWithPinning(
+      const std::string& table_name, const ImmutableOptions& ioptions,
+      const InternalKeyComparator& comparator, uint64_t metadata_block_size,
+      PinningTier top_level_pinning, PinningTier partition_pinning,
+      std::unique_ptr<BlockBasedTable>* table, bool whole_key_filtering = true,
+      bool decouple_partitioned_filters = true) {
+    BlockBasedTableOptions topts;
+    topts.block_cache = NewLRUCache(8 * 1024 * 1024);
+    topts.cache_index_and_filter_blocks = true;
+    topts.pin_top_level_index_and_filter =
+        (top_level_pinning != PinningTier::kNone);
+    topts.metadata_cache_options.top_level_index_pinning = top_level_pinning;
+    topts.metadata_cache_options.partition_pinning = partition_pinning;
+    topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+    topts.index_block_search_type = search_type_;
+    topts.partition_filters = true;
+    topts.decouple_partitioned_filters = decouple_partitioned_filters;
+    topts.whole_key_filtering = whole_key_filtering;
+    topts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+    topts.metadata_block_size = metadata_block_size;
+    options_.table_factory.reset(NewBlockBasedTableFactory(topts));
+
+    FileOptions foptions;
+    NewBlockBasedTableReader(foptions, ioptions, comparator, table_name, table,
+                             true /* prefetch_index_and_filter_in_cache */);
+  }
+
+  struct ExpectedSetup {
+    bool expect_multi_index_partitions = true;
+    bool expect_multi_filter_partitions = false;
+    bool expect_key_includes_seq = false;
+    bool expect_uniform_pinned_partitions = false;
+  };
+
+  void VerifyTableEquivalence(
+      const std::string& table_name, const Options& options,
+      const ImmutableOptions& ioptions, const InternalKeyComparator& comparator,
+      uint64_t metadata_block_size,
+      const std::vector<std::pair<std::string, std::string>>& kv,
+      const ExpectedSetup& setup) {
+    std::unique_ptr<BlockBasedTable> pinned_table;
+    std::unique_ptr<BlockBasedTable> unpinned_part_table;
+    std::unique_ptr<BlockBasedTable> baseline_table;
+    // Fast path (all partitions pinned)
+    OpenReaderWithPinning(table_name, ioptions, comparator, metadata_block_size,
+                          PinningTier::kAll, PinningTier::kAll, &pinned_table);
+    // Fast path (top-level pinned, partitions unpinned)
+    OpenReaderWithPinning(table_name, ioptions, comparator, metadata_block_size,
+                          PinningTier::kAll, PinningTier::kNone,
+                          &unpinned_part_table);
+    // Baseline old path (top-level unpinned, partitions unpinned)
+    OpenReaderWithPinning(table_name, ioptions, comparator, metadata_block_size,
+                          PinningTier::kNone, PinningTier::kNone,
+                          &baseline_table);
+
+    // 0. Verify reader setup so equivalence checks cannot silently compare a
+    //    path against itself or miss multi-partition / uniform / seqno shapes.
+    const PartitionIndexReader* pinned_idx =
+        pinned_table->get_rep()->partition_index_reader;
+    const PartitionIndexReader* unpinned_idx =
+        unpinned_part_table->get_rep()->partition_index_reader;
+    const PartitionIndexReader* base_idx =
+        baseline_table->get_rep()->partition_index_reader;
+    ASSERT_NE(pinned_idx, nullptr);
+    ASSERT_NE(unpinned_idx, nullptr);
+    ASSERT_NE(base_idx, nullptr);
+    ASSERT_TRUE(pinned_idx->TEST_AllPartitionsPinned());
+    ASSERT_FALSE(unpinned_idx->TEST_AllPartitionsPinned());
+    ASSERT_FALSE(base_idx->TEST_AllPartitionsPinned());
+    if (setup.expect_multi_index_partitions) {
+      ASSERT_GT(pinned_idx->TEST_NumTopIndexPartitions(), 1U);
+    } else {
+      ASSERT_EQ(pinned_idx->TEST_NumTopIndexPartitions(), 1U);
+    }
+    ASSERT_EQ(unpinned_idx->TEST_NumTopIndexPartitions(),
+              pinned_idx->TEST_NumTopIndexPartitions());
+    ASSERT_EQ(base_idx->TEST_NumTopIndexPartitions(), 0U);
+    ASSERT_EQ(pinned_idx->TEST_IndexKeyIncludesSeq(),
+              setup.expect_key_includes_seq);
+    if (setup.expect_uniform_pinned_partitions) {
+      ASSERT_GT(pinned_idx->TEST_NumUniformPinnedPartitions(), 0U);
+    }
+
+    const PartitionedFilterBlockReader* pinned_flt =
+        static_cast_with_check<PartitionedFilterBlockReader>(
+            pinned_table->get_rep()->filter.get());
+    const PartitionedFilterBlockReader* base_flt =
+        static_cast_with_check<PartitionedFilterBlockReader>(
+            baseline_table->get_rep()->filter.get());
+    ASSERT_NE(pinned_flt, nullptr);
+    ASSERT_NE(base_flt, nullptr);
+    if (setup.expect_multi_filter_partitions) {
+      ASSERT_GT(pinned_flt->TEST_NumTopFilterPartitions(), 1U);
+    } else {
+      ASSERT_GE(pinned_flt->TEST_NumTopFilterPartitions(), 1U);
+    }
+    ASSERT_EQ(base_flt->TEST_NumTopFilterPartitions(), 0U);
+
+    ReadOptions ro;
+    // 1. Full forward & backward iteration via NewIterator().
+    std::unique_ptr<InternalIterator> pit(
+        pinned_table->NewIterator(ro, nullptr, nullptr, /*skip_filters=*/false,
+                                  TableReaderCaller::kUncategorized));
+    std::unique_ptr<InternalIterator> bit(baseline_table->NewIterator(
+        ro, nullptr, nullptr, /*skip_filters=*/false,
+        TableReaderCaller::kUncategorized));
+
+    pit->SeekToFirst();
+    bit->SeekToFirst();
+    size_t fwd_count = 0;
+    while (bit->Valid()) {
+      ASSERT_TRUE(pit->Valid());
+      ASSERT_EQ(pit->key(), bit->key());
+      ASSERT_EQ(pit->value(), bit->value());
+      pit->Next();
+      bit->Next();
+      ++fwd_count;
+    }
+    ASSERT_FALSE(pit->Valid());
+    ASSERT_OK(pit->status());
+    ASSERT_EQ(fwd_count, kv.size());
+
+    pit->SeekToLast();
+    bit->SeekToLast();
+    size_t rev_count = 0;
+    while (bit->Valid()) {
+      ASSERT_TRUE(pit->Valid());
+      ASSERT_EQ(pit->key(), bit->key());
+      ASSERT_EQ(pit->value(), bit->value());
+      pit->Prev();
+      bit->Prev();
+      ++rev_count;
+    }
+    ASSERT_FALSE(pit->Valid());
+    ASSERT_OK(pit->status());
+    ASSERT_EQ(rev_count, kv.size());
+
+    // 2. Seek() on every present key plus before-first, in-between, after-last.
+    std::vector<std::string> seek_targets;
+    seek_targets.emplace_back(
+        InternalKey("", 1, kTypeValue).Encode().ToString());
+    for (const std::pair<std::string, std::string>& entry : kv) {
+      seek_targets.push_back(entry.first);
+      std::string between = ExtractUserKey(entry.first).ToString() + "z";
+      seek_targets.emplace_back(
+          InternalKey(between, 1, kTypeValue).Encode().ToString());
+    }
+    seek_targets.emplace_back(
+        InternalKey("\xff\xff\xff\xff", 1, kTypeValue).Encode().ToString());
+    for (const std::string& target : seek_targets) {
+      pit->Seek(target);
+      bit->Seek(target);
+      ASSERT_EQ(pit->Valid(), bit->Valid());
+      if (bit->Valid()) {
+        ASSERT_EQ(pit->key(), bit->key());
+        ASSERT_EQ(pit->value(), bit->value());
+      }
+      ASSERT_OK(pit->status());
+    }
+
+    // 3. Point Get() for present and missing keys across all three readers
+    //    (all-pinned fast path, unpinned-partition fast path, baseline path).
+    for (size_t i = 0; i < kv.size(); ++i) {
+      PinnableSlice pval;
+      PinnableSlice uval;
+      PinnableSlice bval;
+      GetContext pgc(options.comparator, nullptr, nullptr, nullptr,
+                     GetContext::kNotFound, ExtractUserKey(kv[i].first), &pval,
+                     nullptr, nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                     nullptr, nullptr, nullptr, nullptr);
+      GetContext ugc(options.comparator, nullptr, nullptr, nullptr,
+                     GetContext::kNotFound, ExtractUserKey(kv[i].first), &uval,
+                     nullptr, nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                     nullptr, nullptr, nullptr, nullptr);
+      GetContext bgc(options.comparator, nullptr, nullptr, nullptr,
+                     GetContext::kNotFound, ExtractUserKey(kv[i].first), &bval,
+                     nullptr, nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                     nullptr, nullptr, nullptr, nullptr);
+      ASSERT_OK(pinned_table->Get(ro, kv[i].first, &pgc, nullptr));
+      ASSERT_OK(unpinned_part_table->Get(ro, kv[i].first, &ugc, nullptr));
+      ASSERT_OK(baseline_table->Get(ro, kv[i].first, &bgc, nullptr));
+      ASSERT_EQ(pgc.State(), bgc.State());
+      ASSERT_EQ(ugc.State(), bgc.State());
+      ASSERT_EQ(pval.ToString(), bval.ToString());
+      ASSERT_EQ(uval.ToString(), bval.ToString());
+    }
+    // Absent keys before first, between present keys, and after last.
+    std::vector<std::string> miss_ukeys;
+    miss_ukeys.emplace_back("");
+    for (size_t i = 0; i < 4 && !kv.empty(); ++i) {
+      size_t idx = (i * kv.size()) / 4;
+      miss_ukeys.push_back(ExtractUserKey(kv[idx].first).ToString() + "\x01");
+    }
+    miss_ukeys.emplace_back("\xff\xff\xff\xff");
+    for (const std::string& miss_uk : miss_ukeys) {
+      std::string miss_ikey =
+          InternalKey(miss_uk, kMaxSequenceNumber, kValueTypeForSeek)
+              .Encode()
+              .ToString();
+      for (BlockBasedTable* tbl :
+           {pinned_table.get(), unpinned_part_table.get(),
+            baseline_table.get()}) {
+        PinnableSlice mval;
+        GetContext mgc(options.comparator, nullptr, nullptr, nullptr,
+                       GetContext::kNotFound, miss_uk, &mval, nullptr, nullptr,
+                       nullptr, nullptr, true, nullptr, nullptr, nullptr,
+                       nullptr, nullptr, nullptr);
+        ASSERT_OK(tbl->Get(ro, miss_ikey, &mgc, nullptr));
+        ASSERT_EQ(mgc.State(), GetContext::kNotFound);
+      }
+    }
+
+    // 4. MultiGet() mixing present keys with absent keys before first,
+    //    between present keys, and after last across all three readers.
+    std::vector<std::pair<std::string, bool>> mget_items;
+    mget_items.emplace_back("", false);
+    const size_t present_cnt = std::min(
+        kv.size(), static_cast<size_t>(MultiGetContext::MAX_BATCH_SIZE - 8));
+    size_t interior_absent_added = 0;
+    for (size_t i = 0; i < present_cnt; ++i) {
+      size_t idx = (i * kv.size()) / present_cnt;
+      std::string uk = ExtractUserKey(kv[idx].first).ToString();
+      if (mget_items.back().first != uk) {
+        mget_items.emplace_back(uk, true);
+        if (interior_absent_added < 5 && (i % 4 == 0)) {
+          mget_items.emplace_back(uk + "\x01", false);
+          ++interior_absent_added;
+        }
+      }
+    }
+    mget_items.emplace_back("\xff\xff\xff\xff", false);
+    std::sort(mget_items.begin(), mget_items.end(),
+              [&](const std::pair<std::string, bool>& a,
+                  const std::pair<std::string, bool>& b) {
+                return options.comparator->Compare(a.first, b.first) < 0;
+              });
+    std::vector<std::string> mget_ukeys;
+    std::vector<bool> mget_expected_found;
+    for (const std::pair<std::string, bool>& item : mget_items) {
+      if (mget_ukeys.empty() || mget_ukeys.back() != item.first) {
+        mget_ukeys.push_back(item.first);
+        mget_expected_found.push_back(item.second);
+      }
+    }
+    std::vector<std::string> baseline_vals(mget_ukeys.size());
+    std::vector<GetContext::GetState> baseline_states(mget_ukeys.size());
+    auto run_mget = [&](BlockBasedTable* tbl,
+                        std::vector<std::string>* out_vals,
+                        std::vector<GetContext::GetState>* out_states) {
+      const size_t n = mget_ukeys.size();
+      autovector<Slice, MultiGetContext::MAX_BATCH_SIZE> keys;
+      autovector<PinnableSlice, MultiGetContext::MAX_BATCH_SIZE> values;
+      autovector<Status, MultiGetContext::MAX_BATCH_SIZE> statuses;
+      autovector<GetContext, MultiGetContext::MAX_BATCH_SIZE> gcs;
+      autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> kcs;
+      autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> skeys;
+      for (size_t i = 0; i < n; ++i) {
+        keys.emplace_back(mget_ukeys[i]);
+        values.emplace_back();
+        statuses.emplace_back();
+      }
+      for (size_t i = 0; i < n; ++i) {
+        gcs.emplace_back(options.comparator, nullptr, nullptr, nullptr,
+                         GetContext::kNotFound, keys[i], &values[i], nullptr,
+                         nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                         nullptr, nullptr, nullptr, nullptr);
+        kcs.emplace_back(nullptr, keys[i], &values[i], nullptr, nullptr,
+                         &statuses[i]);
+        kcs.back().get_context = &gcs.back();
+      }
+      for (KeyContext& kc : kcs) {
+        skeys.emplace_back(&kc);
+      }
+      MultiGetContext ctx(&skeys, 0, skeys.size(), kMaxSequenceNumber, ro,
+                          fs_.get(), nullptr);
+      MultiGetContext::Range range = ctx.GetMultiGetRange();
+      tbl->MultiGet(ro, &range, nullptr);
+      out_vals->resize(n);
+      out_states->resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        ASSERT_OK(statuses[i]);
+        (*out_vals)[i] = values[i].ToString();
+        (*out_states)[i] = gcs[i].State();
+      }
+    };
+    run_mget(baseline_table.get(), &baseline_vals, &baseline_states);
+    for (size_t i = 0; i < mget_ukeys.size(); ++i) {
+      ASSERT_EQ(baseline_states[i] == GetContext::kFound,
+                mget_expected_found[i]);
+    }
+    for (BlockBasedTable* tbl :
+         {pinned_table.get(), unpinned_part_table.get()}) {
+      std::vector<std::string> vals;
+      std::vector<GetContext::GetState> states;
+      run_mget(tbl, &vals, &states);
+      ASSERT_EQ(states, baseline_states);
+      ASSERT_EQ(vals, baseline_vals);
+    }
+  }
+
+  void VerifyEquivalence(uint64_t metadata_block_size, int num_blocks,
+                         bool expect_multi_index_partitions) {
+    Options options;
+    ImmutableOptions ioptions(options);
+    InternalKeyComparator comparator(options.comparator);
+
+    BlockBasedTableOptions build_topts;
+    build_topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+    build_topts.index_block_search_type = search_type_;
+    build_topts.partition_filters = true;
+    build_topts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+    build_topts.metadata_block_size = metadata_block_size;
+    build_topts.block_size = 128;
+    options_.table_factory.reset(NewBlockBasedTableFactory(build_topts));
+
+    std::vector<std::pair<std::string, std::string>> kv =
+        BlockBasedTableReaderBaseTest::GenerateKVMap(
+            num_blocks, true /* mixed_with_human_readable_string_value */,
+            0 /* ts_sz */);
+    std::string table_name = "PartitionedFastReaderTest_" +
+                             std::to_string(metadata_block_size) + "_" +
+                             std::to_string(static_cast<int>(search_type_));
+    CreateTable(table_name, ioptions, kNoCompression, kv);
+    ExpectedSetup setup;
+    setup.expect_multi_index_partitions = expect_multi_index_partitions;
+    VerifyTableEquivalence(table_name, options, ioptions, comparator,
+                           metadata_block_size, kv, setup);
+  }
+
+  BlockBasedTableOptions::BlockSearchType search_type_ =
+      BlockBasedTableOptions::kBinary;
+};
+
+TEST_P(PartitionedFastReaderTest, MultiAndSinglePartitionEquivalence) {
+  VerifyEquivalence(/*metadata_block_size=*/256, /*num_blocks=*/32,
+                    /*expect_multi_index_partitions=*/true);
+  VerifyEquivalence(/*metadata_block_size=*/64 * 1024, /*num_blocks=*/4,
+                    /*expect_multi_index_partitions=*/false);
+
+  // Evenly spaced fixed-width big-endian binary keys ("u_" + BE64(i * 1000))
+  // with kNoShortening and uniform_cv_threshold=1.0 produce multi-partition
+  // index blocks marked `is_uniform=true` (>= 3 restarts, CV=0), exercising
+  // kAuto -> kInterpolation as well as explicit kInterpolation on pinned
+  // partitions. (Asserted via TEST_NumUniformPinnedPartitions() > 0.)
+  {
+    Options options;
+    ImmutableOptions ioptions(options);
+    InternalKeyComparator comparator(options.comparator);
+
+    BlockBasedTableOptions build_topts;
+    build_topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+    build_topts.index_block_search_type = search_type_;
+    build_topts.index_shortening =
+        BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
+    // Lets kAuto mark evenly spaced index partitions as uniform so pinned
+    // partitions use interpolation search.
+    build_topts.uniform_cv_threshold = 1.0;
+    build_topts.partition_filters = true;
+    build_topts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+    build_topts.metadata_block_size = 256;
+    build_topts.block_size = 128;
+    options_.table_factory.reset(NewBlockBasedTableFactory(build_topts));
+
+    std::vector<std::pair<std::string, std::string>> kv;
+    for (int i = 0; i < 64; ++i) {
+      std::string uk("u_", 2);
+      uint64_t val = static_cast<uint64_t>(i) * 1000;
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        uk.push_back(static_cast<char>((val >> shift) & 0xFF));
+      }
+      kv.emplace_back(InternalKey(uk, 1, kTypeValue).Encode().ToString(),
+                      std::string(120, static_cast<char>('a' + (i % 26))));
+    }
+    std::string table_name = "PartitionedFastReaderTest_Uniform_" +
+                             std::to_string(static_cast<int>(search_type_));
+    CreateTable(table_name, ioptions, kNoCompression, kv);
+    ExpectedSetup setup;
+    setup.expect_multi_index_partitions = true;
+    setup.expect_uniform_pinned_partitions = true;
+    VerifyTableEquivalence(table_name, options, ioptions, comparator,
+                           /*metadata_block_size=*/256, kv, setup);
+  }
+}
+
+TEST_P(PartitionedFastReaderTest, MultiVersionSeqnoEquivalence) {
+  Options options;
+  ImmutableOptions ioptions(options);
+  InternalKeyComparator comparator(options.comparator);
+
+  BlockBasedTableOptions build_topts;
+  build_topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  build_topts.index_block_search_type = search_type_;
+  build_topts.partition_filters = true;
+  build_topts.filter_policy.reset(NewBloomFilterPolicy(32, false));
+  build_topts.metadata_block_size = 64;
+  build_topts.block_size = 128;
+  options_.table_factory.reset(NewBlockBasedTableFactory(build_topts));
+
+  // Repeat user keys across multiple sequence numbers with enough distinct
+  // user keys and 32 bits/key Bloom filters so BOTH the index and the filter
+  // have multiple partitions with `index_key_includes_seq() == true`.
+  std::vector<std::pair<std::string, std::string>> kv;
+  for (int k = 0; k < 80; ++k) {
+    char ukey_buf[16];
+    snprintf(ukey_buf, sizeof(ukey_buf), "mv_key_%04d", k);
+    for (SequenceNumber seq = 4; seq >= 1; --seq) {
+      kv.emplace_back(
+          InternalKey(ukey_buf, seq, kTypeValue).Encode().ToString(),
+          std::string(64, static_cast<char>('a' + (seq % 26))));
+    }
+  }
+  std::string table_name = "PartitionedFastReaderTest_MultiVer_" +
+                           std::to_string(static_cast<int>(search_type_));
+  CreateTable(table_name, ioptions, kNoCompression, kv);
+  ExpectedSetup setup;
+  setup.expect_multi_index_partitions = true;
+  setup.expect_multi_filter_partitions = true;
+  setup.expect_key_includes_seq = true;
+  VerifyTableEquivalence(table_name, options, ioptions, comparator,
+                         /*metadata_block_size=*/64, kv, setup);
+}
+
+TEST_P(PartitionedFastReaderTest, PinnedEmptyFilterPartitionEarlyOut) {
+  Options options;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(4));
+  options_.prefix_extractor = options.prefix_extractor;
+  ImmutableOptions ioptions(options);
+  InternalKeyComparator comparator(options.comparator);
+
+  BlockBasedTableOptions build_topts;
+  build_topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  build_topts.index_block_search_type = search_type_;
+  build_topts.partition_filters = true;
+  build_topts.decouple_partitioned_filters = false;
+  build_topts.whole_key_filtering = false;
+  build_topts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  build_topts.metadata_block_size = 64;
+  build_topts.block_size = 64;
+  options_.table_factory.reset(NewBlockBasedTableFactory(build_topts));
+
+  // Keys "aa".."az" are shorter than the 4-byte prefix (out of domain), so
+  // their coupled filter partitions are empty (size-0 blocks). Later keys
+  // "zz00_00".."zz00_09" are in-domain.
+  std::vector<std::pair<std::string, std::string>> kv;
+  for (int i = 0; i < 20; ++i) {
+    std::string k = std::string("a") + static_cast<char>('a' + i);
+    kv.emplace_back(InternalKey(k, 1, kTypeValue).Encode().ToString(),
+                    std::string(80, 'x'));
+  }
+  for (int i = 0; i < 10; ++i) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "zz00_%02d", i);
+    kv.emplace_back(InternalKey(buf, 1, kTypeValue).Encode().ToString(),
+                    std::string(80, 'y'));
+  }
+  std::string table_name = "PartitionedFastReaderTest_EmptyFilter_" +
+                           std::to_string(static_cast<int>(search_type_));
+  CreateTable(table_name, ioptions, kNoCompression, kv);
+
+  std::unique_ptr<BlockBasedTable> pinned_table;
+  OpenReaderWithPinning(table_name, ioptions, comparator,
+                        /*metadata_block_size=*/64, PinningTier::kAll,
+                        PinningTier::kAll, &pinned_table,
+                        /*whole_key_filtering=*/false,
+                        /*decouple_partitioned_filters=*/false);
+
+  ReadOptions ro;
+  const PerfLevel prev_perf = GetPerfLevel();
+  SetPerfLevel(PerfLevel::kEnableCount);
+
+  // Absent in-domain keys falling in the out-of-domain empty-filter partitions
+  // ("ab00".."af00") must be filtered out with 0 data-block reads on Get().
+  get_perf_context()->Reset();
+  for (int i = 0; i < 5; ++i) {
+    std::string absent_uk =
+        std::string("a") + static_cast<char>('b' + i) + "00";
+    std::string absent_ik =
+        InternalKey(absent_uk, 1, kTypeValue).Encode().ToString();
+    PinnableSlice val;
+    GetContext gc(options.comparator, nullptr, nullptr, nullptr,
+                  GetContext::kNotFound, absent_uk, &val, nullptr, nullptr,
+                  nullptr, nullptr, true, nullptr, nullptr, nullptr, nullptr,
+                  nullptr, nullptr);
+    ASSERT_OK(
+        pinned_table->Get(ro, absent_ik, &gc, options.prefix_extractor.get()));
+    ASSERT_EQ(gc.State(), GetContext::kNotFound);
+  }
+  EXPECT_EQ(get_perf_context()->block_read_count, 0U);
+  EXPECT_EQ(get_perf_context()->block_cache_hit_count, 0U);
+
+  // Same absent in-domain keys must also be skipped with 0 data-block reads
+  // and 0 block-cache hits in MultiGet() (catching a broken filter even if
+  // Get() had warmed the cache).
+  get_perf_context()->Reset();
+  {
+    std::vector<std::string> mkeys = {"ab00", "ac00", "ad00", "ae00", "af00"};
+    autovector<Slice, MultiGetContext::MAX_BATCH_SIZE> keys;
+    autovector<PinnableSlice, MultiGetContext::MAX_BATCH_SIZE> values;
+    autovector<Status, MultiGetContext::MAX_BATCH_SIZE> statuses;
+    autovector<GetContext, MultiGetContext::MAX_BATCH_SIZE> gcs;
+    autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> kcs;
+    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> skeys;
+    for (const std::string& mk : mkeys) {
+      keys.emplace_back(mk);
+      values.emplace_back();
+      statuses.emplace_back();
+    }
+    for (size_t i = 0; i < mkeys.size(); ++i) {
+      gcs.emplace_back(options.comparator, nullptr, nullptr, nullptr,
+                       GetContext::kNotFound, keys[i], &values[i], nullptr,
+                       nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                       nullptr, nullptr, nullptr, nullptr);
+      kcs.emplace_back(nullptr, keys[i], &values[i], nullptr, nullptr,
+                       &statuses[i]);
+      kcs.back().get_context = &gcs.back();
+    }
+    for (KeyContext& kc : kcs) {
+      skeys.emplace_back(&kc);
+    }
+    MultiGetContext ctx(&skeys, 0, skeys.size(), kMaxSequenceNumber, ro,
+                        fs_.get(), nullptr);
+    MultiGetContext::Range range = ctx.GetMultiGetRange();
+    pinned_table->MultiGet(ro, &range, options.prefix_extractor.get());
+    for (size_t i = 0; i < mkeys.size(); ++i) {
+      ASSERT_OK(statuses[i]);
+      ASSERT_EQ(gcs[i].State(), GetContext::kNotFound);
+    }
+  }
+  EXPECT_EQ(get_perf_context()->block_read_count, 0U);
+  EXPECT_EQ(get_perf_context()->block_cache_hit_count, 0U);
+
+  // Out-of-domain key "aa" must still be found via both Get() and MultiGet().
+  {
+    PinnableSlice val;
+    GetContext gc(options.comparator, nullptr, nullptr, nullptr,
+                  GetContext::kNotFound, "aa", &val, nullptr, nullptr, nullptr,
+                  nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr);
+    ASSERT_OK(pinned_table->Get(ro, kv[0].first, &gc,
+                                options.prefix_extractor.get()));
+    ASSERT_EQ(gc.State(), GetContext::kFound);
+    ASSERT_EQ(val.ToString(), kv[0].second);
+  }
+  {
+    std::vector<std::string> mkeys = {"aa", "ab00"};
+    autovector<Slice, MultiGetContext::MAX_BATCH_SIZE> keys;
+    autovector<PinnableSlice, MultiGetContext::MAX_BATCH_SIZE> values;
+    autovector<Status, MultiGetContext::MAX_BATCH_SIZE> statuses;
+    autovector<GetContext, MultiGetContext::MAX_BATCH_SIZE> gcs;
+    autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> kcs;
+    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> skeys;
+    for (const std::string& mk : mkeys) {
+      keys.emplace_back(mk);
+      values.emplace_back();
+      statuses.emplace_back();
+    }
+    for (size_t i = 0; i < mkeys.size(); ++i) {
+      gcs.emplace_back(options.comparator, nullptr, nullptr, nullptr,
+                       GetContext::kNotFound, keys[i], &values[i], nullptr,
+                       nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                       nullptr, nullptr, nullptr, nullptr);
+      kcs.emplace_back(nullptr, keys[i], &values[i], nullptr, nullptr,
+                       &statuses[i]);
+      kcs.back().get_context = &gcs.back();
+    }
+    for (KeyContext& kc : kcs) {
+      skeys.emplace_back(&kc);
+    }
+    MultiGetContext ctx(&skeys, 0, skeys.size(), kMaxSequenceNumber, ro,
+                        fs_.get(), nullptr);
+    MultiGetContext::Range range = ctx.GetMultiGetRange();
+    pinned_table->MultiGet(ro, &range, options.prefix_extractor.get());
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ(gcs[0].State(), GetContext::kFound);
+    ASSERT_EQ(values[0].ToString(), kv[0].second);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ(gcs[1].State(), GetContext::kNotFound);
+  }
+  SetPerfLevel(prev_perf);
+}
+
+TEST_P(PartitionedFastReaderTest, UnpinnedPartitionReadError) {
+  // Deterministic FileSystem wrapper that injects IOError on reads once armed.
+  class FailingReadFile final : public FSRandomAccessFileWrapper {
+   public:
+    FailingReadFile(std::unique_ptr<FSRandomAccessFile> target,
+                    std::atomic<bool>* fail_reads)
+        : FSRandomAccessFileWrapper(target.get()),
+          owned_(std::move(target)),
+          fail_reads_(fail_reads) {}
+
+    IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                  Slice* result, char* scratch,
+                  IODebugContext* dbg) const override {
+      if (fail_reads_->load()) {
+        return IOStatus::IOError("injected partition read error");
+      }
+      return FSRandomAccessFileWrapper::Read(offset, n, options, result,
+                                             scratch, dbg);
+    }
+
+    IOStatus MultiRead(FSReadRequest* reqs, size_t num_reqs,
+                       const IOOptions& options, IODebugContext* dbg) override {
+      if (fail_reads_->load()) {
+        for (size_t i = 0; i < num_reqs; ++i) {
+          reqs[i].status = IOStatus::IOError("injected partition read error");
+        }
+        return IOStatus::OK();
+      }
+      return FSRandomAccessFileWrapper::MultiRead(reqs, num_reqs, options, dbg);
+    }
+
+   private:
+    std::unique_ptr<FSRandomAccessFile> owned_;
+    std::atomic<bool>* fail_reads_;
+  };
+
+  class FailingReadFS final : public FileSystemWrapper {
+   public:
+    explicit FailingReadFS(const std::shared_ptr<FileSystem>& target)
+        : FileSystemWrapper(target) {}
+    const char* Name() const override { return "FailingReadFS"; }
+    IOStatus NewRandomAccessFile(const std::string& f,
+                                 const FileOptions& file_opts,
+                                 std::unique_ptr<FSRandomAccessFile>* r,
+                                 IODebugContext* dbg) override {
+      std::unique_ptr<FSRandomAccessFile> inner;
+      IOStatus s = target()->NewRandomAccessFile(f, file_opts, &inner, dbg);
+      if (s.ok()) {
+        r->reset(new FailingReadFile(std::move(inner), &fail_reads));
+      }
+      return s;
+    }
+    std::atomic<bool> fail_reads{false};
+  };
+
+  Options options;
+  ImmutableOptions ioptions(options);
+  InternalKeyComparator comparator(options.comparator);
+
+  BlockBasedTableOptions build_topts;
+  build_topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  build_topts.index_block_search_type = search_type_;
+  build_topts.partition_filters = true;
+  build_topts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  build_topts.metadata_block_size = 128;
+  build_topts.block_size = 128;
+  options_.table_factory.reset(NewBlockBasedTableFactory(build_topts));
+
+  std::vector<std::pair<std::string, std::string>> kv =
+      BlockBasedTableReaderBaseTest::GenerateKVMap(
+          16, true /* mixed_with_human_readable_string_value */, 0 /* ts_sz */);
+  std::string table_name = "PartitionedFastReaderTest_ReadErr_" +
+                           std::to_string(static_cast<int>(search_type_));
+  CreateTable(table_name, ioptions, kNoCompression, kv);
+
+  // Open on FailingReadFS with top-level pinned and partitions unpinned,
+  // without prefetching partitions into the block cache.
+  std::shared_ptr<FailingReadFS> fail_fs = std::make_shared<FailingReadFS>(fs_);
+  std::shared_ptr<FileSystem> orig_fs = fs_;
+  fs_ = fail_fs;
+
+  BlockBasedTableOptions topts;
+  topts.block_cache = NewLRUCache(8 * 1024 * 1024);
+  topts.cache_index_and_filter_blocks = true;
+  topts.pin_top_level_index_and_filter = true;
+  topts.metadata_cache_options.top_level_index_pinning = PinningTier::kAll;
+  topts.metadata_cache_options.partition_pinning = PinningTier::kNone;
+  topts.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  topts.index_block_search_type = search_type_;
+  topts.partition_filters = true;
+  topts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  topts.metadata_block_size = 128;
+  options_.table_factory.reset(NewBlockBasedTableFactory(topts));
+
+  std::unique_ptr<BlockBasedTable> table;
+  FileOptions foptions;
+  NewBlockBasedTableReader(foptions, ioptions, comparator, table_name, &table,
+                           false /* prefetch_index_and_filter_in_cache */);
+  const PartitionIndexReader* idx = table->get_rep()->partition_index_reader;
+  ASSERT_NE(idx, nullptr);
+  ASSERT_GT(idx->TEST_NumTopIndexPartitions(), 1U);
+  ASSERT_FALSE(idx->TEST_AllPartitionsPinned());
+
+  // Arm read failures: uncached partition reads in Get() and MultiGet() must
+  // propagate Status::IOError().
+  fail_fs->fail_reads.store(true);
+  ReadOptions ro;
+  {
+    PinnableSlice val;
+    GetContext gc(options.comparator, nullptr, nullptr, nullptr,
+                  GetContext::kNotFound, ExtractUserKey(kv[0].first), &val,
+                  nullptr, nullptr, nullptr, nullptr, true, nullptr, nullptr,
+                  nullptr, nullptr, nullptr, nullptr);
+    Status s = table->Get(ro, kv[0].first, &gc, nullptr);
+    ASSERT_EQ(s.code(), Status::kIOError);
+  }
+  {
+    Slice key = ExtractUserKey(kv[0].first);
+    PinnableSlice val;
+    Status st;
+    GetContext gc(options.comparator, nullptr, nullptr, nullptr,
+                  GetContext::kNotFound, key, &val, nullptr, nullptr, nullptr,
+                  nullptr, true, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr);
+    KeyContext kc(nullptr, key, &val, nullptr, nullptr, &st);
+    kc.get_context = &gc;
+    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> skeys;
+    skeys.push_back(&kc);
+    MultiGetContext ctx(&skeys, 0, skeys.size(), kMaxSequenceNumber, ro,
+                        fail_fs.get(), nullptr);
+    MultiGetContext::Range range = ctx.GetMultiGetRange();
+    table->MultiGet(ro, &range, nullptr);
+    ASSERT_EQ(st.code(), Status::kIOError);
+  }
+
+  fail_fs->fail_reads.store(false);
+  fs_ = orig_fs;
+}
+
+TEST(PartitionedFastReaderUnitTest, AppendTopPartitionKeyOverflowGuard) {
+  std::string keys;
+  uint32_t off = 123;
+  uint32_t sz = 456;
+  ASSERT_TRUE(AppendTopPartitionKey(&keys, Slice("abc"), &off, &sz));
+  ASSERT_EQ(off, 0U);
+  ASSERT_EQ(sz, 3U);
+  ASSERT_EQ(keys, "abc");
+
+  // A Slice whose size exceeds uint32_t::max() - keys.size() must be rejected
+  // without modifying `keys`, `off`, or `sz`.
+  const size_t huge_size =
+      static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 2;
+  Slice huge_slice(keys.data(), huge_size);
+  ASSERT_FALSE(AppendTopPartitionKey(&keys, huge_slice, &off, &sz));
+  ASSERT_EQ(off, 0U);
+  ASSERT_EQ(sz, 3U);
+  ASSERT_EQ(keys, "abc");
+}
+
+INSTANTIATE_TEST_CASE_P(
+    PartitionedFastReaderTest, PartitionedFastReaderTest,
+    ::testing::Values(BlockBasedTableOptions::kBinary,
+                      BlockBasedTableOptions::kInterpolation,
+                      BlockBasedTableOptions::kAuto));
 
 class BlockBasedTableReaderTestVerifyChecksum
     : public BlockBasedTableReaderTest {

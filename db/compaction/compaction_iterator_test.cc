@@ -7,6 +7,7 @@
 
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "db/blob/blob_fetcher.h"
@@ -32,7 +33,7 @@ namespace ROCKSDB_NAMESPACE {
 namespace {
 std::string ValueWithPreferredSeqno(std::string val,
                                     SequenceNumber preferred_seqno = 0) {
-  std::string result = val;
+  std::string result = std::move(val);
   PutFixed64(&result, preferred_seqno);
   return result;
 }
@@ -128,7 +129,7 @@ class LoggingForwardVectorIterator : public VectorIterator {
     std::string arg;
 
     explicit Action(Type _type, std::string _arg = "")
-        : type(_type), arg(_arg) {}
+        : type(_type), arg(std::move(_arg)) {}
 
     bool operator==(const Action& rhs) const {
       return std::tie(type, arg) == std::tie(rhs.type, rhs.arg);
@@ -320,7 +321,8 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
     InternalIterator* input = iter_.get();
     if (repair_enabled_) {
       repair_iter_ = std::make_unique<MissingBlobRepairIterator>(
-          input, repair_storage_.get(), cmp_->timestamp_size());
+          input, repair_storage_.get(), cmp_->timestamp_size(),
+          repair_only_dropped_blob_files_);
       input = repair_iter_.get();
     }
     c_iter_.reset(new CompactionIterator(
@@ -335,6 +337,15 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
         std::move(compaction), /*must_count_input_entries=*/false, filter,
         &shutting_down_, /*info_log=*/nullptr, full_history_ts_low));
     c_iter_->SetMissingBlobRepairIterator(repair_iter_.get());
+  }
+
+  // Repairs only references to `dropped_files`, which are recorded as dropped
+  // in a Version that holds `healthy_files`.
+  void EnableDroppedBlobRepair(const std::vector<uint64_t>& healthy_files,
+                               std::vector<uint64_t> dropped_files) {
+    EnableMissingBlobRepair(healthy_files);
+    repair_storage_->SetDroppedBlobFiles(std::move(dropped_files));
+    repair_only_dropped_blob_files_ = true;
   }
 
   void EnableMissingBlobRepair(const std::vector<uint64_t>& healthy_files) {
@@ -412,8 +423,9 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
   std::unique_ptr<SnapshotChecker> snapshot_checker_;
   std::atomic<bool> shutting_down_{false};
   const std::atomic<bool> kManualCompactionCanceledFalse_{false};
-  FakeCompaction* compaction_proxy_;
+  FakeCompaction* compaction_proxy_ = nullptr;
   bool repair_enabled_ = false;
+  bool repair_only_dropped_blob_files_ = false;
 };
 
 TEST_P(CompactionIteratorTest, MergeBeforeFilterFullOrder) {
@@ -632,6 +644,59 @@ TEST_P(CompactionIteratorTest, MergeBeforeFilterSingleDeleteAndCancellation) {
   ASSERT_EQ(
       (std::vector<std::string>{"partial:a:AB", "operand:a:B", "operand:a:A"}),
       trace.Events());
+}
+
+// A DB close can start while PrefilterUncombinedOutputs() filters an
+// uncombined operand batch (the merge operator declines partial merges, and
+// the compaction has no base value). The filter below sets the shutdown flag
+// when it runs. The iterator must then stop with ShutdownInProgress and return
+// no row from the batch. The test runs with one and with two operands in the
+// batch.
+TEST_P(CompactionIteratorTest, MergeBeforeFilterShutdownDuringPrefilter) {
+  if (GetParam()) {
+    return;
+  }
+  class ShutdownFilter : public test::RecordingMergeFilter {
+   public:
+    ShutdownFilter(test::MergeFilterTrace* trace,
+                   std::atomic<bool>* shutting_down)
+        : RecordingMergeFilter(MergeOrder::kMergeBeforeFilter, trace),
+          shutting_down_(shutting_down) {}
+    Decision FilterV4(
+        int level, const Slice& key, ValueType type, const Slice* value,
+        const WideColumns* columns, std::string* new_value,
+        std::vector<std::pair<std::string, std::string>>* new_columns,
+        std::string* skip_until,
+        WideColumnBlobResolver* resolver) const override {
+      shutting_down_->store(true);
+      return RecordingMergeFilter::FilterV4(level, key, type, value, columns,
+                                            new_value, new_columns, skip_until,
+                                            resolver);
+    }
+
+   private:
+    std::atomic<bool>* const shutting_down_;
+  };
+  for (int num_operands : {1, 2}) {
+    SCOPED_TRACE("num_operands=" + std::to_string(num_operands));
+    shutting_down_.store(false);
+    test::MergeFilterTrace trace;
+    test::RecordingMergeOperator merge(&trace);
+    merge.partial_success = false;
+    ShutdownFilter filter(&trace, &shutting_down_);
+    std::vector<std::string> ks{test::KeyStr("a", 5, kTypeMerge)};
+    std::vector<std::string> vs{"B"};
+    if (num_operands == 2) {
+      ks.emplace_back(test::KeyStr("a", 4, kTypeMerge));
+      vs.emplace_back("A");
+    }
+    InitIterators(ks, vs, {}, {}, 5, kMaxSequenceNumber, &merge, &filter);
+    c_iter_->SeekToFirst();
+    EXPECT_FALSE(c_iter_->Valid());
+    EXPECT_TRUE(c_iter_->status().IsShutdownInProgress())
+        << c_iter_->status().ToString();
+    c_iter_.reset();
+  }
 }
 
 TEST_P(CompactionIteratorTest, MergeBeforeFilterStackedFilterRejected) {
@@ -1087,7 +1152,8 @@ TEST_P(CompactionIteratorTest, MissingBlobRepairPreservesInputErrors) {
   std::unique_ptr<InternalIterator> failed_input(
       NewErrorInternalIterator(Status::IOError("Failed SST read")));
   MissingBlobRepairIterator failed_repair(failed_input.get(),
-                                          repair_storage_.get(), 0);
+                                          repair_storage_.get(), 0,
+                                          /*only_dropped_blob_files=*/false);
   failed_repair.SeekToFirst();
   ASSERT_FALSE(failed_repair.Valid());
   ASSERT_EQ(failed_repair.status().code(), Status::Code::kIOError);
@@ -1128,7 +1194,8 @@ TEST_P(CompactionIteratorTest, MissingBlobRepairPreservesInputErrors) {
 
   FailingNextIterator input({test::KeyStr("a", 5, kTypeBlobIndex)},
                             {BlobIndexForFile(20)}, &icmp_);
-  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0);
+  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0,
+                                   /*only_dropped_blob_files=*/false);
   repair.SeekToFirst();
   ASSERT_OK(repair.status());
   ASSERT_TRUE(repair.Valid());
@@ -1140,12 +1207,84 @@ TEST_P(CompactionIteratorTest, MissingBlobRepairPreservesInputErrors) {
   ASSERT_FALSE(repair.IsRepairDeletion());
 }
 
+TEST_P(CompactionIteratorTest, MissingBlobRepairOnlyDroppedBlobFiles) {
+  // Blob file 10 is in the Version, 20 is recorded as dropped and 30 is
+  // missing without a record.
+  EnableMissingBlobRepair({10});
+  repair_storage_->SetDroppedBlobFiles({20});
+  VectorIterator input(
+      {test::KeyStr("a", 5, kTypeBlobIndex),
+       test::KeyStr("b", 4, kTypeBlobIndex),
+       test::KeyStr("c", 3, kTypeBlobIndex)},
+      {BlobIndexForFile(10), BlobIndexForFile(20), BlobIndexForFile(30)},
+      &icmp_);
+  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0,
+                                   /*only_dropped_blob_files=*/true);
+  repair.SeekToFirst();
+  ASSERT_TRUE(repair.Valid());
+  ASSERT_EQ(repair.key(), test::KeyStr("a", 5, kTypeBlobIndex));
+  ASSERT_FALSE(repair.IsRepairDeletion());
+  repair.Next();
+  ASSERT_TRUE(repair.Valid());
+  ASSERT_EQ(repair.key(), test::KeyStr("b", 4, kTypeDeletion));
+  ASSERT_TRUE(repair.IsRepairDeletion());
+  repair.Next();
+  ASSERT_TRUE(repair.Valid());
+  ASSERT_EQ(repair.key(), test::KeyStr("c", 3, kTypeBlobIndex));
+  ASSERT_EQ(repair.value(), BlobIndexForFile(30));
+  ASSERT_FALSE(repair.IsRepairDeletion());
+  repair.Next();
+  ASSERT_FALSE(repair.Valid());
+  ASSERT_OK(repair.status());
+}
+
+TEST_P(CompactionIteratorTest, MissingBlobRepairOnlyDroppedWideColumns) {
+  // Blob file 20 is in the Version, 30 is recorded as dropped and 40 is
+  // missing without a record.
+  EnableDroppedBlobRepair({20}, {30});
+  BlobIndex healthy;
+  BlobIndex dropped;
+  BlobIndex unrecorded;
+  ASSERT_OK(healthy.DecodeFrom(BlobIndexForFile(20)));
+  ASSERT_OK(dropped.DecodeFrom(BlobIndexForFile(30)));
+  ASSERT_OK(unrecorded.DecodeFrom(BlobIndexForFile(40)));
+
+  // Only the column in the dropped blob file is removed.
+  std::string mixed;
+  ASSERT_OK(WideColumnSerialization::SerializeV2(
+      WideColumns{{"", "x"}, {"c1", ""}, {"c2", ""}, {"c3", ""}},
+      {{1, dropped}, {2, healthy}, {3, unrecorded}}, mixed));
+  std::string mixed_repaired;
+  ASSERT_OK(WideColumnSerialization::SerializeV2(
+      WideColumns{{"", "x"}, {"c2", ""}, {"c3", ""}},
+      {{1, healthy}, {2, unrecorded}}, mixed_repaired));
+  // An entity without dropped columns is left as is.
+  std::string healthy_only;
+  ASSERT_OK(WideColumnSerialization::SerializeV2(WideColumns{{"c2", ""}},
+                                                 {{0, healthy}}, healthy_only));
+  // An entity that loses every column becomes a deletion.
+  std::string dropped_only;
+  ASSERT_OK(WideColumnSerialization::SerializeV2(WideColumns{{"c1", ""}},
+                                                 {{0, dropped}}, dropped_only));
+
+  RunTest({test::KeyStr("a", 5, kTypeWideColumnEntity),
+           test::KeyStr("b", 5, kTypeWideColumnEntity),
+           test::KeyStr("c", 5, kTypeWideColumnEntity),
+           test::KeyStr("c", 3, kTypeValue)},
+          {mixed, healthy_only, dropped_only, "older"},
+          {test::KeyStr("a", 5, kTypeWideColumnEntity),
+           test::KeyStr("b", 5, kTypeWideColumnEntity),
+           test::KeyStr("c", 5, kTypeDeletion)},
+          {mixed_repaired, healthy_only, ""});
+}
+
 TEST_P(CompactionIteratorTest, MissingBlobRepairSeekAndNextUseRewrittenKeys) {
   EnableMissingBlobRepair({});
   VectorIterator input(
       {test::KeyStr("a", 5, kTypeBlobIndex), test::KeyStr("b", 4, kTypeValue)},
       {BlobIndexForFile(10), "healthy"}, &icmp_);
-  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0);
+  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0,
+                                   /*only_dropped_blob_files=*/false);
   const std::string deletion = test::KeyStr("a", 5, kTypeDeletion);
   repair.Seek(deletion);
   ASSERT_OK(repair.status());
@@ -1172,14 +1311,16 @@ TEST_P(CompactionIteratorTest,
   {
     std::unique_ptr<InternalIterator> input(
         NewErrorInternalIterator(Status::IOError("Failed SST read")));
-    MissingBlobRepairIterator repair(input.get(), repair_storage_.get(), 0);
+    MissingBlobRepairIterator repair(input.get(), repair_storage_.get(), 0,
+                                     /*only_dropped_blob_files=*/false);
     ASSERT_FALSE(repair.Valid());
   }
   VectorIterator input({test::KeyStr("a", 5, kTypeWideColumnEntity)},
                        {"invalid entity"});
   input.SeekToFirst();
   ASSERT_TRUE(input.Valid());
-  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0);
+  MissingBlobRepairIterator repair(&input, repair_storage_.get(), 0,
+                                   /*only_dropped_blob_files=*/false);
 }
 
 // It is possible that the output of the compaction iterator is empty even if
@@ -1756,7 +1897,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 // while committed version of these keys should get compacted as usual.
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       PreserveUncommittedKeys_Value) {
+       PreserveUncommittedKeysValue) {
   RunTest(
       {test::KeyStr("foo", 3, kTypeValue), test::KeyStr("foo", 2, kTypeValue),
        test::KeyStr("foo", 1, kTypeValue)},
@@ -1766,7 +1907,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       PreserveUncommittedKeys_Deletion) {
+       PreserveUncommittedKeysDeletion) {
   RunTest({test::KeyStr("foo", 2, kTypeDeletion),
            test::KeyStr("foo", 1, kTypeValue)},
           {"", "v1"},
@@ -1776,7 +1917,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       PreserveUncommittedKeys_Merge) {
+       PreserveUncommittedKeysMerge) {
   auto merge_op = MergeOperators::CreateStringAppendOperator();
   RunTest(
       {test::KeyStr("foo", 3, kTypeMerge), test::KeyStr("foo", 2, kTypeMerge),
@@ -1787,7 +1928,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       PreserveUncommittedKeys_SingleDelete) {
+       PreserveUncommittedKeysSingleDelete) {
   RunTest({test::KeyStr("foo", 2, kTypeSingleDeletion),
            test::KeyStr("foo", 1, kTypeValue)},
           {"", "v1"},
@@ -1797,7 +1938,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       PreserveUncommittedKeys_BlobIndex) {
+       PreserveUncommittedKeysBlobIndex) {
   RunTest({test::KeyStr("foo", 3, kTypeBlobIndex),
            test::KeyStr("foo", 2, kTypeBlobIndex),
            test::KeyStr("foo", 1, kTypeBlobIndex)},
@@ -1809,7 +1950,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 
 // Test compaction iterator dedup keys visible to the same snapshot.
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_Value) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshotValue) {
   AddSnapshot(2, 1);
   RunTest(
       {test::KeyStr("foo", 4, kTypeValue), test::KeyStr("foo", 3, kTypeValue),
@@ -1820,7 +1961,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_Value) {
       {"v4", "v3", "v1"}, 3 /*last_committed_seq*/);
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_TimedPut) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshotTimedPut) {
   AddSnapshot(2, 1);
   RunTest({test::KeyStr("foo", 4, kTypeValuePreferredSeqno),
            test::KeyStr("foo", 3, kTypeValuePreferredSeqno),
@@ -1836,7 +1977,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_TimedPut) {
           3 /*last_committed_seq*/);
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_Deletion) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshotDeletion) {
   AddSnapshot(2, 1);
   RunTest(
       {test::KeyStr("foo", 4, kTypeValue),
@@ -1849,7 +1990,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_Deletion) {
       {"v4", "", "v1"}, 3 /*last_committed_seq*/);
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_Merge) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshotMerge) {
   AddSnapshot(2, 1);
   AddSnapshot(4, 3);
   auto merge_op = MergeOperators::CreateStringAppendOperator();
@@ -1864,7 +2005,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_Merge) {
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       DedupSameSnapshot_SingleDeletion) {
+       DedupSameSnapshotSingleDeletion) {
   AddSnapshot(2, 1);
   RunTest(
       {test::KeyStr("foo", 4, kTypeValue),
@@ -1875,7 +2016,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
       {"v4", "v1"}, 3 /*last_committed_seq*/);
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshot_BlobIndex) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, DedupSameSnapshotBlobIndex) {
   AddSnapshot(2, 1);
   RunTest({test::KeyStr("foo", 4, kTypeBlobIndex),
            test::KeyStr("foo", 3, kTypeBlobIndex),
@@ -2003,7 +2144,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 // Same as above but with a blob index. In addition to the value getting
 // trimmed, the type of the KV is changed to kTypeValue.
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       KeepSingleDeletionForWriteConflictChecking_BlobIndex) {
+       KeepSingleDeletionForWriteConflictCheckingBlobIndex) {
   AddSnapshot(2, 0);
   RunTest({test::KeyStr("a", 2, kTypeSingleDeletion),
            test::KeyStr("a", 1, kTypeBlobIndex)},
@@ -2018,7 +2159,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 // Same as above but with a wide-column entity. In addition to the value getting
 // trimmed, the type of the KV is changed to kTypeValue.
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       KeepSingleDeletionForWriteConflictChecking_WideColumnEntity) {
+       KeepSingleDeletionForWriteConflictCheckingWideColumnEntity) {
   AddSnapshot(2, 0);
   RunTest({test::KeyStr("a", 2, kTypeSingleDeletion),
            test::KeyStr("a", 1, kTypeWideColumnEntity)},
@@ -2033,7 +2174,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 // Same as above but with a value with preferred seqno entry. In addition to the
 // value getting trimmed, the type of the KV is changed to kTypeValue.
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       KeepSingleDeletionForWriteConflictChecking_TimedPut) {
+       KeepSingleDeletionForWriteConflictCheckingTimedPut) {
   AddSnapshot(2, 0);
   RunTest({test::KeyStr("a", 2, kTypeSingleDeletion),
            test::KeyStr("a", 1, kTypeValuePreferredSeqno)},
@@ -2056,7 +2197,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 // 3) The entry will not resurface a range deletion entry after swapping in the
 //    preferred sequence number.
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       TimedPut_NotVisibleToEarliestSnapshot_NoSwapPreferredSeqno) {
+       TimedPutNotVisibleToEarliestSnapshotNoSwapPreferredSeqno) {
   AddSnapshot(3);
   RunTest({test::KeyStr("bar", 5, kTypeValuePreferredSeqno)},
           {ValueWithPreferredSeqno("bv2", 2)},
@@ -2069,7 +2210,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       TimedPut_MoreEntriesInLowerLevels_NoSwapPreferredSeqno) {
+       TimedPutMoreEntriesInLowerLevelsNoSwapPreferredSeqno) {
   // This tests mimics more entries in lower levels with `bottommost_level` and
   // `key_not_exists_beyond_output_level` set to false.
   RunTest({test::KeyStr("bar", 5, kTypeValuePreferredSeqno)},
@@ -2083,7 +2224,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       TimedPut_ShouldBeCoverredByRangeDeletionBeforeSwap_NoOutput) {
+       TimedPutShouldBeCoverredByRangeDeletionBeforeSwapNoOutput) {
   InitIterators({test::KeyStr("morning", 5, kTypeValuePreferredSeqno),
                  test::KeyStr("morning", 2, kTypeValuePreferredSeqno),
                  test::KeyStr("night", 6, kTypeValue)},
@@ -2105,7 +2246,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       TimedPut_WillBeHiddenByRangeDeletionAfterSwap_NoSwap) {
+       TimedPutWillBeHiddenByRangeDeletionAfterSwapNoSwap) {
   InitIterators({test::KeyStr("morning", 5, kTypeValuePreferredSeqno),
                  test::KeyStr("night", 6, kTypeValue)},
                 {ValueWithPreferredSeqno("zao", 3), "wan"},
@@ -2130,7 +2271,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       TimedPut_BottomMostLevelVisibleToEarliestSnapshot_SwapPreferredSeqno) {
+       TimedPutBottomMostLevelVisibleToEarliestSnapshotSwapPreferredSeqno) {
   // Preferred seqno got swapped in and also zeroed out as a bottommost level
   // optimization.
   RunTest(
@@ -2144,9 +2285,8 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
       nullptr /*compaction_filter*/, true /*bottommost_level*/);
 }
 
-TEST_F(
-    CompactionIteratorWithSnapshotCheckerTest,
-    TimedPut_NonBottomMostLevelVisibleToEarliestSnapshot_SwapPreferredSeqno) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest,
+       TimedPutNonBottomMostLevelVisibleToEarliestSnapshotSwapPreferredSeqno) {
   RunTest(
       {test::KeyStr("bar", 5, kTypeValuePreferredSeqno),
        test::KeyStr("bar", 4, kTypeValuePreferredSeqno),
@@ -2161,7 +2301,7 @@ TEST_F(
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       TimedPut_SequenceNumberAlreadyZeroedOut_ChangeType) {
+       TimedPutSequenceNumberAlreadyZeroedOutChangeType) {
   RunTest(
       {test::KeyStr("bar", 0, kTypeValuePreferredSeqno),
        test::KeyStr("bar", 0, kTypeValuePreferredSeqno),
@@ -2177,7 +2317,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
 //   * Convert the latest value to deletion, and/or
 //   * if latest value is a merge, apply filter to all subsequent merges.
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_Value) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilterValue) {
   std::unique_ptr<CompactionFilter> compaction_filter(
       new FilterAllKeysCompactionFilter());
   RunTest(
@@ -2190,7 +2330,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_Value) {
       nullptr /*merge_operator*/, compaction_filter.get());
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_TimedPut) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilterTimedPut) {
   // TODO(yuzhangyu): Add support for this type in compaction filter.
   // Type kTypeValuePreferredSeqno is not explicitly exposed in the compaction
   // filter API, so users can not operate on it through compaction filter API
@@ -2206,7 +2346,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_TimedPut) {
           nullptr /*merge_operator*/, compaction_filter.get());
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_Deletion) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilterDeletion) {
   std::unique_ptr<CompactionFilter> compaction_filter(
       new FilterAllKeysCompactionFilter());
   RunTest(
@@ -2219,7 +2359,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_Deletion) {
 }
 
 TEST_F(CompactionIteratorWithSnapshotCheckerTest,
-       CompactionFilter_PartialMerge) {
+       CompactionFilterPartialMerge) {
   std::shared_ptr<MergeOperator> merge_op =
       MergeOperators::CreateStringAppendOperator();
   std::unique_ptr<CompactionFilter> compaction_filter(
@@ -2230,7 +2370,7 @@ TEST_F(CompactionIteratorWithSnapshotCheckerTest,
           2 /*last_committed_seq*/, merge_op.get(), compaction_filter.get());
 }
 
-TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilter_FullMerge) {
+TEST_F(CompactionIteratorWithSnapshotCheckerTest, CompactionFilterFullMerge) {
   std::shared_ptr<MergeOperator> merge_op =
       MergeOperators::CreateStringAppendOperator();
   std::unique_ptr<CompactionFilter> compaction_filter(
@@ -2321,7 +2461,8 @@ TEST_P(CompactionIteratorTsGcTest,
   input.SeekToFirst();
   ASSERT_TRUE(input.Valid());
   MissingBlobRepairIterator repair(&input, repair_storage_.get(),
-                                   cmp_->timestamp_size());
+                                   cmp_->timestamp_size(),
+                                   /*only_dropped_blob_files=*/false);
 }
 
 TEST_P(CompactionIteratorTsGcTest, MissingBlobRepairRespectsHistoryTrimming) {
@@ -2336,7 +2477,8 @@ TEST_P(CompactionIteratorTsGcTest, MissingBlobRepairRespectsHistoryTrimming) {
   PutFixed64(&trim_timestamp, 103);
   HistoryTrimmingIterator trimmed(&input, cmp_, trim_timestamp);
   MissingBlobRepairIterator repair(&trimmed, repair_storage_.get(),
-                                   cmp_->timestamp_size());
+                                   cmp_->timestamp_size(),
+                                   /*only_dropped_blob_files=*/false);
   repair.SeekToFirst();
   ASSERT_OK(repair.status());
   ASSERT_TRUE(repair.Valid());
@@ -2619,75 +2761,169 @@ TEST_P(CompactionIteratorTsGcTest, SomeMergesOlderThanThreshold) {
                    kTypeDeletionWithTimestamp)};
   const std::vector<std::string> input_values = {"25", "19", "18", "16",
                                                  "19", "17", ""};
+  // StringAppendTESTOperator cannot do a partial merge, so MergeUntil() leaves
+  // operands that it cannot fully merge as they are. StringAppendOperator can,
+  // so it also covers the partial merge path. Both must give the same output.
+  const std::shared_ptr<MergeOperator> merge_ops[] = {
+      MergeOperators::CreateStringAppendTESTOperator(),
+      MergeOperators::CreateStringAppendOperator()};
+  for (const auto& merge_op : merge_ops) {
+    SCOPED_TRACE(merge_op->Name());
+    std::string full_history_ts_low;
+    PutFixed64(&full_history_ts_low, 20000);
+
+    const std::vector<std::pair<bool, bool>> params = {
+        {false, false}, {false, true}, {true, true}};
+
+    {
+      AddSnapshot(1600);
+      AddSnapshot(1900);
+      const std::vector<std::string> expected_keys = {
+          test::KeyStr(/*ts=*/25000, user_key[0], /*seq=*/2500, kTypeMerge),
+          test::KeyStr(/*ts=*/19000, user_key[0], /*seq=*/2300, kTypeMerge),
+          test::KeyStr(/*ts=*/18000, user_key[0], /*seq=*/1800, kTypeMerge),
+          test::KeyStr(/*ts=*/16000, user_key[0], /*seq=*/1600, kTypeValue),
+          test::KeyStr(/*ts=*/19000, user_key[1], /*seq=*/2000, kTypeMerge),
+          test::KeyStr(/*ts=*/17000, user_key[1], /*seq=*/1700, kTypeMerge),
+          test::KeyStr(/*ts=*/15000, user_key[1], /*seq=*/1600,
+                       kTypeDeletionWithTimestamp)};
+      const std::vector<std::string> expected_values = {"25", "19", "18", "16",
+                                                        "19", "17", ""};
+      for (const auto& param : params) {
+        const bool bottommost_level = param.first;
+        const bool key_not_exists_beyond_output_level = param.second;
+        auto expected_keys_copy = expected_keys;
+        auto expected_values_copy = expected_values;
+        if (bottommost_level || key_not_exists_beyond_output_level) {
+          // the kTypeDeletionWithTimestamp will be dropped
+          expected_keys_copy.pop_back();
+          expected_values_copy.pop_back();
+          if (bottommost_level) {
+            // seq zero
+            expected_keys_copy[3] =
+                test::KeyStr(/*ts=*/0, user_key[0], /*seq=*/0, kTypeValue);
+          }
+        }
+        RunTest(input_keys, input_values, expected_keys_copy,
+                expected_values_copy,
+                /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(),
+                /*compaction_filter=*/nullptr, bottommost_level,
+                /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
+                key_not_exists_beyond_output_level, &full_history_ts_low);
+      }
+      ClearSnapshots();
+    }
+
+    // No snapshots. The merge operand of "a" at 25000 is not eligible for GC,
+    // so it stays separate: a read at a timestamp from 20000 to 24999 must see
+    // only the older versions. The older versions of "a", which are all below
+    // full_history_ts_low, are combined into one value.
+    {
+      const std::vector<std::string> expected_keys = {
+          test::KeyStr(/*ts=*/25000, user_key[0], /*seq=*/2500, kTypeMerge),
+          test::KeyStr(/*ts=*/19000, user_key[0], /*seq=*/2300, kTypeValue),
+          test::KeyStr(/*ts=*/19000, user_key[1], /*seq=*/2000, kTypeValue)};
+      const std::vector<std::string> expected_values = {"25", "16,18,19",
+                                                        "17,19"};
+      for (const auto& param : params) {
+        const bool bottommost_level = param.first;
+        const bool key_not_exists_beyond_output_level = param.second;
+        auto expected_keys_copy = expected_keys;
+        if (bottommost_level) {
+          expected_keys_copy[1] =
+              test::KeyStr(/*ts=*/0, user_key[0], /*seq=*/0, kTypeValue);
+          expected_keys_copy[2] =
+              test::KeyStr(/*ts=*/0, user_key[1], /*seq=*/0, kTypeValue);
+        }
+        RunTest(input_keys, input_values, expected_keys_copy, expected_values,
+                /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(),
+                /*compaction_filter=*/nullptr, bottommost_level,
+                /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
+                key_not_exists_beyond_output_level, &full_history_ts_low);
+      }
+    }
+  }
+}
+
+// A compaction filter removes the newest merge operand of "a" (at 25000), which
+// is not eligible for GC with full_history_ts_low 20000. The older operand (at
+// 19000) must keep its own timestamp: a read at a timestamp from 20000 to 24999
+// must still see "19". It must not be written out with the timestamp of the
+// removed operand.
+TEST_P(CompactionIteratorTsGcTest, FilterRemovesNewestMergeAboveThreshold) {
+  class RemoveValueFilter : public CompactionFilter {
+   public:
+    Decision FilterV2(int /*level*/, const Slice& /*key*/, ValueType /*type*/,
+                      const Slice& existing_value, std::string* /*new_value*/,
+                      std::string* /*skip_until*/) const override {
+      return existing_value == "25" ? Decision::kRemove : Decision::kKeep;
+    }
+    const char* Name() const override { return "RemoveValueFilter"; }
+  };
+  RemoveValueFilter filter;
+  std::shared_ptr<MergeOperator> merge_op =
+      MergeOperators::CreateStringAppendOperator();
+  std::string full_history_ts_low;
+  PutFixed64(&full_history_ts_low, 20000);
+  RunTest({test::KeyStr(/*ts=*/25000, "a", /*seq=*/2500, kTypeMerge),
+           test::KeyStr(/*ts=*/19000, "a", /*seq=*/1900, kTypeMerge)},
+          {"25", "19"},
+          {test::KeyStr(/*ts=*/19000, "a", /*seq=*/1900, kTypeMerge)}, {"19"},
+          /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(), &filter,
+          /*bottommost_level=*/false,
+          /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
+          /*key_not_exists_beyond_output_level=*/false, &full_history_ts_low);
+}
+
+// MergeHelper::MergeUntil() decides whether it may do a full merge (with no
+// base value) at the bottommost level from the timestamps of the current user
+// key only. The next user key must not change that decision. In both cases
+// below full_history_ts_low is 20000 and there are no snapshots.
+TEST_P(CompactionIteratorTsGcTest, FullMergeDependsOnCurrentKeyOnly) {
   std::shared_ptr<MergeOperator> merge_op =
       MergeOperators::CreateStringAppendTESTOperator();
   std::string full_history_ts_low;
   PutFixed64(&full_history_ts_low, 20000);
 
-  const std::vector<std::pair<bool, bool>> params = {
-      {false, false}, {false, true}, {true, true}};
-
+  // The operands of "a" are both below full_history_ts_low. This is the
+  // bottommost level and the loop reaches the next user key "b", so
+  // MergeUntil() knows it has seen the whole history of "a" and combines the
+  // operands into a value. The key "b" is above full_history_ts_low and is kept
+  // as it is.
   {
-    AddSnapshot(1600);
-    AddSnapshot(1900);
+    const std::vector<std::string> input_keys = {
+        test::KeyStr(/*ts=*/19000, "a", /*seq=*/1900, kTypeMerge),
+        test::KeyStr(/*ts=*/18000, "a", /*seq=*/1800, kTypeMerge),
+        test::KeyStr(/*ts=*/25000, "b", /*seq=*/2500, kTypeValue)};
+    const std::vector<std::string> input_values = {"19", "18", "v"};
     const std::vector<std::string> expected_keys = {
-        test::KeyStr(/*ts=*/25000, user_key[0], /*seq=*/2500, kTypeMerge),
-        test::KeyStr(/*ts=*/19000, user_key[0], /*seq=*/2300, kTypeMerge),
-        test::KeyStr(/*ts=*/18000, user_key[0], /*seq=*/1800, kTypeMerge),
-        test::KeyStr(/*ts=*/16000, user_key[0], /*seq=*/1600, kTypeValue),
-        test::KeyStr(/*ts=*/19000, user_key[1], /*seq=*/2000, kTypeMerge),
-        test::KeyStr(/*ts=*/17000, user_key[1], /*seq=*/1700, kTypeMerge),
-        test::KeyStr(/*ts=*/15000, user_key[1], /*seq=*/1600,
-                     kTypeDeletionWithTimestamp)};
-    const std::vector<std::string> expected_values = {"25", "19", "18", "16",
-                                                      "19", "17", ""};
-    for (const auto& param : params) {
-      const bool bottommost_level = param.first;
-      const bool key_not_exists_beyond_output_level = param.second;
-      auto expected_keys_copy = expected_keys;
-      auto expected_values_copy = expected_values;
-      if (bottommost_level || key_not_exists_beyond_output_level) {
-        // the kTypeDeletionWithTimestamp will be dropped
-        expected_keys_copy.pop_back();
-        expected_values_copy.pop_back();
-        if (bottommost_level) {
-          // seq zero
-          expected_keys_copy[3] =
-              test::KeyStr(/*ts=*/0, user_key[0], /*seq=*/0, kTypeValue);
-        }
-      }
-      RunTest(input_keys, input_values, expected_keys_copy,
-              expected_values_copy,
-              /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(),
-              /*compaction_filter=*/nullptr, bottommost_level,
-              /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
-              key_not_exists_beyond_output_level, &full_history_ts_low);
-    }
-    ClearSnapshots();
+        test::KeyStr(/*ts=*/0, "a", /*seq=*/0, kTypeValue),
+        test::KeyStr(/*ts=*/25000, "b", /*seq=*/2500, kTypeValue)};
+    const std::vector<std::string> expected_values = {"18,19", "v"};
+    RunTest(input_keys, input_values, expected_keys, expected_values,
+            /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(),
+            /*compaction_filter=*/nullptr, /*bottommost_level=*/true,
+            /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
+            /*key_not_exists_beyond_output_level=*/false, &full_history_ts_low);
   }
 
-  // No snapshots
+  // The only operand of "a" is above full_history_ts_low, so it is not eligible
+  // for GC and stays a merge operand. The next key "b" is below
+  // full_history_ts_low.
   {
+    const std::vector<std::string> input_keys = {
+        test::KeyStr(/*ts=*/25000, "a", /*seq=*/2500, kTypeMerge),
+        test::KeyStr(/*ts=*/19000, "b", /*seq=*/1900, kTypeValue)};
+    const std::vector<std::string> input_values = {"25", "v"};
     const std::vector<std::string> expected_keys = {
-        test::KeyStr(/*ts=*/25000, user_key[0], /*seq=*/2500, kTypeValue),
-        test::KeyStr(/*ts=*/19000, user_key[1], /*seq=*/2000, kTypeValue)};
-    const std::vector<std::string> expected_values = {"16,18,19,25", "17,19"};
-    for (const auto& param : params) {
-      const bool bottommost_level = param.first;
-      const bool key_not_exists_beyond_output_level = param.second;
-      auto expected_keys_copy = expected_keys;
-      auto expected_values_copy = expected_values;
-      if (bottommost_level) {
-        expected_keys_copy[1] =
-            test::KeyStr(/*ts=*/0, user_key[1], /*seq=*/0, kTypeValue);
-      }
-      RunTest(input_keys, input_values, expected_keys_copy,
-              expected_values_copy,
-              /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(),
-              /*compaction_filter=*/nullptr, bottommost_level,
-              /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
-              key_not_exists_beyond_output_level, &full_history_ts_low);
-    }
+        test::KeyStr(/*ts=*/25000, "a", /*seq=*/2500, kTypeMerge),
+        test::KeyStr(/*ts=*/0, "b", /*seq=*/0, kTypeValue)};
+    const std::vector<std::string> expected_values = {"25", "v"};
+    RunTest(input_keys, input_values, expected_keys, expected_values,
+            /*last_committed_seq=*/kMaxSequenceNumber, merge_op.get(),
+            /*compaction_filter=*/nullptr, /*bottommost_level=*/true,
+            /*earliest_write_conflict_snapshot=*/kMaxSequenceNumber,
+            /*key_not_exists_beyond_output_level=*/false, &full_history_ts_low);
   }
 }
 
@@ -3817,6 +4053,67 @@ class DropKeyKeepRestCompactionFilter : public CompactionFilter {
  private:
   std::string dropped_key_;
 };
+
+// A compaction filter without FilterV4 support, so the iterator resolves blob
+// columns before it calls the filter.
+class KeepAllWithoutFilterV4CompactionFilter : public CompactionFilter {
+ public:
+  Decision FilterV2(int /*level*/, const Slice& /*key*/, ValueType /*type*/,
+                    const Slice& /*existing_value*/, std::string* /*new_value*/,
+                    std::string* /*skip_until*/) const override {
+    return Decision::kKeep;
+  }
+  const char* Name() const override {
+    return "KeepAllWithoutFilterV4CompactionFilter";
+  }
+};
+
+// Without a blob fetcher, resolving the blob columns of an entity for a filter
+// without FilterV4 support fails with NotSupported, as the FilterV4 resolver
+// does.
+TEST_F(WideColumnEntityBlobGCTest, EagerBlobResolutionWithoutFetcher) {
+  const std::string entity_value = CreateEntityWithBlobIndices(
+      {{"col1", "value1"}, {"col2", std::string(100, 'X')}},
+      {{1 /*col_idx*/, 5 /*file_number*/, 0 /*offset*/, 100 /*size*/}});
+  std::vector<std::string> input_keys = {
+      test::KeyStr("key1", 10, kTypeWideColumnEntity)};
+  std::vector<std::string> input_values = {entity_value};
+
+  KeepAllWithoutFilterV4CompactionFilter filter;
+
+  const Comparator* cmp = BytewiseComparator();
+  InternalKeyComparator icmp(cmp);
+  std::vector<SequenceNumber> snapshots;
+  std::atomic<bool> shutting_down{false};
+  const std::atomic<bool> manual_compaction_canceled{false};
+
+  MergeHelper merge_helper(Env::Default(), cmp, nullptr, nullptr,
+                           CompactionFilter::MergeOrder::kFilterBeforeMerge,
+                           nullptr, false, 0, nullptr, 0, nullptr,
+                           &shutting_down);
+
+  // FakeCompactionWithBlobGC has no input version, so the iterator has no
+  // blob fetcher.
+  auto fake_compaction = std::make_unique<FakeCompactionWithBlobGC>();
+
+  std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
+      new CompactionRangeDelAggregator(&icmp, snapshots));
+
+  std::unique_ptr<VectorIterator> iter(
+      new VectorIterator(input_keys, input_values, &icmp));
+  iter->SeekToFirst();
+
+  CompactionIterator c_iter(
+      iter.get(), cmp, &merge_helper, kMaxSequenceNumber, &snapshots,
+      kMaxSequenceNumber, kMaxSequenceNumber, kMaxSequenceNumber, nullptr,
+      Env::Default(), false, range_del_agg.get(), nullptr /*blob_file_builder*/,
+      true, true, manual_compaction_canceled, std::move(fake_compaction), false,
+      &filter, &shutting_down);
+
+  c_iter.SeekToFirst();
+  ASSERT_FALSE(c_iter.Valid());
+  ASSERT_TRUE(c_iter.status().IsNotSupported()) << c_iter.status().ToString();
+}
 
 // Test that when a compaction filter is active and returns kKeep for a
 // wide column entity with blob columns, PrepareOutput skips redundant

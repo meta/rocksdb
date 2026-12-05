@@ -5,9 +5,8 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -129,6 +128,11 @@ class FullFilterBlockReader
                         BlockCacheLookupContext* lookup_context,
                         const ReadOptions& read_options) override;
   size_t ApproximateMemoryUsage() const override;
+
+  // Probes `filter_bits_reader` for `entry` and updates SST Bloom hit/miss
+  // perf counters. Returns true if `filter_bits_reader` is null.
+  static bool MayMatch(FilterBitsReader* filter_bits_reader,
+                       const Slice& entry);
 
  private:
   bool MayMatch(const Slice& entry, GetContext* get_context,

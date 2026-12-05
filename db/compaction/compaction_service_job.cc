@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "db/blob/blob_log_format.h"
+#include "db/builder.h"
 #include "db/compaction/compaction_job.h"
 #include "db/compaction/compaction_state.h"
 #include "file/file_util.h"
@@ -295,8 +296,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
       compaction->is_full_compaction(), compaction->is_manual_compaction(),
       compaction->bottommost_level(), compaction->start_level(),
       compaction->output_level());
-  info.use_separate_remote_compaction_pool =
-      compaction->use_separate_remote_compaction_pool();
+  info.separate_remote_compaction_pool_selected =
+      compaction->separate_remote_compaction_pool_selected();
   info.merge_before_filter = compaction_input.merge_before_filter;
   CompactionServiceScheduleResponse response =
       db_options_.compaction_service->Schedule(info, compaction_input_binary);
@@ -399,26 +400,39 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   s = CompactionServiceResult::Read(compaction_result_binary,
                                     &compaction_result);
 
-  if (s.ok() && compaction_result.merge_order_mismatch &&
+  // A worker that cannot run the compaction as this primary decided it marks
+  // the result before processing any input. Run such a compaction locally,
+  // whatever Wait() returned.
+  const char* decline_reason = nullptr;
+  Status::Code decline_code = Status::kOk;
+  if (s.ok() && compaction_result.merge_order_mismatch) {
+    decline_reason = "filter order";
+    decline_code = Status::kNotSupported;
+  } else if (s.ok() && compaction_result.per_key_placement_mismatch) {
+    decline_reason = "per-key placement";
+    decline_code = Status::kIncomplete;
+  }
+  if (decline_reason != nullptr &&
       (compaction_status == CompactionServiceJobStatus::kSuccess ||
        compaction_status == CompactionServiceJobStatus::kFailure)) {
-    if (!compaction_result.status.IsNotSupported() ||
+    if (compaction_result.status.code() != decline_code ||
         !compaction_result.output_files.empty() ||
         !compaction_result.blob_file_additions.empty() ||
         !compaction_result.blob_file_garbages.empty() ||
         compaction_result.stats.num_input_records != 0 ||
         compaction_result.merge_before_filter_version != 0) {
       sub_compact->status =
-          Status::Corruption("Invalid remote compaction filter order decline");
+          Status::Corruption(std::string("Invalid remote compaction ") +
+                             decline_reason + " decline");
       db_options_.compaction_service->OnInstallation(
           response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
       return CompactionServiceJobStatus::kFailure;
     }
     ROCKS_LOG_WARN(db_options_.info_log,
-                   "[%s] [JOB %d] Worker declined compaction filter order; "
+                   "[%s] [JOB %d] Worker declined compaction %s; "
                    "falling back to local compaction",
-                   compaction->column_family_data()->GetName().c_str(),
-                   job_id_);
+                   compaction->column_family_data()->GetName().c_str(), job_id_,
+                   decline_reason);
     db_options_.compaction_service->OnInstallation(
         response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
     return CompactionServiceJobStatus::kUseLocal;
@@ -990,6 +1004,12 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     meta.oldest_blob_file_number = file.oldest_blob_file_number;
     meta.oldest_ancestor_time = file.oldest_ancestor_time;
     meta.file_creation_time = file.file_creation_time;
+    // The remote worker wrote the file on this DB's behalf; treat it like a
+    // local compaction output (by the worker's clock, as with its
+    // file_creation_time).
+    meta.db_ownership_start_time = file.file_creation_time;
+    meta.data_file_provenance =
+        DataFileProvenanceForOrigin(DataFileProvenance::Origin::kCompaction);
     meta.epoch_number = file.epoch_number;
     meta.file_checksum = file.file_checksum;
     meta.file_checksum_func_name = file.file_checksum_func_name;
@@ -998,6 +1018,9 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     meta.temperature = file.file_temperature;
     meta.tail_size =
         FileMetaData::CalculateTailSize(file_size, file.table_properties);
+    meta.user_defined_timestamps_persisted = static_cast<bool>(
+        file.table_properties.user_defined_timestamps_persisted);
+    ExtractTimestampFromTableProperties(file.table_properties, &meta);
     auto cfd = compaction->column_family_data();
     CompactionOutputs* compaction_outputs =
         sub_compact->Outputs(file.is_proximal_level_output);
@@ -1968,6 +1991,9 @@ static std::unordered_map<std::string, OptionTypeInfo> cs_result_type_info = {
     {"merge_order_mismatch",
      {offsetof(struct CompactionServiceResult, merge_order_mismatch),
       OptionType::kBoolean}},
+    {"per_key_placement_mismatch",
+     {offsetof(struct CompactionServiceResult, per_key_placement_mismatch),
+      OptionType::kBoolean}},
     {"status",
      {offsetof(struct CompactionServiceResult, status),
       OptionType::kCustomizable, OptionVerificationType::kNormal,
@@ -2123,6 +2149,7 @@ Status CompactionServiceResult::Read(const std::string& data_str,
   if (format_version == kOptionsString) {
     obj->merge_before_filter_version = 0;
     obj->merge_order_mismatch = false;
+    obj->per_key_placement_mismatch = false;
     obj->blob_file_additions.clear();
     obj->blob_file_garbages.clear();
     obj->blob_compaction_version = 0;

@@ -323,10 +323,14 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, max_file_opening_threads),
           OptionType::kInt, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        // Sizes a process-wide executor rather than describing the DB, so it
+        // is not saved in the OPTIONS file. Releases from before its default
+        // became 0 reject 0, so a saved 0 would stop them from opening the DB
+        // read-write with options loaded from that file.
         {"read_io_executor_threads",
          {offsetof(struct ImmutableDBOptions, read_io_executor_threads),
           OptionType::kInt, OptionVerificationType::kNormal,
-          OptionTypeFlags::kNone}},
+          OptionTypeFlags::kDontSerialize | OptionTypeFlags::kCompareNever}},
         {"table_cache_numshardbits",
          {offsetof(struct ImmutableDBOptions, table_cache_numshardbits),
           OptionType::kInt, OptionVerificationType::kNormal,
@@ -495,6 +499,12 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, best_efforts_recovery),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        // A repair applies only to the open that requests it, so it is not
+        // saved in the OPTIONS file.
+        {"best_efforts_blob_db_repair",
+         {offsetof(struct ImmutableDBOptions, best_efforts_blob_db_repair),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kDontSerialize | OptionTypeFlags::kCompareNever}},
         {"max_bgerror_resume_count",
          {offsetof(struct ImmutableDBOptions, max_bgerror_resume_count),
           OptionType::kInt, OptionVerificationType::kNormal,
@@ -869,6 +879,7 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       log_readahead_size(options.log_readahead_size),
       file_checksum_gen_factory(options.file_checksum_gen_factory),
       best_efforts_recovery(options.best_efforts_recovery),
+      best_efforts_blob_db_repair(options.best_efforts_blob_db_repair),
       max_bgerror_resume_count(options.max_bgerror_resume_count),
       bgerror_resume_retry_interval(options.bgerror_resume_retry_interval),
       allow_data_in_errors(options.allow_data_in_errors),
@@ -1066,6 +1077,8 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                                              : kUnknownFileChecksumFuncName);
   ROCKS_LOG_HEADER(log, "                Options.best_efforts_recovery: %d",
                    static_cast<int>(best_efforts_recovery));
+  ROCKS_LOG_HEADER(log, "          Options.best_efforts_blob_db_repair: %d",
+                   best_efforts_blob_db_repair ? 1 : 0);
   ROCKS_LOG_HEADER(log, "               Options.max_bgerror_resume_count: %d",
                    max_bgerror_resume_count);
   ROCKS_LOG_HEADER(log,

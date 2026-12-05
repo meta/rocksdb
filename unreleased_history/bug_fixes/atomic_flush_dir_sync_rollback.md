@@ -1,0 +1,1 @@
+Fixed a bug where, with `atomic_flush=true`, a retryable error from the directory sync after a flush could make the automatic error recovery or `DB::Resume()` hang, and then `DB::Close()` hang. With the WAL disabled, a crash could also lose the writes of that flush. The bug was introduced in RocksDB 6.8.

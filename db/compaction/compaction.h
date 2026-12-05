@@ -171,9 +171,17 @@ class Compaction {
     return inputs_[compaction_input_level][i];
   }
 
+  // Returns the atomic compaction unit boundary of each file in
+  // input_levels(compaction_input_level), in the same order. The list is empty
+  // for L0, which has no atomic compaction units. The LevelIterator that reads
+  // a non-L0 input level indexes this list with a position in input_levels(),
+  // so the two lists must stay in step when files are filtered out.
   const std::vector<AtomicCompactionUnitBoundary>* boundaries(
       size_t compaction_input_level) const {
     assert(compaction_input_level < inputs_.size());
+    if (!kept_input_boundaries_.empty()) {
+      return &kept_input_boundaries_[compaction_input_level];
+    }
     return &inputs_[compaction_input_level].atomic_compaction_unit_boundaries;
   }
 
@@ -279,11 +287,11 @@ class Compaction {
   // Does this compaction include all sst files?
   bool is_full_compaction() const { return is_full_compaction_; }
 
-  bool use_separate_remote_compaction_pool() const {
-    return use_separate_remote_compaction_pool_;
+  bool separate_remote_compaction_pool_selected() const {
+    return separate_remote_compaction_pool_selected_;
   }
-  void SetUseSeparateRemoteCompactionPool(bool enabled) {
-    use_separate_remote_compaction_pool_ = enabled;
+  void SetSeparateRemoteCompactionPoolSelected(bool selected) {
+    separate_remote_compaction_pool_selected_ = selected;
   }
 
   // Was this compaction triggered manually by the client?
@@ -361,6 +369,16 @@ class Compaction {
   //
   // PRE: input version has been set.
   bool DoesInputReferenceBlobFiles() const;
+
+  // Returns true iff this compaction replaces references to blob files missing
+  // from its input Version (see MissingBlobRepairIterator): with
+  // skip_missing_blob_files(), references to any such blob file; otherwise
+  // references to blob files recorded as dropped in the input Version (see
+  // VersionStorageInfo::GetDroppedBlobFiles()), when an input file might
+  // reference one.
+  //
+  // PRE: input version has been set.
+  bool RepairsMissingBlobReferences() const;
 
   // test function to validate the functionality of IsBottommostLevel()
   // function -- determines if compaction with inputs and storage is bottommost
@@ -618,13 +636,21 @@ class Compaction {
   // All files from inputs_ that are filtered.
   std::vector<std::vector<FileMetaData*>> filtered_input_levels_;
 
+  // The atomic compaction unit boundaries of the kept files of each input
+  // level, in the order of input_levels_. Each kept file keeps the boundary of
+  // its unit in inputs_. FilterInputsForCompactionIterator() fills one list per
+  // input level when it checks files against a standalone range deletion. The
+  // vector is empty when that check does not run, and boundaries() then returns
+  // the lists in inputs_.
+  std::vector<std::vector<AtomicCompactionUnitBoundary>> kept_input_boundaries_;
+
   const double score_;  // score that was used to pick this compaction.
 
   // Is this compaction creating a file in the bottom most level?
   const bool bottommost_level_;
   // Does this compaction include all sst files?
   const bool is_full_compaction_;
-  bool use_separate_remote_compaction_pool_ = false;
+  bool separate_remote_compaction_pool_selected_ = false;
 
   // Is this compaction requested by the client?
   const bool is_manual_compaction_;

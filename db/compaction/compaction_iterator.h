@@ -462,6 +462,11 @@ class CompactionIterator {
   // Return true on success, false on failures (e.g.: kIOError).
   bool InvokeFilterIfNeeded(bool* need_skip, Slice* skip_until,
                             bool merge_output);
+
+  // Selects the next merge output to return. Returns false, with
+  // merge_out_iter_ and this iterator !Valid(), when no merge output is
+  // selected, including when the selection stops early for a shutdown or a
+  // manual compaction pause.
   bool SelectMergeOutput(uint8_t valid_context);
   bool PrefilterUncombinedOutputs(uint8_t valid_context);
   bool ProcessDeletion(SequenceNumber prev_snapshot,
@@ -697,6 +702,41 @@ class CompactionIterator {
   // True if the previous internal key (same user key)'s sequence number has
   // just been zeroed out during bottommost compaction.
   bool last_key_seq_zeroed_{false};
+
+  // Who uses it: the swap of a kTypeValuePreferredSeqno entry (a TimedPut) to
+  // its preferred seqno in NextFromInput(), in a compaction that is not
+  // bottommost. The swap is skipped for user keys inside these ranges.
+  //
+  // Why: an atomic compaction unit is a run of adjacent files of one level
+  // that a later compaction must read together (see
+  // Compaction::PopulateWithAtomicBoundaries()). The LevelIterator of a
+  // non-L0 input level truncates the range tombstones of a file at the bounds
+  // of its whole unit, and adds them to range_del_agg_ only when it opens that
+  // file. So a tombstone in a later file of a unit can cover a key in an
+  // earlier file, or a key from another input level, after the swap, while
+  // the swap's tombstone check does not see it yet. See
+  // BuildMultiFileUnitRanges() for an example.
+  //
+  // What: the user-key ranges of the units with two or more files, over all
+  // non-L0 input levels, merged into disjoint ranges and sorted with cmp_.
+  // They are built on the first entry that needs them, so a compaction
+  // without such entries does not build them. The ranges also cover keys in
+  // the last file of a unit, where the swap would be safe. An entry whose swap
+  // is skipped keeps its own seqno and type until a later compaction swaps it.
+  //
+  // Temporary fix: this list is a narrow, temporary fix for the swap only. It
+  // also skips some swaps that are safe. Two alternatives can replace it:
+  // 1. Load every range tombstone of a unit when the LevelIterator opens the
+  //    first file of that unit. This fixes the root cause: every reader of
+  //    range_del_agg_ then sees the full coverage of the unit, and this list
+  //    is not needed. The cost is that table readers open earlier.
+  // 2. Keep the check, but make IsInMultiFileUnit() binary-search each
+  //    level's Compaction::boundaries() directly, instead of keeping a merged
+  //    copy here. This is less code with the same behavior.
+  std::vector<std::pair<std::string, std::string>> multi_file_unit_ranges_;
+  bool multi_file_unit_ranges_built_{false};
+  void BuildMultiFileUnitRanges();
+  bool IsInMultiFileUnit(const Slice& user_key);
 
   // Max seqno that can be zeroed out at last level (various reasons)
   const SequenceNumber preserve_seqno_after_ = kMaxSequenceNumber;

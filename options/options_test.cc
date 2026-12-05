@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <type_traits>
 #include <unordered_map>
 
@@ -1564,6 +1565,47 @@ TEST_F(OptionsTest, RemoteCompactionPoolNotSerialized) {
       config_options, MutableDBOptions(options), &serialized));
   ASSERT_EQ(serialized.find("use_separate_remote_compaction_pool"),
             std::string::npos);
+}
+
+TEST_F(OptionsTest, BestEffortsBlobDbRepairNotSerialized) {
+  ConfigOptions config_options;
+  config_options.input_strings_escaped = false;
+  DBOptions options;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(),
+                                   "best_efforts_blob_db_repair=true",
+                                   &options));
+  ASSERT_TRUE(options.best_efforts_blob_db_repair);
+  std::string serialized;
+  ASSERT_OK(GetStringFromDBOptions(config_options, options, &serialized));
+  ASSERT_EQ(serialized.find("best_efforts_blob_db_repair"), std::string::npos);
+  DBOptions restored;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(), serialized,
+                                   &restored));
+  ASSERT_FALSE(restored.best_efforts_blob_db_repair);
+  config_options.sanity_level = ConfigOptions::kSanityLevelExactMatch;
+  ASSERT_OK(
+      RocksDBOptionsParser::VerifyDBOptions(config_options, options, restored));
+}
+
+TEST_F(OptionsTest, ReadIoExecutorThreadsNotSerialized) {
+  ConfigOptions config_options;
+  config_options.input_strings_escaped = false;
+  DBOptions options;
+  // OPTIONS files written by earlier releases carry the option.
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(),
+                                   "read_io_executor_threads=4", &options));
+  ASSERT_EQ(options.read_io_executor_threads, 4);
+  std::string serialized;
+  ASSERT_OK(GetStringFromDBOptions(config_options, options, &serialized));
+  ASSERT_EQ(serialized.find("read_io_executor_threads"), std::string::npos);
+  DBOptions restored;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(), serialized,
+                                   &restored));
+  ASSERT_EQ(restored.read_io_executor_threads,
+            DBOptions().read_io_executor_threads);
+  config_options.sanity_level = ConfigOptions::kSanityLevelExactMatch;
+  ASSERT_OK(
+      RocksDBOptionsParser::VerifyDBOptions(config_options, options, restored));
 }
 
 TEST_F(OptionsTest, OptionsComposeDecompose) {
@@ -3659,7 +3701,9 @@ TEST_F(OptionsOldApiTest, ColumnFamilyOptionsSerialization) {
 
 class OptionsParserTest : public testing::Test {
  public:
-  OptionsParserTest() { fs_.reset(new test::StringFS(FileSystem::Default())); }
+  OptionsParserTest() {
+    fs_ = std::make_shared<test::StringFS>(FileSystem::Default());
+  }
 
  protected:
   std::shared_ptr<test::StringFS> fs_;
@@ -4176,7 +4220,7 @@ TEST_F(OptionsParserTest, DumpAndParse) {
     } else if (c == 5) {
       // A table factory that doesn't support deserialization should be
       // supported.
-      cf_opt.table_factory.reset(new UnregisteredTableFactory());
+      cf_opt.table_factory = std::make_shared<UnregisteredTableFactory>();
     }
     base_cf_opts.emplace_back(cf_opt);
   }
@@ -4631,7 +4675,8 @@ TEST_P(OptionsSanityCheckTest, DBOptionsSanityCheck) {
 
     // Okay to change file_checksum_gen_factory form nullptr to non-nullptr
     ASSERT_EQ(opts.file_checksum_gen_factory.get(), nullptr);
-    opts.file_checksum_gen_factory.reset(new MockFileChecksumGenFactory());
+    opts.file_checksum_gen_factory =
+        std::make_shared<MockFileChecksumGenFactory>();
 
     // persist the change
     ASSERT_OK(PersistDBOptions(opts));

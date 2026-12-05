@@ -336,6 +336,32 @@ int db_stress_tool(int argc, char** argv) {
     }
   }
 
+  if (!FLAGS_table_factory_uri.empty() && FLAGS_use_full_external_table) {
+    return ReturnValidationError(
+        "table_factory_uri and use_full_external_table both select the table "
+        "factory");
+  }
+
+  if (!FLAGS_structured_key_value &&
+      FLAGS_prefix_size > static_cast<int32_t>(sizeof(uint64_t))) {
+    return ReturnValidationError(
+        "prefix_size must be <= 8, the size of the shortest keys, unless "
+        "structured_key_value is set");
+  }
+  if (FLAGS_structured_key_value) {
+    if (FLAGS_test_batches_snapshots || FLAGS_test_multi_ops_txns) {
+      return ReturnValidationError(
+          "structured_key_value does not support test_batches_snapshots or "
+          "test_multi_ops_txns, which generate their own keys");
+    }
+    if (FLAGS_prefix_size >
+        static_cast<int32_t>(kStructuredSingleFieldKeySize)) {
+      return ReturnValidationError(
+          "structured_key_value requires prefix_size <= ",
+          kStructuredSingleFieldKeySize, ", the size of its shortest keys");
+    }
+  }
+
   if (!FLAGS_verify_cpu_corruption_dir.empty()) {
     // The full-keyspace read-back is only well-defined with a single writer,
     // and injected I/O faults would taint it -- so require --threads=1 and all
@@ -463,10 +489,6 @@ int db_stress_tool(int argc, char** argv) {
     if (FLAGS_use_blob_db) {
       return ReturnValidationError(
           "blob direct write is only supported with integrated BlobDB");
-    }
-    if (FLAGS_use_merge || FLAGS_use_full_merge_v1) {
-      return ReturnValidationError(
-          "blob direct write stress does not support merge");
     }
     if (FLAGS_experimental_mempurge_threshold > 0.0) {
       return ReturnValidationError(
@@ -785,6 +807,16 @@ int db_stress_tool(int argc, char** argv) {
     }
     key_gen_ctx.weights.emplace_back(key_gen_ctx.window -
                                      keys_per_level * (levels - 1));
+  }
+  if (FLAGS_structured_key_value) {
+    s = InitStructuredKeyValueContext(
+        FLAGS_structured_keys_per_key_space, FLAGS_structured_key_fanout,
+        FLAGS_structured_key_space_type_weights,
+        FLAGS_structured_value_version_weights,
+        static_cast<size_t>(FLAGS_value_size_mult), FLAGS_max_key);
+    if (!s.ok()) {
+      return ReturnValidationError(s.ToString());
+    }
   }
   // Initialize shared resources (hot-key generator, block cache, WBM,
   // rate limiter) once so that all DB instances share them.

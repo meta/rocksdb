@@ -13,10 +13,17 @@
 #include <fcntl.h>
 
 #include <algorithm>
+#include <any>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #ifndef OS_WIN
 #include <unistd.h>
@@ -33,6 +40,7 @@
 #include "db/version_set.h"
 #include "db/write_batch_internal.h"
 #include "env/mock_env.h"
+#include "file/file_util.h"
 #include "file/filename.h"
 #include "monitoring/file_read_sample.h"
 #include "monitoring/thread_status_util.h"
@@ -47,6 +55,7 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/read_source.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/snapshot.h"
@@ -79,6 +88,615 @@ class DBTest : public DBTestBase {
  public:
   DBTest() : DBTestBase("db_test", /*env_do_fsync=*/false) {}
 };
+
+namespace {
+
+enum class ReadSourceDBOperation {
+  kRead,
+  kMultiRead,
+  kReadAsync,
+  kPrefetch,
+  kFSBufferRead,
+};
+
+struct ReadSourceDBObservation {
+  FileType file_type;
+  uint64_t offset;
+  size_t length;
+  uint64_t file_size;
+  bool has_debug_context;
+  const std::atomic<uint8_t>* source_state;
+  bool has_root_diagnostics;
+  ReadSourceDBOperation operation;
+};
+
+class ReadSourceDBObservations {
+ public:
+  void Record(FileType type, uint64_t offset, size_t length, uint64_t file_size,
+              IODebugContext* dbg, ReadSourceDBOperation operation) {
+    if (dbg != nullptr && dbg->read_source_state != nullptr) {
+      dbg->read_source_state->fetch_or(
+          static_cast<uint8_t>(ReadSource::kRemoteStorage),
+          std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    reads_.push_back(
+        {type, offset, length, file_size, dbg != nullptr,
+         dbg != nullptr ? dbg->read_source_state.get() : nullptr,
+         dbg != nullptr &&
+             (dbg->cost_info.has_value() || !dbg->msg.empty() ||
+              !dbg->counters.empty() || dbg->request_id != nullptr),
+         operation});
+  }
+
+  void RecordTableOpen(const ReadOptions& options) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++table_opens_;
+    if (options.io_debug_context != nullptr) {
+      ++table_opens_with_context_;
+    }
+  }
+
+  std::vector<ReadSourceDBObservation> Reads() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reads_;
+  }
+
+  std::pair<size_t, size_t> TableOpens() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {table_opens_, table_opens_with_context_};
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reads_.clear();
+    table_opens_ = 0;
+    table_opens_with_context_ = 0;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<ReadSourceDBObservation> reads_;
+  size_t table_opens_ = 0;
+  size_t table_opens_with_context_ = 0;
+};
+
+class ReadSourceDBFile : public FSRandomAccessFileOwnerWrapper {
+ public:
+  ReadSourceDBFile(std::unique_ptr<FSRandomAccessFile> file, FileType type,
+                   uint64_t file_size,
+                   std::shared_ptr<ReadSourceDBObservations> observations,
+                   bool fs_buffers)
+      : FSRandomAccessFileOwnerWrapper(std::move(file)),
+        type_(type),
+        file_size_(file_size),
+        observations_(std::move(observations)),
+        fs_buffers_(fs_buffers) {}
+
+  IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                Slice* result, char* scratch,
+                IODebugContext* dbg) const override {
+    observations_->Record(type_, offset, n, file_size_, dbg,
+                          ReadSourceDBOperation::kRead);
+    return target()->Read(offset, n, options, result, scratch, dbg);
+  }
+
+  IOStatus MultiRead(FSReadRequest* requests, size_t count,
+                     const IOOptions& options, IODebugContext* dbg) override {
+    if (!fs_buffers_) {
+      for (size_t i = 0; i < count; ++i) {
+        observations_->Record(type_, requests[i].offset, requests[i].len,
+                              file_size_, dbg,
+                              ReadSourceDBOperation::kMultiRead);
+      }
+      return target()->MultiRead(requests, count, options, dbg);
+    }
+    for (size_t i = 0; i < count; ++i) {
+      FSReadRequest& request = requests[i];
+      const bool allocate_buffer = request.scratch == nullptr;
+      observations_->Record(type_, request.offset, request.len, file_size_, dbg,
+                            allocate_buffer
+                                ? ReadSourceDBOperation::kFSBufferRead
+                                : ReadSourceDBOperation::kMultiRead);
+      if (allocate_buffer) {
+        request.fs_scratch = FSAllocationPtr(
+            new char[request.len],
+            [](void* buffer) { delete[] static_cast<char*>(buffer); });
+      }
+      char* scratch = allocate_buffer
+                          ? static_cast<char*>(request.fs_scratch.get())
+                          : request.scratch;
+      request.status = target()->Read(request.offset, request.len, options,
+                                      &request.result, scratch, dbg);
+    }
+    return IOStatus::OK();
+  }
+
+  IOStatus ReadAsync(FSReadRequest& request, const IOOptions&,
+                     std::function<void(FSReadRequest&, void*)>, void*,
+                     void** io_handle, IOHandleDeleter* deleter,
+                     IODebugContext* dbg) override {
+    observations_->Record(type_, request.offset, request.len, file_size_, dbg,
+                          ReadSourceDBOperation::kReadAsync);
+    *io_handle = nullptr;
+    *deleter = nullptr;
+    return IOStatus::NotSupported("deterministic synchronous fallback");
+  }
+
+  IOStatus Prefetch(uint64_t offset, size_t n, const IOOptions& options,
+                    IODebugContext* dbg) override {
+    observations_->Record(type_, offset, n, file_size_, dbg,
+                          ReadSourceDBOperation::kPrefetch);
+    return target()->Prefetch(offset, n, options, dbg);
+  }
+
+ private:
+  FileType type_;
+  uint64_t file_size_;
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+  bool fs_buffers_;
+};
+
+class ReadSourceDBFS : public FileSystemWrapper {
+ public:
+  explicit ReadSourceDBFS(
+      std::shared_ptr<ReadSourceDBObservations> observations)
+      : FileSystemWrapper(FileSystem::Default()),
+        observations_(std::move(observations)) {}
+
+  const char* Name() const override { return "ReadSourceDBFS"; }
+
+  void EnableFilesystemPrefetch() { fs_prefetch_enabled_ = true; }
+  void EnableAsyncFallback() { async_fallback_enabled_ = true; }
+  void EnableFSBuffers() { fs_buffers_enabled_ = true; }
+
+  void SupportedOps(int64_t& supported) override {
+    target()->SupportedOps(supported);
+    const int64_t optional_ops = (int64_t{1} << FSSupportedOps::kFSPrefetch) |
+                                 (int64_t{1} << FSSupportedOps::kAsyncIO) |
+                                 (int64_t{1} << FSSupportedOps::kFSBuffer);
+    supported &= ~optional_ops;
+    if (fs_prefetch_enabled_) {
+      supported |= int64_t{1} << FSSupportedOps::kFSPrefetch;
+    }
+    if (async_fallback_enabled_) {
+      supported |= int64_t{1} << FSSupportedOps::kAsyncIO;
+    }
+    if (fs_buffers_enabled_) {
+      supported |= int64_t{1} << FSSupportedOps::kFSBuffer;
+    }
+  }
+
+  IOStatus NewRandomAccessFile(const std::string& path,
+                               const FileOptions& options,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    IOStatus status = target()->NewRandomAccessFile(path, options, result, dbg);
+    if (!status.ok()) {
+      return status;
+    }
+    uint64_t number;
+    FileType type;
+    const size_t slash = path.find_last_of('/');
+    if (ParseFileName(path.substr(slash == std::string::npos ? 0 : slash + 1),
+                      &number, &type) &&
+        (type == kTableFile || type == kBlobFile)) {
+      uint64_t size = 0;
+      status = target()->GetFileSize(path, IOOptions(), &size, nullptr);
+      if (!status.ok()) {
+        return status;
+      }
+      result->reset(new ReadSourceDBFile(std::move(*result), type, size,
+                                         observations_, fs_buffers_enabled_));
+    }
+    return status;
+  }
+
+ private:
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+  bool fs_prefetch_enabled_ = false;
+  bool async_fallback_enabled_ = false;
+  bool fs_buffers_enabled_ = false;
+};
+
+class ReadSourceDBTableFactory : public TableFactory {
+ public:
+  ReadSourceDBTableFactory(
+      std::shared_ptr<TableFactory> target,
+      std::shared_ptr<ReadSourceDBObservations> observations)
+      : target_(std::move(target)), observations_(std::move(observations)) {}
+
+  const char* Name() const override { return "ReadSourceDBTableFactory"; }
+
+  using TableFactory::NewTableReader;
+  Status NewTableReader(const ReadOptions& options,
+                        const TableReaderOptions& reader_options,
+                        std::unique_ptr<RandomAccessFileReader>&& file,
+                        uint64_t size, std::unique_ptr<TableReader>* reader,
+                        bool prefetch) const override {
+    observations_->RecordTableOpen(options);
+    return target_->NewTableReader(options, reader_options, std::move(file),
+                                   size, reader, prefetch);
+  }
+
+  TableBuilder* NewTableBuilder(const TableBuilderOptions& options,
+                                WritableFileWriter* file) const override {
+    return target_->NewTableBuilder(options, file);
+  }
+
+  std::unique_ptr<TableFactory> Clone() const override {
+    return std::make_unique<ReadSourceDBTableFactory>(target_, observations_);
+  }
+
+ private:
+  std::shared_ptr<TableFactory> target_;
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+};
+
+}  // namespace
+
+class DBReadSourceTest : public DBTest {
+ public:
+  ~DBReadSourceTest() override {
+    Close();
+    // DBTestBase destroys the DB using last_options_ after derived members.
+    last_options_.env = env_;
+    last_options_.table_factory.reset();
+  }
+
+  void OpenObservedDB(bool cache_blocks, bool blob_values) {
+    observations_ = std::make_shared<ReadSourceDBObservations>();
+    fs_ = std::make_shared<ReadSourceDBFS>(observations_);
+    observed_env_ = NewCompositeEnv(fs_);
+    options_ = CurrentOptions();
+    options_.env = observed_env_.get();
+    options_.disable_auto_compactions = true;
+    options_.max_open_files = 20;
+    options_.compression = kNoCompression;
+    options_.enable_blob_files = blob_values;
+    options_.min_blob_size = 0;
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 1024;
+    table_options.no_block_cache = !cache_blocks;
+    table_options.block_cache =
+        cache_blocks ? NewLRUCache(4 * 1024 * 1024) : nullptr;
+    options_.table_factory = std::make_shared<ReadSourceDBTableFactory>(
+        std::shared_ptr<TableFactory>(NewBlockBasedTableFactory(table_options)),
+        observations_);
+    DestroyAndReopen(options_);
+  }
+
+  void WriteAndReopen() {
+    for (int i = 0; i < 64; ++i) {
+      ASSERT_OK(Put(Key(i), std::string(1024, 'a' + i % 26)));
+    }
+    ASSERT_OK(Flush());
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionEditHandler::LoadTables:skip_load_table_files",
+        [](void* skip_load) { *static_cast<bool*>(skip_load) = true; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Reopen(options_);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    dbfull()->TEST_table_cache()->EraseUnRefEntries();
+    ASSERT_EQ(size_t{0}, dbfull()->TEST_table_cache()->GetUsage());
+    observations_->Reset();
+  }
+
+  void EnableSource(ReadOptions* options, IODebugContext* root) {
+    root->read_source_state = std::make_shared<std::atomic<uint8_t>>(
+        static_cast<uint8_t>(ReadSource::kUnknown));
+    root->cost_info = uint64_t{42};
+    root->msg = "caller-owned diagnostics";
+    root->counters["caller"] = 7;
+    options->io_debug_context = root;
+  }
+
+  void AssertFullScan(const ReadOptions& options) {
+    std::unique_ptr<Iterator> iterator(db_->NewIterator(options));
+    iterator->Seek(Key(0));
+    int count = 0;
+    while (iterator->Valid()) {
+      EXPECT_EQ(Key(count), iterator->key().ToString());
+      EXPECT_EQ(std::string(1024, 'a' + count % 26),
+                iterator->value().ToString());
+      ++count;
+      iterator->Next();
+    }
+    ASSERT_OK(iterator->status());
+    EXPECT_EQ(64, count);
+  }
+
+  void PrimeTableReader() {
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), Key(63), &value));
+    ASSERT_EQ(std::string(1024, 'l'), value);
+    observations_->Reset();
+  }
+
+  void AssertEverySSTRead(const IODebugContext& root) {
+    const std::vector<ReadSourceDBObservation> reads = observations_->Reads();
+    ASSERT_FALSE(reads.empty());
+    EXPECT_EQ(size_t{0}, observations_->TableOpens().first);
+    for (const ReadSourceDBObservation& read : reads) {
+      ASSERT_EQ(kTableFile, read.file_type);
+      EXPECT_GT(read.length, 0);
+      EXPECT_TRUE(read.has_debug_context);
+      EXPECT_EQ(root.read_source_state.get(), read.source_state)
+          << "operation=" << static_cast<int>(read.operation)
+          << " offset=" << read.offset << " length=" << read.length;
+      EXPECT_FALSE(read.has_root_diagnostics);
+    }
+    EXPECT_EQ(ReadSource::kRemoteStorage,
+              static_cast<ReadSource>(
+                  root.read_source_state->load(std::memory_order_relaxed)));
+    RecordProperty("sst_read_operations", std::to_string(reads.size()));
+  }
+
+  void AssertUserReads(const IODebugContext& root, FileType type) {
+    size_t user_reads = 0;
+    for (const ReadSourceDBObservation& read : observations_->Reads()) {
+      EXPECT_FALSE(read.has_root_diagnostics);
+      if (read.source_state != nullptr) {
+        EXPECT_EQ(root.read_source_state.get(), read.source_state);
+        EXPECT_GT(read.length, 0);
+        if (read.file_type == type) {
+          ++user_reads;
+        }
+      }
+    }
+    EXPECT_GT(user_reads, 0);
+    EXPECT_EQ(ReadSource::kRemoteStorage,
+              static_cast<ReadSource>(
+                  root.read_source_state->load(std::memory_order_relaxed)));
+    EXPECT_EQ(uint64_t{42}, std::any_cast<uint64_t>(root.cost_info));
+    EXPECT_EQ("caller-owned diagnostics", root.msg);
+    EXPECT_EQ(uint64_t{7}, root.counters.at("caller"));
+  }
+
+  std::shared_ptr<ReadSourceDBObservations> observations_;
+  std::shared_ptr<ReadSourceDBFS> fs_;
+  std::unique_ptr<Env> observed_env_;
+  Options options_;
+};
+
+TEST_F(DBReadSourceTest,
+       ColdGetExcludesTableInitializationAndWarmGetIsUnknown) {
+  OpenObservedDB(true, false);
+  WriteAndReopen();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  std::string value;
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_EQ(std::string(1024, 'a'), value);
+  AssertUserReads(root, kTableFile);
+  const std::pair<size_t, size_t> opens = observations_->TableOpens();
+  EXPECT_GT(opens.first, 0);
+  EXPECT_EQ(size_t{0}, opens.second);
+  size_t footer_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    if (read.file_type == kTableFile &&
+        read.offset + read.length >= read.file_size) {
+      ++footer_reads;
+      EXPECT_EQ(nullptr, read.source_state);
+    }
+  }
+  EXPECT_GT(footer_reads, 0);
+
+  observations_->Reset();
+  root.read_source_state->store(static_cast<uint8_t>(ReadSource::kUnknown),
+                                std::memory_order_relaxed);
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_TRUE(observations_->Reads().empty());
+  EXPECT_EQ(ReadSource::kUnknown,
+            static_cast<ReadSource>(
+                root.read_source_state->load(std::memory_order_relaxed)));
+}
+
+TEST_F(DBReadSourceTest, MemtableGetAndMultiGetLeaveSourceUnknown) {
+  OpenObservedDB(true, false);
+  ASSERT_OK(Put(Key(0), "memtable value"));
+  observations_->Reset();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  std::string value;
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_EQ("memtable value", value);
+  const std::string key = Key(0);
+  const std::vector<Slice> keys{key};
+  std::vector<std::string> values;
+  const std::vector<Status> statuses = db_->MultiGet(options, keys, &values);
+  ASSERT_EQ(size_t{1}, statuses.size());
+  ASSERT_OK(statuses[0]);
+  EXPECT_EQ(std::vector<std::string>{"memtable value"}, values);
+  EXPECT_TRUE(observations_->Reads().empty());
+  EXPECT_EQ(ReadSource::kUnknown,
+            static_cast<ReadSource>(
+                root.read_source_state->load(std::memory_order_relaxed)));
+}
+
+TEST_F(DBReadSourceTest, ColdMultiGetAndIteratorReadaheadShareSource) {
+  OpenObservedDB(false, false);
+  WriteAndReopen();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  const std::vector<std::string> key_storage{Key(0), Key(32), Key(63)};
+  std::vector<Slice> keys;
+  keys.reserve(key_storage.size());
+  for (const std::string& key : key_storage) {
+    keys.emplace_back(key);
+  }
+  std::vector<PinnableSlice> pinned_values(keys.size());
+  std::vector<Status> statuses(keys.size());
+  db_->MultiGet(options, db_->DefaultColumnFamily(), keys.size(), keys.data(),
+                pinned_values.data(), statuses.data(), /*sorted_input=*/true);
+  std::vector<std::string> values;
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    values.push_back(pinned_values[i].ToString());
+  }
+  EXPECT_EQ(
+      (std::vector<std::string>{std::string(1024, 'a'), std::string(1024, 'g'),
+                                std::string(1024, 'l')}),
+      values);
+  AssertUserReads(root, kTableFile);
+
+  observations_->Reset();
+  root.read_source_state->store(static_cast<uint8_t>(ReadSource::kUnknown),
+                                std::memory_order_relaxed);
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  AssertUserReads(root, kTableFile);
+  size_t readahead_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    if (read.length >= options.readahead_size) {
+      ++readahead_reads;
+      EXPECT_EQ(root.read_source_state.get(), read.source_state);
+    }
+  }
+  EXPECT_GT(readahead_reads, 0);
+}
+
+TEST_F(DBReadSourceTest, AsyncIteratorFallbackAttributesEverySSTRead) {
+  OpenObservedDB(false, false);
+  fs_->EnableAsyncFallback();
+  WriteAndReopen();
+  PrimeTableReader();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  options.async_io = true;
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  AssertEverySSTRead(root);
+
+  const std::vector<ReadSourceDBObservation> reads = observations_->Reads();
+  size_t async_attempts = 0;
+  for (size_t i = 0; i < reads.size(); ++i) {
+    if (reads[i].operation != ReadSourceDBOperation::kReadAsync) {
+      continue;
+    }
+    ++async_attempts;
+    bool found_fallback = false;
+    for (size_t j = i + 1; j < reads.size(); ++j) {
+      if (reads[j].operation == ReadSourceDBOperation::kRead &&
+          reads[j].offset == reads[i].offset &&
+          reads[j].length == reads[i].length) {
+        found_fallback = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(found_fallback) << "offset=" << reads[i].offset;
+  }
+  EXPECT_GT(async_attempts, 0);
+  RecordProperty("async_fallback_attempts", std::to_string(async_attempts));
+}
+
+TEST_F(DBReadSourceTest, FSBufferReadaheadAttributesEverySSTRead) {
+  OpenObservedDB(false, false);
+  fs_->EnableFSBuffers();
+  WriteAndReopen();
+  PrimeTableReader();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  options.async_io = false;
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  AssertEverySSTRead(root);
+
+  size_t fs_buffer_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    EXPECT_NE(ReadSourceDBOperation::kReadAsync, read.operation);
+    if (read.operation == ReadSourceDBOperation::kFSBufferRead &&
+        read.length >= options.readahead_size) {
+      ++fs_buffer_reads;
+    }
+  }
+  EXPECT_GT(fs_buffer_reads, 0);
+  RecordProperty("fs_buffer_readahead_reads", std::to_string(fs_buffer_reads));
+}
+
+TEST_F(DBReadSourceTest, InactiveIteratorReadaheadKeepsNullFilesystemContext) {
+  OpenObservedDB(false, false);
+  WriteAndReopen();
+  IODebugContext inactive_root;
+  ReadOptions options;
+  options.io_debug_context = &inactive_root;
+  options.readahead_size = 16 * 1024;
+  AssertFullScan(options);
+  size_t readahead_reads = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    EXPECT_EQ(nullptr, read.source_state);
+    if (read.length >= options.readahead_size) {
+      ++readahead_reads;
+      EXPECT_FALSE(read.has_debug_context);
+    }
+  }
+  EXPECT_GT(readahead_reads, 0);
+}
+
+TEST_F(DBReadSourceTest, ImplicitFilesystemPrefetchSharesOnlyActiveSource) {
+  OpenObservedDB(false, false);
+  fs_->EnableFilesystemPrefetch();
+  WriteAndReopen();
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled);
+    IODebugContext root;
+    ReadOptions options;
+    if (enabled) {
+      EnableSource(&options, &root);
+    } else {
+      options.io_debug_context = &root;
+    }
+    observations_->Reset();
+    AssertFullScan(options);
+    size_t prefetches = 0;
+    for (const ReadSourceDBObservation& read : observations_->Reads()) {
+      if (read.operation != ReadSourceDBOperation::kPrefetch) {
+        continue;
+      }
+      ++prefetches;
+      EXPECT_EQ(enabled, read.has_debug_context);
+      EXPECT_EQ(root.read_source_state.get(), read.source_state);
+      EXPECT_FALSE(read.has_root_diagnostics);
+    }
+    EXPECT_GT(prefetches, 0);
+  }
+}
+
+TEST_F(DBReadSourceTest, ColdBlobGetExcludesHeaderAndFooterReads) {
+  OpenObservedDB(false, true);
+  WriteAndReopen();
+  IODebugContext root;
+  ReadOptions options;
+  EnableSource(&options, &root);
+  std::string value;
+  ASSERT_OK(db_->Get(options, Key(0), &value));
+  EXPECT_EQ(std::string(1024, 'a'), value);
+  AssertUserReads(root, kBlobFile);
+  size_t headers = 0;
+  size_t footers = 0;
+  for (const ReadSourceDBObservation& read : observations_->Reads()) {
+    if (read.file_type != kBlobFile) {
+      continue;
+    }
+    if (read.offset == 0 && read.length == BlobLogHeader::kSize) {
+      ++headers;
+      EXPECT_EQ(nullptr, read.source_state);
+    }
+    if (read.offset == read.file_size - BlobLogFooter::kSize &&
+        read.length == BlobLogFooter::kSize) {
+      ++footers;
+      EXPECT_EQ(nullptr, read.source_state);
+    }
+  }
+  EXPECT_GT(headers, 0);
+  EXPECT_GT(footers, 0);
+}
 
 class DBTestWithParam
     : public DBTest,
@@ -1199,6 +1817,7 @@ TEST_F(DBTest, FlushSchedule) {
     }
   };
 
+  threads.reserve(10);
   for (int i = 0; i < 10; ++i) {
     threads.emplace_back(fill_memtable_func);
   }
@@ -2289,7 +2908,7 @@ TEST_F(DBTest, ApproximateSizes) {
                          kSkipPlainTable | kSkipHashIndex));
 }
 
-TEST_F(DBTest, ApproximateSizes_MixOfSmallAndLarge) {
+TEST_F(DBTest, ApproximateSizesMixOfSmallAndLarge) {
   do {
     Options options = CurrentOptions();
     options.compression = kNoCompression;
@@ -2338,6 +2957,970 @@ TEST_F(DBTest, ApproximateSizes_MixOfSmallAndLarge) {
     }
     // ApproximateOffsetOf() is not yet implemented in plain table format.
   } while (ChangeOptions(kSkipPlainTable));
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockEstimation) {
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 4096;
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  const int kNumKeys = 500;
+  const std::string val(100, 'v');
+  for (int i = 0; i < kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  // Invalid enum value is rejected.
+  {
+    SizeApproximationOptions invalid_sao;
+    invalid_sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(99);
+    const std::string k0 = Key(0);
+    const std::string k10 = Key(10);
+    Range r(k0, k10);
+    uint64_t size = 0;
+    Status s = db_->GetApproximateSizes(invalid_sao, db_->DefaultColumnFamily(),
+                                        &r, 1, &size);
+    ASSERT_EQ(s.code(), Status::kInvalidArgument);
+  }
+
+  // Locate a data-block boundary by scanning consecutive 1-key ranges under
+  // kNone: inside a block, kNone returns 0; at a block boundary, kNone jumps
+  // to roughly one data block.
+  int boundary_idx = -1;
+  for (int i = 10; i < kNumKeys - 50; i++) {
+    if (get_size(Key(i), Key(i + 1),
+                 SizeApproximationOptions::SubBlockEstimationMode::kNone) > 0) {
+      boundary_idx = i;
+      break;
+    }
+  }
+  ASSERT_GT(boundary_idx, 10);
+
+  // Pick a 10-key range well inside the block after boundary_idx.
+  const int inner_start = boundary_idx + 5;
+  ASSERT_EQ(get_size(Key(inner_start), Key(inner_start + 15),
+                     SizeApproximationOptions::SubBlockEstimationMode::kNone),
+            0U);
+
+  // 1. Same-block non-empty ranges: kNone returns 0; kReadDataBlocks produces
+  // proportional, monotonic non-zero estimates.
+  const uint64_t size_2 = get_size(
+      Key(inner_start), Key(inner_start + 2),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  const uint64_t size_10 = get_size(
+      Key(inner_start), Key(inner_start + 10),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  const uint64_t size_15 = get_size(
+      Key(inner_start), Key(inner_start + 15),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(size_2, 0U);
+  ASSERT_LT(size_2, 1000U);
+  ASSERT_GT(size_10, size_2);
+  ASSERT_GT(size_15, size_10);
+  ASSERT_LT(size_15, 3500U);
+
+  // 2. Same-block empty range (strictly between two existing keys) and
+  // zero-width range both return 0.
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start) + "a", Key(inner_start) + "b",
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      0U);
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      0U);
+
+  // 3. Adjacent-block straddle (2 keys crossing one block boundary): kNone
+  // overestimates by a full data block (~4 KB), while kReadDataBlocks refines
+  // it down to ~2 entries.
+  const uint64_t straddle_none =
+      get_size(Key(boundary_idx - 1), Key(boundary_idx + 1),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t straddle_refined = get_size(
+      Key(boundary_idx - 1), Key(boundary_idx + 1),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(straddle_none, 3000U);
+  ASSERT_GT(straddle_refined, 0U);
+  ASSERT_LT(straddle_refined, 1000U);
+
+  // 4. First-block prefix (start <= smallest key) and last-block suffix
+  // (end > largest key) are both refined.
+  ASSERT_EQ(get_size("", Key(3),
+                     SizeApproximationOptions::SubBlockEstimationMode::kNone),
+            0U);
+  const uint64_t first_block_prefix = get_size(
+      "", Key(3),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(first_block_prefix, 0U);
+  ASSERT_LT(first_block_prefix, 1500U);
+
+  const uint64_t last_block_none =
+      get_size(Key(kNumKeys - 2), Key(kNumKeys + 10),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t last_block_refined = get_size(
+      Key(kNumKeys - 2), Key(kNumKeys + 10),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(last_block_none, last_block_refined);
+  ASSERT_GT(last_block_refined, 0U);
+  ASSERT_LT(last_block_refined, 1000U);
+
+  // 5. Reopen with a fresh block cache to verify:
+  //    (a) >= 2 data blocks performs zero data-block accesses and matches kNone
+  //        exactly;
+  //    (b) kBlockCacheOnly does zero data-block I/O on cold cache and matches
+  //        kReadDataBlocks once the block is cached.
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+
+  // Warm the index block once via kNone on a multi-block range.
+  const uint64_t multi_none =
+      get_size(Key(0), Key(200),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  ASSERT_GT(multi_none, 15000U);
+
+  ASSERT_OK(options.statistics->Reset());
+  const uint64_t multi_read = get_size(
+      Key(0), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  const uint64_t multi_cache_only = get_size(
+      Key(0), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  ASSERT_EQ(multi_read, multi_none);
+  ASSERT_EQ(multi_cache_only, multi_none);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Cold cache + kBlockCacheOnly: falls back to index-block estimate (0) with
+  // no data-block read/insertion.
+  ASSERT_OK(options.statistics->Reset());
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start + 10),
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+      0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Cold cache + kReadDataBlocks: refines accurately without inserting the
+  // probed data block into the block cache (fill_cache = false).
+  ASSERT_OK(options.statistics->Reset());
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start + 10),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      size_10);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Warm the data block with a Get(), then kBlockCacheOnly hits cache and
+  // returns the exact same refined size as kReadDataBlocks.
+  ASSERT_EQ(Get(Key(inner_start)), val);
+  ASSERT_OK(options.statistics->Reset());
+  const uint64_t cached_size = get_size(
+      Key(inner_start), Key(inner_start + 10),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  ASSERT_EQ(cached_size, size_10);
+  ASSERT_GT(options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Adjacent-block partial cache hit under kBlockCacheOnly: if only one of the
+  // two boundary blocks is cached, fall back cleanly to the index-block
+  // estimate instead of mixing refined and unrefined halves.
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+  ASSERT_EQ(Get(Key(boundary_idx - 1)), val);  // Warm start block only.
+  ASSERT_EQ(
+      get_size(
+          Key(boundary_idx - 1), Key(boundary_idx + 1),
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+      straddle_none);
+  ASSERT_EQ(Get(Key(boundary_idx + 1)), val);  // Now warm end block too.
+  ASSERT_EQ(
+      get_size(
+          Key(boundary_idx - 1), Key(boundary_idx + 1),
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+      straddle_refined);
+
+  // Full strict_capacity_limit block cache: kReadDataBlocks (fill_cache=false)
+  // still succeeds even if the placeholder cache insert fails.
+  LRUCacheOptions strict_cache_opts;
+  strict_cache_opts.capacity = 1;
+  strict_cache_opts.num_shard_bits = 0;
+  strict_cache_opts.strict_capacity_limit = true;
+  table_options.cache_index_and_filter_blocks = false;
+  table_options.block_cache = strict_cache_opts.MakeSharedCache();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  Reopen(options);
+  ASSERT_EQ(
+      get_size(
+          Key(inner_start), Key(inner_start + 10),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      size_10);
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockMonotonicity) {
+  // Verify that widening [start, end) does not shrink the estimate under
+  // kReadDataBlocks across multi-level / multi-file LSM layouts (including
+  // when a small L0 or intermediate L1 file becomes fully contained, or when
+  // one SST transitions to Case 4).
+  auto assert_monotone_right = [&](int start_i, int end_lo, int end_hi) {
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string start_k = Key(start_i);
+    uint64_t prev = 0;
+    for (int e = end_lo; e <= end_hi; e++) {
+      const std::string end_k = Key(e);
+      Range r(start_k, end_k);
+      uint64_t sz = 0;
+      ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                         &sz));
+      ASSERT_GE(sz, prev) << "start=" << start_i << " end=" << e;
+      prev = sz;
+    }
+  };
+
+  // Layout 1: Large-block L1 file + small L0 file that becomes contained as
+  // end crosses Key(60).
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 64 * 1024;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'a');
+    for (int i = 0; i < 500; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+    for (int i = 50; i < 60; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    assert_monotone_right(/*start_i=*/10, /*end_lo=*/11, /*end_hi=*/80);
+  }
+
+  // Layout 2: Dense L1 file under a sparse L0 file (every 10th key).
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'b');
+    for (int i = 0; i < 200; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+    for (int i = 0; i < 200; i += 10) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    assert_monotone_right(/*start_i=*/0, /*end_lo=*/1, /*end_hi=*/120);
+  }
+
+  // Layout 3: Three L1 files where the first file's last block has ~1 key
+  // (Key(0..72)) and the middle file has only 2 keys (Key(100..101)).
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'c');
+    for (int i = 0; i <= 72; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 100; i < 102; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 102; i < 200; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(1);
+    ASSERT_EQ(NumTableFilesAtLevel(1), 3);
+
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string k72 = Key(72);
+    const std::string k101 = Key(101);
+    const std::string k135 = Key(135);
+    Range inner_r(k101, k135);
+    Range outer_r(k72, k135);
+    uint64_t inner_sz = 0;
+    uint64_t outer_sz = 0;
+    ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(),
+                                       &inner_r, 1, &inner_sz));
+    ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(),
+                                       &outer_r, 1, &outer_sz));
+    ASSERT_GE(outer_sz, inner_sz);
+  }
+
+  // Layout 4: Compressed SST with a compressible prefix followed by
+  // incompressible runs. Extending `end` right never decreases; extending
+  // `start` left can drop when transitioning from 2 adjacent blocks (Case 3)
+  // to 3+ blocks (Case 4, which omits the end block's partial head), and any
+  // drop is bounded by the on-disk prorated size of the end block.
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    Options options = CurrentOptions();
+    options.compression =
+        ZSTD_Supported()
+            ? kZSTD
+            : (Snappy_Supported() ? kSnappyCompression : kNoCompression);
+    options.disable_auto_compactions = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    Random rnd(301);
+    const int kNumKeys = 240;
+    for (int i = 0; i < kNumKeys; i++) {
+      // Keys 0..79 compress into tiny on-disk blocks (~2 blocks); keys
+      // 80..239 are incompressible (~4 full 4 KB blocks on disk).
+      const std::string val =
+          (i < 80) ? std::string(100, 'z') : rnd.RandomString(100);
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    // Extending end right never decreases.
+    assert_monotone_right(/*start_i=*/20, /*end_lo=*/21, /*end_hi=*/200);
+
+    // Discover data-block boundaries and each block's prorated on-disk size
+    // via kNone.
+    SizeApproximationOptions sao_none;
+    sao_none.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kNone;
+    std::vector<int> block_starts = {0};
+    std::vector<uint64_t> block_disk_sizes;
+    for (int i = 0; i + 1 < kNumKeys; i++) {
+      const std::string k1 = Key(i);
+      const std::string k2 = Key(i + 1);
+      Range r(k1, k2);
+      uint64_t sz = 0;
+      ASSERT_OK(db_->GetApproximateSizes(sao_none, db_->DefaultColumnFamily(),
+                                         &r, 1, &sz));
+      if (sz > 0) {
+        block_disk_sizes.push_back(sz);
+        block_starts.push_back(i + 1);
+      }
+    }
+    ASSERT_GE(block_disk_sizes.size(), 4U);
+
+    // Pick an incompressible end block C whose start-2 block A is small on
+    // disk (compressible), and set `end` to the last key of C so Case 3's
+    // head(C) exceeds disk_size(A).
+    size_t end_block = 0;
+    for (size_t b = 2; b < block_disk_sizes.size(); b++) {
+      if (block_disk_sizes[b] > 2000U && block_disk_sizes[b - 2] < 1000U) {
+        end_block = b;
+        break;
+      }
+    }
+    if (options.compression != kNoCompression) {
+      ASSERT_GT(end_block, 0U);
+    } else if (end_block == 0) {
+      end_block = block_disk_sizes.size() - 1;
+    }
+
+    const int end_idx = block_starts[end_block + 1] - 1;
+    const uint64_t end_block_disk_size = block_disk_sizes[end_block];
+
+    // Extending start left: verify at least one Case 3 -> Case 4 drop occurs
+    // when compression is enabled, and every drop is bounded by the end
+    // block's prorated on-disk size.
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string end_k = Key(end_idx);
+    uint64_t prev = 0;
+    bool saw_drop = false;
+    for (int s = end_idx - 1; s >= block_starts[end_block - 2]; s--) {
+      const std::string start_k = Key(s);
+      Range r(start_k, end_k);
+      uint64_t sz = 0;
+      ASSERT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                         &sz));
+      if (sz < prev) {
+        saw_drop = true;
+        ASSERT_LE(prev - sz, end_block_disk_size) << "start=" << s;
+      }
+      prev = sz;
+    }
+    if (options.compression != kNoCompression) {
+      ASSERT_TRUE(saw_drop);
+    }
+  }
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockFormatsAndEdgeCases) {
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode,
+                      bool include_blobs = false) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.include_blob_files = include_blobs;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  // 1. Separated KV with mixed value sizes (10 B vs 2000 B in one block):
+  // value bytes must be accounted for, matching interleaved layout closely.
+  {
+    uint64_t interleaved_small = 0;
+    uint64_t interleaved_large = 0;
+    uint64_t sep_small = 0;
+    uint64_t sep_large = 0;
+    for (bool sep : {false, true}) {
+      BlockBasedTableOptions table_options;
+      table_options.block_size = 256 * 1024;
+      table_options.format_version = 8;
+      table_options.separate_key_value_in_data_block = sep;
+      Options options = CurrentOptions();
+      options.compression = kNoCompression;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+
+      const std::string small_val(10, 's');
+      const std::string large_val(2000, 'l');
+      for (int i = 0; i < 50; i++) {
+        ASSERT_OK(Put(Key(i), small_val));
+      }
+      for (int i = 50; i < 100; i++) {
+        ASSERT_OK(Put(Key(i), large_val));
+      }
+      ASSERT_OK(Flush());
+
+      // Entire table is in one block, so kNone returns 0 for both halves.
+      ASSERT_EQ(
+          get_size(Key(0), Key(50),
+                   SizeApproximationOptions::SubBlockEstimationMode::kNone),
+          0U);
+      const uint64_t s = get_size(
+          Key(0), Key(50),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      const uint64_t l = get_size(
+          Key(50), Key(100),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      if (sep) {
+        sep_small = s;
+        sep_large = l;
+      } else {
+        interleaved_small = s;
+        interleaved_large = l;
+      }
+    }
+    ASSERT_GT(sep_small, 0U);
+    ASSERT_LT(sep_small, 4000U);
+    ASSERT_GT(sep_large, 80000U);
+    // Separated KV must account for value bytes and match interleaved layout.
+    ASSERT_NEAR(static_cast<double>(sep_small),
+                static_cast<double>(interleaved_small),
+                static_cast<double>(interleaved_small) * 0.25);
+    ASSERT_NEAR(static_cast<double>(sep_large),
+                static_cast<double>(interleaved_large),
+                static_cast<double>(interleaved_large) * 0.15);
+  }
+
+  // 2. format_version=8 common-prefix accuracy: a long common prefix (200 B)
+  // must be excluded from data offset denominator so the first-key range does
+  // not get inflated relative to format_version=6 (no common prefix).
+  {
+    const std::string long_prefix(200, 'p');
+    const std::string val(20, 'v');
+    uint64_t v6_first = 0;
+    uint64_t v8_first = 0;
+    for (uint32_t fv : {6U, 8U}) {
+      BlockBasedTableOptions table_options;
+      table_options.block_size = 64 * 1024;
+      table_options.format_version = fv;
+      Options options = CurrentOptions();
+      options.compression = kNoCompression;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+
+      for (int i = 0; i < 40; i++) {
+        ASSERT_OK(Put(long_prefix + Key(i), val));
+      }
+      ASSERT_OK(Flush());
+
+      ASSERT_EQ(
+          get_size(long_prefix + Key(0), long_prefix + Key(4),
+                   SizeApproximationOptions::SubBlockEstimationMode::kNone),
+          0U);
+      const uint64_t est = get_size(
+          long_prefix + Key(0), long_prefix + Key(4),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      if (fv == 6U) {
+        v6_first = est;
+      } else {
+        v8_first = est;
+      }
+    }
+    ASSERT_GT(v8_first, 0U);
+    // First 4 of 40 equal-sized entries is ~10% of the SST, and entries 1..40
+    // is ~97.5%. If v8 failed to subtract common_prefix_size_ from the
+    // denominator, both fractions would be understated (~0.086 and ~0.843).
+    ASSERT_LT(v8_first, v6_first * 2);
+    const uint64_t v8_all = get_size(
+        long_prefix + Key(0), long_prefix + Key(40),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+    const uint64_t v8_tail = get_size(
+        long_prefix + Key(1), long_prefix + Key(40),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+    ASSERT_NEAR(static_cast<double>(v8_first) / static_cast<double>(v8_all),
+                0.10, 0.01);
+    ASSERT_NEAR(static_cast<double>(v8_tail) / static_cast<double>(v8_all),
+                0.975, 0.02);
+  }
+
+  // 3. Index types (partitioned index, kBinarySearchWithFirstKey), ZSTD
+  // compression, and ReverseBytewiseComparator.
+  struct ConfigCase {
+    BlockBasedTableOptions::IndexType index_type;
+    bool reverse_cmp;
+    CompressionType compression;
+  };
+  const ConfigCase configs[] = {
+      {BlockBasedTableOptions::kTwoLevelIndexSearch, false, kNoCompression},
+      {BlockBasedTableOptions::kBinarySearchWithFirstKey, false,
+       kNoCompression},
+      {BlockBasedTableOptions::kBinarySearch, true, kNoCompression},
+      {BlockBasedTableOptions::kBinarySearch, false,
+       ZSTD_Supported()
+           ? kZSTD
+           : (Snappy_Supported() ? kSnappyCompression : kNoCompression)},
+  };
+
+  for (const ConfigCase& tc : configs) {
+    SCOPED_TRACE("index_type=" + std::to_string(tc.index_type) +
+                 " reverse_cmp=" + std::to_string(tc.reverse_cmp));
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 4096;
+    table_options.index_type = tc.index_type;
+    table_options.metadata_block_size = 512;
+
+    Options options = CurrentOptions();
+    options.compression = tc.compression;
+    options.comparator =
+        tc.reverse_cmp ? ReverseBytewiseComparator() : BytewiseComparator();
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(80, 'x');
+    for (int i = 0; i < 300; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    bool found_same_block = false;
+    for (int i = 10; i < 250; i += 5) {
+      const std::string k1 = Key(tc.reverse_cmp ? i + 5 : i);
+      const std::string k2 = Key(tc.reverse_cmp ? i : i + 5);
+      if (get_size(k1, k2,
+                   SizeApproximationOptions::SubBlockEstimationMode::kNone) ==
+          0U) {
+        const uint64_t sz_read = get_size(
+            k1, k2,
+            SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+        ASSERT_GT(sz_read, 0U);
+        const std::string e1 = Key(i) + (tc.reverse_cmp ? "b" : "a");
+        const std::string e2 = Key(i) + (tc.reverse_cmp ? "a" : "b");
+        ASSERT_EQ(get_size(e1, e2,
+                           SizeApproximationOptions::SubBlockEstimationMode::
+                               kReadDataBlocks),
+                  0U);
+        found_same_block = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(found_same_block);
+  }
+
+  // 4. Blob files: sub-block SST estimate propagates to blob-size proration.
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 64 * 1024;
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.enable_blob_files = true;
+    options.min_blob_size = 64;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(512, 'b');
+    for (int i = 0; i < 50; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    ASSERT_EQ(get_size(Key(10), Key(20),
+                       SizeApproximationOptions::SubBlockEstimationMode::kNone,
+                       /*include_blobs=*/true),
+              0U);
+    const uint64_t with_blobs = get_size(
+        Key(10), Key(20),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks,
+        /*include_blobs=*/true);
+    const uint64_t sst_only = get_size(
+        Key(10), Key(20),
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks,
+        /*include_blobs=*/false);
+    ASSERT_GT(sst_only, 0U);
+    ASSERT_GT(with_blobs, sst_only);
+  }
+
+  // 5. Range-tombstone-only SST (data_size == 0): both new modes return the
+  // full file size monotonically on any overlapping range (avoiding kNone's
+  // non-monotonic half-file drop when crossing file boundaries).
+  {
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               Key(10), Key(90)));
+    ASSERT_OK(Flush());
+
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(live_files.size(), 1U);
+    const uint64_t expected_file_size = live_files[0].size;
+    ASSERT_GT(expected_file_size, 0U);
+
+    for (const std::pair<std::string, std::string>& bounds :
+         std::vector<std::pair<std::string, std::string>>{
+             {Key(0), Key(50)},
+             {Key(50), Key(100)},
+             {Key(20), Key(80)},
+         }) {
+      const uint64_t sz_cache = get_size(
+          bounds.first, bounds.second,
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+      const uint64_t sz_read = get_size(
+          bounds.first, bounds.second,
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+      ASSERT_EQ(sz_cache, expected_file_size);
+      ASSERT_EQ(sz_read, expected_file_size);
+    }
+
+    // Empty (zero-width) range returns 0 even on a range-tombstone-only SST.
+    ASSERT_EQ(
+        get_size(
+            Key(50), Key(50),
+            SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly),
+        0U);
+    ASSERT_EQ(
+        get_size(
+            Key(50), Key(50),
+            SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+        0U);
+  }
+
+  // 6. Data-block corruption error is surfaced to the caller rather than
+  // silently swallowed as a fallback.
+  {
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 64 * 1024;
+    table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+    Options options = CurrentOptions();
+    options.compression = kNoCompression;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string val(100, 'c');
+    for (int i = 0; i < 40; i++) {
+      ASSERT_OK(Put(Key(i), val));
+    }
+    ASSERT_OK(Flush());
+
+    // Corrupt a byte near the start of the SST (inside the single data block,
+    // leaving footer and index block intact).
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(live_files.size(), 1U);
+    const std::string sst_path = dbname_ + live_files[0].name;
+    Close();
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, sst_path, &contents));
+    ASSERT_GT(contents.size(), 200U);
+    contents[100] ^= 0xff;
+    ASSERT_OK(WriteStringToFile(env_, contents, sst_path, true));
+
+    table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    Reopen(options);
+
+    SizeApproximationOptions sao;
+    sao.sub_block_estimation_mode =
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+    const std::string k5 = Key(5);
+    const std::string k15 = Key(15);
+    Range r(k5, k15);
+    uint64_t sz = 0;
+    Status s =
+        db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1, &sz);
+    ASSERT_EQ(s.code(), Status::kCorruption);
+  }
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockSuccessorLastIndexKey) {
+  // With kShortenSeparatorsAndSuccessor on format_version 7, the last index
+  // key is FindShortSuccessor(largest_key) (e.g. "l" for "key000499"), so
+  // Seek(Key(600)) still lands on the last data block. Passing end_past_file
+  // from VersionSet ensures Case 4 keeps counting the last block (matching
+  // kNone), skips Seek(end) so a second-to-last-block suffix takes Case 4 with
+  // zero data-block reads instead of Case 3, and Case 2 still refines when
+  // start is in the last block.
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 4096;
+  table_options.format_version = 7;
+  table_options.index_shortening = BlockBasedTableOptions::IndexShorteningMode::
+      kShortenSeparatorsAndSuccessor;
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  const int kNumKeys = 500;
+  const std::string val(100, 's');
+  for (int i = 0; i < kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  // Discover data-block start keys to locate the second-to-last block.
+  std::vector<int> block_starts = {0};
+  for (int i = 0; i + 1 < kNumKeys; i++) {
+    if (get_size(Key(i), Key(i + 1),
+                 SizeApproximationOptions::SubBlockEstimationMode::kNone) > 0) {
+      block_starts.push_back(i + 1);
+    }
+  }
+  ASSERT_GE(block_starts.size(), 4U);
+  const int second_to_last_start = block_starts[block_starts.size() - 2];
+
+  // Case 4 suffix overlap spanning 3+ blocks: must count the last data block
+  // and match kNone.
+  const uint64_t sz_none =
+      get_size(Key(400), Key(600),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t sz_cache = get_size(
+      Key(400), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  const uint64_t sz_read = get_size(
+      Key(400), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(sz_none, 8000U);
+  ASSERT_EQ(sz_cache, sz_none);
+  ASSERT_EQ(sz_read, sz_none);
+
+  // Reopen with a fresh cache and verify a second-to-last-block suffix takes
+  // Case 4 with zero data-block accesses (without end_past_file skipping
+  // Seek(end), Seek(Key(600)) would land on the last block and trigger Case 3).
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+  const uint64_t prev2_none =
+      get_size(Key(second_to_last_start + 1), Key(600),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  ASSERT_OK(options.statistics->Reset());
+  const uint64_t prev2_read = get_size(
+      Key(second_to_last_start + 1), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_EQ(prev2_read, prev2_none);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_HIT), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS), 0U);
+  ASSERT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_DATA_ADD), 0U);
+
+  // Case 2 suffix overlap (start near the end of the last block): refines
+  // below kNone's full-last-block estimate.
+  const uint64_t tail_none =
+      get_size(Key(496), Key(600),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t tail_read = get_size(
+      Key(496), Key(600),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+  ASSERT_GT(tail_read, 0U);
+  ASSERT_LT(tail_read, tail_none);
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockPlainTableFallback) {
+  // Non-block-based SST formats fall back to the kNone per-file estimate
+  // rather than returning 0 on suffix overlaps.
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.allow_mmap_reads = false;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(3));
+  options.table_factory.reset(NewPlainTableFactory());
+  DestroyAndReopen(options);
+
+  const std::string val(100, 'p');
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  for (const std::pair<std::string, std::string>& bounds :
+       std::vector<std::pair<std::string, std::string>>{
+           {Key(50), Key(200)},
+           {Key(10), Key(50)},
+           {"", Key(200)},
+       }) {
+    const uint64_t sz_none =
+        get_size(bounds.first, bounds.second,
+                 SizeApproximationOptions::SubBlockEstimationMode::kNone);
+    const uint64_t sz_cache = get_size(
+        bounds.first, bounds.second,
+        SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+    const uint64_t sz_read = get_size(
+        bounds.first, bounds.second,
+        SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+    ASSERT_EQ(sz_cache, sz_none);
+    ASSERT_EQ(sz_read, sz_none);
+  }
+  // Specifically verify the suffix overlap returns the full file size (> 0).
+  ASSERT_GT(
+      get_size(
+          Key(50), Key(200),
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks),
+      0U);
+}
+
+TEST_F(DBTest, ApproximateSizesSubBlockTableOpenFailureFallback) {
+  // When FindTable() fails to open an SST, both sub-block modes fall back to
+  // the kNone per-file estimate (counting the full file on suffix overlaps)
+  // and return OK.
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.max_open_files = 10;
+  options.skip_stats_update_on_db_open = true;
+  DestroyAndReopen(options);
+
+  const std::string val(100, 'o');
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put(Key(i), val));
+  }
+  ASSERT_OK(Flush());
+
+  // Reopen with skip_stats_update_on_db_open so the SST is not yet cached in
+  // the table cache.
+  Reopen(options);
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "TableCache::GetTableReader:BeforeOpenFile", [](void* arg) {
+        Status* s = static_cast<Status*>(arg);
+        *s = Status::IOError("injected table open error");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto get_size = [&](const std::string& start, const std::string& limit,
+                      SizeApproximationOptions::SubBlockEstimationMode mode) {
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode = mode;
+    Range r(start, limit);
+    uint64_t size = 0;
+    EXPECT_OK(db_->GetApproximateSizes(sao, db_->DefaultColumnFamily(), &r, 1,
+                                       &size));
+    return size;
+  };
+
+  const uint64_t sz_none =
+      get_size(Key(50), Key(200),
+               SizeApproximationOptions::SubBlockEstimationMode::kNone);
+  const uint64_t sz_cache = get_size(
+      Key(50), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly);
+  const uint64_t sz_read = get_size(
+      Key(50), Key(200),
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_GT(sz_none, 0U);
+  ASSERT_EQ(sz_cache, sz_none);
+  ASSERT_EQ(sz_read, sz_none);
 }
 
 TEST_F(DBTest, Snapshot) {
@@ -2723,7 +4306,7 @@ TEST_F(DBTest, CustomComparator) {
   } while (ChangeCompactOptions());
 }
 
-TEST_F(DBTest, DBOpen_Options) {
+TEST_F(DBTest, DBOpenOptions) {
   Options options = CurrentOptions();
   std::string dbname = test::PerThreadDBPath("db_options_test");
   ASSERT_OK(DestroyDB(dbname, options));
@@ -2768,7 +4351,7 @@ TEST_F(DBTest, DBOpen_Options) {
   db.reset();
 }
 
-TEST_F(DBTest, DBOpen_Change_NumLevels) {
+TEST_F(DBTest, DBOpenChangeNumLevels) {
   Options options = CurrentOptions();
   options.create_if_missing = true;
   DestroyAndReopen(options);
@@ -2786,6 +4369,54 @@ TEST_F(DBTest, DBOpen_Change_NumLevels) {
   Status s = TryReopenWithColumnFamilies({"default", "pikachu"}, options);
   ASSERT_TRUE(strstr(s.ToString().c_str(), "Invalid argument") != nullptr);
   ASSERT_TRUE(db_ == nullptr);
+}
+
+// DestroyDB() creates its own info logger in the DB dir when the caller gives
+// none, and its default SstFileManager logs one line for each table file that
+// it deletes. With a small max_log_file_size, these lines would make a rolling
+// logger create a new LOG.old.* file after the dir was listed. Checks that the
+// dir is still removed: 200 files with lines of more than 60 bytes each give
+// more than 12 KB of log, which is more than the 4 KB roll size. The log level
+// is DEBUG, so the test still makes these lines if they move to DEBUG.
+TEST_F(DBTest, DestroyDBRemovesDirWhenInfoLogWouldRoll) {
+  const std::string dbname = test::PerThreadDBPath("db_destroy_log_roll");
+  ASSERT_OK(DestroyDir(env_, dbname));
+  ASSERT_OK(env_->CreateDirIfMissing(dbname));
+  constexpr uint64_t kNumTableFiles = 200;
+  for (uint64_t number = 1; number <= kNumTableFiles; ++number) {
+    ASSERT_OK(WriteStringToFile(env_, "", MakeTableFileName(dbname, number)));
+  }
+
+  Options options;
+  options.env = env_;
+  options.info_log_level = InfoLogLevel::DEBUG_LEVEL;
+  options.max_log_file_size = 4096;
+  ASSERT_OK(DestroyDB(dbname, options));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(dbname).code());
+}
+
+// DestroyDB() sanitizes the column family part of its options too, and that
+// deletes the trash files in options.cf_paths. DestroyDB() does not list
+// options.cf_paths, so its other files and the dir stay (a known gap that this
+// test does not cover). The test removes the dir at the end. Checks that a
+// trash file there is deleted.
+TEST_F(DBTest, DestroyDBDeletesTrashInOptionsCfPaths) {
+  const std::string dbname = test::PerThreadDBPath("db_destroy_cf_paths");
+  const std::string cf_path = dbname + "_cf_path";
+  ASSERT_OK(DestroyDir(env_, dbname));
+  ASSERT_OK(DestroyDir(env_, cf_path));
+  ASSERT_OK(env_->CreateDirIfMissing(dbname));
+  ASSERT_OK(env_->CreateDirIfMissing(cf_path));
+  const std::string trash_file = MakeTableFileName(cf_path, 10) + ".trash";
+  ASSERT_OK(WriteStringToFile(env_, "", trash_file));
+
+  Options options;
+  options.env = env_;
+  options.cf_paths.emplace_back(cf_path, 0);
+  ASSERT_OK(DestroyDB(dbname, options));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(dbname).code());
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(trash_file).code());
+  ASSERT_OK(DestroyDir(env_, cf_path));
 }
 
 TEST_F(DBTest, DestroyDBMetaDatabase) {
@@ -3115,7 +4746,7 @@ static const int kTestSeconds = 10;
 static const int kNumKeys = 1000;
 
 struct MTState {
-  DBTest* test;
+  DBTest* test = nullptr;
   std::atomic<int> counter[kNumThreads];
 };
 
@@ -3258,7 +4889,7 @@ class MultiThreadedDBTest
     return optionConfigs;
   }
 
-  bool multiget_batched_;
+  bool multiget_batched_ = false;
 };
 
 TEST_P(MultiThreadedDBTest, MultiThreaded) {
@@ -3309,8 +4940,8 @@ static const int kGCNumThreads = 4;
 static const int kGCNumKeys = 1000;
 
 struct GCThread {
-  DB* db;
-  int id;
+  DB* db = nullptr;
+  int id = 0;
   std::atomic<bool> done;
 };
 
@@ -3356,6 +4987,7 @@ TEST_F(DBTest, GroupCommitTest) {
     ASSERT_GT(TestGetTickerCount(options, WRITE_DONE_BY_OTHER), 0);
 
     std::vector<std::string> expected_db;
+    expected_db.reserve(kGCNumThreads * kGCNumKeys);
     for (int i = 0; i < kGCNumThreads * kGCNumKeys; ++i) {
       expected_db.push_back(std::to_string(i));
     }
@@ -3636,7 +5268,7 @@ class ModelDB : public DB {
   Status Write(const WriteOptions& /*options*/, WriteBatch* batch) override {
     class Handler : public WriteBatch::Handler {
      public:
-      KVMap* map_;
+      KVMap* map_ = nullptr;
       void Put(const Slice& key, const Slice& value) override {
         (*map_)[key.ToString()] = value.ToString();
       }
@@ -4517,7 +6149,7 @@ TEST_F(DBTest, FIFOCompactionWithTTLAndMaxOpenFilesTest) {
   ASSERT_OK(TryReopen(options));
 }
 
-// Check that FIFO-with-TTL is supported only with BlockBasedTableFactory.
+// Check that FIFO-with-TTL works with table formats other than block-based.
 TEST_F(DBTest, FIFOCompactionWithTTLAndVariousTableFormatsTest) {
   Options options;
   options.compaction_style = kCompactionStyleFIFO;
@@ -4525,16 +6157,34 @@ TEST_F(DBTest, FIFOCompactionWithTTLAndVariousTableFormatsTest) {
   options.ttl = 600;  // seconds
 
   options = CurrentOptions(options);
+  options.max_open_files = -1;
   options.table_factory.reset(NewBlockBasedTableFactory());
   ASSERT_OK(TryReopen(options));
 
   Destroy(options);
-  options.table_factory.reset(NewPlainTableFactory());
-  ASSERT_TRUE(TryReopen(options).IsNotSupported());
-
-  Destroy(options);
   options.table_factory.reset(NewAdaptiveTableFactory());
-  ASSERT_TRUE(TryReopen(options).IsNotSupported());
+  ASSERT_OK(TryReopen(options));
+
+  // With plain table, files expire by their MANIFEST file_creation_time.
+  Destroy(options);
+  options.table_factory.reset(NewPlainTableFactory());
+  options.prefix_extractor.reset(NewNoopTransform());
+  options.allow_mmap_reads = IsMemoryMappedAccessSupported();
+  options.env = env_;
+  env_->SetMockSleep();
+  ASSERT_OK(TryReopen(options));
+  for (int i = 0; i < 2; i++) {
+    ASSERT_OK(Put("old" + std::to_string(i), "v"));
+    ASSERT_OK(Flush());
+  }
+  env_->MockSleepForSeconds(options.ttl + 100);
+  ASSERT_OK(Put("new", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(1, NumTableFilesAtLevel(0));
+  ASSERT_EQ("NOT_FOUND", Get("old0"));
+  ASSERT_EQ("NOT_FOUND", Get("old1"));
+  ASSERT_EQ("v", Get("new"));
 }
 
 TEST_F(DBTest, FIFOCompactionWithTTLTest) {
@@ -4873,7 +6523,8 @@ class MockedRateLimiterWithNoOptionalAPIImpl : public RateLimiter {
 // operations (e.g, Put, Get, Flush)
 TEST_F(DBTest, CustomedRateLimiterWithNoOptionalAPIImplTest) {
   Options options = CurrentOptions();
-  options.rate_limiter.reset(new MockedRateLimiterWithNoOptionalAPIImpl());
+  options.rate_limiter =
+      std::make_shared<MockedRateLimiterWithNoOptionalAPIImpl>();
   DestroyAndReopen(options);
   ASSERT_OK(Put("abc", "def"));
   ASSERT_EQ(Get("abc"), "def");
@@ -4915,7 +6566,7 @@ TEST_F(DBTest, ConcurrentMemtableNotSupported) {
   options.memtable_factory.reset(NewHashLinkListRepFactory(4, 0, 3, true, 4));
   ASSERT_NOK(TryReopen(options));
 
-  options.memtable_factory.reset(new SkipListFactory);
+  options.memtable_factory = std::make_shared<SkipListFactory>();
   ASSERT_OK(TryReopen(options));
 
   ColumnFamilyOptions cf_options(options);
@@ -6064,6 +7715,7 @@ TEST_F(DBTest, FileCreationRandomFailure) {
   constexpr int kRandomFailureTest = kTotalIteration / 2;
 
   std::vector<std::string> values;
+  values.reserve(kTestSize);
   for (int i = 0; i < kTestSize; ++i) {
     values.emplace_back("NOT_FOUND");
   }
@@ -6327,7 +7979,7 @@ TEST_F(DBTest, MergeTestTime) {
   SetPerfLevel(kEnableTime);
   Options options = CurrentOptions();
   options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
-  options.merge_operator.reset(new DelayedMergeOperator(this));
+  options.merge_operator = std::make_shared<DelayedMergeOperator>(this);
   SetTimeElapseOnlySleepOnReopen(&options);
   DestroyAndReopen(options);
 
@@ -6370,7 +8022,7 @@ TEST_P(DBTestWithParam, MergeCompactionTimeTest) {
   Options options = CurrentOptions();
   options.compaction_filter_factory = std::make_shared<KeepFilterFactory>();
   options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
-  options.merge_operator.reset(new DelayedMergeOperator(this));
+  options.merge_operator = std::make_shared<DelayedMergeOperator>(this);
   options.disable_auto_compactions = true;
   options.max_subcompactions = max_subcompactions_;
   SetTimeElapseOnlySleepOnReopen(&options);
@@ -6536,8 +8188,8 @@ TEST_F(DBTest, SuggestCompactRangeTest) {
   options.memtable_factory.reset(test::NewSpecialSkipListFactory(
       DBTestBase::kNumKeysByGenerateNewRandomFile));
   options.compaction_style = kCompactionStyleLevel;
-  options.compaction_filter_factory.reset(
-      new CompactionFilterFactoryGetContext());
+  options.compaction_filter_factory =
+      std::make_shared<CompactionFilterFactoryGetContext>();
   options.write_buffer_size = 200 << 10;
   options.arena_block_size = 4 << 10;
   options.level0_file_num_compaction_trigger = 4;
@@ -7958,6 +9610,7 @@ class OpenFilesAsyncTest
         return "TableCache::MultiGet::BeforeFindTable";
       case ReadType::kIterator:
         return "TableCache::NewIterator::BeforeFindTable";
+      case ReadType::kNumReadTypes:
       default:
         assert(false);
         return "";
@@ -8043,6 +9696,7 @@ class OpenFilesAsyncTest
         ASSERT_OK(iter->status());
         break;
       }
+      case ReadType::kNumReadTypes:
       default:
         assert(false);
     }
@@ -8088,6 +9742,7 @@ class OpenFilesAsyncTest
         ASSERT_TRUE(iter->status().IsCorruption()) << iter->status().ToString();
         break;
       }
+      case ReadType::kNumReadTypes:
       default:
         assert(false);
     }
@@ -8268,6 +9923,173 @@ TEST_P(OpenFilesAsyncTest, BeforeRead) {
     ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
     Close();
   }
+}
+
+TEST_P(OpenFilesAsyncTest, TableProperties) {
+  Options options = CurrentOptions();
+  ASSERT_NO_FATAL_FAILURE(SetupData(options));
+
+  for (bool before_async_open : {true, false}) {
+    SCOPED_TRACE("before_async_open=" + std::to_string(before_async_open));
+    if (before_async_open) {
+      ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency({
+          {"OpenFilesAsyncTest::TableProperties::AfterGet",
+           "DBImpl::BGWorkAsyncFileOpen::Start"},
+          {"DBImpl::BGWorkAsyncFileOpen:Done",
+           "OpenFilesAsyncTest::TableProperties::BeforeCheck"},
+      });
+    } else {
+      ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency({
+          {"DBImpl::BGWorkAsyncFileOpen:Done",
+           "OpenFilesAsyncTest::TableProperties::BeforeCheck"},
+      });
+    }
+
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+    OpenTestDB(options);
+
+    TablePropertiesCollection props;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+    ASSERT_EQ(props.size(), num_flushes_);
+
+    if (before_async_open) {
+      if (max_open_files_ == -1) {
+        // Opened through the table cache, as the async opener would
+        EXPECT_EQ(
+            TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES),
+            0);
+        EXPECT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), num_flushes_);
+      } else {
+        // Read directly from the files, without using up table cache capacity
+        EXPECT_EQ(
+            TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES),
+            num_flushes_);
+        EXPECT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), 0);
+      }
+    }
+
+    TEST_SYNC_POINT("OpenFilesAsyncTest::TableProperties::AfterGet");
+    TEST_SYNC_POINT("OpenFilesAsyncTest::TableProperties::BeforeCheck");
+
+    // Each file is opened only once in total
+    EXPECT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), num_flushes_);
+    if (max_open_files_ == -1) {
+      EXPECT_EQ(
+          TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES), 0);
+    }
+
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+    Close();
+  }
+}
+
+// Callers that hold the DB mutex read only the properties block of a file that
+// is not open yet, even with max_open_files = -1, because a table open does
+// more I/O.
+TEST_P(OpenFilesAsyncTest, TablePropertiesUnderDBMutex) {
+  Options options = CurrentOptions();
+  // Makes CompactionJob::Prepare() read each input's table properties
+  options.preserve_internal_time_seconds = 1000;
+  ASSERT_NO_FATAL_FAILURE(SetupData(options));
+
+  // Hold the async opener at its start until the checks are done
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency({
+      {"OpenFilesAsyncTest::TablePropertiesUnderDBMutex::Checked",
+       "DBImpl::BGWorkAsyncFileOpen::Start"},
+      {"DBImpl::BGWorkAsyncFileOpen:Done",
+       "OpenFilesAsyncTest::TablePropertiesUnderDBMutex::AsyncOpenDone"},
+  });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  OpenTestDB(options);
+
+  std::string value;
+  ASSERT_TRUE(
+      db_->GetProperty(DB::Properties::kAggregatedTableProperties, &value));
+  EXPECT_EQ(TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES),
+            num_flushes_);
+  EXPECT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), 0);
+
+  if (max_open_files_ == -1 && !read_only_) {
+    // CompactFiles() runs a CompactionJob (never a trivial move) on these
+    // still-unopened files.
+    std::vector<std::string> input_files;
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    for (const auto& file : cf_meta.levels[0].files) {
+      input_files.push_back(file.name);
+    }
+    ASSERT_EQ(input_files.size(), num_flushes_);
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files,
+                                /*output_level=*/1));
+    // Prepare() read each input's properties block directly. The inputs were
+    // then opened through the table cache, without the DB mutex.
+    EXPECT_EQ(TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES),
+              2 * num_flushes_);
+    EXPECT_GE(TestGetTickerCount(options, NO_FILE_OPENS), num_flushes_);
+    ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+  }
+
+  TEST_SYNC_POINT("OpenFilesAsyncTest::TablePropertiesUnderDBMutex::Checked");
+  TEST_SYNC_POINT(
+      "OpenFilesAsyncTest::TablePropertiesUnderDBMutex::AsyncOpenDone");
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
+}
+
+// With max_open_files = -1, a file whose table open failed during DB::Open
+// (tolerated with paranoid_checks = false) is not in the table cache. If
+// opening it for its table properties fails again, they are read directly.
+TEST_F(DBTest, TablePropertiesAfterFailedTableOpen) {
+  Options options = CurrentOptions();
+  options.max_open_files = -1;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  constexpr size_t kNumFiles = 2;
+  for (size_t i = 0; i < kNumFiles; ++i) {
+    ASSERT_OK(Put("key" + std::to_string(i), "value"));
+    ASSERT_OK(Flush());
+  }
+
+  std::atomic<bool> fail_table_open{true};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "TableCache::GetTableReader:BeforeOpenFile", [&](void* arg) {
+        if (fail_table_open.load()) {
+          *static_cast<Status*>(arg) = Status::IOError("injected");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  options.paranoid_checks = false;
+  options.statistics = CreateDBStatistics();
+  Reopen(options);
+  const uint64_t direct_loads_after_open =
+      TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES);
+  ASSERT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), 0);
+
+  TablePropertiesCollection props;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+  EXPECT_EQ(props.size(), kNumFiles);
+  EXPECT_EQ(TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES),
+            direct_loads_after_open + kNumFiles);
+  EXPECT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), 0);
+
+  // Once the files can be opened, they are opened through the table cache
+  fail_table_open.store(false);
+  props.clear();
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+  EXPECT_EQ(props.size(), kNumFiles);
+  EXPECT_EQ(TestGetTickerCount(options, NUMBER_DIRECT_LOAD_TABLE_PROPERTIES),
+            direct_loads_after_open + kNumFiles);
+  EXPECT_EQ(TestGetTickerCount(options, NO_FILE_OPENS), kNumFiles);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
 }
 
 // For modern DBs (manifest carries file_creation_time),

@@ -7,7 +7,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
 #include <cstring>
+#include <memory>
 
 #include "db/db_test_util.h"
 #include "db/log_writer.h"
@@ -1369,9 +1371,71 @@ TEST_F(DBBasicTest, ReadOnlyDB) {
             Status::Code::kNotSupported);
 
   std::vector<ColumnFamilyDescriptor> cfds;
-  cfds.push_back({"blah", options});
+  cfds.emplace_back("blah", options);
   ASSERT_EQ(db_->CreateColumnFamilies(cfds, &cfhs).code(),
             Status::Code::kNotSupported);
+}
+
+// A read-only DB can be open while a primary uses the same DB folder, which
+// only the primary may write. So column family drops on a read-only DB must
+// return NotSupported and leave the folder as it was. With
+// track_options_file_number_in_manifest, a drop first writes an OPTIONS file,
+// so both values are checked.
+TEST_F(DBBasicTest, ReadOnlyDBColumnFamilyDropNotSupported) {
+  for (bool track_options_file : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track_options_file));
+    Options options = CurrentOptions();
+    options.track_options_file_number_in_manifest = track_options_file;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    ASSERT_OK(Put(1, "foo", "v1"));
+    ASSERT_OK(Flush(1));
+    Close();
+
+    std::vector<ColumnFamilyHandle*> read_only_handles;
+    std::unique_ptr<DB> read_only_db;
+    ASSERT_OK(DB::OpenForReadOnly(
+        options, dbname_,
+        {ColumnFamilyDescriptor(kDefaultColumnFamilyName, options),
+         ColumnFamilyDescriptor("pikachu", options)},
+        &read_only_handles, &read_only_db));
+    // The handles must be destroyed before the DB closes, also when an assert
+    // below fails.
+    Defer destroy_handles([&]() {
+      for (ColumnFamilyHandle* handle : read_only_handles) {
+        EXPECT_OK(read_only_db->DestroyColumnFamilyHandle(handle));
+      }
+    });
+    ASSERT_EQ(2, read_only_handles.size());
+
+    // The read-only open can write the info log, so the folder is read after
+    // the open.
+    const auto read_folder = [&](std::vector<std::string>* children,
+                                 std::string* current) {
+      ASSERT_OK(env_->GetChildren(dbname_, children));
+      std::sort(children->begin(), children->end());
+      ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), current));
+    };
+    std::vector<std::string> children_before;
+    std::string current_before;
+    read_folder(&children_before, &current_before);
+
+    Status s = read_only_db->DropColumnFamily(read_only_handles[1]);
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+    s = read_only_db->DropColumnFamilies({read_only_handles[1]});
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+
+    std::vector<std::string> children_after;
+    std::string current_after;
+    read_folder(&children_after, &current_after);
+    ASSERT_EQ(children_before, children_after);
+    ASSERT_EQ(current_before, current_after);
+    std::string value;
+    ASSERT_OK(
+        read_only_db->Get(ReadOptions(), read_only_handles[1], "foo", &value));
+    ASSERT_EQ("v1", value);
+  }
 }
 
 TEST_F(DBBasicTest, ReadOnlyDBFlushWAL) {
@@ -2651,7 +2715,7 @@ INSTANTIATE_TEST_CASE_P(
     DBBasicMultiConfigs, DBBasicMultiConfigs,
     ::testing::ValuesIn(DBBasicMultiConfigs::GenerateOptionConfigs()));
 
-TEST_F(DBBasicTest, DBOpen_Options) {
+TEST_F(DBBasicTest, DBOpenOptions) {
   Options options = CurrentOptions();
   Close();
   Destroy(options);
@@ -3030,7 +3094,7 @@ TEST_P(DBBlockChecksumTest, BlockChecksumTest) {
   Options options = CurrentOptions();
   const int kNumPerFile = 2;
 
-  const auto algs = GetSupportedChecksums();
+  const auto& algs = GetSupportedChecksums();
   const int algs_size = static_cast<int>(algs.size());
 
   // generate one table with each type of checksum
@@ -3125,7 +3189,7 @@ class TestEnv : public EnvWrapper {
 
   Status NewLogger(const std::string& /*fname*/,
                    std::shared_ptr<Logger>* result) override {
-    result->reset(new TestLogger(this));
+    *result = std::make_shared<TestLogger>(this);
     return Status::OK();
   }
 
@@ -3177,7 +3241,7 @@ TEST_F(DBBasicTest, DBClose) {
   ASSERT_EQ(env->GetCloseCount(), 3);
 
   // Provide our own logger and ensure DB::Close() does not close it
-  options.info_log.reset(new TestEnv::TestLogger(env));
+  options.info_log = std::make_shared<TestEnv::TestLogger>(env);
   s = DB::Open(options, dbname, &db);
   ASSERT_OK(s);
   ASSERT_TRUE(db != nullptr);
@@ -3837,9 +3901,10 @@ TEST_P(DBMultiGetTestWithParam, MultiGetDuplicatesEmptyLevel) {
       BlockBasedTableOptions::IndexType::kTwoLevelIndexSearch;
   table_opts.cache_index_and_filter_blocks = true;
   table_opts.block_cache = cache_opts.MakeSharedCache();
-  table_opts.flush_block_policy_factory.reset(new MyFlushBlockPolicyFactory(1));
+  table_opts.flush_block_policy_factory =
+      std::make_shared<MyFlushBlockPolicyFactory>(1);
 
-  options.table_factory.reset(new BlockBasedTableFactory(table_opts));
+  options.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
   Reopen(options);
   int key;
 
@@ -3936,9 +4001,10 @@ TEST_P(DBMultiGetTestWithParam, MultiGetDuplicatesNonEmptyLevel) {
       BlockBasedTableOptions::IndexType::kTwoLevelIndexSearch;
   table_opts.cache_index_and_filter_blocks = true;
   table_opts.block_cache = cache_opts.MakeSharedCache();
-  table_opts.flush_block_policy_factory.reset(new MyFlushBlockPolicyFactory(1));
+  table_opts.flush_block_policy_factory =
+      std::make_shared<MyFlushBlockPolicyFactory>(1);
 
-  options.table_factory.reset(new BlockBasedTableFactory(table_opts));
+  options.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
   Reopen(options);
   int key;
 
@@ -5735,6 +5801,53 @@ TEST_F(DBBasicTest, BestEffortsRecoveryWithVersionBuildingFailure) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+// Recovery replays the MANIFEST onto an empty base Version, so the recovered
+// LSM shape is only checked when the final Version is built. That failure has
+// to fail DB::Open; if it is lost, the column family opens with no files and
+// they become deletion candidates.
+TEST_F(DBBasicTest, OpenFailsWhenRecoveredVersionFailsConsistencyCheck) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "value_a"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "value_b"));
+  ASSERT_OK(Flush());
+  Close();
+
+  // The file-pair hook only fires for a level holding at least two files.
+  // During recovery that is the recovered Version, never the empty replay base,
+  // so it targets the one check that runs after the edits are applied. An
+  // injection on every check would fail replay itself and never reach that
+  // check.
+  bool armed = false;
+  bool injected = false;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack("VersionBuilder::CheckConsistency0",
+                                        [&](void*) { armed = !injected; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn", [&](void* arg) {
+        if (armed) {
+          ASSERT_NE(nullptr, arg);
+          *static_cast<Status*>(arg) = Status::Corruption("Inject corruption");
+          armed = false;
+          injected = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status s = TryReopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  ASSERT_TRUE(injected);
+
+  Reopen(options);
+  ASSERT_EQ("value_a", Get("a"));
+  ASSERT_EQ("value_b", Get("b"));
+}
+
 namespace {
 class TableFileListener : public EventListener {
  public:
@@ -6272,6 +6385,7 @@ TEST_F(DBBasicTest, ConcurrentlyCloseDB) {
   Options options = CurrentOptions();
   DestroyAndReopen(options);
   std::vector<std::thread> workers;
+  workers.reserve(10);
   for (int i = 0; i < 10; i++) {
     workers.emplace_back([&]() {
       auto s = db_->Close();
@@ -6341,7 +6455,7 @@ INSTANTIATE_TEST_CASE_P(DBBasicTestTrackWal, DBBasicTestTrackWal,
 
 class DBBasicTestMultiGet : public DBTestBase {
  public:
-  DBBasicTestMultiGet(std::string test_dir, int num_cfs,
+  DBBasicTestMultiGet(const std::string& test_dir, int num_cfs,
                       bool uncompressed_cache, bool _compression_enabled,
                       bool _fill_cache, uint32_t compression_parallel_threads)
       : DBTestBase(test_dir, /*env_do_fsync=*/false) {
@@ -6384,8 +6498,8 @@ class DBBasicTestMultiGet : public DBTestBase {
     } else {
       table_options.pin_l0_filter_and_index_blocks_in_cache = true;
     }
-    table_options.flush_block_policy_factory.reset(
-        new MyFlushBlockPolicyFactory(10));
+    table_options.flush_block_policy_factory =
+        std::make_shared<MyFlushBlockPolicyFactory>(10);
     options.table_factory.reset(NewBlockBasedTableFactory(table_options));
     if (!compression_enabled_) {
       options.compression = kNoCompression;
@@ -6666,7 +6780,7 @@ TEST_P(DBBasicTestWithParallelIO, MultiGetDirectIO) {
     class FakeDirectIORandomAccessFile;
 
    public:
-    FakeDirectIOEnv(Env* env) : EnvWrapper(env) {}
+    explicit FakeDirectIOEnv(Env* env) : EnvWrapper(env) {}
     static const char* kClassName() { return "FakeDirectIOEnv"; }
     const char* Name() const override { return kClassName(); }
 
@@ -6688,7 +6802,8 @@ TEST_P(DBBasicTestWithParallelIO, MultiGetDirectIO) {
    private:
     class FakeDirectIORandomAccessFile : public RandomAccessFileWrapper {
      public:
-      FakeDirectIORandomAccessFile(std::unique_ptr<RandomAccessFile>&& file)
+      explicit FakeDirectIORandomAccessFile(
+          std::unique_ptr<RandomAccessFile>&& file)
           : RandomAccessFileWrapper(file.get()), file_(std::move(file)) {}
       ~FakeDirectIORandomAccessFile() override {}
 
@@ -6983,9 +7098,9 @@ class DeadlineFS : public FileSystemWrapper {
 
  private:
   // The number of IOs to trigger the delay after
-  int delay_trigger_;
+  int delay_trigger_ = 0;
   // Current IO count
-  int io_count_;
+  int io_count_ = 0;
   // ReadOptions deadline for the Get/MultiGet/Iterator
   std::chrono::microseconds deadline_;
   // ReadOptions io_timeout for the Get/MultiGet/Iterator
@@ -7300,7 +7415,8 @@ TEST_F(DBBasicTest, VerifyFileChecksums) {
   // error.
   class MisnamedFileChecksumGenerator : public FileChecksumGenCrc32c {
    public:
-    MisnamedFileChecksumGenerator(const FileChecksumGenContext& context)
+    explicit MisnamedFileChecksumGenerator(
+        const FileChecksumGenContext& context)
         : FileChecksumGenCrc32c(context) {}
 
     const char* Name() const override { return "sha1"; }
@@ -7315,7 +7431,8 @@ TEST_F(DBBasicTest, VerifyFileChecksums) {
     }
   };
 
-  options.file_checksum_gen_factory.reset(new MisnamedFileChecksumGenFactory());
+  options.file_checksum_gen_factory =
+      std::make_shared<MisnamedFileChecksumGenFactory>();
   Reopen(options);
   ASSERT_TRUE(db_->VerifyFileChecksums(ReadOptions()).IsInvalidArgument());
 }

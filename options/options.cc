@@ -11,6 +11,7 @@
 
 #include <cinttypes>
 #include <limits>
+#include <memory>
 
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
@@ -121,6 +122,8 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
           options.memtable_avg_op_scan_flush_trigger),
       min_tombstones_for_range_conversion(
           options.min_tombstones_for_range_conversion),
+      range_tombstone_conversion_cache_invalidation_threshold(
+          options.range_tombstone_conversion_cache_invalidation_threshold),
       memtable_batch_lookup_optimization(
           options.memtable_batch_lookup_optimization) {
   assert(memtable_factory.get() != nullptr);
@@ -306,6 +309,11 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log,
                    "     Options.min_tombstones_for_range_conversion: %" PRIu32,
                    min_tombstones_for_range_conversion);
+  ROCKS_LOG_HEADER(
+      log,
+      "      Options.range_tombstone_conversion_cache_invalidation_threshold: "
+      "%" PRIu32,
+      range_tombstone_conversion_cache_invalidation_threshold);
   ROCKS_LOG_HEADER(log,
                    "                   Options.max_compaction_bytes: %" PRIu64,
                    max_compaction_bytes);
@@ -644,7 +652,7 @@ ColumnFamilyOptions* ColumnFamilyOptions::OptimizeForSmallDb(
   // Two level iterator to avoid LRU cache imbalance
   table_options.index_type =
       BlockBasedTableOptions::IndexType::kTwoLevelIndexSearch;
-  table_factory.reset(new BlockBasedTableFactory(table_options));
+  table_factory = std::make_shared<BlockBasedTableFactory>(table_options);
 
   return this;
 }
@@ -658,7 +666,7 @@ ColumnFamilyOptions* ColumnFamilyOptions::OptimizeForPointLookup(
   block_based_options.filter_policy.reset(NewBloomFilterPolicy(10));
   block_based_options.block_cache =
       NewLRUCache(static_cast<size_t>(block_cache_size_mb * 1024 * 1024));
-  table_factory.reset(new BlockBasedTableFactory(block_based_options));
+  table_factory = std::make_shared<BlockBasedTableFactory>(block_based_options);
   memtable_prefix_bloom_size_ratio = 0.02;
   memtable_whole_key_filtering = true;
   return this;

@@ -12,11 +12,15 @@
 
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
+#include "db/log_reader.h"
+#include "file/sequence_file_reader.h"
 #include "options/options_helper.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
 #include "util/defer.h"
 #include "util/udt_util.h"
 #include "utilities/fault_injection_env.h"
@@ -78,6 +82,86 @@ class DBWALTestBase : public DBTestBase {
     ASSERT_OK(file->Close());
   }
 
+  // Keeps the posix env from truncating WAL files to their written size on
+  // close, so that recycled WALs keep records of their previous incarnation
+  // past their current data, approximating a crash.
+  void DisableWalTruncationOnClose() {
+    SyncPoint::GetInstance()->SetCallBack(
+        "PosixWritableFile::Close",
+        [](void* arg) { *(static_cast<size_t*>(arg)) = 0; });
+    SyncPoint::GetInstance()->EnableProcessing();
+  }
+
+  // Expects the three WAL files left by PopulateWalsToRecycle(), each larger
+  // than what tests later write to it after reusing it.
+  void VerifyWalFilesToRecycle() {
+    std::vector<FileAttributes> files;
+    int wal_count = 0;
+    ASSERT_OK(env_->GetChildrenFileAttributes(dbname_, &files));
+    for (const auto& f : files) {
+      if (EndsWith(f.name, ".log")) {
+        EXPECT_GT(f.size_bytes, 500);
+        ++wal_count;
+      }
+    }
+    EXPECT_EQ(wal_count, 3);
+  }
+
+  // REQUIRES: recycle_log_file_num >= 3 and background work not paused.
+  // Populates WALs such that the current WAL and the next two WALs reuse files
+  // holding records of a previous WAL.
+  void PopulateWalsToRecycle() {
+    DBImpl* db_impl = static_cast_with_check<DBImpl>(db_->GetRootDB());
+    ASSERT_OK(db_->PauseBackgroundWork());
+    ASSERT_OK(Put("ignore1", Random::GetTLSInstance()->RandomString(500)));
+    ASSERT_OK(db_impl->TEST_SwitchMemtable());
+    ASSERT_OK(Put("ignore2", Random::GetTLSInstance()->RandomString(500)));
+    ASSERT_OK(db_impl->TEST_SwitchMemtable());
+    ASSERT_OK(db_->ContinueBackgroundWork());
+    ASSERT_OK(Flush());
+    // A WAL can be recycled only after the flush closes its writer
+    ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
+    ASSERT_OK(Put("ignore3", Random::GetTLSInstance()->RandomString(500)));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
+    VerifyWalFilesToRecycle();
+  }
+
+  // Overwrites the log number in the header of the `record_index`-th (0-based)
+  // record of WAL `wal_number`, written with recycle_log_file_num > 0, so that
+  // recovery reads the record as one left over from a previous incarnation of
+  // the file.
+  void CorruptRecycledWalRecord(uint64_t wal_number, int record_index) {
+    const std::string fname = LogFileName(dbname_, wal_number);
+    const std::shared_ptr<FileSystem> fs = env_->GetFileSystem();
+    uint64_t record_offset = 0;
+    {
+      std::unique_ptr<FSSequentialFile> file;
+      ASSERT_OK(fs->NewSequentialFile(fname, FileOptions(), &file, nullptr));
+      log::Reader reader(
+          /*info_log=*/nullptr,
+          std::make_unique<SequentialFileReader>(std::move(file), fname),
+          /*reporter=*/nullptr, /*checksum=*/true, wal_number);
+      std::string scratch;
+      Slice record;
+      for (int i = 0; i <= record_index; ++i) {
+        ASSERT_TRUE(reader.ReadRecord(&record, &scratch,
+                                      WALRecoveryMode::kPointInTimeRecovery,
+                                      /*record_checksum=*/nullptr));
+      }
+      record_offset = reader.LastRecordOffset();
+    }
+    std::unique_ptr<FSRandomRWFile> file;
+    ASSERT_OK(fs->NewRandomRWFile(fname, FileOptions(), &file, nullptr));
+    char wrong_log_number[sizeof(uint32_t)];
+    EncodeFixed32(wrong_log_number, std::numeric_limits<uint32_t>::max());
+    // The log number follows the checksum, length, and type in the header
+    ASSERT_OK(file->Write(record_offset + 7,
+                          Slice(wrong_log_number, sizeof(wrong_log_number)),
+                          IOOptions(), nullptr));
+    ASSERT_OK(file->Close(IOOptions(), nullptr));
+  }
+
 #if defined(ROCKSDB_PLATFORM_POSIX)
  public:
 #if defined(ROCKSDB_FALLOCATE_PRESENT)
@@ -104,8 +188,8 @@ class DBWALTestBase : public DBTestBase {
   }
 #endif  // ROCKSDB_FALLOCATE_PRESENT
 
-  uint64_t GetAllocatedFileSize(std::string file_name) {
-    struct stat sbuf;
+  uint64_t GetAllocatedFileSize(const std::string& file_name) {
+    struct stat sbuf{};
     int err = stat(file_name.c_str(), &sbuf);
     assert(err == 0);
     return sbuf.st_blocks * 512;
@@ -115,7 +199,7 @@ class DBWALTestBase : public DBTestBase {
   bool ShouldSkipAllocationCheck(const std::string& file_name) {
     (void)file_name;
 #if defined(OS_LINUX)
-    struct statfs fs_stat;
+    struct statfs fs_stat{};
     if (statfs(file_name.c_str(), &fs_stat) == 0) {
       if (fs_stat.f_type ==
           static_cast<decltype(fs_stat.f_type)>(BTRFS_SUPER_MAGIC)) {
@@ -1028,6 +1112,7 @@ TEST_P(DBRecoveryTestBlobError, RecoverWithBlobError) {
 
 TEST_F(DBWALTest, IgnoreRecoveredLog) {
   std::string backup_logs = dbname_ + "/backup_logs";
+  const std::string backup_logs_prefix = backup_logs + "/";
 
   do {
     // delete old files in backup_logs directory
@@ -1035,7 +1120,7 @@ TEST_F(DBWALTest, IgnoreRecoveredLog) {
     std::vector<std::string> old_files;
     ASSERT_OK(env_->GetChildren(backup_logs, &old_files));
     for (auto& file : old_files) {
-      ASSERT_OK(env_->DeleteFile(backup_logs + "/" + file));
+      ASSERT_OK(env_->DeleteFile(backup_logs_prefix + file));
     }
     Options options = CurrentOptions();
     options.create_if_missing = true;
@@ -1055,8 +1140,9 @@ TEST_F(DBWALTest, IgnoreRecoveredLog) {
     // copy the logs to backup
     std::vector<std::string> logs;
     ASSERT_OK(env_->GetChildren(options.wal_dir, &logs));
+    const std::string wal_dir_prefix = options.wal_dir + "/";
     for (auto& log : logs) {
-      CopyFile(options.wal_dir + "/" + log, backup_logs + "/" + log);
+      CopyFile(wal_dir_prefix + log, backup_logs_prefix + log);
     }
 
     // recover the DB
@@ -1067,7 +1153,7 @@ TEST_F(DBWALTest, IgnoreRecoveredLog) {
 
     // copy the logs from backup back to wal dir
     for (auto& log : logs) {
-      CopyFile(backup_logs + "/" + log, options.wal_dir + "/" + log);
+      CopyFile(backup_logs_prefix + log, wal_dir_prefix + log);
     }
     // this should ignore the log files, recovery should not happen again
     // if the recovery happens, the same merge operator would be called twice,
@@ -1083,7 +1169,7 @@ TEST_F(DBWALTest, IgnoreRecoveredLog) {
     // copy the logs from backup back to wal dir
     ASSERT_OK(env_->CreateDirIfMissing(options.wal_dir));
     for (auto& log : logs) {
-      CopyFile(backup_logs + "/" + log, options.wal_dir + "/" + log);
+      CopyFile(backup_logs_prefix + log, wal_dir_prefix + log);
     }
     // assert that we successfully recovered only from logs, even though we
     // destroyed the DB
@@ -1096,9 +1182,9 @@ TEST_F(DBWALTest, IgnoreRecoveredLog) {
     // copy the logs from backup back to wal dir
     ASSERT_OK(env_->CreateDirIfMissing(options.wal_dir));
     for (auto& log : logs) {
-      CopyFile(backup_logs + "/" + log, options.wal_dir + "/" + log);
+      CopyFile(backup_logs_prefix + log, wal_dir_prefix + log);
       // we won't be needing this file no more
-      ASSERT_OK(env_->DeleteFile(backup_logs + "/" + log));
+      ASSERT_OK(env_->DeleteFile(backup_logs_prefix + log));
     }
     Status s = TryReopen(options);
     ASSERT_NOK(s);
@@ -1631,7 +1717,7 @@ TEST_F(DBWALTest, SyncMultipleLogs) {
   ASSERT_OK(dbfull()->SyncWAL());
 }
 
-TEST_F(DBWALTest, DISABLED_RecycleMultipleWalsCrash) {
+TEST_F(DBWALTest, RecycleMultipleWalsCrash) {
   Options options = CurrentOptions();
   options.max_write_buffer_number = 5;
   options.track_and_verify_wals_in_manifest = true;
@@ -1639,12 +1725,7 @@ TEST_F(DBWALTest, DISABLED_RecycleMultipleWalsCrash) {
   options.recycle_log_file_num = 3;
   options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
 
-  // Disable truncating recycled WALs to new size in posix env
-  // (approximating a crash)
-  SyncPoint::GetInstance()->SetCallBack(
-      "PosixWritableFile::Close",
-      [](void* arg) { *(static_cast<size_t*>(arg)) = 0; });
-  SyncPoint::GetInstance()->EnableProcessing();
+  DisableWalTruncationOnClose();
 
   // Re-open with desired options
   DestroyAndReopen(options);
@@ -1677,27 +1758,7 @@ TEST_F(DBWALTest, DISABLED_RecycleMultipleWalsCrash) {
 
   // Populate some WALs to be recycled such that there will be extra data
   // from an old incarnation of the WAL on recovery
-  ASSERT_OK(db_->PauseBackgroundWork());
-  ASSERT_OK(Put("ignore1", Random::GetTLSInstance()->RandomString(500)));
-  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
-  ASSERT_OK(Put("ignore2", Random::GetTLSInstance()->RandomString(500)));
-  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
-  ASSERT_OK(db_->ContinueBackgroundWork());
-  ASSERT_OK(Flush());
-  ASSERT_OK(Put("ignore3", Random::GetTLSInstance()->RandomString(500)));
-  ASSERT_OK(Flush());
-
-  // Verify expected log files (still there for recycling)
-  std::vector<FileAttributes> files;
-  int log_count = 0;
-  ASSERT_OK(options.env->GetChildrenFileAttributes(dbname_, &files));
-  for (const auto& f : files) {
-    if (EndsWith(f.name, ".log")) {
-      EXPECT_GT(f.size_bytes, 500);
-      ++log_count;
-    }
-  }
-  EXPECT_EQ(log_count, 3);
+  PopulateWalsToRecycle();
 
   // (Re-used recipe) Generate two inactive WALs and one active WAL, with a
   // gap in sequence numbers to interfere with recovery
@@ -1728,34 +1789,205 @@ TEST_F(DBWALTest, DISABLED_RecycleMultipleWalsCrash) {
   Close();
 
   // Verify recycled log files haven't been truncated
-  files.clear();
-  log_count = 0;
-  ASSERT_OK(options.env->GetChildrenFileAttributes(dbname_, &files));
-  for (const auto& f : files) {
-    if (EndsWith(f.name, ".log")) {
-      EXPECT_GT(f.size_bytes, 500);
-      ++log_count;
-    }
-  }
-  EXPECT_EQ(log_count, 3);
+  VerifyWalFilesToRecycle();
 
   // Verify no data loss after reopen.
   Reopen(options);
   EXPECT_EQ("val1", Get("key1"));
-  EXPECT_EQ("val2", Get("key2"));  // Passes because of adjacent seqnos
+  EXPECT_EQ("val2", Get("key2"));
   EXPECT_EQ("ex1", Get("external1"));
-  EXPECT_EQ("val3", Get("key3"));  // <- ONLY FAILURE! (Not a point in time)
+  // Needs the WAL with key3 to start with a record that bridges the sequence
+  // number consumed by ingesting external1
+  EXPECT_EQ("val3", Get("key3"));
   EXPECT_EQ("ex2", Get("external2"));
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+TEST_F(DBWALTest, RecycleWalsWithUnloggedWrites) {
+  // Covers each WAL write path
+  struct WriteMode {
+    int option_config;
+    bool unordered_write;
+  };
+  for (const WriteMode& mode :
+       {WriteMode{kDefault, false}, WriteMode{kConcurrentWALWrites, false},
+        WriteMode{kPipelinedWrite, false}, WriteMode{kDefault, true}}) {
+    SCOPED_TRACE("option_config=" + std::to_string(mode.option_config) +
+                 " unordered_write=" + std::to_string(mode.unordered_write));
+    Options options = GetOptions(mode.option_config);
+    options.unordered_write = mode.unordered_write;
+    options.max_write_buffer_number = 5;
+    options.recycle_log_file_num = 3;
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    // Leave unlogged writes unflushed on close and the WALs in place on reopen
+    options.avoid_flush_during_shutdown = true;
+    options.avoid_flush_during_recovery = true;
+    DisableWalTruncationOnClose();
+    DestroyAndReopen(options);
+    PopulateWalsToRecycle();
+
+    std::atomic<int> gap_fillers{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::MaybeAddWalSeqnoGapFiller:Add",
+        [&](void* /*arg*/) { gap_fillers.fetch_add(1); });
+    WriteOptions unlogged;
+    unlogged.disableWAL = true;
+    ASSERT_OK(db_->PauseBackgroundWork());
+    // An unlogged write after the last record of a WAL
+    ASSERT_OK(Put("k1", "v1"));
+    ASSERT_OK(Put("u1", "v", unlogged));
+    ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    // An unlogged write between records of a WAL
+    ASSERT_OK(Put("k2", "v2"));
+    ASSERT_OK(Put("u2", "v", unlogged));
+    ASSERT_OK(Put("k3", "v3"));
+    ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    // An unlogged write before the first record of a WAL
+    ASSERT_OK(Put("u3", "v", unlogged));
+    ASSERT_OK(Put("k4", "v4"));
+    ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+    // Before k2 and k4
+    EXPECT_EQ(gap_fillers.load(), 2);
+    Close();
+
+    // Recovery finds records of previous incarnations at the end of the
+    // recycled WALs, so DB open starts the new WAL with a record at the next
+    // expected sequence number, ahead of later unlogged writes.
+    Reopen(options);
+    ASSERT_OK(Put("u4", "v", unlogged));
+    ASSERT_OK(Put("k5", "v5"));
+    ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+    EXPECT_EQ(gap_fillers.load(), 2);
+    Close();
+
+    Reopen(options);
+    for (int i = 1; i <= 5; ++i) {
+      ASSERT_EQ("v" + std::to_string(i), Get("k" + std::to_string(i)));
+    }
+    for (int i = 1; i <= 4; ++i) {
+      ASSERT_EQ("NOT_FOUND", Get("u" + std::to_string(i)));
+    }
+    Close();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+}
+
+TEST_F(DBWALTest, RecycleWalsWithUnloggedWritesDetectCorruption) {
+  if (mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mem or non-encrypted environment");
+    return;
+  }
+  Options options = CurrentOptions();
+  options.max_write_buffer_number = 5;
+  options.recycle_log_file_num = 3;
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  options.avoid_flush_during_shutdown = true;
+  DisableWalTruncationOnClose();
+  DestroyAndReopen(options);
+  PopulateWalsToRecycle();
+
+  WriteOptions unlogged;
+  unlogged.disableWAL = true;
+  ASSERT_OK(db_->PauseBackgroundWork());
+  std::unique_ptr<LogFile> wal;
+  ASSERT_OK(dbfull()->GetCurrentWalFile(&wal));
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Put("k2", "v2"));
+  ASSERT_OK(Put("u1", "v", unlogged));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(Put("k3", "v3"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  Close();
+
+  CorruptRecycledWalRecord(wal->LogNumber(), /*record_index=*/1);
+  Reopen(options);
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("NOT_FOUND", Get("k2"));
+  // Recovering k3 would leave a hole where k2 was lost
+  ASSERT_EQ("NOT_FOUND", Get("k3"));
+
+  Close();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(DBWALTest, RecycleWalsWithUnloggedWriteAfterLoggedCommit) {
+  // A WriteCommitted commit is logged as a commit marker, and recovery inserts
+  // the prepared batch at that marker. The gap filler before the next WAL must
+  // land exactly where that replay ends.
+  for (bool two_write_queues : {false, true}) {
+    for (bool commit_bypass_memtable : {false, true}) {
+      SCOPED_TRACE(
+          "two_write_queues=" + std::to_string(two_write_queues) +
+          " commit_bypass_memtable=" + std::to_string(commit_bypass_memtable));
+      Options options = CurrentOptions();
+      options.allow_2pc = true;
+      options.two_write_queues = two_write_queues;
+      options.max_write_buffer_number = 5;
+      options.recycle_log_file_num = 3;
+      options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+      options.avoid_flush_during_shutdown = true;
+      options.avoid_flush_during_recovery = true;
+      TransactionDB* txn_db = nullptr;
+      auto open_txn_db = [&]() {
+        ASSERT_OK(TransactionDB::Open(options, TransactionDBOptions(), dbname_,
+                                      &txn_db));
+        db_.reset(txn_db);
+      };
+      DisableWalTruncationOnClose();
+      Destroy(options);
+      open_txn_db();
+      PopulateWalsToRecycle();
+
+      std::atomic<int> gap_fillers{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::MaybeAddWalSeqnoGapFiller:Add",
+          [&](void* /*arg*/) { gap_fillers.fetch_add(1); });
+      WriteOptions unlogged;
+      unlogged.disableWAL = true;
+      ASSERT_OK(db_->PauseBackgroundWork());
+      ASSERT_OK(Put("k1", "v1"));
+      TransactionOptions txn_options;
+      txn_options.commit_bypass_memtable = commit_bypass_memtable;
+      std::unique_ptr<Transaction> txn(
+          txn_db->BeginTransaction(WriteOptions(), txn_options));
+      ASSERT_OK(txn->SetName("xid"));
+      ASSERT_OK(txn->Put("t1", "v"));
+      ASSERT_OK(txn->Put("t2", "v"));
+      ASSERT_OK(txn->Prepare());
+      // The last record of this WAL
+      ASSERT_OK(txn->Commit());
+      txn.reset();
+      ASSERT_OK(Put("u1", "v", unlogged));
+      ASSERT_OK(static_cast_with_check<DBImpl>(txn_db->GetRootDB())
+                    ->TEST_SwitchMemtable());
+      ASSERT_OK(Put("k2", "v2"));
+      ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+      // Before k2
+      EXPECT_EQ(gap_fillers.load(), 1);
+      Close();
+
+      open_txn_db();
+      ASSERT_EQ("v1", Get("k1"));
+      ASSERT_EQ("v", Get("t1"));
+      ASSERT_EQ("v", Get("t2"));
+      ASSERT_EQ("NOT_FOUND", Get("u1"));
+      ASSERT_EQ("v2", Get("k2"));
+      Close();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  }
+}
+
 TEST_F(DBWALTest, SyncWalPartialFailure) {
   class MyTestFileSystem : public FileSystemWrapper {
    public:
-    explicit MyTestFileSystem(std::shared_ptr<FileSystem> base)
-        : FileSystemWrapper(std::move(base)) {}
+    explicit MyTestFileSystem(const std::shared_ptr<FileSystem>& base)
+        : FileSystemWrapper(base) {}
 
     static const char* kClassName() { return "MyTestFileSystem"; }
     const char* Name() const override { return kClassName(); }
@@ -3758,6 +3990,211 @@ TEST_F(DBWALTest, WALWriteErrorNoRecovery) {
   ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
   fault_fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
   Destroy(options);
+}
+
+// Background: a write group is a set of writes that one leader writes to the
+// WAL and the memtables together. A group with WriteOptions::sync=true syncs
+// the WAL files. With track_and_verify_wals_in_manifest=true, it then records
+// the synced size of each inactive WAL in the MANIFEST through a WAL edit (a
+// VersionEdit that records the synced size of an inactive WAL). If that
+// MANIFEST commit fails, the group returns an error and skips the memtable
+// insert, but its record stays in the WAL. The write path then sets a
+// background error, so writes stop until recovery retires that WAL.
+//
+// The test makes the WAL edit share one MANIFEST group commit with a
+// CompactFiles() edit. It injects a retryable IOError as the FindTable()
+// result in LoadTableHandlers(). The injection stands for a read error on a
+// table cache miss, which in production needs a finite max_open_files and an
+// evicted output file. With paranoid_checks=true, the error fails the whole
+// group commit before the MANIFEST write, so io_status() stays OK. The error
+// is retryable, so CompactFiles() sets no background error, and the write
+// path sets a hard error that automatic recovery clears.
+//
+// The test then checks that the failed write is gone after the recovery, that
+// the next write gets sequence numbers above the ones that the failed group
+// wrote to the WAL, and that the DB reopens without the failed write.
+TEST_F(DBWALTest, FailedSyncWalManifestCommitMustNotReuseSeqno) {
+  Options options = CurrentOptions();
+  options.track_and_verify_wals_in_manifest = true;
+  options.paranoid_checks = true;
+  options.disable_auto_compactions = true;
+  options.max_background_jobs = 4;
+  options.avoid_flush_during_shutdown = true;
+  // With an infinite table cache, LoadTableHandlers() calls FindTable() for
+  // every new file, so the injection point runs.
+  options.max_open_files = -1;
+  // Room for one flushing memtable plus one switched memtable without a
+  // write stall.
+  options.max_write_buffer_number = 4;
+  options.bgerror_resume_retry_interval = 1000;
+  DestroyAndReopen(options);
+
+  // Two L0 files for CompactFiles().
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("k2", "v2"));
+  ASSERT_OK(Flush());
+  std::vector<std::string> l0_files;
+  {
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    for (const auto& f : cf_meta.levels[0].files) {
+      l0_files.push_back(f.name);
+    }
+  }
+  ASSERT_EQ(l0_files.size(), 2U);
+
+  // Data for the flush that holds the head of the MANIFEST writer queue.
+  ASSERT_OK(Put("p", "vp"));
+
+  port::Mutex mu;
+  port::CondVar cv(&mu);
+  int write_manifest_start_hits = 0;
+  bool flush_paused = false;
+  bool release_flush = false;
+  // MANIFEST writers that queued behind the paused flush.
+  int queued_after_pause = 0;
+  std::atomic<bool> fail_next_find_table{false};
+  std::atomic<int> injected_failures{0};
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void* /*arg*/) {
+        MutexLock l(&mu);
+        ++write_manifest_start_hits;
+        if (write_manifest_start_hits == 1) {
+          // The flush is the leader. It waits here without the DB mutex and
+          // stays at the front of the MANIFEST writer queue.
+          flush_paused = true;
+          cv.SignalAll();
+          while (!release_flush) {
+            cv.Wait();
+          }
+        } else if (write_manifest_start_hits == 2) {
+          // The leader of the group commit with the CompactFiles() edit and
+          // the WAL edit.
+          fail_next_find_table.store(true);
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        MutexLock l(&mu);
+        if (flush_paused) {
+          ++queued_after_pause;
+          cv.SignalAll();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::Rep::LoadTableHandlers::AfterFindTable", [&](void* arg) {
+        if (fail_next_find_table.exchange(false)) {
+          IOStatus io_s = IOStatus::IOError("injected LoadTableHandlers error");
+          io_s.SetRetryable(true);
+          *static_cast<Status*>(arg) = io_s;
+          injected_failures.fetch_add(1);
+        }
+      });
+  // Hold the automatic recovery that the failed write starts until the test
+  // has checked the background error, then wait until the recovery succeeds.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"FailedSyncWalManifestCommitMustNotReuseSeqno:ReleaseRecovery",
+        "RecoverFromRetryableBGIOError:BeforeStart"},
+       {"RecoverFromRetryableBGIOError:RecoverSuccess",
+        "FailedSyncWalManifestCommitMustNotReuseSeqno:RecoveryDone"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // A flush whose MANIFEST commit waits at the head of the queue.
+  Status flush_s;
+  port::Thread flush_thread([&]() { flush_s = db_->Flush(FlushOptions()); });
+  {
+    MutexLock l(&mu);
+    while (!flush_paused) {
+      cv.Wait();
+    }
+  }
+
+  // Make a WAL that is inactive and not synced. The next sync write records
+  // its synced size in the MANIFEST.
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+
+  const SequenceNumber seq_before_failed_write = db_->GetLatestSequenceNumber();
+
+  // A CompactFiles() whose install queues behind the paused flush.
+  Status compact_s;
+  port::Thread compact_thread([&]() {
+    compact_s = db_->CompactFiles(CompactionOptions(), l0_files,
+                                  /*output_level=*/1);
+  });
+  // A sync write with 2 operations. Its WAL edit queues behind the paused
+  // flush.
+  Status failed_write_s;
+  port::Thread write_thread([&]() {
+    WriteBatch batch;
+    EXPECT_OK(batch.Put("b1", "vb1"));
+    EXPECT_OK(batch.Put("b2", "vb2"));
+    WriteOptions wo;
+    wo.sync = true;
+    failed_write_s = db_->Write(wo, &batch);
+  });
+  // Wait until both writers queue behind the paused flush.
+  {
+    MutexLock l(&mu);
+    while (queued_after_pause < 2) {
+      cv.Wait();
+    }
+    release_flush = true;
+    cv.SignalAll();
+  }
+  compact_thread.join();
+  write_thread.join();
+  flush_thread.join();
+
+  const SequenceNumber seq_after_failed_write = db_->GetLatestSequenceNumber();
+  const Status bg_error_after_failed_write = dbfull()->TEST_GetBGError();
+
+  // The flush commits before the failed group commit. Flush() can still
+  // return the background error that the failed write sets while Flush()
+  // waits.
+  ASSERT_TRUE(flush_s.ok() || flush_s.code() == Status::Code::kIOError)
+      << flush_s.ToString();
+  ASSERT_EQ(injected_failures.load(), 1);
+  // The group commit with the WAL edit failed. The write path sets a hard
+  // error, because the failed record is in the WAL.
+  ASSERT_EQ(compact_s.code(), Status::Code::kIOError) << compact_s.ToString();
+  ASSERT_EQ(failed_write_s.code(), Status::Code::kIOError)
+      << failed_write_s.ToString();
+  ASSERT_EQ(bg_error_after_failed_write.severity(),
+            Status::Severity::kHardError)
+      << bg_error_after_failed_write.ToString();
+  // The failed write used up its 2 sequence numbers.
+  ASSERT_EQ(seq_after_failed_write, seq_before_failed_write + 2);
+
+  // Let the automatic recovery run, and wait until it succeeds. It flushes the
+  // memtables and switches to a new WAL.
+  TEST_SYNC_POINT(
+      "FailedSyncWalManifestCommitMustNotReuseSeqno:ReleaseRecovery");
+  TEST_SYNC_POINT("FailedSyncWalManifestCommitMustNotReuseSeqno:RecoveryDone");
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->LoadDependency({});
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_EQ(Get("b1"), "NOT_FOUND");
+  ASSERT_EQ(Get("b2"), "NOT_FOUND");
+
+  // One more sync write with 1 operation gets the next sequence number.
+  WriteOptions sync_wo;
+  sync_wo.sync = true;
+  ASSERT_OK(db_->Put(sync_wo, "d", "vd"));
+  ASSERT_EQ(db_->GetLatestSequenceNumber(), seq_before_failed_write + 3);
+
+  // The recovery made the WAL with the failed record obsolete, so the reopen
+  // does not bring the failed write back.
+  Close();
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ(Get("p"), "vp");
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(Get("b1"), "NOT_FOUND");
+  ASSERT_EQ(Get("b2"), "NOT_FOUND");
+  ASSERT_EQ(Get("d"), "vd");
 }
 }  // namespace ROCKSDB_NAMESPACE
 

@@ -9,6 +9,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -302,6 +304,57 @@ class RetryCloseTableFactory : public TableFactory {
   BlockBasedTableFactory base_factory_;
 };
 
+class UnregisteredFilterPolicy : public FilterPolicy {
+ public:
+  UnregisteredFilterPolicy() : base_policy_(NewBloomFilterPolicy(10)) {}
+
+  const char* Name() const override { return "UnregisteredFilterPolicy"; }
+  const char* CompatibilityName() const override {
+    return base_policy_->CompatibilityName();
+  }
+  FilterBitsBuilder* GetBuilderWithContext(
+      const FilterBuildingContext& context) const override {
+    return base_policy_->GetBuilderWithContext(context);
+  }
+  FilterBitsReader* GetFilterBitsReader(const Slice& contents) const override {
+    return base_policy_->GetFilterBitsReader(contents);
+  }
+
+ private:
+  std::unique_ptr<const FilterPolicy> base_policy_;
+};
+
+class UnregisteredPrefixTransform : public SliceTransform {
+ public:
+  const char* Name() const override { return "UnregisteredPrefixTransform"; }
+  Slice Transform(const Slice& key) const override {
+    return Slice(key.data(), std::min<size_t>(key.size(), 4));
+  }
+  bool InDomain(const Slice& /*key*/) const override { return true; }
+};
+
+// Counts messages at WARN level or above that contain `needle`.
+class WarningCountingLogger : public Logger {
+ public:
+  explicit WarningCountingLogger(std::string needle)
+      : Logger(InfoLogLevel::WARN_LEVEL), needle_(std::move(needle)) {}
+
+  using Logger::Logv;
+  void Logv(const char* format, va_list ap) override {
+    char message[1024];
+    vsnprintf(message, sizeof(message), format, ap);
+    if (strstr(message, needle_.c_str()) != nullptr) {
+      count_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  int count() const { return count_.load(std::memory_order_relaxed); }
+
+ private:
+  const std::string needle_;
+  std::atomic<int> count_{0};
+};
+
 }  // namespace
 
 class MyTestCompactionService : public CompactionService {
@@ -436,7 +489,9 @@ class MyTestCompactionService : public CompactionService {
     options_override.compaction_filter_factory =
         options_.compaction_filter_factory;
     options_override.prefix_extractor = options_.prefix_extractor;
-    options_override.table_factory = options_.table_factory;
+    if (!table_factory_from_options_file_) {
+      options_override.table_factory = options_.table_factory;
+    }
     options_override.sst_partitioner_factory = options_.sst_partitioner_factory;
     options_override.statistics = statistics_;
     options_override.info_log = options_.info_log;
@@ -509,10 +564,16 @@ class MyTestCompactionService : public CompactionService {
     return_incomplete_as_failure_ = value;
   }
 
+  void SetTableFactoryFromOptionsFile(bool value) {
+    table_factory_from_options_file_ = value;
+  }
+
   void SetWorkerOptionOverride(const std::string& name,
                                const std::string& value) {
     worker_options_override_[name] = value;
   }
+
+  void ClearPrefixExtractorOverride() { options_.prefix_extractor = nullptr; }
 
   void GetResult(CompactionServiceResult* deserialized) {
     CompactionServiceResult::Read(result_, deserialized).PermitUncheckedError();
@@ -593,6 +654,7 @@ class MyTestCompactionService : public CompactionService {
   std::string override_wait_result_;
   std::function<void(std::string*)> wait_result_mutator_;
   bool return_incomplete_as_failure_ = false;
+  bool table_factory_from_options_file_ = false;
   std::unordered_map<std::string, std::string> worker_options_override_;
   std::vector<std::shared_ptr<EventListener>> listeners_;
   std::vector<std::shared_ptr<TablePropertiesCollectorFactory>>
@@ -638,6 +700,33 @@ class CompactionServiceTest : public DBTestBase {
   MyTestCompactionService* GetCompactionService() {
     CompactionService* cs = compaction_service_.get();
     return static_cast_with_check<MyTestCompactionService>(cs);
+  }
+
+  // Writes two overlapping files to column family cf, compacts them remotely,
+  // and returns the average data block size of the column family's files.
+  uint64_t CompactAndGetAverageDataBlockSize(int cf) {
+    Random rnd(301);
+    for (int file = 0; file < 2; file++) {
+      for (int i = 0; i < 1000; i++) {
+        EXPECT_OK(Put(cf, Key(i), rnd.RandomString(100)));
+      }
+      EXPECT_OK(Flush(cf));
+    }
+    const int compactions_before = GetCompactionService()->GetCompactionNum();
+    EXPECT_OK(db_->CompactRange(CompactRangeOptions(), handles_[cf], nullptr,
+                                nullptr));
+    EXPECT_GT(GetCompactionService()->GetCompactionNum(), compactions_before);
+
+    TablePropertiesCollection props;
+    EXPECT_OK(db_->GetPropertiesOfAllTables(handles_[cf], &props));
+    uint64_t data_size = 0;
+    uint64_t num_data_blocks = 0;
+    for (const auto& file_and_props : props) {
+      data_size += file_and_props.second->data_size;
+      num_data_blocks += file_and_props.second->num_data_blocks;
+    }
+    EXPECT_GT(num_data_blocks, 0);
+    return num_data_blocks == 0 ? 0 : data_size / num_data_blocks;
   }
 
   void GenerateTestData(bool move_files_manually = false) {
@@ -1175,6 +1264,7 @@ TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteWireVersions) {
   CompactionServiceResult decoded;
   decoded.merge_before_filter_version = 1;
   decoded.merge_order_mismatch = true;
+  decoded.per_key_placement_mismatch = true;
   std::string legacy(sizeof(uint32_t), '\0');
   EncodeFixed32(&legacy[0], 1);
   legacy += "output_level=0;";
@@ -1182,6 +1272,7 @@ TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteWireVersions) {
   ASSERT_OK(decoded.status);
   ASSERT_EQ(0, decoded.merge_before_filter_version);
   ASSERT_FALSE(decoded.merge_order_mismatch);
+  ASSERT_FALSE(decoded.per_key_placement_mismatch);
 }
 
 TEST_F(CompactionServiceTest, MergeBeforeFilterLocalSubcompactions) {
@@ -1280,6 +1371,182 @@ TEST_F(CompactionServiceTest, MergeBeforeFilterLocalSubcompactions) {
   }
 }
 
+TEST_F(CompactionServiceTest, PendingRemoteCompactionDoesNotPinObsoleteSsts) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.max_background_jobs = 8;
+  ReopenWithCompactionService(&options);
+
+  // Hold the first remote compaction inside Wait(), as a stuck remote worker
+  // would. Its pending_outputs_ entry stays registered until it is released.
+  std::promise<void> stuck_started;
+  std::promise<void> release_stuck;
+  std::shared_future<void> release = release_stuck.get_future().share();
+  std::atomic<bool> first_wait{true};
+  std::promise<void> purged;
+  std::atomic<bool> purged_once{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "MyTestCompactionService::Wait:BeforeOpenAndCompact", [&](void*) {
+        if (first_wait.exchange(false)) {
+          stuck_started.set_value();
+          release.wait();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallCompaction:PurgedObsoleteFiles", [&](void*) {
+        if (!purged_once.exchange(true)) {
+          purged.set_value();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto write_two_overlapping_files = [&](int cf) {
+    for (int file = 0; file < 2; file++) {
+      for (int i = 0; i < 100; i++) {
+        ASSERT_OK(Put(cf, Key(i), "v" + std::to_string(file)));
+      }
+      ASSERT_OK(Flush(cf));
+    }
+  };
+
+  CompactRangeOptions cro;
+  cro.exclusive_manual_compaction = false;
+
+  write_two_overlapping_files(1);
+  port::Thread stuck_thread([&]() {
+    ASSERT_OK(db_->CompactRange(cro, handles_[1], nullptr, nullptr));
+  });
+  // Unblock and join on every exit path, so that a failed assertion below
+  // reports a failure instead of hanging or terminating the test.
+  bool stuck_released = false;
+  auto release_and_join = [&]() {
+    if (!stuck_released) {
+      stuck_released = true;
+      release_stuck.set_value();
+      stuck_thread.join();
+    }
+  };
+  Defer release_on_exit(release_and_join);
+  stuck_started.get_future().wait();
+
+  // These files are created after the stuck job registered its
+  // pending_outputs_ entry, so their numbers are above it.
+  write_two_overlapping_files(2);
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  std::vector<std::string> cf2_inputs;
+  uint64_t min_cf2_input_number = std::numeric_limits<uint64_t>::max();
+  for (const auto& file : live_files) {
+    if (file.column_family_name == "cf_2") {
+      cf2_inputs.push_back(file.directory + "/" + file.relative_filename);
+      min_cf2_input_number = std::min(min_cf2_input_number, file.file_number);
+    }
+  }
+  ASSERT_EQ(cf2_inputs.size(), 2U);
+  uint64_t min_to_keep = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinObsoleteSstNumberToKeep,
+                                  &min_to_keep));
+  ASSERT_LT(min_to_keep, min_cf2_input_number);
+
+  // Compacting cf_2 makes its two input files obsolete while the cf_1 job is
+  // still waiting.
+  ASSERT_OK(db_->CompactRange(cro, handles_[2], nullptr, nullptr));
+  uint64_t obsolete_sst_size = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kObsoleteSstFilesSize,
+                                  &obsolete_sst_size));
+  ASSERT_EQ(obsolete_sst_size, 0U);
+  purged.get_future().wait();
+  for (const auto& path : cf2_inputs) {
+    ASSERT_TRUE(env_->FileExists(path).IsNotFound()) << path;
+  }
+
+  release_and_join();
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  for (int cf : {1, 2}) {
+    for (int i = 0; i < 100; i++) {
+      ASSERT_EQ("v1", Get(cf, Key(i)));
+    }
+  }
+}
+
+TEST_F(CompactionServiceTest, PrefixExtractorFromOptionsFileWhenNotOverridden) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.prefix_extractor.reset(NewCappedPrefixTransform(4));
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  ReopenWithCompactionService(&options);
+  GetCompactionService()->ClearPrefixExtractorOverride();
+
+  for (int file = 0; file < 2; ++file) {
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_OK(Put("aaaa" + std::to_string(i), "v" + std::to_string(file)));
+      ASSERT_OK(Put("cccc" + std::to_string(i), "v" + std::to_string(file)));
+    }
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GE(GetCompactionService()->GetCompactionNum(), 1);
+
+  TablePropertiesCollection fname_to_props;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&fname_to_props));
+  ASSERT_EQ(fname_to_props.size(), 1);
+  for (const auto& [fname, props] : fname_to_props) {
+    ASSERT_EQ(props->prefix_extractor_name,
+              options.prefix_extractor->AsString())
+        << fname;
+  }
+
+  Statistics* primary_statistics = GetPrimaryStatistics();
+  ASSERT_OK(primary_statistics->Reset());
+  ReadOptions read_options;
+  read_options.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  iter->Seek("bbbb");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(
+      primary_statistics->getTickerCount(LAST_LEVEL_SEEK_FILTERED) +
+          primary_statistics->getTickerCount(NON_LAST_LEVEL_SEEK_FILTERED),
+      1);
+}
+
+TEST_F(CompactionServiceTest, UnregisteredPrefixExtractorLogsWarning) {
+  auto logger = std::make_shared<WarningCountingLogger>(
+      "cannot create prefix_extractor=");
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.info_log = logger;
+  options.prefix_extractor = std::make_shared<UnregisteredPrefixTransform>();
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  ReopenWithCompactionService(&options);
+  GetCompactionService()->ClearPrefixExtractorOverride();
+
+  for (int file = 0; file < 2; ++file) {
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_OK(Put("aaaa" + std::to_string(i), "v" + std::to_string(file)));
+      ASSERT_OK(Put("cccc" + std::to_string(i), "v" + std::to_string(file)));
+    }
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GE(GetCompactionService()->GetCompactionNum(), 1);
+
+  TablePropertiesCollection fname_to_props;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&fname_to_props));
+  ASSERT_EQ(fname_to_props.size(), 1);
+  for (const auto& [fname, props] : fname_to_props) {
+    ASSERT_EQ(props->prefix_extractor_name, "nullptr") << fname;
+  }
+  ASSERT_GE(logger->count(), 1);
+}
+
 TEST_F(CompactionServiceTest, BasicCompactions) {
   Options options = CurrentOptions();
   options.max_open_files = -1;
@@ -1300,6 +1567,25 @@ TEST_F(CompactionServiceTest, BasicCompactions) {
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
   SyncPoint::GetInstance()->DisableProcessing();
   VerifyTestData();
+
+  // Remote compaction outputs record DB ownership as local ones would
+  {
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    int num_compaction_outputs = 0;
+    for (const auto& f : live_files) {
+      const DataFileProvenance info =
+          DataFileProvenance::DecodeFrom(f.data_file_provenance);
+      if (info.origin == DataFileProvenance::Origin::kCompaction) {
+        ++num_compaction_outputs;
+      } else {
+        EXPECT_EQ(info.origin, DataFileProvenance::Origin::kFlush);
+      }
+      EXPECT_GT(f.db_ownership_start_time, 0U);
+      EXPECT_EQ(f.db_ownership_start_time, f.file_creation_time);
+    }
+    EXPECT_GT(num_compaction_outputs, 0);
+  }
 
   auto my_cs = GetCompactionService();
   ASSERT_GE(my_cs->GetCompactionNum(), 1);
@@ -1414,6 +1700,53 @@ TEST_F(CompactionServiceTest, BasicCompactions) {
   SyncPoint::GetInstance()->DisableProcessing();
 }
 
+TEST_F(CompactionServiceTest, RemoteOutputsReportSizeAndTemperature) {
+  class OutputInfoListener : public EventListener {
+   public:
+    void OnCompactionCompleted(DB* /*db*/,
+                               const CompactionJobInfo& ci) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      outputs_.insert(outputs_.end(), ci.output_file_infos.begin(),
+                      ci.output_file_infos.end());
+    }
+    std::mutex mutex_;
+    std::vector<CompactionFileInfo> outputs_;
+  };
+  auto listener = std::make_shared<OutputInfoListener>();
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.default_write_temperature = Temperature::kWarm;
+  options.listeners.push_back(listener);
+  ReopenWithCompactionService(&options);
+  // The primary reports the temperature that the worker wrote the file with
+  GetCompactionService()->SetWorkerOptionOverride("default_write_temperature",
+                                                  "kCold");
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put(Key(1), "value" + std::to_string(i)));
+    ASSERT_OK(Put(Key(2), "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  const int compactions_before = GetCompactionService()->GetCompactionNum();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GT(GetCompactionService()->GetCompactionNum(), compactions_before);
+
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  std::lock_guard<std::mutex> lock(listener->mutex_);
+  ASSERT_EQ(listener->outputs_.size(), 1U);
+  const CompactionFileInfo& output = listener->outputs_[0];
+  ASSERT_EQ(output.temperature, Temperature::kCold);
+  auto it = std::find_if(live_files.begin(), live_files.end(),
+                         [&](const LiveFileMetaData& f) {
+                           return f.file_number == output.file_number;
+                         });
+  ASSERT_NE(it, live_files.end());
+  ASSERT_EQ(output.level, it->level);
+  ASSERT_EQ(output.file_size, it->size);
+  ASSERT_EQ(output.temperature, it->temperature);
+}
+
 TEST_F(CompactionServiceTest, SuccessfulWaitWithFailedResultInstallsNoOutput) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
@@ -1448,6 +1781,109 @@ TEST_F(CompactionServiceTest, SuccessfulWaitWithFailedResultInstallsNoOutput) {
   EXPECT_EQ(NumTableFilesAtLevel(0), 1);
   EXPECT_EQ(NumTableFilesAtLevel(1), 0);
   EXPECT_EQ(Get("key"), "value");
+}
+
+class CompactionServiceUdtTest : public CompactionServiceTest {
+ protected:
+  static constexpr int kNumKeys = 10;
+
+  void OpenWithUdt(bool persist_user_defined_timestamps) {
+    options_ = CurrentOptions();
+    options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    options_.persist_user_defined_timestamps = persist_user_defined_timestamps;
+    options_.allow_concurrent_memtable_write = false;
+    options_.disable_auto_compactions = true;
+    ReopenWithCompactionService(&options_);
+  }
+
+  void WriteTwoVersionsAndCompactRemotely() {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(1),
+                         "old_value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(3),
+                         "new_value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    auto my_cs = GetCompactionService();
+    ASSERT_EQ(1, my_cs->GetCompactionNum());
+    ASSERT_EQ(CompactionServiceJobStatus::kSuccess,
+              my_cs->GetFinalCompactionServiceJobStatus());
+    ASSERT_EQ("0,1", FilesPerLevel(0));
+  }
+
+  const FileMetaData* RemoteOutputFile() {
+    ColumnFamilyData* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(
+                                db_->DefaultColumnFamily())
+                                ->cfd();
+    return cfd->current()->storage_info()->LevelFiles(1)[0];
+  }
+
+  void VerifyValues(uint64_t read_ts, const std::string& value_prefix) {
+    const std::string encoded_read_ts = Ts(read_ts);
+    Slice read_ts_slice = encoded_read_ts;
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    for (int i = 0; i < kNumKeys; i++) {
+      std::string value;
+      ASSERT_OK(db_->Get(ro, Key(i), &value));
+      ASSERT_EQ(value_prefix + std::to_string(i), value);
+    }
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      count++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(kNumKeys, count);
+  }
+
+  void VerifyTimestampRange() {
+    const FileMetaData* output = RemoteOutputFile();
+    ASSERT_TRUE(output->user_defined_timestamps_persisted);
+    ASSERT_EQ(Ts(1), output->min_timestamp);
+    ASSERT_EQ(Ts(3), output->max_timestamp);
+  }
+
+  void ReopenAllColumnFamilies() {
+    ASSERT_OK(TryReopenWithColumnFamilies(
+        {kDefaultColumnFamilyName, "cf_1", "cf_2", "cf_3"}, options_));
+  }
+
+  static std::string Ts(uint64_t ts) {
+    std::string encoded;
+    PutFixed64(&encoded, ts);
+    return encoded;
+  }
+
+  Options options_;
+};
+
+TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/false);
+  ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_FALSE(RemoteOutputFile()->user_defined_timestamps_persisted);
+  ASSERT_NO_FATAL_FAILURE(ReopenAllColumnFamilies());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+}
+
+TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true);
+  ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+  ASSERT_NO_FATAL_FAILURE(ReopenAllColumnFamilies());
+  ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
 }
 
 namespace {
@@ -1638,6 +2074,178 @@ TEST_F(CompactionServiceTest, MissingBlobRepairRejectsFIFOWithoutFlushing) {
   ASSERT_EQ(Get("sst"), "value");
   ASSERT_EQ(Get("memtable"), "value");
   ASSERT_EQ(GetCompactionService()->GetCompactionNum(), 0);
+}
+
+TEST_F(CompactionServiceTest, NullTableFactoryOverrideUsesOptionsFile) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.compression = kNoCompression;
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 4096;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  ReopenWithCompactionService(&options);
+  MyTestCompactionService* cs = GetCompactionService();
+  cs->ReturnIncompleteAsFailure(true);
+
+  ASSERT_OK(
+      db_->SetOptions({{"block_based_table_factory", "{block_size=32768;}"}}));
+
+  // The worker's table factory override still has the block size from open.
+  EXPECT_LT(CompactAndGetAverageDataBlockSize(0), 8192);
+
+  // Without an override, the worker uses the table options in the OPTIONS
+  // file, which SetOptions() rewrote.
+  cs->SetTableFactoryFromOptionsFile(true);
+  EXPECT_GT(CompactAndGetAverageDataBlockSize(0), 16384);
+
+  // Each column family gets its own table options, and
+  // CompactionServiceOptionsOverride::options_map applies on top of them.
+  EXPECT_LT(CompactAndGetAverageDataBlockSize(1), 8192);
+  cs->SetWorkerOptionOverride("block_based_table_factory",
+                              "{block_size=65536;}");
+  EXPECT_GT(CompactAndGetAverageDataBlockSize(1), 32768);
+}
+
+TEST_F(CompactionServiceTest, NullTableFactoryOverrideUnregisteredFactory) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Not registered with the object registry, so the worker cannot create it
+  // from the OPTIONS file.
+  options.table_factory = std::make_shared<RetryCloseTableFactory>(
+      "", std::make_shared<RetryCloseTableFactoryState>());
+  ReopenWithCompactionService(&options);
+  MyTestCompactionService* cs = GetCompactionService();
+  cs->SetTableFactoryFromOptionsFile(true);
+
+  for (int i = 0; i < 2; i++) {
+    ASSERT_OK(Put("key", "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  const Status s = db_->CompactRange(cro, nullptr, nullptr);
+  ASSERT_EQ(s.code(), Status::kIncomplete) << s.ToString();
+  ASSERT_EQ(cs->GetCompactionNum(), 1);
+  // The worker writes no result, so the primary handles this like any failed
+  // remote compaction.
+  ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kFatalError);
+  ASSERT_EQ(Get("key"), "value1");
+}
+
+TEST_F(CompactionServiceTest, NullTableFactoryOverrideFilterPolicy) {
+  // The worker creates the filter policy named in the OPTIONS file if it is
+  // registered, and fails the compaction if it is not.
+  for (bool registered : {true, false}) {
+    SCOPED_TRACE(registered ? "registered" : "unregistered");
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    BlockBasedTableOptions table_options;
+    if (registered) {
+      table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+    } else {
+      table_options.filter_policy =
+          std::make_shared<UnregisteredFilterPolicy>();
+    }
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    ReopenWithCompactionService(&options);
+    MyTestCompactionService* cs = GetCompactionService();
+    cs->ReturnIncompleteAsFailure(true);
+    cs->SetTableFactoryFromOptionsFile(true);
+
+    for (int file = 0; file < 2; file++) {
+      for (int i = 0; i < 100; i++) {
+        ASSERT_OK(Put(Key(i), "value" + std::to_string(file)));
+      }
+      ASSERT_OK(Flush());
+    }
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    const Status s = db_->CompactRange(cro, nullptr, nullptr);
+    ASSERT_GT(cs->GetCompactionNum(), 0);
+    if (!registered) {
+      ASSERT_EQ(s.code(), Status::kIncomplete) << s.ToString();
+      ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
+                Status::Severity::kFatalError);
+      ASSERT_EQ(Get(Key(0)), "value1");
+      continue;
+    }
+    ASSERT_OK(s);
+    TablePropertiesCollection props;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+    ASSERT_EQ(props.size(), 1);
+    const TableProperties& table_properties = *props.begin()->second;
+    EXPECT_GT(table_properties.filter_size, 0);
+    EXPECT_FALSE(table_properties.filter_policy_name.empty());
+  }
+}
+
+TEST_F(CompactionServiceTest, NullTableFactoryOverrideUnknownTableOption) {
+  // As for any option in the OPTIONS file, the worker ignores a table option it
+  // does not know only if a newer RocksDB wrote the file.
+  for (bool newer : {true, false}) {
+    SCOPED_TRACE(newer ? "newer" : "same version");
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    ReopenWithCompactionService(&options);
+    MyTestCompactionService* cs = GetCompactionService();
+    cs->ReturnIncompleteAsFailure(true);
+    cs->SetTableFactoryFromOptionsFile(true);
+
+    // Point the worker at a copy of the OPTIONS file with an unknown table
+    // option.
+    std::string copy_name;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImplSecondary::OpenAndCompact::BeforeLoadingOptions:0",
+        [&](void* arg) {
+          uint64_t* options_file_number = static_cast<uint64_t*>(arg);
+          std::string contents;
+          ASSERT_OK(ReadFileToString(
+              env_, OptionsFileName(dbname_, *options_file_number), &contents));
+          const std::string table_section =
+              "[TableOptions/BlockBasedTable \"default\"]\n";
+          const size_t pos = contents.find(table_section);
+          ASSERT_NE(pos, std::string::npos);
+          contents.insert(pos + table_section.size(),
+                          "  unknown_table_option=1\n");
+          if (newer) {
+            const std::string version_key = "rocksdb_version=";
+            const size_t version_pos = contents.find(version_key);
+            ASSERT_NE(version_pos, std::string::npos);
+            const size_t version_end = contents.find('\n', version_pos);
+            contents.replace(
+                version_pos, version_end - version_pos,
+                version_key + std::to_string(ROCKSDB_MAJOR + 1) + ".0.0");
+          }
+          *options_file_number += 1000;
+          copy_name = OptionsFileName(dbname_, *options_file_number);
+          ASSERT_OK(WriteStringToFile(env_, contents, copy_name));
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    for (int file = 0; file < 2; file++) {
+      for (int i = 0; i < 100; i++) {
+        ASSERT_OK(Put(Key(i), "value" + std::to_string(file)));
+      }
+      ASSERT_OK(Flush());
+    }
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    const Status s = db_->CompactRange(cro, nullptr, nullptr);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_GT(cs->GetCompactionNum(), 0);
+    ASSERT_FALSE(copy_name.empty());
+    ASSERT_OK(env_->DeleteFile(copy_name));
+    if (newer) {
+      ASSERT_OK(s);
+      ASSERT_OK(dbfull()->TEST_GetBGError());
+    } else {
+      ASSERT_EQ(s.code(), Status::kIncomplete) << s.ToString();
+    }
+    ASSERT_EQ(Get(Key(0)), "value1");
+  }
 }
 
 TEST_F(CompactionServiceTest, ManualCompaction) {
@@ -4460,6 +5068,64 @@ TEST_F(CompactionServiceTest, CancelCompactionOnPrimarySide) {
   ASSERT_GE(my_cs->GetCompactionNum(), comp_num);
 }
 
+// An automatic remote compaction can end with
+// Status::Incomplete(kManualCompactionPaused): when the DB closes, it calls
+// CompactionService::CancelAwaitingJobs(), and this test service passes its
+// canceled flag to DB::OpenAndCompact() as OpenAndCompactOptions::canceled. The
+// worker then stops and returns the paused status, and the primary takes it as
+// the compaction result. The primary must accept this status for a compaction
+// that it picked by itself, not only for a manual compaction.
+TEST_F(CompactionServiceTest, CancelAutoCompactionOnPrimarySide) {
+  Options options = CurrentOptions();
+  options.level0_file_num_compaction_trigger = 2;
+  ReopenWithCompactionService(&options);
+  auto my_cs = GetCompactionService();
+
+  // Close calls CancelAllBackgroundWork() first. Call it while the worker runs
+  // the automatic compaction, so the worker sees the canceled flag. The test
+  // calls Close() only after this callback, so the compaction has started
+  // before the close.
+  std::atomic_bool cancel_issued{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::Run():Inprogress", [&](void* /*arg*/) {
+        if (!cancel_issued.exchange(true)) {
+          CancelAllBackgroundWork(db_.get(), false /*wait*/);
+        }
+      });
+  // The remote compaction starts only after both Flush() calls return, so the
+  // cancel cannot make a Flush() call fail with ShutdownInProgress.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"CompactionServiceTest::CancelAutoCompactionOnPrimarySide:"
+        "FlushesDone",
+        "MyTestCompactionService::Wait:BeforeOpenAndCompact"},
+       {"CompactionJob::Run():Inprogress",
+        "CompactionServiceTest::CancelAutoCompactionOnPrimarySide:"
+        "BeforeClose"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Two L0 files reach level0_file_num_compaction_trigger, so the DB schedules
+  // an automatic compaction, which runs remotely. Both files hold the same
+  // keys, so the compaction cannot be a trivial move.
+  for (int file = 0; file < 2; file++) {
+    for (int i = 0; i < 10; i++) {
+      ASSERT_OK(Put(Key(i), "value" + std::to_string(file)));
+    }
+    ASSERT_OK(Flush());
+  }
+  TEST_SYNC_POINT(
+      "CompactionServiceTest::CancelAutoCompactionOnPrimarySide:FlushesDone");
+
+  // Close waits for the canceled compaction to finish.
+  TEST_SYNC_POINT(
+      "CompactionServiceTest::CancelAutoCompactionOnPrimarySide:BeforeClose");
+  Close();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_TRUE(cancel_issued);
+  ASSERT_TRUE(my_cs->GetCanceled());
+}
+
 TEST_F(CompactionServiceTest, FailedToStart) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
@@ -4476,6 +5142,32 @@ TEST_F(CompactionServiceTest, FailedToStart) {
   Slice end(end_str);
   Status s = db_->CompactRange(CompactRangeOptions(), &start, &end);
   ASSERT_TRUE(s.IsIncomplete()) << s.ToString();
+}
+
+TEST_F(CompactionServiceTest, WorkerRejectsUnknownColumnFamily) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+
+  GenerateTestData();
+
+  // Capture a real compaction input without running the remote worker.
+  auto my_cs = GetCompactionService();
+  my_cs->OverrideStartStatus(CompactionServiceJobStatus::kFailure);
+  ASSERT_TRUE(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr)
+                  .IsIncomplete());
+
+  CompactionServiceInput input;
+  my_cs->GetInput(&input);
+  input.cf_name = "missing_cf";
+  std::string serialized_input;
+  ASSERT_OK(input.Write(&serialized_input));
+
+  std::string serialized_result;
+  Status s = DB::OpenAndCompact(
+      OpenAndCompactOptions(), dbname_, "missing_cf_job", serialized_input,
+      &serialized_result, my_cs->GetOptionsOverride());
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
 }
 
 TEST_F(CompactionServiceTest, InvalidResultIsDeclinedRecoverably) {
@@ -4862,18 +5554,18 @@ class ShortcutCompactionListener : public EventListener {
   explicit ShortcutCompactionListener(bool gate) : gate_(gate) {}
 
   void OnCompactionBegin(DB*, const CompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     moved_files = info.stats.num_input_files_trivially_moved;
     ++begun;
   }
 
   void OnCompactionPreCommit(DB*, const CompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++precommitted;
   }
 
   void OnCompactionCompleted(DB*, const CompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++completed;
   }
 
@@ -4896,19 +5588,20 @@ class CompactionContextListener : public EventListener {
  public:
   void OnCompactionBegin(DB*, const CompactionJobInfo& info) override {
     std::lock_guard<std::mutex> lock(mutex_);
-    EXPECT_TRUE(jobs_
-                    .emplace(std::make_pair(info.cf_id, info.job_id),
-                             Counts{info.use_separate_remote_compaction_pool})
-                    .second);
+    EXPECT_TRUE(
+        jobs_
+            .emplace(std::make_pair(info.cf_id, info.job_id),
+                     Counts{info.separate_remote_compaction_pool_selected})
+            .second);
     ++begun_;
-    gated_jobs_ += info.use_separate_remote_compaction_pool ? 1 : 0;
+    gated_jobs_ += info.separate_remote_compaction_pool_selected ? 1 : 0;
   }
 
   void OnSchedule(const CompactionServiceJobInfo& info) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, static_cast<int>(info.job_id >> 32)});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     ++scheduled_;
   }
@@ -4917,7 +5610,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     ++it->second.begun;
   }
@@ -4926,7 +5619,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     ++it->second.completed;
   }
@@ -4935,7 +5628,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     EXPECT_EQ(it->second.begun, 3);
     EXPECT_EQ(it->second.completed, 3);
@@ -4946,7 +5639,7 @@ class CompactionContextListener : public EventListener {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = jobs_.find({info.cf_id, info.job_id});
     ASSERT_NE(it, jobs_.end());
-    EXPECT_EQ(info.use_separate_remote_compaction_pool,
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected,
               it->second.separate_pool);
     EXPECT_TRUE(it->second.precommitted);
     jobs_.erase(it);
@@ -4982,15 +5675,15 @@ class CompactFilesPoolGateListener : public EventListener {
   explicit CompactFilesPoolGateListener(bool gate) : gate_(gate) {}
   void OnCompactionBegin(DB*, const CompactionJobInfo&) override { ++parents; }
   void OnSchedule(const CompactionServiceJobInfo& info) {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++scheduled;
   }
   void OnSubcompactionBegin(const SubcompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++begun;
   }
   void OnSubcompactionCompleted(const SubcompactionJobInfo& info) override {
-    EXPECT_EQ(info.use_separate_remote_compaction_pool, gate_);
+    EXPECT_EQ(info.separate_remote_compaction_pool_selected, gate_);
     ++completed;
   }
   std::atomic<int> parents{0};
@@ -7139,7 +7832,7 @@ TEST_F(CompactionServiceTest, CompactionFilter) {
 
 TEST_F(CompactionServiceTest, MergeOperator) {
   Options options = CurrentOptions();
-  options.merge_operator.reset(new StringAppendOperator(','));
+  options.merge_operator = std::make_shared<StringAppendOperator>(',');
   ReopenWithCompactionService(&options);
   GenerateTestData();
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
@@ -7286,6 +7979,91 @@ TEST_F(CompactionServiceTest, PerKeyPlacementMismatchFallsBackToLocal) {
             my_cs->GetCompactionNum() - altered.load());
   ASSERT_EQ("0,0,0,0,0,1", FilesPerLevel());
   ASSERT_EQ(GetSstSizeHelper(Temperature::kCold), 0);
+}
+
+// The worker opens the DB after the primary picked the compaction, so it can
+// see a proximal-level file that another compaction installed in between.
+// Then its per-key placement differs and it declines the job. The primary runs
+// the job locally even if the CompactionService reports the decline as a
+// failure, as db_stress does with remote_compaction_failure_fall_back_to_local
+// off.
+TEST_F(CompactionServiceTest, PerKeyPlacementDeclineRunsLocallyOnFailure) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  options.last_level_temperature = Temperature::kCold;
+  options.num_levels = 7;
+  ReopenWithCompactionService(&options);
+  MyTestCompactionService* const my_cs = GetCompactionService();
+  my_cs->ReturnIncompleteAsFailure(true);
+
+  auto file_at_level = [&](int level, std::string* file_name) {
+    ColumnFamilyMetaData metadata;
+    db_->GetColumnFamilyMetaData(&metadata);
+    ASSERT_EQ(metadata.levels[level].files.size(), 1);
+    const SstFileMetaData& file = metadata.levels[level].files.front();
+    *file_name = file.db_path + "/" + file.name;
+  };
+  std::string file_name;
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("c", "vc"));
+  ASSERT_OK(Flush());
+  file_at_level(0, &file_name);
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), {file_name}, 6));
+  std::string last_level_file;
+  file_at_level(6, &last_level_file);
+  ASSERT_OK(Put("x", "vx"));
+  ASSERT_OK(Flush());
+  std::string l0_file;
+  file_at_level(0, &l0_file);
+  ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel());
+
+  // Per-key placement turns on for compactions into the last level. The
+  // proximal level (L5) is empty, so it is part of the proximal output range.
+  ASSERT_OK(
+      dbfull()->SetOptions({{"preclude_last_level_data_seconds", "10000"}}));
+
+  // While the compaction of the last-level file waits for its worker, another
+  // compaction moves key x into L5. x is outside the first compaction's key
+  // range, so the primary allows it.
+  std::atomic<int> waits{0};
+  Status move_status;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MyTestCompactionService::Wait:BeforeOpenAndCompact", [&](void*) {
+        if (waits.fetch_add(1) == 0) {
+          std::thread mover([&]() {
+            move_status = db_->CompactFiles(CompactionOptions(), {l0_file}, 5);
+          });
+          mover.join();
+        }
+      });
+  std::atomic<int> mismatches{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::CompactWithoutInstallation:PerKeyPlacementCheck",
+      [&](void* arg) {
+        if (*static_cast<bool*>(arg)) {
+          mismatches++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s = db_->CompactFiles(CompactionOptions(), {last_level_file}, 6);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(move_status);
+  ASSERT_EQ(mismatches.load(), 1);
+  ASSERT_OK(s);
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_EQ(my_cs->GetUseLocalInstallationCount(), 1);
+  ASSERT_EQ(CompactionServiceJobStatus::kUseLocal,
+            my_cs->GetFinalCompactionServiceJobStatus());
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_EQ(result.status.code(), Status::kIncomplete);
+  ASSERT_TRUE(result.per_key_placement_mismatch);
+  ASSERT_EQ("va", Get("a"));
+  ASSERT_EQ("vc", Get("c"));
+  ASSERT_EQ("vx", Get("x"));
 }
 
 // The primary never installs a proximal-level output for a compaction without
@@ -9073,6 +9851,16 @@ class ResumableCompactionServiceTest : public CompactionServiceTest {
     ASSERT_TRUE(result.stats.is_remote_compaction);
     ASSERT_GT(result.output_files.size(), 0);
 
+    // The output stats cover every output file, including the files that a
+    // resumed run restored instead of writing again.
+    uint64_t output_file_bytes = 0;
+    for (const auto& file : result.output_files) {
+      output_file_bytes += file.file_size;
+    }
+    ASSERT_EQ(result.internal_stats.output_level_stats.bytes_written,
+              output_file_bytes);
+    ASSERT_EQ(result.stats.total_output_bytes, output_file_bytes);
+
     uint64_t resumed_bytes =
         statistics->getTickerCount(REMOTE_COMPACT_RESUMED_BYTES);
     if (scenario ==
@@ -9481,6 +10269,53 @@ TEST_F(ResumableCompactionServiceTest,
   for (int i = 0; i < kTestNumKeys; ++i) {
     EXPECT_EQ(Get(Key(i)), "new");
   }
+}
+
+TEST_F(ResumableCompactionServiceTest,
+       PerKeyPlacementResumeWithBothOutputLevels) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Compact L0 straight into the last level, which per-key placement needs.
+  options.num_levels = 3;
+  options.level_compaction_dynamic_level_bytes = true;
+  std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+
+  auto resume_cs = std::make_shared<ResumableCompactionService>(
+      dbname_, options, statistics,
+      ResumableCompactionService::TestScenario::kCancelThenResume,
+      /*output_file_key_interval=*/1);
+  resume_cs->SetCancelAtKey("c", kMaxSequenceNumber);
+  options.compaction_service = resume_cs;
+
+  DestroyAndReopen(options);
+  // "a", "c", and "e" get sequence numbers 1 to 3 and go to the last level.
+  // "b", "d", and "f" get 4 to 6 and go to the proximal level. When the file
+  // with "a" closes at "c", the proximal level still has an open file with
+  // "b".
+  for (const char* const key : {"a", "c", "e", "b", "d", "f"}) {
+    ASSERT_OK(Put(key, std::string(100, key[0])));
+  }
+  ASSERT_OK(Flush());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "Compaction::SupportsPerKeyPlacement:Enabled",
+      [&](void* arg) { *static_cast<bool*>(arg) = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) { *static_cast<SequenceNumber*>(arg) = 3; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+
+  CompactionServiceResult result;
+  resume_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_GT(NumTableFilesAtLevel(1), 0);
+  ASSERT_GT(NumTableFilesAtLevel(2), 0);
+  for (const char* const key : {"a", "b", "c", "d", "e", "f"}) {
+    EXPECT_EQ(Get(key), std::string(100, key[0]));
+  }
+  ASSERT_OK(Put("g", "g"));
 }
 
 TEST_F(ResumableCompactionServiceTest,
@@ -10393,6 +11228,149 @@ TEST_F(SessionTmpDirTest, CompactionUsesSessionTmpDir) {
   for (int i = 0; i < 20; i++) {
     ASSERT_EQ(Get(Key(i)), (i % 2 ? "value" : "value_new") + std::to_string(i));
   }
+}
+
+namespace {
+// Writes an SST file at `path` for the standalone range deletion tests below.
+// The file holds `puts` and, when `range_tombstone.first` is not empty, one
+// range tombstone.
+std::string WriteStandaloneRangeDelTestFile(
+    const Options& options, const std::string& path,
+    const std::vector<std::pair<std::string, std::string>>& puts,
+    const std::pair<std::string, std::string>& range_tombstone) {
+  SstFileWriter writer(EnvOptions(), options);
+  EXPECT_OK(writer.Open(path));
+  for (const auto& kv : puts) {
+    EXPECT_OK(writer.Put(kv.first, kv.second));
+  }
+  if (!range_tombstone.first.empty()) {
+    EXPECT_OK(
+        writer.DeleteRange(range_tombstone.first, range_tombstone.second));
+  }
+  EXPECT_OK(writer.Finish());
+  return path;
+}
+
+// Ingests the layout that the standalone range deletion tests below share. L6
+// holds old values for "a", "d" and "z". L5 holds ["a", "b"] and ["c", "z"],
+// and the second file has the range tombstone ["d", "e"), which hides "d0" in
+// L6.
+Status IngestStandaloneRangeDelTestLayout(DB* db, const Options& options,
+                                          const std::string& dir) {
+  Status s =
+      db->IngestExternalFile({WriteStandaloneRangeDelTestFile(
+                                 options, dir + "l6.sst",
+                                 {{"a", "a0"}, {"d", "d0"}, {"z", "z0"}}, {})},
+                             IngestExternalFileOptions());
+  if (!s.ok()) {
+    return s;
+  }
+  return db->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dir + "l5_0.sst",
+                                       {{"a", "a1"}, {"b", "b1"}}, {}),
+       WriteStandaloneRangeDelTestFile(options, dir + "l5_1.sst",
+                                       {{"c", "c1"}, {"z", "z1"}}, {"d", "e"})},
+      IngestExternalFileOptions());
+}
+}  // namespace
+
+// A remote worker rebuilds a universal compaction with the earliest snapshot,
+// so it also leaves out input files that a standalone range deletion fully
+// covers. The deletion ["a", "d") leaves out the L5 file ["a", "b"] on the
+// worker. The tombstone ["d", "e") of the kept file must still hide "d0" in L6.
+TEST_F(CompactionServiceTest, StandaloneRangeDeletionKeepsTombstoneOfNextFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(IngestStandaloneRangeDelTestLayout(db_.get(), options, dbname_));
+  ASSERT_EQ(2, NumTableFilesAtLevel(5));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+
+  // The compaction writes into L5. Its input files are the range deletion file
+  // and the two L5 files. The worker leaves out ["a", "b"], so its input
+  // iterator reads 2 files.
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto my_cs = GetCompactionService();
+  const uint64_t comp_num = my_cs->GetCompactionNum();
+  Status s = db_->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dbname_ + "rangedel.sst", {},
+                                       {"a", "d"})},
+      IngestExternalFileOptions());
+  if (s.ok()) {
+    s = db_->WaitForCompact(WaitForCompactOptions());
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(2, num_input_files);
+  ASSERT_GE(my_cs->GetCompactionNum(), comp_num + 1);
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.is_remote_compaction);
+  ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// The same layout as the test above, but the worker also reads the L6 file and
+// writes into L6, the last level. "d0" is then an input of the same compaction,
+// and the tombstone of the kept file must keep it out of the output.
+TEST_F(CompactionServiceTest,
+       StandaloneRangeDeletionKeepsTombstoneOverLowerInputLevel) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(IngestStandaloneRangeDelTestLayout(db_.get(), options, dbname_));
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dbname_ + "rangedel.sst", {},
+                                       {"a", "d"})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(4));
+  ASSERT_EQ(2, NumTableFilesAtLevel(5));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+
+  // Compact all 4 files into L6. The worker leaves out ["a", "b"], so its input
+  // iterator reads 3 files.
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  std::vector<std::string> input_files;
+  for (const auto& level : meta.levels) {
+    for (const auto& file : level.files) {
+      input_files.push_back(file.name);
+    }
+  }
+  ASSERT_EQ(4, input_files.size());
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db_->CompactFiles(CompactionOptions(), input_files, 6);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(3, num_input_files);
+  CompactionServiceResult result;
+  GetCompactionService()->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.is_remote_compaction);
+  ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  ASSERT_EQ(0, NumTableFilesAtLevel(5));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
 }
 
 // A bottommost file written before preserve_internal_time_seconds was enabled

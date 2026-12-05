@@ -6,12 +6,14 @@
 #include "utilities/ttl/db_ttl_impl.h"
 
 #include <array>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 #include "db/db_impl/db_impl_metadata.h"
 #include "db/write_batch_internal.h"
-#include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
@@ -20,8 +22,8 @@
 #include "rocksdb/utilities/db_ttl.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
+#include "rocksdb/write_batch.h"
 #include "table/multiget_context.h"
-#include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -207,8 +209,8 @@ void DBWithTTLImpl::SanitizeOptions(int32_t ttl, ColumnFamilyOptions* options,
   }
 
   if (options->merge_operator) {
-    options->merge_operator.reset(
-        new TtlMergeOperator(options->merge_operator, clock));
+    options->merge_operator =
+        std::make_shared<TtlMergeOperator>(options->merge_operator, clock);
   }
 }
 
@@ -350,8 +352,15 @@ DBWithTTLImpl::DBWithTTLImpl(std::unique_ptr<DB>&& db)
     : DBWithTTLImplBase(std::move(db)), closed_(false) {}
 
 DBWithTTLImpl::~DBWithTTLImpl() {
-  if (!closed_) {
-    DBWithTTLImpl::Close().PermitUncheckedError();
+  if (closed_) {
+    return;
+  }
+  const CompactionFilter* const filter = GetOptions().compaction_filter;
+  if (DBWithTTLImpl::Close().IsAborted()) {
+    // The base DB's background work can still call the filter.
+    shared_db_ptr_.reset();
+    db_ = nullptr;
+    delete filter;
   }
 }
 
@@ -359,9 +368,10 @@ Status DBWithTTLImpl::Close() {
   Status ret = Status::OK();
   if (!closed_) {
     Options default_options = GetOptions();
-    // Need to stop background compaction before getting rid of the filter
-    CancelAllBackgroundWork(db_, /* wait = */ true);
     ret = db_->Close();
+    if (ret.IsAborted()) {
+      return ret;
+    }
     delete default_options.compaction_filter;
     closed_ = true;
   }

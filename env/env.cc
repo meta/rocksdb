@@ -9,6 +9,7 @@
 
 #include "rocksdb/env.h"
 
+#include <memory>
 #include <sstream>
 #include <thread>
 
@@ -721,7 +722,7 @@ Status Env::CreateFromUri(const ConfigOptions& config_options,
     std::shared_ptr<FileSystem> fs;
     Status s = FileSystem::CreateFromString(config_options, fs_uri, &fs);
     if (s.ok()) {
-      guard->reset(new CompositeEnvWrapper(*result, fs));
+      *guard = std::make_shared<CompositeEnvWrapper>(*result, fs);
       *result = guard->get();
     }
     return s;
@@ -1234,8 +1235,8 @@ Status NewEnvLogger(const std::string& fname, Env* env,
   // TODO: Tune the buffer size.
   options.writable_file_max_buffer_size = 1024 * 1024;
   std::unique_ptr<FSWritableFile> writable_file;
-  const auto status = env->GetFileSystem()->NewWritableFile(
-      fname, options, &writable_file, nullptr);
+  auto status = env->GetFileSystem()->NewWritableFile(fname, options,
+                                                      &writable_file, nullptr);
   if (!status.ok()) {
     return status;
   }

@@ -204,6 +204,7 @@ class WriteUnpreparedTxn : public WritePreparedTxn {
                           SequenceNumber* tracked_at_seq) override;
 
  private:
+  friend class WriteUnpreparedTransactionTest;
   friend class WriteUnpreparedTransactionTest_ReadYourOwnWrite_Test;
   friend class WriteUnpreparedTransactionTest_RecoveryTest_Test;
   friend class WriteUnpreparedTransactionTest_UnpreparedBatch_Test;
@@ -232,7 +233,7 @@ class WriteUnpreparedTxn : public WritePreparedTxn {
   Status FlushWriteBatchToDBInternal(bool prepared);
   Status FlushWriteBatchWithSavePointToDB();
   Status RollbackToSavePointInternal();
-  Status HandleWrite(std::function<Status()> do_write);
+  Status HandleWrite(const std::function<Status()>& do_write);
 
   // For write unprepared, we check on every writebatch append to see if
   // write_batch_flush_threshold_ has been exceeded, and then call

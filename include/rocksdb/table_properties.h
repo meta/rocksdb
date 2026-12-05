@@ -4,13 +4,17 @@
 // Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 #pragma once
 
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/types.h"
 
@@ -56,6 +60,7 @@ struct TablePropertiesNames {
   static const std::string kFilterSize;
   static const std::string kRawKeySize;
   static const std::string kRawValueSize;
+  static const std::string kReferencedBlobBytes;
   static const std::string kNumDataBlocks;
   static const std::string kNumDataBlocksCompressionRejected;
   static const std::string kNumDataBlocksCompressionBypassed;
@@ -360,7 +365,9 @@ struct TableProperties {
   uint64_t oldest_key_time = 0;
   // Timestamp of the newest key. 0 means unknown.
   uint64_t newest_key_time = 0;
-  // Actual SST file creation time. 0 means unknown.
+  // When the SST file was built (for block-based tables, when the builder
+  // finished, which is no earlier than when any entry was added to it). 0
+  // means unknown.
   uint64_t file_creation_time = 0;
   // Estimated size of data blocks if compressed using a relatively slower
   // compression algorithm (see `ColumnFamilyOptions::sample_for_compression`).
@@ -483,6 +490,14 @@ struct TableProperties {
   // user collected properties
   UserCollectedProperties user_collected_properties;
   UserCollectedProperties readable_properties;
+
+  // Total physical bytes referenced in separate blob files (excluding blobs
+  // embedded in the SST): compressed payload plus each record's key and header
+  // overhead. nullopt means the count was not recorded, the table format does
+  // not track it, or tracking was unavailable; an engaged zero means no such
+  // references. Add() sums recorded counts, so an aggregate with unknown inputs
+  // can be a partial sum; it stays nullopt if every input is unknown.
+  std::optional<uint64_t> referenced_blob_bytes;
 
   // convert this object to a human readable form
   //   @prop_delim: delimiter for each property.

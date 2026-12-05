@@ -5,18 +5,31 @@
 
 #pragma once
 
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "rocksdb/attribute_groups.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class Iterator;
+class Snapshot;
 class TransactionDB;
+class WriteBatch;
 class WriteBatchWithIndex;
 
 using TransactionName = std::string;
@@ -779,7 +792,7 @@ class Transaction {
 
   // the log in which the prepared section for this txn resides
   // (for two phase commit)
-  uint64_t log_number_;
+  uint64_t log_number_ = 0;
   TransactionName name_;
 
   // Execution status of the transaction.

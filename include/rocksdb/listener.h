@@ -7,16 +7,21 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/compression_type.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/io_status.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table_properties.h"
 #include "rocksdb/types.h"
@@ -53,7 +58,7 @@ struct FileCreationBriefInfo {
 
 struct TableFileCreationBriefInfo : public FileCreationBriefInfo {
   // reason of creating the table.
-  TableFileCreationReason reason;
+  TableFileCreationReason reason = TableFileCreationReason::kFlush;
 };
 
 struct TableFileCreationInfo : public TableFileCreationBriefInfo {
@@ -61,7 +66,11 @@ struct TableFileCreationInfo : public TableFileCreationBriefInfo {
   explicit TableFileCreationInfo(TableProperties&& prop)
       : table_properties(prop) {}
   // the size of the file.
-  uint64_t file_size;
+  uint64_t file_size = 0;
+  // The temperature RocksDB wrote the file with. For a file that RocksDB
+  // keeps, this is the temperature that it records for the file in the
+  // MANIFEST, the same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
   // Detailed properties of the created file.
   TableProperties table_properties;
   // The status indicating whether the creation was successful or not.
@@ -94,7 +103,7 @@ struct BlobFileCreationInfo : public BlobFileCreationBriefInfo {
                                   _reason),
         total_blob_count(_total_blob_count),
         total_blob_bytes(_total_blob_bytes),
-        status(_status),
+        status(std::move(_status)),
         file_checksum(_file_checksum),
         file_checksum_func_name(_file_checksum_func_name) {}
 
@@ -212,8 +221,8 @@ struct WriteStallInfo {
   std::string cf_name;
   // state of the write controller
   struct {
-    WriteStallCondition cur;
-    WriteStallCondition prev;
+    WriteStallCondition cur = WriteStallCondition::kDelayed;
+    WriteStallCondition prev = WriteStallCondition::kDelayed;
   } condition;
 };
 
@@ -225,7 +234,7 @@ struct FileDeletionInfo {
       : db_name(_db_name),
         file_path(_file_path),
         job_id(_job_id),
-        status(_status) {}
+        status(std::move(_status)) {}
   // The name of the database where the file was deleted.
   std::string db_name;
   // The path to the deleted file.
@@ -242,7 +251,7 @@ struct BlobFileDeletionInfo : public FileDeletionInfo {
   BlobFileDeletionInfo(const std::string& _db_name,
                        const std::string& _file_path, int _job_id,
                        Status _status)
-      : FileDeletionInfo(_db_name, _file_path, _job_id, _status) {}
+      : FileDeletionInfo(_db_name, _file_path, _job_id, std::move(_status)) {}
 };
 
 enum class FileOperationType {
@@ -274,8 +283,8 @@ struct FileOperationInfo {
   // Rocksdb try to provide file temperature information, but it's not
   // guaranteed.
   Temperature temperature;
-  uint64_t offset;
-  size_t length;
+  uint64_t offset = 0;
+  size_t length = 0;
   const Duration duration;
   const SystemTimePoint& start_ts;
   Status status;
@@ -351,6 +360,10 @@ struct FlushJobInfo {
   std::string file_path;
   // the file number of the newly created file
   uint64_t file_number;
+  // The size of the newly created file. Zero in OnFlushBegin(), before the
+  // file is written, and when the flush kept no file, in which case file_path
+  // and file_number name a file that does not exist.
+  uint64_t file_size = 0;
   // the oldest blob file referenced by the newly created file
   uint64_t oldest_blob_file_number;
   // the id of the thread that completed this flush job.
@@ -367,6 +380,10 @@ struct FlushJobInfo {
   // files in level 0.  Compactions should try to compact L0 files down
   // to lower levels as soon as possible.
   bool triggered_writes_stop;
+  // The temperature that RocksDB records for the newly created file in the
+  // MANIFEST, the same value that GetLiveFilesMetaData() reports. kUnknown
+  // when file_size is zero.
+  Temperature temperature = Temperature::kUnknown;
   // The smallest sequence number in the newly created file
   SequenceNumber smallest_seqno;
   // The largest sequence number in the newly created file
@@ -385,13 +402,20 @@ struct FlushJobInfo {
 
 struct CompactionFileInfo {
   // The level of the file.
-  int level;
+  int level = 0;
 
   // The file number of the file.
-  uint64_t file_number;
+  uint64_t file_number = 0;
 
   // The file number of the oldest blob file this SST file references.
-  uint64_t oldest_blob_file_number;
+  uint64_t oldest_blob_file_number = 0;
+
+  // The size of the file.
+  uint64_t file_size = 0;
+
+  // The temperature that RocksDB records for the file in the MANIFEST, the
+  // same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
 };
 
 struct SubcompactionJobInfo {
@@ -408,7 +432,7 @@ struct SubcompactionJobInfo {
   int job_id;
 
   // The execution pool selected for the parent job.
-  bool use_separate_remote_compaction_pool = false;
+  bool separate_remote_compaction_pool_selected = false;
 
   // sub-compaction job id, which is only unique within the same compaction, so
   // use both 'job_id' and 'subcompaction_job_id' to identify a subcompaction
@@ -436,27 +460,27 @@ struct SubcompactionJobInfo {
 struct CompactionJobInfo {
   ~CompactionJobInfo() { status.PermitUncheckedError(); }
   // the id of the column family where the compaction happened.
-  uint32_t cf_id;
+  uint32_t cf_id = 0;
   // the name of the column family where the compaction happened.
   std::string cf_name;
   // the status indicating whether the compaction was successful or not.
   Status status;
   // the id of the thread that completed this compaction job.
-  uint64_t thread_id;
+  uint64_t thread_id = 0;
   // the job id, which is unique in the same thread.
-  int job_id;
+  int job_id = 0;
 
   // The execution pool selected for this job, independent of later DB option
   // updates.
-  bool use_separate_remote_compaction_pool = false;
+  bool separate_remote_compaction_pool_selected = false;
 
   // the number of L0 files in the CF right before and after the compaction
-  int num_l0_files;
+  int num_l0_files = 0;
 
   // the smallest input level of the compaction.
-  int base_input_level;
+  int base_input_level = 0;
   // the output level of the compaction.
-  int output_level;
+  int output_level = 0;
 
   // The following variables contain information about compaction inputs
   // and outputs. A file may appear in both the input and output lists
@@ -481,16 +505,16 @@ struct CompactionJobInfo {
   TablePropertiesCollection table_properties;
 
   // Reason to run the compaction
-  CompactionReason compaction_reason;
+  CompactionReason compaction_reason = CompactionReason::kUnknown;
 
   // Compression algorithm used for output files
-  CompressionType compression;
+  CompressionType compression = kNoCompression;
 
   // Statistics and other additional details on the compaction
   CompactionJobStats stats;
 
   // Compression algorithm used for blob output files.
-  CompressionType blob_compression_type;
+  CompressionType blob_compression_type = kNoCompression;
 
   // Information about blob files created during compaction in Integrated
   // BlobDB.
@@ -537,6 +561,44 @@ struct ExternalFileIngestionInfo {
   SequenceNumber global_seqno;
   // Table properties of the table being flushed
   TableProperties table_properties;
+  // The size of the file inside the DB
+  uint64_t file_size = 0;
+  // The level where the ingestion placed the file. By the time
+  // OnExternalFileIngested() runs, a compaction may already have moved the
+  // file to another level or compacted it away. Such a compaction is reported
+  // by its own OnCompactionCompleted(), possibly before
+  // OnExternalFileIngested().
+  int level = -1;
+  // The temperature that RocksDB records for the file inside the DB in the
+  // MANIFEST, the same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
+};
+
+// A table file that CreateColumnFamilyWithImport() added to the new column
+// family
+struct ImportedTableFileInfo {
+  // Path of the file inside the DB
+  std::string file_path;
+  uint64_t file_number = 0;
+  // The level where the import placed the file in the new column family. By
+  // the time OnColumnFamilyImported() runs, a compaction may already have
+  // moved the file to another level or compacted it away. Such a compaction
+  // is reported by its own OnCompactionCompleted(), possibly before
+  // OnColumnFamilyImported().
+  int level = 0;
+  uint64_t file_size = 0;
+  // The temperature that RocksDB records for the file in the MANIFEST, the
+  // same value that GetLiveFilesMetaData() reports.
+  Temperature temperature = Temperature::kUnknown;
+  TableProperties table_properties;
+};
+
+struct ColumnFamilyImportInfo {
+  // The name and ID of the column family that the import created
+  std::string cf_name;
+  uint32_t cf_id = 0;
+  // Every table file that the import added to the new column family
+  std::vector<ImportedTableFileInfo> files;
 };
 
 // Result of auto background error recovery
@@ -613,6 +675,16 @@ struct BackgroundJobPressure {
 // could hang by waiting for a background worker that is occupied until the
 // callback returns.
 //
+// TODO: Sort out and document exactly which DB functions each callback can
+// call. Known hazards beyond the above: some callbacks run while RocksDB
+// holds the DB mutex or another lock (e.g. OnStallConditionsChanged() from
+// ReFitLevel(), blob file callbacks with blob direct write, and file I/O
+// callbacks such as OnFileReadFinish()), so a DB function that takes the DB
+// mutex can deadlock there. And a DB function that purges obsolete files on
+// the calling thread can call OnTableFileDeleted() nested inside the calling
+// callback, which deadlocks a listener that serializes its callbacks with its
+// own mutex.
+//
 // Otherwise, callback functions should not run for an extended period of
 // time before the function returns, because this will slow RocksDB.
 //
@@ -629,6 +701,15 @@ struct BackgroundJobPressure {
 // [Exceptions] Exceptions MUST NOT propagate out of overridden functions into
 // RocksDB, because RocksDB is not exception-safe. This could cause undefined
 // behavior including data loss, unreported corruption, deadlocks, and more.
+//
+// [File lifetime] RocksDB actively avoids deleting a file before a callback
+// that reports it returns, so that a callback can usually open, copy, or link
+// a file it is told about. This is best effort, not a guarantee. Exceptions
+// include OnTableFileDeleted() and OnBlobFileDeleted(), files that
+// OnCompactionCompleted() or OnCompactFilesCompleted() lists as inputs
+// (including trivially moved files, which are also listed as outputs), and,
+// with IngestExternalFileOptions::move_files, the external_file_path reported
+// to OnExternalFileIngested(), which RocksDB unlinks before the callback.
 class EventListener : public Customizable {
  public:
   static const char* Type() { return "EventListener"; }
@@ -759,6 +840,27 @@ class EventListener : public Customizable {
   virtual void OnCompactionCompleted(DB* /*db*/,
                                      const CompactionJobInfo& /*ci*/) {}
 
+  // A callback function for RocksDB which will be called after
+  // DB::CompactFiles() runs a compaction (including a trivial move), with the
+  // same information that OnCompactionCompleted() gets for other compactions.
+  // CompactFiles() never calls OnCompactionBegin(), OnCompactionPreCommit()
+  // or OnCompactionCompleted(), but it may call OnSubcompactionBegin() and
+  // OnSubcompactionCompleted(). The default implementation is a no-op.
+  //
+  // It runs on the thread calling CompactFiles(), without the DB mutex, once
+  // the compaction has finished and its outputs are installed, or it has
+  // failed. CompactFiles() does not return before it does. A failed
+  // compaction has `ci.status` set accordingly; if installing its outputs
+  // failed (e.g. on a MANIFEST write error), `ci.output_files` can name files
+  // that were never installed. A trivial move lists the moved files as both
+  // inputs and outputs. It is not called if CompactFiles() fails before
+  // starting a compaction, e.g. on invalid input files.
+  //
+  // WART: like OnCompactionCompleted(), this callback is skipped during DB
+  // shutdown.
+  virtual void OnCompactFilesCompleted(DB* /*db*/,
+                                       const CompactionJobInfo& /*ci*/) {}
+
   // A callback function to RocksDB which will be called before a sub-compaction
   // begins. If a compaction is split to 2 sub-compactions, it will trigger one
   // `OnCompactionBegin()` first, then two `OnSubcompactionBegin()`.
@@ -854,6 +956,18 @@ class EventListener : public Customizable {
   // will be blocked from finishing.
   virtual void OnExternalFileIngested(
       DB* /*db*/, const ExternalFileIngestionInfo& /*info*/) {}
+
+  // A callback function for RocksDB which will be called after
+  // CreateColumnFamilyWithImport() creates a column family from the given
+  // files, with every table file that the import added to it. Not called if
+  // the import fails. Imported files are not reported to
+  // OnExternalFileIngested().
+  //
+  // Note that this function runs on the same thread as
+  // CreateColumnFamilyWithImport(), which does not return before this
+  // function does.
+  virtual void OnColumnFamilyImported(DB* /*db*/,
+                                      const ColumnFamilyImportInfo& /*info*/) {}
 
   // A callback function for RocksDB which will be called before setting the
   // background error status to a non-OK value. The new background error status

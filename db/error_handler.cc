@@ -9,9 +9,11 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/event_helpers.h"
+#include "db/job_context.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "port/lang.h"
+#include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -578,7 +580,10 @@ void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
       return;
     }
     CheckAndSetRecoveryAndBGError(bg_err, context);
-    bool auto_recovery = auto_resume_enabled;
+    // StartRecoverFromRetryableBGIOError() below starts no recovery when
+    // bg_error_ is fatal, so do not tell the listeners that one begins.
+    bool auto_recovery = auto_resume_enabled &&
+                         bg_error_.severity() < Status::Severity::kFatalError;
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
                                           &new_bg_io_err, db_mutex_,
                                           &auto_recovery);
@@ -589,17 +594,32 @@ void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
 }
 
 void ErrorHandler::AddFilesToQuarantine(
-    autovector<const autovector<uint64_t>*> files_to_quarantine) {
+    const autovector<const autovector<uint64_t>*>& files_to_quarantine) {
   db_mutex_->AssertHeld();
   std::ostringstream quarantine_files_oss;
   bool is_first_one = true;
+  // Each failed MANIFEST write adds its files, and a retry can add the same
+  // file again (for example, the old MANIFEST). Each FindObsoleteFiles() copies
+  // this list, so keep each file number only once. A failed batch can have
+  // many files, for example a large ingestion or a refit of a whole level, and
+  // this runs under the DB mutex. So the lookup uses a hash set of the numbers
+  // in the list, which keeps the cost linear in the number of files.
+  UnorderedSet<uint64_t> quarantined(files_to_quarantine_.begin(),
+                                     files_to_quarantine_.end());
   for (const auto* files : files_to_quarantine) {
     assert(files);
     for (uint64_t file_number : *files) {
+      if (!quarantined.insert(file_number).second) {
+        continue;
+      }
       files_to_quarantine_.push_back(file_number);
       quarantine_files_oss << (is_first_one ? "" : ", ") << file_number;
       is_first_one = false;
     }
+  }
+  if (is_first_one) {
+    // No new file number was added.
+    return;
   }
   ROCKS_LOG_INFO(db_options_.info_log,
                  "ErrorHandler: added file numbers %s to quarantine.\n",
@@ -660,14 +680,20 @@ Status ErrorHandler::ClearBGError() {
 
   // Signal that recovery succeeded
   if (recovery_error_.ok()) {
-    // If this assertion fails, it means likely bg error is not set after a
-    // file is quarantined during MANIFEST write.
-    assert(files_to_quarantine_.empty());
+    // Files can stay quarantined while io_status() holds a MANIFEST write
+    // error. This is legal: a foreground MANIFEST write (for example, a
+    // failed PromoteL0()) can fail while a recovery has released the DB
+    // mutex. It sets no background error, and its files stay quarantined. A
+    // later new MANIFEST (the next flush or recovery) empties the
+    // quarantine. If this assertion fails, a file was likely quarantined
+    // without an error in io_status().
+    assert(files_to_quarantine_.empty() || !db_->versions_->io_status().ok());
     Status old_bg_error = bg_error_;
     // old_bg_error is only for notifying listeners, so may not be checked
     old_bg_error.PermitUncheckedError();
     // Clear and check the recovery IO and BG error
     is_db_stopped_.store(false, std::memory_order_release);
+    manual_wal_write_failed_.store(false, std::memory_order_release);
     bg_error_ = Status::OK();
     recovery_error_ = IOStatus::OK();
     // Recovery facts belong to one background-error episode. Keeping a
@@ -691,6 +717,78 @@ Status ErrorHandler::ClearBGError() {
   return recovery_error_;
 }
 
+// Background: a failed MANIFEST write may still be in the MANIFEST that CURRENT
+// names. So VersionSet::io_status() keeps the error, and the files of the
+// failed batch stay quarantined, until a new MANIFEST is written. A failed
+// MANIFEST write does not always set a background error (for example, a failed
+// DropColumnFamily() does not). So a later soft error, such as a compaction
+// NoSpace error, can be set while that old state is still there.
+// Clearing the soft error without a new MANIFEST would be safe: the files stay
+// quarantined and io_status() keeps the error until the next new MANIFEST.
+// This writes the new MANIFEST at once for two benefits. Files that were kept
+// only because of the quarantine are deleted by the purge below, and the
+// window in which a caller can report the old error as its own ends. A DB that
+// keeps flushing would soon write a new MANIFEST anyway, so this matters most
+// for an idle DB and for a DB with atomic flush. While a soft error is set, an
+// atomic flush that is not for recovery does not install its result, so it
+// writes no new MANIFEST. The write is the same as in
+// DBImpl::ResumeImpl(): an empty edit, which starts a new MANIFEST because the
+// failed write closed the old one. After the write succeeds, the quarantine is
+// empty, and this runs a full purge of obsolete files, which also deletes the
+// MANIFEST files older than the new one (see the comment at the purge).
+// If that write fails, this sets its own error as a background error with
+// reason kManifestWrite and returns it, and the soft error is not cleared. That
+// error is a hard error for a NoSpace or retryable error, so writes stop. The
+// later retry by the SstFileManager, or a DB::Resume() call, then runs the
+// full recovery of DBImpl::ResumeImpl(), which flushes all column families. A
+// non-retryable IOError is a fatal error, and only a reopen recovers from it.
+Status ErrorHandler::WriteNewManifestBeforeDirectClear() {
+  db_mutex_->AssertHeld();
+  VersionSet* const versions = db_->versions_.get();
+  if (files_to_quarantine_.empty() && versions->io_status().ok()) {
+    return Status::OK();
+  }
+  if (db_->shutdown_initiated_) {
+    // As in DBImpl::ResumeImpl(): the SstFileManager then stops this
+    // recovery, and the close does not wait for a MANIFEST write.
+    return Status::ShutdownInProgress();
+  }
+  const ReadOptions read_options(Env::IOActivity::kFlush);
+  const WriteOptions write_options(Env::IOActivity::kFlush);
+  VersionEdit edit;
+  // Commit alone, so the status is only the status of this write. Background
+  // work keeps committing while a soft error is set.
+  edit.MarkNoGroupCommit();
+  auto* cfh =
+      static_cast_with_check<ColumnFamilyHandleImpl>(db_->default_cf_handle_);
+  assert(cfh);
+  ColumnFamilyData* cfd = cfh->cfd();
+  // LogAndApply() releases and re-acquires the DB mutex while it writes.
+  Status s = versions->LogAndApply(cfd, read_options, write_options, &edit,
+                                   db_mutex_, db_->directories_.GetDbDir());
+  if (!s.ok()) {
+    // Set the status of this write, not versions->io_status(), which still
+    // holds the older error.
+    SetBGError(s, BackgroundErrorReason::kManifestWrite);
+    return s;
+  }
+  // The new MANIFEST emptied the quarantine. Delete the files that were kept
+  // only because of it with a full purge. The purge also deletes the
+  // MANIFEST files older than the new one, as the purge after a flush does:
+  // CURRENT names the new MANIFEST, so it cannot name an older one again.
+  JobContext job_context(0);
+  db_->FindObsoleteFiles(&job_context, /*force=*/true);
+  // A DB close waits for this recovery, because recovery_in_prog_ is set.
+  db_mutex_->Unlock();
+  if (job_context.HaveSomethingToDelete()) {
+    db_->PurgeObsoleteFiles(job_context);
+  }
+  job_context.Clean();
+  TEST_SYNC_POINT("ErrorHandler::WriteNewManifestBeforeDirectClear:AfterPurge");
+  db_mutex_->Lock();
+  return s;
+}
+
 Status ErrorHandler::RecoverFromBGError(bool is_manual) {
   InstrumentedMutexLock l(db_mutex_);
   const bool soft_error_no_bg_work_on_entry = soft_error_no_bg_work_;
@@ -711,7 +809,35 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
       recover_context_.flush_reason == FlushReason::kErrorRecovery &&
       !soft_error_no_bg_work_on_entry) {
     recovery_error_ = IOStatus::OK();
-    return ClearBGError();
+    Status s = WriteNewManifestBeforeDirectClear();
+    if (s.ok()) {
+      s = ClearBGError();
+    }
+    if (!s.ok() && db_->shutdown_initiated_) {
+      // As in DBImpl::ResumeImpl(): a close started while this path released
+      // the DB mutex (in the MANIFEST write or in the purge). The close waits
+      // until no recovery runs, so end this recovery instead of leaving it to
+      // a later retry by the SstFileManager, which can take long on a full
+      // disk.
+      s = Status::ShutdownInProgress();
+    }
+    if (!s.ok() && (is_manual || s.IsShutdownInProgress() ||
+                    bg_error_.severity() >= Status::Severity::kFatalError)) {
+      // Same rule as at the end of this function.
+      recovery_in_prog_ = false;
+    }
+    // DBImpl::CloseHelper() waits on bg_cv_ until ReadyForShutdown(). This
+    // path can change recovery_in_prog_ (here or in ClearBGError()), and a
+    // close can start waiting while WriteNewManifestBeforeDirectClear()
+    // releases the DB mutex. DBImpl::ResumeImpl() signals in the same way.
+    db_->bg_cv_.SignalAll();
+    if (!s.ok() && bg_error_.severity() >= Status::Severity::kFatalError) {
+      // The SstFileManager stops retrying only for a status with a fatal
+      // severity. The status of the failed MANIFEST write has no severity, so
+      // return the fatal background error instead.
+      return bg_error_;
+    }
+    return s;
   }
 
   // Reset recovery_error_. We will use this to record any errors that happen
@@ -753,6 +879,13 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
   if (bg_error_.ok() || io_error.ok()) {
     return;
   }
+  if (bg_error_.severity() >= Status::Severity::kFatalError) {
+    // A retryable error can come after a fatal or unrecoverable error. Its
+    // severity is lower, so bg_error_ keeps the fatal error. No recovery can
+    // clear that error: RecoverFromRetryableBGIOError() stops after its first
+    // ResumeImpl() call. So no recovery thread starts here.
+    return;
+  }
   if (db_options_.max_bgerror_resume_count <= 0 || recovery_in_prog_) {
     // Auto resume BG error is not enabled
     return;
@@ -772,6 +905,12 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
   // Needs to be set in the same lock hold as setting BG error, otherwise
   // intervening writes could see a BG error without a recovery and bail out.
   recovery_in_prog_ = true;
+  // This sync point runs with the DB mutex held. So a test callback here must
+  // not take the DB mutex (for example, through TEST_IsRecoveryInProgress()
+  // or TEST_GetBGError()), and a test must not make this point wait for
+  // another point in a dependency. Use it only as the point that others wait
+  // for.
+  TEST_SYNC_POINT("StartRecoverFromRetryableBGIOError:RecoveryInProgress");
 
   if (recovery_thread_) {
     // Ensure only one thread can execute the join().

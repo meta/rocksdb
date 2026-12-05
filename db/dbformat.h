@@ -8,9 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
-#include <stdio.h>
-
 #include <array>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1142,7 +1141,7 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
 struct RangeTombstone {
   Slice start_key_;
   Slice end_key_;
-  SequenceNumber seq_;
+  SequenceNumber seq_ = 0;
   // TODO: we should optimize the storage here when user-defined timestamp
   //  is NOT enabled: they currently take up (16 + 32 + 32) bytes per tombstone.
   Slice ts_;

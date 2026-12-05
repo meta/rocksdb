@@ -8,8 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -60,6 +59,9 @@ class BlockBasedTableFactory : public TableFactory {
 
   const char* Name() const override { return kBlockBasedTableName(); }
 
+  Status FileIsValidTable(const IOOptions& io_options, FSRandomAccessFile& file,
+                          uint64_t file_size, bool* matches) const override;
+
   using TableFactory::NewTableReader;
   Status NewTableReader(
       const ReadOptions& ro, const TableReaderOptions& table_reader_options,
@@ -79,6 +81,8 @@ class BlockBasedTableFactory : public TableFactory {
   std::string GetPrintableOptions() const override;
 
   bool IsDeleteRangeSupported() const override { return true; }
+
+  bool IsRecordCountSupported() const override { return true; }
 
   std::unique_ptr<TableFactory> Clone() const override {
     return std::make_unique<BlockBasedTableFactory>(*this);
@@ -109,6 +113,7 @@ class BlockBasedTableFactory : public TableFactory {
   // Share some state among cloned instances
   struct SharedState {
     std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr;
+    std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr;
     TailPrefetchStats tail_prefetch_stats;
   };
   std::shared_ptr<SharedState> shared_state_;

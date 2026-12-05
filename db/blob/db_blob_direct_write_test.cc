@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <functional>
 #include <future>
 #include <limits>
@@ -113,6 +114,36 @@ class RecordingBlobDirectWritePartitionStrategy
 };
 
 namespace {
+
+// Compares user keys without regard to ASCII case, so "Key" and "key" are the
+// same user key with different bytes. Tests use it to check that blob reads
+// verify the key bytes that were written, not the bytes of the lookup key.
+class CaseInsensitiveComparator : public Comparator {
+ public:
+  const char* Name() const override {
+    return "DBBlobDirectWriteTest.CaseInsensitiveComparator";
+  }
+
+  int Compare(const Slice& a, const Slice& b) const override {
+    const size_t min_size = std::min(a.size(), b.size());
+    for (size_t i = 0; i < min_size; ++i) {
+      const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+      const int cb = std::tolower(static_cast<unsigned char>(b[i]));
+      if (ca != cb) {
+        return ca < cb ? -1 : 1;
+      }
+    }
+    if (a.size() == b.size()) {
+      return 0;
+    }
+    return a.size() < b.size() ? -1 : 1;
+  }
+
+  // Leaving the keys unchanged is always a valid separator and successor.
+  void FindShortestSeparator(std::string* /*start*/,
+                             const Slice& /*limit*/) const override {}
+  void FindShortSuccessor(std::string* /*key*/) const override {}
+};
 
 // Matches BlobDB file names so the test filesystem can special-case only active
 // blob files without changing unrelated file opens.
@@ -377,6 +408,27 @@ class DBBlobDirectWriteTest : public DBTestBase {
 
   Options GetDirectWriteOptions() {
     return wide_column_test_util::GetDirectWriteOptions(GetDefaultOptions());
+  }
+
+  // Calls GetMergeOperands() for `key` in the default column family, with
+  // room for `max_operands` operands, and returns the operands as strings.
+  Status GetMergeOperandsForTest(const ReadOptions& read_options,
+                                 const std::string& key, int max_operands,
+                                 std::vector<std::string>* operands) {
+    std::vector<PinnableSlice> slices(static_cast<size_t>(max_operands));
+    GetMergeOperandsOptions merge_operands_options;
+    merge_operands_options.expected_max_number_of_operands = max_operands;
+    int number_of_operands = 0;
+    const Status s = db_->GetMergeOperands(
+        read_options, db_->DefaultColumnFamily(), key, slices.data(),
+        &merge_operands_options, &number_of_operands);
+    operands->clear();
+    if (s.ok()) {
+      for (int i = 0; i < number_of_operands; ++i) {
+        operands->push_back(slices[i].ToString());
+      }
+    }
+    return s;
   }
 
   size_t CountBlobFiles() {
@@ -1603,6 +1655,219 @@ TEST_F(DBBlobDirectWriteTest, DirectWriteSnapshotIsolation) {
           .IsNotFound());
 
   db_->ReleaseSnapshot(snapshot);
+}
+
+// Verifies point reads, GetMergeOperands() and iterators when the base value of
+// a merge is stored in a blob file by direct write. Until a flush, the memtable
+// holds only a blob reference for the base value, so a read must fetch the base
+// value from the blob file. Get(), MultiGet(), GetEntity() and iterators then
+// apply the merge operands, and GetMergeOperands() returns the base value as
+// the oldest operand. Each case puts the blob reference in the active
+// memtable, in an immutable memtable or in an SST, and keeps the operands in
+// the active memtable. The test then flushes and checks the same results
+// again.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValue) {
+  enum class BaseLocation { kActiveMemtable, kImmutableMemtable, kSst };
+  struct TestCase {
+    BaseLocation base_location;
+    const char* name;
+  };
+  const std::array<TestCase, 3> test_cases{{
+      {BaseLocation::kActiveMemtable, "ActiveMemtable"},
+      {BaseLocation::kImmutableMemtable, "ImmutableMemtable"},
+      {BaseLocation::kSst, "Sst"},
+  }};
+
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.name);
+
+    Options options = GetDirectWriteOptions();
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    // TEST_SwitchMemtable() schedules no flush for the immutable memtable. With
+    // the default limit of 2 memtables, a later manual flush would wait for
+    // that flush to avoid a write stall, and would wait forever. A limit of 4
+    // leaves room for the immutable memtable, the active memtable and the
+    // memtable that the manual flush switches to.
+    options.max_write_buffer_number = 4;
+    DestroyAndReopen(options);
+
+    // The base value is at least min_blob_size (32 bytes), so direct write
+    // stores it in a blob file. Merge operands always stay inline. The keys
+    // "a" and "z" around "key" make the iterators step over "key" in both
+    // directions.
+    const std::string base_value(96, 'b');
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Put("key", base_value));
+    ASSERT_OK(Put("z", "vz"));
+    if (test_case.base_location == BaseLocation::kImmutableMemtable) {
+      ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    } else if (test_case.base_location == BaseLocation::kSst) {
+      ASSERT_OK(Flush());
+    }
+    ASSERT_OK(Merge("key", "op1"));
+    ASSERT_OK(Merge("key", "op2"));
+
+    const std::string expected = base_value + ",op1,op2";
+    auto verify_reads = [&]() {
+      ASSERT_EQ(Get("key"), expected);
+
+      std::vector<std::string> values;
+      const std::vector<Status> statuses =
+          db_->MultiGet(ReadOptions(), {"key"}, &values);
+      ASSERT_OK(statuses[0]);
+      ASSERT_EQ(values[0], expected);
+
+      PinnableWideColumns columns;
+      ASSERT_OK(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "key",
+                               &columns));
+      ASSERT_EQ(columns.columns(),
+                WideColumns({{kDefaultWideColumnName, expected}}));
+
+      // A flush can merge the operands into one value, so join the returned
+      // operands the same way the merge operator does.
+      std::vector<std::string> operands;
+      ASSERT_OK(GetMergeOperandsForTest(ReadOptions(), "key",
+                                        /*max_operands=*/3, &operands));
+      std::string joined_operands;
+      for (size_t i = 0; i < operands.size(); ++i) {
+        if (i > 0) {
+          joined_operands += ',';
+        }
+        joined_operands += operands[i];
+      }
+      ASSERT_EQ(joined_operands, expected);
+
+      // Contents() scans forward and backward and checks that both agree.
+      const std::string expected_scan = "(a->va)(key->" + expected + ")(z->vz)";
+      ASSERT_EQ(Contents(), expected_scan);
+      // Makes reverse iteration seek to the newest version of "key" instead
+      // of stepping over its older versions, then restores the default (8).
+      ASSERT_OK(
+          dbfull()->SetOptions({{"max_sequential_skip_in_iterations", "1"}}));
+      ASSERT_EQ(Contents(), expected_scan);
+      ASSERT_OK(dbfull()->SetOptions(
+          {{"max_sequential_skip_in_iterations",
+            std::to_string(options.max_sequential_skip_in_iterations)}}));
+
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      iter->SeekForPrev("key");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "key");
+      ASSERT_EQ(iter->value(), expected);
+      iter->Prev();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "a");
+      ASSERT_OK(iter->status());
+    };
+
+    {
+      SCOPED_TRACE("before flush");
+      verify_reads();
+    }
+    ASSERT_OK(Flush());
+    {
+      SCOPED_TRACE("after flush");
+      verify_reads();
+    }
+  }
+}
+
+// Verifies GetMergeOperands() when the newest entry of a key is a blob
+// reference in the memtable with no merge operand on top. It returns the value
+// from the blob file as the only operand.
+TEST_F(DBBlobDirectWriteTest, DirectWriteGetMergeOperandsOnBlobValue) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  // At least min_blob_size (32 bytes), so direct write stores it in a blob
+  // file.
+  const std::string value(96, 'b');
+  ASSERT_OK(Put("key", value));
+
+  std::vector<std::string> operands;
+  ASSERT_OK(GetMergeOperandsForTest(ReadOptions(), "key", /*max_operands=*/1,
+                                    &operands));
+  ASSERT_EQ(operands, std::vector<std::string>({value}));
+}
+
+// Verifies a merge read on top of a blob base value in the memtable with
+// inplace_update_support. The read releases the memtable lock of the key
+// before it reads the blob, so it must use its own copy of the blob reference.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValueInplaceUpdate) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.inplace_update_support = true;
+  DestroyAndReopen(options);
+
+  const std::string base_value(96, 'b');
+  ASSERT_OK(Put("key", base_value));
+  ASSERT_OK(Merge("key", "op1"));
+
+  ASSERT_EQ(Get("key"), base_value + ",op1");
+  std::vector<std::string> operands;
+  ASSERT_OK(GetMergeOperandsForTest(ReadOptions(), "key", /*max_operands=*/2,
+                                    &operands));
+  ASSERT_EQ(operands, std::vector<std::string>({base_value, "op1"}));
+}
+
+// Verifies that a merge read checks the blob record against the key that was
+// written. With a case-insensitive comparator, the base value is written as
+// "Key" and read through "key", which is the same user key with different
+// bytes.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValueUsesStoredKey) {
+  static CaseInsensitiveComparator comparator;
+  Options options = GetDirectWriteOptions();
+  options.comparator = &comparator;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  const std::string base_value(96, 'b');
+  ASSERT_OK(Put("Key", base_value));
+  ASSERT_OK(Merge("key", "op1"));
+
+  ReadOptions read_options;
+  read_options.verify_checksums = true;
+  std::string value;
+  ASSERT_OK(db_->Get(read_options, db_->DefaultColumnFamily(), "key", &value));
+  ASSERT_EQ(value, base_value + ",op1");
+
+  std::vector<std::string> operands;
+  ASSERT_OK(GetMergeOperandsForTest(read_options, "key", /*max_operands=*/2,
+                                    &operands));
+  ASSERT_EQ(operands, std::vector<std::string>({base_value, "op1"}));
+}
+
+// Verifies that a merge read on top of a blob base value in the memtable
+// returns Incomplete with kBlockCacheTier. The blob file is still open for
+// direct write, and reading such a file needs I/O, which kBlockCacheTier does
+// not allow. KeyMayExist() uses kBlockCacheTier too, so it must report that it
+// did not find the value.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValueBlockCacheTier) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("key", std::string(96, 'b')));
+  ASSERT_OK(Merge("key", "op1"));
+
+  ReadOptions read_options;
+  read_options.read_tier = kBlockCacheTier;
+  std::string value;
+  ASSERT_EQ(
+      db_->Get(read_options, db_->DefaultColumnFamily(), "key", &value).code(),
+      Status::kIncomplete);
+
+  std::vector<std::string> operands;
+  ASSERT_EQ(GetMergeOperandsForTest(read_options, "key", /*max_operands=*/2,
+                                    &operands)
+                .code(),
+            Status::kIncomplete);
+
+  bool value_found = true;
+  ASSERT_TRUE(db_->KeyMayExist(ReadOptions(), db_->DefaultColumnFamily(), "key",
+                               &value, &value_found));
+  ASSERT_FALSE(value_found);
 }
 
 TEST_F(DBBlobDirectWriteTest,

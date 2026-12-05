@@ -274,6 +274,8 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.file_checksum_gen_factory =
       immutable_db_options.file_checksum_gen_factory;
   options.best_efforts_recovery = immutable_db_options.best_efforts_recovery;
+  options.best_efforts_blob_db_repair =
+      immutable_db_options.best_efforts_blob_db_repair;
   options.max_bgerror_resume_count =
       immutable_db_options.max_bgerror_resume_count;
   options.bgerror_resume_retry_interval =
@@ -430,6 +432,8 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.memtable_avg_op_scan_flush_trigger;
   cf_opts->min_tombstones_for_range_conversion =
       moptions.min_tombstones_for_range_conversion;
+  cf_opts->range_tombstone_conversion_cache_invalidation_threshold =
+      moptions.range_tombstone_conversion_cache_invalidation_threshold;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
@@ -765,6 +769,15 @@ static bool ParseOptionHelper(void* opt_address, const OptionType& opt_type,
       return ParseEnum<Temperature>(temperature_string_map, value,
                                     static_cast<Temperature*>(opt_address));
     }
+    case OptionType::kEnv:
+    case OptionType::kEnum:
+    case OptionType::kStruct:
+    case OptionType::kVector:
+    case OptionType::kConfigurable:
+    case OptionType::kCustomizable:
+    case OptionType::kArray:
+    case OptionType::kStringMap:
+    case OptionType::kUnknown:
     default:
       return false;
   }
@@ -854,6 +867,15 @@ bool SerializeSingleOptionHelper(const void* opt_address,
           temperature_string_map, *static_cast<const Temperature*>(opt_address),
           value);
     }
+    case OptionType::kEnv:
+    case OptionType::kEnum:
+    case OptionType::kStruct:
+    case OptionType::kVector:
+    case OptionType::kConfigurable:
+    case OptionType::kCustomizable:
+    case OptionType::kArray:
+    case OptionType::kStringMap:
+    case OptionType::kUnknown:
     default:
       return false;
   }
@@ -1578,6 +1600,15 @@ static bool AreOptionsEqual(OptionType type, const void* this_offset,
       return IsOptionEqual<std::string>(this_offset, that_offset);
     case OptionType::kTemperature:
       return IsOptionEqual<Temperature>(this_offset, that_offset);
+    case OptionType::kEnv:
+    case OptionType::kEnum:
+    case OptionType::kStruct:
+    case OptionType::kVector:
+    case OptionType::kConfigurable:
+    case OptionType::kCustomizable:
+    case OptionType::kArray:
+    case OptionType::kStringMap:
+    case OptionType::kUnknown:
     default:
       return false;
   }  // End switch

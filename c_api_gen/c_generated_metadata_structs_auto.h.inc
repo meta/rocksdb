@@ -352,6 +352,12 @@ extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_compaction_file_info_oldest_blob_file_number(
     const rocksdb_compaction_file_info_t* info);
 
+extern ROCKSDB_LIBRARY_API uint64_t rocksdb_compaction_file_info_file_size(
+    const rocksdb_compaction_file_info_t* info);
+
+extern ROCKSDB_LIBRARY_API uint32_t rocksdb_compaction_file_info_temperature(
+    const rocksdb_compaction_file_info_t* info);
+
 /* BlobFileAdditionInfo */
 
 extern ROCKSDB_LIBRARY_API const char*

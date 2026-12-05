@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -705,6 +706,45 @@ TEST_F(VersionBuilderTest, ApplyFileDeletionAndAddition) {
   UnrefFilesInVersion(&new_vstorage);
 }
 
+// A level reaches the builder from a decoded MANIFEST record or from caller-
+// supplied import metadata, and indexes the builder's per-level state directly.
+TEST_F(VersionBuilderTest, ApplyRejectsNegativeLevel) {
+  UpdateVersionStorageInfo();
+
+  EnvOptions env_options;
+  constexpr TableCache* table_cache = nullptr;
+  constexpr VersionSet* version_set = nullptr;
+  constexpr uint64_t file_number = 2345;
+
+  {
+    VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                           version_set);
+    VersionEdit edit;
+    edit.AddFile(std::numeric_limits<int>::min(), file_number, /*path_id=*/0,
+                 /*file_size=*/100, GetInternalKey("bar"),
+                 GetInternalKey("foo"), /*smallest_seqno=*/100,
+                 /*largest_seqno=*/1000, /*marked_for_compaction=*/false,
+                 Temperature::kUnknown, kInvalidBlobFileNumber,
+                 kUnknownOldestAncestorTime, kUnknownFileCreationTime,
+                 kUnknownEpochNumber, kUnknownFileChecksum,
+                 kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
+                 /* user_defined_timestamps_persisted */ true);
+    const Status s = builder.Apply(&edit);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
+
+  {
+    // -1 is also the "not in the LSM tree" level, so for a file the builder has
+    // never seen it slips past the level-mismatch check.
+    VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                           version_set);
+    VersionEdit edit;
+    edit.DeleteFile(-1, file_number);
+    const Status s = builder.Apply(&edit);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
+}
+
 TEST_F(VersionBuilderTest, ApplyFileAdditionAlreadyInBase) {
   constexpr int level = 1;
   constexpr uint64_t file_number = 2345;
@@ -1152,6 +1192,88 @@ TEST_F(VersionBuilderTest, ApplyBlobFileGarbageFileNotFound) {
   const Status s = builder.Apply(&edit);
   ASSERT_TRUE(s.IsCorruption());
   ASSERT_TRUE(std::strstr(s.getState(), "Blob file #1234 not found"));
+}
+
+TEST_F(VersionBuilderTest, DroppedBlobFiles) {
+  // Table file 1 references blob file 10, which is in the base version.
+  AddBlob(/* blob_file_number */ 10, /* total_blob_count */ 100,
+          /* total_blob_bytes */ 1000, /* checksum_method */ std::string(),
+          /* checksum_value */ std::string(), BlobFileMetaData::LinkedSsts{1},
+          /* garbage_blob_count */ 0, /* garbage_blob_bytes */ 0);
+  AddDummyFile(/* table_file_number */ 1, /* blob_file_number */ 10,
+               /* epoch_number */ 1);
+  UpdateVersionStorageInfo();
+
+  EnvOptions env_options;
+  constexpr TableCache* table_cache = nullptr;
+  constexpr VersionSet* version_set = nullptr;
+  constexpr bool force_consistency_checks = false;
+
+  auto save_new_version = [&](VersionBuilder* builder,
+                              VersionStorageInfo* base_vstorage) {
+    auto vstorage = std::make_unique<VersionStorageInfo>(
+        &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel,
+        base_vstorage, force_consistency_checks,
+        EpochNumberRequirement::kMightMissing, nullptr, 0,
+        OffpeakTimeOption(options_.daily_offpeak_time_utc),
+        PeriodicCompactionPhaseParams{});
+    EXPECT_OK(builder->SaveTo(vstorage.get()));
+    UpdateVersionStorageInfo(vstorage.get());
+    return vstorage;
+  };
+
+  // Blob file 5 is older than every blob file a table file references and
+  // blob file 10 is in the version, so only blob files 12 and 15 stay
+  // dropped.
+  VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                         version_set);
+  VersionEdit edit;
+  for (const uint64_t blob_file_number :
+       std::vector<uint64_t>{15, 5, 12, 10, 12}) {
+    edit.AddDroppedBlobFile(blob_file_number);
+  }
+  ASSERT_OK(builder.Apply(&edit));
+  const std::unique_ptr<VersionStorageInfo> new_vstorage =
+      save_new_version(&builder, &vstorage_);
+  ASSERT_EQ(new_vstorage->GetDroppedBlobFiles(),
+            (std::vector<uint64_t>{12, 15}));
+  ASSERT_TRUE(new_vstorage->IsDroppedBlobFile(12));
+  ASSERT_TRUE(new_vstorage->IsDroppedBlobFile(15));
+  ASSERT_FALSE(new_vstorage->IsDroppedBlobFile(10));
+
+  // Dropped blob files carry over while a table file can reference them.
+  VersionBuilder second_builder(env_options, &ioptions_, table_cache,
+                                new_vstorage.get(), version_set);
+  VersionEdit second_edit;
+  AddDummyFileToEdit(&second_edit, /* table_file_number */ 2,
+                     /* blob_file_number */ 10, /* epoch_number */ 2);
+  ASSERT_OK(second_builder.Apply(&second_edit));
+  const std::unique_ptr<VersionStorageInfo> second_vstorage =
+      save_new_version(&second_builder, new_vstorage.get());
+  ASSERT_EQ(second_vstorage->GetDroppedBlobFiles(),
+            (std::vector<uint64_t>{12, 15}));
+
+  // Once every table file only references newer blob files, blob files 12
+  // and 15 can no longer be referenced and are forgotten.
+  VersionBuilder third_builder(env_options, &ioptions_, table_cache,
+                               second_vstorage.get(), version_set);
+  VersionEdit third_edit;
+  third_edit.DeleteFile(/* level */ 0, /* file_number */ 1);
+  third_edit.DeleteFile(/* level */ 0, /* file_number */ 2);
+  third_edit.AddBlobFile(/* blob_file_number */ 20, /* total_blob_count */ 100,
+                         /* total_blob_bytes */ 1000,
+                         /* checksum_method */ std::string(),
+                         /* checksum_value */ std::string());
+  AddDummyFileToEdit(&third_edit, /* table_file_number */ 3,
+                     /* blob_file_number */ 20, /* epoch_number */ 3);
+  ASSERT_OK(third_builder.Apply(&third_edit));
+  const std::unique_ptr<VersionStorageInfo> third_vstorage =
+      save_new_version(&third_builder, second_vstorage.get());
+  ASSERT_TRUE(third_vstorage->GetDroppedBlobFiles().empty());
+
+  UnrefFilesInVersion(third_vstorage.get());
+  UnrefFilesInVersion(second_vstorage.get());
+  UnrefFilesInVersion(new_vstorage.get());
 }
 
 TEST_F(VersionBuilderTest, BlobFileGarbageOverflow) {

@@ -22,10 +22,12 @@
 #include "logging/auto_roll_logger.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
+#include "options/options_parser.h"
 #include "rocksdb/convenience.h"
-#include "rocksdb/utilities/options_util.h"
+#include "rocksdb/table.h"
 #include "util/atomic.h"
 #include "util/cast_util.h"
+#include "util/string_util.h"
 #include "util/write_batch_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -1090,7 +1092,7 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
                         cfd->GetName().c_str());
         continue;
       }
-      VersionStorageInfo::LevelSummaryStorage tmp;
+      VersionStorageInfo::LevelSummaryStorage tmp{};
       ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                       "[%s] Level summary: %s\n", cfd->GetName().c_str(),
                       cfd->current()->storage_info()->LevelSummary(&tmp));
@@ -1184,8 +1186,8 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
   JobContext purge_files_job_context(0);
   {
     InstrumentedMutexLock lock_guard(&mutex_);
-    // Currently, secondary instance does not own the database files, thus it
-    // is unnecessary for the secondary to force full scan.
+    // Closes the files the primary deleted. A non-owner never scans the
+    // directories (see FindObsoleteFiles()).
     FindObsoleteFiles(&purge_files_job_context, /*force=*/false);
   }
   if (purge_files_job_context.HaveSomethingToDelete()) {
@@ -1193,6 +1195,12 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
   }
   purge_files_job_context.Clean();
   return s;
+}
+
+bool DBImplSecondary::SecondaryHasMissingFiles() {
+  mutex_.AssertHeld();
+  return static_cast_with_check<ReactiveVersionSet>(versions_.get())
+      ->NewestStateHasMissingFiles();
 }
 
 Status DB::OpenAsSecondary(const Options& options, const std::string& dbname,
@@ -1984,7 +1992,8 @@ Status DBImplSecondary::CompactWithoutInstallation(
     const ReadOptions read_options(Env::IOActivity::kCompaction);
     for (const auto& level_files : input_files) {
       for (FileMetaData* file_meta : level_files.files) {
-        version->MaybeInitializeFileMetaData(read_options, file_meta);
+        version->MaybeInitializeFileMetaData(
+            read_options, file_meta, /*populate_referenced_blob_bytes=*/false);
       }
     }
   }
@@ -2012,7 +2021,8 @@ Status DBImplSecondary::CompactWithoutInstallation(
   // The worker re-derives per-key placement from its own MANIFEST view, which
   // can be newer than the primary's input version. The primary installs
   // proximal-level outputs according to its own decisions, so decline on any
-  // disagreement and let the CompactionService fall back to local compaction.
+  // disagreement. The result records the decline so that the primary runs the
+  // compaction locally, even if the CompactionService reports a failure.
   // A proximal_level of 0 means an older primary that sent no decisions.
   bool placement_mismatch =
       input.proximal_level != 0 &&
@@ -2039,6 +2049,8 @@ Status DBImplSecondary::CompactWithoutInstallation(
         "Remote compaction worker's per-key placement differs from the "
         "primary's");
     c->ReleaseCompactionFiles(s);
+    result->status = s;
+    result->per_key_placement_mismatch = true;
     return s;
   }
 
@@ -2091,6 +2103,76 @@ Status DBImplSecondary::CompactWithoutInstallation(
   return s;
 }
 
+namespace {
+// Creates the column family's table factory from its TableOptions section in
+// the OPTIONS file, failing on a component that cannot be created instead of
+// ignoring it. Unknown options are ignored as Parse() does, only in a file a
+// newer RocksDB wrote.
+Status CheckTableFactoryFromOptionsFile(const ConfigOptions& config_options,
+                                        const RocksDBOptionsParser& parser,
+                                        const std::string& cf_name) {
+  const RocksDBOptionsParser::TableOptionsSection* section =
+      parser.GetCFTableOptionsSection(cf_name);
+  if (section == nullptr) {
+    return Status::OK();
+  }
+  ConfigOptions strict_options = config_options;
+  strict_options.ignore_unknown_options =
+      config_options.ignore_unknown_options && parser.WrittenByNewerVersion();
+  strict_options.ignore_unsupported_options = false;
+  std::shared_ptr<TableFactory> table_factory;
+  Status s = TableFactory::CreateFromString(
+      strict_options, section->table_factory_id, &table_factory);
+  if (s.ok()) {
+    s = table_factory->ConfigureFromMap(strict_options, section->opt_map);
+  }
+  if (!s.ok()) {
+    return Status::NotSupported(
+        "Cannot create the table factory of column family " + cf_name +
+            " from the OPTIONS file",
+        s.ToString());
+  }
+  // A table factory may leave a component it cannot create null without an
+  // error (BlockBasedTableFactory does for a filter_policy that is not
+  // registered), so look for one the file sets but the created factory lacks.
+  for (const auto& [name, file_value] : section->opt_map) {
+    if (file_value.empty() || file_value == kNullptrString) {
+      continue;
+    }
+    std::string created_value;
+    if (table_factory->GetOption(strict_options, name, &created_value).ok() &&
+        created_value == kNullptrString) {
+      return Status::NotSupported("Cannot create " + name + "=" + file_value +
+                                  " in the table factory of column family " +
+                                  cf_name + " from the OPTIONS file");
+    }
+  }
+  return Status::OK();
+}
+
+// Returns the prefix_extractor value that `options_map`, or else the OPTIONS
+// file, sets for the column family, or an empty string if neither sets one.
+std::string PrefixExtractorFromOptions(
+    const RocksDBOptionsParser& parser, const std::string& cf_name,
+    const std::unordered_map<std::string, std::string>& options_map) {
+  const std::string kPrefixExtractor = "prefix_extractor";
+  if (const auto it = options_map.find(kPrefixExtractor);
+      it != options_map.end()) {
+    return it->second;
+  }
+  const std::vector<std::string>& cf_names = *parser.cf_names();
+  for (size_t i = 0; i < cf_names.size(); ++i) {
+    if (cf_names[i] != cf_name) {
+      continue;
+    }
+    const auto& cf_opt_map = parser.cf_opt_maps()->at(i);
+    const auto it = cf_opt_map.find(kPrefixExtractor);
+    return it == cf_opt_map.end() ? std::string() : it->second;
+  }
+  return std::string();
+}
+}  // namespace
+
 Status DB::OpenAndCompact(
     const OpenAndCompactOptions& options, const std::string& name,
     const std::string& output_directory, const std::string& input,
@@ -2122,10 +2204,17 @@ Status DB::OpenAndCompact(
   std::string options_file_name =
       OptionsFileName(name, compaction_input.options_file_number);
 
-  s = LoadOptionsFromFile(config_options, options_file_name, &base_db_options,
-                          &all_column_families);
+  RocksDBOptionsParser options_parser;
+  s = options_parser.Parse(config_options, options_file_name,
+                           config_options.env->GetFileSystem().get());
   if (!s.ok()) {
     return s;
+  }
+  base_db_options = *options_parser.db_opt();
+  all_column_families.reserve(options_parser.cf_opts()->size());
+  for (size_t i = 0; i < options_parser.cf_opts()->size(); ++i) {
+    all_column_families.emplace_back(options_parser.cf_names()->at(i),
+                                     options_parser.cf_opts()->at(i));
   }
 
   // 3. Options to Override
@@ -2176,8 +2265,49 @@ Status DB::OpenAndCompact(
       cf.options.compaction_filter = override_options.compaction_filter;
       cf.options.compaction_filter_factory =
           override_options.compaction_filter_factory;
-      cf.options.prefix_extractor = override_options.prefix_extractor;
-      cf.options.table_factory = override_options.table_factory;
+      if (override_options.prefix_extractor != nullptr) {
+        cf.options.prefix_extractor = override_options.prefix_extractor;
+      } else if (cf.options.prefix_extractor == nullptr) {
+        // Parsing the OPTIONS file ignores a prefix extractor it cannot
+        // create, so the output files would silently lose their prefix
+        // filters.
+        const std::string requested = PrefixExtractorFromOptions(
+            options_parser, cf.name, override_options.options_map);
+        if (!requested.empty() && requested != kNullptrString) {
+          ROCKS_LOG_WARN(db_options.info_log,
+                         "Remote compaction cannot create prefix_extractor=%s "
+                         "of column family %s, so its output files have no "
+                         "prefix filter",
+                         requested.c_str(), cf.name.c_str());
+        }
+      }
+      if (override_options.table_factory) {
+        cf.options.table_factory = override_options.table_factory;
+      } else {
+        // Parsing the OPTIONS file ignores components it cannot create, so
+        // check that the table factory lost none.
+        s = CheckTableFactoryFromOptionsFile(config_options, options_parser,
+                                             cf.name);
+        if (s.ok() && !cf.options.table_factory) {
+          s = Status::NotSupported(
+              "No table factory for column family " + cf.name +
+              " after applying CompactionServiceOptionsOverride::options_map");
+        }
+        if (!s.ok()) {
+          ROCKS_LOG_WARN(db_options.info_log,
+                         "Remote compaction cannot use the table factory in "
+                         "%s: %s",
+                         options_file_name.c_str(), s.ToString().c_str());
+          return s;
+        }
+        if (options_parser.WrittenByNewerVersion()) {
+          ROCKS_LOG_WARN(db_options.info_log,
+                         "%s was written by a newer RocksDB, so table options "
+                         "of column family %s that this RocksDB does not know "
+                         "are ignored",
+                         options_file_name.c_str(), cf.name.c_str());
+        }
+      }
       cf.options.sst_partitioner_factory =
           override_options.sst_partitioner_factory;
       cf.options.table_properties_collector_factories =
@@ -2301,7 +2431,16 @@ Status DB::OpenAndCompact(
       break;
     }
   }
-  assert(cfh);
+  if (cfh == nullptr) {
+    // The OPTIONS file named by the input does not list this column family, so
+    // step 4 did not open it.
+    for (auto& handle : handles) {
+      delete handle;
+    }
+    db.reset();
+    return Status::InvalidArgument("Column family not found",
+                                   compaction_input.cf_name);
+  }
 
   // 7. Run the compaction without installation.
   // Output will be stored under the DB-owned staging directory.

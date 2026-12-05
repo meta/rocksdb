@@ -18,6 +18,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
 #include "db/db_impl/db_impl.h"
 #include "db/wal_manager.h"
 #include "file/file_util.h"
@@ -34,6 +35,7 @@
 #include "rocksdb/wal_iterator.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
+#include "util/defer.h"
 #include "util/file_checksum_helper.h"
 #include "utilities/copy_engine/copy_engine.h"
 
@@ -264,6 +266,14 @@ class ParallelFileMover : public CheckpointFileMover {
   std::vector<std::future<WorkItemResult>> copy_futures_;
   std::vector<PendingLink> link_pendings_;
 };
+
+bool AllTableAndBlobFilesIn(const std::vector<LiveFileStorageInfo>& files,
+                            const std::unordered_set<std::string>& paths) {
+  return std::all_of(files.begin(), files.end(), [&](const auto& file) {
+    return (file.file_type != kTableFile && file.file_type != kBlobFile) ||
+           paths.count(file.directory + "/" + file.relative_filename) > 0;
+  });
+}
 }  // namespace
 
 Status CheckpointEngine::Open(
@@ -309,7 +319,8 @@ Status CheckpointImpl::CleanStagingDirectory(
   if (s.ok()) {
     for (auto& subchild : subchildren) {
       Status del_s;
-      std::string subchild_path = full_private_path + "/" + subchild;
+      std::string subchild_path = full_private_path;
+      subchild_path.append("/").append(subchild);
       del_s = db_->GetEnv()->DeleteFile(subchild_path);
       ROCKS_LOG_INFO(info_log, "Delete file %s -- %s", subchild_path.c_str(),
                      del_s.ToString().c_str());
@@ -493,7 +504,8 @@ Status CheckpointImpl::CreateCheckpointImpl(
           &sequence_number, log_size_for_flush, &options_snapshot,
           /*get_live_table_checksum=*/false, /*atomic_flush=*/false,
           include_cf_ids, &excluded_cf_ids, &manifest_relative_filename,
-          &manifest_size);
+          &manifest_size, /*table_and_blob_file_pin=*/nullptr,
+          /*table_and_blob_files_pinned=*/nullptr);
 
       // Await any deferred work and fold in the first error before committing.
       Status finish_s = mover->Finish();
@@ -581,30 +593,28 @@ Status CheckpointImpl::CreateCheckpointImpl(
 }
 
 Status CheckpointImpl::CreateCustomCheckpoint(
-    std::function<Status(const std::string& src_dirname,
-                         const std::string& src_fname, FileType type,
-                         const Temperature temperature)>
-        link_file_cb,
-    std::function<
-        Status(const std::string& src_dirname, const std::string& src_fname,
-               uint64_t size_limit_bytes, FileType type,
-               const std::string& checksum_func_name,
-               const std::string& checksum_val, const Temperature temperature)>
-        copy_file_cb,
-    std::function<Status(const std::string& fname, const std::string& contents,
-                         FileType type)>
+    const std::function<Status(const std::string& src_dirname,
+                               const std::string& src_fname, FileType type,
+                               const Temperature temperature)>& link_file_cb,
+    const std::function<Status(
+        const std::string& src_dirname, const std::string& src_fname,
+        uint64_t size_limit_bytes, FileType type,
+        const std::string& checksum_func_name, const std::string& checksum_val,
+        const Temperature temperature)>& copy_file_cb,
+    const std::function<Status(const std::string& fname,
+                               const std::string& contents, FileType type)>&
         create_file_cb,
     uint64_t* sequence_number, uint64_t log_size_for_flush,
     bool get_live_table_checksum, bool atomic_flush,
     const std::vector<uint32_t>& include_cf_ids,
     std::vector<uint32_t>* excluded_cf_ids,
-    std::string* manifest_relative_filename, uint64_t* manifest_size) {
-  return CreateCustomCheckpoint(link_file_cb, copy_file_cb, create_file_cb,
-                                sequence_number, log_size_for_flush,
-                                /*options_snapshot=*/nullptr,
-                                get_live_table_checksum, atomic_flush,
-                                include_cf_ids, excluded_cf_ids,
-                                manifest_relative_filename, manifest_size);
+    std::string* manifest_relative_filename, uint64_t* manifest_size,
+    Cleanable* table_and_blob_file_pin, bool* table_and_blob_files_pinned) {
+  return CreateCustomCheckpoint(
+      link_file_cb, copy_file_cb, create_file_cb, sequence_number,
+      log_size_for_flush, /*options_snapshot=*/nullptr, get_live_table_checksum,
+      atomic_flush, include_cf_ids, excluded_cf_ids, manifest_relative_filename,
+      manifest_size, table_and_blob_file_pin, table_and_blob_files_pinned);
 }
 
 Status CheckpointImpl::CreateCustomCheckpoint(
@@ -624,7 +634,19 @@ Status CheckpointImpl::CreateCustomCheckpoint(
     bool get_live_table_checksum, bool atomic_flush,
     const std::vector<uint32_t>& include_cf_ids,
     std::vector<uint32_t>* excluded_cf_ids,
-    std::string* manifest_relative_filename, uint64_t* manifest_size) {
+    std::string* manifest_relative_filename, uint64_t* manifest_size,
+    Cleanable* table_and_blob_file_pin, bool* table_and_blob_files_pinned) {
+  assert(table_and_blob_file_pin == nullptr ||
+         table_and_blob_files_pinned != nullptr);
+  bool succeeded = false;
+  const Defer clear_pinned_on_failure([&]() {
+    if (!succeeded && table_and_blob_files_pinned != nullptr) {
+      *table_and_blob_files_pinned = false;
+    }
+  });
+  if (table_and_blob_files_pinned != nullptr) {
+    *table_and_blob_files_pinned = false;
+  }
   *sequence_number = db_->GetLatestSequenceNumber();
 
   LiveFilesStorageInfoOptions opts;
@@ -633,9 +655,26 @@ Status CheckpointImpl::CreateCustomCheckpoint(
   opts.atomic_flush = atomic_flush;
 
   std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin_until_success;
   {
     Status s;
-    if (include_cf_ids.empty()) {
+    if (include_cf_ids.empty() && table_and_blob_file_pin != nullptr) {
+      LiveFilesPinRequest pin_request(&pin_until_success);
+      s = db_->GetLiveFilesStorageInfo(opts, &infos);
+      if (s.ok()) {
+        *table_and_blob_files_pinned =
+            pin_request.pinned() &&
+            AllTableAndBlobFilesIn(infos, pin_request.pinned_files());
+        if (!*table_and_blob_files_pinned) {
+          ROCKS_LOG_INFO(db_->GetDBOptions().info_log,
+                         "Table and blob files not held for the checkpoint: %s",
+                         pin_request.pinned()
+                             ? "a wrapper listed files the DB did not pin"
+                             : "the DB did not pin");
+          pin_until_success.Reset();
+        }
+      }
+    } else if (include_cf_ids.empty()) {
       s = db_->GetLiveFilesStorageInfo(opts, &infos);
     } else {
       assert(excluded_cf_ids != nullptr);
@@ -661,6 +700,8 @@ Status CheckpointImpl::CreateCustomCheckpoint(
     return Status::NotSupported(
         "db_paths / cf_paths not supported for Checkpoint nor BackupEngine");
   }
+
+  TEST_SYNC_POINT("CheckpointImpl::CreateCustomCheckpoint:AfterListingFiles");
 
   bool same_fs = true;
 
@@ -719,6 +760,10 @@ Status CheckpointImpl::CreateCustomCheckpoint(
     }
   }
 
+  if (table_and_blob_file_pin != nullptr) {
+    pin_until_success.DelegateCleanupsTo(table_and_blob_file_pin);
+  }
+  succeeded = true;
   return Status::OK();
 }
 
@@ -766,28 +811,42 @@ Status CheckpointImpl::ExportColumnFamily(
     if (s.ok()) {
       db_->GetColumnFamilyMetaData(handle, &db_metadata);
 
-      s = ExportFilesInMetaData(
-          db_options, db_metadata,
-          [&](const std::string& src_dirname, const std::string& fname) {
-            ROCKS_LOG_INFO(db_options.info_log, "[%s] HardLinking %s",
-                           cf_name.c_str(), fname.c_str());
-            return db_->GetEnv()->LinkFile(src_dirname + fname,
-                                           tmp_export_dir + fname);
-          } /*link_file_cb*/,
-          [&](const std::string& src_dirname, const std::string& fname) {
-            ROCKS_LOG_INFO(db_options.info_log, "[%s] Copying %s",
-                           cf_name.c_str(), fname.c_str());
-            // FIXME: temperature handling
-            return CopyFile(db_->GetFileSystem(), src_dirname + fname,
-                            Temperature::kUnknown, tmp_export_dir + fname,
-                            Temperature::kUnknown, 0, db_options.use_fsync,
-                            nullptr);
-          } /*copy_file_cb*/);
-
-      const auto enable_status = db_->EnableFileDeletions();
-      if (s.ok()) {
-        s = enable_status;
+      // Export only copies SST files, never blob files, so an SST that
+      // references blob files could never be imported. Reject before any
+      // file is linked or copied.
+      for (const auto& level_metadata : db_metadata.levels) {
+        for (const auto& file_metadata : level_metadata.files) {
+          if (s.ok() &&
+              file_metadata.oldest_blob_file_number != kInvalidBlobFileNumber) {
+            s = Status::NotSupported(
+                "ExportColumnFamily does not support files that reference "
+                "blob files: " +
+                file_metadata.name);
+          }
+        }
       }
+
+      if (s.ok()) {
+        s = ExportFilesInMetaData(
+            db_options, db_metadata,
+            [&](const std::string& src_dirname, const std::string& fname) {
+              ROCKS_LOG_INFO(db_options.info_log, "[%s] HardLinking %s",
+                             cf_name.c_str(), fname.c_str());
+              return db_->GetEnv()->LinkFile(src_dirname + fname,
+                                             tmp_export_dir + fname);
+            } /*link_file_cb*/,
+            [&](const std::string& src_dirname, const std::string& fname) {
+              ROCKS_LOG_INFO(db_options.info_log, "[%s] Copying %s",
+                             cf_name.c_str(), fname.c_str());
+              // FIXME: temperature handling
+              return CopyFile(db_->GetFileSystem(), src_dirname + fname,
+                              Temperature::kUnknown, tmp_export_dir + fname,
+                              Temperature::kUnknown, 0, db_options.use_fsync,
+                              nullptr);
+            } /*copy_file_cb*/);
+      }
+
+      s.UpdateIfOk(db_->EnableFileDeletions());
     }
   }
 
@@ -828,6 +887,14 @@ Status CheckpointImpl::ExportColumnFamily(
         live_file_metadata.largestkey = file_metadata.largestkey;
         live_file_metadata.oldest_blob_file_number =
             file_metadata.oldest_blob_file_number;
+        live_file_metadata.oldest_ancestor_time =
+            file_metadata.oldest_ancestor_time;
+        live_file_metadata.file_creation_time =
+            file_metadata.file_creation_time;
+        live_file_metadata.db_ownership_start_time =
+            file_metadata.db_ownership_start_time;
+        live_file_metadata.data_file_provenance =
+            file_metadata.data_file_provenance;
         live_file_metadata.epoch_number = file_metadata.epoch_number;
         live_file_metadata.level = level_metadata.level;
         live_file_metadata.smallest = file_metadata.smallest;
@@ -845,9 +912,15 @@ Status CheckpointImpl::ExportColumnFamily(
     std::vector<std::string> subchildren;
     const auto cleanup_dir =
         moved_to_user_specified_dir ? export_dir : tmp_export_dir;
-    db_->GetEnv()->GetChildren(cleanup_dir, &subchildren);
+    const auto children_status =
+        db_->GetEnv()->GetChildren(cleanup_dir, &subchildren);
+    if (!children_status.ok()) {
+      ROCKS_LOG_WARN(db_options.info_log, "Failed to list dir %s: %s",
+                     cleanup_dir.c_str(), children_status.ToString().c_str());
+    }
     for (const auto& subchild : subchildren) {
-      const auto subchild_path = cleanup_dir + "/" + subchild;
+      std::string subchild_path = cleanup_dir;
+      subchild_path.append("/").append(subchild);
       const auto status = db_->GetEnv()->DeleteFile(subchild_path);
       if (!status.ok()) {
         ROCKS_LOG_WARN(db_options.info_log, "Failed to cleanup file %s: %s",
@@ -865,12 +938,10 @@ Status CheckpointImpl::ExportColumnFamily(
 
 Status CheckpointImpl::ExportFilesInMetaData(
     const DBOptions& db_options, const ColumnFamilyMetaData& metadata,
-    std::function<Status(const std::string& src_dirname,
-                         const std::string& src_fname)>
-        link_file_cb,
-    std::function<Status(const std::string& src_dirname,
-                         const std::string& src_fname)>
-        copy_file_cb) {
+    const std::function<Status(const std::string& src_dirname,
+                               const std::string& src_fname)>& link_file_cb,
+    const std::function<Status(const std::string& src_dirname,
+                               const std::string& src_fname)>& copy_file_cb) {
   Status s;
   auto hardlink_file = true;
 

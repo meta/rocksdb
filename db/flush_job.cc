@@ -1044,6 +1044,9 @@ Status FlushJob::WriteLevel0Table() {
           &oldest_ancestor_time);
       meta_.oldest_ancestor_time = oldest_ancestor_time;
       meta_.file_creation_time = current_time;
+      meta_.db_ownership_start_time = current_time;
+      meta_.data_file_provenance =
+          DataFileProvenanceForOrigin(DataFileProvenance::Origin::kFlush);
 
       uint64_t memtable_payload_bytes = 0;
       uint64_t memtable_garbage_bytes = 0;
@@ -1060,9 +1063,8 @@ Status FlushJob::WriteLevel0Table() {
           output_compression_, mutable_cf_options_.compression_opts,
           cfd_->GetID(), cfd_->GetName(), 0 /* level */,
           current_time /* newest_key_time */, false /* is_bottommost */,
-          TableFileCreationReason::kFlush, oldest_key_time, current_time,
-          db_id_, db_session_id_, 0 /* target_file_size */,
-          meta_.fd.GetNumber(),
+          TableFileCreationReason::kFlush, oldest_key_time, db_id_,
+          db_session_id_, 0 /* target_file_size */, meta_.fd.GetNumber(),
           preclude_last_level_min_seqno_ == kMaxSequenceNumber
               ? preclude_last_level_min_seqno_
               : std::min(earliest_snapshot_, preclude_last_level_min_seqno_),
@@ -1097,12 +1099,8 @@ Status FlushJob::WriteLevel0Table() {
         }
       }
 
-      // Only verify on table with format collects table properties
       if (s.ok() &&
-          (mutable_cf_options_.table_factory->IsInstanceOf(
-               TableFactory::kBlockBasedTableName()) ||
-           mutable_cf_options_.table_factory->IsInstanceOf(
-               TableFactory::kPlainTableName())) &&
+          mutable_cf_options_.table_factory->IsRecordCountSupported() &&
           flush_stats.num_output_records != table_properties_.num_entries) {
         std::string msg =
             "Number of keys in flush output SST files does not match "
@@ -1240,6 +1238,10 @@ std::unique_ptr<FlushJobInfo> FlushJob::GetFlushJobInfo() const {
   info->file_path =
       MakeTableFileName(cfd_->ioptions().cf_paths[0].path, file_number);
   info->file_number = file_number;
+  info->file_size = meta_.fd.GetFileSize();
+  // A flush that kept no file has no temperature in the DB
+  info->temperature =
+      info->file_size == 0 ? Temperature::kUnknown : meta_.temperature;
   info->oldest_blob_file_number = meta_.oldest_blob_file_number;
   info->thread_id = db_options_.env->GetThreadID();
   info->job_id = job_context_->job_id;

@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 
+#include "db/db_impl/db_impl.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/merge_operator.h"
@@ -197,7 +198,7 @@ class TtlTest : public testing::Test {
   }
 
   // Runs a DeleteRange
-  void MakeDeleteRange(std::string start, std::string end,
+  void MakeDeleteRange(const std::string& start, const std::string& end,
                        ColumnFamilyHandle* cf = nullptr) {
     ASSERT_TRUE(db_ttl_);
     static WriteOptions wops;
@@ -417,9 +418,34 @@ class TtlTest : public testing::Test {
   std::unique_ptr<CompactionFilter> test_comp_filter_;
 };  // class TtlTest
 
+TEST_F(TtlTest, CloseWhileBaseDBPinnedReturnsAbortedAndCanBeRetried) {
+  OpenTtl();
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+  ASSERT_OK(db_ttl_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> files;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_ttl_->GetLiveFilesStorageInfo(opts, &files));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+
+  ASSERT_TRUE(db_ttl_->Close().IsAborted());
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key2", "value2"));
+  ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+  pin.Reset();
+  ASSERT_OK(db_ttl_->EnableFileDeletions());
+  ASSERT_OK(db_ttl_->Close());
+  CloseTtlNoDBClose();
+}
+
 #if USE_COROUTINES
 TEST_F(TtlTest, GetCoroutine) {
   options_.env = Env::Default();
+  options_.read_io_executor_threads = 1;
   OpenTtl();
   ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "value"));
 
@@ -443,6 +469,7 @@ TEST_F(TtlTest, GetCoroutine) {
 
 TEST_F(TtlTest, MultiGetCoroutine) {
   options_.env = Env::Default();
+  options_.read_io_executor_threads = 1;
   OpenTtl();
   ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "value"));
 
@@ -745,7 +772,7 @@ TEST_F(TtlTest, NewIteratorsStripTimestamps) {
         db_ttl_->Put(WriteOptions(), column_families[i], "key", values[i]));
   }
 
-  const auto verify_iterators = [&](Status status,
+  const auto verify_iterators = [&](const Status& status,
                                     std::vector<Iterator*>* iterators) {
     ASSERT_OK(status);
     ASSERT_EQ(iterators->size(), column_families.size());

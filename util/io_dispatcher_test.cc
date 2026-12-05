@@ -30,6 +30,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/perf_level.h"
+#include "rocksdb/read_source.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
 #include "table/block_based/block_based_table_builder.h"
@@ -212,10 +213,13 @@ class StalledEnv : public EnvWrapper {
 // Represents a single read operation recorded by the tracking file system
 struct ReadOp {
   enum Type { kMultiRead, kReadAsync };
-  Type type;
+  Type type = kMultiRead;
   // For MultiRead: contains all (offset, len) pairs in the request
   // For ReadAsync: contains a single (offset, len) pair
   std::vector<std::pair<uint64_t, size_t>> requests;
+  bool has_debug_context = false;
+  const std::atomic<uint8_t>* source_state = nullptr;
+  std::string request_id;
 };
 
 // Forward declaration
@@ -266,20 +270,23 @@ class ReadTrackingFS : public FileSystemWrapper {
   }
 
   // Record a MultiRead operation
-  void RecordMultiRead(const std::vector<std::pair<uint64_t, size_t>>& reqs) {
+  void RecordMultiRead(const std::vector<std::pair<uint64_t, size_t>>& reqs,
+                       IODebugContext* dbg) {
     std::lock_guard<std::mutex> lock(mutex_);
     ReadOp op;
     op.type = ReadOp::kMultiRead;
     op.requests = reqs;
+    RecordSource(dbg, &op);
     read_ops_.push_back(std::move(op));
   }
 
   // Record a ReadAsync operation
-  void RecordReadAsync(uint64_t offset, size_t len) {
+  void RecordReadAsync(uint64_t offset, size_t len, IODebugContext* dbg) {
     std::lock_guard<std::mutex> lock(mutex_);
     ReadOp op;
     op.type = ReadOp::kReadAsync;
-    op.requests.push_back({offset, len});
+    op.requests.emplace_back(offset, len);
+    RecordSource(dbg, &op);
     read_ops_.push_back(std::move(op));
   }
 
@@ -381,6 +388,19 @@ class ReadTrackingFS : public FileSystemWrapper {
   }
 
  private:
+  static void RecordSource(IODebugContext* dbg, ReadOp* op) {
+    op->has_debug_context = dbg != nullptr;
+    op->source_state = dbg != nullptr ? dbg->read_source_state.get() : nullptr;
+    if (dbg != nullptr && dbg->request_id != nullptr) {
+      op->request_id = *dbg->request_id;
+    }
+    if (op->source_state != nullptr) {
+      dbg->read_source_state->fetch_or(
+          static_cast<uint8_t>(ReadSource::kRemoteStorage),
+          std::memory_order_relaxed);
+    }
+  }
+
   // Neighbouring blocks get coalesced into one request, so locate the target
   // byte inside whichever span happens to cover it.
   void CorruptSpanLocked(uint64_t offset, const Slice& data) {
@@ -437,9 +457,9 @@ IOStatus ReadTrackingRandomAccessFile::MultiRead(FSReadRequest* reqs,
   std::vector<std::pair<uint64_t, size_t>> recorded_reqs;
   recorded_reqs.reserve(num_reqs);
   for (size_t i = 0; i < num_reqs; i++) {
-    recorded_reqs.push_back({reqs[i].offset, reqs[i].len});
+    recorded_reqs.emplace_back(reqs[i].offset, reqs[i].len);
   }
-  fs_->RecordMultiRead(recorded_reqs);
+  fs_->RecordMultiRead(recorded_reqs, dbg);
 
   // Delegate to underlying file
   IOStatus s = target()->MultiRead(reqs, num_reqs, options, dbg);
@@ -455,7 +475,7 @@ IOStatus ReadTrackingRandomAccessFile::ReadAsync(
     std::function<void(FSReadRequest&, void*)> cb, void* cb_arg,
     void** io_handle, IOHandleDeleter* del_fn, IODebugContext* dbg) {
   // Record the read operation before executing it
-  fs_->RecordReadAsync(req.offset, req.len);
+  fs_->RecordReadAsync(req.offset, req.len, dbg);
 
   // Delegate to underlying file
   return target()->ReadAsync(req, opts, cb, cb_arg, io_handle, del_fn, dbg);
@@ -474,6 +494,7 @@ struct ControlledAsyncHandle {
   char* scratch = nullptr;
   std::function<void(FSReadRequest&, void*)> cb;
   void* cb_arg = nullptr;
+  IODebugContext* dbg = nullptr;
 };
 
 // Wraps a real random-access file but defers ReadAsync() completion to
@@ -601,10 +622,15 @@ class ControlledAsyncFS : public ReadTrackingFS {
     req.offset = handle->offset;
     req.len = handle->len;
     req.scratch = handle->scratch;
+    if (handle->dbg != nullptr && handle->dbg->read_source_state != nullptr) {
+      handle->dbg->read_source_state->fetch_or(
+          static_cast<uint8_t>(ReadSource::kRemoteStorage),
+          std::memory_order_relaxed);
+    }
     // Use the wrapped file for the actual bytes; only scheduling is mocked.
     req.status =
         handle->target->Read(handle->offset, handle->len, handle->opts,
-                             &req.result, handle->scratch, nullptr /*dbg*/);
+                             &req.result, handle->scratch, handle->dbg);
     if (req.status.ok()) {
       MaybeCorruptRead(handle->offset, &req.result);
       MaybeTruncateRead(handle->offset, &req.result);
@@ -623,8 +649,8 @@ class ControlledAsyncFS : public ReadTrackingFS {
 IOStatus ControlledAsyncRandomAccessFile::ReadAsync(
     FSReadRequest& req, const IOOptions& opts,
     std::function<void(FSReadRequest&, void*)> cb, void* cb_arg,
-    void** io_handle, IOHandleDeleter* del_fn, IODebugContext* /*dbg*/) {
-  fs_->RecordReadAsync(req.offset, req.len);
+    void** io_handle, IOHandleDeleter* del_fn, IODebugContext* dbg) {
+  fs_->RecordReadAsync(req.offset, req.len, dbg);
 
   // Do not submit to the real filesystem here. The handle is queued until the
   // test explicitly completes it through ControlledAsyncFS::Poll() or
@@ -637,6 +663,7 @@ IOStatus ControlledAsyncRandomAccessFile::ReadAsync(
   handle->scratch = req.scratch;
   handle->cb = std::move(cb);
   handle->cb_arg = cb_arg;
+  handle->dbg = dbg;
 
   *io_handle = handle;
   *del_fn = [](void* arg) { delete static_cast<ControlledAsyncHandle*>(arg); };
@@ -1063,6 +1090,193 @@ class IODispatcherTest : public DBTestBase {
 };
 
 uint64_t IODispatcherTest::cur_file_num_ = 1;
+
+TEST_F(IODispatcherTest, ReadSourceDeferredPrefetchCapturesSubmissionInputs) {
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(3, &table, &handles, &table_options));
+  ASSERT_GE(handles.size(), size_t{2});
+  IODispatcherOptions dispatcher_options;
+  dispatcher_options.max_prefetch_memory_bytes =
+      BlockBasedTable::BlockSizeWithTrailer(handles[0]);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(dispatcher_options));
+
+  std::shared_ptr<IOJob> occupying_job = std::make_shared<IOJob>();
+  occupying_job->table = table.get();
+  occupying_job->block_handles = {handles[0]};
+  occupying_job->job_options.read_options.fill_cache = false;
+  std::shared_ptr<ReadSet> occupying_reads;
+  ASSERT_OK(dispatcher->SubmitJob(occupying_job, &occupying_reads));
+  ASSERT_EQ(uint64_t{1}, occupying_reads->GetNumSyncReads());
+
+  IODebugContext root;
+  root.read_source_state = std::make_shared<std::atomic<uint8_t>>(0);
+  std::weak_ptr<std::atomic<uint8_t>> submitted_state = root.read_source_state;
+  std::string request_id = "submitted-request";
+  std::shared_ptr<IOJob> deferred_job = std::make_shared<IOJob>();
+  deferred_job->table = table.get();
+  deferred_job->block_handles = {handles[0]};
+  deferred_job->job_options.read_options.fill_cache = false;
+  deferred_job->job_options.read_options.io_debug_context = &root;
+  deferred_job->job_options.read_options.request_id = &request_id;
+  std::shared_ptr<ReadSet> deferred_reads;
+  tracking_fs_->ClearReadOps();
+  ASSERT_OK(dispatcher->SubmitJob(deferred_job, &deferred_reads));
+  ASSERT_TRUE(tracking_fs_->GetReadOps().empty());
+
+  // Caller inputs stay alive but are reused after submission. Deferred work
+  // must keep the submitted byte and request ID, not read the replacement.
+  root.read_source_state = std::make_shared<std::atomic<uint8_t>>(0);
+  request_id = "replacement-request";
+  std::shared_ptr<std::atomic<uint8_t>> original_state = submitted_state.lock();
+  ASSERT_NE(nullptr, original_state);
+  std::thread releasing_thread([&] { occupying_reads->ReleaseBlock(0); });
+  releasing_thread.join();
+  const std::vector<ReadOp> reads = tracking_fs_->GetReadOps();
+  ASSERT_EQ(size_t{1}, reads.size());
+  EXPECT_EQ(original_state.get(), reads[0].source_state);
+  EXPECT_EQ("submitted-request", reads[0].request_id);
+  EXPECT_EQ(
+      ReadSource::kRemoteStorage,
+      static_cast<ReadSource>(original_state->load(std::memory_order_relaxed)));
+  EXPECT_EQ(uint8_t{0},
+            root.read_source_state->load(std::memory_order_relaxed));
+  deferred_reads.reset();
+  deferred_job.reset();
+  original_state.reset();
+  EXPECT_TRUE(submitted_state.expired());
+}
+
+TEST_F(IODispatcherTest, ReadSourceSyncPrefetchAndInactiveContext) {
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(3, &table, &handles, &table_options));
+  ASSERT_GE(handles.size(), size_t{3});
+  handles.resize(3);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+
+  for (int context_kind : {0, 1, 2}) {
+    SCOPED_TRACE(context_kind);
+    IODebugContext root;
+    if (context_kind == 2) {
+      root.read_source_state = std::make_shared<std::atomic<uint8_t>>(
+          static_cast<uint8_t>(ReadSource::kUnknown));
+    }
+    std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+    job->table = table.get();
+    job->block_handles = handles;
+    job->job_options.read_options.async_io = false;
+    job->job_options.read_options.fill_cache = false;
+    job->job_options.read_options.io_debug_context =
+        context_kind == 0 ? nullptr : &root;
+    job->job_options.io_coalesce_threshold = 1024 * 1024;
+    tracking_fs_->ClearReadOps();
+    std::shared_ptr<ReadSet> read_set;
+    ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+    ASSERT_NE(nullptr, read_set);
+    EXPECT_GT(read_set->GetNumSyncReads(), 0);
+    for (size_t i = 0; i < handles.size(); ++i) {
+      CachableEntry<Block> block;
+      ASSERT_OK(read_set->ReadIndex(i, &block));
+      ASSERT_NE(nullptr, block.GetValue());
+    }
+    const std::vector<ReadOp> reads = tracking_fs_->GetReadOps();
+    ASSERT_FALSE(reads.empty());
+    for (const ReadOp& read : reads) {
+      EXPECT_EQ(ReadOp::kMultiRead, read.type);
+      EXPECT_EQ(context_kind == 2, read.has_debug_context);
+      EXPECT_EQ(root.read_source_state.get(), read.source_state);
+    }
+    if (root.read_source_state != nullptr) {
+      EXPECT_EQ(ReadSource::kRemoteStorage,
+                static_cast<ReadSource>(
+                    root.read_source_state->load(std::memory_order_relaxed)));
+    }
+  }
+}
+
+TEST_F(IODispatcherTest, ReadSourceAsyncPrefetchRetainsStateThroughPoll) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Test requires async I/O build support");
+    return;
+  }
+  std::shared_ptr<ControlledAsyncFS> fs =
+      std::make_shared<ControlledAsyncFS>(base_fs_);
+  fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(fs);
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(
+      3, &table, &handles, &table_options, true /* use_direct_reads */,
+      kNoCompression, false /* allow_mmap_reads */, controlled_env.get()));
+  ASSERT_GE(handles.size(), size_t{3});
+  handles.resize(3);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+
+  for (int context_kind : {0, 1, 2}) {
+    SCOPED_TRACE(context_kind);
+    std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+    job->table = table.get();
+    job->block_handles = handles;
+    job->job_options.read_options.async_io = true;
+    job->job_options.read_options.fill_cache = false;
+    job->job_options.io_coalesce_threshold = 1024 * 1024;
+    std::shared_ptr<ReadSet> read_set;
+    std::weak_ptr<std::atomic<uint8_t>> state;
+    {
+      IODebugContext root;
+      if (context_kind == 2) {
+        root.read_source_state = std::make_shared<std::atomic<uint8_t>>(
+            static_cast<uint8_t>(ReadSource::kUnknown));
+        state = root.read_source_state;
+      }
+      job->job_options.read_options.io_debug_context =
+          context_kind == 0 ? nullptr : &root;
+      tracking_fs_->ClearReadOps();
+      ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+      ASSERT_NE(nullptr, read_set);
+      EXPECT_GT(tracking_fs_->GetReadAsyncCount(), 0);
+      for (const ReadOp& read : tracking_fs_->GetReadOps()) {
+        EXPECT_EQ(ReadOp::kReadAsync, read.type);
+        EXPECT_EQ(context_kind == 2, read.has_debug_context);
+        EXPECT_EQ(root.read_source_state.get(), read.source_state);
+      }
+      // The submitted I/O has its own context. This job issues no further I/O.
+      job->job_options.read_options.io_debug_context = nullptr;
+    }
+    std::shared_ptr<std::atomic<uint8_t>> retained = state.lock();
+    if (context_kind == 2) {
+      ASSERT_NE(nullptr, retained);
+    }
+    for (size_t i = 0; i < handles.size(); ++i) {
+      CachableEntry<Block> block;
+      ASSERT_OK(read_set->ReadIndex(i, &block));
+      ASSERT_NE(nullptr, block.GetValue());
+    }
+    if (context_kind == 2) {
+      EXPECT_EQ(
+          ReadSource::kRemoteStorage,
+          static_cast<ReadSource>(retained->load(std::memory_order_relaxed)));
+    }
+    retained.reset();
+    read_set.reset();
+    job.reset();
+    EXPECT_TRUE(state.expired());
+  }
+}
 
 TEST_F(IODispatcherTest, BasicSSTRead) {
   std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());

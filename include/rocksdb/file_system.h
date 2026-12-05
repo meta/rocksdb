@@ -16,26 +16,36 @@
 
 #pragma once
 
-#include <stdint.h>
-
 #include <any>
+#include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdarg>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/env.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/read_source.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
 #include "rocksdb/thread_status.h"
+#include "rocksdb/types.h"
 
 namespace folly {
 class IOExecutor;
@@ -50,7 +60,6 @@ class FSRandomRWFile;
 class FSSequentialFile;
 class FSWritableFile;
 class Logger;
-class Slice;
 struct ImmutableDBOptions;
 struct MutableDBOptions;
 class RateLimiter;
@@ -115,7 +124,14 @@ struct IOOptions {
   // rate_limiter_priority
   Env::IOPriority rate_limiter_priority;
 
-  // Type of data being read/written
+  // Type of data being read/written. This is a hint that a FileSystem may
+  // use, e.g. to give small metadata IO priority over bulk data IO. RocksDB
+  // sets IOType::kManifest for IO on MANIFEST files and IOType::kMetadata for
+  // IO on CURRENT, IDENTITY and OPTIONS files and their temporary files, both
+  // in FileOptions::io_options when opening such a file and in the IOOptions
+  // of later IO on it. Other IO, such as WAL, SST and blob file IO, and calls
+  // made through Env APIs (which take no IOOptions) may carry
+  // IOType::kUnknown.
   IOType type;
 
   // EXPERIMENTAL
@@ -320,6 +336,14 @@ struct IODebugContext {
   // Arbitrary structure containing cost information about the IO request
   std::any cost_info;
 
+  // Shared bit mask of ReadSource values for the current application read.
+  // RocksDB sets it from ReadOptions::io_debug_context, or clears it when not
+  // requested. Only the FileSystem sets bits, using fetch_or. Debug-context
+  // copies share the byte, retaining it through async IO cleanup independently
+  // of local contexts. Separate from cost_info so both can coexist. See
+  // rocksdb/read_source.h.
+  std::shared_ptr<std::atomic<uint8_t>> read_source_state;
+
   // FileSystem implementations can use this mutex to synchronize concurrent
   // reads/writes as needed (e.g. to update the counters or cost_info field)
   std::shared_mutex mutex;
@@ -333,6 +357,7 @@ struct IODebugContext {
         msg(other.msg),
         trace_data(other.trace_data),
         cost_info(other.cost_info),
+        read_source_state(other.read_source_state),
         _request_id(other.request_id ? *other.request_id : "") {
     request_id = other.request_id ? &_request_id : nullptr;
   }
@@ -345,6 +370,7 @@ struct IODebugContext {
       msg = other.msg;
       trace_data = other.trace_data;
       cost_info = other.cost_info;
+      read_source_state = other.read_source_state;
       _request_id = other.request_id ? *other.request_id : "";
       request_id = other.request_id ? &_request_id : nullptr;
     }
@@ -365,7 +391,7 @@ struct IODebugContext {
   std::string ToString() {
     std::ostringstream ss;
     ss << file_path << ", ";
-    for (auto counter : counters) {
+    for (const auto& counter : counters) {
       ss << counter.first << " = " << counter.second << ",";
     }
     ss << msg;
@@ -952,11 +978,11 @@ using FSAllocationPtr = std::unique_ptr<void, std::function<void(void*)>>;
 // A read IO request structure for use in MultiRead and asynchronous Read APIs.
 struct FSReadRequest {
   // Input parameter that represents the file offset in bytes.
-  uint64_t offset;
+  uint64_t offset = 0;
 
   // Input parameter that represents the length to read in bytes. `result` only
   // returns fewer bytes if end of file is hit (or `status` is not OK).
-  size_t len;
+  size_t len = 0;
 
   // A buffer that MultiRead() can optionally place data in. It can
   // ignore this and allocate its own buffer.
@@ -965,7 +991,7 @@ struct FSReadRequest {
   // In case of asynchronous reads, its an output parameter and it will be
   // maintained until callback has been called. Scratch is allocated by RocksDB
   // and will be passed to underlying FileSystem.
-  char* scratch;
+  char* scratch = nullptr;
 
   // Output parameter set by MultiRead() to point to the start of the data
   // buffer.
@@ -2202,7 +2228,8 @@ IOStatus WriteStringToFile(FileSystem* fs, const Slice& data,
 IOStatus ReadFileToString(FileSystem* fs, const std::string& fname,
                           std::string* data);
 
-// A utility routine: read contents of named file into *data
+// A utility routine: read contents of named file into *data. `opts.type` is
+// also used for opening the file.
 IOStatus ReadFileToString(FileSystem* fs, const std::string& fname,
                           const IOOptions& opts, std::string* data);
 

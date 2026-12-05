@@ -5,6 +5,7 @@
 
 #include "db/compaction/compaction_iterator.h"
 
+#include <algorithm>
 #include <cassert>
 #include <iterator>
 #include <limits>
@@ -254,6 +255,96 @@ CompactionIterator::CompactionIterator(
   // overwritten as soon as `MergeUntil()` is called
   merge_until_status_.PermitUncheckedError();
   TEST_SYNC_POINT_CALLBACK("CompactionIterator:AfterInit", compaction_.get());
+}
+
+void CompactionIterator::BuildMultiFileUnitRanges() {
+  multi_file_unit_ranges_built_ = true;
+  const Compaction* c = compaction_->real_compaction();
+  if (c == nullptr) {
+    return;
+  }
+  // Example: file 12 holds "c"@103 (a TimedPut with preferred seqno 0) and
+  // "d"@105, and file 13 holds "d"@104 and a range tombstone ["b", "h")@102.
+  // Files 12 and 13 are one unit. File 12 has no copy of the tombstone,
+  // because the compaction that wrote it dropped the copy there: no data below
+  // the output level overlapped the range of file 12. While this iterator is
+  // on "c"@103, file 13 is not open, so the tombstone check of the swap
+  // passes. After the swap to "c"@0, the tombstone, truncated to the unit
+  // start, would cover the value in the output. So the range of this unit,
+  // from "c" to the largest key of file 13, goes into the list.
+  std::vector<std::pair<std::string, std::string>> ranges;
+  for (size_t which = 0; which < c->num_input_levels(); ++which) {
+    // L0 files are not read through a LevelIterator. Their range tombstones
+    // are added to range_del_agg_ when the input iterator is created.
+    if (c->level(which) == 0) {
+      continue;
+    }
+    // The LevelIterator of this level truncates the range tombstones of file
+    // i at boundaries(which)[i], the bounds of the unit of file i. The file is
+    // in a unit with other files when these bounds differ from its own. Both
+    // lists are read by file position, as the LevelIterator reads them.
+    const LevelFilesBrief& files = *c->input_levels(which);
+    const std::vector<AtomicCompactionUnitBoundary>& boundaries =
+        *c->boundaries(which);
+    // Both lists name the same files by position, also when
+    // FilterInputsForCompactionIterator() left out some input files, because
+    // boundaries() then holds only the boundaries of the kept files.
+    assert(boundaries.size() == files.num_files);
+    for (size_t i = 0; i < files.num_files; ++i) {
+      const AtomicCompactionUnitBoundary& unit = boundaries[i];
+      if (unit.smallest->Encode() == files.files[i].smallest_key &&
+          unit.largest->Encode() == files.files[i].largest_key) {
+        continue;
+      }
+      ranges.emplace_back(unit.smallest->user_key().ToString(),
+                          unit.largest->user_key().ToString());
+    }
+  }
+  if (ranges.empty()) {
+    return;
+  }
+  // Ranges from different levels can overlap, and the list is sorted only
+  // within one level. Sort them by start and merge them into disjoint ranges,
+  // so that one binary search answers a lookup.
+  std::sort(ranges.begin(), ranges.end(),
+            [this](const std::pair<std::string, std::string>& a,
+                   const std::pair<std::string, std::string>& b) {
+              return cmp_->CompareWithoutTimestamp(a.first, b.first) < 0;
+            });
+  for (std::pair<std::string, std::string>& range : ranges) {
+    if (!multi_file_unit_ranges_.empty() &&
+        cmp_->CompareWithoutTimestamp(
+            range.first, multi_file_unit_ranges_.back().second) <= 0) {
+      if (cmp_->CompareWithoutTimestamp(
+              range.second, multi_file_unit_ranges_.back().second) > 0) {
+        multi_file_unit_ranges_.back().second = std::move(range.second);
+      }
+    } else {
+      multi_file_unit_ranges_.push_back(std::move(range));
+    }
+  }
+}
+
+bool CompactionIterator::IsInMultiFileUnit(const Slice& user_key) {
+  if (!multi_file_unit_ranges_built_) {
+    BuildMultiFileUnitRanges();
+  }
+  if (multi_file_unit_ranges_.empty()) {
+    return false;
+  }
+  // Find the last range whose start is not after user_key.
+  const std::vector<std::pair<std::string, std::string>>::const_iterator it =
+      std::upper_bound(
+          multi_file_unit_ranges_.begin(), multi_file_unit_ranges_.end(),
+          user_key,
+          [this](const Slice& key,
+                 const std::pair<std::string, std::string>& range) {
+            return cmp_->CompareWithoutTimestamp(key, range.first) < 0;
+          });
+  if (it == multi_file_unit_ranges_.begin()) {
+    return false;
+  }
+  return cmp_->CompareWithoutTimestamp(user_key, std::prev(it)->second) <= 0;
 }
 
 CompactionIterator::~CompactionIterator() {
@@ -566,13 +657,19 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
               if (blob_idx.IsInlined()) {
                 resolved_blobs_storage[bi].PinSelf(blob_idx.value());
               } else {
+                if (blob_fetcher_ == nullptr) {
+                  status_ = Status::NotSupported(
+                      "Blob-backed value filtering requires blob read support "
+                      "in the current table-file creation context");
+                  validity_info_.Invalidate();
+                  return false;
+                }
                 FilePrefetchBuffer* prefetch_buffer =
                     prefetch_buffers_
                         ? prefetch_buffers_->GetOrCreatePrefetchBuffer(
                               blob_idx.file_number())
                         : nullptr;
                 uint64_t bytes_read = 0;
-                assert(blob_fetcher_);
                 Status s_fetch = blob_fetcher_->FetchBlob(
                     ikey_.user_key, blob_idx, prefetch_buffer,
                     &resolved_blobs_storage[bi], &bytes_read);
@@ -906,6 +1003,11 @@ bool CompactionIterator::SelectMergeOutput(uint8_t valid_context) {
     }
     merge_out_iter_.Next();
   }
+  // No output is selected. The loop can stop early, with outputs left, for a
+  // shutdown or a manual compaction pause, and PrefilterUncombinedOutputs()
+  // can leave this iterator valid. Keep the contract (see the declaration).
+  merge_out_iter_.Invalidate();
+  validity_info_.Invalidate();
   if (merge_until_status_.IsMergeInProgress()) {
     has_current_user_key_ = false;
   }
@@ -1556,12 +1658,25 @@ void CompactionIterator::NextFromInput() {
                                     std::min(preferred_seqno, ikey_.sequence),
                                     kTypeValue);
         Slice ikey_after_swap_slice(*ikey_after_swap.rep());
-        if (range_del_agg_->ShouldDelete(
+        // The tombstone check below sees only the files that are open. A
+        // tombstone in a file that is not open yet can still cover this entry
+        // after the swap, when this user key is inside a multi-file atomic
+        // compaction unit of any input level (see multi_file_unit_ranges_).
+        // A bottommost compaction does not need this: the swap needs the
+        // entry's seqno to be visible to the earliest snapshot, so a
+        // tombstone that could cover the swapped entry is older than the
+        // earliest snapshot and is not written to any output file.
+        if ((!bottommost_level_ && IsInMultiFileUnit(ikey_.user_key)) ||
+            range_del_agg_->ShouldDelete(
                 ikey_after_swap_slice,
                 RangeDelPositioningMode::kForwardTraversal)) {
-          // A range tombstone that doesn't cover this kTypeValuePreferredSeqno
-          // entry will end up covering the entry, so it's not safe to swap
-          // preferred sequence number. In this case, we output the entry as is.
+          // Swapping the preferred sequence number is not safe in two cases.
+          // First, a range tombstone in an open file doesn't cover this
+          // kTypeValuePreferredSeqno entry but covers it after the swap.
+          // Second, in a compaction that is not bottommost, the user key is
+          // inside a multi-file unit, where a tombstone in a file that is not
+          // open yet might cover the entry after the swap (see the comment
+          // above). In both cases, we output the entry as is.
           validity_info_.SetValid(ValidContext::kNewUserKey);
         } else {
           if (ikey_.sequence != 0) {

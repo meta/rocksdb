@@ -47,6 +47,7 @@ namespace ROCKSDB_NAMESPACE {
 class Cache;
 class FilterBlockReader;
 class FullFilterBlockReader;
+class PartitionIndexReader;
 class Footer;
 class InternalKeyComparator;
 class Iterator;
@@ -148,6 +149,8 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   // @param skip_filters Disables loading/accessing the filter block. Overrides
   //    prefetch_index_and_filter_in_cache, so filter will be skipped if both
   //    are set.
+  // @param readahead_cache_res_mgr if not null, readahead buffers created for
+  //    this table charge their memory to it.
   // @param force_direct_prefetch if true, always prefetching to RocksDB
   //    buffer, rather than calling RandomAccessFile::Prefetch().
   // @param avoid_shared_metadata_cache if true, open-time index/filter/
@@ -160,8 +163,8 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
       std::unique_ptr<RandomAccessFileReader>&& file, uint64_t file_size,
       uint8_t block_protection_bytes_per_key,
       std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
-      std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr =
-          nullptr,
+      std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
+      std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
       const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr,
       UnownedPtr<CompressionManager> compression_manager = nullptr,
       bool prefetch_index_and_filter_in_cache = true, bool skip_filters = false,
@@ -197,6 +200,18 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
                                 TableReaderCaller caller,
                                 size_t compaction_readahead_size = 0,
                                 bool allow_unprepared_value = false) override;
+
+  // Checks the prefix filter for seek_target before building the iterator,
+  // so that a filtered seek costs neither an index iterator nor a table
+  // iterator. Tables with range tombstones are not checked here, which leaves
+  // seeks over them, and their interplay with range tombstones, unchanged.
+  InternalIterator* NewIteratorForSeek(const ReadOptions&,
+                                       const SliceTransform* prefix_extractor,
+                                       Arena* arena, bool skip_filters,
+                                       TableReaderCaller caller,
+                                       size_t compaction_readahead_size,
+                                       bool allow_unprepared_value,
+                                       const Slice& seek_target) override;
 
   FragmentedRangeTombstoneIterator* NewRangeTombstoneIterator(
       const ReadOptions& read_options) override;
@@ -358,6 +373,38 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   uint64_t ApproximateSize(const ReadOptions& read_options, const Slice& start,
                            const Slice& end, TableReaderCaller caller) override;
 
+  // Like ApproximateSize(), with sub-block refinement for small ranges.
+  //
+  // The index-only estimate is `offset(end block) - offset(start block)`, which
+  // counts the entire start block and none of the end block:
+  //   data blocks:  | B0 | B1 | B2 | B3 |   (B3 is the last block)
+  //   Case 1 (same block):           [s..e]         refine within that block
+  //   Case 2 (start in last block,
+  //           end past file / index):[s..|          refine tail of last block
+  //   Case 3 (adjacent blocks):   [s..|..e]         tail of start + head of end
+  //   Case 4 (1+ full blocks between, or start
+  //           <= B2 with end past):[s..|####|..e]   index-only estimate, no
+  //                                                 data-block reads
+  //
+  // When `end_past_file` is true, index Seek(end) is skipped and `end` is
+  // treated as past the last data block (avoiding shortened last-block index
+  // successors keeping Seek(end) valid on the last block).
+  //
+  // Errors:
+  // - If an index read fails, returns false without setting `*out_status` so
+  //   the caller falls back to the kNone per-file estimate.
+  // - If `block_cache_only` is true and a boundary data block is not cached
+  //   (Status::Incomplete), falls back to the index-only estimate (which is 0
+  //   for Case 1).
+  // - Any other data-block error (in both `block_cache_only` and full-read
+  //   modes) sets `*out_status` and writes `*out_size = 0`; the caller then
+  //   fails the entire GetApproximateSizes() call.
+  bool ApproximateSizeSubBlock(const ReadOptions& read_options,
+                               const Slice& start, const Slice& end,
+                               TableReaderCaller caller, bool block_cache_only,
+                               bool end_past_file, uint64_t* out_size,
+                               Status* out_status) override;
+
   Status ApproximateKeyAnchors(const ReadOptions& read_options,
                                std::vector<Anchor>& anchors) override;
 
@@ -518,6 +565,7 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   friend class FilterBlockReaderCommon;
 
   friend class PartitionIndexReader;
+  friend class FastPartitionIndexGetIter;
 
   friend class UncompressionDictReader;
 
@@ -533,6 +581,17 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   friend class MockedBlockBasedTable;
   friend class BlockBasedTableReaderTestVerifyChecksum_ChecksumMismatch_Test;
   BlockCacheTracer* const block_cache_tracer_;
+
+  // NewIterator(), or NewIteratorForSeek() when seek_target is non-null.
+  // seek_target comes last so that both callers pass their arguments through
+  // in place.
+  InternalIterator* NewIteratorImpl(const ReadOptions& read_options,
+                                    const SliceTransform* prefix_extractor,
+                                    Arena* arena, bool skip_filters,
+                                    TableReaderCaller caller,
+                                    size_t compaction_readahead_size,
+                                    bool allow_unprepared_value,
+                                    const Slice* seek_target);
 
   void UpdateCacheHitMetrics(BlockType block_type, GetContext* get_context,
                              size_t usage) const;
@@ -680,7 +739,9 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
       bool force_direct_prefetch, TailPrefetchStats* tail_prefetch_stats,
       const bool prefetch_all, const bool preload_all,
       std::unique_ptr<FilePrefetchBuffer>* prefetch_buffer, Statistics* stats,
-      uint64_t tail_size, Logger* const logger);
+      uint64_t tail_size, Logger* const logger,
+      const std::shared_ptr<AtomicCacheReservationManager>&
+          readahead_cache_res_mgr);
   Status ReadMetaIndexBlock(const ReadOptions& ro,
                             FilePrefetchBuffer* prefetch_buffer,
                             std::unique_ptr<Block>* metaindex_block,
@@ -726,6 +787,24 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   uint64_t ApproximateDataOffsetOf(
       const InternalIteratorBase<IndexValue>& index_iter,
       uint64_t data_size) const;
+
+  // Estimate the portion of `block_span` covered by `[start, end)` within the
+  // data block at `handle`. `block_span` is the number of bytes this block
+  // takes in the SST data section: the next block's offset (or `data_size` for
+  // the last block) minus this block's offset. It includes the block trailer
+  // (and any alignment padding), so the result uses the same units as the
+  // index-only estimate. Passing nullptr for `start` or `end` uses the
+  // beginning or end of the block, respectively.
+  // Returns true and writes *out_bytes on success; returns false on block-cache
+  // miss (when `block_cache_only` is true) or read/corruption error (recording
+  // non-cache-miss errors in *out_status when non-null).
+  bool ApproximateDataBlockRangeBytes(const ReadOptions& read_options,
+                                      const BlockHandle& handle,
+                                      uint64_t block_span, const Slice* start,
+                                      const Slice* end, bool block_cache_only,
+                                      BlockCacheLookupContext* lookup_context,
+                                      double* out_bytes,
+                                      Status* out_status) const;
 
   // Helper functions for DumpTable()
   Status DumpIndexBlock(std::ostream& out_stream);
@@ -829,6 +908,8 @@ struct BlockBasedTable::Rep {
   Slice udi_index_contents;
 
   std::unique_ptr<IndexReader> index_reader;
+  // Non-null when `index_reader` is an unwrapped `PartitionIndexReader`.
+  const PartitionIndexReader* partition_index_reader = nullptr;
   std::unique_ptr<FilterBlockReader> filter;
   std::unique_ptr<UncompressionDictReader> uncompression_dict_reader;
 
@@ -933,6 +1014,10 @@ struct BlockBasedTable::Rep {
   std::unique_ptr<CacheReservationManager::CacheReservationHandle>
       table_reader_cache_res_handle = nullptr;
 
+  // If set, readahead buffers created for this table charge their memory to
+  // it. Shared by all tables of the same table factory.
+  std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr;
+
   SequenceNumber get_global_seqno(BlockType block_type) const {
     return (block_type == BlockType::kFilterPartitionIndex ||
             block_type == BlockType::kCompressionDictionary)
@@ -966,6 +1051,9 @@ struct BlockBasedTable::Rep {
         readahead_params, !ioptions.allow_mmap_reads /* enable */,
         false /* track_min_offset */, ioptions.fs.get(), ioptions.clock,
         ioptions.stats, readaheadsize_cb, usage));
+    if (readahead_cache_res_mgr) {
+      (*fpb)->SetCacheReservationManager(readahead_cache_res_mgr);
+    }
   }
 
   void CreateFilePrefetchBufferIfNotExists(

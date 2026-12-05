@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <utility>
 
 #include "db/dbformat.h"
 #include "rocksdb/comparator.h"

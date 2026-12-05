@@ -14,14 +14,18 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "db/db_impl/db_impl.h"
@@ -51,6 +55,7 @@
 #include "util/stderr_logger.h"
 #include "util/string_util.h"
 #include "utilities/backup/backup_engine_impl.h"
+#include "utilities/blob_db/blob_db.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -296,6 +301,19 @@ class TestFs : public FileSystemWrapper {
     return FileSystemWrapper::DeleteDir(d, options, dbg);
   }
 
+  std::function<IOStatus(const std::string&)> before_rename;
+
+  IOStatus RenameFile(const std::string& src, const std::string& dst,
+                      const IOOptions& options, IODebugContext* dbg) override {
+    if (before_rename) {
+      IOStatus status = before_rename(src);
+      if (!status.ok()) {
+        return status;
+      }
+    }
+    return FileSystemWrapper::RenameFile(src, dst, options, dbg);
+  }
+
   void AssertWrittenFiles(std::vector<std::string>& should_have_written) {
     MutexLock l(&mutex_);
     std::sort(should_have_written.begin(), should_have_written.end());
@@ -338,6 +356,28 @@ class TestFs : public FileSystemWrapper {
     check_iooptions_sequential_file_ = check_iooptions_sequential_file;
   }
 
+  static bool IsInSharedDir(const std::string& path) {
+    return path.find("/shared/") != std::string::npos ||
+           path.find("/shared_checksum/") != std::string::npos;
+  }
+
+  IOStatus FileExists(const std::string& f, const IOOptions& options,
+                      IODebugContext* dbg) override {
+    if (IsInSharedDir(f)) {
+      ++num_shared_file_exists_;
+    }
+    return FileSystemWrapper::FileExists(f, options, dbg);
+  }
+
+  int num_shared_file_exists() { return num_shared_file_exists_; }
+  void ClearSharedFileExistsCounter() { num_shared_file_exists_ = 0; }
+
+  size_t NumWrittenSharedFiles() {
+    MutexLock l(&mutex_);
+    return std::count_if(written_files_.begin(), written_files_.end(),
+                         IsInSharedDir);
+  }
+
   void SetGetChildrenFailure(bool fail) { get_children_failure_ = fail; }
   IOStatus GetChildren(const std::string& dir, const IOOptions& io_opts,
                        std::vector<std::string>* r,
@@ -364,7 +404,9 @@ class TestFs : public FileSystemWrapper {
         if (filename.find("MANIFEST") == 0) {
           size_bytes = 100;  // Match DummyDB::GetLiveFiles
         }
-        result->push_back({dir + "/" + filename, size_bytes});
+        std::string path = dir;
+        path.append("/").append(filename);
+        result->push_back({std::move(path), size_bytes});
       }
       return IOStatus::OK();
     }
@@ -401,6 +443,9 @@ class TestFs : public FileSystemWrapper {
     return FileSystemWrapper::CreateDirIfMissing(d, options, dbg);
   }
 
+  using DirectorySyncCallback = std::function<IOStatus(const std::string&)>;
+  DirectorySyncCallback before_directory_sync;
+
   void SetNewDirectoryFailure(bool fail) { new_directory_failure_ = fail; }
   IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
                         std::unique_ptr<FSDirectory>* result,
@@ -408,7 +453,13 @@ class TestFs : public FileSystemWrapper {
     if (new_directory_failure_) {
       return IOStatus::IOError("SimulatedFailure");
     }
-    return FileSystemWrapper::NewDirectory(name, io_opts, result, dbg);
+    IOStatus status =
+        FileSystemWrapper::NewDirectory(name, io_opts, result, dbg);
+    if (status.ok() && *result != nullptr && before_directory_sync) {
+      *result = std::make_unique<TestDirectory>(std::move(*result), name,
+                                                &before_directory_sync);
+    }
+    return status;
   }
 
   void ClearFileOpenCounters() {
@@ -427,6 +478,30 @@ class TestFs : public FileSystemWrapper {
   int num_writers() { return num_writers_; }
 
  private:
+  class TestDirectory : public FSDirectoryWrapper {
+   public:
+    TestDirectory(std::unique_ptr<FSDirectory> directory, std::string name,
+                  const DirectorySyncCallback* callback)
+        : FSDirectoryWrapper(std::move(directory)),
+          name_(std::move(name)),
+          callback_(callback) {}
+
+    IOStatus FsyncWithDirOptions(const IOOptions& options, IODebugContext* dbg,
+                                 const DirFsyncOptions& dir_options) override {
+      if (*callback_) {
+        IOStatus status = (*callback_)(name_);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg, dir_options);
+    }
+
+   private:
+    std::string name_;
+    const DirectorySyncCallback* callback_;
+  };
+
   port::Mutex mutex_;
   bool dummy_sequential_file_ = false;
   bool dummy_sequential_file_fail_reads_ = false;
@@ -448,6 +523,7 @@ class TestFs : public FileSystemWrapper {
   std::atomic<int> num_seq_readers_{};
   std::atomic<int> num_direct_seq_readers_{};
   std::atomic<int> num_writers_{};
+  std::atomic<int> num_shared_file_exists_{};
 };  // TestFs
 
 class FileManager : public EnvWrapper {
@@ -847,7 +923,7 @@ class BackupEngineTest : public testing::Test {
     ASSERT_OK(
         test_backup_env_->GetChildren(backupdir_ + "/private", &child_dirs));
     for (auto& dir : child_dirs) {
-      dir = "private/" + dir;
+      dir.insert(0, "private/");
     }
     child_dirs.emplace_back("shared");           // might not exist
     child_dirs.emplace_back("shared_checksum");  // might not exist
@@ -859,7 +935,8 @@ class BackupEngineTest : public testing::Test {
       for (auto& file : children) {
         uint64_t size;
         size = UINT64_MAX;  // appease clang-analyze
-        std::string rel_file = dir + "/" + file;
+        std::string rel_file = dir;
+        rel_file.append("/").append(file);
         // fprintf(stderr, "stat %s\n", (backupdir_ + "/" + rel_file).c_str());
         ASSERT_OK(
             test_backup_env_->GetFileSize(backupdir_ + "/" + rel_file, &size));
@@ -1026,6 +1103,51 @@ class BackupEngineTest : public testing::Test {
     ASSERT_GE(found_count, minimum_count);
   }
 
+  std::vector<std::string> ListDBFiles(const std::string& suffix) {
+    std::vector<std::string> children;
+    EXPECT_OK(db_chroot_env_->GetChildren(dbname_, &children));
+    std::vector<std::string> files;
+    for (const auto& child : children) {
+      if (EndsWith(child, suffix)) {
+        files.push_back(child);
+      }
+    }
+    return files;
+  }
+
+  bool DBFileExists(const std::string& fname) {
+    return db_chroot_env_->FileExists(dbname_ + "/" + fname).ok();
+  }
+
+  // Also counts files still being copied under a temporary name.
+  int CountTableAndBlobFilesInBackupDir() {
+    std::vector<std::string> dirs;
+    std::vector<std::string> private_dirs;
+    if (backup_chroot_env_->GetChildren(backupdir_ + "/private", &private_dirs)
+            .ok()) {
+      for (const auto& dir : private_dirs) {
+        dirs.push_back("private/" + dir);
+      }
+    }
+    dirs.emplace_back("shared");
+    dirs.emplace_back("shared_checksum");
+    int count = 0;
+    for (const auto& dir : dirs) {
+      std::vector<std::string> children;
+      if (!backup_chroot_env_->GetChildren(backupdir_ + "/" + dir, &children)
+               .ok()) {
+        continue;
+      }
+      for (const auto& child : children) {
+        if (child.find(".sst") != std::string::npos ||
+            child.find(".blob") != std::string::npos) {
+          ++count;
+        }
+      }
+    }
+    return count;
+  }
+
   // files
   std::string dbname_;
   std::string backupdir_;
@@ -1050,7 +1172,7 @@ class BackupEngineTest : public testing::Test {
   std::unique_ptr<FileManager> db_file_manager_;
 
   // all the dbs!
-  DummyDB* dummy_db_;  // owned as db_ when present
+  DummyDB* dummy_db_ = nullptr;  // owned as db_ when present
   std::unique_ptr<DB> db_;
   DBImpl* dbfull() { return static_cast_with_check<DBImpl>(db_.get()); }
   std::unique_ptr<BackupEngine> backup_engine_;
@@ -1070,7 +1192,7 @@ class BackupEngineTest : public testing::Test {
 
 void AppendPath(const std::string& path, std::vector<std::string>& v) {
   for (auto& f : v) {
-    f = path + f;
+    f.insert(0, path);
   }
 }
 
@@ -1092,6 +1214,144 @@ class BackupEngineTestWithParam : public BackupEngineTest,
     OpenBackupEngine(destroy_old_data);
   }
 };
+
+TEST_P(BackupEngineTestWithParam, SharedFileRenamesOverlap) {
+  options_.disable_auto_compactions = true;
+  engine_options_->max_background_operations = 2;
+  OpenDBAndBackupEngine(true);
+  FillDB(db_.get(), 0, 100, kFlushAll);
+  FillDB(db_.get(), 100, 200, kFlushAll);
+
+  std::promise<void> second_rename;
+  std::future<void> ready = second_rename.get_future();
+  std::atomic<int> started{0};
+  test_backup_fs_->before_rename = [&](const std::string& src) {
+    if (EndsWith(src, ".sst.tmp")) {
+      const int call = started.fetch_add(1);
+      if (call == 0 && ready.wait_for(std::chrono::seconds(10)) !=
+                           std::future_status::ready) {
+        return IOStatus::IOError("Shared-file renames did not overlap");
+      }
+      if (call == 1) {
+        second_rename.set_value();
+      }
+    }
+    return IOStatus::OK();
+  };
+  Status backup_status = backup_engine_->CreateNewBackup(db_.get());
+  test_backup_fs_->before_rename = {};
+
+  ASSERT_OK(backup_status);
+  ASSERT_EQ(2, started.load());
+}
+
+TEST_P(BackupEngineTestWithParam, SharedFileRenameFailureDoesNotPublishBackup) {
+  OpenDBAndBackupEngine(true);
+  FillDB(db_.get(), 0, 100, kFlushAll);
+  test_backup_fs_->before_rename = [](const std::string& src) {
+    return EndsWith(src, ".sst.tmp")
+               ? IOStatus::IOError("Injected rename failure")
+               : IOStatus::OK();
+  };
+  Status status = backup_engine_->CreateNewBackup(db_.get());
+  test_backup_fs_->before_rename = {};
+  ASSERT_EQ(Status::kIOError, status.code());
+  std::vector<BackupInfo> backups;
+  backup_engine_->GetBackupInfo(&backups);
+  ASSERT_TRUE(backups.empty());
+}
+
+class BackupDurabilityTest
+    : public BackupEngineTest,
+      public testing::WithParamInterface<BackupEngineTest::ShareOption> {};
+
+INSTANTIATE_TEST_CASE_P(SharingModes, BackupDurabilityTest,
+                        testing::Values(BackupEngineTest::kNoShare,
+                                        BackupEngineTest::kShareNoChecksum,
+                                        BackupEngineTest::kShareWithChecksum));
+
+// A power loss after metadata publication can expose missing backup files if
+// their directory entries were not synced first. Watch the metadata rename
+// itself because failure cleanup can remove a record that was already
+// published.
+TEST_P(BackupDurabilityTest, SyncDataDirectoriesBeforePublishingMetadata) {
+  engine_options_->sync = true;
+  const std::string private_parent = backupdir_ + "/private";
+  const std::string private_dir = private_parent + "/1";
+  const std::string shared_dir =
+      backupdir_ +
+      (GetParam() == kShareWithChecksum ? "/shared_checksum" : "/shared");
+  const std::string meta_dir = backupdir_ + "/meta";
+  const std::string& sst_dir =
+      GetParam() == kNoShare ? private_dir : shared_dir;
+  std::vector<std::string> data_dirs{private_dir, private_parent, backupdir_};
+  if (GetParam() != kNoShare) {
+    data_dirs.push_back(shared_dir);
+  }
+
+  std::vector<std::string> events;
+  std::string fail_sync_dir;
+  test_backup_fs_->before_directory_sync = [&](const std::string& name) {
+    const std::string dir =
+        EndsWith(name, "/") ? name.substr(0, name.size() - 1) : name;
+    if (dir == sst_dir) {
+      std::vector<std::string> files;
+      EXPECT_OK(backup_chroot_env_->GetChildren(name, &files));
+      EXPECT_TRUE(std::any_of(
+          files.begin(), files.end(),
+          [](const std::string& file) { return EndsWith(file, ".sst"); }));
+    }
+    events.push_back(dir);
+    if (dir == fail_sync_dir) {
+      return IOStatus::IOError("Injected directory fsync failure");
+    }
+    return IOStatus::OK();
+  };
+  OpenDBAndBackupEngine(true /* destroy_old_data */, false /* dummy */,
+                        GetParam());
+  FillDB(db_.get(), 0, 100, kFlushAll);
+  const std::string publish_event = "rename metadata";
+  test_backup_fs_->before_rename = [&](const std::string& src) {
+    if (StartsWith(src, meta_dir + "/")) {
+      events.push_back(publish_event);
+    }
+    return IOStatus::OK();
+  };
+
+  auto expect_unpublished = [&](const char* error) {
+    Status status = backup_engine_->CreateNewBackup(db_.get());
+    EXPECT_EQ(Status::kIOError, status.code());
+    EXPECT_NE(std::string::npos, status.ToString().find(error));
+    EXPECT_EQ(std::find(events.begin(), events.end(), publish_event),
+              events.end());
+    std::vector<BackupInfo> backups;
+    backup_engine_->GetBackupInfo(&backups);
+    EXPECT_TRUE(backups.empty());
+    events.clear();
+  };
+  for (const std::string& dir : data_dirs) {
+    SCOPED_TRACE(dir);
+    fail_sync_dir = dir;
+    expect_unpublished("Injected directory fsync failure");
+  }
+  fail_sync_dir.clear();
+  test_backup_fs_->SetNewDirectoryFailure(true);
+  expect_unpublished("SimulatedFailure");
+  test_backup_fs_->SetNewDirectoryFailure(false);
+
+  Status successful_backup = backup_engine_->CreateNewBackup(db_.get());
+  test_backup_fs_->before_rename = {};
+  test_backup_fs_->before_directory_sync = {};
+
+  ASSERT_OK(successful_backup);
+  const auto published = std::find(events.begin(), events.end(), publish_event);
+  ASSERT_NE(published, events.end());
+  for (const std::string& dir : data_dirs) {
+    EXPECT_NE(std::find(events.begin(), published, dir), published) << dir;
+    EXPECT_EQ(std::find(published + 1, events.end(), dir), events.end()) << dir;
+  }
+  EXPECT_NE(std::find(published + 1, events.end(), meta_dir), events.end());
+}
 
 TEST_F(BackupEngineTest, IncrementalRestore) {
   // Required for excluding files.
@@ -1155,7 +1415,7 @@ TEST_F(BackupEngineTest, IncrementalRestore) {
       for (auto* f = files_begin; f != files_end; ++f) {
         std::string s = StringSplit(f->info.relative_file, '/').back();
         s = s.substr(0, s.find('_'));
-        auto filename = one_sst_file.substr(one_sst_file.find_last_of("/") + 1);
+        auto filename = one_sst_file.substr(one_sst_file.find_last_of('/') + 1);
         if (s + ".sst" == filename) {
           // Backup will include everything BUT that one very SST file.
           f->exclude_decision = true;
@@ -1512,7 +1772,7 @@ INSTANTIATE_TEST_CASE_P(BackupEngineTestWithParam, BackupEngineTestWithParam,
                         ::testing::Bool());
 
 // this will make sure that backup does not copy the same file twice
-TEST_F(BackupEngineTest, NoDoubleCopy_And_AutoGC) {
+TEST_F(BackupEngineTest, NoDoubleCopyAndAutoGC) {
   OpenDBAndBackupEngine(true, true);
 
   // should write 5 DB files + one meta file
@@ -1969,6 +2229,10 @@ TEST_F(BackupEngineTest, TableFileWithoutDbChecksumCorruptedDuringBackup) {
 
   FillDB(db_.get(), 0, keys_iteration);
   std::atomic<bool> corrupted{false};
+  test_backup_fs_->before_rename = [&](const std::string& src) {
+    EXPECT_FALSE(corrupted && EndsWith(src, ".sst.tmp"));
+    return IOStatus::OK();
+  };
   // corrupt files when copying to the backup directory
   SyncPoint::GetInstance()->SetCallBack(
       "BackupEngineImpl::CopyOrCreateFile:CorruptionDuringBackup",
@@ -1983,6 +2247,7 @@ TEST_F(BackupEngineTest, TableFileWithoutDbChecksumCorruptedDuringBackup) {
       });
   SyncPoint::GetInstance()->EnableProcessing();
   Status s = backup_engine_->CreateNewBackup(db_.get());
+  test_backup_fs_->before_rename = {};
   if (corrupted) {
     ASSERT_NOK(s);
   } else {
@@ -2110,6 +2375,361 @@ TEST_F(BackupEngineTest, FlushCompactDuringBackupCheckpoint) {
     */
     AssertBackupConsistency(0, 0, keys_iteration);
   }
+}
+
+TEST_F(BackupEngineTest, FirstBackupToEmptySharedDirSkipsFileExistsChecks) {
+  const int keys_iteration = 1000;
+  for (const auto sopt : {kShareNoChecksum, kShareWithChecksum}) {
+    OpenDBAndBackupEngine(true /* destroy_old_data */, false /* dummy */, sopt);
+    CloseBackupEngine();
+    OpenBackupEngine();
+
+    FillDB(db_.get(), 0, keys_iteration);
+    test_backup_fs_->ClearSharedFileExistsCounter();
+    ASSERT_OK(backup_engine_->CreateNewBackup(db_.get(), true));
+    ASSERT_EQ(test_backup_fs_->num_shared_file_exists(), 0);
+
+    FillDB(db_.get(), keys_iteration, keys_iteration * 2);
+    test_backup_fs_->ClearSharedFileExistsCounter();
+    ASSERT_OK(backup_engine_->CreateNewBackup(db_.get(), true));
+    ASSERT_GT(test_backup_fs_->num_shared_file_exists(), 0);
+
+    CloseDBAndBackupEngine();
+    AssertBackupConsistency(0, 0, keys_iteration * 2, keys_iteration * 3);
+    DestroyDBWithoutCheck(dbname_, options_);
+  }
+}
+
+TEST_F(BackupEngineTest, NonEmptySharedDirChecksFileExistsAndReusesFiles) {
+  const int keys_iteration = 1000;
+  for (const auto sopt : {kShareNoChecksum, kShareWithChecksum}) {
+    OpenDBAndBackupEngine(true /* destroy_old_data */, false /* dummy */, sopt);
+    FillDB(db_.get(), 0, keys_iteration);
+    ASSERT_OK(backup_engine_->CreateNewBackup(db_.get(), true));
+    CloseBackupEngine();
+    OpenBackupEngine();
+
+    FillDB(db_.get(), keys_iteration, keys_iteration * 2);
+    test_backup_fs_->ClearSharedFileExistsCounter();
+    test_backup_fs_->ClearWrittenFiles();
+    ASSERT_OK(backup_engine_->CreateNewBackup(db_.get(), true));
+    ASSERT_GT(test_backup_fs_->num_shared_file_exists(), 0);
+
+    std::vector<BackupInfo> infos;
+    backup_engine_->GetBackupInfo(&infos, /*include_file_details=*/true);
+    ASSERT_EQ(infos.size(), 2U);
+    std::set<std::string> first_backup_files;
+    for (const auto& file : infos[0].file_details) {
+      first_backup_files.insert(file.relative_filename);
+    }
+    size_t new_shared_files = 0;
+    for (const auto& file : infos[1].file_details) {
+      if (TestFs::IsInSharedDir("/" + file.relative_filename) &&
+          first_backup_files.count(file.relative_filename) == 0) {
+        ++new_shared_files;
+      }
+    }
+    ASSERT_GT(new_shared_files, 0U);
+    ASSERT_EQ(test_backup_fs_->NumWrittenSharedFiles(), new_shared_files);
+
+    CloseDBAndBackupEngine();
+    AssertBackupConsistency(0, 0, keys_iteration * 2, keys_iteration * 3);
+    DestroyDBWithoutCheck(dbname_, options_);
+  }
+}
+
+TEST_F(BackupEngineTest, FileDeletionsResumeBeforeTableFilesAreCopied) {
+  const int keys_iteration = 5000;
+  engine_options_->schema_version = 2;
+  // Keep the table files in the DB directory at backup start equal to the
+  // ones the backup lists: an automatic compaction still running then has an
+  // output file on disk that is not in the listed Version.
+  options_.disable_auto_compactions = true;
+
+  for (const auto& sopt : kAllShareOptions) {
+    for (const bool with_exclude_callback : {false, true}) {
+      SCOPED_TRACE("share option " + std::to_string(sopt) +
+                   ", exclude callback " +
+                   std::to_string(with_exclude_callback));
+      OpenDBAndBackupEngine(true /* destroy_old_data */, false /* dummy */,
+                            sopt);
+      FillDB(db_.get(), 0, keys_iteration);
+      const std::vector<std::string> wals_at_backup_start = ListDBFiles(".log");
+      const std::vector<std::string> ssts_at_backup_start = ListDBFiles(".sst");
+      ASSERT_FALSE(wals_at_backup_start.empty());
+      ASSERT_FALSE(ssts_at_backup_start.empty());
+
+      int callback_runs = 0;
+      SyncPoint::GetInstance()->SetCallBack(
+          "BackupEngineImpl::CreateNewBackupWithMetadata:"
+          "FileDeletionsEnabledBeforeTableFiles",
+          [&](void* /*arg*/) {
+            ++callback_runs;
+            EXPECT_EQ(CountTableAndBlobFilesInBackupDir(), 0);
+            FillDB(db_.get(), keys_iteration, 2 * keys_iteration);
+            CompactRangeOptions cro;
+            cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+            ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+            for (const auto& wal : wals_at_backup_start) {
+              EXPECT_FALSE(DBFileExists(wal)) << wal;
+            }
+            for (const auto& sst : ssts_at_backup_start) {
+              EXPECT_TRUE(DBFileExists(sst)) << sst;
+            }
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+
+      CreateBackupOptions cbo;
+      if (with_exclude_callback) {
+        cbo.exclude_files_callback = [](MaybeExcludeBackupFile* /*begin*/,
+                                        MaybeExcludeBackupFile* /*end*/) {};
+      }
+      ASSERT_OK(backup_engine_->CreateNewBackup(cbo, db_.get()));
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+
+      EXPECT_EQ(callback_runs, 1);
+      for (const auto& sst : ssts_at_backup_start) {
+        EXPECT_FALSE(DBFileExists(sst)) << sst;
+      }
+      CloseDBAndBackupEngine();
+      AssertBackupConsistency(0, 0, keys_iteration, 2 * keys_iteration);
+    }
+  }
+}
+
+TEST_F(BackupEngineTest, EarlyEnableKeepsCallerFileDeletionsDisabled) {
+  OpenDBAndBackupEngine(true /* destroy_old_data */);
+  FillDB(db_.get(), 0, 100);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->DisableFileDeletions());
+
+  int early_enables = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BackupEngineImpl::CreateNewBackupWithMetadata:"
+      "FileDeletionsEnabledBeforeTableFiles",
+      [&](void* /*arg*/) { ++early_enables; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(backup_engine_->CreateNewBackup(db_.get()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  EXPECT_EQ(early_enables, 1);
+  uint64_t file_deletions_enabled = 1;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kIsFileDeletionsEnabled,
+                                  &file_deletions_enabled));
+  EXPECT_EQ(file_deletions_enabled, 0U);
+  ASSERT_OK(db_->EnableFileDeletions());
+  CloseDBAndBackupEngine();
+}
+
+TEST_F(BackupEngineTest, FailedTableCopyAfterEarlyEnableReleasesPin) {
+  OpenDBAndBackupEngine(true /* destroy_old_data */);
+  FillDB(db_.get(), 0, 1000);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  const std::vector<std::string> ssts_at_backup_start = ListDBFiles(".sst");
+  ASSERT_FALSE(ssts_at_backup_start.empty());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "BackupEngineImpl::CreateNewBackupWithMetadata:"
+      "FileDeletionsEnabledBeforeTableFiles",
+      [&](void* /*arg*/) { test_backup_fs_->SetLimitWrittenFiles(0); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(backup_engine_->CreateNewBackup(db_.get()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  test_backup_fs_->SetLimitWrittenFiles(1000000);
+
+  uint64_t file_deletions_enabled = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kIsFileDeletionsEnabled,
+                                  &file_deletions_enabled));
+  EXPECT_EQ(file_deletions_enabled, 1U);
+  FillDB(db_.get(), 1000, 2000);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  for (const auto& sst : ssts_at_backup_start) {
+    EXPECT_FALSE(DBFileExists(sst)) << sst;
+  }
+  CloseDBAndBackupEngine();
+}
+
+TEST_F(BackupEngineTest, StackedBlobDBWithOwnBlobFilesFailsCleanly) {
+  // BlobDB's blob directory check does not work through the fixture's chroot
+  // Env, so this test uses the default Env.
+  const std::string db_dir = test::PerThreadDBPath("stacked_blob_db");
+  const std::string backup_dir = test::PerThreadDBPath("stacked_blob_backup");
+  Options options;
+  options.create_if_missing = true;
+  ASSERT_OK(DestroyDB(db_dir, options));
+  ASSERT_OK(DestroyDir(Env::Default(), backup_dir));
+  blob_db::BlobDBOptions bdb_options;
+  bdb_options.disable_background_tasks = true;
+  blob_db::BlobDB* blob_db = nullptr;
+  ASSERT_OK(blob_db::BlobDB::Open(options, bdb_options, db_dir, &blob_db));
+  std::unique_ptr<DB> db(blob_db);
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  BackupEngine* backup_engine_ptr = nullptr;
+  ASSERT_OK(BackupEngine::Open(Env::Default(), BackupEngineOptions(backup_dir),
+                               &backup_engine_ptr));
+  std::unique_ptr<BackupEngine> backup_engine(backup_engine_ptr);
+
+  int early_enables = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BackupEngineImpl::CreateNewBackupWithMetadata:"
+      "FileDeletionsEnabledBeforeTableFiles",
+      [&](void* /*arg*/) { ++early_enables; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // The stacked BlobDB's own blob files are in a subdirectory, which
+  // BackupEngine does not support.
+  ASSERT_TRUE(backup_engine->CreateNewBackup(db.get()).IsNotSupported());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  EXPECT_EQ(early_enables, 0);
+  EXPECT_TRUE(static_cast_with_check<DBImpl>(db->GetRootDB())
+                  ->IsFileDeletionsEnabled());
+  ASSERT_OK(db->Close());
+}
+
+TEST_F(BackupEngineTest,
+       CompactionDuringListingStillEnablesFileDeletionsEarly) {
+  const int keys_iteration = 1000;
+  options_.disable_auto_compactions = true;
+  OpenDBAndBackupEngine(true /* destroy_old_data */);
+  FillDB(db_.get(), 0, keys_iteration);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  FillDB(db_.get(), keys_iteration, keys_iteration * 2);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  const std::vector<std::string> ssts_at_backup_start = ListDBFiles(".sst");
+  ASSERT_GT(ssts_at_backup_start.size(), 1U);
+
+  int early_enables = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::GetLiveFilesStorageInfo:BeforeOptionsFileSize",
+      [&](void* /*arg*/) {
+        CompactRangeOptions cro;
+        cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+        ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BackupEngineImpl::CreateNewBackupWithMetadata:"
+      "FileDeletionsEnabledBeforeTableFiles",
+      [&](void* /*arg*/) {
+        ++early_enables;
+        for (const auto& sst : ssts_at_backup_start) {
+          EXPECT_TRUE(DBFileExists(sst)) << sst;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(backup_engine_->CreateNewBackup(db_.get()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  EXPECT_EQ(early_enables, 1);
+  CloseDBAndBackupEngine();
+  AssertBackupConsistency(0, 0, keys_iteration * 2);
+}
+
+TEST_F(BackupEngineTest, ColumnFamilyDroppedBeforeTableFilesAreCopied) {
+  for (const bool background_purge : {false, true}) {
+    SCOPED_TRACE("background purge " + std::to_string(background_purge));
+    options_.avoid_unnecessary_blocking_io = background_purge;
+    OpenDBAndBackupEngine(true /* destroy_old_data */);
+    ColumnFamilyHandle* dropped_cf = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(options_, "dropped", &dropped_cf));
+    ASSERT_OK(db_->Put(WriteOptions(), dropped_cf, "key", "value"));
+    ASSERT_OK(db_->Flush(FlushOptions(), dropped_cf));
+
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(dropped_cf, &cf_meta);
+    std::vector<std::string> dropped_cf_files;
+    for (const auto& level : cf_meta.levels) {
+      for (const auto& file : level.files) {
+        dropped_cf_files.push_back(file.relative_filename);
+      }
+    }
+    for (const auto& blob : cf_meta.blob_files) {
+      dropped_cf_files.push_back(BlobFileName(blob.blob_file_number));
+    }
+    ASSERT_EQ(dropped_cf_files.size(), 2);
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "BackupEngineImpl::CreateNewBackupWithMetadata:"
+        "FileDeletionsEnabledBeforeTableFiles",
+        [&](void* /*arg*/) {
+          ASSERT_OK(db_->DropColumnFamily(dropped_cf));
+          ASSERT_OK(db_->DestroyColumnFamilyHandle(dropped_cf));
+          FillDB(db_.get(), 0, 100);
+          ASSERT_OK(db_->Flush(FlushOptions()));
+          for (const auto& file : dropped_cf_files) {
+            EXPECT_TRUE(DBFileExists(file)) << file;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(backup_engine_->CreateNewBackup(db_.get()));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    if (background_purge) {
+      ASSERT_OK(static_cast_with_check<DBImpl>(db_->GetRootDB())
+                    ->TEST_WaitForPurge());
+    }
+    for (const auto& file : dropped_cf_files) {
+      EXPECT_FALSE(DBFileExists(file)) << file;
+    }
+    CloseDBAndBackupEngine();
+
+    OpenBackupEngine();
+    ASSERT_OK(backup_engine_->RestoreDBFromLatestBackup(dbname_, dbname_));
+    CloseBackupEngine();
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<DB> restored;
+    ASSERT_OK(
+        DB::Open(options_, dbname_,
+                 {{kDefaultColumnFamilyName, options_}, {"dropped", options_}},
+                 &handles, &restored));
+    std::string value;
+    ASSERT_OK(restored->Get(ReadOptions(), handles[1], "key", &value));
+    EXPECT_EQ(value, "value");
+    for (auto* handle : handles) {
+      ASSERT_OK(restored->DestroyColumnFamilyHandle(handle));
+    }
+    restored.reset();
+    ASSERT_OK(DestroyDB(dbname_, options_));
+  }
+}
+
+TEST_F(BackupEngineTest, FailedBackupReenablesFileDeletionsAndReleasesPin) {
+  engine_options_->schema_version = 2;
+  OpenDBAndBackupEngine(true /* destroy_old_data */, false /* dummy */,
+                        kShareWithChecksum);
+  FillDB(db_.get(), 0, 1000);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  const std::vector<std::string> ssts_at_backup_start = ListDBFiles(".sst");
+  ASSERT_FALSE(ssts_at_backup_start.empty());
+
+  CreateBackupOptions cbo;
+  cbo.exclude_files_callback = [](MaybeExcludeBackupFile* /*begin*/,
+                                  MaybeExcludeBackupFile* /*end*/) {
+    throw std::runtime_error("exclude_files_callback failure");
+  };
+  const Status s = backup_engine_->CreateNewBackup(cbo, db_.get());
+  ASSERT_TRUE(s.IsAborted()) << s.ToString();
+
+  uint64_t file_deletions_enabled = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kIsFileDeletionsEnabled,
+                                  &file_deletions_enabled));
+  EXPECT_EQ(file_deletions_enabled, 1U);
+  FillDB(db_.get(), 1000, 2000);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  for (const auto& sst : ssts_at_backup_start) {
+    EXPECT_FALSE(DBFileExists(sst)) << sst;
+  }
+  CloseDBAndBackupEngine();
 }
 
 inline std::string OptionsPath(std::string ret, int backupID) {
@@ -3450,6 +4070,13 @@ TEST_F(BackupEngineTest, FileDetailsHaveCorrectFileType) {
       case kOptionsFile:
         found_options = true;
         break;
+      case kDBLockFile:
+      case kTempFile:
+      case kInfoLogFile:
+      case kMetaDatabase:
+      case kIdentityFile:
+      case kBlobFile:
+      case kCompactionProgressFile:
       default:
         break;
     }
@@ -3702,7 +4329,7 @@ TEST_F(BackupEngineTest, MetadataTooLarge) {
   DestroyDBWithoutCheck(dbname_, options_);
 }
 
-TEST_F(BackupEngineTest, MetaSchemaVersion2_SizeCorruption) {
+TEST_F(BackupEngineTest, MetaSchemaVersion2SizeCorruption) {
   engine_options_->schema_version = 1;
   OpenDBAndBackupEngine(/*destroy_old_data*/ true);
 
@@ -3770,7 +4397,7 @@ TEST_F(BackupEngineTest, MetaSchemaVersion2_SizeCorruption) {
   CloseBackupEngine();
 }
 
-TEST_F(BackupEngineTest, MetaSchemaVersion2_NotSupported) {
+TEST_F(BackupEngineTest, MetaSchemaVersion2NotSupported) {
   engine_options_->schema_version = 2;
   TEST_BackupMetaSchemaOptions test_opts;
   std::string app_metadata = "abc\ndef";
@@ -3823,7 +4450,7 @@ TEST_F(BackupEngineTest, MetaSchemaVersion2_NotSupported) {
   CloseBackupEngine();
 }
 
-TEST_F(BackupEngineTest, MetaSchemaVersion2_Restore) {
+TEST_F(BackupEngineTest, MetaSchemaVersion2Restore) {
   engine_options_->schema_version = 2;
   TEST_BackupMetaSchemaOptions test_opts;
   const int keys_iteration = 5000;
@@ -4913,7 +5540,7 @@ int main(int argc, char** argv) {
 }
 
 #else
-#include <stdio.h>
+#include <cstdio>
 
 int main(int /*argc*/, char** /*argv*/) {
   fprintf(stderr, "SKIPPED as BackupEngine is not supported in Windows\n");

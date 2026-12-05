@@ -35,6 +35,7 @@
 #include "logging/logging.h"
 #include "memory/memory_allocator_impl.h"
 #include "monitoring/perf_context_imp.h"
+#include "options/options_helper.h"
 #include "parsed_full_filter_block.h"
 #include "port/lang.h"
 #include "rocksdb/cache.h"
@@ -374,6 +375,13 @@ void BlockBasedTable::UpdateCacheHitMetrics(BlockType block_type,
       }
       break;
 
+    case BlockType::kData:
+    case BlockType::kProperties:
+    case BlockType::kRangeDeletion:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // TODO: introduce dedicated tickers/statistics/counters
       // for range tombstones
@@ -428,6 +436,13 @@ void BlockBasedTable::UpdateCacheMissMetrics(BlockType block_type,
       }
       break;
 
+    case BlockType::kData:
+    case BlockType::kProperties:
+    case BlockType::kRangeDeletion:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // TODO: introduce dedicated tickers/statistics/counters
       // for range tombstones
@@ -512,6 +527,13 @@ void BlockBasedTable::UpdateCacheInsertionMetrics(
       }
       break;
 
+    case BlockType::kData:
+    case BlockType::kProperties:
+    case BlockType::kRangeDeletion:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // TODO: introduce dedicated tickers/statistics/counters
       // for range tombstones
@@ -722,6 +744,7 @@ Status BlockBasedTable::Open(
     uint8_t block_protection_bytes_per_key,
     std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
     std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
+    std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     UnownedPtr<CompressionManager> compression_manager,
     const bool prefetch_index_and_filter_in_cache, const bool skip_filters,
@@ -764,7 +787,7 @@ Status BlockBasedTable::Open(
     s = PrefetchTail(ro, ioptions, file.get(), file_size, force_direct_prefetch,
                      tail_prefetch_stats, prefetch_all, preload_all,
                      &prefetch_buffer, ioptions.stats, tail_size,
-                     ioptions.logger);
+                     ioptions.logger, readahead_cache_res_mgr);
     // Return error in prefetch path to users.
     if (!s.ok()) {
       return s;
@@ -812,6 +835,7 @@ Status BlockBasedTable::Open(
   rep->file = std::move(file);
   rep->footer = footer;
   rep->blob_source_ = blob_source;
+  rep->readahead_cache_res_mgr = std::move(readahead_cache_res_mgr);
 
   // For fully portable/stable cache keys, we need to read the properties
   // block before setting up cache keys. TODO: consider setting up a bootstrap
@@ -1019,7 +1043,9 @@ Status BlockBasedTable::PrefetchTail(
     bool force_direct_prefetch, TailPrefetchStats* tail_prefetch_stats,
     const bool prefetch_all, const bool preload_all,
     std::unique_ptr<FilePrefetchBuffer>* prefetch_buffer, Statistics* stats,
-    uint64_t tail_size, Logger* const logger) {
+    uint64_t tail_size, Logger* const logger,
+    const std::shared_ptr<AtomicCacheReservationManager>&
+        readahead_cache_res_mgr) {
   assert(tail_size <= file_size);
 
   size_t tail_prefetch_size = 0;
@@ -1091,6 +1117,9 @@ Status BlockBasedTable::PrefetchTail(
       ioptions.fs.get() /* fs */, nullptr /* clock */, stats,
       /* readahead_cb */ nullptr,
       FilePrefetchBufferUsage::kTableOpenPrefetchTail));
+  if (readahead_cache_res_mgr) {
+    (*prefetch_buffer)->SetCacheReservationManager(readahead_cache_res_mgr);
+  }
 
   if (s.ok()) {
     s = (*prefetch_buffer)->Prefetch(opts, file, prefetch_off, prefetch_len);
@@ -2004,6 +2033,11 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         rep_->file->file_name());
   }
 
+  if (!custom_reader_installed &&
+      rep_->index_type == BlockBasedTableOptions::kTwoLevelIndexSearch) {
+    rep_->partition_index_reader =
+        static_cast_with_check<PartitionIndexReader>(index_reader.get());
+  }
   rep_->index_reader = std::move(index_reader);
 
   // The partitions of partitioned index are always stored in cache. They
@@ -2284,6 +2318,7 @@ std::unique_ptr<FilterBlockReader> BlockBasedTable::CreateFilterBlockReader(
       return FullFilterBlockReader::Create(this, ro, prefetch_buffer, use_cache,
                                            prefetch, pin, lookup_context);
 
+    case Rep::FilterType::kNoFilter:
     default:
       // filter_type is either kNoFilter (exited the function at the first if),
       // or it must be covered in this switch block
@@ -2499,6 +2534,11 @@ BlockBasedTable::SaveLookupContextOrTraceRecord(
     case BlockType::kUserDefinedIndex:
       trace_block_type = TraceType::kBlockTraceIndexBlock;
       break;
+    case BlockType::kProperties:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // This cannot happen.
       assert(false);
@@ -2769,19 +2809,59 @@ InternalIterator* BlockBasedTable::NewIterator(
     const ReadOptions& read_options, const SliceTransform* prefix_extractor,
     Arena* arena, bool skip_filters, TableReaderCaller caller,
     size_t compaction_readahead_size, bool allow_unprepared_value) {
+  return NewIteratorImpl(read_options, prefix_extractor, arena, skip_filters,
+                         caller, compaction_readahead_size,
+                         allow_unprepared_value, /*seek_target=*/nullptr);
+}
+
+InternalIterator* BlockBasedTable::NewIteratorForSeek(
+    const ReadOptions& read_options, const SliceTransform* prefix_extractor,
+    Arena* arena, bool skip_filters, TableReaderCaller caller,
+    size_t compaction_readahead_size, bool allow_unprepared_value,
+    const Slice& seek_target) {
+  return NewIteratorImpl(read_options, prefix_extractor, arena, skip_filters,
+                         caller, compaction_readahead_size,
+                         allow_unprepared_value, &seek_target);
+}
+
+InternalIterator* BlockBasedTable::NewIteratorImpl(
+    const ReadOptions& read_options, const SliceTransform* prefix_extractor,
+    Arena* arena, bool skip_filters, TableReaderCaller caller,
+    size_t compaction_readahead_size, bool allow_unprepared_value,
+    const Slice* seek_target) {
   BlockCacheLookupContext lookup_context{caller};
   bool need_upper_bound_check =
       read_options.auto_prefix_mode || PrefixExtractorChanged(prefix_extractor);
+  bool check_filter =
+      !skip_filters &&
+      GetIteratorPrefixMode(read_options, prefix_extractor != nullptr) !=
+          IteratorPrefixMode::kTotalOrder;
+  // Runs the check that the iterator's first Seek() would run, with the same
+  // arguments.
+  auto first_seek_prefix_check =
+      BlockBasedTableIterator::FirstSeekPrefixCheck::kNotRun;
+  if (seek_target != nullptr && check_filter &&
+      rep_->fragmented_range_dels == nullptr) {
+    bool filter_checked = false;
+    if (!PrefixRangeMayMatch(*seek_target, read_options, prefix_extractor,
+                             need_upper_bound_check, &lookup_context,
+                             &filter_checked)) {
+      RecordTick(rep_->ioptions.stats, IsLastLevel()
+                                           ? LAST_LEVEL_SEEK_FILTERED
+                                           : NON_LAST_LEVEL_SEEK_FILTERED);
+      return nullptr;
+    }
+    first_seek_prefix_check =
+        filter_checked
+            ? BlockBasedTableIterator::FirstSeekPrefixCheck::kPassedFilter
+            : BlockBasedTableIterator::FirstSeekPrefixCheck::
+                  kPassedWithoutFilter;
+  }
   std::unique_ptr<InternalIteratorBase<IndexValue>> index_iter(NewIndexIterator(
       read_options,
       /*disable_prefix_seek=*/need_upper_bound_check &&
           rep_->index_type == BlockBasedTableOptions::kHashSearch,
       /*input_iter=*/nullptr, /*get_context=*/nullptr, &lookup_context));
-  bool check_filter =
-      !skip_filters &&
-      (!read_options.total_order_seek || read_options.auto_prefix_mode ||
-       read_options.prefix_same_as_start) &&
-      prefix_extractor != nullptr;
   // Same-file ("embedded") blob references are resolved by a wrapper iterator
   // so the block-based iterator never exposes an unresolved BlobIndex. The SST
   // dump tool must keep seeing raw BlobIndex values, so it is excluded.
@@ -2797,7 +2877,8 @@ InternalIterator* BlockBasedTable::NewIterator(
     auto* iter = new BlockBasedTableIterator(
         this, read_options, rep_->internal_comparator, std::move(index_iter),
         check_filter, need_upper_bound_check, prefix_extractor, caller,
-        compaction_readahead_size, inner_allow_unprepared_value);
+        first_seek_prefix_check, compaction_readahead_size,
+        inner_allow_unprepared_value);
     if (!resolve_embedded_values) {
       return iter;
     }
@@ -2812,7 +2893,8 @@ InternalIterator* BlockBasedTable::NewIterator(
     auto* iter = new (mem) BlockBasedTableIterator(
         this, read_options, rep_->internal_comparator, std::move(index_iter),
         check_filter, need_upper_bound_check, prefix_extractor, caller,
-        compaction_readahead_size, inner_allow_unprepared_value);
+        first_seek_prefix_check, compaction_readahead_size,
+        inner_allow_unprepared_value);
     if (!resolve_embedded_values) {
       return iter;
     }
@@ -3162,6 +3244,9 @@ Status BlockBasedTable::VerifyChecksumInBlocks(
   readahead_params.max_readahead_size = readahead_size;
   FilePrefetchBuffer prefetch_buffer(
       readahead_params, !rep_->ioptions.allow_mmap_reads /* enable */);
+  if (rep_->readahead_cache_res_mgr) {
+    prefetch_buffer.SetCacheReservationManager(rep_->readahead_cache_res_mgr);
+  }
 
   for (index_iter->SeekToFirst(); index_iter->Valid(); index_iter->Next()) {
     s = index_iter->status();
@@ -3510,6 +3595,265 @@ uint64_t BlockBasedTable::ApproximateSize(const ReadOptions& read_options,
                                static_cast<double>(rep_->file_size));
 }
 
+bool BlockBasedTable::ApproximateDataBlockRangeBytes(
+    const ReadOptions& read_options, const BlockHandle& handle,
+    uint64_t block_span, const Slice* start, const Slice* end,
+    bool block_cache_only, BlockCacheLookupContext* lookup_context,
+    double* out_bytes, Status* out_status) const {
+  assert(out_bytes != nullptr);
+  assert(start != nullptr || end != nullptr);
+
+  DataBlockIter biter;
+  Status s;
+  NewDataBlockIterator<DataBlockIter>(
+      read_options, handle, &biter, BlockType::kData,
+      /*get_context=*/nullptr, lookup_context,
+      /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
+      /*async_read=*/false, s, /*use_block_cache_for_lookup=*/true);
+  // With fill_cache = false, NewDataBlockIterator() can set `s` to a
+  // placeholder cache insertion error (e.g. on a full strict_capacity_limit
+  // cache) even though the data block was read and `biter` is valid.
+  // NewDataBlockIterator() already checks `s` on every path, so judge
+  // block-read success by `biter.status()`.
+  const Status iter_status = biter.status();
+  if (!iter_status.ok()) {
+    if (out_status != nullptr &&
+        !(block_cache_only && iter_status.IsIncomplete())) {
+      *out_status = iter_status;
+    }
+    return false;
+  }
+
+  const uint32_t block_data_size = biter.GetDataSize();
+  if (block_data_size == 0) {
+    *out_bytes = 0.0;
+    return true;
+  }
+
+  uint32_t pos_start = 0;
+  if (start != nullptr) {
+    biter.Seek(*start);
+    if (!biter.status().ok()) {
+      if (out_status != nullptr) {
+        *out_status = biter.status();
+      }
+      return false;
+    }
+    pos_start = std::min(biter.CurrentDataOffset(), block_data_size);
+  }
+
+  uint32_t pos_end = block_data_size;
+  if (end != nullptr) {
+    biter.Seek(*end);
+    if (!biter.status().ok()) {
+      if (out_status != nullptr) {
+        *out_status = biter.status();
+      }
+      return false;
+    }
+    pos_end = std::min(biter.CurrentDataOffset(), block_data_size);
+  }
+
+  if (pos_end <= pos_start) {
+    *out_bytes = 0.0;
+    return true;
+  }
+
+  const double fraction = static_cast<double>(pos_end - pos_start) /
+                          static_cast<double>(block_data_size);
+  *out_bytes = fraction * static_cast<double>(block_span);
+  return true;
+}
+
+bool BlockBasedTable::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, const Slice& start, const Slice& end,
+    TableReaderCaller caller, bool block_cache_only, bool end_past_file,
+    uint64_t* out_size, Status* out_status) {
+  assert(out_size != nullptr);
+  assert(rep_->internal_comparator.Compare(start, end) <= 0);
+
+  if (rep_->internal_comparator.Compare(start, end) == 0) {
+    *out_size = 0;
+    return true;
+  }
+  const uint64_t data_size = GetApproximateDataSize();
+  if (UNLIKELY(data_size == 0)) {
+    *out_size = rep_->file_size;
+    return true;
+  }
+
+  BlockCacheLookupContext context(caller);
+  IndexBlockIter iiter_on_stack;
+  InternalIteratorBase<IndexValue>* index_iter =
+      NewIndexIterator(read_options, /*disable_prefix_seek=*/true,
+                       /*input_iter=*/&iiter_on_stack, /*get_context=*/nullptr,
+                       /*lookup_context=*/&context);
+  std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
+  if (index_iter != &iiter_on_stack) {
+    iiter_unique_ptr.reset(index_iter);
+  }
+
+  index_iter->Seek(start);
+  if (!index_iter->status().ok()) {
+    return false;
+  }
+  if (!index_iter->Valid()) {
+    *out_size = 0;
+    return true;
+  }
+  const BlockHandle start_handle = index_iter->value().handle;
+  const uint64_t start_offset = start_handle.offset();
+
+  index_iter->Next();
+  if (!index_iter->status().ok()) {
+    return false;
+  }
+  const bool has_next_after_start = index_iter->Valid();
+  const BlockHandle next_after_start_handle =
+      has_next_after_start ? index_iter->value().handle
+                           : BlockHandle::NullBlockHandle();
+  const uint64_t next_after_start_offset =
+      has_next_after_start ? next_after_start_handle.offset() : data_size;
+
+  bool end_valid = false;
+  BlockHandle end_handle = BlockHandle::NullBlockHandle();
+  uint64_t end_offset = data_size;
+  if (!end_past_file) {
+    index_iter->Seek(end);
+    if (!index_iter->status().ok()) {
+      return false;
+    }
+    end_valid = index_iter->Valid();
+    if (end_valid) {
+      end_handle = index_iter->value().handle;
+      end_offset = end_handle.offset();
+    }
+  }
+
+  auto prorate_file_bytes = [data_size, this](double data_bytes) -> uint64_t {
+    if (data_bytes <= 0.0) {
+      return 0;
+    }
+    const double size_ratio = data_bytes / static_cast<double>(data_size);
+    const uint64_t file_bytes = static_cast<uint64_t>(
+        size_ratio * static_cast<double>(rep_->file_size));
+    // A non-empty refined range reports at least 1 byte so callers (such as
+    // query planners) can distinguish it from an empty range.
+    return std::max<uint64_t>(1, file_bytes);
+  };
+
+  auto index_block_estimate = [&]() -> uint64_t {
+    assert(end_offset >= start_offset);
+    if (end_past_file) {
+      // Match VersionSet::ApproximateSize()'s suffix branch
+      // (`file_size - ApproximateOffsetOf(start)`) to the exact byte.
+      const uint64_t start_file_offset = static_cast<uint64_t>(
+          (static_cast<double>(start_offset) / static_cast<double>(data_size)) *
+          static_cast<double>(rep_->file_size));
+      return rep_->file_size >= start_file_offset
+                 ? rep_->file_size - start_file_offset
+                 : 0;
+    }
+    const double size_ratio = static_cast<double>(end_offset - start_offset) /
+                              static_cast<double>(data_size);
+    return static_cast<uint64_t>(size_ratio *
+                                 static_cast<double>(rep_->file_size));
+  };
+
+  ReadOptions data_ro = read_options;
+  data_ro.fill_cache = false;
+  if (block_cache_only) {
+    data_ro.read_tier = kBlockCacheTier;
+  }
+
+  // Case 1: Both bounds land in the same data block.
+  if (end_valid && end_handle.offset() == start_handle.offset() &&
+      end_handle.size() == start_handle.size()) {
+    const uint64_t start_block_span =
+        next_after_start_offset > start_offset
+            ? next_after_start_offset - start_offset
+            : start_handle.size();
+    double refined_bytes = 0.0;
+    if (!ApproximateDataBlockRangeBytes(data_ro, start_handle, start_block_span,
+                                        &start, &end, block_cache_only,
+                                        &context, &refined_bytes, out_status)) {
+      if (out_status != nullptr && !out_status->ok()) {
+        *out_size = 0;
+        return true;
+      }
+      // On a cache miss, fall back to index_block_estimate() (0 for one block).
+      *out_size = index_block_estimate();
+      return true;
+    }
+    *out_size = prorate_file_bytes(refined_bytes);
+    return true;
+  }
+
+  // Case 2: Start is in the last data block and end is past the file or past
+  // the last index key.
+  if (!end_valid && !has_next_after_start) {
+    const uint64_t start_block_span = data_size > start_offset
+                                          ? data_size - start_offset
+                                          : start_handle.size();
+    double refined_bytes = 0.0;
+    if (!ApproximateDataBlockRangeBytes(
+            data_ro, start_handle, start_block_span, &start, /*end=*/nullptr,
+            block_cache_only, &context, &refined_bytes, out_status)) {
+      if (out_status != nullptr && !out_status->ok()) {
+        *out_size = 0;
+        return true;
+      }
+      *out_size = index_block_estimate();
+      return true;
+    }
+    *out_size = prorate_file_bytes(refined_bytes);
+    return true;
+  }
+
+  // Case 3: Start and end land in two adjacent data blocks.
+  if (end_valid && has_next_after_start &&
+      end_handle.offset() == next_after_start_handle.offset() &&
+      end_handle.size() == next_after_start_handle.size()) {
+    const uint64_t start_block_span = end_offset > start_offset
+                                          ? end_offset - start_offset
+                                          : start_handle.size();
+    index_iter->Next();
+    if (!index_iter->status().ok()) {
+      return false;
+    }
+    const uint64_t next_after_end_offset =
+        index_iter->Valid() ? index_iter->value().handle.offset() : data_size;
+    const uint64_t end_block_span = next_after_end_offset > end_offset
+                                        ? next_after_end_offset - end_offset
+                                        : end_handle.size();
+
+    double tail_bytes = 0.0;
+    double head_bytes = 0.0;
+    if (!ApproximateDataBlockRangeBytes(
+            data_ro, start_handle, start_block_span, &start, /*end=*/nullptr,
+            block_cache_only, &context, &tail_bytes, out_status) ||
+        !ApproximateDataBlockRangeBytes(data_ro, end_handle, end_block_span,
+                                        /*start=*/nullptr, &end,
+                                        block_cache_only, &context, &head_bytes,
+                                        out_status)) {
+      if (out_status != nullptr && !out_status->ok()) {
+        *out_size = 0;
+        return true;
+      }
+      *out_size = index_block_estimate();
+      return true;
+    }
+    *out_size = prorate_file_bytes(tail_bytes + head_bytes);
+    return true;
+  }
+
+  // Case 4: One or more full data blocks lie between the start and end blocks
+  // (or start is in the second-to-last block or earlier with end past the
+  // file/index); keep the index-block estimate with zero data-block access.
+  *out_size = index_block_estimate();
+  return true;
+}
+
 bool BlockBasedTable::TEST_FilterBlockInCache() const {
   assert(rep_ != nullptr);
   return rep_->filter_type != Rep::FilterType::kNoFilter &&
@@ -3571,8 +3915,7 @@ Status BlockBasedTable::GetKVPairsFromDataBlocks(
       std::string key_copy = std::string(key.data(), key.size());
       std::string value_copy = std::string(value.data(), value.size());
 
-      kv_pair_block.push_back(
-          std::make_pair(std::move(key_copy), std::move(value_copy)));
+      kv_pair_block.emplace_back(std::move(key_copy), std::move(value_copy));
     }
     kv_pair_blocks->push_back(std::move(kv_pair_block));
   }

@@ -106,8 +106,8 @@ struct BlockCreateContext : public Cache::CreateContext {
   Decompressor* decompressor = nullptr;
   const Comparator* raw_ucmp = nullptr;
   uint8_t protection_bytes_per_key = 0;
-  bool index_value_is_full;
-  bool index_has_first_key;
+  bool index_value_is_full = false;
+  bool index_has_first_key = false;
   // format_version >= 8 index value-delta escape codec (see IndexValue).
   bool index_value_delta_escape = false;
   // Whether index keys are internal keys (vs. user keys). Only used to rule
@@ -194,7 +194,7 @@ using BlocklikeStatus = WithBlocklikeCheck<Status, TBlocklike>;
 // Helper for the uncache_aggressiveness option
 class UncacheAggressivenessAdvisor {
  public:
-  UncacheAggressivenessAdvisor(uint32_t uncache_aggressiveness) {
+  explicit UncacheAggressivenessAdvisor(uint32_t uncache_aggressiveness) {
     assert(uncache_aggressiveness > 0);
     allowance_ = std::min(uncache_aggressiveness, uint32_t{3});
     threshold_ = std::pow(0.99, uncache_aggressiveness - 1);

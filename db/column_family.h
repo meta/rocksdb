@@ -209,15 +209,15 @@ class ColumnFamilyHandleInternal : public ColumnFamilyHandleImpl {
 struct SuperVersion {
   // Accessing members of this class is not thread-safe and requires external
   // synchronization (ie db mutex held or on write thread).
-  ColumnFamilyData* cfd;
-  ReadOnlyMemTable* mem;
-  MemTableListVersion* imm;
-  Version* current;
+  ColumnFamilyData* cfd = nullptr;
+  ReadOnlyMemTable* mem = nullptr;
+  MemTableListVersion* imm = nullptr;
+  Version* current = nullptr;
   // TODO: do we really need this in addition to what's in current Version?
   MutableCFOptions mutable_cf_options;
   // Version number of the current SuperVersion
-  uint64_t version_number;
-  WriteStallCondition write_stall_condition;
+  uint64_t version_number = 0;
+  WriteStallCondition write_stall_condition = WriteStallCondition::kNormal;
   // Each time `full_history_ts_low` collapses history, a new SuperVersion is
   // installed. This field tracks the effective `full_history_ts_low` for that
   // SuperVersion, to be used by read APIs for sanity checks. This field is
@@ -317,6 +317,46 @@ class ColumnFamilyData {
   // be called while holding a DB mutex, or during single-threaded recovery.
   bool UnrefAndTryDelete();
 
+  // UnrefIfNotLastTwo() drops one reference and returns true if the count is
+  // above 2. Otherwise it returns false and leaves the count unchanged, and
+  // the caller must drop the reference with UnrefAndTryDelete() while holding
+  // the DB mutex. The caller must hold a reference. It need not hold the DB
+  // mutex.
+  //
+  // Why two: UnrefAndTryDelete() frees the SuperVersion or this object only
+  // when it drops one of the last two references. From 2, if super_version_
+  // is set, it drops its reference to the current SuperVersion. If that was
+  // the SuperVersion's last reference, the SuperVersion cleanup drops the last
+  // reference to this object and deletes it. From 1, it deletes this object.
+  // This function never decrements from 2 or 1, so those decrements stay
+  // under the DB mutex.
+  //
+  // While the column family is live (not dropped), the column family set and
+  // the current SuperVersion each hold a reference, and so does each column
+  // family handle. With the caller's reference, the count is then above 2. A
+  // reference can be one of the last two only after the column family is
+  // dropped and all its handles are destroyed.
+  //
+  // Memory order: a successful CAS uses release. The thread that later deletes
+  // this object first does its own fetch_sub in UnrefAndTryDelete(), which is
+  // seq_cst and so also an acquire. Every change to refs_ in between is a
+  // read-modify-write, which continues the release sequence. So the caller's
+  // earlier accesses to this object happen before its deletion. The first
+  // load and a failed CAS can be relaxed: they only read the count to choose
+  // the next CAS, and they write nothing. After them, the loop either retries
+  // the CAS or returns false, and the caller then takes the DB mutex.
+  bool UnrefIfNotLastTwo() {
+    int old_refs = refs_.load(std::memory_order_relaxed);
+    while (old_refs > 2) {
+      if (refs_.compare_exchange_weak(old_refs, old_refs - 1,
+                                      std::memory_order_release,
+                                      std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // SetDropped() can only be called under following conditions:
   // 1) Holding a DB mutex,
   // 2) from single-threaded write thread, AND
@@ -367,6 +407,12 @@ class ColumnFamilyData {
   ColumnFamilyOptions GetLatestCFOptions() const;
 
   bool is_delete_range_supported() { return is_delete_range_supported_; }
+
+  // False when the table factory cannot write tables, so the column family is
+  // never compacted.
+  bool is_table_builder_supported() const {
+    return is_table_builder_supported_;
+  }
 
   // Validate CF options against DB options
   static Status ValidateOptions(const DBOptions& db_options,
@@ -562,12 +608,15 @@ class ColumnFamilyData {
     --num_in_flight_compactions_;
   }
 
+  // L0 files and pending compaction bytes stall writes only when the column
+  // family can be compacted automatically, which requires
+  // 'table_builder_supported' and no disable_auto_compactions.
   static std::pair<WriteStallCondition, WriteStallCause>
-  GetWriteStallConditionAndCause(
-      int num_unflushed_memtables, int num_l0_files,
-      uint64_t num_compaction_needed_bytes,
-      const MutableCFOptions& mutable_cf_options,
-      const ImmutableCFOptions& immutable_cf_options);
+  GetWriteStallConditionAndCause(int num_unflushed_memtables, int num_l0_files,
+                                 uint64_t num_compaction_needed_bytes,
+                                 const MutableCFOptions& mutable_cf_options,
+                                 const ImmutableCFOptions& immutable_cf_options,
+                                 bool table_builder_supported);
 
   // Recalculate some stall conditions, which are changed only during
   // compaction, adding new memtable and/or recalculation of compaction score.
@@ -705,6 +754,7 @@ class ColumnFamilyData {
   MutableCFOptions mutable_cf_options_;
 
   const bool is_delete_range_supported_;
+  const bool is_table_builder_supported_;
 
   // True from a successful SetOptions() until MarkOptionsInstalled(). A
   // DB::SetOptions() call that fails on a later column family leaves it set

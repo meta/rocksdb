@@ -1509,6 +1509,9 @@ extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_flushjobinfo_file_number(const rocksdb_flushjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_flushjobinfo_file_size(const rocksdb_flushjobinfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_flushjobinfo_oldest_blob_file_number(
     const rocksdb_flushjobinfo_t* info);
 
@@ -1524,6 +1527,9 @@ rocksdb_flushjobinfo_triggered_writes_slowdown(
 
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_flushjobinfo_triggered_writes_stop(const rocksdb_flushjobinfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint32_t
+rocksdb_flushjobinfo_temperature(const rocksdb_flushjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_flushjobinfo_smallest_seqno(const rocksdb_flushjobinfo_t* info);
@@ -1555,7 +1561,7 @@ extern ROCKSDB_LIBRARY_API int rocksdb_compactionjobinfo_job_id(
     const rocksdb_compactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API unsigned char
-rocksdb_compactionjobinfo_use_separate_remote_compaction_pool(
+rocksdb_compactionjobinfo_separate_remote_compaction_pool_selected(
     const rocksdb_compactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API int rocksdb_compactionjobinfo_num_l0_files(
@@ -1598,7 +1604,7 @@ extern ROCKSDB_LIBRARY_API int rocksdb_subcompactionjobinfo_job_id(
     const rocksdb_subcompactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API unsigned char
-rocksdb_subcompactionjobinfo_use_separate_remote_compaction_pool(
+rocksdb_subcompactionjobinfo_separate_remote_compaction_pool_selected(
     const rocksdb_subcompactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API int
@@ -1638,6 +1644,16 @@ rocksdb_externalfileingestioninfo_internal_file_path(
 
 extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_externalfileingestioninfo_global_seqno(
+    const rocksdb_externalfileingestioninfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint64_t rocksdb_externalfileingestioninfo_file_size(
+    const rocksdb_externalfileingestioninfo_t* info);
+
+extern ROCKSDB_LIBRARY_API int rocksdb_externalfileingestioninfo_level(
+    const rocksdb_externalfileingestioninfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint32_t
+rocksdb_externalfileingestioninfo_temperature(
     const rocksdb_externalfileingestioninfo_t* info);
 
 /* MemTableInfo */
@@ -2070,6 +2086,12 @@ extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_compaction_file_info_oldest_blob_file_number(
     const rocksdb_compaction_file_info_t* info);
 
+extern ROCKSDB_LIBRARY_API uint64_t rocksdb_compaction_file_info_file_size(
+    const rocksdb_compaction_file_info_t* info);
+
+extern ROCKSDB_LIBRARY_API uint32_t rocksdb_compaction_file_info_temperature(
+    const rocksdb_compaction_file_info_t* info);
+
 /* BlobFileAdditionInfo */
 
 extern ROCKSDB_LIBRARY_API const char*
@@ -2106,6 +2128,13 @@ extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_blob_file_garbage_info_garbage_blob_bytes(
     const rocksdb_blob_file_garbage_info_t* info);
 // END generated: c_generated_metadata_structs_auto.h.inc
+/* Compatibility aliases for the captured compaction pool selection. */
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_compactionjobinfo_use_separate_remote_compaction_pool(
+    const rocksdb_compactionjobinfo_t* info);
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_subcompactionjobinfo_use_separate_remote_compaction_pool(
+    const rocksdb_subcompactionjobinfo_t* info);
 extern ROCKSDB_LIBRARY_API rocksdb_compactionjobinfo_t*
 rocksdb_compactionjobinfo_create(void);
 extern ROCKSDB_LIBRARY_API void rocksdb_compactionjobinfo_destroy(
@@ -2119,6 +2148,14 @@ rocksdb_table_properties_has_key_largest_seqno(
     const rocksdb_table_properties_t* props);
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_table_properties_has_key_smallest_seqno(
+    const rocksdb_table_properties_t* props);
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_table_properties_has_referenced_blob_bytes(
+    const rocksdb_table_properties_t* props);
+/* Returns zero when the property is unknown; use the has accessor to
+ * distinguish unknown from a known zero value. */
+extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_table_properties_referenced_blob_bytes(
     const rocksdb_table_properties_t* props);
 extern ROCKSDB_LIBRARY_API size_t
 rocksdb_table_properties_user_collected_properties_count(
@@ -5331,6 +5368,12 @@ extern ROCKSDB_LIBRARY_API void rocksdb_options_set_best_efforts_recovery(
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_options_get_best_efforts_recovery(rocksdb_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_best_efforts_blob_db_repair(
+    rocksdb_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_options_get_best_efforts_blob_db_repair(rocksdb_options_t* opt);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_max_bgerror_resume_count(
     rocksdb_options_t* opt, int v);
 
@@ -5587,6 +5630,14 @@ rocksdb_options_set_memtable_verify_per_key_checksum_on_seek(
 
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_options_get_memtable_verify_per_key_checksum_on_seek(
+    rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_options_set_range_tombstone_conversion_cache_invalidation_threshold(
+    rocksdb_options_t* opt, uint32_t v);
+
+extern ROCKSDB_LIBRARY_API uint32_t
+rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
     rocksdb_options_t* opt);
 
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_cf_allow_ingest_behind(
@@ -6008,6 +6059,14 @@ extern ROCKSDB_LIBRARY_API int
 rocksdb_ingestexternalfileoptions_get_file_opening_threads(
     rocksdb_ingestexternalfileoptions_t* opt);
 
+extern ROCKSDB_LIBRARY_API void
+rocksdb_ingestexternalfileoptions_set_reject_too_old_file(
+    rocksdb_ingestexternalfileoptions_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_ingestexternalfileoptions_get_reject_too_old_file(
+    rocksdb_ingestexternalfileoptions_t* opt);
+
 /* OpenAndCompactOptions */
 
 extern ROCKSDB_LIBRARY_API void
@@ -6026,6 +6085,14 @@ rocksdb_open_and_compact_options_get_allow_resumption(
 
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_import_column_family_options_get_move_files(
+    rocksdb_import_column_family_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_import_column_family_options_set_reject_too_old_file(
+    rocksdb_import_column_family_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_import_column_family_options_get_reject_too_old_file(
     rocksdb_import_column_family_options_t* opt);
 
 /* SizeApproximationOptions */
@@ -6060,6 +6127,22 @@ rocksdb_size_approximation_options_set_files_size_error_margin(
 
 extern ROCKSDB_LIBRARY_API double
 rocksdb_size_approximation_options_get_files_size_error_margin(
+    rocksdb_size_approximation_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_size_approximation_options_set_allow_expensive_query(
+    rocksdb_size_approximation_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_size_approximation_options_get_allow_expensive_query(
+    rocksdb_size_approximation_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_size_approximation_options_set_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt, int v);
+
+extern ROCKSDB_LIBRARY_API int
+rocksdb_size_approximation_options_get_sub_block_estimation_mode(
     rocksdb_size_approximation_options_t* opt);
 
 /* LiveFilesStorageInfoOptions */

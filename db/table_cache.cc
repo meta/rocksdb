@@ -10,6 +10,7 @@
 #include "db/table_cache.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "db/dbformat.h"
@@ -198,9 +199,16 @@ Status TableCache::GetTableReader(
     // Route same-file ("embedded") blob reads through the CFD's BlobSource for
     // caching + stats. nullptr in non-DB contexts (e.g. repair).
     table_reader_options.blob_source = blob_source_;
+    // Attribution deliberately excludes file initialization and open-time
+    // preload; it does not account for every I/O needed by a cold request.
+    std::optional<ReadOptions> table_open_options;
+    if (ro.io_debug_context) {
+      table_open_options = ro;
+      table_open_options->io_debug_context = nullptr;
+    }
     s = mutable_cf_options.table_factory->NewTableReader(
-        ro, table_reader_options, std::move(file_reader),
-        file_meta.fd.GetFileSize(), table_reader,
+        table_open_options ? *table_open_options : ro, table_reader_options,
+        std::move(file_reader), file_meta.fd.GetFileSize(), table_reader,
         prefetch_index_and_filter_in_cache);
     TEST_SYNC_POINT("TableCache::GetTableReader:0");
   }
@@ -363,6 +371,7 @@ InternalIterator* TableCache::NewIterator(
     bool skip_filters, int level, size_t max_file_size_for_l0_meta_pin,
     const InternalKey* smallest_compaction_key,
     const InternalKey* largest_compaction_key, bool allow_unprepared_value,
+    const Slice* seek_target, TableReader** prefix_filtered_table,
     const SequenceNumber* read_seqno,
     std::unique_ptr<TruncatedRangeDelIterator>* range_del_iter,
     bool maybe_pin_table_handle, std::string* file_open_metadata,
@@ -374,6 +383,7 @@ InternalIterator* TableCache::NewIterator(
   TypedHandle* handle = nullptr;
   assert(!open_options.open_ephemeral_table_reader ||
          table_reader_ptr == nullptr);
+  assert(seek_target == nullptr || prefix_filtered_table != nullptr);
   // Holds ownership of a freshly-opened TableReader when the caller asked us
   // to bypass the shared cache. When non-empty, the iterator we hand back must
   // arrange to free it on destruction.
@@ -401,6 +411,16 @@ InternalIterator* TableCache::NewIterator(
     if (HasTableFilter(options) &&
         !(*options.table_filter)(*table_reader->GetTableProperties())) {
       result = NewEmptyInternalIterator<Slice>(arena);
+    } else if (seek_target != nullptr) {
+      result = table_reader->NewIteratorForSeek(
+          options, mutable_cf_options.prefix_extractor.get(), arena,
+          effective_skip_filters, caller,
+          file_options.compaction_readahead_size, allow_unprepared_value,
+          *seek_target);
+      if (result == nullptr) {
+        result = NewEmptyInternalIterator<Slice>(arena);
+        *prefix_filtered_table = table_reader;
+      }
     } else {
       result = table_reader->NewIterator(
           options, mutable_cf_options.prefix_extractor.get(), arena,
@@ -731,12 +751,15 @@ Status TableCache::GetTableProperties(
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta,
     std::shared_ptr<const TableProperties>* properties,
-    const MutableCFOptions& mutable_cf_options, bool no_io) {
+    const MutableCFOptions& mutable_cf_options, bool no_io, int level,
+    HistogramImpl* file_read_hist, bool prefetch_index_and_filter_in_cache) {
   TypedHandle* table_handle = nullptr;
   TableReader* table = nullptr;
-  Status s =
-      FindTable(read_options, file_options, internal_comparator, file_meta,
-                &table_handle, mutable_cf_options, &table, no_io);
+  Status s = FindTable(
+      read_options, file_options, internal_comparator, file_meta, &table_handle,
+      mutable_cf_options, &table, no_io, file_read_hist, /*skip_filters=*/false,
+      level, prefetch_index_and_filter_in_cache,
+      MaxFileSizeForL0MetaPin(mutable_cf_options), file_meta.temperature);
   if (!s.ok()) {
     return s;
   }
@@ -831,6 +854,33 @@ uint64_t TableCache::ApproximateSize(
   }
 
   return result;
+}
+
+bool TableCache::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, const Slice& start, const Slice& end,
+    const FileMetaData& file_meta, TableReaderCaller caller,
+    const InternalKeyComparator& internal_comparator,
+    const MutableCFOptions& mutable_cf_options, bool block_cache_only,
+    bool end_past_file, uint64_t* out_size, Status* out_status) {
+  assert(out_size != nullptr);
+  *out_size = 0;
+  bool handled = false;
+  TableReader* table_reader = nullptr;
+  TypedHandle* table_handle = nullptr;
+  Status s =
+      FindTable(read_options, file_options_, internal_comparator, file_meta,
+                &table_handle, mutable_cf_options, &table_reader);
+
+  if (s.ok() && table_reader != nullptr) {
+    handled = table_reader->ApproximateSizeSubBlock(
+        read_options, start, end, caller, block_cache_only, end_past_file,
+        out_size, out_status);
+  }
+  if (table_handle != nullptr) {
+    cache_.Release(table_handle);
+  }
+
+  return handled;
 }
 
 void TableCache::ReleaseObsolete(Cache* cache, uint64_t file_number,

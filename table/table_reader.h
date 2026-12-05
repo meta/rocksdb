@@ -61,6 +61,23 @@ class TableReader {
       size_t compaction_readahead_size = 0,
       bool allow_unprepared_value = false) = 0;
 
+  // Same as NewIterator(), for an iterator whose first operation will be
+  // Seek(seek_target). Returns nullptr instead when the table can tell, from
+  // the prefix filter alone, that the seek would find nothing in this table.
+  // That filtered seek is recorded in statistics as if it ran on an iterator.
+  // A returned iterator may skip the prefix check on its first Seek() because
+  // it already ran here, so that Seek() must be the first operation and use
+  // the same target and read_options.
+  virtual InternalIterator* NewIteratorForSeek(
+      const ReadOptions& read_options, const SliceTransform* prefix_extractor,
+      Arena* arena, bool skip_filters, TableReaderCaller caller,
+      size_t compaction_readahead_size, bool allow_unprepared_value,
+      const Slice& /*seek_target*/) {
+    return NewIterator(read_options, prefix_extractor, arena, skip_filters,
+                       caller, compaction_readahead_size,
+                       allow_unprepared_value);
+  }
+
   // read_options.snapshot needs to outlive this call.
   virtual FragmentedRangeTombstoneIterator* NewRangeTombstoneIterator(
       const ReadOptions& /*read_options*/) {
@@ -95,6 +112,26 @@ class TableReader {
   virtual uint64_t ApproximateSize(const ReadOptions& read_options,
                                    const Slice& start, const Slice& end,
                                    TableReaderCaller caller) = 0;
+
+  // Like ApproximateSize(), but when supported by the table format, refines
+  // small ranges (see BlockBasedTable::ApproximateSizeSubBlock() for Cases 1-4
+  // and error rules) by seeking within boundary data blocks (with
+  // `fill_cache = false`).
+  //
+  // Returns true and writes `*out_size` when handled by this table format;
+  // returns false when this table format does not support sub-block refinement
+  // so the caller can fall back to its default per-file estimation path.
+  // When `end_past_file` is true, the caller has already determined that `end`
+  // is strictly past the table's largest key.
+  // Non-cache-miss data-block read errors are recorded in `*out_status` when
+  // non-null.
+  virtual bool ApproximateSizeSubBlock(
+      const ReadOptions& /*read_options*/, const Slice& /*start*/,
+      const Slice& /*end*/, TableReaderCaller /*caller*/,
+      bool /*block_cache_only*/, bool /*end_past_file*/, uint64_t* /*out_size*/,
+      Status* /*out_status*/) {
+    return false;
+  }
 
   struct Anchor {
     Anchor(const Slice& _user_key, size_t _range_size)

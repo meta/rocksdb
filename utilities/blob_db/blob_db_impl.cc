@@ -94,7 +94,11 @@ BlobDBImpl::~BlobDBImpl() {
   tqueue_.shutdown();
   // CancelAllBackgroundWork(db_, true);
   Status s __attribute__((__unused__)) = BlobDBImpl::Close();
-  assert(s.ok());
+  if (s.IsAborted()) {
+    // The base DB's shutdown flush calls back into this object.
+    FreeBaseDB();
+  }
+  assert(s.ok() || s.IsAborted());
 }
 
 Status BlobDBImpl::Close() {
@@ -115,10 +119,11 @@ Status BlobDBImpl::CloseImpl() {
   // Close base DB before BlobDBImpl destructs to stop event listener and
   // compaction filter call.
   Status s = db_->Close();
-  // Reset ownership to free the underlying DB.
-  shared_db_ptr_.reset();
-  db_ = nullptr;
-  db_impl_ = nullptr;
+  if (s.IsAborted()) {
+    closed_ = false;
+    return s;
+  }
+  FreeBaseDB();
   if (!s.ok()) {
     return s;
   }
@@ -126,6 +131,12 @@ Status BlobDBImpl::CloseImpl() {
   // TODO: plumb Env::IOActivity, Env::IOPriority
   s = SyncBlobFiles(WriteOptions());
   return s;
+}
+
+void BlobDBImpl::FreeBaseDB() {
+  shared_db_ptr_.reset();
+  db_ = nullptr;
+  db_impl_ = nullptr;
 }
 
 Status BlobDBImpl::Open(std::vector<ColumnFamilyHandle*>* handles) {
@@ -2060,7 +2071,9 @@ Status DestroyBlobDB(const std::string& dbname, const Options& options,
       uint64_t number;
       FileType type;
       if (ParseFileName(f, &number, &type) && type == kBlobFile) {
-        Status del = DeleteDBFile(&soptions, blobdir + "/" + f, blobdir, true,
+        std::string path = blobdir;
+        path.append("/").append(f);
+        Status del = DeleteDBFile(&soptions, path, blobdir, true,
                                   /*force_fg=*/false);
         if (status.ok() && !del.ok()) {
           status = del;
@@ -2097,6 +2110,7 @@ void BlobDBImpl::TEST_AddDummyBlobFile(uint64_t blob_file_number,
 std::vector<std::shared_ptr<BlobFile>> BlobDBImpl::TEST_GetBlobFiles() const {
   ReadLock l(&mutex_);
   std::vector<std::shared_ptr<BlobFile>> blob_files;
+  blob_files.reserve(blob_files_.size());
   for (auto& p : blob_files_) {
     blob_files.emplace_back(p.second);
   }
@@ -2107,6 +2121,7 @@ std::vector<std::shared_ptr<BlobFile>> BlobDBImpl::TEST_GetLiveImmNonTTLFiles()
     const {
   ReadLock l(&mutex_);
   std::vector<std::shared_ptr<BlobFile>> live_imm_non_ttl_files;
+  live_imm_non_ttl_files.reserve(live_imm_non_ttl_blob_files_.size());
   for (const auto& pair : live_imm_non_ttl_blob_files_) {
     live_imm_non_ttl_files.emplace_back(pair.second);
   }

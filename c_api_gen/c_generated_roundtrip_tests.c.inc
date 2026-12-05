@@ -485,6 +485,18 @@ static void rocksdb_roundtrip_test_rocksdb_flushwaloptions(void) {
   rocksdb_flushwaloptions_destroy(obj);
 }
 
+static void rocksdb_roundtrip_test_rocksdb_import_column_family_options(void) {
+  rocksdb_import_column_family_options_t* obj =
+      rocksdb_import_column_family_options_create();
+  rocksdb_import_column_family_options_set_reject_too_old_file(obj, 1);
+  CheckCondition(
+      rocksdb_import_column_family_options_get_reject_too_old_file(obj) == 1);
+  rocksdb_import_column_family_options_set_reject_too_old_file(obj, 0);
+  CheckCondition(
+      rocksdb_import_column_family_options_get_reject_too_old_file(obj) == 0);
+  rocksdb_import_column_family_options_destroy(obj);
+}
+
 static void rocksdb_roundtrip_test_rocksdb_ingestexternalfileoptions(void) {
   rocksdb_ingestexternalfileoptions_t* obj =
       rocksdb_ingestexternalfileoptions_create();
@@ -526,6 +538,12 @@ static void rocksdb_roundtrip_test_rocksdb_ingestexternalfileoptions(void) {
   CheckCondition(
       rocksdb_ingestexternalfileoptions_get_prefetch_lmax_index_and_filter_blocks(
           obj) == 0);
+  rocksdb_ingestexternalfileoptions_set_reject_too_old_file(obj, 1);
+  CheckCondition(
+      rocksdb_ingestexternalfileoptions_get_reject_too_old_file(obj) == 1);
+  rocksdb_ingestexternalfileoptions_set_reject_too_old_file(obj, 0);
+  CheckCondition(
+      rocksdb_ingestexternalfileoptions_get_reject_too_old_file(obj) == 0);
   rocksdb_ingestexternalfileoptions_set_verify_checksums_before_ingest(obj, 1);
   CheckCondition(
       rocksdb_ingestexternalfileoptions_get_verify_checksums_before_ingest(
@@ -641,6 +659,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_background_close_inactive_wals(obj) == 1);
   rocksdb_options_set_background_close_inactive_wals(obj, 0);
   CheckCondition(rocksdb_options_get_background_close_inactive_wals(obj) == 0);
+  rocksdb_options_set_best_efforts_blob_db_repair(obj, 1);
+  CheckCondition(rocksdb_options_get_best_efforts_blob_db_repair(obj) == 1);
+  rocksdb_options_set_best_efforts_blob_db_repair(obj, 0);
+  CheckCondition(rocksdb_options_get_best_efforts_blob_db_repair(obj) == 0);
   rocksdb_options_set_best_efforts_recovery(obj, 1);
   CheckCondition(rocksdb_options_get_best_efforts_recovery(obj) == 1);
   rocksdb_options_set_best_efforts_recovery(obj, 0);
@@ -867,6 +889,16 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_preserve_internal_time_seconds(obj) == 1);
   rocksdb_options_set_preserve_internal_time_seconds(obj, 0);
   CheckCondition(rocksdb_options_get_preserve_internal_time_seconds(obj) == 0);
+  rocksdb_options_set_range_tombstone_conversion_cache_invalidation_threshold(
+      obj, 1);
+  CheckCondition(
+      rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
+          obj) == 1);
+  rocksdb_options_set_range_tombstone_conversion_cache_invalidation_threshold(
+      obj, 0);
+  CheckCondition(
+      rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
+          obj) == 0);
   rocksdb_options_set_read_io_executor_threads(obj, 1);
   CheckCondition(rocksdb_options_get_read_io_executor_threads(obj) == 1);
   rocksdb_options_set_read_io_executor_threads(obj, 0);
@@ -1089,6 +1121,12 @@ static void rocksdb_roundtrip_test_rocksdb_restore_options(void) {
 static void rocksdb_roundtrip_test_rocksdb_size_approximation_options(void) {
   rocksdb_size_approximation_options_t* obj =
       rocksdb_size_approximation_options_create();
+  rocksdb_size_approximation_options_set_allow_expensive_query(obj, 1);
+  CheckCondition(
+      rocksdb_size_approximation_options_get_allow_expensive_query(obj) == 1);
+  rocksdb_size_approximation_options_set_allow_expensive_query(obj, 0);
+  CheckCondition(
+      rocksdb_size_approximation_options_get_allow_expensive_query(obj) == 0);
   rocksdb_size_approximation_options_set_files_size_error_margin(obj, 1);
   CheckCondition(
       rocksdb_size_approximation_options_get_files_size_error_margin(obj) == 1);
@@ -1113,6 +1151,14 @@ static void rocksdb_roundtrip_test_rocksdb_size_approximation_options(void) {
   rocksdb_size_approximation_options_set_include_memtables(obj, 0);
   CheckCondition(
       rocksdb_size_approximation_options_get_include_memtables(obj) == 0);
+  rocksdb_size_approximation_options_set_sub_block_estimation_mode(obj, 1);
+  CheckCondition(
+      rocksdb_size_approximation_options_get_sub_block_estimation_mode(obj) ==
+      1);
+  rocksdb_size_approximation_options_set_sub_block_estimation_mode(obj, 0);
+  CheckCondition(
+      rocksdb_size_approximation_options_get_sub_block_estimation_mode(obj) ==
+      0);
   rocksdb_size_approximation_options_destroy(obj);
 }
 
@@ -1403,6 +1449,7 @@ static void rocksdb_run_generated_roundtrip_tests(void) {
   rocksdb_roundtrip_test_rocksdb_fifo_compaction_options();
   rocksdb_roundtrip_test_rocksdb_flushoptions();
   rocksdb_roundtrip_test_rocksdb_flushwaloptions();
+  rocksdb_roundtrip_test_rocksdb_import_column_family_options();
   rocksdb_roundtrip_test_rocksdb_ingestexternalfileoptions();
   rocksdb_roundtrip_test_rocksdb_livefiles_storage_info_options();
   rocksdb_roundtrip_test_rocksdb_open_and_compact_options();

@@ -7,9 +7,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
+#include <limits>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "db/blob/blob_index.h"
@@ -25,6 +30,8 @@
 #include "file/filename.h"
 #include "file/sequence_file_reader.h"
 #include "port/stack_trace.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
@@ -46,7 +53,7 @@ class DBSecondaryTestBase : public DBBasicTestWithTimestampBase {
 
   ~DBSecondaryTestBase() override {
     CloseSecondary();
-    if (getenv("KEEP_DB") != nullptr) {
+    if (getenv("KEEP_DB") != nullptr) {  // NOLINT(concurrency-mt-unsafe)
       fprintf(stdout, "Secondary DB is still at %s\n", secondary_path_.c_str());
     } else {
       Options options;
@@ -210,6 +217,45 @@ class DBSecondaryTestBase : public DBBasicTestWithTimestampBase {
     }
     EXPECT_FALSE(path.empty());
     return path;
+  }
+
+  struct ManifestRecord {
+    // The offset in the file where the record ends.
+    uint64_t end_offset;
+    VersionEdit edit;
+  };
+
+  // Returns the records of the primary's current MANIFEST.
+  std::vector<ManifestRecord> ReadPrimaryManifestRecords() {
+    std::string manifest_path;
+    uint64_t manifest_number = 0;
+    EXPECT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                     /*is_retry=*/false, &manifest_path,
+                                     &manifest_number));
+    std::unique_ptr<SequentialFileReader> file_reader;
+    EXPECT_OK(SequentialFileReader::Create(
+        env_->GetFileSystem(), manifest_path, FileOptions(), &file_reader,
+        /*dbg=*/nullptr, /*rate_limiter=*/nullptr));
+    log::Reader reader(/*info_log=*/nullptr, std::move(file_reader),
+                       /*reporter=*/nullptr, /*checksum=*/true,
+                       /*log_num=*/0);
+    std::vector<ManifestRecord> records;
+    Slice record;
+    std::string scratch;
+    while (reader.ReadRecord(&record, &scratch)) {
+      VersionEdit edit;
+      EXPECT_OK(edit.DecodeFrom(record));
+      records.push_back({reader.LastRecordEnd(), std::move(edit)});
+    }
+    return records;
+  }
+
+  // Returns the value of `rocksdb.secondary-has-missing-files` for `db`.
+  static uint64_t GetSecondaryHasMissingFiles(DB* db) {
+    uint64_t value = 0;
+    EXPECT_TRUE(
+        db->GetIntProperty(DB::Properties::kSecondaryHasMissingFiles, &value));
+    return value;
   }
 
   // Moves `path` aside so that opening it fails, and returns where it went.
@@ -892,6 +938,30 @@ TEST_F(DBSecondaryTest, InternalCompactionMissingFiles) {
   ASSERT_OK(result.status);
 }
 
+TEST_F(DBSecondaryTest, LiveFilesPinRequestNotFulfilled) {
+  Options options;
+  options.env = env_;
+  Reopen(options);
+  ASSERT_OK(Put("foo", "foo_value"));
+  ASSERT_OK(Flush());
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> files;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_secondary_->GetLiveFilesStorageInfo(opts, &files));
+    ASSERT_FALSE(pin_request.pinned());
+  }
+  ASSERT_FALSE(files.empty());
+  ASSERT_FALSE(pin.HasCleanups());
+}
+
 TEST_F(DBSecondaryTest, OpenAsSecondary) {
   Options options;
   options.env = env_;
@@ -944,6 +1014,183 @@ TEST_F(DBSecondaryTest, OpenAsSecondary) {
 
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   verify_db_func("new_foo_value", "new_bar_value");
+}
+
+// A secondary shares the primary's DB folder, which only the primary may write.
+// A column family create on a secondary must not write a MANIFEST or CURRENT
+// there, because the primary would then reopen from that MANIFEST and lose its
+// later writes. A create or drop must not write an OPTIONS file there either.
+// So every column family change on a secondary must return NotSupported and
+// leave the primary's folder as it was.
+TEST_F(DBSecondaryTest, ColumnFamilyChangesNotSupported) {
+  // With track_options_file_number_in_manifest, a create or drop writes an
+  // OPTIONS file before its MANIFEST record, so both values are checked.
+  for (bool track_options_file : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track_options_file));
+    CloseSecondary();
+    Options options = CurrentOptions();
+    options.env = env_;
+    options.track_options_file_number_in_manifest = track_options_file;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    ASSERT_OK(Put("foo", "v1"));
+    ASSERT_OK(Flush());
+
+    Options secondary_options = options;
+    secondary_options.max_open_files = -1;
+    OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+    ASSERT_EQ(2, handles_secondary_.size());
+    ColumnFamilyHandle* secondary_pikachu = handles_secondary_[1];
+
+    const auto read_primary_folder = [&](std::vector<std::string>* children,
+                                         std::string* current) {
+      ASSERT_OK(env_->GetChildren(dbname_, children));
+      std::sort(children->begin(), children->end());
+      ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), current));
+    };
+    std::vector<std::string> children_before;
+    std::string current_before;
+    read_primary_folder(&children_before, &current_before);
+
+    ExportImportFilesMetaData import_metadata;
+    import_metadata.db_comparator_name = options.comparator->Name();
+    const std::vector<const ExportImportFilesMetaData*> import_metadatas{
+        &import_metadata};
+    DBImplSecondary* secondary = db_secondary_full();
+    // A call that wrongly creates a column family returns a handle. The test
+    // destroys it, so the test fails at the asserts below and the DB still
+    // closes cleanly.
+    const auto expect_no_handle = [&](ColumnFamilyHandle* handle) {
+      EXPECT_EQ(nullptr, handle);
+      if (handle != nullptr) {
+        EXPECT_OK(secondary->DestroyColumnFamilyHandle(handle));
+      }
+    };
+    const std::vector<std::pair<std::string, std::function<Status()>>> calls = {
+        {"CreateColumnFamily",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamily(options, "new_cf", &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamily with ReadOptions",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamily(
+               ReadOptions(), WriteOptions(), options, "new_cf", &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamilies by names",
+         [&]() {
+           std::vector<ColumnFamilyHandle*> handles;
+           Status s =
+               secondary->CreateColumnFamilies(options, {"new_cf"}, &handles);
+           EXPECT_TRUE(handles.empty());
+           for (ColumnFamilyHandle* handle : handles) {
+             expect_no_handle(handle);
+           }
+           return s;
+         }},
+        {"CreateColumnFamilies by descriptors",
+         [&]() {
+           std::vector<ColumnFamilyHandle*> handles;
+           Status s = secondary->CreateColumnFamilies(
+               {ColumnFamilyDescriptor("new_cf", options)}, &handles);
+           EXPECT_TRUE(handles.empty());
+           for (ColumnFamilyHandle* handle : handles) {
+             expect_no_handle(handle);
+           }
+           return s;
+         }},
+        {"CreateColumnFamilyWithImport",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamilyWithImport(
+               options, "new_cf", ImportColumnFamilyOptions(), import_metadata,
+               &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamilyWithImport of several exports",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamilyWithImport(
+               options, "new_cf", ImportColumnFamilyOptions(), import_metadatas,
+               &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"DropColumnFamily",
+         [&]() { return secondary->DropColumnFamily(secondary_pikachu); }},
+        {"DropColumnFamilies",
+         [&]() { return secondary->DropColumnFamilies({secondary_pikachu}); }},
+    };
+    for (const auto& [name, call] : calls) {
+      SCOPED_TRACE(name);
+      Status s = call();
+      ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+      std::vector<std::string> children_after;
+      std::string current_after;
+      read_primary_folder(&children_after, &current_after);
+      ASSERT_EQ(children_before, children_after);
+      ASSERT_EQ(current_before, current_after);
+    }
+
+    // The primary's later writes survive its reopen, and the secondary still
+    // follows the primary.
+    ASSERT_OK(Put("foo", "v2"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    VerifySecondaryValue("foo", "v2");
+    CloseSecondary();
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+    ASSERT_EQ("v2", Get("foo"));
+  }
+}
+
+// ClipColumnFamily() first flushes the memtable and waits for that flush. A
+// secondary never schedules a flush, so ClipColumnFamily() must return
+// NotSupported before that step. The secondary's memtable holds data replayed
+// from the primary's WAL, so a call that reaches the flush would wait forever.
+// If the call reaches the flush, the sync point callback below cancels the
+// secondary's background work. This ends the wait, so the test fails instead of
+// hanging.
+TEST_F(DBSecondaryTest, ClipColumnFamilyNotSupported) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  // "b" is only in the primary's WAL, so the secondary replays it into its
+  // memtable.
+  ASSERT_OK(Put("b", "v2"));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("b", "v2");
+
+  std::atomic<int> flush_waits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushMemTable:BeforeWaitForBgFlush", [&](void* /*arg*/) {
+        ++flush_waits;
+        CancelAllBackgroundWork(db_secondary_.get(), /*wait=*/false);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Status s = db_secondary_->ClipColumnFamily(
+      db_secondary_->DefaultColumnFamily(), "a", "c");
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(0, flush_waits.load());
+  VerifySecondaryValue("a", "v1");
+  VerifySecondaryValue("b", "v2");
 }
 
 TEST_F(DBSecondaryTest, WaitForCompactAfterSnapshotRelease) {
@@ -1758,7 +2005,7 @@ TEST_F(DBSecondaryTest, CatchUpTailsCurrentWalWhenFutureWalExists) {
   ASSERT_EQ("value2", value);
 }
 
-TEST_F(DBSecondaryTest, SecondaryTailingBug_ISSUE_8467) {
+TEST_F(DBSecondaryTest, SecondaryTailingBugISSUE8467) {
   Options options;
   options.env = env_;
   Reopen(options);
@@ -1930,6 +2177,128 @@ TEST_F(DBSecondaryTest, KeepsMemtableWhenFlushedFileIsMissing) {
   // reopen. What must not happen is the key disappearing.
   VerifySecondaryValue("foo", "v1");
 }
+
+// TryCatchUpWithPrimary() returns OK while a file that the newest MANIFEST
+// state lists is missing, so the property is how a caller can tell that the
+// secondary still serves an older Version.
+TEST_F(DBSecondaryTest, SecondaryHasMissingFilesProperty) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("foo", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_.get()));
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+
+  // The file of the next flush goes away before the secondary reads the
+  // MANIFEST record that adds it.
+  ASSERT_OK(Put("foo", "v2"));
+  ASSERT_OK(Flush());
+  const std::string table_file =
+      GetNewestTableFilePath(kDefaultColumnFamilyName);
+  Close();
+  const std::string aside_file = MoveFileAside(table_file);
+  bool restored = false;
+  Defer restore_file([&] {
+    if (!restored) {
+      EXPECT_OK(env_->RenameFile(aside_file, table_file));
+    }
+  });
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(1U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("foo", "v1");
+
+  // The primary compacts the file into a new one, so the newest state no
+  // longer lists it.
+  ASSERT_OK(env_->RenameFile(aside_file, table_file));
+  restored = true;
+  Reopen(options);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("foo", "v2");
+}
+
+// The parameter is whether the primary drops the column family whose file is
+// missing. Either way, the primary then starts a new MANIFEST before the
+// secondary catches up again. The new MANIFEST leaves out a dropped column
+// family, so the property returns to 0. A column family that the new MANIFEST
+// lists again is checked again, and its missing file keeps the value at 1.
+class DBSecondaryMissingFileAcrossManifestSwitchTest
+    : public DBSecondaryTestBase,
+      public testing::WithParamInterface<bool> {
+ public:
+  DBSecondaryMissingFileAcrossManifestSwitchTest()
+      : DBSecondaryTestBase(
+            "db_secondary_missing_file_across_manifest_switch_test") {}
+};
+
+TEST_P(DBSecondaryMissingFileAcrossManifestSwitchTest,
+       PropertyFollowsNewManifest) {
+  const bool drop_column_family = GetParam();
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(1, "foo", "v1"));
+  ASSERT_OK(Flush(1));
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+
+  // The file of the next flush of "pikachu" is away while the secondary reads
+  // the MANIFEST record that adds it.
+  ASSERT_OK(Put(1, "foo", "v2"));
+  ASSERT_OK(Flush(1));
+  const std::string table_file = GetNewestTableFilePath("pikachu");
+  Close();
+  std::string aside_file = MoveFileAside(table_file);
+  bool file_is_aside = true;
+  Defer restore_file([&] {
+    if (file_is_aside) {
+      EXPECT_OK(env_->RenameFile(aside_file, table_file));
+    }
+  });
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(1U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+
+  // The primary needs the file to open. Each open starts a new MANIFEST, so the
+  // MANIFEST of the second open leaves out a column family that was dropped
+  // after the first open.
+  ASSERT_OK(env_->RenameFile(aside_file, table_file));
+  file_is_aside = false;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+  if (drop_column_family) {
+    ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+    Reopen(options);
+  } else {
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+  }
+  ASSERT_OK(Put("bar", "b1"));
+  ASSERT_OK(Flush());
+  Close();
+  if (!drop_column_family) {
+    aside_file = MoveFileAside(table_file);
+    file_is_aside = true;
+  }
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("bar", "b1");
+  ASSERT_EQ(drop_column_family ? 0U : 1U,
+            GetSecondaryHasMissingFiles(db_secondary_.get()));
+}
+
+INSTANTIATE_TEST_CASE_P(DBSecondaryMissingFileAcrossManifestSwitchTest,
+                        DBSecondaryMissingFileAcrossManifestSwitchTest,
+                        ::testing::Bool());
 
 // Same hazard reached without any missing file of the column family's own: an
 // atomic flush whose group is incomplete parks the new Version of every column
@@ -2381,6 +2750,153 @@ TEST_F(DBSecondaryTest, CatchUpKeepsUnflushedWalData) {
   VerifySecondaryValue(handles_secondary_[1], "bar", "v1");
 }
 
+namespace {
+// Leaves out LOG itself (number 0), which is not an old info log.
+std::set<std::string> ListFilesOfType(Env* env, const std::string& dir,
+                                      FileType want) {
+  std::vector<std::string> files;
+  EXPECT_OK(env->GetChildren(dir, &files));
+  std::set<std::string> matching;
+  for (const std::string& file : files) {
+    uint64_t number = 0;
+    FileType type;
+    if (ParseFileName(file, &number, "LOG", &type) && type == want &&
+        number != 0) {
+      matching.insert(file);
+    }
+  }
+  return matching;
+}
+}  // namespace
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryInfoLogs) {
+  Options options;
+  options.env = env_;
+  // Each open renames the primary's LOG to LOG.old.<timestamp>.
+  for (int i = 0; i < 3; ++i) {
+    Reopen(options);
+  }
+  const std::set<std::string> before =
+      ListFilesOfType(env_, dbname_, kInfoLogFile);
+  ASSERT_EQ(3, before.size());
+
+  // A zero period would make every catch-up scan the directories.
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.keep_log_file_num = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(before, ListFilesOfType(env_, dbname_, kInfoLogFile));
+}
+
+TEST_F(DBSecondaryTest, DeleteFilesInRangeKeepsPrimaryInfoLogs) {
+  Options options;
+  options.env = env_;
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  // DeleteFilesInRange() only drops files below L0.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  for (int i = 0; i < 3; ++i) {
+    Reopen(options);
+  }
+  const std::set<std::string> before =
+      ListFilesOfType(env_, dbname_, kInfoLogFile);
+  ASSERT_EQ(3, before.size());
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.keep_log_file_num = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  const Status s = DeleteFilesInRange(db_secondary_.get(),
+                                      db_secondary_->DefaultColumnFamily(),
+                                      nullptr, nullptr);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code());
+  ASSERT_EQ(before, ListFilesOfType(env_, dbname_, kInfoLogFile));
+}
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryWals) {
+  Options options;
+  options.env = env_;
+  options.WAL_ttl_seconds = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  // Keeps the WAL that the flush makes obsolete in the primary's directory.
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  const std::string archive = ArchivalDirectory(dbname_);
+  const std::set<std::string> wals = ListFilesOfType(env_, dbname_, kWalFile);
+  ASSERT_EQ(2, wals.size());
+  const std::set<std::string> archived =
+      ListFilesOfType(env_, archive, kWalFile);
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.WAL_ttl_seconds = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(wals, ListFilesOfType(env_, dbname_, kWalFile));
+  ASSERT_EQ(archived, ListFilesOfType(env_, archive, kWalFile));
+  ASSERT_OK(db_->EnableFileDeletions());
+}
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryArchivedWals) {
+  Options options;
+  options.env = env_;
+  options.WAL_ttl_seconds = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(Flush());
+  // The flush job archives the WAL it made obsolete after Flush() returns.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  const std::string archive = ArchivalDirectory(dbname_);
+  const std::set<std::string> archived =
+      ListFilesOfType(env_, archive, kWalFile);
+  ASSERT_FALSE(archived.empty());
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.WAL_ttl_seconds = 1;
+  OpenSecondary(secondary_options);
+  // Only a catch-up that releases obsolete SSTs reaches PurgeObsoleteFiles().
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  // Ages the archived WALs past the secondary's WAL_ttl_seconds.
+  env_->SetMockSleep();
+  env_->MockSleepForSeconds(2);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(archived, ListFilesOfType(env_, archive, kWalFile));
+}
+
+TEST_F(DBSecondaryTest, OpenKeepsPrimaryTrashFiles) {
+  Options options;
+  options.env = env_;
+  // The cleanup at open covers cf_paths that are set, not the default.
+  options.cf_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+  options.wal_dir = alternative_wal_dir_;
+  Reopen(options);
+  const std::string trash = dbname_ + "/000999.sst.trash";
+  const std::string wal_trash = options.wal_dir + "/000999.log.trash";
+  ASSERT_OK(WriteStringToFile(env_, "", trash, /*should_sync=*/false));
+  ASSERT_OK(WriteStringToFile(env_, "", wal_trash, /*should_sync=*/false));
+
+  Options secondary_options = options;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(env_->FileExists(trash));
+  ASSERT_OK(env_->FileExists(wal_trash));
+  CloseSecondary();
+
+  Close();
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_OK(env_->FileExists(trash));
+  ASSERT_OK(env_->FileExists(wal_trash));
+}
+
 TEST_F(DBSecondaryTest, NewIteratorsConsistentViewDuringCatchUp) {
   Options options;
   options.env = env_;
@@ -2684,7 +3200,12 @@ TEST_F(DBSecondaryTest, CatchUpAfterInitialRecoveryFindsOnlyMissingFiles) {
         compact_options.bottommost_level_compaction =
             BottommostLevelCompaction::kForce;
         ASSERT_OK(db_->CompactRange(compact_options, nullptr, nullptr));
-        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+        // CompactRange() can return before the compaction thread purges
+        // the obsolete files, and TEST_WaitForPurge() only waits for the
+        // separate purge thread. Wait for both.
+        WaitForCompactOptions wait_options;
+        wait_options.wait_for_purge = true;
+        ASSERT_OK(dbfull()->WaitForCompact(wait_options));
         const Status old_table_status = env_->FileExists(old_table);
         ASSERT_TRUE(old_table_status.IsNotFound())
             << old_table_status.ToString();
@@ -2748,7 +3269,12 @@ TEST_F(DBSecondaryTest, CatchUpKeepsViewWhenNewManifestListsDeletedFiles) {
           ASSERT_OK(
               db_->CompactRange(compact_options, handle, nullptr, nullptr));
         }
-        ASSERT_OK(dbfull()->TEST_WaitForPurge());
+        // CompactRange() can return before the compaction thread purges
+        // the obsolete files, and TEST_WaitForPurge() only waits for the
+        // separate purge thread. Wait for both.
+        WaitForCompactOptions wait_options;
+        wait_options.wait_for_purge = true;
+        ASSERT_OK(dbfull()->WaitForCompact(wait_options));
         for (const std::string& table : newest_tables) {
           const Status table_status = env_->FileExists(table);
           ASSERT_TRUE(table_status.IsNotFound()) << table_status.ToString();
@@ -2864,28 +3390,12 @@ class DBSecondaryPartialManifestTest : public DBSecondaryTestBase {
   // Returns the offset where the first record adding a column family ends in
   // the primary's current MANIFEST.
   uint64_t EndOfFirstColumnFamilyAddRecord() {
-    std::string manifest_path;
-    uint64_t manifest_number = 0;
-    EXPECT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
-                                     /*is_retry=*/false, &manifest_path,
-                                     &manifest_number));
-    std::unique_ptr<SequentialFileReader> file_reader;
-    EXPECT_OK(SequentialFileReader::Create(
-        env_->GetFileSystem(), manifest_path, FileOptions(), &file_reader,
-        /*dbg=*/nullptr, /*rate_limiter=*/nullptr));
-    log::Reader reader(/*info_log=*/nullptr, std::move(file_reader),
-                       /*reporter=*/nullptr, /*checksum=*/true,
-                       /*log_num=*/0);
-    Slice record;
-    std::string scratch;
-    while (reader.ReadRecord(&record, &scratch)) {
-      VersionEdit edit;
-      EXPECT_OK(edit.DecodeFrom(record));
-      if (edit.IsColumnFamilyAdd()) {
-        return reader.LastRecordEnd();
+    for (const ManifestRecord& record : ReadPrimaryManifestRecords()) {
+      if (record.edit.IsColumnFamilyAdd()) {
+        return record.end_offset;
       }
     }
-    ADD_FAILURE() << "No column family add record in " << manifest_path;
+    ADD_FAILURE() << "No column family add record in the primary's MANIFEST";
     return 0;
   }
 
@@ -2968,6 +3478,394 @@ TEST_F(DBSecondaryPartialManifestTest,
     VerifySecondaryValue(handle, "baz", "v1");
   }
 }
+
+// Makes MANIFEST reads fail while armed, as a remote file system can fail
+// reads for a short time.
+class FailingManifestReadFS : public FileSystemWrapper {
+ public:
+  explicit FailingManifestReadFS(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  static const char* kClassName() { return "FailingManifestReadFS"; }
+  const char* Name() const override { return kClassName(); }
+
+  // Lets `reads_that_succeed` more MANIFEST reads succeed, then fails every
+  // later MANIFEST read until Disarm().
+  void FailReadsAfter(int reads_that_succeed) {
+    fail_offset_.store(kAnyOffset);
+    reads_that_succeed_.store(reads_that_succeed);
+    armed_.store(true);
+  }
+
+  // Fails every MANIFEST read that starts at `offset` in the file, until
+  // Disarm().
+  void FailReadsAt(uint64_t offset) {
+    reads_that_succeed_.store(0);
+    fail_offset_.store(offset);
+    armed_.store(true);
+  }
+
+  void Disarm() { armed_.store(false); }
+  int failed_reads() const { return failed_reads_.load(); }
+
+  IOStatus NewSequentialFile(const std::string& fname,
+                             const FileOptions& file_opts,
+                             std::unique_ptr<FSSequentialFile>* result,
+                             IODebugContext* dbg) override {
+    IOStatus s = target()->NewSequentialFile(fname, file_opts, result, dbg);
+    if (s.ok() && test::GetFileType(fname) == kDescriptorFile) {
+      *result = std::make_unique<FailingFile>(std::move(*result), this);
+    }
+    return s;
+  }
+
+ private:
+  static constexpr uint64_t kAnyOffset = std::numeric_limits<uint64_t>::max();
+
+  class FailingFile : public FSSequentialFileOwnerWrapper {
+   public:
+    FailingFile(std::unique_ptr<FSSequentialFile>&& target,
+                FailingManifestReadFS* fs)
+        : FSSequentialFileOwnerWrapper(std::move(target)), fs_(fs) {}
+
+    IOStatus Read(size_t n, const IOOptions& options, Slice* result,
+                  char* scratch, IODebugContext* dbg) override {
+      if (fs_->ShouldFailRead(offset_)) {
+        *result = Slice();
+        return IOStatus::IOError("Injected MANIFEST read error");
+      }
+      IOStatus s =
+          FSSequentialFileOwnerWrapper::Read(n, options, result, scratch, dbg);
+      if (s.ok()) {
+        offset_ += result->size();
+      }
+      return s;
+    }
+
+    IOStatus Skip(uint64_t n) override {
+      IOStatus s = FSSequentialFileOwnerWrapper::Skip(n);
+      if (s.ok()) {
+        offset_ += n;
+      }
+      return s;
+    }
+
+   private:
+    FailingManifestReadFS* const fs_;
+    // The offset in the file where the next read starts.
+    uint64_t offset_ = 0;
+  };
+
+  bool ShouldFailRead(uint64_t offset) {
+    if (!armed_.load()) {
+      return false;
+    }
+    const uint64_t fail_offset = fail_offset_.load();
+    if (fail_offset != kAnyOffset) {
+      if (offset != fail_offset) {
+        return false;
+      }
+    } else if (reads_that_succeed_.load() > 0) {
+      reads_that_succeed_.fetch_sub(1);
+      return false;
+    }
+    failed_reads_.fetch_add(1);
+    return true;
+  }
+
+  std::atomic<bool> armed_{false};
+  std::atomic<uint64_t> fail_offset_{kAnyOffset};
+  std::atomic<int> reads_that_succeed_{0};
+  std::atomic<int> failed_reads_{0};
+};
+
+// The destructor closes the secondary before the Env it was opened on is
+// destroyed.
+class DBSecondaryManifestReadErrorTest : public DBSecondaryTestBase {
+ public:
+  DBSecondaryManifestReadErrorTest()
+      : DBSecondaryTestBase("db_secondary_manifest_read_error_test"),
+        failing_fs_(
+            std::make_shared<FailingManifestReadFS>(env_->GetFileSystem())),
+        failing_env_(new CompositeEnvWrapper(env_, failing_fs_)) {}
+
+  ~DBSecondaryManifestReadErrorTest() override { CloseSecondary(); }
+
+ protected:
+  // Opens the secondary on the failing file system, with the default column
+  // family and `cf_names`.
+  void OpenSecondaryOnFailingFs(const Options& options,
+                                const std::vector<std::string>& cf_names) {
+    Options secondary_options = options;
+    secondary_options.env = failing_env_.get();
+    secondary_options.max_open_files = -1;
+    OpenSecondaryWithColumnFamilies(cf_names, secondary_options);
+  }
+
+  // Flushes the column families `cfs` together `num_flushes` times. Flush `i`
+  // writes the key LongKey(key_size, i) and "foo"="v<i + 2>" to each of them.
+  // The long key is the largest key of each new table file, so each MANIFEST
+  // record that a flush adds is longer than `key_size` bytes.
+  void FlushWithLongKeys(const std::vector<int>& cfs, int num_flushes,
+                         size_t key_size) {
+    for (int i = 0; i < num_flushes; ++i) {
+      for (int cf : cfs) {
+        ASSERT_OK(Put(cf, LongKey(key_size, i), "v"));
+        ASSERT_OK(Put(cf, "foo", "v" + std::to_string(i + 2)));
+      }
+      ASSERT_OK(Flush(cfs));
+    }
+  }
+
+  // Checks that the secondary reads every key that
+  // FlushWithLongKeys(cfs, num_flushes, key_size) wrote, so that a record that
+  // catch-up skipped makes the check fail.
+  void VerifySecondaryHasFlushes(const std::vector<int>& cfs, int num_flushes,
+                                 size_t key_size) {
+    for (int cf : cfs) {
+      for (int i = 0; i < num_flushes; ++i) {
+        VerifySecondaryValue(handles_secondary_[cf], LongKey(key_size, i), "v");
+      }
+      VerifySecondaryValue(handles_secondary_[cf], "foo",
+                           "v" + std::to_string(num_flushes + 1));
+    }
+  }
+
+  static std::string LongKey(size_t key_size, int i) {
+    std::string key = "k" + std::to_string(i);
+    key.resize(key_size, 'k');
+    return key;
+  }
+
+  std::shared_ptr<FailingManifestReadFS> failing_fs_;
+  std::unique_ptr<Env> failing_env_;
+};
+
+enum class ManifestReadFailure {
+  // The failed read continues the log block that the secondary read in part at
+  // its last EOF. The MANIFEST reader does not report it.
+  kUnreported,
+  // The first read succeeds, and the failed read starts the next block. The
+  // MANIFEST reader reports it.
+  kReported,
+  // As kUnreported, and the two calls after the failed one fail too.
+  kFailedRetries,
+  // As kReported, and the primary starts a new MANIFEST before the next call.
+  // The new reader shares the status that holds the reported error.
+  kManifestSwitch,
+};
+
+class DBSecondaryManifestReadFailureTest
+    : public DBSecondaryManifestReadErrorTest,
+      public testing::WithParamInterface<ManifestReadFailure> {};
+
+TEST_P(DBSecondaryManifestReadFailureTest,
+       CatchUpResumesAfterManifestReadError) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName}, options);
+  ASSERT_OK(Put("foo", "v1"));
+  ASSERT_OK(Flush());
+  OpenSecondaryOnFailingFs(options, /*cf_names=*/{});
+  VerifySecondaryValue("foo", "v1");
+
+  // Each of the 40 MANIFEST records is longer than 1000 bytes, so together they
+  // fill more than the rest of the log block (log::kBlockSize, 32 KiB) that
+  // the secondary read in part, and catch-up reads at least one more block.
+  constexpr int kNumFlushes = 40;
+  constexpr size_t kKeySize = 1000;
+  FlushWithLongKeys({0}, kNumFlushes, kKeySize);
+
+  const ManifestReadFailure failure = GetParam();
+  const bool reported = failure == ManifestReadFailure::kReported ||
+                        failure == ManifestReadFailure::kManifestSwitch;
+  failing_fs_->FailReadsAfter(reported ? 1 : 0);
+  Status s = db_secondary_->TryCatchUpWithPrimary();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  ASSERT_GT(failing_fs_->failed_reads(), 0);
+  if (failure == ManifestReadFailure::kFailedRetries) {
+    for (int retry = 0; retry < 2; ++retry) {
+      s = db_secondary_->TryCatchUpWithPrimary();
+      ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+    }
+  }
+  failing_fs_->Disarm();
+  if (failure == ManifestReadFailure::kManifestSwitch) {
+    // The new MANIFEST lists every table file in its first records.
+    Reopen(options);
+  }
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryHasFlushes({0}, kNumFlushes, kKeySize);
+}
+
+INSTANTIATE_TEST_CASE_P(
+    DBSecondaryManifestReadFailureTest, DBSecondaryManifestReadFailureTest,
+    ::testing::Values(ManifestReadFailure::kUnreported,
+                      ManifestReadFailure::kReported,
+                      ManifestReadFailure::kFailedRetries,
+                      ManifestReadFailure::kManifestSwitch));
+
+// The failed read cuts an atomic group: it starts a log block after the first
+// record of the group ends and before its last record ends. The tailer has
+// read the first records of the group but applied none of them, and the next
+// call must read the whole group again.
+TEST_F(DBSecondaryManifestReadErrorTest, CatchUpResumesInsideAtomicGroup) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  options.atomic_flush = true;
+  const std::vector<std::string> cf_names = {"cf1", "cf2", "cf3"};
+  const std::vector<int> cfs = {0, 1, 2, 3};
+  CreateAndReopenWithCF(cf_names, options);
+  for (int cf : cfs) {
+    ASSERT_OK(Put(cf, "foo", "v1"));
+  }
+  ASSERT_OK(Flush(cfs));
+  OpenSecondaryOnFailingFs(options, cf_names);
+  const size_t records_read_at_open = ReadPrimaryManifestRecords().size();
+
+  // Each flush adds an atomic group of 4 records, one for each column family.
+  // Each record is longer than 10000 bytes, so each group is longer than a log
+  // block (log::kBlockSize, 32 KiB), and the block boundaries cut groups.
+  constexpr int kNumFlushes = 4;
+  constexpr size_t kKeySize = 10000;
+  FlushWithLongKeys(cfs, kNumFlushes, kKeySize);
+
+  // Catch-up reads the rest of the block that the secondary read in part at
+  // open, and then one whole block at a time. Find the first block boundary
+  // after the first record of a group and before the end of that group.
+  const std::vector<ManifestRecord> records = ReadPrimaryManifestRecords();
+  uint64_t cut = 0;
+  for (size_t i = records_read_at_open; cut == 0 && i < records.size(); ++i) {
+    const VersionEdit& first = records[i].edit;
+    if (!first.IsInAtomicGroup()) {
+      continue;
+    }
+    const size_t last = i + first.GetRemainingEntries();
+    ASSERT_LT(last, records.size());
+    const uint64_t boundary = (records[i].end_offset + log::kBlockSize - 1) /
+                              log::kBlockSize * log::kBlockSize;
+    if (boundary < records[last].end_offset) {
+      cut = boundary;
+    }
+    i = last;
+  }
+  ASSERT_GT(cut, 0);
+
+  failing_fs_->FailReadsAt(cut);
+  const Status s = db_secondary_->TryCatchUpWithPrimary();
+  failing_fs_->Disarm();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  ASSERT_EQ(1, failing_fs_->failed_reads());
+  // The tailer holds the first records of the cut group.
+  ASSERT_GT(static_cast_with_check<ReactiveVersionSet>(
+                db_secondary_full()->GetVersionSet())
+                ->TEST_read_edits_in_atomic_group(),
+            0);
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryHasFlushes(cfs, kNumFlushes, kKeySize);
+}
+
+// The next two tests replace the MANIFEST while the secondary has it open,
+// which not every platform allows.
+#ifndef OS_WIN
+// Between the failed read and the next call, the name of the MANIFEST comes to
+// name the MANIFEST of another DB. The next call must not continue in that
+// file.
+TEST_F(DBSecondaryManifestReadErrorTest,
+       CatchUpRejectsReopenedManifestOfAnotherDb) {
+  Options options;
+  options.env = env_;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName}, options);
+  ASSERT_OK(Put("foo", "v1"));
+  ASSERT_OK(Flush());
+  OpenSecondaryOnFailingFs(options, /*cf_names=*/{});
+  constexpr int kNumFlushes = 40;
+  constexpr size_t kKeySize = 1000;
+  FlushWithLongKeys({0}, kNumFlushes, kKeySize);
+
+  failing_fs_->FailReadsAfter(0);
+  Status s = db_secondary_->TryCatchUpWithPrimary();
+  failing_fs_->Disarm();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+
+  // Replace the primary's MANIFEST with the MANIFEST of a new DB, under the
+  // same name.
+  std::string manifest_path;
+  uint64_t manifest_number = 0;
+  ASSERT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                   /*is_retry=*/false, &manifest_path,
+                                   &manifest_number));
+  Close();
+  const std::string other_db = dbname_ + "_other";
+  ASSERT_OK(DestroyDB(other_db, options));
+  std::string other_manifest_path;
+  {
+    std::unique_ptr<DB> other;
+    ASSERT_OK(DB::Open(options, other_db, &other));
+    ASSERT_OK(GetCurrentManifestPath(other_db, env_->GetFileSystem().get(),
+                                     /*is_retry=*/false, &other_manifest_path,
+                                     &manifest_number));
+  }
+  ASSERT_OK(env_->RenameFile(other_manifest_path, manifest_path));
+  ASSERT_OK(DestroyDB(other_db, options));
+
+  for (int call = 0; call < 2; ++call) {
+    s = db_secondary_->TryCatchUpWithPrimary();
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+    VerifySecondaryValue("foo", "v1");
+  }
+}
+
+// Between the failed read and the next call, the MANIFEST looks shorter than
+// what the secondary applied, as a remote file system can show an old view of
+// a file for a short time. The next call returns a retryable error, and the
+// call after the file looks whole again resumes.
+TEST_F(DBSecondaryManifestReadErrorTest,
+       CatchUpRetriesReopenOfShorterManifest) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName}, options);
+  ASSERT_OK(Put("foo", "v1"));
+  ASSERT_OK(Flush());
+  OpenSecondaryOnFailingFs(options, /*cf_names=*/{});
+  constexpr int kNumFlushes = 40;
+  constexpr size_t kKeySize = 1000;
+  FlushWithLongKeys({0}, kNumFlushes, kKeySize);
+
+  // The first read succeeds, so the secondary applies the records in the rest
+  // of the block that it read in part at open.
+  failing_fs_->FailReadsAfter(1);
+  Status s = db_secondary_->TryCatchUpWithPrimary();
+  failing_fs_->Disarm();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+
+  std::string manifest_path;
+  uint64_t manifest_number = 0;
+  ASSERT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                   /*is_retry=*/false, &manifest_path,
+                                   &manifest_number));
+  Close();
+  std::string manifest;
+  ASSERT_OK(ReadFileToString(env_, manifest_path, &manifest));
+  ASSERT_GT(manifest.size(), size_t{log::kBlockSize});
+  // Half of the first block still holds the record with the DB ID.
+  ASSERT_OK(WriteStringToFile(env_, manifest.substr(0, log::kBlockSize / 2),
+                              manifest_path));
+  s = db_secondary_->TryCatchUpWithPrimary();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+
+  ASSERT_OK(WriteStringToFile(env_, manifest, manifest_path));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryHasFlushes({0}, kNumFlushes, kKeySize);
+}
+#endif  // !OS_WIN
 
 TEST_F(DBSecondaryTest, MissingTableFileDuringOpen) {
   Options options;
@@ -3111,6 +4009,7 @@ TEST_F(DBSecondaryTest, PrimaryDropColumnFamily) {
   Status new_iterators_status = db_secondary_->NewIterators(
       ropts, {handles_secondary_[1]}, &raw_iterators);
   std::vector<std::unique_ptr<Iterator>> iterators;
+  iterators.reserve(raw_iterators.size());
   for (Iterator* iterator : raw_iterators) {
     iterators.emplace_back(iterator);
   }
@@ -3242,6 +4141,7 @@ TEST_F(DBSecondaryTest, ReclaimsRetiredReadViewAfterLastReader) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 
   std::vector<std::unique_ptr<Iterator>> owned_iterators;
+  owned_iterators.reserve(iterators.size());
   for (Iterator* iterator : iterators) {
     owned_iterators.emplace_back(iterator);
   }
@@ -3567,6 +4467,134 @@ TEST_F(DBSecondaryTest, SwitchManifestTwice) {
 
   ASSERT_OK(db_secondary_->Get(ropts, "0", &value));
   ASSERT_EQ("value1", value);
+}
+
+// A new DB created at the primary's path writes a MANIFEST with another DB ID.
+// Catch-up must not replay that MANIFEST on top of the Versions of the old DB,
+// in the call that finds the DB ID or in a later one.
+TEST_F(DBSecondaryTest, CatchUpRejectsManifestOfAnotherDb) {
+  Options options;
+  options.env = env_;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("foo", "v1"));
+  ASSERT_OK(Flush());
+  std::string first_db_id;
+  ASSERT_OK(db_->GetDbIdentity(first_db_id));
+  const uint64_t first_manifest_number =
+      dbfull()->TEST_Current_Manifest_FileNo();
+
+  // With max_open_files = -1, the secondary keeps the table file of the old DB
+  // open, so it can still read it after the primary DB is destroyed.
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  VerifySecondaryValue("foo", "v1");
+  const auto live_file_numbers = [this]() {
+    std::vector<LiveFileMetaData> live_files;
+    db_secondary_->GetLiveFilesMetaData(&live_files);
+    std::set<uint64_t> numbers;
+    for (const auto& file : live_files) {
+      numbers.insert(file.file_number);
+    }
+    return numbers;
+  };
+  const std::set<uint64_t> old_live_file_numbers = live_file_numbers();
+  const SequenceNumber old_last_sequence =
+      db_secondary_->GetLatestSequenceNumber();
+
+  // A new DB numbers its files from the start, so its MANIFEST can get the
+  // number of the MANIFEST of the old DB. Each open writes a MANIFEST with a
+  // higher number. Reopen until the name differs, because catch-up reads a new
+  // MANIFEST only when CURRENT names another file.
+  DestroyAndReopen(options);
+  while (dbfull()->TEST_Current_Manifest_FileNo() == first_manifest_number) {
+    Reopen(options);
+  }
+  ASSERT_OK(Put("foo", "other_db"));
+  ASSERT_OK(Flush());
+  std::string second_db_id;
+  ASSERT_OK(db_->GetDbIdentity(second_db_id));
+  ASSERT_NE(first_db_id, second_db_id);
+
+  // Only the first record of the new MANIFEST has a DB ID. The second call
+  // must not read the records after it.
+  for (int call = 0; call < 2; ++call) {
+    const Status s = db_secondary_->TryCatchUpWithPrimary();
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+    VerifySecondaryValue("foo", "v1");
+    ASSERT_EQ(old_live_file_numbers, live_file_numbers());
+    ASSERT_EQ(old_last_sequence, db_secondary_->GetLatestSequenceNumber());
+  }
+}
+
+// A DB restored from an older copy keeps its DB ID, and the MANIFEST that it
+// writes at open has a lower last sequence number than the MANIFEST that the
+// secondary read. Catch-up switches to it and reads the restored data, and the
+// last sequence number of the secondary does not go down.
+TEST_F(DBSecondaryTest, CatchUpSwitchesToManifestWithLowerLastSequence) {
+  Options options;
+  options.env = env_;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("restored", "v1"));
+  ASSERT_OK(Flush());
+  const std::string copy_dir = dbname_ + "_older_copy";
+  ASSERT_OK(DestroyDir(env_, copy_dir));
+  {
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    ASSERT_OK(checkpoint->CreateCheckpoint(copy_dir));
+  }
+  ASSERT_OK(Put("lost1", "v2"));
+  ASSERT_OK(Put("lost2", "v3"));
+  ASSERT_OK(Flush());
+  std::string db_id;
+  ASSERT_OK(db_->GetDbIdentity(db_id));
+  const uint64_t old_manifest_number = dbfull()->TEST_Current_Manifest_FileNo();
+
+  OpenSecondary(options);
+  VerifySecondaryValue("lost1", "v2");
+  const SequenceNumber old_last_sequence =
+      db_secondary_->GetLatestSequenceNumber();
+
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  std::vector<std::string> children;
+  ASSERT_OK(env_->GetChildren(copy_dir, &children));
+  for (const std::string& child : children) {
+    if (child != "." && child != "..") {
+      std::string from = copy_dir;
+      from.append("/").append(child);
+      std::string to = dbname_;
+      to.append("/").append(child);
+      ASSERT_OK(env_->RenameFile(from, to));
+    }
+  }
+  ASSERT_OK(env_->DeleteDir(copy_dir));
+  // Catch-up reads a new MANIFEST only when CURRENT names another file. The
+  // copy has the old MANIFEST under its number, and the restored DB numbers new
+  // files from the copy's next file number, which is higher. So the MANIFEST
+  // that it writes at open has a new number.
+  Reopen(options);
+  ASSERT_NE(old_manifest_number, dbfull()->TEST_Current_Manifest_FileNo());
+  std::string restored_db_id;
+  ASSERT_OK(db_->GetDbIdentity(restored_db_id));
+  ASSERT_EQ(db_id, restored_db_id);
+  ASSERT_LT(db_->GetLatestSequenceNumber(), old_last_sequence);
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("restored", "v1");
+  // The later keys were flushed before the secondary opened, so they were in
+  // files that the restored MANIFEST does not list.
+  std::string value;
+  ASSERT_EQ(Status::Code::kNotFound,
+            db_secondary_->Get(ReadOptions(), "lost1", &value).code());
+  ASSERT_EQ(old_last_sequence, db_secondary_->GetLatestSequenceNumber());
 }
 
 TEST_F(DBSecondaryTest, DISABLED_SwitchWAL) {
@@ -4060,7 +5088,8 @@ TEST_F(DBSecondaryTestWithTimestamp, IteratorAndGet) {
   ASSERT_OK(ReopenAsSecondary(options));
 
   auto get_value_and_check = [](DB* db, ReadOptions read_opts, Slice key,
-                                Slice expected_value, std::string expected_ts) {
+                                Slice expected_value,
+                                const std::string& expected_ts) {
     std::string value_from_get;
     std::string timestamp;
     ASSERT_OK(db->Get(read_opts, key.ToString(), &value_from_get, &timestamp));

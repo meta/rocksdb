@@ -30,6 +30,7 @@ class Transaction;
 class TransactionDB;
 class OptimisticTransactionDB;
 class DbStressFSWrapper;
+class DbStressListener;
 class Iterator;
 struct TransactionDBOptions;
 using experimental::SstQueryFilterConfigsManager;
@@ -161,6 +162,14 @@ class StressTest {
 
  private:
   void InitializeListenersForOpen(
+      SharedState* shared,
+      const std::vector<ColumnFamilyDescriptor>& cf_descriptors);
+
+  // Opens the pessimistic TransactionDB into txn_db_, db_, db_owner_ and
+  // db_aptr_. On failure, TransactionDB::Open() has already deleted the column
+  // family handles, so this function clears column_families_ without deleting
+  // them and resets txn_db_.
+  Status OpenTransactionDB(
       SharedState* shared,
       const std::vector<ColumnFamilyDescriptor>& cf_descriptors);
 
@@ -560,7 +569,7 @@ class StressTest {
   Status TestGetSortedWalFiles() const;
   Status TestGetCurrentWalFile() const;
   void TestGetProperty(ThreadState* thread) const;
-  Status TestGetPropertiesOfAllTables() const;
+  Status TestGetPropertiesOfAllTables(ThreadState* thread) const;
 
   virtual Status TestApproximateSize(
       ThreadState* thread, uint64_t iteration,
@@ -573,15 +582,15 @@ class StressTest {
     return Status::NotSupported("TestCustomOperations() must be overridden");
   }
 
-  void ProcessStatus(SharedState* shared, std::string msg, const Status& s,
-                     bool ignore_injected_error = true) const;
+  void ProcessStatus(SharedState* shared, const std::string& msg,
+                     const Status& s, bool ignore_injected_error = true) const;
 
-  void VerificationAbort(SharedState* shared, std::string msg) const;
+  void VerificationAbort(SharedState* shared, const std::string& msg) const;
 
-  void VerificationAbort(SharedState* shared, std::string msg, int cf,
+  void VerificationAbort(SharedState* shared, const std::string& msg, int cf,
                          int64_t key) const;
 
-  void VerificationAbort(SharedState* shared, std::string msg, int cf,
+  void VerificationAbort(SharedState* shared, const std::string& msg, int cf,
                          int64_t key, Slice value_from_db,
                          Slice value_from_expected) const;
 
@@ -657,6 +666,10 @@ class StressTest {
 
   // Currently only used in MultiOpsTxnsStressTest
   std::atomic<DB*> db_aptr_;
+
+  // The DbStressListener in options_.listeners for the current open; null
+  // when the open path does not install one.
+  std::shared_ptr<DbStressListener> db_stress_listener_;
 
   Options options_;
   SystemClock* clock_;

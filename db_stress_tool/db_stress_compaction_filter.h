@@ -57,6 +57,7 @@ inline DbStressMergeFilterCounters& GetDbStressMergeFilterCounters() {
 // `kChangeValue` rewrites the same bytes, and `kRemove` /
 // `kRemoveAndSkipUntil` only apply to deleted keys when
 // merge_before_filter_remove_deleted is set (which requires no snapshots).
+// `kRemove` is further limited to keys that allow overwrite.
 // Skips cover only the current key and only in full compactions, so no older
 // version outside the compaction can reappear. The filter also checks that
 // every value it sees is a well-formed stress value for its key.
@@ -148,18 +149,10 @@ class DbStressCompactionFilter : public CompactionFilter {
     if (value.size() < sizeof(uint32_t)) {
       return false;
     }
-    const uint32_t value_base = GetValueBase(value);
+    char expected[kValueMaxLen];
     const size_t expected_size =
-        ((value_base % kRandomValueMaxFactor) + 1) * FLAGS_value_size_mult;
-    if (value.size() != expected_size) {
-      return false;
-    }
-    for (size_t i = sizeof(uint32_t); i < value.size(); ++i) {
-      if (value[i] != static_cast<char>(value_base ^ i)) {
-        return false;
-      }
-    }
-    return true;
+        GenerateValue(GetValueBase(value), expected, sizeof(expected));
+    return value == Slice(expected, expected_size);
   }
 
   Decision FilterMergeBeforeFilter(const Slice& key, ValueType value_type,
@@ -191,8 +184,14 @@ class DbStressCompactionFilter : public CompactionFilter {
           counters.Record(value_type, DbStressMergeFilterCounters::kSkip);
           return Decision::kRemoveAndSkipUntil;
         }
-        counters.Record(value_type, DbStressMergeFilterCounters::kRemove);
-        return Decision::kRemove;
+        // Keys that disallow overwrite are deleted with SingleDelete, whose
+        // SD may still be outside this compaction. Merge-before-filter turns
+        // both kRemove and kPurge into an ordinary Delete, and mixing that
+        // with the SingleDelete violates its contract, so keep these keys.
+        if (allow_overwrite) {
+          counters.Record(value_type, DbStressMergeFilterCounters::kRemove);
+          return Decision::kRemove;
+        }
       }
     }
     if (FLAGS_merge_before_filter_change_one_in > 0 &&

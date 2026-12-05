@@ -33,6 +33,9 @@ extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_flushjobinfo_file_number(const rocksdb_flushjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_flushjobinfo_file_size(const rocksdb_flushjobinfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_flushjobinfo_oldest_blob_file_number(
     const rocksdb_flushjobinfo_t* info);
 
@@ -48,6 +51,9 @@ rocksdb_flushjobinfo_triggered_writes_slowdown(
 
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_flushjobinfo_triggered_writes_stop(const rocksdb_flushjobinfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint32_t
+rocksdb_flushjobinfo_temperature(const rocksdb_flushjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_flushjobinfo_smallest_seqno(const rocksdb_flushjobinfo_t* info);
@@ -79,7 +85,7 @@ extern ROCKSDB_LIBRARY_API int rocksdb_compactionjobinfo_job_id(
     const rocksdb_compactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API unsigned char
-rocksdb_compactionjobinfo_use_separate_remote_compaction_pool(
+rocksdb_compactionjobinfo_separate_remote_compaction_pool_selected(
     const rocksdb_compactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API int rocksdb_compactionjobinfo_num_l0_files(
@@ -122,7 +128,7 @@ extern ROCKSDB_LIBRARY_API int rocksdb_subcompactionjobinfo_job_id(
     const rocksdb_subcompactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API unsigned char
-rocksdb_subcompactionjobinfo_use_separate_remote_compaction_pool(
+rocksdb_subcompactionjobinfo_separate_remote_compaction_pool_selected(
     const rocksdb_subcompactionjobinfo_t* info);
 
 extern ROCKSDB_LIBRARY_API int
@@ -162,6 +168,16 @@ rocksdb_externalfileingestioninfo_internal_file_path(
 
 extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_externalfileingestioninfo_global_seqno(
+    const rocksdb_externalfileingestioninfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint64_t rocksdb_externalfileingestioninfo_file_size(
+    const rocksdb_externalfileingestioninfo_t* info);
+
+extern ROCKSDB_LIBRARY_API int rocksdb_externalfileingestioninfo_level(
+    const rocksdb_externalfileingestioninfo_t* info);
+
+extern ROCKSDB_LIBRARY_API uint32_t
+rocksdb_externalfileingestioninfo_temperature(
     const rocksdb_externalfileingestioninfo_t* info);
 
 /* MemTableInfo */

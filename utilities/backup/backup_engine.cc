@@ -23,6 +23,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "env/composite_env_wrapper.h"
@@ -591,11 +592,6 @@ class BackupEngineImpl {
 
   struct BackupAfterCopyOrCreateWorkItem {
     std::future<WorkItemResult> result;
-    bool shared;
-    bool needed_to_copy;
-    Env* backup_env;
-    std::string dst_path_tmp;
-    std::string dst_path;
     std::string dst_relative;
 
     BackupAfterCopyOrCreateWorkItem(
@@ -606,11 +602,6 @@ class BackupEngineImpl {
     BackupAfterCopyOrCreateWorkItem& operator=(
         BackupAfterCopyOrCreateWorkItem&& o) noexcept {
       result = std::move(o.result);
-      shared = o.shared;
-      needed_to_copy = o.needed_to_copy;
-      backup_env = o.backup_env;
-      dst_path_tmp = std::move(o.dst_path_tmp);
-      dst_path = std::move(o.dst_path);
       dst_relative = std::move(o.dst_relative);
       return *this;
     }
@@ -618,16 +609,8 @@ class BackupEngineImpl {
     ~BackupAfterCopyOrCreateWorkItem() = default;
 
     BackupAfterCopyOrCreateWorkItem(std::future<WorkItemResult>&& _result,
-                                    bool _shared, bool _needed_to_copy,
-                                    Env* _backup_env, std::string _dst_path_tmp,
-                                    std::string _dst_path,
                                     std::string _dst_relative)
         : result(std::move(_result)),
-          shared(_shared),
-          needed_to_copy(_needed_to_copy),
-          backup_env(_backup_env),
-          dst_path_tmp(std::move(_dst_path_tmp)),
-          dst_path(std::move(_dst_path)),
           dst_relative(std::move(_dst_relative)) {}
   };
 
@@ -637,7 +620,7 @@ class BackupEngineImpl {
   struct ComputeChecksumWorkItem {
     std::future<WorkItemResult> result;
     std::string file_path;
-    uint64_t file_number;
+    uint64_t file_number = 0;
 
     ComputeChecksumWorkItem(std::future<WorkItemResult>&& _result,
                             const std::string& _file_path,
@@ -686,6 +669,13 @@ class BackupEngineImpl {
   // session and have not failed to delete backup files since then (false).
   bool might_need_garbage_collect_ = true;
 
+  // True from Open until the first CreateNewBackup starts if the shared
+  // directories held no files at Open. No shared file can exist yet then, so
+  // that backup skips the per-file existence check on the backup FileSystem.
+  bool shared_dirs_empty_at_open_ = false;
+  // Whether the backup in progress skips that check.
+  bool skip_shared_file_exists_check_ = false;
+
   // Adds a file to the backup work queue to be copied or created if it doesn't
   // already exist.
   //
@@ -695,10 +685,13 @@ class BackupEngineImpl {
   //    copied.
   // @param fname Name of destination file and, in case of copy, source file.
   // @param contents If non-empty, the file will be created with these contents.
+  // @param deferred_items If non-null, a copy that is not excludable is queued
+  //    here instead of starting right away.
   IOStatus AddBackupFileWorkItem(
       std::unordered_set<std::string>& live_dst_paths,
       std::deque<BackupAfterCopyOrCreateWorkItem>& backup_items_to_finish,
-      std::deque<BackupWorkItemPair>* excludable_items, BackupID backup_id,
+      std::deque<BackupWorkItemPair>* excludable_items,
+      std::deque<BackupWorkItemPair>* deferred_items, BackupID backup_id,
       bool shared, const std::string& src_dir,
       const std::string& fname,  // starts with "/"
       const EnvOptions& src_env_options, RateLimiter* rate_limiter,
@@ -1056,6 +1049,7 @@ IOStatus BackupEngineImpl::Initialize() {
         return io_s;
       }
     }
+    shared_dirs_empty_at_open_ = !read_only_ && abs_path_to_size.empty();
     // load the backups if any, until valid_backups_to_open of the latest
     // non-corrupted backups have been successfully opened.
     int valid_backups_to_open = options_.max_valid_backups_to_open;
@@ -1167,6 +1161,14 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
         options.background_thread_cpu_priority);
   }
 
+  skip_shared_file_exists_check_ =
+      std::exchange(shared_dirs_empty_at_open_, false);
+  if (skip_shared_file_exists_check_) {
+    ROCKS_LOG_INFO(options_.info_log,
+                   "Shared directories were empty at Open; skipping the "
+                   "per-file existence check for shared files");
+  }
+
   BackupID new_backup_id = latest_backup_id_ + 1;
 
   // `bytes_read` and `bytes_written` stats are enabled based on compile-time
@@ -1226,9 +1228,15 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
   std::unordered_set<std::string> live_dst_paths;
 
   std::deque<BackupWorkItemPair> excludable_items;
+  std::deque<BackupWorkItemPair> deferred_table_and_blob_items;
   std::deque<BackupAfterCopyOrCreateWorkItem> backup_items_to_finish;
   // Add a WorkItem to the channel for each live file
   Status disabled = db->DisableFileDeletions();
+  bool deletions_disabled = disabled.ok();
+  // Pinned table and blob files need deletions disabled only until the other
+  // files are copied, so a long copy does not hold obsolete WAL files.
+  Cleanable table_and_blob_file_pin;
+  bool table_and_blob_files_pinned = false;
   DBOptions db_options = db->GetDBOptions();
   Statistics* stats = db_options.statistics.get();
   if (io_s.ok()) {
@@ -1245,85 +1253,103 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
             : false;
     EnvOptions src_raw_env_options(db_options);
     RateLimiter* rate_limiter = options_.backup_rate_limiter.get();
-    io_s = status_to_io_status(checkpoint.CreateCustomCheckpoint(
-        [&](const std::string& /*src_dirname*/, const std::string& /*fname*/,
-            FileType, const Temperature /*temperature*/) {
-          // custom checkpoint will switch to calling copy_file_cb after it sees
-          // NotSupported returned from link_file_cb.
-          return IOStatus::NotSupported();
-        } /* link_file_cb */,
-        [&](const std::string& src_dirname, const std::string& fname,
-            uint64_t size_limit_bytes, FileType type,
-            const std::string& checksum_func_name,
-            const std::string& checksum_val,
-            const Temperature src_temperature) {
-          if (type == kWalFile && !options_.backup_log_files) {
-            return IOStatus::OK();
-          }
-          Log(options_.info_log, "add file for backup %s", fname.c_str());
-          uint64_t size_bytes = 0;
-          IOStatus io_st;
-          if (type == kTableFile || type == kBlobFile) {
-            io_st = db_fs_->GetFileSize(src_dirname + "/" + fname, io_options_,
-                                        &size_bytes, nullptr);
-            if (!io_st.ok()) {
-              Log(options_.info_log, "GetFileSize is failed: %s",
-                  io_st.ToString().c_str());
-              return io_st;
-            }
-          }
-          EnvOptions src_env_options;
-          switch (type) {
-            case kWalFile:
-              src_env_options =
-                  db_env_->OptimizeForLogRead(src_raw_env_options);
-              break;
-            case kTableFile:
-              src_env_options = db_env_->OptimizeForCompactionTableRead(
-                  src_raw_env_options, ImmutableDBOptions(db_options));
-              break;
-            case kDescriptorFile:
-              src_env_options =
-                  db_env_->OptimizeForManifestRead(src_raw_env_options);
-              break;
-            case kBlobFile:
-              src_env_options = db_env_->OptimizeForBlobFileRead(
-                  src_raw_env_options, ImmutableDBOptions(db_options));
-              break;
-            default:
-              // Other backed up files (like options file) are not read by live
-              // DB, so don't need to worry about avoiding mixing buffered and
-              // direct I/O. Just use plain defaults.
-              src_env_options = src_raw_env_options;
-              break;
-          }
-          io_st = AddBackupFileWorkItem(
-              live_dst_paths, backup_items_to_finish,
-              maybe_exclude_items ? &excludable_items : nullptr, new_backup_id,
-              options_.share_table_files &&
-                  (type == kTableFile || type == kBlobFile),
-              src_dirname, fname, src_env_options, rate_limiter, type,
-              size_bytes, db_options.statistics.get(), size_limit_bytes,
-              options_.share_files_with_checksum &&
-                  (type == kTableFile || type == kBlobFile),
-              options.progress_callback, "" /* contents */, checksum_func_name,
-              checksum_val, src_temperature);
+    const auto link_file_cb = [&](const std::string& /*src_dirname*/,
+                                  const std::string& /*fname*/, FileType,
+                                  const Temperature /*temperature*/) {
+      // custom checkpoint will switch to calling copy_file_cb after it sees
+      // NotSupported returned from link_file_cb.
+      return IOStatus::NotSupported();
+    };
+    const auto copy_file_cb = [&](const std::string& src_dirname,
+                                  const std::string& fname,
+                                  uint64_t size_limit_bytes, FileType type,
+                                  const std::string& checksum_func_name,
+                                  const std::string& checksum_val,
+                                  const Temperature src_temperature) {
+      if (type == kWalFile && !options_.backup_log_files) {
+        return IOStatus::OK();
+      }
+      Log(options_.info_log, "add file for backup %s", fname.c_str());
+      uint64_t size_bytes = 0;
+      IOStatus io_st;
+      if (type == kTableFile || type == kBlobFile) {
+        io_st = db_fs_->GetFileSize(src_dirname + "/" + fname, io_options_,
+                                    &size_bytes, nullptr);
+        if (!io_st.ok()) {
+          Log(options_.info_log, "GetFileSize is failed: %s",
+              io_st.ToString().c_str());
           return io_st;
-        } /* copy_file_cb */,
-        [&](const std::string& fname, const std::string& contents,
-            FileType type) {
-          Log(options_.info_log, "add file for backup %s", fname.c_str());
-          return AddBackupFileWorkItem(
-              live_dst_paths, backup_items_to_finish,
-              maybe_exclude_items ? &excludable_items : nullptr, new_backup_id,
-              false /* shared */, "" /* src_dir */, fname,
-              EnvOptions() /* src_env_options */, rate_limiter, type,
-              contents.size(), db_options.statistics.get(), 0 /* size_limit */,
-              false /* shared_checksum */, options.progress_callback, contents);
-        } /* create_file_cb */,
-        &sequence_number,
+        }
+      }
+      EnvOptions src_env_options;
+      switch (type) {
+        case kWalFile:
+          src_env_options = db_env_->OptimizeForLogRead(src_raw_env_options);
+          break;
+        case kTableFile:
+          src_env_options = db_env_->OptimizeForCompactionTableRead(
+              src_raw_env_options, ImmutableDBOptions(db_options));
+          break;
+        case kDescriptorFile:
+          src_env_options =
+              db_env_->OptimizeForManifestRead(src_raw_env_options);
+          break;
+        case kBlobFile:
+          src_env_options = db_env_->OptimizeForBlobFileRead(
+              src_raw_env_options, ImmutableDBOptions(db_options));
+          break;
+        case kDBLockFile:
+        case kCurrentFile:
+        case kTempFile:
+        case kInfoLogFile:
+        case kMetaDatabase:
+        case kIdentityFile:
+        case kOptionsFile:
+        case kCompactionProgressFile:
+        default:
+          // Other backed up files (like options file) are not read by live
+          // DB, so don't need to worry about avoiding mixing buffered and
+          // direct I/O. Just use plain defaults.
+          src_env_options = src_raw_env_options;
+          break;
+      }
+      const bool is_table_or_blob = type == kTableFile || type == kBlobFile;
+      std::deque<BackupWorkItemPair>* const deferred_items =
+          table_and_blob_files_pinned && is_table_or_blob
+              ? &deferred_table_and_blob_items
+              : nullptr;
+      io_st = AddBackupFileWorkItem(
+          live_dst_paths, backup_items_to_finish,
+          maybe_exclude_items ? &excludable_items : nullptr, deferred_items,
+          new_backup_id, options_.share_table_files && is_table_or_blob,
+          src_dirname, fname, src_env_options, rate_limiter, type, size_bytes,
+          db_options.statistics.get(), size_limit_bytes,
+          options_.share_files_with_checksum && is_table_or_blob,
+          options.progress_callback, "" /* contents */, checksum_func_name,
+          checksum_val, src_temperature);
+      return io_st;
+    };
+    const auto create_file_cb = [&](const std::string& fname,
+                                    const std::string& contents,
+                                    FileType type) {
+      Log(options_.info_log, "add file for backup %s", fname.c_str());
+      return AddBackupFileWorkItem(
+          live_dst_paths, backup_items_to_finish,
+          maybe_exclude_items ? &excludable_items : nullptr,
+          nullptr /* deferred_items */, new_backup_id, false /* shared */,
+          "" /* src_dir */, fname, EnvOptions() /* src_env_options */,
+          rate_limiter, type, contents.size(), db_options.statistics.get(),
+          0 /* size_limit */, false /* shared_checksum */,
+          options.progress_callback, contents);
+    };
+    io_s = status_to_io_status(checkpoint.CreateCustomCheckpoint(
+        link_file_cb, copy_file_cb, create_file_cb, &sequence_number,
         options.flush_before_backup ? 0 : std::numeric_limits<uint64_t>::max(),
-        compare_checksum, options.atomic_flush));
+        compare_checksum, options.atomic_flush, /*include_cf_ids=*/{},
+        /*excluded_cf_ids=*/nullptr, /*manifest_relative_filename=*/nullptr,
+        /*manifest_size=*/nullptr,
+        deletions_disabled ? &table_and_blob_file_pin : nullptr,
+        &table_and_blob_files_pinned));
     if (io_s.ok()) {
       new_backup->SetSequenceNumber(sequence_number);
     }
@@ -1355,6 +1381,8 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
         auto& e = excludable_items[i];
         if (maybe_exclude_files[i].exclude_decision) {
           new_backup.get()->AddExcludedFile(e.second.dst_relative);
+        } else if (table_and_blob_files_pinned) {
+          deferred_table_and_blob_items.push_back(std::move(e));
         } else {
           copy_engine_->Submit(std::move(e.first));
           backup_items_to_finish.push_back(std::move(e.second));
@@ -1368,68 +1396,80 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
   }
   ROCKS_LOG_INFO(options_.info_log,
                  "dispatch files for backup done, wait for finish.");
-  for (auto& item : backup_items_to_finish) {
-    item.result.wait();
-    auto result = item.result.get();
-    IOStatus item_io_status = result.io_status;
-    Temperature temp = result.expected_src_temperature;
-    if (result.current_src_temperature != Temperature::kUnknown &&
-        (temp == Temperature::kUnknown ||
-         options_.current_temperatures_override_manifest)) {
-      temp = result.current_src_temperature;
+  auto finish_items = [&]() {
+    for (auto& item : backup_items_to_finish) {
+      item.result.wait();
+      auto result = item.result.get();
+      IOStatus item_io_status = result.io_status;
+      Temperature temp = result.expected_src_temperature;
+      if (result.current_src_temperature != Temperature::kUnknown &&
+          (temp == Temperature::kUnknown ||
+           options_.current_temperatures_override_manifest)) {
+        temp = result.current_src_temperature;
+      }
+      if (item_io_status.ok()) {
+        item_io_status = new_backup.get()->AddFile(std::make_shared<FileInfo>(
+            item.dst_relative, result.size, result.checksum_hex, result.db_id,
+            result.db_session_id, temp));
+      }
+      if (!item_io_status.ok()) {
+        io_s = std::move(item_io_status);
+        io_s.MustCheck();
+      }
     }
-    if (item_io_status.ok() && item.shared && item.needed_to_copy) {
-      item_io_status = item.backup_env->GetFileSystem()->RenameFile(
-          item.dst_path_tmp, item.dst_path, io_options_, nullptr);
+    backup_items_to_finish.clear();
+  };
+  finish_items();
+
+  if (table_and_blob_files_pinned) {
+    if (io_s.ok()) {
+      db->EnableFileDeletions().PermitUncheckedError();
+      deletions_disabled = false;
+      TEST_SYNC_POINT(
+          "BackupEngineImpl::CreateNewBackupWithMetadata:"
+          "FileDeletionsEnabledBeforeTableFiles");
+      for (auto& item : deferred_table_and_blob_items) {
+        copy_engine_->Submit(std::move(item.first));
+        backup_items_to_finish.push_back(std::move(item.second));
+      }
     }
-    if (item_io_status.ok()) {
-      item_io_status = new_backup.get()->AddFile(std::make_shared<FileInfo>(
-          item.dst_relative, result.size, result.checksum_hex, result.db_id,
-          result.db_session_id, temp));
-    }
-    if (!item_io_status.ok()) {
-      io_s = std::move(item_io_status);
-      io_s.MustCheck();
-    }
+    deferred_table_and_blob_items.clear();
+    finish_items();
+    table_and_blob_file_pin.Reset();
   }
 
   // we copied all the files, enable file deletions
-  if (disabled.ok()) {  // If we successfully disabled file deletions
+  if (deletions_disabled) {
     db->EnableFileDeletions().PermitUncheckedError();
   }
   auto backup_time = backup_env_->NowMicros() - start_backup;
 
+  // StoreToFile() publishes metadata that references shared and private files.
+  // Their directory entries, including parent entries, must be durable first.
+  if (io_s.ok() && options_.sync) {
+    std::unique_ptr<FSDirectory> backup_private_directory;
+    io_s = backup_fs_->NewDirectory(private_dir, io_options_,
+                                    &backup_private_directory, nullptr);
+    for (FSDirectory* dir :
+         {shared_directory_.get(), backup_private_directory.get(),
+          private_directory_.get(), backup_directory_.get()}) {
+      if (!io_s.ok()) {
+        break;
+      }
+      if (dir != nullptr) {
+        io_s =
+            dir->FsyncWithDirOptions(io_options_, nullptr, DirFsyncOptions());
+      }
+    }
+  }
   if (io_s.ok()) {
     // persist the backup metadata on the disk
     io_s = new_backup->StoreToFile(options_.sync, options_.schema_version,
                                    schema_test_options_.get());
   }
-  if (io_s.ok() && options_.sync) {
-    std::unique_ptr<FSDirectory> backup_private_directory;
-    backup_fs_
-        ->NewDirectory(GetAbsolutePath(GetPrivateFileRel(new_backup_id, false)),
-                       io_options_, &backup_private_directory, nullptr)
-        .PermitUncheckedError();
-    if (backup_private_directory != nullptr) {
-      io_s = backup_private_directory->FsyncWithDirOptions(io_options_, nullptr,
-                                                           DirFsyncOptions());
-    }
-    if (io_s.ok() && private_directory_ != nullptr) {
-      io_s = private_directory_->FsyncWithDirOptions(io_options_, nullptr,
-                                                     DirFsyncOptions());
-    }
-    if (io_s.ok() && meta_directory_ != nullptr) {
-      io_s = meta_directory_->FsyncWithDirOptions(io_options_, nullptr,
-                                                  DirFsyncOptions());
-    }
-    if (io_s.ok() && shared_directory_ != nullptr) {
-      io_s = shared_directory_->FsyncWithDirOptions(io_options_, nullptr,
-                                                    DirFsyncOptions());
-    }
-    if (io_s.ok() && backup_directory_ != nullptr) {
-      io_s = backup_directory_->FsyncWithDirOptions(io_options_, nullptr,
-                                                    DirFsyncOptions());
-    }
+  if (io_s.ok() && options_.sync && meta_directory_ != nullptr) {
+    io_s = meta_directory_->FsyncWithDirOptions(io_options_, nullptr,
+                                                DirFsyncOptions());
   }
 
   if (io_s.ok()) {
@@ -1760,6 +1800,8 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
         "backup directories!");
   }
 
+  const std::string db_dir_prefix = db_dir + "/";
+  const std::string wal_dir_prefix = wal_dir + "/";
   if (options.keep_log_files) {
     // delete non-matching files in db_dir, but keep all the log files
     DeleteChildren(db_dir, files_to_keep, 1 << kWalFile);
@@ -1768,6 +1810,7 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
     std::vector<std::string> archive_files;
     db_fs_->GetChildren(archive_dir, io_options_, &archive_files, nullptr)
         .PermitUncheckedError();  // ignore errors
+    const std::string archive_dir_prefix = archive_dir + "/";
     for (const auto& f : archive_files) {
       uint64_t number;
       FileType type;
@@ -1777,7 +1820,7 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
                        "Moving log file from archive/ to wal_dir: %s",
                        f.c_str());
         IOStatus io_s = db_fs_->RenameFile(
-            archive_dir + "/" + f, wal_dir + "/" + f, io_options_, nullptr);
+            archive_dir_prefix + f, wal_dir_prefix + f, io_options_, nullptr);
         if (!io_s.ok()) {
           // if we can't move log file from archive_dir to wal_dir,
           // we should fail, since it might mean data loss
@@ -1828,7 +1871,7 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
     // 3. Construct the final path
     // kWalFile lives in wal_dir and all the rest live in db_dir
     if (type == kWalFile) {
-      dst = wal_dir + "/" + dst;
+      dst = wal_dir_prefix + dst;
       if (options_.sync && !wal_dir_for_fsync) {
         io_s = db_fs_->NewDirectory(wal_dir, io_options_, &wal_dir_for_fsync,
                                     nullptr);
@@ -1837,7 +1880,7 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
         }
       }
     } else {
-      dst = db_dir + "/" + dst;
+      dst = db_dir_prefix + dst;
       if (options_.sync && !db_dir_for_fsync) {
         io_s = db_fs_->NewDirectory(db_dir, io_options_, &db_dir_for_fsync,
                                     nullptr);
@@ -1851,7 +1894,8 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
     // process is interrupted.
     if (type == kCurrentFile) {
       final_current_file = dst;
-      dst = temporary_current_file = dst + ".tmp";
+      dst.append(".tmp");
+      temporary_current_file = dst;
     }
 
     ROCKS_LOG_INFO(options_.info_log, "Restoring %s to %s\n", file.c_str(),
@@ -1979,8 +2023,8 @@ IOStatus BackupEngineImpl::VerifyBackup(BackupID backup_id,
                             std::to_string(file_info->size) +
                             " while found file size is " +
                             std::to_string(curr_abs_path_to_size[abs_path]));
-      return IOStatus::Corruption("File corrupted: File size mismatch for " +
-                                  abs_path + ": " + size_info);
+      return IOStatus::Corruption(
+          "File corrupted: File size mismatch for " + abs_path, size_info);
     }
     if (verify_with_checksum && !file_info->checksum_hex.empty()) {
       const std::string filename = file_info->GetDbFileName();
@@ -2078,7 +2122,8 @@ IOStatus BackupEngineImpl::VerifyBackup(BackupID backup_id,
 IOStatus BackupEngineImpl::AddBackupFileWorkItem(
     std::unordered_set<std::string>& live_dst_paths,
     std::deque<BackupAfterCopyOrCreateWorkItem>& backup_items_to_finish,
-    std::deque<BackupWorkItemPair>* excludable_items, BackupID backup_id,
+    std::deque<BackupWorkItemPair>* excludable_items,
+    std::deque<BackupWorkItemPair>* deferred_items, BackupID backup_id,
     bool shared, const std::string& src_dir, const std::string& fname,
     const EnvOptions& src_env_options, RateLimiter* rate_limiter,
     FileType file_type, uint64_t size_bytes, Statistics* stats,
@@ -2199,7 +2244,7 @@ IOStatus BackupEngineImpl::AddBackupFileWorkItem(
       live_dst_paths.find(final_dest_path) != live_dst_paths.end();
 
   bool file_exists = false;
-  if (shared && !same_path) {
+  if (shared && !same_path && !skip_shared_file_exists_check_) {
     // Should be in shared directory but not a live path, check existence in
     // shared directory
     IOStatus exist =
@@ -2289,17 +2334,24 @@ IOStatus BackupEngineImpl::AddBackupFileWorkItem(
         src_dir.empty() ? "" : src_path, *copy_dest_path, src_temperature,
         Temperature::kUnknown /*dst_temp*/, contents, db_env_, backup_env_,
         src_env_options, options_.sync, false /* use_fsync */, rate_limiter,
-        size_limit, stats, progress_callback, src_checksum_func_name,
+        size_limit, stats, std::move(progress_callback), src_checksum_func_name,
         checksum_hex, db_id, db_session_id);
+    if (shared && need_to_copy) {
+      copy_or_create_work_item.final_dst_path = std::move(final_dest_path);
+    }
     BackupAfterCopyOrCreateWorkItem after_copy_or_create_work_item(
-        copy_or_create_work_item.result.get_future(), shared, need_to_copy,
-        backup_env_, temp_dest_path, final_dest_path, dst_relative);
+        copy_or_create_work_item.result.get_future(), dst_relative);
     if (excludable_items != nullptr && shared && shared_checksum &&
         need_to_copy) {
       ROCKS_LOG_INFO(options_.info_log, "Copying (if not excluded) %s to %s",
                      fname.c_str(), copy_dest_path->c_str());
       excludable_items->emplace_back(std::move(copy_or_create_work_item),
                                      std::move(after_copy_or_create_work_item));
+    } else if (deferred_items != nullptr) {
+      ROCKS_LOG_INFO(options_.info_log, "Copying %s to %s (deferred)",
+                     fname.c_str(), copy_dest_path->c_str());
+      deferred_items->emplace_back(std::move(copy_or_create_work_item),
+                                   std::move(after_copy_or_create_work_item));
     } else {
       // For files known not excluded, can start copying even before finishing
       // the checkpoint
@@ -2312,8 +2364,7 @@ IOStatus BackupEngineImpl::AddBackupFileWorkItem(
   } else {
     std::promise<WorkItemResult> promise_result;
     BackupAfterCopyOrCreateWorkItem after_copy_or_create_work_item(
-        promise_result.get_future(), shared, need_to_copy, backup_env_,
-        temp_dest_path, final_dest_path, dst_relative);
+        promise_result.get_future(), dst_relative);
     backup_items_to_finish.push_back(std::move(after_copy_or_create_work_item));
     WorkItemResult result;
     result.io_status = IOStatus::OK();
@@ -2443,6 +2494,7 @@ void BackupEngineImpl::InferDBFilesToRetainInRestore(
   std::vector<ComputeChecksumWorkItem> backup_files_compute_checksum_work_items;
   std::vector<ComputeChecksumWorkItem> db_files_compute_checksum_work_items;
   std::unordered_map<uint64_t, std::string> backup_file_num_to_checksum;
+  const std::string db_dir_prefix = db_dir + "/";
   for (const auto& f : children) {
     uint64_t number;
     FileType type;
@@ -2464,7 +2516,7 @@ void BackupEngineImpl::InferDBFilesToRetainInRestore(
     }
 
     uint64_t size_bytes = 0;
-    std::string db_file_path = db_dir + "/" + f;
+    std::string db_file_path = db_dir_prefix + f;
     IOStatus io_st = db_fs_->GetFileSize(db_file_path, io_options_, &size_bytes,
                                          nullptr /* dbg */);
     if (!io_st.ok()) {
@@ -2671,6 +2723,7 @@ void BackupEngineImpl::DeleteChildren(
   db_fs_->GetChildren(dir, io_options_, &children, nullptr)
       .PermitUncheckedError();  // ignore errors
 
+  const std::string dir_prefix = dir + "/";
   for (const auto& f : children) {
     uint64_t number;
     FileType type;
@@ -2683,7 +2736,7 @@ void BackupEngineImpl::DeleteChildren(
       // don't delete this file type.
       continue;
     }
-    db_fs_->DeleteFile(dir + "/" + f, io_options_, nullptr)
+    db_fs_->DeleteFile(dir_prefix + f, io_options_, nullptr)
         .PermitUncheckedError();  // ignore errors
   }
 }
@@ -3060,6 +3113,7 @@ IOStatus BackupEngineImpl::BackupMeta::LoadFromFile(
   }
   std::vector<std::shared_ptr<FileInfo>> files;
   bool footer_present = false;
+  const std::string backup_dir_prefix = backup_dir + "/";
   while (backup_meta_reader->ReadLine(
       &line, Env::IO_LOW /* rate_limiter_priority */)) {
     std::vector<std::string> components = StringSplit(line, ' ');
@@ -3149,7 +3203,7 @@ IOStatus BackupEngineImpl::BackupMeta::LoadFromFile(
       excluded_files_.emplace_back(filename);
     } else {
       // Verify file exists, with expected size
-      std::string abs_path = backup_dir + "/" + filename;
+      std::string abs_path = backup_dir_prefix + filename;
       auto e = abs_path_to_size.find(abs_path);
       if (e == abs_path_to_size.end()) {
         return IOStatus::Corruption(

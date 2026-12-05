@@ -788,6 +788,16 @@ unsigned char rocksdb_options_get_best_efforts_recovery(
   return opt->rep.best_efforts_recovery;
 }
 
+void rocksdb_options_set_best_efforts_blob_db_repair(rocksdb_options_t* opt,
+                                                     unsigned char v) {
+  opt->rep.best_efforts_blob_db_repair = v;
+}
+
+unsigned char rocksdb_options_get_best_efforts_blob_db_repair(
+    rocksdb_options_t* opt) {
+  return opt->rep.best_efforts_blob_db_repair;
+}
+
 void rocksdb_options_set_max_bgerror_resume_count(rocksdb_options_t* opt,
                                                   int v) {
   opt->rep.max_bgerror_resume_count = v;
@@ -1538,6 +1548,17 @@ uint32_t rocksdb_options_get_min_tombstones_for_range_conversion(
   return opt->rep.min_tombstones_for_range_conversion;
 }
 
+void rocksdb_options_set_range_tombstone_conversion_cache_invalidation_threshold(
+    rocksdb_options_t* opt, uint32_t v) {
+  opt->rep.range_tombstone_conversion_cache_invalidation_threshold = v;
+}
+
+uint32_t
+rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
+    rocksdb_options_t* opt) {
+  return opt->rep.range_tombstone_conversion_cache_invalidation_threshold;
+}
+
 void rocksdb_options_set_cf_allow_ingest_behind(rocksdb_options_t* opt,
                                                 unsigned char v) {
   opt->rep.cf_allow_ingest_behind = v;
@@ -2175,6 +2196,16 @@ int rocksdb_ingestexternalfileoptions_get_file_opening_threads(
   return opt->rep.file_opening_threads;
 }
 
+void rocksdb_ingestexternalfileoptions_set_reject_too_old_file(
+    rocksdb_ingestexternalfileoptions_t* opt, unsigned char v) {
+  opt->rep.reject_too_old_file = v;
+}
+
+unsigned char rocksdb_ingestexternalfileoptions_get_reject_too_old_file(
+    rocksdb_ingestexternalfileoptions_t* opt) {
+  return opt->rep.reject_too_old_file;
+}
+
 /* OpenAndCompactOptions */
 
 void rocksdb_open_and_compact_options_set_max_secondary_open_retries(
@@ -2197,6 +2228,16 @@ unsigned char rocksdb_open_and_compact_options_get_allow_resumption(
 unsigned char rocksdb_import_column_family_options_get_move_files(
     rocksdb_import_column_family_options_t* opt) {
   return opt->rep.move_files;
+}
+
+void rocksdb_import_column_family_options_set_reject_too_old_file(
+    rocksdb_import_column_family_options_t* opt, unsigned char v) {
+  opt->rep.reject_too_old_file = v;
+}
+
+unsigned char rocksdb_import_column_family_options_get_reject_too_old_file(
+    rocksdb_import_column_family_options_t* opt) {
+  return opt->rep.reject_too_old_file;
 }
 
 /* SizeApproximationOptions */
@@ -2239,6 +2280,27 @@ void rocksdb_size_approximation_options_set_files_size_error_margin(
 double rocksdb_size_approximation_options_get_files_size_error_margin(
     rocksdb_size_approximation_options_t* opt) {
   return opt->rep.files_size_error_margin;
+}
+
+void rocksdb_size_approximation_options_set_allow_expensive_query(
+    rocksdb_size_approximation_options_t* opt, unsigned char v) {
+  opt->rep.allow_expensive_query = v;
+}
+
+unsigned char rocksdb_size_approximation_options_get_allow_expensive_query(
+    rocksdb_size_approximation_options_t* opt) {
+  return opt->rep.allow_expensive_query;
+}
+
+void rocksdb_size_approximation_options_set_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt, int v) {
+  opt->rep.sub_block_estimation_mode =
+      static_cast<decltype(opt->rep.sub_block_estimation_mode)>(v);
+}
+
+int rocksdb_size_approximation_options_get_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt) {
+  return static_cast<int>(opt->rep.sub_block_estimation_mode);
 }
 
 /* LiveFilesStorageInfoOptions */

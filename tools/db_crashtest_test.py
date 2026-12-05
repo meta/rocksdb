@@ -6,6 +6,7 @@
 import importlib.util
 import io
 import os
+import random
 import shutil
 import struct
 import sys
@@ -197,6 +198,40 @@ class DBCrashTestTest(unittest.TestCase):
                 params[name] = 0 if name == "enable_compaction_filter" else 1
                 finalized = db_crashtest.finalize_and_sanitize(params)
                 self.assertEqual(0, finalized["merge_before_compaction_filter"])
+        # cf_lifecycle_params pins use_merge=0, so merge-before-filter must not
+        # turn merges back on.
+        params = db_crashtest.gen_cmd_params(
+            self.build_mode_args("blackbox", cf_lifecycle=True)
+        )
+        params.update(
+            {"enable_compaction_filter": 1, "merge_before_compaction_filter": 1}
+        )
+        for _ in range(20):
+            finalized = db_crashtest.finalize_and_sanitize(self.build_params(params))
+            self.assertEqual(0, finalized["use_merge"])
+
+    def test_user_timestamp_keeps_merge_random(self):
+        db_crashtest = self.load_db_crashtest()
+        base = dict(db_crashtest.default_params)
+        base.update(db_crashtest.ts_params)
+        # gen_cmd_params() adds this from the command line arguments.
+        base["test_best_efforts_recovery"] = 0
+        # Blob direct write turns merges off, so keep it off here.
+        base["enable_blob_direct_write"] = 0
+        # ts_params leaves use_merge random, so some runs with timestamps use
+        # merges and some do not.
+        seen = set()
+        for seed in range(32):
+            with self.subTest(seed=seed):
+                db_crashtest.random.seed(seed)
+                params = self.build_params(base)
+                finalized = db_crashtest.finalize_and_sanitize(params)
+                seen.add(finalized["use_merge"])
+        self.assertEqual({0, 1}, seen)
+        # An explicit use_merge=1 stays on.
+        params = self.build_params(base, {"use_merge": 1})
+        finalized = db_crashtest.finalize_and_sanitize(params)
+        self.assertEqual(1, finalized["use_merge"])
 
     def test_stress_cmd_env_defaults_tsan_suppressions(self):
         os.environ.pop(_TSAN_OPTIONS_ENV_VAR, None)
@@ -719,6 +754,8 @@ class DBCrashTestTest(unittest.TestCase):
         args = self.build_mode_args(
             test_type="blackbox", test_full_external_table=True
         )
+        # In-place updates would disable the snapshots asserted below.
+        db_crashtest.default_params["inplace_update_support"] = 0
 
         # Choose the blob overlay whenever it is consulted. The full external
         # table profile must bypass that random overlay.
@@ -738,14 +775,12 @@ class DBCrashTestTest(unittest.TestCase):
             "target_file_size_base": 1024 * 1024,
             "target_file_size_multiplier": 1,
             "write_buffer_size": 1024 * 1024,
-            "compaction_ttl": 0,
             "delpercent": 4,
             "delrangepercent": 1,
             "get_property_one_in": 0,
             "get_properties_of_all_tables_one_in": 0,
             "ingest_external_file_with_embedded_blobs": 0,
             "ingest_wbwi_one_in": 0,
-            "periodic_compaction_seconds": 0,
             "preclude_last_level_data_seconds": 0,
             "preserve_internal_time_seconds": 0,
             "remote_compaction_worker_threads": 0,
@@ -1030,6 +1065,7 @@ class DBCrashTestTest(unittest.TestCase):
             db_crashtest.default_params,
             {
                 "file_scope_wal_write_faults": 1,
+                "inplace_update_support": 0,
                 "write_fault_one_in": 0,
                 "max_write_buffer_number": 3,
                 "disable_wal": 1,
@@ -1105,6 +1141,7 @@ class DBCrashTestTest(unittest.TestCase):
             db_crashtest.default_params,
             {
                 "file_scope_wal_write_faults": 1,
+                "inplace_update_support": 0,
                 "disable_wal": 1,
                 "ingest_wbwi_one_in": 100,
                 "enable_pipelined_write": 0,
@@ -1221,6 +1258,272 @@ class DBCrashTestTest(unittest.TestCase):
 
         self.assertEqual(1, params["file_scope_wal_write_faults"])
 
+    def choose_without_blob_or_file_scope_profile(self, values):
+        return values[0]
+
+    def gen_inplace_update_cmd_params(self, db_crashtest, args, unknown_params=None):
+        with mock.patch.object(
+            db_crashtest.random,
+            "choice",
+            side_effect=self.choose_without_blob_or_file_scope_profile,
+        ):
+            params = db_crashtest.gen_cmd_params(args, unknown_params)
+        params["db"] = self.test_tmpdir
+        return params
+
+    def assert_inplace_update_incompatible_features_off(self, finalized):
+        self.assertEqual(1, finalized["inplace_update_support"])
+        for flag in [
+            "prefixpercent",
+            "iterpercent",
+            "acquire_snapshot_one_in",
+            "compact_range_one_in",
+            "check_multiget_consistency",
+            "check_multiget_entity_consistency",
+            "memtable_verify_per_key_checksum_on_seek",
+            "test_batches_snapshots",
+            "allow_concurrent_memtable_write",
+            "remote_compaction_worker_threads",
+            "lazy_entity_read_one_in",
+            "sync_fault_injection",
+            "disable_wal",
+            "manual_wal_flush_one_in",
+        ]:
+            self.assertEqual(0, finalized[flag], flag)
+
+    def test_inplace_update_support_stays_on_across_runs(self):
+        for test_type, simple in (
+            ("blackbox", False),
+            ("blackbox", True),
+            ("whitebox", False),
+        ):
+            with self.subTest(test_type=test_type, simple=simple):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["inplace_update_support"] = 1
+                args = self.build_mode_args(test_type=test_type, simple=simple)
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                self.assertEqual(1, params["inplace_update_support"])
+                # Features drawn per run must be turned off in every run, even
+                # when a run draws them on.
+                params.update(
+                    {
+                        "remote_compaction_worker_threads": 8,
+                        "allow_concurrent_memtable_write": 1,
+                        "test_batches_snapshots": 1,
+                        "disable_wal": 1,
+                        "sync_fault_injection": 1,
+                        "memtable_verify_per_key_checksum_on_seek": 1,
+                        "lazy_entity_read_one_in": 10,
+                    }
+                )
+                for _ in range(20):
+                    _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                    self.assert_inplace_update_incompatible_features_off(finalized)
+
+    def test_explicit_incompatible_flag_disables_inplace_update_support(self):
+        cases = [
+            {"allow_concurrent_memtable_write": 1},
+            {"test_batches_snapshots": 1},
+            {"disable_wal": 1},
+            {"remote_compaction_worker_threads": 8},
+            {"lazy_entity_read_one_in": 10},
+            {"memtablerep": "vector"},
+            {"memtablerep": "sorted_hash"},
+            {"inplace_update_support": 1, "memtablerep": "sorted_hash"},
+            {"use_txn": 1},
+            {"file_scope_wal_write_faults": 1},
+            {"inplace_update_support": 1, "txn": True},
+            {"test_best_efforts_recovery": True},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["inplace_update_support"] = 1
+                args = self.build_mode_args(test_type="blackbox", **overrides)
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                self.assertEqual(0, params["inplace_update_support"])
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(0, finalized["inplace_update_support"])
+
+    def test_explicit_compatible_flag_keeps_inplace_update_support(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["inplace_update_support"] = 1
+        args = self.build_mode_args(
+            test_type="blackbox", delrangepercent=1, disable_wal=0
+        )
+        params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+        self.assertEqual(1, params["inplace_update_support"])
+        # Multiscan turns range deletions off on its own.
+        params["use_multiscan"] = 0
+        _, finalized = db_crashtest.gen_cmd(dict(params), [])
+        self.assertEqual(1, finalized["inplace_update_support"])
+        self.assertEqual(1, finalized["delrangepercent"])
+
+    def test_unparsed_args_disable_only_random_inplace_update_support(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["inplace_update_support"] = 1
+        args = self.build_mode_args(test_type="blackbox")
+        params = self.gen_inplace_update_cmd_params(
+            db_crashtest, args, ["--options_file=/tmp/OPTIONS"]
+        )
+        self.assertEqual(0, params["inplace_update_support"])
+
+        args = self.build_mode_args(test_type="blackbox", inplace_update_support=1)
+        params = self.gen_inplace_update_cmd_params(
+            db_crashtest, args, ["--options_file=/tmp/OPTIONS"]
+        )
+        self.assertEqual(1, params["inplace_update_support"])
+
+    def test_profiles_skip_incompatible_blob_direct_write(self):
+        def choose_last_blob_profile(values):
+            if values == [0] * 9 + [1]:
+                return 1
+            return values[-1] if isinstance(values[0], dict) else values[0]
+
+        cases = (
+            ({}, "enable_blob_direct_write", 1),
+            ({"inplace_update_support": 1}, "inplace_update_support", 1),
+            ({"txn": True}, "use_txn", 1),
+            ({"optimistic_txn": True}, "use_optimistic_txn", 1),
+            ({"test_multiops_txn": True}, "test_multi_ops_txns", 1),
+            ({"enable_ts": True}, "user_timestamp_size", 8),
+        )
+        for overrides, preserved_flag, expected_value in cases:
+            with self.subTest(overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                args = self.build_mode_args(test_type="blackbox", **overrides)
+                with mock.patch.object(
+                    db_crashtest.random, "choice", side_effect=choose_last_blob_profile
+                ):
+                    params = db_crashtest.gen_cmd_params(args)
+                expected_direct_write = int(not overrides)
+                self.assertEqual(
+                    expected_direct_write, params.get("enable_blob_direct_write", 0)
+                )
+                self.assertEqual(expected_value, params[preserved_flag])
+                if overrides:
+                    self.assertEqual(
+                        db_crashtest.blob_params["enable_blob_files"],
+                        params["enable_blob_files"],
+                    )
+                _, finalized = db_crashtest.gen_cmd(self.build_params(params), [])
+                self.assertEqual(expected_value, finalized[preserved_flag])
+
+    def test_finalize_rejects_inplace_update_support_with_profile_conflict(self):
+        db_crashtest = self.load_db_crashtest()
+        for conflict in (
+            {"use_txn": 1},
+            {"memtablerep": "vector"},
+            {"memtablerep": "sorted_hash"},
+        ):
+            with self.subTest(conflict=conflict):
+                params = self.build_params(
+                    db_crashtest.default_params,
+                    dict(conflict, inplace_update_support=1),
+                )
+                with self.assertRaises(ValueError):
+                    db_crashtest.finalize_and_sanitize(params)
+
+    def test_sorted_hash_keeps_timestamps_off(self):
+        db_crashtest = self.load_db_crashtest()
+        params = self.build_params(
+            db_crashtest.default_params,
+            {
+                "inplace_update_support": 0,
+                "memtablerep": "sorted_hash",
+                "user_timestamp_size": 8,
+            },
+        )
+        _, finalized = db_crashtest.gen_cmd(params, [])
+        self.assertEqual(0, finalized["inplace_update_support"])
+        self.assertEqual(0, finalized["user_timestamp_size"])
+        self.assertEqual("sorted_hash", finalized["memtablerep"])
+
+    def test_concurrent_memtable_write_is_randomized_across_flavors(self):
+        db_crashtest = self.load_db_crashtest()
+        # Fix the values drawn once per series, so that every flavor below is
+        # one that can use concurrent memtable writes.
+        series_params = {
+            "inplace_update_support": 0,
+            "test_best_efforts_recovery": 0,
+        }
+        flavors = {
+            "default": {},
+            "wc_txn": dict(
+                db_crashtest.txn_params,
+                txn_write_policy=0,
+                unordered_write=0,
+                commit_bypass_memtable_one_in=0,
+            ),
+            "optimistic_txn": db_crashtest.optimistic_txn_params,
+            "persisted_ts": dict(
+                db_crashtest.ts_params, persist_user_defined_timestamps=1
+            ),
+            "tiered": db_crashtest.tiered_params,
+            "best_efforts_recovery": db_crashtest.best_efforts_recovery_params,
+        }
+        for memtablerep in ("skip_list", "vector", "sorted_hash"):
+            flavors["cf_consistency_" + memtablerep] = dict(
+                db_crashtest.cf_consistency_params, memtablerep=memtablerep
+            )
+        for name, flavor_params in flavors.items():
+            with self.subTest(flavor=name):
+                base = dict(db_crashtest.default_params)
+                base.update(flavor_params)
+                base.update(series_params)
+                seen = set()
+                for seed in range(32):
+                    db_crashtest.random.seed(seed)
+                    finalized = db_crashtest.finalize_and_sanitize(
+                        self.build_params(base)
+                    )
+                    seen.add(finalized["allow_concurrent_memtable_write"])
+                self.assertEqual({0, 1}, seen)
+
+    def test_finalize_concurrent_memtable_write_rules(self):
+        db_crashtest = self.load_db_crashtest()
+        base = dict(
+            db_crashtest.default_params,
+            inplace_update_support=0,
+            test_best_efforts_recovery=0,
+            allow_concurrent_memtable_write=1,
+        )
+        cases = [
+            ({}, 1),
+            ({"memtablerep": "vector"}, 1),
+            ({"memtablerep": "sorted_hash"}, 1),
+            ({"use_txn": 1, "commit_bypass_memtable_one_in": 0}, 1),
+            ({"use_txn": 1, "use_optimistic_txn": 1}, 1),
+            ({"user_timestamp_size": 8, "persist_user_defined_timestamps": 1}, 1),
+            ({"best_efforts_recovery": 1}, 1),
+            # Rejected together with concurrent memtable writes by RocksDB or
+            # db_stress, or kept apart by the crash test.
+            ({"memtablerep": "prefix_hash", "prefix_size": 8}, 0),
+            ({"inplace_update_support": 1}, 0),
+            ({"user_timestamp_size": 8, "persist_user_defined_timestamps": 0}, 0),
+            ({"enable_blob_direct_write": 1}, 0),
+            ({"use_txn": 1, "commit_bypass_memtable_one_in": 100}, 0),
+            # unordered_write requires concurrent memtable writes.
+            (
+                {
+                    "allow_concurrent_memtable_write": 0,
+                    "use_txn": 1,
+                    "txn_write_policy": 1,
+                    "unordered_write": 1,
+                    "create_timestamped_snapshot_one_in": 0,
+                },
+                1,
+            ),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                finalized = db_crashtest.finalize_and_sanitize(
+                    self.build_params(base, overrides)
+                )
+                self.assertEqual(expected, finalized["allow_concurrent_memtable_write"])
+                if expected == 0:
+                    self.assertEqual(0, finalized.get("unordered_write", 0))
+
     def test_finalize_disables_sqfc_range_queries_with_range_conversion(self):
         db_crashtest = self.load_db_crashtest()
         params = self.build_params(
@@ -1230,6 +1533,7 @@ class DBCrashTestTest(unittest.TestCase):
                 "use_multiscan": 0,
                 "use_sqfc_for_range_queries": 1,
                 "min_tombstones_for_range_conversion": 2,
+                "inplace_update_support": 0,
             },
         )
 
@@ -1262,6 +1566,58 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(1, finalized["ingest_external_file_atomic_replace_one_in"])
         self.assertEqual(0, finalized["acquire_snapshot_one_in"])
         self.assertIn("--ingest_external_file_atomic_replace_one_in=1", command)
+
+    def test_compaction_style_is_picked_per_series(self):
+        # (args, compaction styles picked, styles picked with num_levels=1)
+        cases = (
+            ({"test_type": "blackbox"}, {0, 1, 2}, {1}),
+            ({"test_type": "whitebox", "txn": True}, {0, 1, 2}, {1}),
+            ({"test_type": "blackbox", "test_tiered_storage": True}, {0, 1}, set()),
+            ({"test_type": "liveness"}, {0}, set()),
+            ({"test_type": "blackbox", "cf_lifecycle": True}, {0}, set()),
+            (
+                {"test_type": "blackbox", "test_full_external_table": True},
+                {0},
+                set(),
+            ),
+        )
+        for overrides, expected_styles, expected_single_level in cases:
+            with self.subTest(overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                args = self.build_mode_args(**overrides)
+                styles = set()
+                single_level = set()
+                with mock.patch.object(db_crashtest, "random", random.Random(0)):
+                    for _ in range(200):
+                        params = db_crashtest.gen_cmd_params(args)
+                        styles.add(params["compaction_style"])
+                        if params.get("num_levels") == 1:
+                            single_level.add(params["compaction_style"])
+                self.assertEqual(expected_styles, styles)
+                self.assertEqual(expected_single_level, single_level)
+
+    def test_explicit_fifo_compaction_style_is_sanitized(self):
+        db_crashtest = self.load_db_crashtest(["blackbox", "--compaction_style=2"])
+        with mock.patch.object(db_crashtest, "blackbox_crash_main") as crash_main:
+            db_crashtest.main()
+        args, unknown_args = crash_main.call_args.args
+        self.assertEqual([], unknown_args)
+
+        params = db_crashtest.gen_cmd_params(args, unknown_args)
+        finalized = db_crashtest.finalize_and_sanitize(self.build_params(params))
+
+        self.assertEqual(2, finalized["compaction_style"])
+        # The expected state cannot track files FIFO drops, so neither TTL nor
+        # the size limits may drop any during a series.
+        self.assertEqual(0, finalized["compaction_ttl"])
+        self.assertEqual(
+            100 * 1024, finalized["fifo_compaction_max_table_files_size_mb"]
+        )
+        self.assertIn(
+            finalized["fifo_compaction_max_data_files_size_mb"], (0, 100 * 1024)
+        )
+        # Rejected by DB::Open() with FIFO.
+        self.assertEqual(0, finalized["open_files_async"])
 
     def test_finalize_disables_atomic_replace_ingestion_when_incompatible(self):
         db_crashtest = self.load_db_crashtest()
@@ -1350,6 +1706,7 @@ class DBCrashTestTest(unittest.TestCase):
                         "remote_compaction_worker_threads": 8,
                         "enable_blob_direct_write": 0,
                         "use_txn": 0,
+                        "inplace_update_support": 0,
                     },
                 )
 
@@ -1653,6 +2010,7 @@ class DBCrashTestTest(unittest.TestCase):
                 "num_dbs": 3,
                 "clear_column_family_one_in": 10,
                 "test_multi_ops_txns": 1,
+                "inplace_update_support": 0,
             },
         )
 
@@ -1736,6 +2094,7 @@ class DBCrashTestTest(unittest.TestCase):
             db_crashtest.default_params,
             {
                 "enable_blob_direct_write": 1,
+                "inplace_update_support": 0,
                 "tolerate_non_injected_io_errors_for_remote_dbs": 1,
             },
         )
@@ -1925,6 +2284,41 @@ class DBCrashTestTest(unittest.TestCase):
 
         self.assertEqual(17, params["duration"])
         self.assertEqual(7, params["liveness_no_progress_timeout_sec"])
+
+    def test_liveness_remote_db_limits_periodic_compaction(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.is_remote_db = True
+
+        params = db_crashtest.gen_cmd_params(self.build_mode_args())
+        self.assertEqual(
+            {0, 1800},
+            {params["periodic_compaction_seconds"]() for _ in range(100)},
+        )
+        self.assertEqual("", params["daily_offpeak_time_utc"])
+
+        params = db_crashtest.gen_cmd_params(
+            self.build_mode_args(
+                periodic_compaction_seconds=1, daily_offpeak_time_utc="04:00-08:00"
+            )
+        )
+        self.assertEqual(1, params["periodic_compaction_seconds"])
+        self.assertEqual("04:00-08:00", params["daily_offpeak_time_utc"])
+
+        params = db_crashtest.gen_cmd_params(
+            self.build_mode_args(periodic_compaction_seconds=1800)
+        )
+        self.assertEqual(1800, params["periodic_compaction_seconds"])
+        self.assertEqual("", params["daily_offpeak_time_utc"])
+
+        params = db_crashtest.gen_cmd_params(
+            self.build_mode_args(daily_offpeak_time_utc="04:00-08:00")
+        )
+        self.assertEqual("04:00-08:00", params["daily_offpeak_time_utc"])
+
+        db_crashtest.is_remote_db = False
+        params = db_crashtest.gen_cmd_params(self.build_mode_args())
+        for key in ["periodic_compaction_seconds", "daily_offpeak_time_utc"]:
+            self.assertIs(db_crashtest.default_params[key], params[key])
 
     def test_liveness_wrapper_timeout_is_successful_end_of_run(self):
         db_crashtest = self.load_db_crashtest()

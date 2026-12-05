@@ -5,14 +5,19 @@
 
 #pragma once
 
-#include <assert.h>
-
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <set>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "rocksdb/comparator.h"
 #include "rocksdb/rocksdb_namespace.h"
@@ -51,6 +56,7 @@ class SmallEnumSet {
   SmallEnumSet() : state_{} {}
 
   template <class... TRest>
+  // NOLINTNEXTLINE(google-explicit-constructor)
   /*implicit*/ constexpr SmallEnumSet(const ENUM_TYPE e, TRest... rest) {
     *this = SmallEnumSet(rest...).With(e);
   }
@@ -325,9 +331,11 @@ class Interval {
 
   /* implicit */ Interval(const T& start, const T& end)
       : start_(start), end_(end) {}
+  // NOLINTNEXTLINE(google-explicit-constructor)
   /* implicit */ Interval(const T& start) : start_(start), end_(End::INF) {}
 
   // Add constructor that takes a pair
+  // NOLINTNEXTLINE(google-explicit-constructor)
   /* implicit */ Interval(const std::pair<T, T>& p)
       : start_(p.first), end_(p.second) {}
 
