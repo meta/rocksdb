@@ -1638,6 +1638,14 @@ class VersionSet {
   // Return the current manifest file number
   uint64_t manifest_file_number() const { return manifest_file_number_; }
 
+  // Returns the number of the current OPTIONS file. GetLiveFilesStorageInfo()
+  // reports this file, so checkpoints and backups copy it, and a remote
+  // compaction opens it on the worker. With
+  // track_options_file_number_in_manifest, it is the number committed in the
+  // MANIFEST. Before the first commit, it is the file chosen at open. Without
+  // the option, it is the file that the last successful OPTIONS write created,
+  // or the file chosen at open. A failed OPTIONS write does not change it, but
+  // can leave a higher-numbered OPTIONS file on disk.
   uint64_t options_file_number() const { return options_file_number_; }
 
   // True when options_file_number() was committed by the current MANIFEST.
