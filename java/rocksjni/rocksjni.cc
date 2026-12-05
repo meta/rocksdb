@@ -3495,13 +3495,11 @@ void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLow(
                  ? db->DefaultColumnFamily()
                  : reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyHandle*>(
                        jcf_handle);
-  std::string ts_low(jts_low_len, '\0');
-  if (jts_low_len > 0) {
-    env->GetByteArrayRegion(jts_low, jts_low_offset, jts_low_len,
-                            reinterpret_cast<jbyte*>(ts_low.data()));
-    if (env->ExceptionCheck()) {
-      return;
-    }
+  jboolean has_exception = JNI_FALSE;
+  std::string ts_low = ROCKSDB_NAMESPACE::JniUtil::copyStdString(
+      env, jts_low, jts_low_offset, jts_low_len, &has_exception);
+  if (has_exception == JNI_TRUE) {
+    return;
   }
   ROCKSDB_NAMESPACE::Status s =
       db->IncreaseFullHistoryTsLow(cf, std::move(ts_low));

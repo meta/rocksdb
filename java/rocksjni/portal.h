@@ -1876,6 +1876,59 @@ class JniUtil {
   }
 
   /**
+   * Copies a region of a jbyteArray to an owned std::string.
+   *
+   * If an exception occurs, then JNIEnv::ExceptionCheck()
+   * will have been called.
+   *
+   * @param env (IN) A pointer to the java environment
+   * @param ja (IN) The non-null java byte array to copy
+   * @param ja_off (IN) The offset in the java byte array to start copying from
+   * @param ja_len (IN) The non-negative number of bytes to copy
+   * @param has_exception (OUT) will be set to JNI_TRUE
+   *     if an ArrayIndexOutOfBoundsException occurs, or JNI_FALSE on success
+   *
+   * @return An owned std::string containing the copied bytes, or an
+   *     empty std::string if has_exception == JNI_TRUE
+   */
+  static std::string copyStdString(JNIEnv* env, const jbyteArray ja,
+                                   const jint ja_off, const jsize ja_len,
+                                   jboolean* has_exception) {
+    std::string str(static_cast<size_t>(ja_len), '\0');
+    if (ja_len > 0) {
+      env->GetByteArrayRegion(ja, ja_off, ja_len,
+                              reinterpret_cast<jbyte*>(str.data()));
+      if (env->ExceptionCheck()) {
+        // exception thrown: ArrayIndexOutOfBoundsException
+        *has_exception = JNI_TRUE;
+        return std::string();
+      }
+    }
+    *has_exception = JNI_FALSE;
+    return str;
+  }
+
+  /**
+   * Copies a jbyteArray to an owned std::string.
+   *
+   * If an exception occurs, then JNIEnv::ExceptionCheck()
+   * will have been called.
+   *
+   * @param env (IN) A pointer to the java environment
+   * @param ja (IN) The non-null java byte array to copy
+   * @param has_exception (OUT) will be set to JNI_TRUE
+   *     if an ArrayIndexOutOfBoundsException occurs, or JNI_FALSE on success
+   *
+   * @return An owned std::string containing the copied bytes, or an
+   *     empty std::string if has_exception == JNI_TRUE
+   */
+  static std::string copyStdString(JNIEnv* env, const jbyteArray ja,
+                                   jboolean* has_exception) {
+    const jsize ja_len = env->GetArrayLength(ja);
+    return JniUtil::copyStdString(env, ja, 0, ja_len, has_exception);
+  }
+
+  /**
    * Copies bytes from a std::string to a jByteArray
    *
    * @param env A pointer to the java environment
