@@ -11230,6 +11230,149 @@ TEST_F(SessionTmpDirTest, CompactionUsesSessionTmpDir) {
   }
 }
 
+namespace {
+// Writes an SST file at `path` for the standalone range deletion tests below.
+// The file holds `puts` and, when `range_tombstone.first` is not empty, one
+// range tombstone.
+std::string WriteStandaloneRangeDelTestFile(
+    const Options& options, const std::string& path,
+    const std::vector<std::pair<std::string, std::string>>& puts,
+    const std::pair<std::string, std::string>& range_tombstone) {
+  SstFileWriter writer(EnvOptions(), options);
+  EXPECT_OK(writer.Open(path));
+  for (const auto& kv : puts) {
+    EXPECT_OK(writer.Put(kv.first, kv.second));
+  }
+  if (!range_tombstone.first.empty()) {
+    EXPECT_OK(
+        writer.DeleteRange(range_tombstone.first, range_tombstone.second));
+  }
+  EXPECT_OK(writer.Finish());
+  return path;
+}
+
+// Ingests the layout that the standalone range deletion tests below share. L6
+// holds old values for "a", "d" and "z". L5 holds ["a", "b"] and ["c", "z"],
+// and the second file has the range tombstone ["d", "e"), which hides "d0" in
+// L6.
+Status IngestStandaloneRangeDelTestLayout(DB* db, const Options& options,
+                                          const std::string& dir) {
+  Status s =
+      db->IngestExternalFile({WriteStandaloneRangeDelTestFile(
+                                 options, dir + "l6.sst",
+                                 {{"a", "a0"}, {"d", "d0"}, {"z", "z0"}}, {})},
+                             IngestExternalFileOptions());
+  if (!s.ok()) {
+    return s;
+  }
+  return db->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dir + "l5_0.sst",
+                                       {{"a", "a1"}, {"b", "b1"}}, {}),
+       WriteStandaloneRangeDelTestFile(options, dir + "l5_1.sst",
+                                       {{"c", "c1"}, {"z", "z1"}}, {"d", "e"})},
+      IngestExternalFileOptions());
+}
+}  // namespace
+
+// A remote worker rebuilds a universal compaction with the earliest snapshot,
+// so it also leaves out input files that a standalone range deletion fully
+// covers. The deletion ["a", "d") leaves out the L5 file ["a", "b"] on the
+// worker. The tombstone ["d", "e") of the kept file must still hide "d0" in L6.
+TEST_F(CompactionServiceTest, StandaloneRangeDeletionKeepsTombstoneOfNextFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(IngestStandaloneRangeDelTestLayout(db_.get(), options, dbname_));
+  ASSERT_EQ(2, NumTableFilesAtLevel(5));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+
+  // The compaction writes into L5. Its input files are the range deletion file
+  // and the two L5 files. The worker leaves out ["a", "b"], so its input
+  // iterator reads 2 files.
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto my_cs = GetCompactionService();
+  const uint64_t comp_num = my_cs->GetCompactionNum();
+  Status s = db_->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dbname_ + "rangedel.sst", {},
+                                       {"a", "d"})},
+      IngestExternalFileOptions());
+  if (s.ok()) {
+    s = db_->WaitForCompact(WaitForCompactOptions());
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(2, num_input_files);
+  ASSERT_GE(my_cs->GetCompactionNum(), comp_num + 1);
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.is_remote_compaction);
+  ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// The same layout as the test above, but the worker also reads the L6 file and
+// writes into L6, the last level. "d0" is then an input of the same compaction,
+// and the tombstone of the kept file must keep it out of the output.
+TEST_F(CompactionServiceTest,
+       StandaloneRangeDeletionKeepsTombstoneOverLowerInputLevel) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(IngestStandaloneRangeDelTestLayout(db_.get(), options, dbname_));
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dbname_ + "rangedel.sst", {},
+                                       {"a", "d"})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(4));
+  ASSERT_EQ(2, NumTableFilesAtLevel(5));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+
+  // Compact all 4 files into L6. The worker leaves out ["a", "b"], so its input
+  // iterator reads 3 files.
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  std::vector<std::string> input_files;
+  for (const auto& level : meta.levels) {
+    for (const auto& file : level.files) {
+      input_files.push_back(file.name);
+    }
+  }
+  ASSERT_EQ(4, input_files.size());
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db_->CompactFiles(CompactionOptions(), input_files, 6);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(3, num_input_files);
+  CompactionServiceResult result;
+  GetCompactionService()->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.is_remote_compaction);
+  ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  ASSERT_EQ(0, NumTableFilesAtLevel(5));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
 // A bottommost file written before preserve_internal_time_seconds was enabled
 // has an empty seqno->time mapping. Once the DB-wide mapping ages it out of the
 // preserve window, the file is marked for a kBottommostFiles compaction. The

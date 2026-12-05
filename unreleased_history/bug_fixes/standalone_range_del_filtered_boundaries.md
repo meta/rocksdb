@@ -1,0 +1,1 @@
+Fixed a bug in universal compaction, present since 9.8.0, where keys deleted by a range deletion could reappear after ingesting a file that holds only a range deletion (a standalone range deletion file).
