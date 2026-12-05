@@ -1398,6 +1398,15 @@ class LevelIterator final : public InternalIterator {
                           file_to_arg.first));
     }
 
+    // A file iterator left by positioning calls before Prepare() lacks its
+    // file's scan ranges, so it would not keep to limits such as
+    // max_prefetch_size. The next positioning call into the file replaces it.
+    // Replacing it here instead would change this level's point and range
+    // tombstone iterators while the merging iterator's heaps may still refer
+    // to them; positioning calls clear those heaps first.
+    file_iter_predates_prepare_ =
+        file_iter_.iter() != nullptr && FileHasMultiScanArg(file_index_);
+
     if (so->use_async_io &&
         (!range_tombstone_iter_required_ || range_tombstone_iter_ != nullptr)) {
       auto before = file_index_;
@@ -1421,13 +1430,33 @@ class LevelIterator final : public InternalIterator {
   }
 
  private:
-  // Advances past empty/exhausted files going forward. When `try_sentinel` is
-  // true and range tombstones are tracked, pauses on a file boundary sentinel
-  // if the current file has range tombstones or a next file is reachable.
-  // When no next file is reachable and no sentinel is needed, drops
-  // `file_iter_` unless `keep_file_iter_at_end` is true (so a subsequent
-  // prefix seek into the same file can reuse it or a filtered stand-in).
-  void SkipEmptyFileForward(bool try_sentinel, bool keep_file_iter_at_end);
+  // What SkipEmptyFileForward() may do at the end of the current file.
+  enum class ForwardFileEnd : uint8_t {
+    // file_iter_ was just positioned or advanced. The level may return a
+    // sentinel for the file.
+    kMayReturnSentinel,
+    // The level just passed a sentinel returned for the file's range
+    // tombstones. Whether a next file is reachable is not yet checked.
+    kPastSentinelForTombstones,
+    // The level just passed a sentinel returned because a next file is
+    // reachable.
+    kPastSentinelForNextFile,
+  };
+  ForwardFileEnd PastSentinel() const {
+    return sentinel_next_file_reachable_
+               ? ForwardFileEnd::kPastSentinelForNextFile
+               : ForwardFileEnd::kPastSentinelForTombstones;
+  }
+  // Advances past empty/exhausted files going forward. With
+  // kMayReturnSentinel and range tombstones tracked, pauses on a file boundary
+  // sentinel if the current file has range tombstones or a next file is
+  // reachable. When file_iter_ reaches the end of its file, no next file is
+  // reachable and no sentinel is needed, drops `file_iter_` unless
+  // `keep_file_iter_at_end` is true (so a subsequent prefix seek into the same
+  // file can reuse it or a filtered stand-in). A file_iter_ that stopped at
+  // IterBoundCheck::kOutOfBound before the end of its file is always kept.
+  void SkipEmptyFileForward(ForwardFileEnd file_end,
+                            bool keep_file_iter_at_end);
   void SkipEmptyFileBackward();
   void SetFileIterator(InternalIterator* iter);
   void InitFileIterator(size_t new_file_index, const Slice* seek_target);
@@ -1602,6 +1631,12 @@ class LevelIterator final : public InternalIterator {
   bool prefix_exhausted_ = false;
   // Whether next/prev key is a sentinel key.
   bool to_return_sentinel_ = false;
+  // Whether the forward sentinel to return was returned because a next file
+  // is reachable, as opposed to for the current file's range tombstones.
+  bool sentinel_next_file_reachable_ = false;
+  // Whether file_iter_ was built before Prepare() and so lacks the MultiScan
+  // ranges of its file, which then has some.
+  bool file_iter_predates_prepare_ = false;
   const MultiScanArgs* scan_opts_ = nullptr;
 
   Statistics* db_statistics_ = nullptr;
@@ -1622,8 +1657,10 @@ class LevelIterator final : public InternalIterator {
 
   // Sets flags for returning `boundary_key` as the next sentinel key.
   // Caller must ensure range_tombstone_iter_ != nullptr and file_iter_ is at
-  // clean EOF (!Valid() && status().ok()).
-  void SetDeleteRangeSentinel(const Slice& boundary_key);
+  // clean EOF (!Valid() && status().ok()). `next_file_reachable` says that
+  // a forward sentinel is returned because the next file is reachable.
+  void SetDeleteRangeSentinel(const Slice& boundary_key,
+                              bool next_file_reachable);
   // Sets flags for if we should return the sentinel key next.
   // The condition for returning sentinel is reaching the end of current
   // file_iter_: !Valid() && status().ok().
@@ -1631,12 +1668,14 @@ class LevelIterator final : public InternalIterator {
   void ClearSentinel() { to_return_sentinel_ = false; }
 };
 
-void LevelIterator::SetDeleteRangeSentinel(const Slice& boundary_key) {
+void LevelIterator::SetDeleteRangeSentinel(const Slice& boundary_key,
+                                           bool next_file_reachable) {
   assert(range_tombstone_iter_);
   assert(file_iter_.iter() != nullptr && !file_iter_.Valid() &&
          file_iter_.status().ok());
   TEST_SYNC_POINT("LevelIterator::TrySetDeleteRangeSentinel:Set");
   to_return_sentinel_ = true;
+  sentinel_next_file_reachable_ = next_file_reachable;
   sentinel_ = boundary_key;
 }
 
@@ -1644,7 +1683,7 @@ void LevelIterator::TrySetDeleteRangeSentinel(const Slice& boundary_key) {
   assert(range_tombstone_iter_);
   if (file_iter_.iter() != nullptr && !file_iter_.Valid() &&
       file_iter_.status().ok()) {
-    SetDeleteRangeSentinel(boundary_key);
+    SetDeleteRangeSentinel(boundary_key, /*next_file_reachable=*/false);
   }
 }
 
@@ -1673,7 +1712,7 @@ void LevelIterator::Seek(const Slice& target) {
     TEST_SYNC_POINT("LevelIterator::Seek:BeforeFindFile");
     size_t new_file_index = FindFile(icomparator_, *flevel_, target);
     InitFileIterator(new_file_index, seek_target);
-  } else if (prefix_filtered_table_ != nullptr) {
+  } else if (prefix_filtered_table_ != nullptr || file_iter_predates_prepare_) {
     InitFileIterator(file_index_, seek_target);
   }
 
@@ -1748,9 +1787,12 @@ void LevelIterator::Seek(const Slice& target) {
       }
     }
   }
+  // is_prefix_mode_ is the configured mode, so with auto_prefix_mode this
+  // also keeps file_iter_ after a seek that falls back to total order.
   const bool keep_file_iter_at_end = range_tombstone_iter_ != nullptr &&
                                      is_prefix_mode_ && scan_opts_ == nullptr;
-  SkipEmptyFileForward(/*try_sentinel=*/true, keep_file_iter_at_end);
+  SkipEmptyFileForward(ForwardFileEnd::kMayReturnSentinel,
+                       keep_file_iter_at_end);
   CheckMayBeOutOfLowerBound();
   SampleRead<true>();
 }
@@ -1800,9 +1842,10 @@ void LevelIterator::SeekToFirst() {
   if (file_iter_.iter() != nullptr) {
     file_iter_.SeekToFirst();
   }
-  // Pass try_sentinel=true in SeekToFirst() since we could have an empty file
-  // with only range tombstones.
-  SkipEmptyFileForward(/*try_sentinel=*/true, /*keep_file_iter_at_end=*/false);
+  // A sentinel may be returned in SeekToFirst() since we could have an empty
+  // file with only range tombstones.
+  SkipEmptyFileForward(ForwardFileEnd::kMayReturnSentinel,
+                       /*keep_file_iter_at_end=*/false);
   CheckMayBeOutOfLowerBound();
   SampleRead<true>();
 }
@@ -1828,15 +1871,15 @@ void LevelIterator::SeekToLast() {
 
 void LevelIterator::Next() {
   assert(Valid());
-  bool try_sentinel = false;
+  ForwardFileEnd file_end = ForwardFileEnd::kMayReturnSentinel;
   if (to_return_sentinel_) {
     // file_iter_ is at EOF already when to_return_sentinel_
+    file_end = PastSentinel();
     ClearSentinel();
   } else {
     file_iter_.Next();
-    try_sentinel = true;
   }
-  SkipEmptyFileForward(try_sentinel, /*keep_file_iter_at_end=*/false);
+  SkipEmptyFileForward(file_end, /*keep_file_iter_at_end=*/false);
   SampleRead<false>();
 }
 
@@ -1845,14 +1888,13 @@ bool LevelIterator::NextAndGetResult(IterateResult* result) {
   // file_iter_ is at EOF already when to_return_sentinel_
   bool is_valid = !to_return_sentinel_ && file_iter_.NextAndGetResult(result);
   if (!is_valid) {
-    bool try_sentinel = false;
+    ForwardFileEnd file_end = ForwardFileEnd::kMayReturnSentinel;
     if (to_return_sentinel_) {
+      file_end = PastSentinel();
       ClearSentinel();
-    } else {
-      try_sentinel = true;
     }
     is_next_read_sequential_ = true;
-    SkipEmptyFileForward(try_sentinel, /*keep_file_iter_at_end=*/false);
+    SkipEmptyFileForward(file_end, /*keep_file_iter_at_end=*/false);
     is_next_read_sequential_ = false;
     is_valid = Valid();
     if (is_valid) {
@@ -1889,7 +1931,7 @@ void LevelIterator::Prev() {
   SampleRead<false>();
 }
 
-void LevelIterator::SkipEmptyFileForward(bool try_sentinel,
+void LevelIterator::SkipEmptyFileForward(ForwardFileEnd file_end,
                                          bool keep_file_iter_at_end) {
   assert(!to_return_sentinel_);
   // A forward sentinel at the end of a file keeps the file's range tombstones
@@ -1899,46 +1941,51 @@ void LevelIterator::SkipEmptyFileForward(bool try_sentinel,
   // next file to move to, skip the sentinel.
   while (file_iter_.iter() != nullptr && !file_iter_.Valid() &&
          file_iter_.status().ok()) {
-    const bool has_tombstones =
-        range_tombstone_iter_ != nullptr && *range_tombstone_iter_ != nullptr;
-    // Check cheap inline end-of-level conditions before the virtual
-    // UpperBoundCheckResult() call or KeyReachedUpperBound() comparison.
-    if (prefix_exhausted_ || file_index_ >= flevel_->num_files - 1) {
-      if (try_sentinel && has_tombstones) {
-        SetDeleteRangeSentinel(file_largest_key(file_index_));
-      } else if (!keep_file_iter_at_end &&
-                 file_iter_.iter()->UpperBoundCheckResult() !=
-                     IterBoundCheck::kOutOfBound) {
-        SetFileIterator(nullptr);
-        ClearRangeTombstoneIter();
-      }
+    if (file_end == ForwardFileEnd::kMayReturnSentinel &&
+        range_tombstone_iter_ != nullptr && *range_tombstone_iter_ != nullptr) {
+      // The file's range tombstones need the sentinel whether or not a next
+      // file is reachable, which is checked once the sentinel is passed.
+      SetDeleteRangeSentinel(file_largest_key(file_index_),
+                             /*next_file_reachable=*/false);
       return;
     }
-    if (file_iter_.iter()->UpperBoundCheckResult() ==
-        IterBoundCheck::kOutOfBound) {
-      if (try_sentinel && has_tombstones) {
-        SetDeleteRangeSentinel(file_largest_key(file_index_));
+    // A sentinel returned for a reachable next file was returned after these
+    // checks, and nothing they depend on changes until the sentinel is passed.
+    if (file_end != ForwardFileEnd::kPastSentinelForNextFile) {
+      // Check cheap inline end-of-level conditions before the virtual
+      // UpperBoundCheckResult() call or KeyReachedUpperBound() comparison.
+      if (prefix_exhausted_ || file_index_ >= flevel_->num_files - 1) {
+        if (!keep_file_iter_at_end &&
+            file_iter_.iter()->UpperBoundCheckResult() !=
+                IterBoundCheck::kOutOfBound) {
+          SetFileIterator(nullptr);
+          ClearRangeTombstoneIter();
+        }
+        return;
       }
-      return;
-    }
-    if (KeyReachedUpperBound(file_smallest_key(file_index_ + 1))) {
-      if (try_sentinel && has_tombstones) {
-        SetDeleteRangeSentinel(file_largest_key(file_index_));
-      } else if (!keep_file_iter_at_end) {
-        SetFileIterator(nullptr);
-        ClearRangeTombstoneIter();
+      if (file_iter_.iter()->UpperBoundCheckResult() ==
+          IterBoundCheck::kOutOfBound) {
+        return;
       }
-      return;
-    }
-    if (try_sentinel && range_tombstone_iter_ != nullptr) {
-      SetDeleteRangeSentinel(file_largest_key(file_index_));
-      return;
+      if (KeyReachedUpperBound(file_smallest_key(file_index_ + 1))) {
+        if (!keep_file_iter_at_end) {
+          SetFileIterator(nullptr);
+          ClearRangeTombstoneIter();
+        }
+        return;
+      }
+      if (file_end == ForwardFileEnd::kMayReturnSentinel &&
+          range_tombstone_iter_ != nullptr) {
+        SetDeleteRangeSentinel(file_largest_key(file_index_),
+                               /*next_file_reachable=*/true);
+        return;
+      }
     }
 
     // Move to next file.
     // may init a new *range_tombstone_iter
     InitFileIterator(file_index_ + 1, /*seek_target=*/nullptr);
-    try_sentinel = true;
+    file_end = ForwardFileEnd::kMayReturnSentinel;
     keep_file_iter_at_end = false;
     // We moved to a new SST file
     // Seek range_tombstone_iter_ to reset its !Valid() default state.
@@ -2017,6 +2064,7 @@ bool LevelIterator::OverlapRange(const ScanOptions& opts, size_t file_index) {
 
 void LevelIterator::SetFileIterator(InternalIterator* iter) {
   prefix_filtered_table_ = nullptr;
+  file_iter_predates_prepare_ = false;
   if (pinned_iters_mgr_ && iter) {
     iter->SetPinnedItersMgr(pinned_iters_mgr_);
   }
@@ -2051,9 +2099,11 @@ void LevelIterator::InitFileIterator(size_t new_file_index,
     // to the same file, as this time we may go to a different data block
     // which is cached in block cache.
     //
-    const bool same_file = file_iter_.iter() != nullptr &&
-                           !file_iter_.status().IsIncomplete() &&
-                           new_file_index == file_index_;
+    // A file iterator built before Prepare() lacks the file's MultiScan
+    // ranges, so it is replaced rather than reused.
+    const bool same_file =
+        file_iter_.iter() != nullptr && !file_iter_.status().IsIncomplete() &&
+        new_file_index == file_index_ && !file_iter_predates_prepare_;
     if (same_file && prefix_filtered_table_ == nullptr) {
       // file_iter_ is already constructed with this iterator, so
       // no need to change anything

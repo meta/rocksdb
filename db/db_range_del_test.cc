@@ -8,10 +8,13 @@
 
 #include "db/db_test_util.h"
 #include "db/version_set.h"
+#include "memory/arena.h"
 #include "port/stack_trace.h"
 #include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
+#include "table/merging_iterator.h"
 #include "test_util/testutil.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "utilities/merge_operators.h"
 
@@ -4985,7 +4988,18 @@ class DBRangeDelSentinelTest : public DBRangeDelTest {
   // Two L1 files without range tombstones, holding prefixes
   // {p000, p002, p004} and {p010, p012}.
   void OpenWithTwoFileLevel() {
-    DestroyAndReopen(PrefixFilterOptions(CurrentOptions()));
+    OpenWithTwoFileLevel(PrefixFilterOptions(CurrentOptions()),
+                         /*tombstone_in_first_file=*/false);
+  }
+
+  // Same, optionally with the range tombstone [p001, p002) in the first file.
+  void OpenWithTwoFileLevel(const Options& options,
+                            bool tombstone_in_first_file) {
+    DestroyAndReopen(options);
+    if (tombstone_in_first_file) {
+      ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                                 "p001", "p002"));
+    }
     for (const char* key : {"p000:a", "p002:a", "p004:a"}) {
       ASSERT_OK(Put(key, "v"));
     }
@@ -5052,12 +5066,18 @@ TEST_F(DBRangeDelSentinelTest, NoSentinelWhenUpperBoundEndsBeforeNextFile) {
   ASSERT_EQ(0, sentinels_);
 }
 
-TEST_F(DBRangeDelSentinelTest, UpperBoundCheckNotRepeatedAtFileEnd) {
+// At the end of a file, the level iterator checks once whether the next file
+// starts before iterate_upper_bound, whether or not it returns a sentinel for
+// the file and whether the merging iterator moves past that sentinel in the
+// same call or a later one.
+TEST_F(DBRangeDelSentinelTest, UpperBoundCheckedOncePerFileEnd) {
+  // Counts comparisons of the second file's smallest key, p010:a, with the
+  // upper bounds below. Only the level iterator compares them in this order.
   class CountingComparator : public Comparator {
    public:
     const char* Name() const override { return "CountingComparator"; }
     int Compare(const Slice& a, const Slice& b) const override {
-      if (a == "p010:a" && b == "p005") {
+      if (a == "p010:a" && (b == "p005" || b == "p011")) {
         next_file_bound_checks++;
       }
       return BytewiseComparator()->Compare(a, b);
@@ -5071,39 +5091,78 @@ TEST_F(DBRangeDelSentinelTest, UpperBoundCheckNotRepeatedAtFileEnd) {
     }
     mutable std::atomic<int> next_file_bound_checks{0};
   } cmp;
+  // The DB uses cmp, so close it before cmp goes away, also when an assertion
+  // returns early.
+  Defer close_db([this]() { Close(); });
 
-  Options options = PrefixFilterOptions(CurrentOptions());
-  options.comparator = &cmp;
-  DestroyAndReopen(options);
-  for (const char* key : {"p000:a", "p002:a", "p004:a"}) {
-    ASSERT_OK(Put(key, "v"));
-  }
-  ASSERT_OK(Flush());
-  MoveFilesToLevel(1);
-  for (const char* key : {"p010:a", "p012:a"}) {
-    ASSERT_OK(Put(key, "v"));
-  }
-  ASSERT_OK(Flush());
-  MoveFilesToLevel(1);
-  ASSERT_EQ("0,2", FilesPerLevel());
-
+  struct Case {
+    bool tombstone_in_first_file;
+    const char* upper_bound;
+    // User keys from p004:a on, sentinels included.
+    std::vector<std::string> expected_keys;
+    int expected_sentinels;
+  };
+  const std::vector<Case> cases = {
+      // The upper bound ends before the second file.
+      {false, "p005", {"p004:a"}, 0},
+      {true, "p005", {"p004:a", "p004:a"}, 1},
+      // The second file starts before the upper bound.
+      {false, "p011", {"p004:a", "p004:a", "p010:a"}, 1},
+      {true, "p011", {"p004:a", "p004:a", "p010:a"}, 1},
+  };
   CountSentinels();
-  Slice upper_bound("p005");
-  ReadOptions read_options;
-  read_options.total_order_seek = true;
-  read_options.iterate_upper_bound = &upper_bound;
-  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
-  iter->Seek("p004");
-  ASSERT_TRUE(iter->Valid());
-  ASSERT_EQ("p004:a", iter->key());
-  cmp.next_file_bound_checks = 0;
-  iter->Next();
-  ASSERT_FALSE(iter->Valid());
-  ASSERT_OK(iter->status());
-  ASSERT_EQ(0, sentinels_);
-  EXPECT_EQ(1, cmp.next_file_bound_checks.load());
-  iter.reset();
-  Close();
+  for (const Case& c : cases) {
+    SCOPED_TRACE(
+        "tombstone_in_first_file=" + std::to_string(c.tombstone_in_first_file) +
+        " upper_bound=" + c.upper_bound);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.comparator = &cmp;
+    ASSERT_NO_FATAL_FAILURE(
+        OpenWithTwoFileLevel(options, c.tombstone_in_first_file));
+
+    Slice upper_bound(c.upper_bound);
+    ReadOptions read_options;
+    read_options.total_order_seek = true;
+    read_options.iterate_upper_bound = &upper_bound;
+    ColumnFamilyData* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(
+                                db_->DefaultColumnFamily())
+                                ->cfd();
+    Arena arena;
+    MergeIteratorBuilder merge_iter_builder(&cfd->internal_comparator(), &arena,
+                                            /*prefix_seek_mode=*/false);
+    InternalIterator* level_iter =
+        cfd->GetSuperVersion()->current->TEST_GetLevelIterator(
+            read_options, &merge_iter_builder, /*level=*/1,
+            /*allow_unprepared_value=*/true);
+    // Lets the level iterator track range tombstones.
+    InternalIterator* merging_iter = merge_iter_builder.Finish();
+    Defer destroy_iters(
+        [merging_iter]() { merging_iter->~InternalIterator(); });
+
+    IterKey target;
+    target.SetInternalKey("p004", kMaxSequenceNumber, kValueTypeForSeek);
+    level_iter->Seek(target.GetInternalKey());
+    ASSERT_TRUE(level_iter->Valid());
+    ASSERT_EQ(level_iter->user_key(), "p004:a");
+    cmp.next_file_bound_checks = 0;
+    sentinels_ = 0;
+    level_iter->Next();
+    for (size_t i = 1; i < c.expected_keys.size(); ++i) {
+      ASSERT_TRUE(level_iter->Valid());
+      ASSERT_EQ(level_iter->user_key(), c.expected_keys[i]);
+      if (c.expected_keys[i] != "p010:a") {
+        ASSERT_TRUE(level_iter->IsDeleteRangeSentinelKey());
+        level_iter->Next();
+      }
+    }
+    if (c.expected_keys.back() != "p010:a") {
+      ASSERT_FALSE(level_iter->Valid());
+    }
+    ASSERT_OK(level_iter->status());
+    EXPECT_EQ(c.expected_sentinels, sentinels_.load());
+    EXPECT_EQ(1, cmp.next_file_bound_checks.load());
+  }
 }
 
 TEST_F(DBRangeDelSentinelTest, TombstoneInFileOutlivesPrefixRunningOut) {

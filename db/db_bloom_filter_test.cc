@@ -4124,6 +4124,105 @@ TEST_F(DBBloomFilterLevelSeekTest,
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+// MultiScan's Prepare() gives each file's scan ranges to the file iterators
+// that later seeks build, and those iterators keep to max_prefetch_size. A
+// file iterator that a seek before Prepare() left at a file has no scan ranges,
+// so a seek after Prepare() into the same file must not reuse it.
+TEST_F(DBBloomFilterLevelSeekTest, SeekAfterPrepareDoesNotReuseFileIterator) {
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  struct Case {
+    const char* name;
+    std::vector<const char*> seeks_before_prepare;
+  };
+  // All seeks land in the first file. p001 fails its filter.
+  const std::vector<Case> cases = {
+      {"no seek", {}},
+      {"hit", {"p000"}},
+      {"hit then filter miss", {"p000", "p001"}},
+      {"filter miss", {"p001"}},
+  };
+  for (bool use_async_io : {false, true}) {
+    for (const Case& c : cases) {
+      SCOPED_TRACE(std::string(c.name) +
+                   " use_async_io=" + std::to_string(use_async_io));
+      Slice upper_bound("p003");
+      ReadOptions read_options;
+      read_options.prefix_same_as_start = true;
+      read_options.iterate_upper_bound = &upper_bound;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+      for (const char* target : c.seeks_before_prepare) {
+        iter->Seek(target);
+        ASSERT_OK(iter->status());
+      }
+      MultiScanArgs scan_opts(BytewiseComparator());
+      scan_opts.insert(Slice("p002"), Slice("p003"));
+      // Smaller than any data block.
+      scan_opts.max_prefetch_size = 1;
+      scan_opts.use_async_io = use_async_io;
+      iter->Prepare(scan_opts);
+      ASSERT_OK(iter->status());
+      iter->Seek("p002");
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_EQ(iter->status().code(), Status::kIncomplete)
+          << iter->status().ToString();
+      ASSERT_TRUE(iter->status().IsPrefetchLimitReached())
+          << iter->status().ToString();
+    }
+  }
+}
+
+// Once a seek after Prepare() has replaced the file iterator that a seek before
+// Prepare() left at a file, later seeks into the file reuse the replacement.
+TEST_F(DBBloomFilterLevelSeekTest, FileIteratorReplacedAfterPrepareIsReused) {
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  std::atomic<int> dropped{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelIterator::SetFileIterator:DeleteIterator", [&](void* old_iter) {
+        if (old_iter != nullptr) {
+          dropped++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (bool use_async_io : {false, true}) {
+    SCOPED_TRACE("use_async_io=" + std::to_string(use_async_io));
+    Slice upper_bound("p001");
+    ReadOptions read_options;
+    read_options.prefix_same_as_start = true;
+    read_options.iterate_upper_bound = &upper_bound;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    iter->Seek("p000");
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+
+    // Both ranges end inside the first file, so finishing them keeps the
+    // file's iterator.
+    const std::vector<std::pair<const char*, const char*>> ranges = {
+        {"p000", "p001"}, {"p002", "p003"}};
+    MultiScanArgs scan_opts(BytewiseComparator());
+    for (const auto& range : ranges) {
+      scan_opts.insert(Slice(range.first), Slice(range.second));
+    }
+    scan_opts.use_async_io = use_async_io;
+    iter->Prepare(scan_opts);
+    ASSERT_OK(iter->status());
+    dropped = 0;
+    for (const auto& range : ranges) {
+      upper_bound = range.second;
+      iter->Seek(range.first);
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      EXPECT_EQ(iter->key(), std::string(range.first) + ":a");
+      iter->Next();
+      ASSERT_OK(iter->status());
+      ASSERT_FALSE(iter->Valid());
+    }
+    // Only the file iterator from before Prepare() was dropped.
+    EXPECT_EQ(dropped.load(), 1);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 // The stand-in for a file whose table reader is not pinned holds the file's
 // table cache handle. When a later positioning call into the file builds the
 // file's iterator from the stand-in's table reader, the handle moves to that
