@@ -3553,6 +3553,10 @@ const char* rocksdb_iter_value(const rocksdb_iterator_t* iter, size_t* vlen) {
   return s.data();
 }
 
+unsigned char rocksdb_iter_prepare_value(rocksdb_iterator_t* iter) {
+  return iter->rep->PrepareValue();
+}
+
 const char* rocksdb_iter_timestamp(const rocksdb_iterator_t* iter,
                                    size_t* tslen) {
   Slice s = iter->rep->timestamp();
