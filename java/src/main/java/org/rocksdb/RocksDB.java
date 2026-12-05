@@ -1156,7 +1156,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>Each input uses its position and limit. On success, each position is set
@@ -1198,7 +1198,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>Each input uses its position and limit. On success, each position is set
@@ -1243,7 +1243,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param key logical key without a timestamp suffix
@@ -1269,7 +1269,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1294,7 +1294,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param key logical key without a timestamp suffix
@@ -1332,7 +1332,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1364,7 +1364,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param writeOpts write policy
@@ -1391,7 +1391,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1417,7 +1417,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param writeOpts write policy
@@ -1457,7 +1457,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1491,7 +1491,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -1519,7 +1519,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1545,7 +1545,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -1585,7 +1585,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1619,7 +1619,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -1647,7 +1647,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1674,7 +1674,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -1716,7 +1716,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1905,7 +1905,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param key logical key without a timestamp suffix
@@ -1930,7 +1930,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -1954,7 +1954,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param key logical key without a timestamp suffix
@@ -1989,7 +1989,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2018,7 +2018,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param writeOpts write policy
@@ -2045,7 +2045,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2071,7 +2071,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param writeOpts write policy
@@ -2107,7 +2107,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2137,7 +2137,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -2164,7 +2164,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2190,7 +2190,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -2226,7 +2226,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2257,7 +2257,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -2285,7 +2285,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2312,7 +2312,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * @param columnFamilyHandle target column family, including the default handle
@@ -2349,7 +2349,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Writes of the same key in a column family, including puts and deletes, must have
    * nondecreasing timestamps in unsigned order. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>This convenience overload allocates an encoded timestamp array.
@@ -2662,7 +2662,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>Each input uses its position and limit. On success, each position is set
@@ -2693,7 +2693,7 @@ public class RocksDB extends RocksObject {
    * <p>Timestamps are opaque bytes interpreted by the column family's comparator.
    * Writes of the same key in a column family, including puts and deletes, must
    * have nondecreasing timestamps. This requirement is not validated by this
-   * method; a successful write does not infer that the requirement was met.
+   * method; a successful write does not imply that the requirement was met.
    * Violating this requirement can make a later write invisible to reads at newer timestamps.
    *
    * <p>Each input uses its position and limit. On success, each position is set
