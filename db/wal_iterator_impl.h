@@ -51,10 +51,15 @@ class WalRecoverySequenceTracker {
 
 class WalFileImpl : public WalFile {
  public:
+  // has_no_writes is true when startSeq is the placeholder 1 of a compressed
+  // WAL that has no complete write record, for example a WAL that holds only
+  // the compression type record, or one whose only write record is cut off
+  // (see WalManager::ReadFirstLine()).
   WalFileImpl(uint64_t logNum, WalFileType logType, SequenceNumber startSeq,
-              uint64_t sizeBytes)
+              uint64_t sizeBytes, bool has_no_writes)
       : logNumber_(logNum),
         type_(logType),
+        has_no_writes_(has_no_writes),
         startSequence_(startSeq),
         sizeFileBytes_(sizeBytes) {}
 
@@ -73,6 +78,10 @@ class WalFileImpl : public WalFile {
 
   uint64_t SizeFileBytes() const override { return sizeFileBytes_; }
 
+  // True when the WAL has no complete write record at listing time, so
+  // StartSequence() is a placeholder and not a real start sequence.
+  bool HasNoWrites() const { return has_no_writes_; }
+
   bool operator<(const WalFile& that) const {
     return LogNumber() < that.LogNumber();
   }
@@ -80,6 +89,8 @@ class WalFileImpl : public WalFile {
  private:
   uint64_t logNumber_;
   WalFileType type_;
+  // Placed after type_, so that it uses the padding before startSequence_.
+  bool has_no_writes_;
   SequenceNumber startSequence_;
   uint64_t sizeFileBytes_;
 };
@@ -148,13 +159,16 @@ class WalIteratorImpl : public WalIterator {
   bool RestrictedRead(Slice* record);
   // Seeks to starting_sequence_number_ reading from start_file_index in files_.
   // If strict is set, then must get a batch starting with
-  // starting_sequence_number_.
-  void SeekToStartSequence(uint64_t start_file_index = 0, bool strict = false);
+  // starting_sequence_number_. reseek_in_next is true when Next() seeks again
+  // for an iterator that has not found its start sequence. The first seek, in
+  // the constructor, passes false. See SkipMissingArchivedWal().
+  void SeekToStartSequence(uint64_t start_file_index, bool strict,
+                           bool reseek_in_next);
   // Implementation of Next. SeekToStartSequence calls it internally with
   // internal=true to let it find next entry even if it has to jump gaps because
   // the iterator may start off from the first available entry but promises to
-  // be continuous after that
-  void NextImpl(bool internal = false);
+  // be continuous after that. SeekToStartSequence passes its reseek_in_next.
+  void NextImpl(bool internal, bool reseek_in_next);
   // Check if batch is expected, else return false
   bool IsBatchExpected(const WriteBatch* batch, SequenceNumber expected_seq);
   // Update current batch if a continuous batch is found.
@@ -164,6 +178,12 @@ class WalIteratorImpl : public WalIterator {
   bool StopBeforeRecoveryGap(uint64_t wal_number,
                              SequenceNumber batch_last_sequence);
   Status OpenLogReader(const WalFile* file);
+  // Returns true if the failed open of `file` with status `s` is read as an
+  // empty file, and resets current_log_reader_. It can return true only when
+  // reseek_in_next is true. See the comment in the implementation for when
+  // this applies.
+  bool SkipMissingArchivedWal(const WalFile* file, const Status& s,
+                              bool reseek_in_next);
 };
 
 }  // namespace ROCKSDB_NAMESPACE

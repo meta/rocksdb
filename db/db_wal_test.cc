@@ -3815,6 +3815,84 @@ TEST_F(DBWALTest, AsyncWalPrecreateDeletesFileOnStartFailure) {
   ASSERT_EQ(1, options.statistics->getTickerCount(WAL_PRECREATE_HIT));
 }
 
+// With WAL compression, a published WAL that got no writes holds only the
+// compression type record, and the WAL listing gives it the placeholder start
+// sequence 1. A reopen with avoid_flush_during_recovery creates such a WAL,
+// and a later switch puts a WAL with writes after it. GetSortedWalFiles()
+// must still list it, because a copy of the DB needs the full WAL chain:
+// the next WAL names it as its predecessor, and with
+// track_and_verify_wals_in_manifest the MANIFEST can require it.
+// GetUpdatesSince() must still return all writes from every start sequence.
+// The test runs without and with WAL archiving (WAL_ttl_seconds). With
+// archiving, the WAL list also holds archived WALs, and an archived WAL with
+// no writes has the same start sequence 1 as the WAL that holds write 1.
+TEST_F(DBWALTest, GetUpdatesSinceAfterWalWithoutWrites) {
+  if (!StreamingCompressionTypeSupported(kZSTD)) {
+    ROCKSDB_GTEST_SKIP("ZSTD WAL compression not supported");
+    return;
+  }
+  for (const uint64_t wal_ttl_seconds : {0, 1000}) {
+    SCOPED_TRACE("WAL_ttl_seconds=" + std::to_string(wal_ttl_seconds));
+    Options options = CurrentOptions();
+    options.env = env_;
+    options.wal_compression = kZSTD;
+    options.WAL_ttl_seconds = wal_ttl_seconds;
+    options.track_and_verify_wals = true;
+    options.track_and_verify_wals_in_manifest = true;
+    options.avoid_flush_during_recovery = true;
+    options.avoid_flush_during_shutdown = true;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"cf1"}, options);
+    ASSERT_OK(Put(0, "a", "v"));
+    ASSERT_OK(Put(1, "b", "v"));
+    const uint64_t first_write_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+    // The reopen keeps the old WAL and creates a WAL with no writes.
+    ReopenWithColumnFamilies({"default", "cf1"}, options);
+    const uint64_t no_write_wal = dbfull()->TEST_GetCurrentLogNumber();
+    // Flushing one column family switches to a new WAL after the WAL with no
+    // writes.
+    ASSERT_OK(Flush(1));
+    ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), no_write_wal);
+    ASSERT_OK(Put(0, "c", "v"));
+    constexpr SequenceNumber kLastSeq = 3;
+
+    // Writes 1 and 2 were made before the WAL with no writes was created. So
+    // its start sequence 1 is the placeholder, which shows that it really got
+    // no writes.
+    VectorWalPtr sorted_wals;
+    ASSERT_OK(db_->GetSortedWalFiles(sorted_wals));
+    bool listed = false;
+    bool archived_no_write_wal_listed = false;
+    for (const auto& wal : sorted_wals) {
+      if (wal->LogNumber() == no_write_wal) {
+        listed = true;
+        ASSERT_EQ(1U, wal->StartSequence());
+      } else if (wal->LogNumber() == first_write_wal) {
+        ASSERT_EQ(1U, wal->StartSequence());
+      } else if (wal->LogNumber() < first_write_wal) {
+        // A WAL from before the WAL with write 1 holds no writes. With
+        // archiving it stays listed, with the same start sequence 1.
+        ASSERT_EQ(kArchivedLogFile, wal->Type());
+        ASSERT_EQ(1U, wal->StartSequence());
+        archived_no_write_wal_listed = true;
+      }
+    }
+    ASSERT_TRUE(listed);
+    ASSERT_EQ(wal_ttl_seconds > 0, archived_no_write_wal_listed);
+    ASSERT_GT(sorted_wals.back()->LogNumber(), no_write_wal);
+
+    for (SequenceNumber start = 1; start <= kLastSeq; ++start) {
+      ASSERT_NO_FATAL_FAILURE(ExpectUpdatesFrom(start, kLastSeq));
+    }
+
+    ReopenWithColumnFamilies({"default", "cf1"}, options);
+    ASSERT_EQ("v", Get(0, "a"));
+    ASSERT_EQ("v", Get(1, "b"));
+    ASSERT_EQ("v", Get(0, "c"));
+  }
+}
+
 TEST_F(DBWALTest, AsyncWalPrecreateFailureFallsBackToSyncCreation) {
   Options options = CurrentOptions();
   options.env = env_;
