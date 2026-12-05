@@ -3524,17 +3524,8 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
   }
   if (!s.ok() && prepared_wal.writer) {
     const uint64_t prepared_wal_number = prepared_wal.log_number;
-    const std::string prepared_wal_fname =
-        LogFileName(immutable_db_options_.GetWalDir(), prepared_wal_number);
     prepared_wal.Reset();
-    Status delete_s = env_->DeleteFile(prepared_wal_fname);
-    if (!delete_s.ok() && !delete_s.IsNotFound()) {
-      ROCKS_LOG_WARN(immutable_db_options_.info_log,
-                     "Failed to delete unstarted async precreated WAL #%" PRIu64
-                     ": %s",
-                     prepared_wal_number, delete_s.ToString().c_str());
-    }
-    delete_s.PermitUncheckedError();
+    DeleteOrKeepUnstartedWAL(prepared_wal_number);
   }
   if (s.ok()) {
     // FIXME: from the comment for GetEarliestSequenceNumber(), any key with
