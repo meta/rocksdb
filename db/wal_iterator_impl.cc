@@ -227,6 +227,17 @@ void WalIteratorImpl::NextImpl(bool internal) {
   if (!internal && !started_) {
     // Runs every time until we can seek to the start sequence
     SeekToStartSequence();
+    if (is_valid_ || !current_status_.ok()) {
+      // Positioned on the start batch, or the run ended.
+      return;
+    }
+    if (current_log_reader_ == nullptr) {  // no WAL files to read
+      if (versions_->LastSequence() != current_last_seq_) {
+        current_status_ =
+            Status::TryAgain("Create a new iterator to fetch the new tail.");
+      }
+      return;
+    }
   }
   while (true) {
     assert(current_log_reader_);

@@ -408,6 +408,62 @@ TEST_F(DBWalIteratorTest, SilentlySkipsUnavailableStart) {
   // Asked for seq 1, silently given seq 2, with no error anywhere.
   ASSERT_EQ(2U, iter->GetBatch().sequence);
 }
+
+// With no WAL records to read, the iterator has no log reader. Next() must
+// still be safe, and must end the run once the DB has moved on.
+TEST_F(DBWalIteratorTest, NextWithNoWalRecords) {
+  Options options = OptionsForLogIterTest();
+  DestroyAndReopen(options);
+
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(dbfull()->GetUpdatesSince(0, &iter));
+  ASSERT_FALSE(iter->Valid());
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  ASSERT_OK(Put("key1", "value1"));
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsTryAgain()) << iter->status().ToString();
+}
+
+TEST_F(DBWalIteratorTest, NextAfterOnlyDisableWALWrites) {
+  Options options = OptionsForLogIterTest();
+  DestroyAndReopen(options);
+
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(Put("key1", "value1", no_wal));
+
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(dbfull()->GetUpdatesSince(1, &iter));
+  ASSERT_FALSE(iter->Valid());
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsTryAgain()) << iter->status().ToString();
+}
+
+// A batch first found by Next(), not at creation, must be returned.
+TEST_F(DBWalIteratorTest, NextReturnsLateStartSequence) {
+  Options options = OptionsForLogIterTest();
+  DestroyAndReopen(options);
+
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(Put("key1", "value1"));          // seq 1, in the WAL
+  ASSERT_OK(Put("key2", "value2", no_wal));  // seq 2, not in the WAL
+
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(dbfull()->GetUpdatesSince(2, &iter));
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  ASSERT_OK(Put("key3", "value3"));  // seq 3, same WAL
+  iter->Next();
+  ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+  ASSERT_EQ(3U, iter->GetBatch().sequence);
+}
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
