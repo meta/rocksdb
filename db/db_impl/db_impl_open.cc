@@ -2821,7 +2821,10 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
       // In non-WritePrepared case also the new log after recovery could be
       // empty, and thus missing the consecutive seq hint to distinguish
       // middle-log corruption to corrupted-log-remained-after-recovery. This
-      // case also will be addressed by a dummy write.
+      // case also will be addressed by a dummy write. GetUpdatesSince() also
+      // relies on this write: it gives the new WAL a real start sequence, so
+      // WalManager::RetainProbableWalFiles() can skip the WALs that recovery
+      // did not replay.
       if (recovered_seq != kMaxSequenceNumber) {
         WriteBatch empty_batch;
         WriteBatchInternal::SetSequence(&empty_batch, recovered_seq);
