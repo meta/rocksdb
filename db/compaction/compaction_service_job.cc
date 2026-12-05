@@ -506,25 +506,27 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   }
 
   // A worker that predates CompactionServiceInput::output_temperature_override
-  // ignores it and writes the output at its default temperature. Never install
-  // such output; nothing has been imported yet, so fall back to local
-  // compaction as above.
-  const Temperature output_temperature_override =
-      compaction->output_temperature_override();
-  if (output_temperature_override != Temperature::kUnknown) {
+  // ignores it, and a worker resolves the default output temperature from its
+  // own options. Never install output at another temperature than this
+  // compaction would write if it has an override, or if it is a temperature
+  // change compaction, which FIFO would otherwise pick again; nothing has been
+  // imported yet, so fall back to local compaction as above.
+  if (compaction->output_temperature_override() != Temperature::kUnknown ||
+      compaction->compaction_reason() == CompactionReason::kChangeTemperature) {
+    const Temperature expected_temperature = compaction->GetOutputTemperature();
     for (const CompactionServiceOutputFile& file :
          compaction_result.output_files) {
-      if (file.file_temperature == output_temperature_override) {
+      if (file.file_temperature == expected_temperature) {
         continue;
       }
-      ROCKS_LOG_WARN(
-          db_options_.info_log,
-          "[%s] [JOB %d] Remote compaction returned output at "
-          "temperature %s instead of %s; falling back to local "
-          "compaction",
-          compaction->column_family_data()->GetName().c_str(), job_id_,
-          temperature_to_string[file.file_temperature].c_str(),
-          temperature_to_string[output_temperature_override].c_str());
+      ROCKS_LOG_WARN(db_options_.info_log,
+                     "[%s] [JOB %d] Remote compaction returned output at "
+                     "temperature %s instead of %s; falling back to local "
+                     "compaction",
+                     compaction->column_family_data()->GetName().c_str(),
+                     job_id_,
+                     temperature_to_string[file.file_temperature].c_str(),
+                     temperature_to_string[expected_temperature].c_str());
       compaction_result.status.PermitUncheckedError();
       db_options_.compaction_service->OnInstallation(
           response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);

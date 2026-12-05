@@ -1856,6 +1856,10 @@ TEST_F(CompactionPickerTest, FIFOTemperatureChangeOnlyIfOutputDiffers) {
                 CompactionReason::kChangeTemperature);
       ASSERT_EQ(compaction->GetOutputTemperature(),
                 tc.expected_output_temperature);
+      // Also for a threshold temperature of kUnknown, so that a remote
+      // compaction writes the same temperature
+      ASSERT_EQ(compaction->output_temperature_override(),
+                tc.expected_output_temperature);
       ASSERT_EQ(1U, compaction->num_input_files(0));
     }
   }
