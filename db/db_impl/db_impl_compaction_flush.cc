@@ -825,13 +825,6 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
   if (s.ok()) {
     const auto wait_to_install_func =
         [&]() -> std::pair<Status, bool /*continue to wait*/> {
-      if (!versions_->io_status().ok()) {
-        // Something went wrong elsewhere, we cannot count on waiting for our
-        // turn to write/sync to MANIFEST or CURRENT. Just return.
-        return std::make_pair(versions_->io_status(), false);
-      } else if (shutting_down_.load(std::memory_order_acquire)) {
-        return std::make_pair(Status::ShutdownInProgress(), false);
-      }
       bool ready = true;
       for (size_t i = 0; i != cfds.size(); ++i) {
         const auto& mems = jobs[i]->GetMemTables();
@@ -854,6 +847,19 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
           ready = false;
           break;
         }
+      }
+      if (!versions_->io_status().ok() &&
+          (!ready || error_handler_.IsDBStopped())) {
+        // A MANIFEST write failed and no new MANIFEST has been installed
+        // since. If this flush waits, the flush it waits for may be the one
+        // that failed and may never install, so stop waiting. If the DB is
+        // stopped, return the error too: after the wait only the recovery
+        // error is checked. Otherwise go on: the error may be from an older
+        // call that set no background error, and installing this flush writes
+        // the new MANIFEST that clears it.
+        return std::make_pair(versions_->io_status(), false);
+      } else if (shutting_down_.load(std::memory_order_acquire)) {
+        return std::make_pair(Status::ShutdownInProgress(), false);
       }
       return std::make_pair(Status::OK(), !ready);
     };

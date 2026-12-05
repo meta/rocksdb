@@ -1767,6 +1767,101 @@ TEST_F(VersionSetTest, FailedBatchSignalsWriterFromAnotherCaller) {
   }));
 }
 
+// An edit marked with MarkNoGroupCommit() commits in a batch of its own. The
+// test holds a first writer in its MANIFEST write and queues three more
+// writers behind it: one that fails while its batch is assembled (it deletes
+// a file that is not in the LSM tree), then a marked empty edit, then a
+// normal edit. Without the mark, the three would form one batch, and all
+// three would get the Corruption of the failing writer. The test checks that
+// only the failing writer fails, and that the marked edit and the normal edit
+// write the MANIFEST in two separate batches.
+TEST_F(VersionSetTest, NoGroupCommitEditCommitsAlone) {
+  NewDB();
+
+  std::promise<void> first_manifest_write_started;
+  std::future<void> first_manifest_write_started_future =
+      first_manifest_write_started.get_future();
+  std::promise<void> release_first_manifest_write;
+  std::future<void> release_first_manifest_write_future =
+      release_first_manifest_write.get_future();
+  // writer_queued[i] is set when the writer with index i is queued. Index 0
+  // is the first writer, and 1, 2, 3 are the writers queued behind it.
+  std::promise<void> writer_queued[4];
+  std::future<void> writer_queued_future[4];
+  for (int i = 0; i < 4; ++i) {
+    writer_queued_future[i] = writer_queued[i].get_future();
+  }
+  std::atomic<int> queued_writers{0};
+  std::atomic<int> manifest_writes{0};
+  std::atomic<bool> block_first_manifest_write{true};
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        const int index = queued_writers.fetch_add(1);
+        if (index < 4) {
+          writer_queued[index].set_value();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        manifest_writes.fetch_add(1);
+        if (block_first_manifest_write.exchange(false)) {
+          first_manifest_write_started.set_value();
+          release_first_manifest_write_future.wait();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status leader_status;
+  Status failing_status;
+  Status marked_status;
+  Status normal_status;
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit leader_edit;
+    leader_edit.SetDBId("leader_db_id");
+    port::Thread leader(
+        [&] { leader_status = LogAndApplyToDefaultCF(leader_edit); });
+    first_manifest_write_started_future.wait();
+
+    // Each writer is queued before the next one starts, so the queue order
+    // is fixed.
+    VersionEdit failing_edit;
+    failing_edit.DeleteFile(/*level=*/1, /*file_number=*/12345);
+    port::Thread failing(
+        [&] { failing_status = LogAndApplyToDefaultCF(failing_edit); });
+    writer_queued_future[1].wait();
+    VersionEdit marked_edit;
+    marked_edit.MarkNoGroupCommit();
+    port::Thread marked(
+        [&] { marked_status = LogAndApplyToDefaultCF(marked_edit); });
+    writer_queued_future[2].wait();
+    VersionEdit normal_edit;
+    normal_edit.SetDBId("normal_db_id");
+    port::Thread normal(
+        [&] { normal_status = LogAndApplyToDefaultCF(normal_edit); });
+    writer_queued_future[3].wait();
+
+    release_first_manifest_write.set_value();
+    leader.join();
+    failing.join();
+    marked.join();
+    normal.join();
+    return Status::OK();
+  }));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(leader_status);
+  EXPECT_EQ(Status::Code::kCorruption, failing_status.code());
+  EXPECT_OK(marked_status);
+  EXPECT_OK(normal_status);
+  // The first writer, the marked edit, and the normal edit each wrote the
+  // MANIFEST in their own batch. The failing batch wrote nothing.
+  EXPECT_EQ(3, manifest_writes.load());
+}
+
 TEST_F(VersionSetTest, FailedVersionBuildReleasesTheBatch) {
   NewDB();
 
