@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <ostream>
+#include <set>
+#include <thread>
 #include <utility>
 
 #include "db/blob/blob_index.h"
@@ -2106,10 +2109,33 @@ TEST_F(EventListenerTest, BlobDBFileTest) {
 
 class BackgroundJobPressureTestListener : public EventListener {
  public:
+  // A background flush calls OnFlushCompleted() and later, on the same
+  // thread, OnBackgroundJobPressureChanged(). DB::Flush() can return before
+  // either, so a pressure snapshot taken by a flush can be delivered after the
+  // test has moved on, even after snapshots taken later by other jobs.
+  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& /*info*/) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++flushes_completed_;
+    flush_threads_owing_callback_.insert(std::this_thread::get_id());
+  }
+
   void OnBackgroundJobPressureChanged(
       DB* /*db*/, const BackgroundJobPressure& snapshot) override {
     std::lock_guard<std::mutex> lock(mu_);
     snapshots_.push_back(snapshot);
+    flush_threads_owing_callback_.erase(std::this_thread::get_id());
+    cv_.notify_all();
+  }
+
+  // Waits until `total_flushes` flushes have completed since the DB was
+  // opened and each has delivered its pressure callback. Returns false on
+  // timeout.
+  bool WaitForFlushPressureCallbacks(int total_flushes) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::minutes(5), [&] {
+      return flushes_completed_ >= total_flushes &&
+             flush_threads_owing_callback_.empty();
+    });
   }
 
   std::vector<BackgroundJobPressure> GetSnapshots() {
@@ -2124,7 +2150,10 @@ class BackgroundJobPressureTestListener : public EventListener {
 
  private:
   std::mutex mu_;
+  std::condition_variable cv_;
   std::vector<BackgroundJobPressure> snapshots_;
+  int flushes_completed_ = 0;
+  std::set<std::thread::id> flush_threads_owing_callback_;
 };
 
 TEST_F(EventListenerTest, BackgroundJobPressure) {
@@ -2162,6 +2191,7 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
     ASSERT_OK(Put("k" + std::to_string(i), std::string(100, 'x')));
     ASSERT_OK(Flush());
   }
+  ASSERT_TRUE(listener->WaitForFlushPressureCallbacks(3));
 
   auto snapshots = listener->GetSnapshots();
   CheckInvariants(snapshots);
@@ -2186,6 +2216,11 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
       ASSERT_OK(db_->Flush(fo));
     }
   }
+  // Every phase 2 snapshot must be delivered before phase 3 starts, or a late
+  // one (compaction scheduled, not running) can follow phase 3's healthy
+  // snapshot. TEST_WaitForBackgroundWork() would hang here because the
+  // compaction queued behind sleeping_task stays scheduled.
+  ASSERT_TRUE(listener->WaitForFlushPressureCallbacks(10));
 
   snapshots = listener->GetSnapshots();
   CheckInvariants(snapshots);
@@ -2218,7 +2253,7 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
   ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
 
   snapshots = listener->GetSnapshots();
-  CheckInvariants(snapshots);
+  ASSERT_NO_FATAL_FAILURE(CheckInvariants(snapshots));
   // Latest: all compactions finished, healthy
   const auto& latest3 = snapshots.back();
   ASSERT_EQ(latest3.compaction_running, 0);
