@@ -1590,6 +1590,21 @@ Options DBTestBase::OptionsForLogIterTest() {
   return options;
 }
 
+void DBTestBase::ExpectUpdatesFrom(const SequenceNumber start,
+                                   const SequenceNumber last) {
+  SCOPED_TRACE("start=" + std::to_string(start));
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(dbfull()->GetUpdatesSince(start, &iter));
+  SequenceNumber expected_seq = start;
+  for (; iter->Valid(); iter->Next()) {
+    BatchResult batch = iter->GetBatch();
+    ASSERT_EQ(expected_seq, batch.sequence);
+    expected_seq += batch.writeBatchPtr->Count();
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(last + 1, expected_seq);
+}
+
 std::string DBTestBase::DummyString(size_t len, char c) {
   return std::string(len, c);
 }

@@ -4408,6 +4408,119 @@ TEST_F(DBErrorHandlingFSTest, FlushWritRetryableErrorAutoRecover2) {
   Destroy(options);
 }
 
+// A recovery owns the errors of its own flushes. A failed flush records its
+// error as the recovery error, then calls the listeners with the DB mutex
+// released, and only then would start a recovery. The running recovery can
+// see the error and end in that window. The error must not start a second
+// recovery: the first recovery already handles it. It retries within
+// max_bgerror_resume_count, or it gives up. The test makes the window happen
+// every time. The listener call for the recovery flush's error wakes the
+// recovery, which waits on bg_cv_ for its flush to finish, and then waits
+// until that recovery ends. Then the test checks that only one recovery
+// started and that none runs.
+TEST_F(DBErrorHandlingFSTest, RecoveryFlushErrorStartsNoSecondRecovery) {
+  class Listener : public EventListener {
+   public:
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      bg_error.PermitUncheckedError();
+      std::unique_lock<std::mutex> lock(mutex_);
+      // The first call is for the error of the user's flush, which starts
+      // the recovery. The second call is for the error of the recovery flush.
+      if (++begin_count_ == 2) {
+        db_->TEST_SignalAllBgCv();
+        ended_in_window_ = cv_.wait_for(lock, std::chrono::minutes(5),
+                                        [this] { return end_count_ > 0; });
+      }
+    }
+
+    void OnErrorRecoveryEnd(
+        const BackgroundErrorRecoveryInfo& /*info*/) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      end_count_++;
+      cv_.notify_all();
+    }
+
+    void WaitForRecoveryEnd() {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait(lock, [this] { return end_count_ > 0; });
+    }
+
+    bool EndedInWindow() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return ended_in_window_;
+    }
+
+    DBImpl* db_ = nullptr;
+
+   private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    int begin_count_ = 0;
+    int end_count_ = 0;
+    bool ended_in_window_ = false;
+  };
+  auto listener = std::make_shared<Listener>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.listeners.emplace_back(listener);
+  // Allow one recovery attempt. The wait after it is 1 microsecond, so the
+  // recovery ends at once.
+  options.max_bgerror_resume_count = 1;
+  options.bgerror_resume_retry_interval = 1;
+  DestroyAndReopen(options);
+  listener->db_ = dbfull();
+
+  // Hold the recovery thread at its start until the test makes every MANIFEST
+  // write fail.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"RecoveryFlushErrorStartsNoSecondRecovery:Release",
+        "RecoverFromRetryableBGIOError:BeforeStart"}});
+  std::atomic<int> recoveries_started{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "StartRecoverFromRetryableBGIOError:RecoveryInProgress",
+      [&](void*) { recoveries_started.fetch_add(1); });
+  IOStatus error = IOStatus::IOError("injected retryable error");
+  error.SetRetryable(true);
+  // The SST write of the user's flush fails once.
+  std::atomic<bool> fail_sst{true};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeFinishBuildTable", [&](void*) {
+        if (fail_sst.exchange(false)) {
+          fault_fs_->SetFilesystemActive(false, error);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_NOK(Flush());
+  fault_fs_->SetFilesystemActive(true);
+
+  // Every MANIFEST write of the recovery fails.
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void*) { fault_fs_->SetFilesystemActive(false, error); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestDone",
+      [&](void*) { fault_fs_->SetFilesystemActive(true); });
+  TEST_SYNC_POINT("RecoveryFlushErrorStartsNoSecondRecovery:Release");
+  listener->WaitForRecoveryEnd();
+  // Wait until the flush thread is done. It returns the background error.
+  ASSERT_NOK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+  EXPECT_TRUE(listener->EndedInWindow());
+  EXPECT_EQ(1, recoveries_started.load());
+  EXPECT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_EQ("val1", Get(Key(1)));
+  Reopen(options);
+  ASSERT_EQ("val1", Get(Key(1)));
+  Destroy(options);
+}
+
 // Auto resume fromt the flush retryable IO error and set the retry limit count.
 // Fail the first resume and let the second resume be successful.
 TEST_F(DBErrorHandlingFSTest, ManifestWriteRetryableErrorAutoRecover) {
