@@ -55,6 +55,7 @@
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
+#include "rocksdb/version.h"
 #include "rocksdb/wal_filter.h"
 #include "rocksdb/write_batch.h"
 #include "rocksdb/write_buffer_manager.h"
@@ -14032,6 +14033,12 @@ rocksdb_checkpoint_t* rocksdb_optimistictransactiondb_checkpoint_object_create(
 }
 
 void rocksdb_free(void* ptr) { free(ptr); }
+
+const char* rocksdb_version_string(void) {
+  static const std::string version =
+      ROCKSDB_NAMESPACE::GetRocksVersionAsString();
+  return version.c_str();
+}
 
 rocksdb_pinnableslice_t* rocksdb_get_pinned(
     rocksdb_t* db, const rocksdb_readoptions_t* options, const char* key,
