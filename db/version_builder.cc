@@ -60,8 +60,8 @@ struct MutableScalars {
   // enabled.
 
   // The highest file number among all missing blob files, or
-  // kInvalidBlobFileNumber if none are missing. Useful to check whether a
-  // complete Version is available.
+  // kInvalidBlobFileNumber if none are missing. Records whether any blob file
+  // is missing.
   uint64_t missing_blob_files_high_ = kInvalidBlobFileNumber;
   // Cached result of the last validity check: true if all the files making up
   // the Version can be found. Or, when allow_incomplete_valid_version_ is true
@@ -1419,8 +1419,11 @@ class VersionBuilder::Rep : public MutableScalars {
       version_updated = true;
     }
 
+    // The validity check uses the dropped blob files (see
+    // GetMinReferencedBlobFileNumberBound()), so they update the Version too.
     for (const uint64_t blob_file_number : edit->GetDroppedBlobFiles()) {
       dropped_blob_files_.insert(blob_file_number);
+      version_updated = true;
     }
 
     // Delete table files
@@ -1614,6 +1617,17 @@ class VersionBuilder::Rep : public MutableScalars {
         });
   }
 
+  // True if no SST links the blob file and all its values count as garbage.
+  // The save rule (AddBlobFileIfNeeded()) leaves such a blob file out of the
+  // Version, because no SST references it: an SST that references a blob file
+  // either links it as its oldest blob file or keeps some of its values live.
+  template <typename Meta>
+  static bool HasNoLinkedSstsAndOnlyGarbage(const Meta& meta) {
+    return meta.GetLinkedSsts().empty() &&
+           meta.GetGarbageBlobCount() >=
+               meta.GetSharedMeta()->GetTotalBlobCount();
+  }
+
   // Add the blob file specified by meta to *vstorage if it is determined to
   // contain valid data (blobs). With record_missing_blob_files_as_dropped_, a
   // missing blob file that SST files might reference is appended to
@@ -1633,8 +1647,7 @@ class VersionBuilder::Rep : public MutableScalars {
         // A blob file without linked SST files or live blobs was deleted as
         // obsolete, so no SST file references it.
         if (record_missing_blob_files_as_dropped_ &&
-            (!linked_ssts.empty() ||
-             meta->GetGarbageBlobCount() < meta->GetTotalBlobCount())) {
+            !HasNoLinkedSstsAndOnlyGarbage(*meta)) {
           dropped_blob_files->push_back(blob_file_number);
         }
         return;
@@ -1650,8 +1663,7 @@ class VersionBuilder::Rep : public MutableScalars {
       }
     }
 
-    if (linked_ssts.empty() &&
-        meta->GetGarbageBlobCount() >= meta->GetTotalBlobCount()) {
+    if (HasNoLinkedSstsAndOnlyGarbage(*meta)) {
       return;
     }
 
@@ -1798,12 +1810,78 @@ class VersionBuilder::Rep : public MutableScalars {
     }
   }
 
+  // Returns a blob file number such that no SST of this point references a
+  // blob file below it, or kInvalidBlobFileNumber if no SST references a blob
+  // file. The save rule uses the oldest blob file of the saved SSTs instead.
+  // The value here can be lower than that, never higher:
+  // - GetMinOldestBlobFileNumber() covers each SST whose oldest blob file has
+  //   metadata in this builder, because such an SST links that file.
+  // - An SST whose oldest blob file has no metadata exists only after a
+  //   repair. Best-efforts BlobDB repair (see
+  //   DBOptions::best_efforts_blob_db_repair) records that blob file as
+  //   dropped, so the smallest dropped blob file number covers such an SST.
+  //   Offline RepairDB keeps no blob file metadata and is not supported here.
+  uint64_t GetMinReferencedBlobFileNumberBound() const {
+    uint64_t bound = GetMinOldestBlobFileNumber();
+    auto lower_bound_to = [&bound](uint64_t blob_file_number) {
+      if (blob_file_number != kInvalidBlobFileNumber &&
+          (bound == kInvalidBlobFileNumber || blob_file_number < bound)) {
+        bound = blob_file_number;
+      }
+    };
+    const std::vector<uint64_t>& base_dropped =
+        base_vstorage_->GetDroppedBlobFiles();
+    if (!base_dropped.empty()) {
+      // The list is sorted. A builder that tracks missing files starts from
+      // the empty initial Version (in catch-up, dummy_versions()->Next() is
+      // that Version, because the first builder keeps a reference to it). So
+      // this list is empty for all current builders. It is kept so that the
+      // bound stays right for a non-empty base.
+      lower_bound_to(base_dropped.front());
+    }
+    for (const uint64_t blob_file_number : dropped_blob_files_) {
+      lower_bound_to(blob_file_number);
+    }
+    return bound;
+  }
+
+  // Returns true if the save rule (SaveBlobFilesTo()) leaves every missing
+  // blob file out of the Version of this point, so the point is complete
+  // without them. The save rule leaves out two kinds of blob files, and no SST
+  // references either kind:
+  // - A blob file below every blob file that an SST references (see
+  //   GetMinReferencedBlobFileNumberBound()). An SST's oldest blob file is
+  //   never newer than any blob file it references.
+  // - A blob file for which HasNoLinkedSstsAndOnlyGarbage() is true.
+  // When no SST references any blob file, the Version keeps no blob file, so
+  // every missing blob file is left out.
+  bool MissingBlobFilesAreObsolete() const {
+    const uint64_t min_blob_file_num = GetMinReferencedBlobFileNumberBound();
+    if (min_blob_file_num == kInvalidBlobFileNumber) {
+      return true;
+    }
+    for (const uint64_t blob_file_number : missing_blob_files_) {
+      if (blob_file_number < min_blob_file_num) {
+        continue;
+      }
+      // The addition of a missing blob file put it in both
+      // missing_blob_files_ and mutable_blob_file_metas_.
+      const auto it = mutable_blob_file_metas_.find(blob_file_number);
+      assert(it != mutable_blob_file_metas_.end());
+      if (it == mutable_blob_file_metas_.end() ||
+          !HasNoLinkedSstsAndOnlyGarbage(it->second)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool ContainsCompleteVersion() const {
     assert(track_found_and_missing_files_);
     return l0_missing_files_.empty() && non_l0_missing_files_.empty() &&
            (record_missing_blob_files_as_dropped_ ||
             missing_blob_files_high_ == kInvalidBlobFileNumber ||
-            missing_blob_files_high_ < GetMinOldestBlobFileNumber());
+            MissingBlobFilesAreObsolete());
   }
 
   void RecordMissingBlobFilesAsDropped() {

@@ -1917,8 +1917,11 @@ class DB {
     //      not open, files listed at open with `open_files_async`, and, with
     //      `verify_sst_unique_id_in_manifest` = false, a table file of the
     //      right size that fails to open.
-    //      After a missing blob file is deleted, the value can stay 1 while a
-    //      table file still references a blob file with a lower number.
+    //      A blob file that the newest state no longer keeps does not count.
+    //      After a repair with `best_efforts_blob_db_repair`, such a missing
+    //      blob file can still count until the primary starts a new MANIFEST,
+    //      if no table file links it and it still holds live values (for
+    //      example after DeleteFilesInRange()).
     static const std::string kSecondaryHasMissingFiles;
 
     //  "rocksdb.estimate-oldest-key-time" - returns an estimation of
