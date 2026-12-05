@@ -6319,11 +6319,20 @@ Status VersionSet::ProcessManifestWrites(
         // no grouping when skipping manifest write
         break;
       }
+      if (last_writer->edit_list.front()->IsNoGroupCommit()) {
+        // An edit marked with MarkNoGroupCommit() commits alone. It is the
+        // only edit of its LogAndApply() call (LogAndApply() asserts this),
+        // so no writer of that call is left queued.
+        assert(last_writer->edit_list.size() == 1);
+        assert(last_writer->edit_list.front()->NumEntries() == 0);
+        break;
+      }
       const auto* next = (*it)->edit_list.front();
       if (next->IsColumnFamilyManipulation() ||
-          next->IsNoManifestWriteDummy()) {
+          next->IsNoManifestWriteDummy() || next->IsNoGroupCommit()) {
         // no group commits for column family add or drop
         // nor for dummy skipping manifest write
+        // nor for an edit marked with MarkNoGroupCommit()
         break;
       }
     }
@@ -6644,14 +6653,23 @@ Status VersionSet::ProcessManifestWrites(
   }
 
   if (!io_s.ok()) {
+    // The failed edits may already be in the MANIFEST that CURRENT names (a
+    // record synced before the error, or CURRENT renamed before a failed
+    // directory sync), so quarantine their files on every failure. io_status_
+    // keeps the first error.
     if (io_status_.ok()) {
       io_status_ = io_s;
-      if (error_handler_) {
-        error_handler_->AddFilesToQuarantine(
-            files_to_quarantine_if_commit_fail);
-      }
     }
-  } else if (!io_status_.ok()) {
+    if (error_handler_) {
+      error_handler_->AddFilesToQuarantine(files_to_quarantine_if_commit_fail);
+    }
+  } else if (!io_status_.ok() && s.ok() && new_descriptor_log) {
+    // A batch that skips the MANIFEST write never starts a new MANIFEST.
+    assert(!skip_manifest_write);
+    // Only a new MANIFEST that CURRENT names replaces the one that may hold
+    // failed edits. Any failure resets descriptor_log_, so the next batch that
+    // writes the MANIFEST starts a new one. An OK io_s is not enough: batches
+    // that skip the MANIFEST write or fail before it also have one.
     io_status_ = io_s;
     if (error_handler_) {
       error_handler_->ClearFilesToQuarantine();
@@ -6880,6 +6898,7 @@ Status VersionSet::LogAndApplyImpl(
       for (const auto& edit : edit_list) {
         assert(!edit->IsColumnFamilyManipulation());
         assert(!edit->IsNoManifestWriteDummy());
+        assert(!edit->IsNoGroupCommit());
       }
     }
 #endif /* ! NDEBUG */
