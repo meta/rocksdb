@@ -1372,6 +1372,14 @@ class DBTestBase : public testing::Test {
 
   Options OptionsForLogIterTest();
 
+  // Checks that GetUpdatesSince(start) returns the writes with the sequence
+  // numbers start, start + 1, ..., last, in order and with no write below
+  // start. The first batch must start at `start`, and each next batch must
+  // start right after the last sequence number of the batch before it. So a
+  // batch can hold more than one write, and an empty batch holds none. Call it
+  // inside ASSERT_NO_FATAL_FAILURE().
+  void ExpectUpdatesFrom(SequenceNumber start, SequenceNumber last);
+
   std::string DummyString(size_t len, char c = 'a');
 
   void VerifyIterLast(const std::string& expected_key, int cf = 0);

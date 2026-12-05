@@ -580,6 +580,15 @@ void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
       return;
     }
     CheckAndSetRecoveryAndBGError(bg_err, context);
+    // A recovery that runs now owns this error: it sees this error, or an
+    // earlier one, as its recovery error. An automatic recovery decides whether
+    // to retry within max_bgerror_resume_count, and a manual DB::Resume()
+    // returns the error to its caller. When the DB has event listeners,
+    // NotifyOnBackgroundError() below releases the DB mutex while it calls
+    // them, so that recovery can end before
+    // StartRecoverFromRetryableBGIOError() runs. A new recovery would then
+    // handle the same error a second time.
+    const bool recovery_owns_error = recovery_in_prog_;
     // StartRecoverFromRetryableBGIOError() below starts no recovery when
     // bg_error_ is fatal, so do not tell the listeners that one begins.
     bool auto_recovery = auto_resume_enabled &&
@@ -587,7 +596,9 @@ void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
                                           &new_bg_io_err, db_mutex_,
                                           &auto_recovery);
-    StartRecoverFromRetryableBGIOError(bg_io_err);
+    if (!recovery_owns_error) {
+      StartRecoverFromRetryableBGIOError(bg_io_err);
+    }
     return;
   }
   HandleKnownErrors(new_bg_io_err, reason, context, allow_auto_recovery);
