@@ -1,1 +1,1 @@
-Batched `MultiGet()` now allocates per-key lookup state once for a batch of 17 to 32 keys that reaches SST files, instead of growing it incrementally.
+Batched `MultiGet()` makes fewer heap allocations for per-key lookup state when at least 18 keys in an internal batch remain to be looked up in SST files.

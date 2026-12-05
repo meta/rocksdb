@@ -435,6 +435,7 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
     // key level errors
     *(iter->s) = Status::OK();
   }
+  TEST_SYNC_POINT_CALLBACK("Version::MultiGet:AfterBuildGetContexts", &get_ctx);
   int get_ctx_index = 0;
   for (auto iter = range->begin(); iter != range->end();
        ++iter, get_ctx_index++) {

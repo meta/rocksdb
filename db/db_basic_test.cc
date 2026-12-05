@@ -94,7 +94,10 @@
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
 #include "table/format.h"
+#include "table/get_context.h"
+#include "table/multiget_context.h"
 #include "test_util/sync_point.h"
+#include "util/autovector.h"
 #include "util/defer.h"
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
@@ -4069,6 +4072,80 @@ TEST_P(DBMultiGetTestWithParam, MultiGetBatchedSortedMultiFile) {
 
     SetPerfLevel(kDisable);
   } while (ChangeOptions());
+}
+
+// Version::MultiGet() builds a GetContext for each key the memtables leave
+// unresolved, in an autovector that holds 16 inline. It sizes the spill-over
+// once, so building the GetContexts never regrows it.
+TEST_P(DBMultiGetTestWithParam, MultiGetBatchedGetContextSpillSizedOnce) {
+#ifndef USE_COROUTINES
+  if (std::get<1>(GetParam())) {
+    ROCKSDB_GTEST_SKIP("This test requires coroutine support");
+    return;
+  }
+#endif  // USE_COROUTINES
+  // Skip for unbatched MultiGet
+  if (!std::get<0>(GetParam())) {
+    ROCKSDB_GTEST_BYPASS("This test is only for batched MultiGet");
+    return;
+  }
+  constexpr int kNumKeys = MultiGetContext::MAX_BATCH_SIZE;
+  Reopen(CurrentOptions());
+  std::vector<std::string> key_strs;
+  for (int i = 0; i < kNumKeys; ++i) {
+    key_strs.push_back(Key(i));
+    ASSERT_OK(Put(key_strs.back(), "sst" + std::to_string(i)));
+  }
+  ASSERT_OK(Flush());
+
+  // {size, capacity} of the GetContext autovector once all are built
+  std::vector<std::pair<size_t, size_t>> built;
+  SyncPoint::GetInstance()->SetCallBack(
+      "Version::MultiGet:AfterBuildGetContexts", [&](void* arg) {
+        auto* get_ctx = static_cast<autovector<GetContext, 16>*>(arg);
+        built.emplace_back(get_ctx->size(), get_ctx->capacity());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto multi_get = [&](size_t num_keys) {
+    std::vector<Slice> keys(key_strs.begin(), key_strs.begin() + num_keys);
+    std::vector<PinnableSlice> values(num_keys);
+    std::vector<Status> statuses(num_keys);
+    ReadOptions ro;
+    ro.async_io = std::get<1>(GetParam());
+    built.clear();
+    db_->MultiGet(ro, db_->DefaultColumnFamily(), num_keys, keys.data(),
+                  values.data(), statuses.data(), /*sorted_input=*/true);
+    std::vector<std::string> results;
+    for (size_t i = 0; i < num_keys; ++i) {
+      EXPECT_OK(statuses[i]);
+      results.push_back(values[i].ToString());
+    }
+    return results;
+  };
+
+  // 21 keys, all only in the SST file: 21 GetContexts, 5 of them in a
+  // spill-over of exactly 5. Growing it one key at a time would leave
+  // capacity for 8 (6 with 1.5x growth).
+  std::vector<std::string> results = multi_get(21);
+  ASSERT_EQ(built, (std::vector<std::pair<size_t, size_t>>{{21, 21}}));
+  for (size_t i = 0; i < results.size(); ++i) {
+    ASSERT_EQ(results[i], "sst" + std::to_string(i));
+  }
+
+  // Overwrite the odd keys in the memtable. A full batch of 32 then leaves 16
+  // keys for the SST file, which fit inline, so nothing spills.
+  for (int i = 1; i < kNumKeys; i += 2) {
+    ASSERT_OK(Put(key_strs[i], "mem" + std::to_string(i)));
+  }
+  results = multi_get(kNumKeys);
+  ASSERT_EQ(built, (std::vector<std::pair<size_t, size_t>>{{16, 16}}));
+  for (size_t i = 0; i < results.size(); ++i) {
+    ASSERT_EQ(results[i], (i % 2 == 1 ? "mem" : "sst") + std::to_string(i));
+  }
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 TEST_P(DBMultiGetTestWithParam, MultiGetBatchedDuplicateKeys) {
