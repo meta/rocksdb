@@ -603,6 +603,14 @@
       "name": "LRUCacheOptions",
       "entries": [
         {
+          "field": "metadata_charge_policy",
+          "policy": "manual",
+          "functions": [
+            "rocksdb_lru_cache_options_set_metadata_charge_policy"
+          ],
+          "reason": "The setter ignores values that are not rocksdb_cache_metadata_charge_policy_* constants instead of casting any int to the enum; the generated getter is unaffected."
+        },
+        {
           "field": "memory_allocator",
           "policy": "manual",
           "reason": "Takes a rocksdb_memory_allocator_t handle and shares its std::shared_ptr; set with the hand-written rocksdb_*_set_memory_allocator."
@@ -617,6 +625,14 @@
     {
       "name": "HyperClockCacheOptions",
       "entries": [
+        {
+          "field": "metadata_charge_policy",
+          "policy": "manual",
+          "functions": [
+            "rocksdb_hyper_clock_cache_options_set_metadata_charge_policy"
+          ],
+          "reason": "The setter ignores values that are not rocksdb_cache_metadata_charge_policy_* constants instead of casting any int to the enum; the generated getter is unaffected."
+        },
         {
           "field": "memory_allocator",
           "policy": "manual",

@@ -2445,6 +2445,18 @@ extern ROCKSDB_LIBRARY_API void rocksdb_walfilter_destroy(rocksdb_walfilter_t*);
 
 /* Compaction Filter Factory */
 
+/* Values returned by rocksdb_compactionfiltercontext_reason(), the same as
+   TableFileCreationReason in C++. A factory created with
+   rocksdb_compactionfilterfactory_create() is only asked for filters for
+   compactions, so it sees rocksdb_table_file_creation_reason_compaction. */
+enum {
+  rocksdb_table_file_creation_reason_flush = 0,
+  rocksdb_table_file_creation_reason_compaction = 1,
+  rocksdb_table_file_creation_reason_recovery = 2,
+  rocksdb_table_file_creation_reason_misc = 3,
+  rocksdb_table_file_creation_reason_sst_file_writer = 4
+};
+
 extern ROCKSDB_LIBRARY_API rocksdb_compactionfilterfactory_t*
 rocksdb_compactionfilterfactory_create(
     void* state, void (*destructor)(void*),
@@ -2759,6 +2771,18 @@ rocksdb_jemalloc_nodump_allocator_create(char** errptr);
 
 /* Cache */
 
+/* Values for rocksdb_lru_cache_options_set_metadata_charge_policy() and
+   rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(), the same as
+   CacheMetadataChargePolicy in C++. The setters ignore any other value and
+   leave the option unchanged. */
+enum {
+  rocksdb_cache_metadata_charge_policy_dont_charge = 0,
+  rocksdb_cache_metadata_charge_policy_full_charge = 1
+};
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_lru_cache_options_set_metadata_charge_policy(
+    rocksdb_lru_cache_options_t* opt, int policy);
 extern ROCKSDB_LIBRARY_API void rocksdb_lru_cache_options_set_memory_allocator(
     rocksdb_lru_cache_options_t*, rocksdb_memory_allocator_t*);
 
@@ -2766,6 +2790,9 @@ extern ROCKSDB_LIBRARY_API rocksdb_cache_t* rocksdb_cache_create_lru(
     size_t capacity);
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t*
 rocksdb_cache_create_lru_with_strict_capacity_limit(size_t capacity);
+/* Returns NULL if the options are invalid: num_shard_bits must be below 20,
+   each pool ratio must be in [0, 1], and the two ratios must sum to at most
+   1. */
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t* rocksdb_cache_create_lru_opts(
     const rocksdb_lru_cache_options_t*);
 
@@ -2805,11 +2832,18 @@ extern ROCKSDB_LIBRARY_API rocksdb_hyper_clock_cache_options_t*
 rocksdb_hyper_clock_cache_options_create(size_t capacity,
                                          size_t estimated_entry_charge);
 extern ROCKSDB_LIBRARY_API void
+rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+    rocksdb_hyper_clock_cache_options_t* opts, int policy);
+extern ROCKSDB_LIBRARY_API void
 rocksdb_hyper_clock_cache_options_set_memory_allocator(
     rocksdb_hyper_clock_cache_options_t*, rocksdb_memory_allocator_t*);
 
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t* rocksdb_cache_create_hyper_clock(
     size_t capacity, size_t estimated_entry_charge);
+/* Returns NULL if the options are invalid: num_shard_bits must be below 20,
+   and when estimated_entry_charge is 0 (the automatically sized table),
+   min_avg_entry_charge must be positive unless the metadata charge policy is
+   rocksdb_cache_metadata_charge_policy_full_charge. */
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t*
 rocksdb_cache_create_hyper_clock_opts(
     const rocksdb_hyper_clock_cache_options_t*);
@@ -7493,10 +7527,6 @@ extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_lru_cache_options_get_strict_capacity_limit(
     rocksdb_lru_cache_options_t* opt);
 
-extern ROCKSDB_LIBRARY_API void
-rocksdb_lru_cache_options_set_metadata_charge_policy(
-    rocksdb_lru_cache_options_t* opt, int v);
-
 extern ROCKSDB_LIBRARY_API int
 rocksdb_lru_cache_options_get_metadata_charge_policy(
     rocksdb_lru_cache_options_t* opt);
@@ -7555,10 +7585,6 @@ rocksdb_hyper_clock_cache_options_set_strict_capacity_limit(
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_hyper_clock_cache_options_get_strict_capacity_limit(
     rocksdb_hyper_clock_cache_options_t* opts);
-
-extern ROCKSDB_LIBRARY_API void
-rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
-    rocksdb_hyper_clock_cache_options_t* opts, int v);
 
 extern ROCKSDB_LIBRARY_API int
 rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(

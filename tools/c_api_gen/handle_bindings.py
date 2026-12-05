@@ -370,9 +370,11 @@ class CxxIndex:
     def methods(self, cls: str, name: str) -> list[Function]:
         """Public overloads of `name` that a call through `cls` can resolve to.
 
-        Follows C++ name lookup: a declaration of `name` in a class hides every
-        base-class overload unless the class re-exports them with a public
-        `using Base::name;`.
+        Follows C++ name lookup for the shapes the bindings use: a declaration
+        of `name` in a class hides every base-class overload, and a public
+        `using Base::name;` brings back Base's overloads only. Raises GenError
+        where the generator does not model the lookup: `name` found in more
+        than one base, or a ref-qualified overload.
         """
         found: list[Function] = []
         self._collect_methods(cls, name, found, set(), visible_only=True)
@@ -392,14 +394,20 @@ class CxxIndex:
         out: list[Function],
         seen: set[str],
         visible_only: bool,
-    ) -> None:
+    ) -> bool:
+        """Append what lookup of `name` in `cls` finds to `out`.
+
+        Returns whether the lookup found a declaration of `name` at all, even
+        one that is not public. With visible_only=False, collects every
+        declaration in `cls` and all of its bases instead.
+        """
         if cls in seen:
-            return
+            return False
         seen.add(cls)
         node = self.record(cls)
         access = "private" if node.get("tagUsed") == "class" else "public"
         declared = False
-        reexported = False
+        using_bases: list[str] = []
         for child in node.get("inner", []) or []:
             kind = child.get("kind")
             if kind == "AccessSpecDecl":
@@ -409,7 +417,8 @@ class CxxIndex:
                 continue
             if kind == "UsingDecl" and child.get("name", "").split("::")[-1] == name:
                 declared = True
-                reexported = reexported or access == "public"
+                if access == "public":
+                    using_bases.append(child["name"].rsplit("::", 1)[0])
             elif (
                 kind in ("CXXMethodDecl", "FunctionTemplateDecl")
                 and child.get("name") == name
@@ -417,13 +426,43 @@ class CxxIndex:
                 declared = True
                 if kind == "CXXMethodDecl" and (access == "public" or not visible_only):
                     out.append(_function(cls, child))
-        if visible_only and declared and not reexported:
-            return
+        if visible_only and declared:
+            # The declaration here hides every base overload; a public
+            # `using Base::name;` brings back Base's, and no other base's.
+            for spelled in using_bases:
+                self._collect_from_base(spelled, name, out, seen, True)
+            return True
+        found_in = []
         for base in node.get("bases", []):
             if base.get("access") == "public" or not visible_only:
-                base_name = norm_type(base["type"]["qualType"]).split("<")[0]
-                self.prefetch([base_name])
-                self._collect_methods(base_name, name, out, seen, visible_only)
+                base_name = self._collect_from_base(
+                    base["type"]["qualType"], name, out, seen, visible_only
+                )
+                if base_name:
+                    found_in.append(base_name)
+        if visible_only and len(found_in) > 1:
+            raise GenError(
+                f"{name} is ambiguous in {cls}: found in bases {', '.join(found_in)}"
+            )
+        return declared or bool(found_in)
+
+    def _collect_from_base(
+        self,
+        spelled: str,
+        name: str,
+        out: list[Function],
+        seen: set[str],
+        visible_only: bool,
+    ) -> str | None:
+        """Look `name` up in the base class spelled `spelled`.
+
+        Returns the base's name if the lookup found `name` there, else None.
+        """
+        base_name = norm_type(spelled).split("<")[0]
+        self.prefetch([base_name])
+        if self._collect_methods(base_name, name, out, seen, visible_only):
+            return base_name
+        return None
 
 
 def fill_param_names(target: Function, donors: list[Function]) -> None:
@@ -439,6 +478,10 @@ def fill_param_names(target: Function, donors: list[Function]) -> None:
 
 def _function(owner: str, node: dict) -> Function:
     qual = node["type"]["qualType"]
+    if "&" in qual[qual.rindex(")") + 1 :]:
+        # Which of f() & and f() && a call picks depends on the value category
+        # of the object, which the generator does not model.
+        raise GenError(f"{owner}::{node['name']} is ref-qualified; not supported")
     params = [
         Param(p.get("name", ""), norm_type(p["type"]["qualType"]), "init" in p)
         for p in node.get("inner", []) or []
@@ -600,17 +643,33 @@ def _doc_lines(entry: dict) -> list[str]:
     return list(doc)
 
 
-def _select(name: str, candidates: list[Function], entry: dict, label: str) -> Function:
+def _signature(f: Function) -> str:
+    return str([p.type for p in f.params]) + (" const" if f.is_const else "")
+
+
+def _select(
+    name: str,
+    candidates: list[Function],
+    entry: dict,
+    label: str,
+    object_const: bool | None,
+) -> Function:
+    """Pick the overload the generated call resolves to.
+
+    `object_const` is whether the C++ object the call goes through is const,
+    or None when that is still open: a by-value rep whose handle parameter
+    takes its constness from the method unless `receiver_const` says.
+    """
     if not candidates:
         raise GenError(f"{name}: no public C++ {label}")
     # An override in a derived class repeats its base declaration. Keep the
-    # first (most derived) declaration of each parameter list, since a call
-    # uses its default arguments, but take a parameter name from a base
-    # declaration when the override leaves it unnamed.
+    # first (most derived) declaration of each parameter list and constness,
+    # since a call uses its default arguments, but take a parameter name from
+    # a base declaration when the override leaves it unnamed.
     unique: list[Function] = []
     for f in candidates:
-        types = [p.type for p in f.params]
-        if all([q.type for q in g.params] != types for g in unique):
+        key = ([p.type for p in f.params], f.is_const)
+        if all(([q.type for q in g.params], g.is_const) != key for g in unique):
             unique.append(
                 Function(f.owner, f.name, list(f.params), f.result, f.is_const)
             )
@@ -620,18 +679,33 @@ def _select(name: str, candidates: list[Function], entry: dict, label: str) -> F
     if overload is not None:
         wanted = [norm_type(t) for t in overload]
         matches = [f for f in unique if [p.type for p in f.params] == wanted]
-        if len(matches) != 1:
+        if not matches:
             raise GenError(
                 f"{name}: overload {wanted} matches none of: "
-                + "; ".join(str([p.type for p in f.params]) for f in unique)
+                + "; ".join(_signature(f) for f in unique)
             )
-        return matches[0]
-    if len(unique) != 1:
+    else:
+        matches = unique
+    if len(matches) == 2 and [p.type for p in matches[0].params] == [
+        p.type for p in matches[1].params
+    ]:
+        # f(...) and f(...) const: the call picks by the object's constness.
+        if object_const is None:
+            raise GenError(
+                f"{name}: {label} has const and non-const overloads; "
+                "pick one with `receiver_const`"
+            )
+        matches = [f for f in matches if f.is_const == object_const]
+    if len(matches) != 1:
         raise GenError(
             f"{name}: {label} is overloaded; pick one with `overload`: "
-            + "; ".join(str([p.type for p in f.params]) for f in unique)
+            + "; ".join(_signature(f) for f in matches)
         )
-    return unique[0]
+    if object_const and not matches[0].is_const:
+        raise GenError(
+            f"{name}: the call goes through a const object; {label} is not const"
+        )
+    return matches[0]
 
 
 def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Rendered:
@@ -639,11 +713,20 @@ def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Ren
     name = entry["name"]
     handle = binding.handle
     kind, cls = handle.rep_kind()
+    # A const handle parameter makes the C++ object const only for a by-value
+    # rep; through a pointer, the pointee type decides.
+    if handle.rep_is_const():
+        object_const: bool | None = True
+    elif kind == "value":
+        object_const = entry.get("receiver_const")
+    else:
+        object_const = False
     fn = _select(
         name,
         index.methods(cls, entry["method"]),
         entry,
         f"method {cls}::{entry['method']}",
+        object_const,
     )
 
     # Entry keys name a C++ parameter by its name, or by its zero-based

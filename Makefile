@@ -1206,6 +1206,10 @@ CLANG_FORMAT_BINARY ?=
 # locally it falls back to main or origin/main and is skipped if neither resolves.
 API_COMPAT_REF ?= main
 CHECK_C_API_GEN_STRICT ?=
+# The clang++ that the generator unit tests and the staleness check both use:
+# CLANG_CXX when it names an executable, else empty, so the two never disagree
+# about whether clang is available.
+C_API_GEN_CLANG = $(if $(CLANG_CXX),$(shell command -v "$(CLANG_CXX)" 2>/dev/null))
 check-c-api-gen:
 	# Link-completeness is a property of the checked-in c.h/c.cc and needs no
 	# clang toolchain, so it always runs: every declared public C API function
@@ -1213,8 +1217,8 @@ check-c-api-gen:
 	# would break downstream language bindings at link time).
 	$(PYTHON) tools/c_api_gen/check_api_completeness.py
 	# Unit tests for the generators (the clang-dependent cases are skipped when
-	# CLANG_CXX is not available).
-	CLANG_CXX="$(CLANG_CXX)" $(PYTHON) tools/c_api_gen/c_api_gen_test.py
+	# no clang++ is available; the rest still run).
+	CLANG_CXX="$(C_API_GEN_CLANG)" $(PYTHON) tools/c_api_gen/c_api_gen_test.py
 	# Backward-compatibility: no public C function may be removed or have its
 	# signature changed vs the baseline. Skipped if the baseline ref is not
 	# resolvable locally (CI passes an explicit ref), unless CHECK_C_API_GEN_STRICT.
@@ -1237,12 +1241,12 @@ check-c-api-gen:
 	@strict=""; case "$(CHECK_C_API_GEN_STRICT)" in ""|0|no|NO|false|FALSE) ;; *) strict=1 ;; esac; \
 	cf_arg=""; \
 	if [ -n "$(CLANG_FORMAT_BINARY)" ]; then cf_arg="--clang-format $(CLANG_FORMAT_BINARY)"; fi; \
-	if [ -n "$(CLANG_CXX)" ] && command -v "$(CLANG_CXX)" >/dev/null 2>&1; then \
-	  $(PYTHON) tools/c_api_gen/verify_generated_up_to_date.py --clang "$(CLANG_CXX)" $$cf_arg; \
+	if [ -n "$(C_API_GEN_CLANG)" ]; then \
+	  $(PYTHON) tools/c_api_gen/verify_generated_up_to_date.py --clang "$(C_API_GEN_CLANG)" $$cf_arg; \
 	elif [ -n "$$strict" ]; then \
-	  echo "ERROR: no clang++ found (CLANG_CXX unset) and CHECK_C_API_GEN_STRICT is set; cannot run the C API staleness check" >&2; exit 1; \
+	  echo "ERROR: no usable clang++ (CLANG_CXX='$(CLANG_CXX)') and CHECK_C_API_GEN_STRICT is set; cannot run the C API staleness check" >&2; exit 1; \
 	else \
-	  echo "Skipping C API codegen staleness check (no clang++ found; CLANG_CXX unset, install clang++ to enable)"; \
+	  echo "Skipping C API codegen staleness check (no usable clang++; CLANG_CXX='$(CLANG_CXX)', install clang++ to enable)"; \
 	fi
 
 # Regenerate the checked-in C API generated files (fragments under c_api_gen/,

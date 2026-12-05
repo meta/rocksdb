@@ -12,6 +12,7 @@
 
 #include "rocksdb/c.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <iterator>
 #include <limits>
@@ -76,6 +77,7 @@ using ROCKSDB_NAMESPACE::BlockCacheTraceWriterOptions;
 using ROCKSDB_NAMESPACE::BottommostLevelCompaction;
 using ROCKSDB_NAMESPACE::BytewiseComparator;
 using ROCKSDB_NAMESPACE::Cache;
+using ROCKSDB_NAMESPACE::CacheMetadataChargePolicy;
 using ROCKSDB_NAMESPACE::Checkpoint;
 using ROCKSDB_NAMESPACE::ColumnFamilyDescriptor;
 using ROCKSDB_NAMESPACE::ColumnFamilyHandle;
@@ -124,6 +126,8 @@ using ROCKSDB_NAMESPACE::ImportColumnFamilyOptions;
 using ROCKSDB_NAMESPACE::InfoLogLevel;
 using ROCKSDB_NAMESPACE::IngestExternalFileOptions;
 using ROCKSDB_NAMESPACE::Iterator;
+using ROCKSDB_NAMESPACE::kDontChargeCacheMetadata;
+using ROCKSDB_NAMESPACE::kFullChargeCacheMetadata;
 using ROCKSDB_NAMESPACE::LevelMetaData;
 using ROCKSDB_NAMESPACE::LiveFileMetaData;
 using ROCKSDB_NAMESPACE::LiveFilesStorageInfoOptions;
@@ -176,6 +180,7 @@ using ROCKSDB_NAMESPACE::Status;
 using ROCKSDB_NAMESPACE::StderrLogger;
 using ROCKSDB_NAMESPACE::SubcompactionJobInfo;
 using ROCKSDB_NAMESPACE::TableFactory;
+using ROCKSDB_NAMESPACE::TableFileCreationReason;
 using ROCKSDB_NAMESPACE::TableProperties;
 using ROCKSDB_NAMESPACE::TablePropertiesCollection;
 using ROCKSDB_NAMESPACE::TablePropertiesCollectorFactory;
@@ -998,6 +1003,18 @@ struct rocksdb_compactionfilterfactory_t : public CompactionFilterFactory {
 
   const char* Name() const override { return (*name_)(state_); }
 };
+
+// The generated rocksdb_compactionfiltercontext_reason() returns the C++ value.
+static_assert(rocksdb_table_file_creation_reason_flush ==
+              static_cast<int>(TableFileCreationReason::kFlush));
+static_assert(rocksdb_table_file_creation_reason_compaction ==
+              static_cast<int>(TableFileCreationReason::kCompaction));
+static_assert(rocksdb_table_file_creation_reason_recovery ==
+              static_cast<int>(TableFileCreationReason::kRecovery));
+static_assert(rocksdb_table_file_creation_reason_misc ==
+              static_cast<int>(TableFileCreationReason::kMisc));
+static_assert(rocksdb_table_file_creation_reason_sst_file_writer ==
+              static_cast<int>(TableFileCreationReason::kSstFileWriter));
 
 struct rocksdb_comparator_t : public Comparator {
   void* state_ = nullptr;
@@ -7162,6 +7179,34 @@ rocksdb_memory_allocator_t* rocksdb_jemalloc_nodump_allocator_create(
   return allocator;
 }
 
+// The generated metadata_charge_policy getters return the C++ value.
+static_assert(rocksdb_cache_metadata_charge_policy_dont_charge ==
+              static_cast<int>(kDontChargeCacheMetadata));
+static_assert(rocksdb_cache_metadata_charge_policy_full_charge ==
+              static_cast<int>(kFullChargeCacheMetadata));
+
+// Returns false, leaving *policy alone, for a value that is not a
+// rocksdb_cache_metadata_charge_policy_* constant.
+static bool rocksdb_cache_parse_metadata_charge_policy(
+    int value, CacheMetadataChargePolicy* policy) {
+  switch (value) {
+    case rocksdb_cache_metadata_charge_policy_dont_charge:
+      *policy = kDontChargeCacheMetadata;
+      return true;
+    case rocksdb_cache_metadata_charge_policy_full_charge:
+      *policy = kFullChargeCacheMetadata;
+      return true;
+    default:
+      return false;
+  }
+}
+
+void rocksdb_lru_cache_options_set_metadata_charge_policy(
+    rocksdb_lru_cache_options_t* opt, int policy) {
+  rocksdb_cache_parse_metadata_charge_policy(policy,
+                                             &opt->rep.metadata_charge_policy);
+}
+
 void rocksdb_lru_cache_options_set_memory_allocator(
     rocksdb_lru_cache_options_t* opt, rocksdb_memory_allocator_t* allocator) {
   opt->rep.memory_allocator = allocator->rep;
@@ -7183,15 +7228,29 @@ rocksdb_cache_t* rocksdb_cache_create_lru_with_strict_capacity_limit(
 
 rocksdb_cache_t* rocksdb_cache_create_lru_opts(
     const rocksdb_lru_cache_options_t* opt) {
-  rocksdb_cache_t* c = new rocksdb_cache_t;
-  c->rep = NewLRUCache(opt->rep);
-  return c;
+  // MakeSharedCache() rejects out-of-range options with nullptr, but its
+  // range checks on the pool ratios let NaN through.
+  if (std::isnan(opt->rep.high_pri_pool_ratio) ||
+      std::isnan(opt->rep.low_pri_pool_ratio)) {
+    return nullptr;
+  }
+  std::shared_ptr<Cache> cache = opt->rep.MakeSharedCache();
+  if (cache == nullptr) {
+    return nullptr;
+  }
+  return new rocksdb_cache_t{std::move(cache)};
 }
 
 rocksdb_hyper_clock_cache_options_t* rocksdb_hyper_clock_cache_options_create(
     size_t capacity, size_t estimated_entry_charge) {
   return new rocksdb_hyper_clock_cache_options_t{
       HyperClockCacheOptions(capacity, estimated_entry_charge)};
+}
+
+void rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+    rocksdb_hyper_clock_cache_options_t* opts, int policy) {
+  rocksdb_cache_parse_metadata_charge_policy(policy,
+                                             &opts->rep.metadata_charge_policy);
 }
 
 void rocksdb_hyper_clock_cache_options_set_memory_allocator(
@@ -7210,9 +7269,19 @@ rocksdb_cache_t* rocksdb_cache_create_hyper_clock(
 
 rocksdb_cache_t* rocksdb_cache_create_hyper_clock_opts(
     const rocksdb_hyper_clock_cache_options_t* opts) {
-  rocksdb_cache_t* c = new rocksdb_cache_t;
-  c->rep = opts->rep.MakeSharedCache();
-  return c;
+  const HyperClockCacheOptions& o = opts->rep;
+  // The automatically sized table divides capacity by a minimum charge per
+  // slot: min_avg_entry_charge, plus the slot itself when metadata is charged.
+  // MakeSharedCache() assumes that charge is positive.
+  if (o.estimated_entry_charge == 0 && o.min_avg_entry_charge == 0 &&
+      o.metadata_charge_policy != kFullChargeCacheMetadata) {
+    return nullptr;
+  }
+  std::shared_ptr<Cache> cache = o.MakeSharedCache();
+  if (cache == nullptr) {
+    return nullptr;
+  }
+  return new rocksdb_cache_t{std::move(cache)};
 }
 
 rocksdb_write_buffer_manager_t* rocksdb_write_buffer_manager_create(
@@ -11843,12 +11912,6 @@ unsigned char rocksdb_lru_cache_options_get_strict_capacity_limit(
   return opt->rep.strict_capacity_limit;
 }
 
-void rocksdb_lru_cache_options_set_metadata_charge_policy(
-    rocksdb_lru_cache_options_t* opt, int v) {
-  opt->rep.metadata_charge_policy =
-      static_cast<decltype(opt->rep.metadata_charge_policy)>(v);
-}
-
 int rocksdb_lru_cache_options_get_metadata_charge_policy(
     rocksdb_lru_cache_options_t* opt) {
   return ROCKSDB_NAMESPACE::lossless_cast<int>(opt->rep.metadata_charge_policy);
@@ -11924,12 +11987,6 @@ void rocksdb_hyper_clock_cache_options_set_strict_capacity_limit(
 unsigned char rocksdb_hyper_clock_cache_options_get_strict_capacity_limit(
     rocksdb_hyper_clock_cache_options_t* opts) {
   return opts->rep.strict_capacity_limit;
-}
-
-void rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
-    rocksdb_hyper_clock_cache_options_t* opts, int v) {
-  opts->rep.metadata_charge_policy =
-      static_cast<decltype(opts->rep.metadata_charge_policy)>(v);
 }
 
 int rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(

@@ -33,6 +33,7 @@ from typing import Iterable
 
 import handle_bindings
 from generate_c_api import render_decl, render_impl, write_if_changed
+from validate_generated_equivalence import strip_comments
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -963,7 +964,8 @@ def discover_fields(family: FamilyConfig) -> list[tuple[str, str]]:
 
 
 def collect_function_names(root_file: Path, include_re: re.Pattern[str]) -> set[str]:
-    names = set(FUNCTION_RE.findall(root_file.read_text()))
+    # A function named in a comment is documentation, not a binding.
+    names = set(FUNCTION_RE.findall(strip_comments(root_file.read_text())))
     for rel in include_re.findall(root_file.read_text()):
         include_path = ROOT / Path(rel)
         if (
@@ -972,7 +974,7 @@ def collect_function_names(root_file: Path, include_re: re.Pattern[str]) -> set[
             or not include_path.exists()
         ):
             continue
-        names.update(FUNCTION_RE.findall(include_path.read_text()))
+        names.update(FUNCTION_RE.findall(strip_comments(include_path.read_text())))
     return names
 
 

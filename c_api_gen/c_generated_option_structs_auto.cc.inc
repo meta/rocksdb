@@ -3724,12 +3724,6 @@ unsigned char rocksdb_lru_cache_options_get_strict_capacity_limit(
   return opt->rep.strict_capacity_limit;
 }
 
-void rocksdb_lru_cache_options_set_metadata_charge_policy(
-    rocksdb_lru_cache_options_t* opt, int v) {
-  opt->rep.metadata_charge_policy =
-      static_cast<decltype(opt->rep.metadata_charge_policy)>(v);
-}
-
 int rocksdb_lru_cache_options_get_metadata_charge_policy(
     rocksdb_lru_cache_options_t* opt) {
   return ROCKSDB_NAMESPACE::lossless_cast<int>(opt->rep.metadata_charge_policy);
@@ -3805,12 +3799,6 @@ void rocksdb_hyper_clock_cache_options_set_strict_capacity_limit(
 unsigned char rocksdb_hyper_clock_cache_options_get_strict_capacity_limit(
     rocksdb_hyper_clock_cache_options_t* opts) {
   return opts->rep.strict_capacity_limit;
-}
-
-void rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
-    rocksdb_hyper_clock_cache_options_t* opts, int v) {
-  opts->rep.metadata_charge_policy =
-      static_cast<decltype(opts->rep.metadata_charge_policy)>(v);
 }
 
 int rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(

@@ -708,12 +708,6 @@ static void rocksdb_roundtrip_test_rocksdb_lru_cache_options(void) {
   CheckCondition(rocksdb_lru_cache_options_get_low_pri_pool_ratio(obj) == 1);
   rocksdb_lru_cache_options_set_low_pri_pool_ratio(obj, 0);
   CheckCondition(rocksdb_lru_cache_options_get_low_pri_pool_ratio(obj) == 0);
-  rocksdb_lru_cache_options_set_metadata_charge_policy(obj, 1);
-  CheckCondition(rocksdb_lru_cache_options_get_metadata_charge_policy(obj) ==
-                 1);
-  rocksdb_lru_cache_options_set_metadata_charge_policy(obj, 0);
-  CheckCondition(rocksdb_lru_cache_options_get_metadata_charge_policy(obj) ==
-                 0);
   rocksdb_lru_cache_options_set_num_shard_bits(obj, 1);
   CheckCondition(rocksdb_lru_cache_options_get_num_shard_bits(obj) == 1);
   rocksdb_lru_cache_options_set_num_shard_bits(obj, 0);

@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -558,7 +559,8 @@ static const char* CFilterFactoryName(void* arg) {
 static rocksdb_compactionfilter_t* CFilterCreate(
     void* arg, rocksdb_compactionfiltercontext_t* context) {
   (void)arg;
-  (void)context;
+  CheckCondition(rocksdb_compactionfiltercontext_reason(context) ==
+                 rocksdb_table_file_creation_reason_compaction);
   return rocksdb_compactionfilter_create(NULL, CFilterDestroy, CFilterFilter,
                                          CFilterName);
 }
@@ -5244,6 +5246,87 @@ int main(int argc, char** argv) {
     CheckCondition(200 == rocksdb_cache_get_capacity(co));
 
     rocksdb_cache_destroy(co);
+  }
+
+  StartPhase("cache_create_validation");
+  {
+    rocksdb_cache_t* co;
+
+    rocksdb_lru_cache_options_t* lru = rocksdb_lru_cache_options_create();
+    rocksdb_lru_cache_options_set_capacity(lru, 1 << 20);
+    // Each pool ratio must be in [0, 1] and the two must sum to at most 1.
+    rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, 0.6);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, 0.6);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, 0.4);
+    co = rocksdb_cache_create_lru_opts(lru);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1 << 20);
+    CheckCondition(rocksdb_cache_get_usage(co) == 0);
+    rocksdb_cache_destroy(co);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, -0.1);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, 0.0);
+    rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, NAN);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, 0.5);
+    rocksdb_lru_cache_options_set_num_shard_bits(lru, 20);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_num_shard_bits(lru, 19);
+    co = rocksdb_cache_create_lru_opts(lru);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+
+    // The policy setters ignore values that are not policy constants.
+    rocksdb_lru_cache_options_set_metadata_charge_policy(
+        lru, rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_lru_cache_options_set_metadata_charge_policy(lru, 7);
+    rocksdb_lru_cache_options_set_metadata_charge_policy(lru, -1);
+    CheckCondition(rocksdb_lru_cache_options_get_metadata_charge_policy(lru) ==
+                   rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_lru_cache_options_set_metadata_charge_policy(
+        lru, rocksdb_cache_metadata_charge_policy_full_charge);
+    CheckCondition(rocksdb_lru_cache_options_get_metadata_charge_policy(lru) ==
+                   rocksdb_cache_metadata_charge_policy_full_charge);
+    rocksdb_lru_cache_options_destroy(lru);
+
+    // estimated_entry_charge == 0 picks the automatically sized table, which
+    // needs a positive minimum charge per slot.
+    rocksdb_hyper_clock_cache_options_t* hcc =
+        rocksdb_hyper_clock_cache_options_create(1 << 20, 0);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 0);
+    // Charging metadata (the default) makes the slot charge positive alone.
+    CheckCondition(
+        rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
+        rocksdb_cache_metadata_charge_policy_full_charge);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    // Checked at creation, so it does not matter which field was set last.
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_dont_charge);
+    CheckCondition(
+        rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
+        rocksdb_cache_metadata_charge_policy_dont_charge);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 1);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1 << 20);
+    rocksdb_cache_destroy(co);
+    // The fixed-size table ignores min_avg_entry_charge.
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 0);
+    rocksdb_hyper_clock_cache_options_set_estimated_entry_charge(hcc, 4096);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 20);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(hcc, 2);
+    CheckCondition(
+        rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
+        rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_hyper_clock_cache_options_destroy(hcc);
   }
 
   StartPhase("jemalloc_nodump_allocator");

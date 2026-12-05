@@ -7,7 +7,8 @@
 
 Run with `python3 tools/c_api_gen/c_api_gen_test.py`. Tests that parse C++
 need clang++; set CLANG_CXX to enable them (they are skipped otherwise).
-`make check-c-api-gen` runs this file with CLANG_CXX set.
+`make check-c-api-gen` sets CLANG_CXX to the clang++ its staleness check uses,
+or to an empty value when it has none.
 """
 
 from __future__ import annotations
@@ -28,7 +29,17 @@ import auto_simple_bindings as asb  # noqa: E402
 import validate_generated_equivalence as veq  # noqa: E402
 import handle_bindings as hb  # noqa: E402
 
-CLANG = os.environ.get("CLANG_CXX") or shutil.which("clang++")
+
+def resolve_clang(value: str | None) -> str | None:
+    """The clang++ for the tests that parse C++, or None to skip them.
+
+    Takes CLANG_CXX and nothing else, so the result matches what make decided.
+    A value that does not name an executable skips those tests too.
+    """
+    return shutil.which(value) if value else None
+
+
+CLANG = resolve_clang(os.environ.get("CLANG_CXX"))
 
 
 def _family(**overrides):
@@ -43,6 +54,16 @@ def _family(**overrides):
     )
     fields.update(overrides)
     return asb.FamilyConfig(**fields)
+
+
+class ResolveClangTest(unittest.TestCase):
+    def test_missing_or_unusable_compiler_skips(self):
+        self.assertIsNone(resolve_clang(None))
+        self.assertIsNone(resolve_clang(""))
+        self.assertIsNone(resolve_clang("/nonexistent/clang++"))
+
+    def test_executable_is_used(self):
+        self.assertEqual(resolve_clang(sys.executable), shutil.which(sys.executable))
 
 
 class GenerateGroupsTest(unittest.TestCase):
@@ -212,6 +233,20 @@ class ExistingBindingsTest(unittest.TestCase):
         handles_path = self._saved[2]
         generated = veq.extract_function_decls(hb.HEADER_OUT.read_text())
         self.assertEqual(hb.function_names(handles_path), set(generated))
+
+    def test_names_in_comments_are_not_bindings(self):
+        for base in ("c_base.h", "c_base.cc"):
+            path = asb.TEMPLATE_ROOT / base
+            path.write_text(
+                path.read_text()
+                + "/* Values returned by rocksdb_block_comment(). */\n"
+                + "// See rocksdb_line_comment(opt).\n"
+            )
+        decls, defs = asb.collect_existing_bindings()
+        for names in (decls, defs):
+            self.assertIn("rocksdb_base_fn", names)
+            self.assertNotIn("rocksdb_block_comment", names)
+            self.assertNotIn("rocksdb_line_comment", names)
 
 
 class FieldSpecTest(unittest.TestCase):
@@ -521,6 +556,37 @@ class HandleRenderTest(unittest.TestCase):
         self.assertIn("rocksdb_ptr_t* cf", impl)
         self.assertIn("t->rep->DeleteRange(cf->rep,", impl)
 
+    def test_const_overload_is_the_one_the_call_resolves_to(self):
+        # The C result type must come from the overload the compiler picks,
+        # which depends on the constness of the C++ object the call uses.
+        val = hb.Handle("rocksdb_val_t", "Val", "generated", "v", None, None)
+        mutable = _fn("Get", [], "uint64_t", owner="Val")
+        const = _fn("Get", [], "uint32_t", is_const=True, owner="Val")
+        # By-value rep: a const handle parameter makes the object const.
+        with self.assertRaisesRegex(hb.GenError, "receiver_const"):
+            _render({}, mutable, const, handle=val)
+        decl, _ = _render({"receiver_const": True}, mutable, const, handle=val)
+        self.assertIn("uint32_t rocksdb_thing_x(const rocksdb_val_t* v)", decl)
+        decl, _ = _render({"receiver_const": False}, const, mutable, handle=val)
+        self.assertIn("uint64_t rocksdb_thing_x(rocksdb_val_t* v)", decl)
+        with self.assertRaisesRegex(hb.GenError, "not const"):
+            _render({"receiver_const": True}, mutable, handle=val)
+        # Pointer rep: the pointee is not const, whatever the handle parameter.
+        mutable.owner = const.owner = "Thing"
+        for entry in ({}, {"receiver_const": True}):
+            decl, _ = _render(entry, const, mutable)
+            self.assertIn("uint64_t rocksdb_thing_x(", decl)
+        decl, _ = _render({"receiver_const": True}, mutable)
+        self.assertIn("uint64_t rocksdb_thing_x(const rocksdb_thing_t* t)", decl)
+        # Pointer to const: only the const overload is callable.
+        cthing = hb.Handle(
+            "rocksdb_cthing_t", "const Thing*", "generated", "t", None, None
+        )
+        decl, _ = _render({}, mutable, const, handle=cthing)
+        self.assertIn("uint32_t rocksdb_thing_x(", decl)
+        with self.assertRaisesRegex(hb.GenError, "not const"):
+            _render({}, mutable, handle=cthing)
+
     def test_handle_parameter_kinds(self):
         cases = [
             ("const Val &", "const rocksdb_val_t* x", "x->rep"),
@@ -749,6 +815,38 @@ class CxxIndexTest(unittest.TestCase):
         struct Mode2 {
           enum Mode : char { kB };
         };
+        class Left {
+         public:
+          void Both(int a);
+          void Pick(int a);
+          void Pick(const char* s);
+        };
+        class Right {
+         public:
+          void Both(double d);
+          void Pick(double d);
+        };
+        class Joined : public Left, public Right {
+         public:
+          using Left::Pick;
+          void Pick(long n);
+        };
+        class Mid : public Left {};
+        class Deep : public Mid, public Right {};
+        class PrivateUsing : public Left {
+         private:
+          using Left::Pick;
+        };
+        class ConstPair {
+         public:
+          int* Get();
+          const int* Get() const;
+          void Size() const;
+        };
+        class RefQualified {
+         public:
+          void Take() &&;
+        };
         }  // namespace rocksdb
     """
 
@@ -777,8 +875,35 @@ class CxxIndexTest(unittest.TestCase):
     def test_using_reexports_base_overloads(self):
         self.assertEqual(self._params("Hider", "Reexported"), [["int", "int"], ["int"]])
 
+    def test_using_brings_back_only_the_named_base(self):
+        # C++ finds Pick in Joined, so Right::Pick(double) stays hidden.
+        self.assertEqual(
+            self._params("Joined", "Pick"), [["long"], ["int"], ["const char *"]]
+        )
+
+    def test_private_using_hides_without_bringing_back(self):
+        self.assertEqual(self._params("PrivateUsing", "Pick"), [])
+
+    def test_name_in_two_bases_is_ambiguous(self):
+        with self.assertRaisesRegex(hb.GenError, "ambiguous"):
+            self.index.methods("Joined", "Both")
+        # Found through Mid, which inherits it from Left.
+        with self.assertRaisesRegex(hb.GenError, "ambiguous"):
+            self.index.methods("Deep", "Both")
+
+    def test_const_and_non_const_overloads_stay_distinct(self):
+        fns = self.index.methods("ConstPair", "Get")
+        self.assertEqual(
+            sorted((f.is_const, f.result) for f in fns),
+            [(False, "int *"), (True, "const int *")],
+        )
+
+    def test_ref_qualified_method_is_rejected(self):
+        with self.assertRaisesRegex(hb.GenError, "ref-qualified"):
+            self.index.methods("RefQualified", "Take")
+
     def test_override_takes_base_parameter_names(self):
-        fn = hb._select("x", self.index.methods("Hider", "Put"), {}, "Put")
+        fn = hb._select("x", self.index.methods("Hider", "Put"), {}, "Put", False)
         self.assertEqual(fn.owner, "Hider")
         self.assertEqual([p.name for p in fn.params], ["key", "value"])
 

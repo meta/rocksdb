@@ -137,12 +137,26 @@ being skipped silently. Anything outside those families remains hand-written.
 
 A C function that forwards to one C++ member function is listed in
 `handles.json` under the handle it takes first. `handle_bindings.py` looks the
-method up with clang (following C++ name lookup, so a derived declaration hides
-base overloads unless re-exported with `using`) and maps each parameter and the
-result with the conventions documented at the top of that file. Generated
-calls pass every argument by reference or as a `Slice`; string results are
-returned borrowed (`result: borrow` / `slice`, no copy) unless the shipped
-signature hands the caller a `malloc()`ed buffer (`result: copy`).
+method up with clang and maps each parameter and the result with the
+conventions documented at the top of that file. The lookup models the subset
+of C++ name lookup the bindings need:
+
+- a declaration in a derived class, public or not, hides every base overload
+  of that name
+- a public `using Base::name;` brings back `Base`'s overloads and no other
+  base's
+- const and non-const overloads with the same parameters stay distinct, and
+  the generator picks the one the call resolves to: the const one when the
+  C++ object is const (a rep that points to a `const` type, or a by-value rep
+  with a const handle parameter), else the non-const one
+
+Generation fails rather than guessing when a name is found in more than one
+base class or an overload is ref-qualified (`&` / `&&`). Only public members
+are bound; templates are not.
+
+Generated calls pass every argument by reference or as a `Slice`; string
+results are returned borrowed (`result: borrow` / `slice`, no copy) unless the
+shipped signature hands the caller a `malloc()`ed buffer (`result: copy`).
 
 In practice:
 
@@ -352,7 +366,8 @@ Only `name` and `method` are required. The optional keys are:
 - `result`: `discard` to drop a result, `borrow` / `slice` / `copy` for a
   `Slice` or string result
 - `receiver_const`: override the `const` of the handle parameter, which
-  otherwise follows the C++ method
+  otherwise follows the C++ method; for a by-value rep it also picks between
+  const and non-const overloads with the same parameters, and is required then
 - `c_types`: pin a parameter's (or `return`'s) C type for ABI compatibility
 - `param_handles`: the handle to use for a parameter when several wrap its
   C++ type

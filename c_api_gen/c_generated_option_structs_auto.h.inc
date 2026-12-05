@@ -2665,10 +2665,6 @@ extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_lru_cache_options_get_strict_capacity_limit(
     rocksdb_lru_cache_options_t* opt);
 
-extern ROCKSDB_LIBRARY_API void
-rocksdb_lru_cache_options_set_metadata_charge_policy(
-    rocksdb_lru_cache_options_t* opt, int v);
-
 extern ROCKSDB_LIBRARY_API int
 rocksdb_lru_cache_options_get_metadata_charge_policy(
     rocksdb_lru_cache_options_t* opt);
@@ -2727,10 +2723,6 @@ rocksdb_hyper_clock_cache_options_set_strict_capacity_limit(
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_hyper_clock_cache_options_get_strict_capacity_limit(
     rocksdb_hyper_clock_cache_options_t* opts);
-
-extern ROCKSDB_LIBRARY_API void
-rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
-    rocksdb_hyper_clock_cache_options_t* opts, int v);
 
 extern ROCKSDB_LIBRARY_API int
 rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(
