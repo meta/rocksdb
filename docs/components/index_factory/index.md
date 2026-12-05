@@ -123,10 +123,11 @@ before reading any index or data block:
 
 After that, a custom block that is present but unusable is treated like a
 missing one: in `kStandardDefault` the reader logs an ERROR, drops the block,
-and serves the file from its standard index. The other modes that load the
-block (`kStandardRequired`, `kCustomDefault`, `kCustomOnly`) propagate the
-error, to which the table reader adds whether another mode can read the file:
-`kStandardDefault` when the file has a standard index, none for a stub file.
+and serves the file from its standard index. Otherwise the open fails with the
+factory's error, to which the table reader adds whether another mode can read
+the file: `kStandardDefault` when the file has a standard index. A stub file has
+none, so the reader says so, and for `NotSupported` adds that only a release
+whose factory reads the block can open the file.
 Only `Corruption` / `NotSupported` / `InvalidArgument` qualify for the
 fallback; an `IOError` or a block-cache limit is transient or environmental and
 propagates so the normal table-cache retry can re-attempt the open rather than

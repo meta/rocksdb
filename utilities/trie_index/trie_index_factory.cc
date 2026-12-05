@@ -274,12 +274,11 @@ TrieIndexIterator::TrieIndexIterator(const Trie* trie,
 
 void TrieIndexIterator::Prepare(const ScanOptions scan_opts[],
                                 size_t num_opts) {
-  // num_opts == 0 (scan_opts may be null) discards the earlier ranges.
-  if (num_opts == 0) {
-    scan_opts_.clear();
-  } else {
-    scan_opts_.assign(scan_opts, scan_opts + num_opts);
-  }
+  // num_opts == 0 (scan_opts may be null) discards the earlier ranges. The
+  // caller keeps scan_opts alive until then, so a MultiScan does not copy its
+  // ranges for every SST.
+  scan_opts_ = num_opts == 0 ? nullptr : scan_opts;
+  num_scan_opts_ = num_opts;
   current_scan_idx_ = 0;
 }
 
@@ -331,7 +330,7 @@ Status TrieIndexIterator::SeekToFirstAndGetResult(IterateResult* result) {
 Status TrieIndexIterator::SeekToLastAndGetResult(IterateResult* result) {
   // The last block can be in any range, so a NextAndGetResult() after Prev()
   // moves back from past the last one.
-  current_scan_idx_ = scan_opts_.size();
+  current_scan_idx_ = num_scan_opts_;
   return SetResult(iter_.SeekToLast(), IterBoundCheck::kInbound, result);
 }
 
@@ -359,7 +358,7 @@ void TrieIndexIterator::RewindScan(const Slice& key) {
 
 void TrieIndexIterator::SelectScan(const Slice& key) {
   RewindScan(key);
-  while (current_scan_idx_ < scan_opts_.size() &&
+  while (current_scan_idx_ < num_scan_opts_ &&
          !BelowLimit(key, current_scan_idx_)) {
     current_scan_idx_++;
   }
@@ -372,7 +371,7 @@ IterBoundCheck TrieIndexIterator::CheckBounds(
     return IterBoundCheck::kInbound;
   }
 
-  if (current_scan_idx_ >= scan_opts_.size()) {
+  if (current_scan_idx_ >= num_scan_opts_) {
     return IterBoundCheck::kOutOfBound;
   }
 

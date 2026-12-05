@@ -10886,6 +10886,26 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
     };
   };
 
+  // Keeps TestIndexFactory's name so its meta block is still found, then fails
+  // NewReader() with the status make_status() returns, the way a factory fails
+  // on a block it cannot use.
+  class FailingReaderFactory : public TestIndexFactory {
+   public:
+    using TestIndexFactory::NewReader;
+
+    explicit FailingReaderFactory(Status (*make_status)())
+        : make_status_(make_status) {}
+
+    Status NewReader(
+        const IndexFactoryOptions& /*option*/, Slice& /*index_block*/,
+        std::unique_ptr<IndexFactoryReader>& /*reader*/) const override {
+      return make_status_();
+    }
+
+   private:
+    Status (*make_status_)();
+  };
+
   // Minimal IndexFactory whose builder opts into the parallel-compression
   // protocol (SupportsParallelAddEntry == true). Used to verify that the
   // table builder's parallel pipeline correctly invokes PrepareAddEntry +
@@ -12549,19 +12569,6 @@ TEST_P(UserDefinedIndexTest, FactoryOnlyDefaultBuildsSecondaryUdi) {
 // treats the custom index as optional, so it falls back and counts the failure.
 // The modes that promise or route through the custom index still fail loudly.
 TEST_P(UserDefinedIndexTest, UnreadableSecondaryUdiFallsBackToStandardIndex) {
-  // Keeps TestIndexFactory's name so the meta block is still found on reopen,
-  // then fails to build a reader the way a corrupt block would.
-  class FailingReaderFactory : public TestIndexFactory {
-   public:
-    using TestIndexFactory::NewReader;
-
-    Status NewReader(
-        const IndexFactoryOptions& /*option*/, Slice& /*index_block*/,
-        std::unique_ptr<IndexFactoryReader>& /*reader*/) const override {
-      return Status::Corruption("simulated unreadable UDI block");
-    }
-  };
-
   std::string dbname = test::PerThreadDBPath("udi_unreadable_secondary_test");
   std::string ingest_file = dbname + "test.sst";
 
@@ -12589,7 +12596,9 @@ TEST_P(UserDefinedIndexTest, UnreadableSecondaryUdiFallsBackToStandardIndex) {
     BlockBasedTableOptions read_table_options;
     read_table_options.index_mode = mode;
     read_table_options.user_defined_index_factory =
-        std::make_shared<FailingReaderFactory>();
+        std::make_shared<FailingReaderFactory>([] {
+          return Status::Corruption("simulated unreadable UDI block");
+        });
     options_.table_factory.reset(NewBlockBasedTableFactory(read_table_options));
     options_.statistics = CreateDBStatistics();
     reader.reset(new SstFileReader(options_));
@@ -12613,6 +12622,93 @@ TEST_P(UserDefinedIndexTest, UnreadableSecondaryUdiFallsBackToStandardIndex) {
   ASSERT_NOK(
       open_with_mode(BlockBasedTableOptions::IndexMode::kStandardRequired));
   ASSERT_NOK(open_with_mode(BlockBasedTableOptions::IndexMode::kCustomDefault));
+}
+
+// When the factory cannot use the custom index block and the SST has no
+// fallback in this index_mode, the open fails with the factory's status plus a
+// sentence on whether another index_mode can read the SST. Only NotSupported,
+// a block format the factory does not read, points at another release.
+TEST_P(UserDefinedIndexTest, UnreadableUdiErrorSaysWhetherAnotherModeCanRead) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  const std::string dbname = test::PerThreadDBPath("udi_unreadable_error_test");
+  const std::string full_sst = dbname + "full.sst";
+  const std::string stub_sst = dbname + "stub.sst";
+  auto write_sst = [&](IndexMode mode, const std::string& path) {
+    BlockBasedTableOptions table_options;
+    table_options.user_defined_index_factory =
+        std::make_shared<TestIndexFactory>();
+    table_options.index_mode = mode;
+    table_options.flush_block_policy_factory =
+        std::make_shared<CustomFlushBlockPolicyFactory>();
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    SstFileWriter writer(EnvOptions(), options_);
+    ASSERT_OK(writer.Open(path));
+    for (const auto& kv : generateKVs(/*key_count=*/30)) {
+      ASSERT_OK(writer.Put(kv.first, kv.second));
+    }
+    ASSERT_OK(writer.Finish());
+  };
+  write_sst(IndexMode::kStandardDefault, full_sst);
+  write_sst(IndexMode::kCustomOnly, stub_sst);
+
+  auto open = [&](IndexMode mode, Status (*make_status)(),
+                  const std::string& path) {
+    BlockBasedTableOptions table_options;
+    table_options.index_mode = mode;
+    table_options.user_defined_index_factory =
+        std::make_shared<FailingReaderFactory>(make_status);
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    SstFileReader reader(options_);
+    return reader.Open(path);
+  };
+
+  const std::string has_standard =
+      "index_mode=kStandardDefault reads this SST through its standard index, "
+      "and a compaction in that mode rewrites the custom index block";
+  const std::string stub = "this SST has no standard index to fall back to";
+  const std::string stub_format =
+      stub + ", so only a release whose factory reads this block can open it";
+  struct Case {
+    Status (*make_status)();
+    // Whether kStandardDefault reads full_sst through its standard index.
+    bool falls_back;
+    std::string full_error;
+    std::string stub_error;
+  };
+  // The statuses without a message have no state to append to.
+  const Case cases[] = {
+      {[] { return Status::NotSupported(); }, true,
+       "Not implemented: " + has_standard, "Not implemented: " + stub_format},
+      {[] { return Status::NotSupported("format 9"); }, true,
+       "Not implemented: format 9; " + has_standard,
+       "Not implemented: format 9; " + stub_format},
+      {[] { return Status::Corruption(); }, true, "Corruption: " + has_standard,
+       "Corruption: " + stub},
+      {[] { return Status::Corruption("bad block"); }, true,
+       "Corruption: bad block; " + has_standard,
+       "Corruption: bad block; " + stub},
+      {[] { return Status::InvalidArgument(); }, true,
+       "Invalid argument: " + has_standard, "Invalid argument: " + stub},
+      // Not a property of the block, so it propagates as it is.
+      {[] { return Status::IOError(); }, false, "IO error: ", "IO error: "},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.stub_error);
+    for (IndexMode mode :
+         {IndexMode::kStandardDefault, IndexMode::kStandardRequired,
+          IndexMode::kCustomDefault, IndexMode::kCustomOnly}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      Status s = open(mode, c.make_status, full_sst);
+      if (mode == IndexMode::kStandardDefault && c.falls_back) {
+        ASSERT_OK(s);
+      } else {
+        ASSERT_EQ(s.ToString(), c.full_error);
+      }
+      // A stub SST cannot fall back in any mode that loads the custom index.
+      s = open(mode, c.make_status, stub_sst);
+      ASSERT_EQ(s.ToString(), c.stub_error);
+    }
+  }
 }
 
 TEST_P(UserDefinedIndexTest, LegacyReadOptionFactoryPrecedence) {

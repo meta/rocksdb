@@ -946,20 +946,32 @@ TEST_F(TrieIndexFactoryTest, EmptyTrieIterator) {
 }
 
 TEST_F(TrieIndexFactoryTest, PrepareWithZeroScans) {
-  // Prepare with 0 scan ranges, then seek -- should behave as no bounds.
+  // Prepare with 0 scan ranges, then seek -- should behave as no bounds, also
+  // when it discards the ranges of an earlier Prepare().
   auto ctx = BuildTrieAndGetIterator({
       {"az", "c", 0, 500, 0, 0},
       {"cz", "e", 1000, 500, 0, 0},
       {"ez", "", 2000, 500, 0, 0},
   });
 
-  // Prepare with 0 scans.
-  ctx.iter->Prepare(nullptr, 0);
+  ScanOptions scan(Slice("a"), Slice("b"));
+  for (bool earlier_ranges : {false, true}) {
+    SCOPED_TRACE(earlier_ranges);
+    if (earlier_ranges) {
+      ctx.iter->Prepare(&scan, 1);
+    }
+    ctx.iter->Prepare(nullptr, 0);
 
-  IterateResult result;
-  ASSERT_OK(ctx.iter->SeekAndGetResult(Slice("a"), &result,
-                                       SeekCtx(kMaxSequenceNumber)));
-  ASSERT_EQ(result.bound_check_result, IterBoundCheck::kInbound);
+    IterateResult result;
+    ASSERT_OK(ctx.iter->SeekAndGetResult(Slice("a"), &result,
+                                         SeekCtx(kMaxSequenceNumber)));
+    ASSERT_EQ(result.bound_check_result, IterBoundCheck::kInbound);
+    // At or past the limit "b" of the discarded range.
+    ASSERT_OK(ctx.iter->SeekAndGetResult(Slice("c"), &result,
+                                         SeekCtx(kMaxSequenceNumber)));
+    ASSERT_EQ(result.bound_check_result, IterBoundCheck::kInbound);
+    ASSERT_EQ(ctx.iter->value().offset, 1000u);
+  }
 }
 
 TEST_F(TrieIndexFactoryTest, RePrepareResetsScanState) {
@@ -3678,38 +3690,32 @@ TEST_F(TrieIndexFactoryTest, ScanBoundsAfterAnyPositioning) {
   ASSERT_EQ(result.bound_check_result, kOut);
 }
 
-// Prepare() copies the ScanOptions descriptors, so callers only need to keep
-// the underlying key bytes alive, not the ScanOptions array itself.
-TEST_F(TrieIndexFactoryTest, PrepareCopiesScanOptions) {
+// Prepare() reads the ranges from the caller's array, which the caller keeps
+// alive until it discards them, instead of copying them for every SST of every
+// MultiScan. So a limit changed in the array after Prepare() takes effect.
+TEST_F(TrieIndexFactoryTest, PrepareDoesNotCopyScanOptions) {
   auto ctx = BuildTrieAndGetIterator({
       {"b", "c", 0, 500, 0, 0},
       {"e", "f", 1000, 500, 0, 0},
       {"h", "", 2000, 500, 0, 0},
   });
-  const std::string start = "a";
-  const std::string limit = "d";
-  const std::string other_start = "x";
-  const std::string other_limit = "z";
-  {
-    std::vector<ScanOptions> scans = {ScanOptions(Slice(start), Slice(limit))};
-    ctx.iter->Prepare(scans.data(), scans.size());
-    // Overwrite before freeing so the test fails deterministically even
-    // without ASAN if Prepare() retained a raw pointer.
-    scans[0] = ScanOptions(Slice(other_start), Slice(other_limit));
-  }
+  std::vector<ScanOptions> scans = {ScanOptions(Slice("a"), Slice("d"))};
+  ctx.iter->Prepare(scans.data(), scans.size());
+  scans[0] = ScanOptions(Slice("a"), Slice("f"));
 
   IterateResult result;
   ASSERT_OK(ctx.iter->SeekAndGetResult(Slice("a"), &result,
                                        SeekCtx(kMaxSequenceNumber)));
   ASSERT_EQ(result.bound_check_result, IterBoundCheck::kInbound);
   ASSERT_EQ(ctx.iter->value().offset, 0u);
-
   ASSERT_OK(ctx.iter->NextAndGetResult(&result));
   ASSERT_EQ(result.bound_check_result, IterBoundCheck::kInbound);
   ASSERT_EQ(ctx.iter->value().offset, 1000u);
-
+  // The block after separator "e" may hold keys below "f", but none below
+  // "d".
   ASSERT_OK(ctx.iter->NextAndGetResult(&result));
-  ASSERT_EQ(result.bound_check_result, IterBoundCheck::kOutOfBound);
+  ASSERT_EQ(result.bound_check_result, IterBoundCheck::kInbound);
+  ASSERT_EQ(ctx.iter->value().offset, 2000u);
 
   // Next() on an already-exhausted iterator with active scan bounds stays
   // invalid (kUnknown) without reading stale key state.

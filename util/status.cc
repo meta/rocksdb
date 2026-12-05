@@ -75,8 +75,13 @@ Status::Status(Code _code, SubCode _subcode, const Slice& msg,
 Status Status::CopyAppendMessage(const Status& s, const Slice& delim,
                                  const Slice& msg) {
   // (No attempt at efficiency)
+  const char* const state = s.getState();
+  if (state == nullptr) {
+    // Made without a message, such as Status::NotSupported().
+    return Status(s.code(), s.subcode(), s.severity(), msg);
+  }
   return Status(s.code(), s.subcode(), s.severity(),
-                std::string(s.getState()) + delim.ToString() + msg.ToString());
+                std::string(state) + delim.ToString() + msg.ToString());
 }
 
 std::string Status::ToString() const {

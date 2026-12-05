@@ -5036,15 +5036,57 @@ TEST_F(TrieIndexDBTest, OtherTrieVersionFallsBackOrFails) {
     const Status s = OpenDBImpl(/*block_size=*/128, mode);
     ASSERT_EQ(s.code(), Status::Code::kNotSupported);
     // No index_mode reads this SST, so the error must not send the user to
-    // one. It says why there is no fallback instead.
+    // one. It says why there is no fallback instead, and NotSupported, a
+    // block format this release does not read, also points at another
+    // release.
     ASSERT_EQ(s.ToString().find("kStandardDefault"), std::string::npos)
         << s.ToString();
     ASSERT_NE(s.ToString().find("no standard index"), std::string::npos)
+        << s.ToString();
+    ASSERT_NE(s.ToString().find("only a release whose factory reads this "
+                                "block can open it"),
+              std::string::npos)
         << s.ToString();
   }
   // kStandardOnly does not load the trie, so it rejects the stub.
   ASSERT_EQ(OpenDBImpl(/*block_size=*/128, IndexMode::kStandardOnly).code(),
             Status::Code::kInvalidArgument);
+}
+
+// A factory error without a message, such as Status::NotSupported(), fails the
+// open in a mode that needs the custom index. The table reader adds its advice
+// to the error even though there is no message to append to.
+TEST_F(TrieIndexDBTest, ReaderErrorWithoutMessageFailsOpen) {
+  class NoMessageReaderFactory : public TrieIndexFactory {
+   public:
+    using TrieIndexFactory::NewReader;
+    Status NewReader(
+        const IndexFactoryOptions& /*options*/, Slice& /*index_block*/,
+        std::unique_ptr<IndexFactoryReader>& /*reader*/) const override {
+      return Status::NotSupported();
+    }
+  };
+
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  ASSERT_OK(OpenDBImpl(/*block_size=*/128, IndexMode::kStandardDefault));
+  WriteSequentialKeys(0, 30);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->Close());
+  db_.reset();
+
+  trie_factory_ = std::make_shared<NoMessageReaderFactory>();
+  ASSERT_OK(OpenDBImpl(/*block_size=*/128, IndexMode::kStandardDefault));
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), "key_0015", &value));
+  ASSERT_EQ(value, "val_0015");
+  ASSERT_OK(db_->Close());
+  db_.reset();
+
+  ASSERT_EQ(
+      OpenDBImpl(/*block_size=*/128, IndexMode::kStandardRequired).ToString(),
+      "Not implemented: index_mode=kStandardDefault reads this SST "
+      "through its standard index, and a compaction in that mode "
+      "rewrites the custom index block");
 }
 
 TEST_P(TrieIndexDBTest, RollbackFromPrimaryWithoutCompactSucceeds) {

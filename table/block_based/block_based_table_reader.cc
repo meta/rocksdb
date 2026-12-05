@@ -2006,14 +2006,21 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         if (unusable_block) {
           // Whether another index_mode can read this SST is decided here, not
           // by the factory, so the way out is added to its error here too.
-          s = Status::CopyAppendMessage(
-              s, "; ",
-              requires_custom_reader
-                  ? "this SST has no standard index to fall back to, so only "
-                    "a release whose factory reads this block can open it"
-                  : "index_mode=kStandardDefault reads this SST through its "
-                    "standard index, and a compaction in that mode rewrites "
-                    "the custom index block");
+          // Only NotSupported says the factory does not read this block's
+          // format; a Corruption can be damage that no release reads past.
+          const char* way_out =
+              "this SST has no standard index to fall back to";
+          if (!requires_custom_reader) {
+            way_out =
+                "index_mode=kStandardDefault reads this SST through its "
+                "standard index, and a compaction in that mode rewrites the "
+                "custom index block";
+          } else if (s.IsNotSupported()) {
+            way_out =
+                "this SST has no standard index to fall back to, so only a "
+                "release whose factory reads this block can open it";
+          }
+          s = Status::CopyAppendMessage(s, "; ", way_out);
         }
         ROCKS_LOG_ERROR(rep_->ioptions.logger,
                         "Failed to load the UDI block %s in file %s; the "
