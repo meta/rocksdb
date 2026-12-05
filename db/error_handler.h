@@ -189,6 +189,12 @@ class ErrorHandler {
                              bool replace_existing_context);
   Status OverrideNoSpaceError(const Status& bg_error, bool* auto_recovery);
   void RecoverFromNoSpace();
+
+  // REQUIRES: db_mutex_ held. May release and re-acquire it. Called before a
+  // soft error is cleared without DBImpl::ResumeImpl(). Writes a new MANIFEST
+  // and purges obsolete files when the quarantine is not empty or
+  // VersionSet::io_status() is not OK. See the comment at the definition.
+  Status WriteNewManifestBeforeDirectClear();
   void StartRecoverFromRetryableBGIOError(const IOStatus& io_error);
   void RecoverFromRetryableBGIOError();
   // If recovery is in progress, record the first new error for the current

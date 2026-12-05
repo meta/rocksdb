@@ -548,6 +548,8 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
       // whether there are flush jobs with non-empty data to flush, triggering
       // appends to MANIFEST.
       VersionEdit edit;
+      // Commit alone, so the status is only the status of this write.
+      edit.MarkNoGroupCommit();
       auto cfh =
           static_cast_with_check<ColumnFamilyHandleImpl>(default_cf_handle_);
       assert(cfh);
@@ -555,11 +557,9 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
       s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                  &mutex_, directories_.GetDbDir());
       if (!s.ok()) {
-        io_s = versions_->io_status();
-        if (!io_s.ok()) {
-          error_handler_.SetBGError(io_s,
-                                    BackgroundErrorReason::kManifestWrite);
-        }
+        // versions_->io_status() keeps the first MANIFEST write error, which
+        // can be older than this write. Report the error of this write.
+        error_handler_.SetBGError(s, BackgroundErrorReason::kManifestWrite);
       }
     }
   }
@@ -1160,6 +1160,7 @@ Status DBImpl::CloseHelper() {
   bg_cv_.SignalAll();
   error_handler_.CancelErrorRecoveryForShutDown();
   while (!error_handler_.ReadyForShutdown()) {
+    TEST_SYNC_POINT("DBImpl::CloseHelper:WaitForRecovery");
     bg_cv_.Wait();
   }
   mutex_.Unlock();
@@ -2093,11 +2094,6 @@ Status DBImpl::SetOptions(
           cfd, read_options, write_options, &dummy_edit, &mutex_,
           directories_.GetDbDir(), false /*new_descriptor_log=*/,
           nullptr /*new_opts*/, {} /*manifest_wcb*/, pre_cb);
-      if (!versions_->io_status().ok()) {
-        assert(!s.ok());
-        error_handler_.SetBGError(versions_->io_status(),
-                                  BackgroundErrorReason::kManifestWrite);
-      }
       if (!s.ok()) {
         if (!new_options_copy.empty()) {
           // The options that this call already changed are not in the OPTIONS
