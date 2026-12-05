@@ -8099,16 +8099,15 @@ Status DBImpl::DeleteObsoleteOptionsFiles(bool schedule_only) {
     }
   }
 
-  // Keep the latest two snapshots for legacy fallback. The snapshot named by
-  // the committed MANIFEST number is retained separately below and can
-  // increase the total number of retained OPTIONS files beyond two.
+  // Keep the two highest-numbered OPTIONS files for legacy fallback. The
+  // current OPTIONS file (VersionSet::options_file_number()) is retained
+  // separately below, in both modes, and can increase the total number of
+  // retained OPTIONS files beyond two. PurgeObsoleteFiles() uses the same rule.
   const size_t kNumOptionsFilesKept = 2;
   uint64_t protected_file_number = 0;
   {
     InstrumentedMutexLock l(&mutex_);
-    if (versions_->has_committed_options_file_number()) {
-      protected_file_number = versions_->options_file_number();
-    }
+    protected_file_number = versions_->options_file_number();
   }
   if (options_filenames.size() > kNumOptionsFilesKept) {
     if (schedule_only) {
