@@ -171,9 +171,17 @@ class Compaction {
     return inputs_[compaction_input_level][i];
   }
 
+  // Returns the atomic compaction unit boundary of each file in
+  // input_levels(compaction_input_level), in the same order. The list is empty
+  // for L0, which has no atomic compaction units. The LevelIterator that reads
+  // a non-L0 input level indexes this list with a position in input_levels(),
+  // so the two lists must stay in step when files are filtered out.
   const std::vector<AtomicCompactionUnitBoundary>* boundaries(
       size_t compaction_input_level) const {
     assert(compaction_input_level < inputs_.size());
+    if (!kept_input_boundaries_.empty()) {
+      return &kept_input_boundaries_[compaction_input_level];
+    }
     return &inputs_[compaction_input_level].atomic_compaction_unit_boundaries;
   }
 
@@ -627,6 +635,14 @@ class Compaction {
 
   // All files from inputs_ that are filtered.
   std::vector<std::vector<FileMetaData*>> filtered_input_levels_;
+
+  // The atomic compaction unit boundaries of the kept files of each input
+  // level, in the order of input_levels_. Each kept file keeps the boundary of
+  // its unit in inputs_. FilterInputsForCompactionIterator() fills one list per
+  // input level when it checks files against a standalone range deletion. The
+  // vector is empty when that check does not run, and boundaries() then returns
+  // the lists in inputs_.
+  std::vector<std::vector<AtomicCompactionUnitBoundary>> kept_input_boundaries_;
 
   const double score_;  // score that was used to pick this compaction.
 
