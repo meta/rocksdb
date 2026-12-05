@@ -286,15 +286,11 @@ void CompactionIterator::BuildMultiFileUnitRanges() {
     const LevelFilesBrief& files = *c->input_levels(which);
     const std::vector<AtomicCompactionUnitBoundary>& boundaries =
         *c->boundaries(which);
-    // boundaries() can have more entries than input_levels() when some input
-    // files are filtered out (FilterInputsForCompactionIterator()). Then
-    // position i of the two lists can name two different files, both here and
-    // in the LevelIterator. This mismatch does not matter here. Only universal
-    // compaction filters input files, and universal compaction swaps a
-    // preferred seqno only in a bottommost compaction, which does not use this
-    // list. The std::min() only keeps the reads inside both lists.
-    const size_t num_files = std::min(files.num_files, boundaries.size());
-    for (size_t i = 0; i < num_files; ++i) {
+    // Both lists name the same files by position, also when
+    // FilterInputsForCompactionIterator() left out some input files, because
+    // boundaries() then holds only the boundaries of the kept files.
+    assert(boundaries.size() == files.num_files);
+    for (size_t i = 0; i < files.num_files; ++i) {
       const AtomicCompactionUnitBoundary& unit = boundaries[i];
       if (unit.smallest->Encode() == files.files[i].smallest_key &&
           unit.largest->Encode() == files.files[i].largest_key) {
