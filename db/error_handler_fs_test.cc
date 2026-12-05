@@ -6139,7 +6139,8 @@ TEST_F(DBErrorHandlingFSTest,
 // recovery attempt. The next attempt writes a new MANIFEST, which clears the
 // quarantine. After a compaction, recovery resumes while CompactFiles() has
 // released the DB mutex after installing the result, so the error must already
-// be reported then. A trivial move releases the mutex only after returning.
+// be reported then. A trivial move also reports its error before it releases
+// the mutex.
 TEST_F(DBErrorHandlingFSTest,
        CompactFilesManifestWriteErrorDuringAutoRecovery) {
   // Set only in the thread that runs automatic recovery.

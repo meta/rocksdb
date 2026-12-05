@@ -1,0 +1,1 @@
+Fixed `DB::CompactFiles()` trivial moves (`CompactionOptions::allow_trivial_move`) never releasing the `SstFileManager` space reserved for their input files. The leaked reservation could make later compactions fail with `max_allowed_space` set, and after an out-of-space error could keep automatic recovery from finishing.

@@ -3,12 +3,15 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "file/sst_file_manager_impl.h"
 #include "port/port.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -746,6 +749,260 @@ TEST_F(CompactFilesTest, TrivialMoveBlockedByOverlap) {
     ASSERT_OK(db->Get(ReadOptions(), key, &value));
     ASSERT_EQ(value, "updated_value_" + key);
   }
+}
+
+// Returns the names of the SST files in `level`, for passing to CompactFiles()
+static std::vector<std::string> LevelFileNames(DB* db, int level) {
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  std::vector<std::string> names;
+  names.reserve(meta.levels[level].files.size());
+  for (const SstFileMetaData& file : meta.levels[level].files) {
+    names.push_back(file.db_path + "/" + file.name);
+  }
+  return names;
+}
+
+static std::vector<std::pair<int, uint64_t>> LevelsAndNumbers(
+    const std::vector<CompactionFileInfo>& infos) {
+  std::vector<std::pair<int, uint64_t>> result;
+  result.reserve(infos.size());
+  for (const CompactionFileInfo& info : infos) {
+    result.emplace_back(info.level, info.file_number);
+  }
+  return result;
+}
+
+TEST_F(CompactFilesTest, CompactionJobInfoOnFailure) {
+  struct FailureCase {
+    const char* sync_point;
+    Status injected;
+  };
+  const FailureCase cases[] = {
+      {"CompactionJob::Run():AfterVerifyOutputFiles",
+       Status::Corruption("injected")},
+      {"CompactionJob::Run():AfterVerifyOutputFiles",
+       Status::Incomplete(Status::SubCode::kCompactionAborted)},
+      {"CompactionJob::InstallCompactionResults:BeforeLogAndApply",
+       Status::IOError("injected")},
+  };
+  for (const FailureCase& failure : cases) {
+    SCOPED_TRACE(std::string(failure.sync_point) + " " +
+                 failure.injected.ToString());
+    Options options;
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    // A fresh DB for each case, because the error can stop the DB
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DestroyDB(db_name_, options));
+    ASSERT_OK(DB::Open(options, db_name_, &db));
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), "key", "v" + std::to_string(i)));
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    const std::vector<std::string> input_files = LevelFileNames(db.get(), 0);
+    ASSERT_EQ(input_files.size(), 2U);
+
+    SyncPoint::GetInstance()->SetCallBack(failure.sync_point, [&](void* arg) {
+      *static_cast<Status*>(arg) = failure.injected;
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    CompactionJobInfo info;
+    const Status s = db->CompactFiles(
+        CompactionOptions(), input_files, /*output_level=*/1,
+        /*output_path_id=*/-1, /*output_file_names=*/nullptr, &info);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_EQ(s.code(), failure.injected.code());
+    ASSERT_EQ(info.status.code(), failure.injected.code());
+    ASSERT_EQ(info.aborted, failure.injected.IsCompactionAborted());
+    ASSERT_EQ(info.input_file_infos.size(), 2U);
+  }
+}
+
+TEST_F(CompactFilesTest, CompactionJobInfoOnTrivialMove) {
+  Options options;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.compression = kNoCompression;
+  options.level_compaction_dynamic_level_bytes = false;
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DestroyDB(db_name_, options));
+  ASSERT_OK(DB::Open(options, db_name_, &db));
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(meta.levels[0].files.size(), 1U);
+  const uint64_t file_number = meta.levels[0].files[0].file_number;
+
+  bool trivial_move = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CompactFilesImpl:TrivialMove",
+      [&](void* /*arg*/) { trivial_move = true; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  CompactionOptions compact_options;
+  compact_options.allow_trivial_move = true;
+  CompactionJobInfo info;
+  // Values that CompactFiles() must overwrite
+  info.cf_name = "unset";
+  info.base_input_level = -1;
+  info.output_level = -1;
+  ASSERT_OK(db->CompactFiles(compact_options, LevelFileNames(db.get(), 0),
+                             /*output_level=*/1, /*output_path_id=*/-1,
+                             /*output_file_names=*/nullptr, &info));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(trivial_move);
+
+  // Like OnCompactionCompleted() for a background trivial move, the moved
+  // file is listed as both input and output
+  ASSERT_OK(info.status);
+  ASSERT_FALSE(info.aborted);
+  ASSERT_EQ(info.cf_name, kDefaultColumnFamilyName);
+  ASSERT_EQ(info.base_input_level, 0);
+  ASSERT_EQ(info.output_level, 1);
+  ASSERT_EQ(info.compaction_reason, CompactionReason::kManualCompaction);
+  ASSERT_EQ(LevelsAndNumbers(info.input_file_infos),
+            (std::vector<std::pair<int, uint64_t>>{{0, file_number}}));
+  ASSERT_EQ(LevelsAndNumbers(info.output_file_infos),
+            (std::vector<std::pair<int, uint64_t>>{{1, file_number}}));
+  ASSERT_EQ(info.input_files.size(), 1U);
+  ASSERT_EQ(info.output_files, info.input_files);
+  ASSERT_EQ(info.stats.num_input_files, 1U);
+  ASSERT_EQ(info.stats.num_input_files_trivially_moved, 1U);
+}
+
+// Like a background compaction, a trivial move by CompactFiles() releases the
+// space that the SstFileManager reserved for its input files, whether or not
+// its MANIFEST write succeeds
+TEST_F(CompactFilesTest, TrivialMoveReleasesSstFileManagerReservation) {
+  for (const bool fail_manifest_write : {false, true}) {
+    SCOPED_TRACE("fail_manifest_write=" + std::to_string(fail_manifest_write));
+    Options options;
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.level_compaction_dynamic_level_bytes = false;
+    // A fresh DB for each case, because the error can stop the DB
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DestroyDB(db_name_, options));
+    ASSERT_OK(DB::Open(options, db_name_, &db));
+    // The SstFileManager that DB::Open() creates when none is given
+    auto* sfm = static_cast_with_check<SstFileManagerImpl>(
+        db->GetDBOptions().sst_file_manager.get());
+    ASSERT_NE(sfm, nullptr);
+    ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ColumnFamilyMetaData meta;
+    db->GetColumnFamilyMetaData(&meta);
+    ASSERT_EQ(meta.levels[0].files.size(), 1U);
+    const uint64_t file_size = meta.levels[0].files[0].size;
+
+    uint64_t reserved_during_move = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::CompactFilesImpl:TrivialMove", [&](void* /*arg*/) {
+          reserved_during_move = sfm->GetCompactionsReservedSize();
+        });
+    if (fail_manifest_write) {
+      SyncPoint::GetInstance()->SetCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest",
+          [&](void* arg) {
+            *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+          });
+    }
+    SyncPoint::GetInstance()->EnableProcessing();
+    CompactionOptions compact_options;
+    compact_options.allow_trivial_move = true;
+    const Status s =
+        db->CompactFiles(compact_options, LevelFileNames(db.get(), 0),
+                         /*output_level=*/1);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_EQ(s.code(),
+              fail_manifest_write ? Status::Code::kIOError : Status::Code::kOk);
+    ASSERT_EQ(reserved_during_move, file_size);
+    EXPECT_EQ(sfm->GetCompactionsReservedSize(), 0U);
+  }
+}
+
+// When CompactFiles() fails, automatic compaction can pick its input files
+// again, as after a failed background compaction. The leveled compaction
+// picker skips files that are being compacted, and remembers in the Version
+// where it stopped (VersionStorageInfo::NextCompactionIndex()). Releasing the
+// files of a failed compaction resets that position, which matters while the
+// compaction's input Version is still the current one.
+TEST_F(CompactFilesTest, FailureLetsAutoCompactionPickInputs) {
+  Options options;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.compression = kNoCompression;
+  options.level_compaction_dynamic_level_bytes = false;
+  options.num_levels = 3;
+  // Any L1 file exceeds the L1 target size
+  options.max_bytes_for_level_base = 1024;
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DestroyDB(db_name_, options));
+  ASSERT_OK(DB::Open(options, db_name_, &db));
+
+  // L1: [a, b] and [e, f]; L2: [a, f]
+  const std::string value(2000, 'v');
+  auto put_and_compact = [&](const std::vector<std::string>& keys,
+                             int output_level) {
+    for (const std::string& key : keys) {
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(db->CompactFiles(CompactionOptions(), LevelFileNames(db.get(), 0),
+                               output_level));
+  };
+  put_and_compact({"a", "f"}, 2);
+  put_and_compact({"a", "b"}, 1);
+  put_and_compact({"e", "f"}, 1);
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(meta.levels[1].files.size(), 2U);
+  ASSERT_EQ(meta.levels[2].files.size(), 1U);
+  std::string file_ab;
+  for (const SstFileMetaData& file : meta.levels[1].files) {
+    if (file.smallestkey == "a") {
+      file_ab = file.db_path + "/" + file.name;
+    }
+  }
+  ASSERT_FALSE(file_ab.empty());
+
+  // CompactFiles() of [a, b] (and [a, f] from L2) fails after an automatic
+  // compaction, scheduled before it started, has tried L1 on the same Version
+  // and picked nothing: [a, b] is being compacted, and [e, f] would need
+  // [a, f]
+  std::atomic<bool> injected{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::Run():AfterVerifyOutputFiles", [&](void* arg) {
+        if (!injected.exchange(true)) {
+          *static_cast<Status*>(arg) =
+              Status::Incomplete(Status::SubCode::kCompactionAborted);
+        }
+      });
+  SyncPoint::GetInstance()->LoadDependency({
+      {"CompactFilesImpl:0", "BackgroundCallCompaction:0"},
+      {"DBImpl::BackgroundCompaction():AfterPickCompaction",
+       "CompactFilesImpl:1"},
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // Also installs a new Version, so do it before CompactFiles() starts
+  ASSERT_OK(db->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_TRUE(
+      db->CompactFiles(CompactionOptions(), {file_ab}, /*output_level=*/2)
+          .IsCompactionAborted());
+
+  // Automatic compaction moves all of L1 into L2
+  ASSERT_OK(db->WaitForCompact(WaitForCompactOptions()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->LoadDependency({});
+  db->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(meta.levels[1].files.size(), 0U);
 }
 
 }  // namespace ROCKSDB_NAMESPACE
