@@ -404,14 +404,16 @@ Status WalManager::RetainProbableWalFiles(VectorWalPtr& all_logs,
   // Why WALs with no writes are skipped: with WAL compression, a WAL that
   // holds the compression type record but no writes gets the placeholder start
   // sequence 1 (see ReadFirstLine()), and WalFileImpl::HasNoWrites() is true.
-  // Such a WAL can be the current WAL right after a switch, or a WAL that got
-  // no writes before a reopen. Its placeholder 1 says nothing about where the
-  // target is, so the scan skips it. A WAL with writes and a real start
-  // sequence 1 is not skipped. The scan falls back to the first WAL when no
-  // WAL had writes at or below the target at listing time. A WAL listed with
-  // no writes can still get writes later, and with manual_wal_flush they can
-  // be below the target. The iterator drops those batches (see
-  // WalIteratorImpl::NextImpl()), and it reads a WAL with no writes as empty.
+  // Such a WAL can be the current WAL right after a switch, a WAL that got no
+  // writes before a reopen, or a WAL file that a switch failed to start while
+  // file deletions were disabled, which stays until a later purge. Its
+  // placeholder 1 says nothing about where the target is, so the scan skips
+  // it. A WAL with writes and a real start sequence 1 is not skipped. The scan
+  // falls back to the first WAL when no WAL had writes at or below the target
+  // at listing time. A WAL listed with no writes can still get writes later,
+  // and with manual_wal_flush they can be below the target. The iterator drops
+  // those batches (see WalIteratorImpl::NextImpl()), and it reads a WAL with
+  // no writes as empty.
   //
   // Why the scan goes from the end of the list: the start sequences in the
   // list are not always sorted, even without placeholders. A point-in-time
