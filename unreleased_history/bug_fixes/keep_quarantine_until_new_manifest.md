@@ -1,0 +1,1 @@
+Fixed a bug where, after a failed MANIFEST write, a `SetOptions()` call, a flush or compaction that failed before writing to the MANIFEST, or another failed MANIFEST write could cause RocksDB to delete a new SST file that the current MANIFEST still names, so that the next DB open fails.

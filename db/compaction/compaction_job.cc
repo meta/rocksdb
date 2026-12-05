@@ -1351,9 +1351,13 @@ Status CompactionJob::Install(bool* compaction_released) {
 
   if (status.ok()) {
     status = InstallCompactionResults(compaction_released);
-  }
-  if (!versions_->io_status().ok()) {
-    io_status_ = versions_->io_status();
+    // A failed commit reports its own error. versions_->io_status() keeps
+    // the first MANIFEST write error until a new MANIFEST is written, so it
+    // can be from an older, unrelated call. If the compaction failed before
+    // its commit, it keeps its own error.
+    if (!status.ok() && !versions_->io_status().ok()) {
+      io_status_ = status_to_io_status(Status(status));
+    }
   }
 
   VersionStorageInfo::LevelSummaryStorage tmp{};

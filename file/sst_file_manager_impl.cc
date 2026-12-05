@@ -327,10 +327,12 @@ void SstFileManagerImpl::ClearError() {
         // immediately got another error. If that's the case, and the new
         // error is also a NoSpace() non-fatal error, leave the instance in
         // the list
-        Status err = cur_instance_->GetBGError();
-        if (s.ok() && err.subcode() == IOStatus::SubCode::kNoSpace &&
-            err.severity() < Status::Severity::kFatalError) {
-          s = err;
+        if (s.ok()) {
+          Status err = cur_instance_->GetBGError();
+          if (err.subcode() == IOStatus::SubCode::kNoSpace &&
+              err.severity() < Status::Severity::kFatalError) {
+            s = err;
+          }
         }
         cur_instance_ = nullptr;
       }
