@@ -127,7 +127,8 @@ Status WalManager::GetUpdatesSince(SequenceNumber seq,
   assert(!seq_per_batch_);
 
   //  Get all sorted Wal Files.
-  //  Do binary search and open files and find the seq number.
+  //  Keep the WAL files from the one to start reading at (see
+  //  RetainProbableWalFiles()).
 
   const uint64_t recovery_sequence_generation =
       recovery_sequence_tracker_->CurrentGeneration();
@@ -342,8 +343,9 @@ Status WalManager::GetSortedWalsOfType(const std::string& path,
     FileType type;
     if (ParseFileName(f, &number, &type) && type == kWalFile) {
       SequenceNumber sequence;
+      bool has_no_writes = false;
       if (need_seqnos) {
-        Status s = ReadFirstRecord(log_type, number, &sequence);
+        Status s = ReadFirstRecord(log_type, number, &sequence, &has_no_writes);
         if (!s.ok()) {
           return s;
         }
@@ -379,8 +381,8 @@ Status WalManager::GetSortedWalsOfType(const std::string& path,
         return s;
       }
 
-      log_files.emplace_back(
-          new WalFileImpl(number, log_type, sequence, size_bytes));
+      log_files.emplace_back(new WalFileImpl(number, log_type, sequence,
+                                             size_bytes, has_no_writes));
     }
   }
   std::sort(
@@ -395,25 +397,63 @@ Status WalManager::GetSortedWalsOfType(const std::string& path,
 
 Status WalManager::RetainProbableWalFiles(VectorWalPtr& all_logs,
                                           const SequenceNumber target) {
-  int64_t start = 0;  // signed to avoid overflow when target is < first file.
-  int64_t end = static_cast<int64_t>(all_logs.size()) - 1;
-  // Binary Search. avoid opening all files.
-  while (end >= start) {
-    int64_t mid = start + (end - start) / 2;  // Avoid overflow.
-    SequenceNumber current_seq_num =
-        all_logs.at(static_cast<size_t>(mid))->StartSequence();
-    if (current_seq_num == target) {
-      end = mid;
+  // Finds the WAL to start reading from: the last WAL in the list that has
+  // writes and whose start sequence is at or below the target. If there is no
+  // such WAL, the scan starts at the first WAL in the list.
+  //
+  // Why WALs with no writes are skipped: with WAL compression, a WAL that
+  // holds the compression type record but no writes gets the placeholder start
+  // sequence 1 (see ReadFirstLine()), and WalFileImpl::HasNoWrites() is true.
+  // Such a WAL can be the current WAL right after a switch, or a WAL that got
+  // no writes before a reopen. Its placeholder 1 says nothing about where the
+  // target is, so the scan skips it. A WAL with writes and a real start
+  // sequence 1 is not skipped. The scan falls back to the first WAL when no
+  // WAL had writes at or below the target at listing time. A WAL listed with
+  // no writes can still get writes later, and with manual_wal_flush they can
+  // be below the target. The iterator drops those batches (see
+  // WalIteratorImpl::NextImpl()), and it reads a WAL with no writes as empty.
+  //
+  // Why the scan goes from the end of the list: the start sequences in the
+  // list are not always sorted, even without placeholders. A point-in-time
+  // recovery (WALRecoveryMode::kPointInTimeRecovery) can stop in a WAL that is
+  // not the last one. The later WALs are not replayed but stay listed, for
+  // example in the WAL archive, and new writes reuse their sequence numbers in
+  // newer WALs that start lower. For example (the file numbers are only an
+  // example), the list can be WAL 4 starting at 1, WAL 8 starting at 301 that
+  // recovery did not replay, and WAL 10 starting at 167 with the new writes.
+  // For target 305, the newest WAL that starts at or below the target is WAL
+  // 10, which holds the current write 305. WAL 8 holds a write 305 that
+  // recovery discarded.
+  //
+  // This relies on the empty batch that DB::Open() writes to the new WAL after
+  // a recovery that found a corrupted WAL (see DBImpl::Open()). That batch has
+  // the next sequence number after recovery, 167 in the example, so WAL 10
+  // starts at 167 even when the first new write skips the WAL (disableWAL).
+  // Without that batch, WAL 10 would start at its first write in the WAL, and
+  // a target below it would start at an older WAL and could return a write
+  // from WAL 8 that recovery discarded.
+  //
+  // Known gap: DB::Open() writes the empty batch only when recovery replayed
+  // at least one write. When recovery replays no write (for example, the
+  // first record of the DB's first WAL is cut off), the new WAL gets its real
+  // start sequence from its first write to the WAL (1 in this example), and
+  // the scan does not skip it. If the first new writes skip the WAL, the new
+  // WAL starts above that sequence. A target below its start then starts at
+  // an older WAL (the last WAL that starts at or below the target, or the
+  // first listed WAL if there is none), which can be a WAL that recovery did
+  // not replay. The iterator can then return a write that recovery discarded.
+  //
+  // The scan is linear in the number of WAL files.
+  size_t start_index = 0;
+  for (size_t i = all_logs.size(); i > 0; --i) {
+    // GetSortedWalsOfType() builds every WalFile in the list as a WalFileImpl.
+    const WalFileImpl* wal =
+        static_cast_with_check<WalFileImpl>(all_logs[i - 1].get());
+    if (!wal->HasNoWrites() && wal->StartSequence() <= target) {
+      start_index = i - 1;
       break;
-    } else if (current_seq_num < target) {
-      start = mid + 1;
-    } else {
-      end = mid - 1;
     }
   }
-  // end could be -ve.
-  size_t start_index =
-      static_cast<size_t>(std::max(static_cast<int64_t>(0), end));
   // The last wal file is always included
   all_logs.erase(all_logs.begin(), all_logs.begin() + start_index);
   return Status::OK();
@@ -421,8 +461,10 @@ Status WalManager::RetainProbableWalFiles(VectorWalPtr& all_logs,
 
 Status WalManager::ReadFirstRecord(const WalFileType type,
                                    const uint64_t number,
-                                   SequenceNumber* sequence) {
+                                   SequenceNumber* sequence,
+                                   bool* has_no_writes) {
   *sequence = 0;
+  *has_no_writes = false;
   if (type != kAliveLogFile && type != kArchivedLogFile) {
     ROCKS_LOG_ERROR(db_options_.info_log, "[WalManger] Unknown file type %s",
                     std::to_string(type).c_str());
@@ -432,14 +474,17 @@ Status WalManager::ReadFirstRecord(const WalFileType type,
     MutexLock l(&read_first_record_cache_mutex_);
     auto itr = read_first_record_cache_.find(number);
     if (itr != read_first_record_cache_.end()) {
-      *sequence = itr->second;
+      *sequence = itr->second.sequence;
+      *has_no_writes = itr->second.has_no_writes;
       return Status::OK();
     }
   }
   Status s;
+  bool no_write_batch = false;
+  bool read_from_archive = false;
   if (type == kAliveLogFile) {
     std::string fname = LogFileName(wal_dir_, number);
-    s = ReadFirstLine(fname, number, sequence);
+    s = ReadFirstLine(fname, number, sequence, &no_write_batch);
     if (!s.ok() && env_->FileExists(fname).ok()) {
       // return any error that is not caused by non-existing file
       return s;
@@ -449,7 +494,8 @@ Status WalManager::ReadFirstRecord(const WalFileType type,
   if (type == kArchivedLogFile || !s.ok()) {
     //  check if the file got moved to archive.
     std::string archived_file = ArchivedLogFileName(wal_dir_, number);
-    s = ReadFirstLine(archived_file, number, sequence);
+    s = ReadFirstLine(archived_file, number, sequence, &no_write_batch);
+    read_from_archive = true;
     // maybe the file was deleted from archive dir. If that's the case, return
     // Status::OK(). The caller with identify this as empty file because
     // *sequence == 0
@@ -458,9 +504,14 @@ Status WalManager::ReadFirstRecord(const WalFileType type,
     }
   }
 
-  if (s.ok() && *sequence != 0) {
+  // A live WAL with no write batch can still get its first write, so its
+  // placeholder start sequence is not cached. An archived WAL never changes.
+  if (s.ok()) {
+    *has_no_writes = no_write_batch;
+  }
+  if (s.ok() && *sequence != 0 && (!no_write_batch || read_from_archive)) {
     MutexLock l(&read_first_record_cache_mutex_);
-    read_first_record_cache_.insert({number, *sequence});
+    read_first_record_cache_.insert({number, {*sequence, no_write_batch}});
   }
   return s;
 }
@@ -486,7 +537,7 @@ Status WalManager::GetLiveWalFile(uint64_t number,
 
   log_file->reset(new WalFileImpl(number, kAliveLogFile,
                                   0,  // SequenceNumber
-                                  size_bytes));
+                                  size_bytes, /*has_no_writes=*/false));
 
   return Status::OK();
 }
@@ -495,7 +546,9 @@ Status WalManager::GetLiveWalFile(uint64_t number,
 // empty
 Status WalManager::ReadFirstLine(const std::string& fname,
                                  const uint64_t number,
-                                 SequenceNumber* sequence) {
+                                 SequenceNumber* sequence,
+                                 bool* no_write_batch) {
+  *no_write_batch = false;
   struct LogReporter : public log::Reader::Reporter {
     Env* env = nullptr;
     Logger* info_log = nullptr;
@@ -562,6 +615,7 @@ Status WalManager::ReadFirstLine(const std::string& fname,
     // Therefore, in order to avoid that failure, it sets sequence_number to 1
     // indicating those WALs should be included.
     *sequence = 1;
+    *no_write_batch = true;
   } else {
     // ReadRecord might have returned false on EOF, which means that the log
     // file is empty. Or, a failure may have occurred while processing the first
