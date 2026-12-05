@@ -132,6 +132,10 @@ class Writer {
 
   SequenceNumber GetLastSeqnoRecorded() const { return last_seqno_recorded_; }
 
+  // Returns the error of an earlier failed write or sync of the file, which
+  // AddRecord() and WriteBuffer() return without writing
+  IOStatus MaybeHandleSeenFileWriterError();
+
  private:
   std::unique_ptr<WritableFileWriter> dest_;
   size_t block_offset_;  // Current offset in block
@@ -146,8 +150,6 @@ class Writer {
 
   IOStatus EmitPhysicalRecord(const WriteOptions& write_options,
                               RecordType type, const char* ptr, size_t length);
-
-  IOStatus MaybeHandleSeenFileWriterError();
 
   IOStatus MaybeSwitchToNewBlock(const WriteOptions& write_options,
                                  const std::string& content_to_write);
