@@ -464,13 +464,13 @@ struct rocksdb_pinnable_multi_get_t {
     errors.reserve(error_count);
   }
 
-  void StoreResults(std::vector<PinnableSlice>* multi_get_values,
+  void StoreResults(PinnableSlice* multi_get_values,
                     const std::vector<Status>& statuses) {
     ReservePayloads(statuses);
     for (size_t i = 0; i < statuses.size(); ++i) {
       if (statuses[i].ok()) {
         result_indexes[i] = values.size();
-        values.emplace_back(std::move((*multi_get_values)[i]));
+        values.emplace_back(std::move(multi_get_values[i]));
       } else if (!statuses[i].IsNotFound()) {
         result_indexes[i] = kNotFound - errors.size() - 1;
         errors.emplace_back(statuses[i].ToString());
@@ -649,16 +649,16 @@ struct rocksdb_compactionfilterfactory_t : public CompactionFilterFactory {
 };
 
 struct rocksdb_comparator_t : public Comparator {
-  void* state_;
-  void (*destructor_)(void*);
+  void* state_ = nullptr;
+  void (*destructor_)(void*) = nullptr;
   int (*compare_)(void*, const char* a, size_t alen, const char* b,
-                  size_t blen);
-  const char* (*name_)(void*);
+                  size_t blen) = nullptr;
+  const char* (*name_)(void*) = nullptr;
   int (*compare_ts_)(void*, const char* a_ts, size_t a_tslen, const char* b_ts,
-                     size_t b_tslen);
+                     size_t b_tslen) = nullptr;
   int (*compare_without_ts_)(void*, const char* a, size_t alen,
                              unsigned char a_has_ts, const char* b, size_t blen,
-                             unsigned char b_has_ts);
+                             unsigned char b_has_ts) = nullptr;
 
   rocksdb_comparator_t() : Comparator() {}
 
@@ -1759,6 +1759,7 @@ rocksdb_t* rocksdb_open_column_families(
     const rocksdb_options_t* const* column_family_options,
     rocksdb_column_family_handle_t** column_family_handles, char** errptr) {
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(num_column_families);
   for (int i = 0; i < num_column_families; i++) {
     column_families.emplace_back(
         std::string(column_family_names[i]),
@@ -1827,6 +1828,7 @@ rocksdb_t* rocksdb_open_for_read_only_column_families(
     rocksdb_column_family_handle_t** column_family_handles,
     unsigned char error_if_wal_file_exists, char** errptr) {
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(num_column_families);
   for (int i = 0; i < num_column_families; i++) {
     column_families.emplace_back(
         std::string(column_family_names[i]),
@@ -2525,11 +2527,11 @@ rocksdb_pinnable_multi_get_t* rocksdb_batched_multi_get_pinned_cf(
     return results.release();
   }
   const Slice* key_slices = reinterpret_cast<const Slice*>(keys);
-  std::vector<PinnableSlice> values(num_keys);
+  std::unique_ptr<PinnableSlice[]> values(new PinnableSlice[num_keys]);
   std::vector<Status> statuses(num_keys);
   db->rep->MultiGet(options->rep, column_family->rep, num_keys, key_slices,
-                    values.data(), statuses.data(), sorted_input != 0);
-  results->StoreResults(&values, statuses);
+                    values.get(), statuses.data(), sorted_input != 0);
+  results->StoreResults(values.get(), statuses);
   return results.release();
 }
 
@@ -2717,6 +2719,7 @@ void rocksdb_create_iterators(rocksdb_t* db, rocksdb_readoptions_t* opts,
                               rocksdb_iterator_t** iterators, size_t size,
                               char** errptr) {
   std::vector<ColumnFamilyHandle*> column_families_vec;
+  column_families_vec.reserve(size);
   for (size_t i = 0; i < size; i++) {
     column_families_vec.push_back(column_families[i]->rep);
   }
@@ -3173,10 +3176,11 @@ void rocksdb_writebatch_delete_rangev_cf(
 
 class H : public WriteBatch::Handler {
  public:
-  void* state_;
-  void (*put_)(void*, const char* k, size_t klen, const char* v, size_t vlen);
-  void (*deleted_)(void*, const char* k, size_t klen);
-  void (*log_data_)(void*, const char* blob, size_t blob_len);
+  void* state_ = nullptr;
+  void (*put_)(void*, const char* k, size_t klen, const char* v,
+               size_t vlen) = nullptr;
+  void (*deleted_)(void*, const char* k, size_t klen) = nullptr;
+  void (*log_data_)(void*, const char* blob, size_t blob_len) = nullptr;
 
   void Put(const Slice& key, const Slice& value) override {
     (*put_)(state_, key.data(), key.size(), value.data(), value.size());
@@ -3194,13 +3198,14 @@ class H : public WriteBatch::Handler {
 
 class HCF : public WriteBatch::Handler {
  public:
-  void* state_;
+  void* state_ = nullptr;
   void (*put_cf_)(void*, uint32_t cfid, const char* k, size_t klen,
-                  const char* v, size_t vlen);
-  void (*deleted_cf_)(void*, uint32_t cfid, const char* k, size_t klen);
+                  const char* v, size_t vlen) = nullptr;
+  void (*deleted_cf_)(void*, uint32_t cfid, const char* k,
+                      size_t klen) = nullptr;
   void (*merge_cf_)(void*, uint32_t cfid, const char* k, size_t klen,
-                    const char* v, size_t vlen);
-  void (*log_data_)(void*, const char* blob, size_t blob_len);
+                    const char* v, size_t vlen) = nullptr;
+  void (*log_data_)(void*, const char* blob, size_t blob_len) = nullptr;
 
   Status PutCF(uint32_t column_family_id, const Slice& key,
                const Slice& value) override {
@@ -6351,6 +6356,7 @@ rocksdb_transactiondb_t* rocksdb_transactiondb_open_column_families(
     const rocksdb_options_t* const* column_family_options,
     rocksdb_column_family_handle_t** column_family_handles, char** errptr) {
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(num_column_families);
   for (int i = 0; i < num_column_families; i++) {
     column_families.emplace_back(
         std::string(column_family_names[i]),
@@ -7032,6 +7038,7 @@ void rocksdb_transactiondb_flush_cfs(
     rocksdb_column_family_handle_t** column_families, int num_column_families,
     char** errptr) {
   std::vector<ColumnFamilyHandle*> column_family_handles;
+  column_family_handles.reserve(num_column_families);
   for (int i = 0; i < num_column_families; i++) {
     column_family_handles.push_back(column_families[i]->rep);
   }
@@ -7101,6 +7108,7 @@ rocksdb_optimistictransactiondb_open_column_families(
     const rocksdb_options_t* const* column_family_options,
     rocksdb_column_family_handle_t** column_family_handles, char** errptr) {
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(num_column_families);
   for (int i = 0; i < num_column_families; i++) {
     column_families.emplace_back(
         std::string(column_family_names[i]),
@@ -7300,6 +7308,7 @@ struct rocksdb_memory_usage_t {
 rocksdb_memory_usage_t* rocksdb_approximate_memory_usage_create(
     rocksdb_memory_consumers_t* consumers, char** errptr) {
   vector<DB*> dbs;
+  dbs.reserve(consumers->dbs.size());
   for (auto db : consumers->dbs) {
     dbs.push_back(db->rep);
   }

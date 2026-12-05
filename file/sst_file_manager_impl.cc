@@ -327,10 +327,12 @@ void SstFileManagerImpl::ClearError() {
         // immediately got another error. If that's the case, and the new
         // error is also a NoSpace() non-fatal error, leave the instance in
         // the list
-        Status err = cur_instance_->GetBGError();
-        if (s.ok() && err.subcode() == IOStatus::SubCode::kNoSpace &&
-            err.severity() < Status::Severity::kFatalError) {
-          s = err;
+        if (s.ok()) {
+          Status err = cur_instance_->GetBGError();
+          if (err.subcode() == IOStatus::SubCode::kNoSpace &&
+              err.severity() < Status::Severity::kFatalError) {
+            s = err;
+          }
         }
         cur_instance_ = nullptr;
       }
@@ -524,8 +526,9 @@ SstFileManager* NewSstFileManager(Env* env, std::shared_ptr<FileSystem> fs,
     std::vector<std::string> files_in_trash;
     s = fs->GetChildren(trash_dir, IOOptions(), &files_in_trash, nullptr);
     if (s.ok()) {
+      const std::string trash_dir_prefix = trash_dir + "/";
       for (const std::string& trash_file : files_in_trash) {
-        std::string path_in_trash = trash_dir + "/" + trash_file;
+        std::string path_in_trash = trash_dir_prefix + trash_file;
         res->OnAddFile(path_in_trash);
         Status file_delete =
             res->ScheduleFileDeletion(path_in_trash, trash_dir);

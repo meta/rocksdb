@@ -8,6 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/block_prefetcher.h"
 
+#include <optional>
+
 #include "rocksdb/file_system.h"
 #include "table/block_based/block_based_table_reader.h"
 
@@ -142,7 +144,13 @@ void BlockPrefetcher::PrefetchIfNeeded(
 
   // If prefetch is not supported, fall back to use internal prefetch buffer.
   IOOptions opts;
-  Status s = rep->file->PrepareIOOptions(read_options, opts);
+  std::optional<IODebugContext> dbg;
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    dbg.emplace();
+  }
+  Status s =
+      rep->file->PrepareIOOptions(read_options, opts, dbg ? &*dbg : nullptr);
   if (!s.ok()) {
     return;
   }
@@ -150,7 +158,8 @@ void BlockPrefetcher::PrefetchIfNeeded(
   if (rep->fs_prefetch_support) {
     s = rep->file->Prefetch(
         opts, handle.offset(),
-        BlockBasedTable::BlockSizeWithTrailer(handle) + readahead_size_);
+        BlockBasedTable::BlockSizeWithTrailer(handle) + readahead_size_,
+        dbg ? &*dbg : nullptr);
     if (s.ok()) {
       readahead_limit_ = offset + len + readahead_size_;
       // Keep exponentially increasing readahead size until

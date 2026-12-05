@@ -5,8 +5,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <ostream>
+#include <set>
+#include <thread>
 #include <utility>
 
 #include "db/blob/blob_index.h"
@@ -20,6 +27,7 @@
 #include "monitoring/statistics_impl.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
 #include "rocksdb/filter_policy.h"
@@ -27,6 +35,7 @@
 #include "rocksdb/perf_context.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
 #include "test_util/sync_point.h"
@@ -323,6 +332,77 @@ TEST_F(EventListenerTest, OnCompactionPreCommitOrdering) {
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+// Records the level reported for each compaction input file, keyed by file
+// number.
+class CompactionInputLevelListener : public EventListener {
+ public:
+  void OnCompactionBegin(DB* /*db*/, const CompactionJobInfo& ci) override {
+    Record(ci, &begin_levels_);
+  }
+
+  void OnCompactionCompleted(DB* /*db*/, const CompactionJobInfo& ci) override {
+    Record(ci, &completed_levels_);
+  }
+
+  std::map<uint64_t, int> BeginLevels() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return begin_levels_;
+  }
+
+  std::map<uint64_t, int> CompletedLevels() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return completed_levels_;
+  }
+
+ private:
+  void Record(const CompactionJobInfo& ci, std::map<uint64_t, int>* levels) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& info : ci.input_file_infos) {
+      (*levels)[info.file_number] = info.level;
+    }
+  }
+
+  std::mutex mutex_;
+  std::map<uint64_t, int> begin_levels_;
+  std::map<uint64_t, int> completed_levels_;
+};
+
+TEST_F(EventListenerTest, CompactionInputFileLevel) {
+  // Compact L2 into L3, so that each input file's LSM level differs from the
+  // index of its input level within the compaction.
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Put("z", "v1"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(3);
+  ASSERT_OK(Put("a", "v2"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  ASSERT_EQ("0,0,1,1", FilesPerLevel());
+
+  std::map<uint64_t, int> expected_levels;
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  for (const auto& f : files) {
+    expected_levels[f.file_number] = f.level;
+  }
+
+  // Attach the listener only now, so that the compactions above are not
+  // recorded.
+  auto* listener = new CompactionInputLevelListener();
+  options.listeners.emplace_back(listener);
+  Reopen(options);
+
+  ASSERT_OK(dbfull()->TEST_CompactRange(2, nullptr, nullptr));
+  ASSERT_EQ("0,0,0,1", FilesPerLevel());
+
+  ASSERT_EQ(listener->BeginLevels(), expected_levels);
+  ASSERT_EQ(listener->CompletedLevels(), expected_levels);
+}
+
 class TestDBShutdownBeginListener : public EventListener {
  public:
   void OnDBShutdownBegin(DB* db) override {
@@ -490,7 +570,7 @@ class TestFlushListener : public EventListener {
   std::vector<DB*> flushed_dbs_;
   int slowdown_count;
   int stop_count;
-  bool db_closing;
+  bool db_closing = false;
   std::atomic_bool db_closed;
   TableFileCreationInfo prev_fc_info_;
 
@@ -603,6 +683,7 @@ TEST_F(EventListenerTest, MultiDBMultiListeners) {
   std::vector<TestFlushListener*> listeners;
   const int kNumDBs = 5;
   const int kNumListeners = 10;
+  listeners.reserve(kNumListeners);
   for (int i = 0; i < kNumListeners; ++i) {
     listeners.emplace_back(new TestFlushListener(options.env, this));
   }
@@ -954,12 +1035,6 @@ class TableFileCreationListener : public EventListener {
     IOStatus status_;
   };
 
-  TableFileCreationListener() {
-    for (int i = 0; i < 2; i++) {
-      started_[i] = finished_[i] = failure_[i] = 0;
-    }
-  }
-
   int Index(TableFileCreationReason reason) {
     int idx;
     switch (reason) {
@@ -1031,9 +1106,9 @@ class TableFileCreationListener : public EventListener {
     }
   }
 
-  int started_[2];
-  int finished_[2];
-  int failure_[2];
+  int started_[2]{};
+  int finished_[2]{};
+  int failure_[2]{};
   Status last_failure_;
 };
 
@@ -1197,6 +1272,7 @@ TEST_F(EventListenerTest, TableFileCreationByFIFOTemperatureChangeCopy) {
     ASSERT_EQ(listener->created_.size(), 1U);
     ASSERT_EQ(listener->created_[0].reason, TableFileCreationReason::kFlush);
     ASSERT_OK(listener->created_[0].status);
+    ASSERT_EQ(listener->created_[0].temperature, Temperature::kUnknown);
   }
   TablePropertiesCollection old_props;
   ASSERT_OK(db_->GetPropertiesOfAllTables(&old_props));
@@ -1204,6 +1280,8 @@ TEST_F(EventListenerTest, TableFileCreationByFIFOTemperatureChangeCopy) {
   const std::string old_path = old_props.begin()->first;
   const std::shared_ptr<const TableProperties> old_tp =
       old_props.begin()->second;
+  uint64_t old_size = 0;
+  ASSERT_OK(env_->GetFileSize(old_path, &old_size));
   listener->Clear();
 
   // The file becomes old enough to be copied cold
@@ -1247,6 +1325,14 @@ TEST_F(EventListenerTest, TableFileCreationByFIFOTemperatureChangeCopy) {
     uint64_t copy_size = 0;
     ASSERT_OK(env_->GetFileSize(copy_path, &copy_size));
     ASSERT_EQ(created.file_size, copy_size);
+    ASSERT_EQ(created.temperature, Temperature::kCold);
+
+    ASSERT_EQ(ci.input_file_infos.size(), 1U);
+    ASSERT_EQ(ci.input_file_infos[0].file_size, old_size);
+    ASSERT_EQ(ci.input_file_infos[0].temperature, Temperature::kUnknown);
+    ASSERT_EQ(ci.output_file_infos.size(), 1U);
+    ASSERT_EQ(ci.output_file_infos[0].file_size, copy_size);
+    ASSERT_EQ(ci.output_file_infos[0].temperature, Temperature::kCold);
 
     // A copy has exactly the properties of its original, including its
     // original file number and so its unique ID
@@ -1296,7 +1382,7 @@ TEST_F(EventListenerTest, TableFileCreationByFIFOTemperatureChangeCopy) {
 
 class MemTableSealedListener : public EventListener {
  private:
-  SequenceNumber latest_seq_number_;
+  SequenceNumber latest_seq_number_ = 0;
 
  public:
   MemTableSealedListener() = default;
@@ -1733,6 +1819,7 @@ class BlobDBJobLevelEventListenerTest : public EventListener {
   std::vector<std::string> GetFlushedFiles() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> result;
+    result.reserve(flushed_files_.size());
     for (const auto& fname : flushed_files_) {
       result.push_back(fname);
     }
@@ -1867,8 +1954,8 @@ TEST_F(EventListenerTest, BlobDBOnCompactionCompleted) {
   ASSERT_GT(blob_event_listener->GetCallCount(), 0U);
 }
 
-// Test CompactFiles calls OnCompactionCompleted EventListener for blob files
-// and populate the blob files info.
+// Test that CompactFiles populates the blob file info in its CompactionJobInfo
+// output.
 TEST_F(EventListenerTest, BlobDBCompactFiles) {
   Options options;
   options.env = CurrentOptions().env;
@@ -2022,10 +2109,33 @@ TEST_F(EventListenerTest, BlobDBFileTest) {
 
 class BackgroundJobPressureTestListener : public EventListener {
  public:
+  // A background flush calls OnFlushCompleted() and later, on the same
+  // thread, OnBackgroundJobPressureChanged(). DB::Flush() can return before
+  // either, so a pressure snapshot taken by a flush can be delivered after the
+  // test has moved on, even after snapshots taken later by other jobs.
+  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& /*info*/) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++flushes_completed_;
+    flush_threads_owing_callback_.insert(std::this_thread::get_id());
+  }
+
   void OnBackgroundJobPressureChanged(
       DB* /*db*/, const BackgroundJobPressure& snapshot) override {
     std::lock_guard<std::mutex> lock(mu_);
     snapshots_.push_back(snapshot);
+    flush_threads_owing_callback_.erase(std::this_thread::get_id());
+    cv_.notify_all();
+  }
+
+  // Waits until `total_flushes` flushes have completed since the DB was
+  // opened and each has delivered its pressure callback. Returns false on
+  // timeout.
+  bool WaitForFlushPressureCallbacks(int total_flushes) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::minutes(5), [&] {
+      return flushes_completed_ >= total_flushes &&
+             flush_threads_owing_callback_.empty();
+    });
   }
 
   std::vector<BackgroundJobPressure> GetSnapshots() {
@@ -2040,7 +2150,10 @@ class BackgroundJobPressureTestListener : public EventListener {
 
  private:
   std::mutex mu_;
+  std::condition_variable cv_;
   std::vector<BackgroundJobPressure> snapshots_;
+  int flushes_completed_ = 0;
+  std::set<std::thread::id> flush_threads_owing_callback_;
 };
 
 TEST_F(EventListenerTest, BackgroundJobPressure) {
@@ -2078,6 +2191,7 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
     ASSERT_OK(Put("k" + std::to_string(i), std::string(100, 'x')));
     ASSERT_OK(Flush());
   }
+  ASSERT_TRUE(listener->WaitForFlushPressureCallbacks(3));
 
   auto snapshots = listener->GetSnapshots();
   CheckInvariants(snapshots);
@@ -2102,6 +2216,11 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
       ASSERT_OK(db_->Flush(fo));
     }
   }
+  // Every phase 2 snapshot must be delivered before phase 3 starts, or a late
+  // one (compaction scheduled, not running) can follow phase 3's healthy
+  // snapshot. TEST_WaitForBackgroundWork() would hang here because the
+  // compaction queued behind sleeping_task stays scheduled.
+  ASSERT_TRUE(listener->WaitForFlushPressureCallbacks(10));
 
   snapshots = listener->GetSnapshots();
   CheckInvariants(snapshots);
@@ -2134,13 +2253,783 @@ TEST_F(EventListenerTest, BackgroundJobPressure) {
   ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
 
   snapshots = listener->GetSnapshots();
-  CheckInvariants(snapshots);
+  ASSERT_NO_FATAL_FAILURE(CheckInvariants(snapshots));
   // Latest: all compactions finished, healthy
   const auto& latest3 = snapshots.back();
   ASSERT_EQ(latest3.compaction_running, 0);
   ASSERT_EQ(latest3.compaction_scheduled, 0);
   ASSERT_FALSE(latest3.compaction_speedup_active);
   ASSERT_LT(latest3.write_stall_proximity_pct, 100);
+}
+
+// Blocks inside the Nth OnFlushCompleted (or OnCompactionCompleted) callback
+// until released, after reporting the files that callback was given.
+class BlockingCompletedListener : public EventListener {
+ public:
+  enum class Callback { kFlush, kCompaction, kCompactFiles, kIngestion };
+
+  BlockingCompletedListener(Callback blocked, int block_at)
+      : blocked_(blocked),
+        block_at_(block_at),
+        reported_files_future_(reported_files_.get_future()),
+        release_future_(release_.get_future().share()) {}
+
+  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+    if (blocked_ == Callback::kFlush) {
+      MaybeBlock({info.file_path});
+    }
+  }
+
+  void OnCompactionCompleted(DB* /*db*/, const CompactionJobInfo& ci) override {
+    if (blocked_ == Callback::kCompaction) {
+      MaybeBlock(ci.output_files);
+    }
+  }
+
+  void OnCompactFilesCompleted(DB* /*db*/,
+                               const CompactionJobInfo& ci) override {
+    if (blocked_ == Callback::kCompactFiles) {
+      MaybeBlock(ci.output_files);
+    }
+  }
+
+  void OnExternalFileIngested(DB* /*db*/,
+                              const ExternalFileIngestionInfo& info) override {
+    if (blocked_ == Callback::kIngestion) {
+      MaybeBlock({info.internal_file_path});
+    }
+  }
+
+  // Returns an empty list if the callback has not blocked within minutes
+  std::vector<std::string> WaitUntilBlocked() {
+    if (reported_files_future_.wait_for(std::chrono::minutes(5)) !=
+        std::future_status::ready) {
+      return {};
+    }
+    return reported_files_future_.get();
+  }
+
+  void Release() {
+    if (!released_.exchange(true)) {
+      release_.set_value();
+    }
+  }
+
+ private:
+  void MaybeBlock(const std::vector<std::string>& files) {
+    if (++calls_ == block_at_) {
+      reported_files_.set_value(files);
+      release_future_.wait();
+    }
+  }
+
+  const Callback blocked_;
+  const int block_at_;
+  std::atomic<int> calls_{0};
+  std::atomic<bool> released_{false};
+  std::promise<std::vector<std::string>> reported_files_;
+  std::future<std::vector<std::string>> reported_files_future_;
+  std::promise<void> release_;
+  std::shared_future<void> release_future_;
+};
+
+TEST_F(EventListenerTest, FlushedFileNotDeletedDuringOnFlushCompleted) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  auto* listener = new BlockingCompletedListener(
+      BlockingCompletedListener::Callback::kFlush, /*block_at=*/2);
+  options.listeners.emplace_back(listener);
+  DestroyAndReopen(options);
+  Defer release_on_exit([listener]() { listener->Release(); });
+
+  ASSERT_OK(Put("key", "v0"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("key", "v1"));
+  // A waiting Flush() would not return until OnFlushCompleted does.
+  FlushOptions no_wait;
+  no_wait.wait = false;
+  ASSERT_OK(db_->Flush(no_wait));
+  const std::vector<std::string> reported = listener->WaitUntilBlocked();
+  ASSERT_EQ(reported.size(), 1U);
+
+  // While the second flush's OnFlushCompleted is still running, compact both
+  // flushed files away. CompactFiles() purges obsolete files before returning.
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  ASSERT_EQ(live_files.size(), 2U);
+  std::vector<std::string> input_files;
+  for (const auto& file : live_files) {
+    input_files.push_back(file.name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files,
+                              options.num_levels - 1));
+  ASSERT_OK(env_->FileExists(reported[0]));
+
+  listener->Release();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(env_->FileExists(reported[0]).IsNotFound());
+  ASSERT_EQ("v1", Get("key"));
+}
+
+TEST_F(EventListenerTest,
+       CompactionOutputNotDeletedDuringOnCompactionCompleted) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  auto* listener = new BlockingCompletedListener(
+      BlockingCompletedListener::Callback::kCompaction, /*block_at=*/1);
+  options.listeners.emplace_back(listener);
+  DestroyAndReopen(options);
+
+  // Two keys per file so that the files overlap and the manual compaction
+  // below writes a new output instead of trivially moving its inputs.
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put("a", "v" + std::to_string(i)));
+    ASSERT_OK(Put("b", "v" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  CompactRangeOptions cro;
+  cro.exclusive_manual_compaction = false;
+  port::Thread compact_range_thread(
+      [&]() { ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr)); });
+  bool joined = false;
+  auto release_and_join = [&]() {
+    if (!joined) {
+      joined = true;
+      listener->Release();
+      compact_range_thread.join();
+    }
+  };
+  Defer release_on_exit(release_and_join);
+  const std::vector<std::string> reported = listener->WaitUntilBlocked();
+  ASSERT_EQ(reported.size(), 1U);
+
+  // While OnCompactionCompleted is still running, compact its output away.
+  // CompactFiles() purges obsolete files before returning.
+  ASSERT_OK(
+      db_->CompactFiles(CompactionOptions(), reported, options.num_levels - 1));
+  ASSERT_OK(env_->FileExists(reported[0]));
+
+  release_and_join();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(env_->FileExists(reported[0]).IsNotFound());
+  ASSERT_EQ("v1", Get("a"));
+  ASSERT_EQ("v1", Get("b"));
+}
+
+namespace {
+// The level, size and temperature of a table file, as an event or
+// GetLiveFilesMetaData() reports them
+struct ReportedFile {
+  int level = -1;
+  uint64_t file_size = 0;
+  Temperature temperature = Temperature::kUnknown;
+
+  bool operator==(const ReportedFile&) const = default;
+};
+
+std::ostream& operator<<(std::ostream& os, const ReportedFile& f) {
+  return os << "{level=" << f.level << " size=" << f.file_size
+            << " temperature=" << static_cast<int>(f.temperature) << "}";
+}
+
+// By file number
+using ReportedFiles = std::map<uint64_t, ReportedFile>;
+
+ReportedFiles LiveFiles(DB* db) {
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  ReportedFiles result;
+  for (const LiveFileMetaData& f : files) {
+    result[f.file_number] = {f.level, f.size, f.temperature};
+  }
+  return result;
+}
+
+// OnTableFileCreated() reports no level
+ReportedFiles WithoutLevels(ReportedFiles files) {
+  for (auto& file : files) {
+    file.second.level = -1;
+  }
+  return files;
+}
+
+ReportedFiles ToReportedFiles(const std::vector<CompactionFileInfo>& infos) {
+  ReportedFiles result;
+  for (const CompactionFileInfo& info : infos) {
+    result[info.file_number] = {info.level, info.file_size, info.temperature};
+  }
+  return result;
+}
+
+class FileReportListener : public EventListener {
+ public:
+  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    flushed_[info.file_number] = {0, info.file_size, info.temperature};
+  }
+
+  void OnCompactionCompleted(DB* /*db*/, const CompactionJobInfo& ci) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.emplace_back("compaction");
+    compaction_inputs_.push_back(ToReportedFiles(ci.input_file_infos));
+    compaction_outputs_.push_back(ToReportedFiles(ci.output_file_infos));
+  }
+
+  void OnTableFileCreated(const TableFileCreationInfo& info) override {
+    if (info.status.ok()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      created_[TableFileNameToNumber(info.file_path)] = {-1, info.file_size,
+                                                         info.temperature};
+    }
+  }
+
+  void OnExternalFileIngested(DB* /*db*/,
+                              const ExternalFileIngestionInfo& info) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.emplace_back("ingestion");
+    ingested_[TableFileNameToNumber(info.internal_file_path)] = {
+        info.level, info.file_size, info.temperature};
+  }
+
+  void Clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    events_.clear();
+    flushed_.clear();
+    created_.clear();
+    ingested_.clear();
+    compaction_inputs_.clear();
+    compaction_outputs_.clear();
+  }
+
+  std::mutex mutex_;
+  std::vector<std::string> events_;
+  ReportedFiles flushed_;
+  ReportedFiles created_;
+  ReportedFiles ingested_;
+  std::vector<ReportedFiles> compaction_inputs_;
+  std::vector<ReportedFiles> compaction_outputs_;
+};
+
+void WriteExternalFile(const Options& options, const std::string& path,
+                       const std::string& key, const std::string& value) {
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(path));
+  ASSERT_OK(writer.Put(key, value));
+  ASSERT_OK(writer.Finish());
+}
+}  // namespace
+
+TEST_F(EventListenerTest, FlushAndCompactionReportSizeAndTemperature) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.level_compaction_dynamic_level_bytes = true;
+  options.default_write_temperature = Temperature::kWarm;
+  options.last_level_temperature = Temperature::kCold;
+  auto listener = std::make_shared<FileReportListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+  // A plain Flush() can return before OnFlushCompleted() runs
+  FlushOptions flush_options;
+  flush_options.listener_wait = true;
+
+  // A flush that keeps no file reports no size or temperature
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(SingleDelete("a"));
+  ASSERT_OK(db_->Flush(flush_options));
+  ASSERT_TRUE(LiveFiles(db_.get()).empty());
+  {
+    std::lock_guard<std::mutex> lock(listener->mutex_);
+    ASSERT_EQ(listener->flushed_.size(), 1U);
+    ASSERT_EQ(listener->flushed_.begin()->second,
+              (ReportedFile{0, 0, Temperature::kUnknown}));
+  }
+  listener->Clear();
+
+  // With per-key placement, the compaction below keeps the data written after
+  // the first flush in the proximal level, whose files have a different
+  // temperature than last level files.
+  std::atomic<SequenceNumber> proximal_min_seqno{kMaxSequenceNumber};
+  SyncPoint::GetInstance()->SetCallBack(
+      "Compaction::SupportsPerKeyPlacement:Enabled",
+      [](void* arg) { *static_cast<bool*>(arg) = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) {
+        *static_cast<SequenceNumber*>(arg) = proximal_min_seqno.load();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  // Overlapping files, so that the compaction cannot just move them
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Put("c", "v"));
+  ASSERT_OK(db_->Flush(flush_options));
+  proximal_min_seqno = db_->GetLatestSequenceNumber();
+  ASSERT_OK(Put("b", "v"));
+  ASSERT_OK(db_->Flush(flush_options));
+
+  const ReportedFiles flushed = LiveFiles(db_.get());
+  ASSERT_EQ(flushed.size(), 2U);
+  for (const auto& file : flushed) {
+    ASSERT_EQ(file.second.temperature, Temperature::kWarm);
+  }
+  {
+    std::lock_guard<std::mutex> lock(listener->mutex_);
+    ASSERT_EQ(listener->flushed_, flushed);
+    ASSERT_EQ(listener->created_, WithoutLevels(flushed));
+    listener->created_.clear();
+  }
+
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+  const ReportedFiles compacted = LiveFiles(db_.get());
+  for (const auto& file : compacted) {
+    ASSERT_EQ(file.second.temperature,
+              file.second.level == 5 ? Temperature::kWarm : Temperature::kCold);
+  }
+  std::lock_guard<std::mutex> lock(listener->mutex_);
+  ASSERT_EQ(listener->compaction_inputs_, std::vector<ReportedFiles>{flushed});
+  ASSERT_EQ(listener->compaction_outputs_,
+            std::vector<ReportedFiles>{compacted});
+  ASSERT_EQ(listener->created_, WithoutLevels(compacted));
+}
+
+TEST_F(EventListenerTest, IngestionReportsLevelSizeAndTemperature) {
+  Options options = CurrentOptions();
+  options.last_level_temperature = Temperature::kCold;
+  auto listener = std::make_shared<FileReportListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  const std::string external_file = dbname_ + "_external.sst";
+  WriteExternalFile(options, external_file, "k", "v");
+  IngestExternalFileOptions ifo;
+  // The DB copies the file with the last level temperature
+  ifo.fail_if_not_bottommost_level = true;
+  ASSERT_OK(db_->IngestExternalFile({external_file}, ifo));
+  ASSERT_OK(env_->DeleteFile(external_file));
+
+  const ReportedFiles live = LiveFiles(db_.get());
+  ASSERT_EQ(live.size(), 1U);
+  ASSERT_EQ(live.begin()->second.level, options.num_levels - 1);
+  ASSERT_EQ(live.begin()->second.temperature, Temperature::kCold);
+  std::lock_guard<std::mutex> lock(listener->mutex_);
+  ASSERT_EQ(listener->ingested_, live);
+}
+
+TEST_F(EventListenerTest, IngestionReportsPlacedLevelAfterEarlierMove) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.level_compaction_dynamic_level_bytes = true;
+  auto listener = std::make_shared<FileReportListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("k", "old"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(options.num_levels - 1);
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+  listener->Clear();
+
+  const std::string external_file = dbname_ + "_external.sst";
+  ASSERT_NO_FATAL_FAILURE(
+      WriteExternalFile(options, external_file, "k", "new"));
+  // Between the ingestion's commit and its OnExternalFileIngested(), a
+  // compaction moves the ingested file to another level.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::AddFile:MutexUnlock",
+        "EventListenerTest::IngestionReportsPlacedLevel:Committed"},
+       {"EventListenerTest::IngestionReportsPlacedLevel:Moved",
+        "DBImpl::NotifyOnExternalFileIngested"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  port::Thread ingest_thread([&]() {
+    const Status s =
+        db_->IngestExternalFile({external_file}, IngestExternalFileOptions());
+    if (!s.ok()) {
+      // Fail the test instead of leaving the main thread waiting
+      TEST_SYNC_POINT("DBImpl::AddFile:MutexUnlock");
+    }
+    ASSERT_OK(s);
+  });
+  bool joined = false;
+  auto release_and_join = [&]() {
+    if (!joined) {
+      joined = true;
+      TEST_SYNC_POINT("EventListenerTest::IngestionReportsPlacedLevel:Moved");
+      ingest_thread.join();
+    }
+  };
+  Defer release_on_exit(release_and_join);
+  TEST_SYNC_POINT("EventListenerTest::IngestionReportsPlacedLevel:Committed");
+  // Overlapping the last level file, the ingested file went to L0
+  ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel());
+  // Without the last level file, the ingested file can be trivially moved
+  ASSERT_OK(DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(), nullptr,
+                               nullptr));
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  ASSERT_EQ("0,1", FilesPerLevel());
+  const ReportedFiles moved = LiveFiles(db_.get());
+  release_and_join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(env_->DeleteFile(external_file));
+  ASSERT_EQ("new", Get("k"));
+
+  std::lock_guard<std::mutex> lock(listener->mutex_);
+  ASSERT_EQ(listener->events_,
+            (std::vector<std::string>{"compaction", "ingestion"}));
+  ASSERT_EQ(listener->ingested_.size(), 1U);
+  const ReportedFile& placed = listener->ingested_.begin()->second;
+  ASSERT_EQ(placed.level, 0);
+  ASSERT_EQ(listener->compaction_inputs_,
+            std::vector<ReportedFiles>{listener->ingested_});
+  ASSERT_EQ(moved.size(), 1U);
+  ASSERT_EQ(moved.begin()->first, listener->ingested_.begin()->first);
+  ASSERT_EQ(moved.begin()->second.file_size, placed.file_size);
+  ASSERT_EQ(listener->compaction_outputs_, std::vector<ReportedFiles>{moved});
+}
+
+// Records OnCompactFilesCompleted() and counts the other compaction callbacks
+class CompactFilesListener : public EventListener {
+ public:
+  void OnCompactionBegin(DB* /*db*/, const CompactionJobInfo& /*ci*/) override {
+    ++other_callbacks_;
+  }
+  void OnCompactionPreCommit(DB* /*db*/,
+                             const CompactionJobInfo& /*ci*/) override {
+    ++other_callbacks_;
+  }
+  void OnCompactionCompleted(DB* /*db*/,
+                             const CompactionJobInfo& /*ci*/) override {
+    ++other_callbacks_;
+  }
+  void OnSubcompactionBegin(const SubcompactionJobInfo& /*si*/) override {
+    ++subcompactions_begun_;
+  }
+  void OnSubcompactionCompleted(const SubcompactionJobInfo& /*si*/) override {
+    ++subcompactions_completed_;
+  }
+
+  void OnCompactFilesCompleted(DB* /*db*/,
+                               const CompactionJobInfo& ci) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    infos_.push_back(ci);
+  }
+
+  std::vector<CompactionJobInfo> Infos() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return infos_;
+  }
+
+  std::atomic<int> other_callbacks_{0};
+  std::atomic<int> subcompactions_begun_{0};
+  std::atomic<int> subcompactions_completed_{0};
+
+ private:
+  std::mutex mutex_;
+  std::vector<CompactionJobInfo> infos_;
+};
+
+std::vector<std::string> LiveFileNames(DB* db) {
+  std::vector<LiveFileMetaData> live_files;
+  db->GetLiveFilesMetaData(&live_files);
+  std::vector<std::string> names;
+  names.reserve(live_files.size());
+  for (const LiveFileMetaData& file : live_files) {
+    names.push_back(file.name);
+  }
+  return names;
+}
+
+std::vector<std::pair<int, uint64_t>> LevelsAndNumbers(
+    const std::vector<CompactionFileInfo>& infos) {
+  std::vector<std::pair<int, uint64_t>> result;
+  result.reserve(infos.size());
+  for (const CompactionFileInfo& info : infos) {
+    result.emplace_back(info.level, info.file_number);
+  }
+  return result;
+}
+
+TEST_F(EventListenerTest, CompactFilesCallsOnCompactFilesCompleted) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  auto listener = std::make_shared<CompactFilesListener>();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  // Two overlapping files, compacted into a new file
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put("a", "v" + std::to_string(i)));
+    ASSERT_OK(Put("b", "v" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  CompactionJobInfo out_info;
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), db_->DefaultColumnFamily(),
+                              LiveFileNames(db_.get()), /*output_level=*/1,
+                              /*output_path_id=*/-1,
+                              /*output_file_names=*/nullptr, &out_info));
+  ASSERT_EQ(listener->other_callbacks_, 0);
+  ASSERT_EQ(listener->subcompactions_begun_, 1);
+  ASSERT_EQ(listener->subcompactions_completed_, 1);
+  std::vector<CompactionJobInfo> infos = listener->Infos();
+  ASSERT_EQ(infos.size(), 1U);
+  ASSERT_OK(infos[0].status);
+  ASSERT_EQ(infos[0].cf_name, kDefaultColumnFamilyName);
+  ASSERT_EQ(infos[0].output_level, 1);
+  ASSERT_EQ(infos[0].input_files, out_info.input_files);
+  ASSERT_EQ(infos[0].output_files, out_info.output_files);
+  ASSERT_EQ(LevelsAndNumbers(infos[0].input_file_infos),
+            LevelsAndNumbers(out_info.input_file_infos));
+  ASSERT_EQ(LevelsAndNumbers(infos[0].output_file_infos),
+            LevelsAndNumbers(out_info.output_file_infos));
+  ASSERT_EQ(infos[0].input_file_infos.size(), 2U);
+  ASSERT_EQ(infos[0].output_file_infos.size(), 1U);
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  ASSERT_EQ(live_files.size(), 1U);
+  ASSERT_EQ(infos[0].output_file_infos[0].file_number,
+            live_files[0].file_number);
+
+  // A trivial move lists the moved file as both input and output
+  CompactionOptions trivial_move;
+  trivial_move.allow_trivial_move = true;
+  ASSERT_OK(db_->CompactFiles(trivial_move, db_->DefaultColumnFamily(),
+                              {live_files[0].name}, /*output_level=*/2));
+  ASSERT_EQ("0,0,1", FilesPerLevel());
+  ASSERT_EQ(listener->other_callbacks_, 0);
+  ASSERT_EQ(listener->subcompactions_begun_, 1);
+  ASSERT_EQ(listener->subcompactions_completed_, 1);
+  infos = listener->Infos();
+  ASSERT_EQ(infos.size(), 2U);
+  ASSERT_OK(infos[1].status);
+  const uint64_t moved = live_files[0].file_number;
+  ASSERT_EQ(LevelsAndNumbers(infos[1].input_file_infos),
+            (std::vector<std::pair<int, uint64_t>>{{1, moved}}));
+  ASSERT_EQ(LevelsAndNumbers(infos[1].output_file_infos),
+            (std::vector<std::pair<int, uint64_t>>{{2, moved}}));
+  ASSERT_EQ(infos[1].stats.num_input_files_trivially_moved, 1U);
+
+  // Invalid input files start no compaction and are not reported
+  ASSERT_EQ(db_->CompactFiles(CompactionOptions(), {"000999.sst"}, 1).code(),
+            Status::kInvalidArgument);
+  ASSERT_EQ(listener->Infos().size(), 2U);
+
+  // A failed compaction is reported with its error. Keep this last: the
+  // error stops the DB.
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::Run():AfterVerifyOutputFiles", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::Corruption("injected");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s =
+      db_->CompactFiles(CompactionOptions(), {live_files[0].name}, 3);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(s.code(), Status::kCorruption);
+  infos = listener->Infos();
+  ASSERT_EQ(infos.size(), 3U);
+  ASSERT_EQ(infos[2].status.code(), Status::kCorruption);
+  ASSERT_EQ(LevelsAndNumbers(infos[2].input_file_infos),
+            (std::vector<std::pair<int, uint64_t>>{{2, moved}}));
+  ASSERT_EQ(listener->other_callbacks_, 0);
+}
+
+TEST_F(EventListenerTest, CompactFilesOutputNotDeletedDuringCallback) {
+  for (const bool full_scan : {false, true}) {
+    SCOPED_TRACE("full_scan=" + std::to_string(full_scan));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    if (full_scan) {
+      // Every purge also lists the DB directory
+      options.delete_obsolete_files_period_micros = 0;
+    }
+    auto listener = std::make_shared<BlockingCompletedListener>(
+        BlockingCompletedListener::Callback::kCompactFiles, /*block_at=*/1);
+    options.listeners.push_back(listener);
+    DestroyAndReopen(options);
+
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK(Put("a", "v" + std::to_string(i)));
+      ASSERT_OK(Put("b", "v" + std::to_string(i)));
+      ASSERT_OK(Flush());
+    }
+    const std::vector<std::string> input_files = LiveFileNames(db_.get());
+    port::Thread compact_files_thread([&]() {
+      ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files,
+                                  /*output_level=*/1));
+    });
+    bool joined = false;
+    auto release_and_join = [&]() {
+      if (!joined) {
+        joined = true;
+        listener->Release();
+        compact_files_thread.join();
+      }
+    };
+    Defer release_on_exit(release_and_join);
+    const std::vector<std::string> output_files = listener->WaitUntilBlocked();
+    ASSERT_EQ(output_files.size(), 1U);
+    const std::string& reported = output_files[0];
+
+    // While OnCompactFilesCompleted() is still running, compact its output
+    // away. CompactFiles() purges obsolete files before returning.
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), {reported},
+                                options.num_levels - 1));
+    ASSERT_OK(env_->FileExists(reported));
+
+    // The first CompactFiles() purges after its callback returns
+    release_and_join();
+    ASSERT_TRUE(env_->FileExists(reported).IsNotFound());
+    ASSERT_EQ("v1", Get("a"));
+    ASSERT_EQ("v1", Get("b"));
+  }
+}
+
+TEST_F(EventListenerTest, IngestedFileNotDeletedDuringOnExternalFileIngested) {
+  for (const bool full_scan : {false, true}) {
+    SCOPED_TRACE("full_scan=" + std::to_string(full_scan));
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    if (full_scan) {
+      // Every purge also lists the DB directory
+      options.delete_obsolete_files_period_micros = 0;
+    }
+    auto* listener = new BlockingCompletedListener(
+        BlockingCompletedListener::Callback::kIngestion, /*block_at=*/1);
+    options.listeners.emplace_back(listener);
+    DestroyAndReopen(options);
+
+    const std::string external_file = dbname_ + "_external.sst";
+    WriteExternalFile(options, external_file, "key", "v0");
+    port::Thread ingest_thread([&]() {
+      ASSERT_OK(db_->IngestExternalFile({external_file},
+                                        IngestExternalFileOptions()));
+    });
+    bool joined = false;
+    auto release_and_join = [&]() {
+      if (!joined) {
+        joined = true;
+        listener->Release();
+        ingest_thread.join();
+      }
+    };
+    Defer release_on_exit(release_and_join);
+    const std::vector<std::string> reported_files =
+        listener->WaitUntilBlocked();
+    ASSERT_EQ(reported_files.size(), 1U);
+    const std::string& reported = reported_files[0];
+
+    // While OnExternalFileIngested is still running, compact the ingested
+    // file away. CompactFiles() purges obsolete files before returning.
+    ASSERT_OK(Put("key", "v1"));
+    ASSERT_OK(Flush());
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(live_files.size(), 2U);
+    std::vector<std::string> input_files;
+    input_files.reserve(live_files.size());
+    for (const auto& file : live_files) {
+      input_files.push_back(file.name);
+    }
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files,
+                                options.num_levels - 1));
+    ASSERT_OK(env_->FileExists(reported));
+
+    // The ingestion purges after its callback returns
+    release_and_join();
+    ASSERT_EQ(env_->FileExists(reported).code(), Status::kNotFound);
+    ASSERT_OK(env_->DeleteFile(external_file));
+    ASSERT_EQ("v1", Get("key"));
+  }
+}
+
+TEST_F(EventListenerTest, FailedIngestionKeepsNoObsoleteFiles) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Recover with Resume() below
+  options.max_bgerror_resume_count = 0;
+  options.listeners.emplace_back(std::make_shared<EventListener>());
+  DestroyAndReopen(options);
+
+  // A prepared ingestion whose commit fails to write the MANIFEST. Files
+  // numbered above its listener entry become obsolete while the commit waits
+  // for the MANIFEST write: an iterator that pinned the inputs of a
+  // compaction is destroyed.
+  const std::string external_file = dbname_ + "_external.sst";
+  WriteExternalFile(options, external_file, "key", "v0");
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion(db_->DefaultColumnFamily(),
+                                      {external_file},
+                                      IngestExternalFileOptions(), &handle));
+  // Each file gets two keys, and the compaction is forced, so that the
+  // compaction rewrites the files rather than moving them
+  CompactRangeOptions rewrite;
+  rewrite.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put("a", "pinned" + std::to_string(i)));
+    ASSERT_OK(Put("b", "pinned" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  std::vector<LiveFileMetaData> pinned_files;
+  db_->GetLiveFilesMetaData(&pinned_files);
+  ASSERT_EQ(pinned_files.size(), 2U);
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  ASSERT_OK(db_->CompactRange(rewrite, nullptr, nullptr));
+  std::atomic<bool> committing{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void* /*arg*/) { committing = true; });
+  SyncPoint::GetInstance()->SetCallBack("VersionSet::LogAndApply:WriteManifest",
+                                        [&](void* /*arg*/) {
+                                          if (committing) {
+                                            iter.reset();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (committing.exchange(false)) {
+          IOStatus injected = IOStatus::IOError("injected");
+          injected.SetRetryable(true);
+          *static_cast<IOStatus*>(arg) = injected;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(db_->CommitFileIngestionHandle(std::move(handle)).code(),
+            Status::kIOError);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(iter, nullptr);
+  // The failed commit deleted the files that its listener entry kept
+  for (const LiveFileMetaData& f : pinned_files) {
+    ASSERT_EQ(env_->FileExists(f.db_path + f.name).code(), Status::kNotFound)
+        << f.name;
+  }
+  uint64_t obsolete_sst_files_size = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kObsoleteSstFilesSize,
+                                  &obsolete_sst_files_size));
+  ASSERT_EQ(obsolete_sst_files_size, 0U);
+  ASSERT_OK(db_->Resume());
+  ASSERT_OK(env_->DeleteFile(external_file));
+
+  // The failed commit released its listener entry, so files made obsolete
+  // afterwards do not stay in VersionSet
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put("a", "v" + std::to_string(i)));
+    ASSERT_OK(Put("b", "v" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(db_->CompactRange(rewrite, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kObsoleteSstFilesSize,
+                                  &obsolete_sst_files_size));
+  ASSERT_EQ(obsolete_sst_files_size, 0U);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

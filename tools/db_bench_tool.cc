@@ -335,6 +335,15 @@ DEFINE_int64(merge_keys, -1,
              "Number of distinct keys to use for MergeRandom and "
              "ReadRandomMergeRandom. "
              "If negative, there will be FLAGS_num keys.");
+DEFINE_int32(
+    sub_block_estimation_mode, 0,
+    "SizeApproximationOptions::sub_block_estimation_mode for "
+    "approximatesizerandom (0=kNone, 1=kBlockCacheOnly, 2=kReadDataBlocks).");
+DEFINE_int64(
+    approximate_size_max_range_keys, 0,
+    "If > 0, cap random range width in approximatesizerandom to at most this "
+    "many key IDs.");
+
 DEFINE_int32(num_column_families, 1, "Number of Column Families to use.");
 
 DEFINE_int32(
@@ -1470,6 +1479,11 @@ DEFINE_bool(charge_blob_cache, false,
             "CacheEntryRoleOptions::charged of "
             "CacheEntryRole::kBlobCache");
 
+DEFINE_bool(charge_readahead_buffer, false,
+            "Setting for "
+            "CacheEntryRoleOptions::charged of "
+            "CacheEntryRole::kReadaheadBuffer");
+
 DEFINE_uint64(backup_rate_limit, 0ull,
               "If non-zero, db_bench will rate limit reads and writes for DB "
               "backup. This "
@@ -1571,6 +1585,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
                   .min_tombstones_for_range_conversion,
               "Setting for CF option min_tombstones_for_range_conversion.");
+
+DEFINE_uint32(range_tombstone_conversion_cache_invalidation_threshold,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .range_tombstone_conversion_cache_invalidation_threshold,
+              "Setting for CF option "
+              "range_tombstone_conversion_cache_invalidation_threshold.");
 
 DEFINE_bool(verify_compression, false,
             "See BlockBasedTableOptions::verify_compression");
@@ -2857,17 +2877,17 @@ class Stats {
   };
 
   SystemClock* clock_;
-  int id_;
+  int id_ = -1;
   uint64_t start_ = 0;
-  uint64_t sine_interval_;
-  uint64_t finish_;
-  double seconds_;
-  uint64_t done_;
-  uint64_t last_report_done_;
-  uint64_t next_report_;
-  uint64_t bytes_;
-  uint64_t last_op_finish_;
-  uint64_t last_report_finish_;
+  uint64_t sine_interval_ = 0;
+  uint64_t finish_ = 0;
+  double seconds_ = 0;
+  uint64_t done_ = 0;
+  uint64_t last_report_done_ = 0;
+  uint64_t next_report_ = 0;
+  uint64_t bytes_ = 0;
+  uint64_t last_op_finish_ = 0;
+  uint64_t last_report_finish_ = 0;
   OperationHistograms hist_;
   std::shared_ptr<IntervalStatsState> interval_stats_;
   std::string message_;
@@ -3634,7 +3654,7 @@ inline void ArmFatalShutdownWatchdog() {
 struct SharedState {
   port::Mutex mu;
   port::CondVar cv;
-  int total;
+  int total = 0;
   int perf_level;
   std::shared_ptr<RateLimiter> write_rate_limiter;
   std::shared_ptr<RateLimiter> read_rate_limiter;
@@ -3645,9 +3665,9 @@ struct SharedState {
   //    (3) running
   //    (4) done
 
-  long num_initialized;
-  long num_done;
-  bool start;
+  long num_initialized = 0;
+  long num_done = 0;
+  bool start = false;
 
   // Cooperative fatal-error handling for worker threads. When a worker hits a
   // fatal error mid-operation it records the error here and unwinds (returns
@@ -3783,7 +3803,7 @@ struct ThreadState {
   int tid;        // 0..n-1 when running in n threads
   Random64 rand;  // Has different seeds for different threads
   Stats stats;
-  SharedState* shared;
+  SharedState* shared = nullptr;
 
   explicit ThreadState(int index, int my_seed)
       : tid(index), rand(*seed_base + my_seed) {}
@@ -3843,10 +3863,10 @@ class Benchmark {
   int total_thread_count_;
   int64_t keys_per_prefix_;
   int64_t entries_per_batch_;
-  int64_t writes_before_delete_range_;
-  int64_t writes_per_range_tombstone_;
-  int64_t range_tombstone_width_;
-  int64_t max_num_range_tombstones_;
+  int64_t writes_before_delete_range_ = 0;
+  int64_t writes_per_range_tombstone_ = 0;
+  int64_t range_tombstone_width_ = 0;
+  int64_t max_num_range_tombstones_ = 0;
   ReadOptions read_options_;
   WriteOptions write_options_;
   std::shared_ptr<ROCKSDB_NAMESPACE::IndexFactory> udi_factory_;
@@ -3854,7 +3874,7 @@ class Benchmark {
   TraceOptions trace_options_;
   TraceOptions block_cache_trace_options_;
   int64_t reads_;
-  int64_t deletes_;
+  int64_t deletes_ = 0;
   double read_random_exp_range_;
   int64_t writes_;
   int64_t readwrites_;
@@ -6195,6 +6215,11 @@ class Benchmark {
            {/*.charged = */ FLAGS_charge_blob_cache
                 ? CacheEntryRoleOptions::Decision::kEnabled
                 : CacheEntryRoleOptions::Decision::kDisabled}});
+      block_based_options.cache_usage_options.options_overrides.insert(
+          {CacheEntryRole::kReadaheadBuffer,
+           {/*.charged = */ FLAGS_charge_readahead_buffer
+                ? CacheEntryRoleOptions::Decision::kEnabled
+                : CacheEntryRoleOptions::Decision::kDisabled}});
       block_based_options.block_size = FLAGS_block_size;
       block_based_options.block_restart_interval = FLAGS_block_restart_interval;
       block_based_options.index_block_restart_interval =
@@ -6560,6 +6585,8 @@ class Benchmark {
         FLAGS_memtable_op_scan_flush_trigger;
     options.min_tombstones_for_range_conversion =
         FLAGS_min_tombstones_for_range_conversion;
+    options.range_tombstone_conversion_cache_invalidation_threshold =
+        FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
     options.compaction_options_universal.reduce_file_locking =
         FLAGS_universal_reduce_file_locking;
   }
@@ -6746,6 +6773,7 @@ class Benchmark {
         FLAGS_num_hot_column_families = FLAGS_num_column_families;
       }
       std::vector<ColumnFamilyDescriptor> column_families;
+      column_families.reserve(num_hot);
       for (size_t i = 0; i < num_hot; i++) {
         column_families.emplace_back(ColumnFamilyName(i),
                                      ColumnFamilyOptions(options));
@@ -7027,9 +7055,10 @@ class Benchmark {
       std::vector<std::string> children;
       Status list_status = FLAGS_env->GetChildren(output_directory, &children);
       if (list_status.ok()) {
+        const std::string dir_prefix = output_directory + "/";
         for (const auto& child : children) {
           if (child != "." && child != "..") {
-            std::string child_path = output_directory + "/" + child;
+            std::string child_path = dir_prefix + child;
             Status del_status = FLAGS_env->DeleteFile(child_path);
             if (!del_status.ok()) {
               fprintf(stderr, "Warning: Failed to delete file %s: %s\n",
@@ -7521,11 +7550,11 @@ class Benchmark {
           // start inserting the selective deletes) starting_idx = index in the
           // keygen of the rand_num to generate the key of the first KV entry to
           // delete (= key of the first selective delete).
-          disposable_entries_q[id].push(std::make_pair(
+          disposable_entries_q[id].emplace(
               FLAGS_env->NowMicros() +
                   FLAGS_disposable_entries_delete_delay /* timestamp */,
               disposable_entries_index[id] - kNumDispAndPersEntries
-              /*starting idx*/));
+              /*starting idx*/);
         }
         if (writes_per_range_tombstone_ > 0 &&
             num_written > writes_before_delete_range_ &&
@@ -9312,20 +9341,41 @@ class Benchmark {
       ranges.emplace_back(lkeys.back(), rkeys.back());
       sizes.push_back(0);
     }
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            FLAGS_sub_block_estimation_mode);
     auto duration = thread->shared->MakeDuration(FLAGS_duration, reads_);
     while (!duration.Done(1)) {
       DB* db = SelectDB(thread);
       for (size_t i = 0; i < batch_size; ++i) {
         int64_t lkey = GetRandomKey(&thread->rand);
-        int64_t rkey = GetRandomKey(&thread->rand);
-        if (lkey > rkey) {
-          std::swap(lkey, rkey);
+        int64_t rkey;
+        if (FLAGS_approximate_size_max_range_keys > 0) {
+          const int64_t max_delta =
+              std::min(FLAGS_approximate_size_max_range_keys,
+                       std::max<int64_t>(1, FLAGS_num - lkey));
+          rkey = lkey +
+                 static_cast<int64_t>(
+                     thread->rand.Uniform(static_cast<uint64_t>(max_delta))) +
+                 1;
+        } else {
+          rkey = GetRandomKey(&thread->rand);
+          if (lkey > rkey) {
+            std::swap(lkey, rkey);
+          }
         }
         GenerateKeyFromInt(lkey, FLAGS_num, &lkeys[i]);
         GenerateKeyFromInt(rkey, FLAGS_num, &rkeys[i]);
       }
-      db->GetApproximateSizes(
-          ranges.data(), static_cast<int>(entries_per_batch_), sizes.data());
+      Status s = db->GetApproximateSizes(
+          sao, db->DefaultColumnFamily(), ranges.data(),
+          static_cast<int>(entries_per_batch_), sizes.data());
+      if (!s.ok()) {
+        thread->shared->SetFatal(s, "GetApproximateSizes");
+        return;
+      }
       num_sizes += entries_per_batch_;
       for (int64_t size : sizes) {
         size_sum += size;
@@ -9377,7 +9427,7 @@ class Benchmark {
    public:
     std::vector<int> type_;
     std::vector<double> ratio_;
-    int range_;
+    int range_ = 0;
 
     QueryDecider() = default;
     ~QueryDecider() = default;
@@ -9477,7 +9527,7 @@ class Benchmark {
 
         // Step 3. For each key-range, we calculate its position in the
         // [0, amplify] range, including the start, the size (keyrange_access)
-        KeyrangeUnit p_unit;
+        KeyrangeUnit p_unit{};
         p_unit.keyrange_start = keyrange_start;
         if (0.0 >= keyrange_p) {
           p_unit.keyrange_access = 0;
@@ -12202,6 +12252,13 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     fprintf(stderr,
             "`-bgwriter_num` must be less than or equal to `-num` when "
             "`-use_existing_keys` is set\n");
+    db_bench_exit(1);
+  }
+  if (FLAGS_sub_block_estimation_mode < 0 ||
+      FLAGS_sub_block_estimation_mode > 2) {
+    fprintf(stderr,
+            "Invalid -sub_block_estimation_mode=%d (expected 0, 1, or 2)\n",
+            FLAGS_sub_block_estimation_mode);
     db_bench_exit(1);
   }
 

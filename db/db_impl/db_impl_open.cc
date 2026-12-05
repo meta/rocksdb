@@ -167,28 +167,10 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
   }
 
   ImmutableDBOptions immutable_db_options(result);
-  if (!immutable_db_options.IsWalDirSameAsDBPath()) {
-    // Either the WAL dir and db_paths[0]/db_name are not the same, or we
-    // cannot tell for sure. In either case, assume they're different and
-    // explicitly cleanup the trash log files (bypass DeleteScheduler)
-    // Do this first so even if we end up calling
-    // DeleteScheduler::CleanupDirectory on the same dir later, it will be
-    // safe
-    std::vector<std::string> filenames;
-    IOOptions io_opts;
-    io_opts.do_not_recurse = true;
-    const auto& wal_dir = immutable_db_options.GetWalDir();
-    Status s = immutable_db_options.fs->GetChildren(
-        wal_dir, io_opts, &filenames, /*IODebugContext*=*/nullptr);
-    s.PermitUncheckedError();  //**TODO: What to do on error?
-    for (std::string& filename : filenames) {
-      if (filename.find(".log.trash", filename.length() -
-                                          std::string(".log.trash").length()) !=
-          std::string::npos) {
-        std::string trash_file = wal_dir + "/" + filename;
-        result.env->DeleteFile(trash_file).PermitUncheckedError();
-      }
-    }
+  if (!read_only && !immutable_db_options.IsWalDirSameAsDBPath()) {
+    DeleteScheduler::CleanupWALDirectory(result.env,
+                                         immutable_db_options.GetWalDir())
+        .PermitUncheckedError();
   }
 
   // Create a default SstFileManager for purposes of tracking compaction size
@@ -254,9 +236,9 @@ Status DBImpl::ValidateOptions(
 }
 
 Status DBImpl::ValidateOptions(const DBOptions& db_options) {
-  if (db_options.read_io_executor_threads <= 0) {
+  if (db_options.read_io_executor_threads < 0) {
     return Status::InvalidArgument(
-        "read_io_executor_threads must be greater than zero");
+        "read_io_executor_threads must not be negative");
   }
 
   if (db_options.db_paths.size() > 4) {
@@ -311,6 +293,11 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
         "atomic_flush is incompatible with enable_pipelined_write");
   }
 
+  if (db_options.two_write_queues && db_options.enable_pipelined_write) {
+    return Status::InvalidArgument(
+        "two_write_queues is incompatible with enable_pipelined_write");
+  }
+
   if (db_options.use_direct_io_for_flush_and_compaction &&
       0 == db_options.writable_file_max_buffer_size) {
     return Status::InvalidArgument(
@@ -352,9 +339,12 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log, "Creating manifest 1 \n");
   const std::string manifest = DescriptorFileName(dbname_, 1);
+  IOOptions manifest_io_opts;
+  manifest_io_opts.type = IOType::kManifest;
   {
-    if (fs_->FileExists(manifest, IOOptions(), nullptr).ok()) {
-      fs_->DeleteFile(manifest, IOOptions(), nullptr).PermitUncheckedError();
+    if (fs_->FileExists(manifest, manifest_io_opts, nullptr).ok()) {
+      fs_->DeleteFile(manifest, manifest_io_opts, nullptr)
+          .PermitUncheckedError();
     }
     std::unique_ptr<FSWritableFile> file;
     FileOptions file_options = fs_->OptimizeForManifestWrite(file_options_);
@@ -364,6 +354,7 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
       file_options.temperature =
           immutable_db_options_.metadata_write_temperature;
     }
+    file_options.io_options.type = IOType::kManifest;
     s = NewWritableFile(fs_.get(), manifest, &file, file_options);
     if (!s.ok()) {
       return s;
@@ -396,7 +387,7 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
           manifest.substr(manifest.find_last_of("/\\") + 1));
     }
   } else {
-    fs_->DeleteFile(manifest, IOOptions(), nullptr).PermitUncheckedError();
+    fs_->DeleteFile(manifest, manifest_io_opts, nullptr).PermitUncheckedError();
   }
   return s;
 }
@@ -538,6 +529,10 @@ Status DBImpl::Recover(
           immutable_db_options_.use_direct_io_for_compaction_reads;
       const std::string& fname =
           manifest_path.empty() ? current_fname : manifest_path;
+      // This probe opens CURRENT, or under best-efforts recovery the MANIFEST
+      // in manifest_path; tag the open with the type of the file it opens.
+      customized_fs.io_options.type =
+          manifest_path.empty() ? IOType::kMetadata : IOType::kManifest;
       s = fs_->NewRandomAccessFile(fname, customized_fs, &idfile, nullptr);
       if (!s.ok()) {
         std::string error_str = s.ToString();
@@ -2281,13 +2276,9 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           s = Status::Corruption(msg);
         }
       }
-      // Only verify on table with format collects table properties
       const auto& mutable_cf_options = cfd->GetLatestMutableCFOptions();
       if (s.ok() &&
-          (mutable_cf_options.table_factory->IsInstanceOf(
-               TableFactory::kBlockBasedTableName()) ||
-           mutable_cf_options.table_factory->IsInstanceOf(
-               TableFactory::kPlainTableName())) &&
+          mutable_cf_options.table_factory->IsRecordCountSupported() &&
           flush_stats.num_output_records != temp_table_proerties.num_entries) {
         std::string msg =
             "Number of keys in flush output SST files does not match "
@@ -2714,6 +2705,11 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   s = ValidateOptions(db_options, column_families);
   if (!s.ok()) {
     return s;
+  }
+  if (seq_per_batch && db_options.enable_pipelined_write) {
+    return Status::NotSupported(
+        "enable_pipelined_write is incompatible with seq_per_batch "
+        "(WritePrepared and WriteUnprepared transactions)");
   }
 
   *dbptr = nullptr;

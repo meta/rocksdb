@@ -25,6 +25,7 @@
 
 #include "db/wide/wide_columns_helper.h"
 #include "db_stress_tool/db_stress_common.h"
+#include "monitoring/thread_status_util.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "utilities/fault_injection_fs.h"
 
@@ -103,6 +104,49 @@ std::optional<std::pair<int64_t, int64_t>> PickAtomicReplaceRange(
   return candidates[thread->rand.Uniform(static_cast<int>(candidates.size()))];
 }
 
+// Turns off this thread's read and metadata-read error injection for the
+// lifetime of this object, then restores each switch to the state it had
+// before. VerifyDb() uses it around the secondary checks, which must not see
+// injected errors.
+class ScopedReadErrorInjectionOff {
+ public:
+  explicit ScopedReadErrorInjectionOff(FaultInjectionTestFS* fs) : fs_(fs) {
+    if (fs_ != nullptr) {
+      read_was_on_ =
+          fs_->IsThreadLocalErrorInjectionEnabled(FaultInjectionIOType::kRead);
+      metadata_read_was_on_ = fs_->IsThreadLocalErrorInjectionEnabled(
+          FaultInjectionIOType::kMetadataRead);
+      fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+      fs_->DisableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataRead);
+    }
+  }
+
+  ~ScopedReadErrorInjectionOff() {
+    if (fs_ == nullptr) {
+      return;
+    }
+    if (read_was_on_) {
+      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+    }
+    if (metadata_read_was_on_) {
+      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kMetadataRead);
+    }
+  }
+
+  ScopedReadErrorInjectionOff(const ScopedReadErrorInjectionOff&) = delete;
+  ScopedReadErrorInjectionOff& operator=(const ScopedReadErrorInjectionOff&) =
+      delete;
+  ScopedReadErrorInjectionOff(ScopedReadErrorInjectionOff&&) = delete;
+  ScopedReadErrorInjectionOff& operator=(ScopedReadErrorInjectionOff&&) =
+      delete;
+
+ private:
+  FaultInjectionTestFS* const fs_;
+  bool read_was_on_ = false;
+  bool metadata_read_was_on_ = false;
+};
+
 bool IsRetryableAtomicReplaceError(const Status& status) {
   return status.IsTryAgain() ||
          (status.IsInvalidArgument() &&
@@ -111,6 +155,54 @@ bool IsRetryableAtomicReplaceError(const Status& status) {
               std::string::npos);
 }
 
+// The read-your-own-write check in TestMultiGet() and TestMultiGetEntity()
+// adds random writes to a transaction, reads, and then rolls the transaction
+// back. With the WRITE_UNPREPARED write policy and a nonzero
+// --txn_write_batch_flush_threshold, these writes and the rollback write to the
+// DB. An object of this class covers one such write or rollback:
+// - It sets the thread operation to OP_UNKNOWN. The caller runs under
+//   OP_MULTIGET or OP_MULTIGETENTITY, and the env wrapper then expects every IO
+//   on this thread to be a read of that kind.
+// - It turns off injected write faults on this thread. The check tests reads,
+//   and without the flush threshold these writes do no IO at all, so no fault
+//   coverage is lost.
+// The destructor restores the thread operation and turns write faults back on
+// without reading the earlier state, because OperateDb() keeps the write fault
+// types turned on between operations.
+// If a thread has no fault context of a type, turning it on does nothing.
+class ScopedReadYourOwnWriteTxnWrite {
+ public:
+  explicit ScopedReadYourOwnWriteTxnWrite(FaultInjectionTestFS* fault_fs)
+      : fault_fs_(fault_fs),
+        saved_thread_op_(ThreadStatusUtil::GetThreadOperation()) {
+    ThreadStatusUtil::SetThreadOperation(
+        ThreadStatus::OperationType::OP_UNKNOWN);
+    if (fault_fs_) {
+      fault_fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+      fault_fs_->DisableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataWrite);
+    }
+  }
+  ~ScopedReadYourOwnWriteTxnWrite() {
+    if (fault_fs_) {
+      fault_fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+      fault_fs_->EnableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataWrite);
+    }
+    ThreadStatusUtil::SetThreadOperation(saved_thread_op_);
+  }
+  ScopedReadYourOwnWriteTxnWrite(const ScopedReadYourOwnWriteTxnWrite&) =
+      delete;
+  ScopedReadYourOwnWriteTxnWrite& operator=(
+      const ScopedReadYourOwnWriteTxnWrite&) = delete;
+  ScopedReadYourOwnWriteTxnWrite(ScopedReadYourOwnWriteTxnWrite&&) = delete;
+  ScopedReadYourOwnWriteTxnWrite& operator=(ScopedReadYourOwnWriteTxnWrite&&) =
+      delete;
+
+ private:
+  FaultInjectionTestFS* const fault_fs_;
+  const ThreadStatus::OperationType saved_thread_op_;
+};
 }  // namespace
 
 class NonBatchedOpsStressTest : public StressTest {
@@ -184,10 +276,12 @@ class NonBatchedOpsStressTest : public StressTest {
         method = VerificationMethod::kGet;
       }
       if (method == VerificationMethod::kGetMergeOperands &&
-          (!FLAGS_use_merge || FLAGS_enable_blob_files)) {
+          (!FLAGS_use_merge ||
+           (FLAGS_enable_blob_files && !FLAGS_enable_blob_direct_write))) {
         // GetMergeOperands only makes sense when merge operands are being
-        // generated, and stacked BlobDB does not support exposing raw merge
-        // operands for blob-indexed values.
+        // generated. Blob direct write runs use it to check the raw operands
+        // of blob base values. Other blob runs keep their earlier exclusion,
+        // which this test does not revisit.
         method = VerificationMethod::kGet;
       }
 
@@ -337,6 +431,10 @@ class NonBatchedOpsStressTest : public StressTest {
             }
           }
 
+          // The catch-up and the reads below check the secondary, so they
+          // run without injected read errors.
+          ScopedReadErrorInjectionOff no_read_errors(
+              db_fault_injection_fs_.get());
           Status s = secondary_db_->TryCatchUpWithPrimary();
 #ifndef NDEBUG
           uint64_t manifest_num =
@@ -347,8 +445,9 @@ class NonBatchedOpsStressTest : public StressTest {
 #endif
 
           if (!s.ok()) {
-            VerificationAbort(shared,
-                              "Secondary failed to catch up to the primary");
+            VerificationAbort(
+                shared,
+                "Secondary failed to catch up to the primary: " + s.ToString());
           }
 
           ManagedSnapshot secondary_snapshot(secondary_db_.get());
@@ -367,14 +466,6 @@ class NonBatchedOpsStressTest : public StressTest {
             const std::string key = Key(i);
             std::string from_db;
 
-            // Temporarily disable error injection to verify the secondary
-            if (db_fault_injection_fs_) {
-              db_fault_injection_fs_->DisableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kRead);
-              db_fault_injection_fs_->DisableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kMetadataRead);
-            }
-
             s = DbStressGet(secondary_db_.get(), secondary_options,
                             secondary_cfhs_[cf], key, &from_db);
 
@@ -385,14 +476,6 @@ class NonBatchedOpsStressTest : public StressTest {
             MaybeTestGetEntityLazy(thread, ReadOptions(), secondary_cfhs_[cf],
                                    key, /*eager_reference=*/nullptr,
                                    secondary_db_.get());
-
-            // Re-enable error injection after verifying the secondary
-            if (db_fault_injection_fs_) {
-              db_fault_injection_fs_->EnableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kRead);
-              db_fault_injection_fs_->EnableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kMetadataRead);
-            }
 
             assert(!pre_read_expected_values.empty() &&
                    static_cast<size_t>(i - start) <
@@ -1251,7 +1334,11 @@ class NonBatchedOpsStressTest : public StressTest {
       db_->ReleaseSnapshot(readoptionscopy.snapshot);
     }
     if (use_txn) {
-      txn->Rollback().PermitUncheckedError();
+      {
+        ScopedReadYourOwnWriteTxnWrite scoped_write(
+            db_fault_injection_fs_.get());
+        txn->Rollback().PermitUncheckedError();
+      }
       // Enable back error injection disbled for transactions
       if (db_fault_injection_fs_) {
         db_fault_injection_fs_->EnableThreadLocalErrorInjection(
@@ -1787,7 +1874,11 @@ class NonBatchedOpsStressTest : public StressTest {
                       return txn->GetEntity(read_opts_copy, cfh, key, result);
                     });
 
-      txn->Rollback().PermitUncheckedError();
+      {
+        ScopedReadYourOwnWriteTxnWrite scoped_write(
+            db_fault_injection_fs_.get());
+        txn->Rollback().PermitUncheckedError();
+      }
       // Enable back error injection disbled for transactions
       if (db_fault_injection_fs_) {
         db_fault_injection_fs_->EnableThreadLocalErrorInjection(
@@ -2168,6 +2259,14 @@ class NonBatchedOpsStressTest : public StressTest {
     const uint32_t value_base = pending_expected_value.GetFinalValueBase();
     const size_t sz = GenerateValue(value_base, value, sizeof(value));
     const Slice v(value, sz);
+    // With blob direct write, about half of the writes use Put() instead of
+    // Merge(), so merge operands also land on large values that direct write
+    // stores in blob files. The merge operator of this test keeps only the
+    // newest operand, so a Put() and a Merge() of the same value give the same
+    // result. The choice is made once, so a retried write repeats it.
+    const bool use_merge =
+        FLAGS_use_merge &&
+        !(FLAGS_enable_blob_direct_write && thread->rand.OneIn(2));
 
     uint64_t wait_for_recover_start_time = 0;
     do {
@@ -2202,7 +2301,7 @@ class NonBatchedOpsStressTest : public StressTest {
         if (s.ok()) {
           s = db_->Write(write_opts, &wb);
         }
-      } else if (FLAGS_use_merge) {
+      } else if (use_merge) {
         if (!FLAGS_use_txn) {
           if (FLAGS_user_timestamp_size == 0) {
             if (FLAGS_ingest_wbwi_one_in &&
@@ -2719,14 +2818,17 @@ class NonBatchedOpsStressTest : public StressTest {
     }
 
     std::vector<ExternalSstFileInfo> file_infos(data_file_count);
-    // Embedded blobs are only supported by block-based table format_version >=
-    // 7 (the default db_stress table factory is block-based).
+    const auto* block_based_table_options =
+        options_.table_factory->GetOptions<BlockBasedTableOptions>();
+    // Embedded blobs are supported only by a block-based table whose active
+    // format version is at least 7.
     const bool use_embedded_blobs =
         FLAGS_ingest_external_file_with_embedded_blobs &&
-        FLAGS_format_version >= 7;
-    // Set the embedded-blob threshold so that only the largest values generated
-    // by GenerateValue() (size kRandomValueMaxFactor * value_size_mult) are
-    // written as same-file blob records; smaller values stay inline.
+        block_based_table_options != nullptr &&
+        block_based_table_options->format_version >= 7;
+    // This threshold is the largest value size of the default value format.
+    // Structured values have other sizes, so any of them at least this large
+    // is written as a same-file blob record.
     SstFileWriterEmbeddedBlobOptions embedded_blob_options;
     embedded_blob_options.min_blob_size =
         static_cast<uint64_t>(kRandomValueMaxFactor) * FLAGS_value_size_mult;
@@ -3160,6 +3262,7 @@ class NonBatchedOpsStressTest : public StressTest {
     std::vector<ExpectedValue> pre_read_expected_values;
     std::vector<ExpectedValue> post_read_expected_values;
 
+    pre_read_expected_values.reserve(expected_values_size);
     for (int64_t i = 0; i < static_cast<int64_t>(expected_values_size); ++i) {
       pre_read_expected_values.push_back(
           shared->Get(rand_column_family, i + lb));
@@ -3187,6 +3290,7 @@ class NonBatchedOpsStressTest : public StressTest {
       iter = std::unique_ptr<Iterator>(db_->NewIterator(ro, cfh));
     }
 
+    post_read_expected_values.reserve(expected_values_size);
     for (int64_t i = 0; i < static_cast<int64_t>(expected_values_size); ++i) {
       post_read_expected_values.push_back(
           shared->Get(rand_column_family, i + lb));
@@ -3830,8 +3934,15 @@ class NonBatchedOpsStressTest : public StressTest {
         thread->shared->Get(column_family, key);
     bool may_exist = !ExpectedValueHelper::MustHaveNotExisted(expected_value,
                                                               expected_value);
-    if (!shared->AllowsOverwrite(key) && may_exist) {
-      // Just do read your write checks for keys that allow overwrites.
+    if (!shared->AllowsOverwrite(key) &&
+        (may_exist || FLAGS_txn_write_batch_flush_threshold > 0)) {
+      // Just do read your write checks for keys that allow overwrites. With a
+      // nonzero --txn_write_batch_flush_threshold, the writes of this check
+      // reach the DB (see ScopedReadYourOwnWriteTxnWrite), so skip every key
+      // that does not allow overwrites. The check could otherwise write a
+      // Delete for a key that must only be deleted with SingleDelete. It also
+      // avoids a race: "may_exist" is read before the transaction locks the
+      // key, so a concurrent first Put could make this write a second Put.
       return;
     }
 
@@ -3862,6 +3973,9 @@ class NonBatchedOpsStressTest : public StressTest {
 
       ExpectedValue new_expected_value;
 
+      // The write can write the batch of the transaction to the DB. See
+      // ScopedReadYourOwnWriteTxnWrite.
+      ScopedReadYourOwnWriteTxnWrite scoped_write(db_fault_injection_fs_.get());
       switch (op) {
         case Op::PutOrPutEntity:
         case Op::Merge: {
@@ -3876,7 +3990,18 @@ class NonBatchedOpsStressTest : public StressTest {
           const size_t sz = GenerateValue(value_base, value, sizeof(value));
           const Slice v(value, sz);
 
-          if (op == Op::PutOrPutEntity || !FLAGS_use_merge) {
+          // With a nonzero --txn_write_batch_flush_threshold, a Merge of this
+          // check can reach the DB before the transaction is rolled back. With
+          // --txn_rollback_merge_operands=false, the rollback does not undo
+          // merge operands that are in the DB, which is the documented behavior
+          // of TransactionDBOptions::rollback_merge_operands. The merge operand
+          // would then stay visible and break the expected values, so this case
+          // writes a Put instead.
+          const bool merge_may_stay_after_rollback =
+              FLAGS_txn_write_batch_flush_threshold > 0 &&
+              !FLAGS_txn_rollback_merge_operands;
+          if (op == Op::PutOrPutEntity || !FLAGS_use_merge ||
+              merge_may_stay_after_rollback) {
             if (FLAGS_use_put_entity_one_in > 0 &&
                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
               s = txn->PutEntity(cfh, k, GenerateWideColumns(value_base, v));

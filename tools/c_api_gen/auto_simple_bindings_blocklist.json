@@ -50,6 +50,11 @@
           "reason": "Non-owning pointer paired with the legacy C read-options factory shim; the C wrapper owns a shared_ptr and stores this borrowed pointer."
         },
         {
+          "field": "io_debug_context",
+          "policy": "manual",
+          "reason": "Borrowed C++ IODebugContext with shared diagnostic state; exposing it to C requires an explicit opaque-handle ownership and lifetime design, not a generated pointer setter."
+        },
+        {
           "field": "request_id",
           "policy": "manual",
           "reason": "Needs pointer, slice, callback, or other non-trivial C binding policy that the simple generator cannot infer."

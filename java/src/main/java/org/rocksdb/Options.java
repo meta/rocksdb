@@ -2002,6 +2002,17 @@ public class Options extends RocksObject
   }
 
   @Override
+  public Options setRangeTombstoneConversionCacheInvalidationThreshold(final int threshold) {
+    setRangeTombstoneConversionCacheInvalidationThreshold(nativeHandle_, threshold);
+    return this;
+  }
+
+  @Override
+  public int rangeTombstoneConversionCacheInvalidationThreshold() {
+    return rangeTombstoneConversionCacheInvalidationThreshold(nativeHandle_);
+  }
+
+  @Override
   public Options setCompactionThreadLimiter(final ConcurrentTaskLimiter compactionThreadLimiter) {
     setCompactionThreadLimiter(nativeHandle_, compactionThreadLimiter.nativeHandle_);
     this.compactionThreadLimiter_ = compactionThreadLimiter;
@@ -2506,6 +2517,9 @@ public class Options extends RocksObject
   private static native void setMinTombstonesForRangeConversion(
       final long handle, final int minTombstonesForRangeConversion);
   private static native int minTombstonesForRangeConversion(final long handle);
+  private static native void setRangeTombstoneConversionCacheInvalidationThreshold(
+      final long handle, final int threshold);
+  private static native int rangeTombstoneConversionCacheInvalidationThreshold(final long handle);
   private static native void setCompactionThreadLimiter(
       final long nativeHandle_, final long newLimiterHandle);
   private static native void setAvoidUnnecessaryBlockingIO(

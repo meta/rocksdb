@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -1370,9 +1371,71 @@ TEST_F(DBBasicTest, ReadOnlyDB) {
             Status::Code::kNotSupported);
 
   std::vector<ColumnFamilyDescriptor> cfds;
-  cfds.push_back({"blah", options});
+  cfds.emplace_back("blah", options);
   ASSERT_EQ(db_->CreateColumnFamilies(cfds, &cfhs).code(),
             Status::Code::kNotSupported);
+}
+
+// A read-only DB can be open while a primary uses the same DB folder, which
+// only the primary may write. So column family drops on a read-only DB must
+// return NotSupported and leave the folder as it was. With
+// track_options_file_number_in_manifest, a drop first writes an OPTIONS file,
+// so both values are checked.
+TEST_F(DBBasicTest, ReadOnlyDBColumnFamilyDropNotSupported) {
+  for (bool track_options_file : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track_options_file));
+    Options options = CurrentOptions();
+    options.track_options_file_number_in_manifest = track_options_file;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    ASSERT_OK(Put(1, "foo", "v1"));
+    ASSERT_OK(Flush(1));
+    Close();
+
+    std::vector<ColumnFamilyHandle*> read_only_handles;
+    std::unique_ptr<DB> read_only_db;
+    ASSERT_OK(DB::OpenForReadOnly(
+        options, dbname_,
+        {ColumnFamilyDescriptor(kDefaultColumnFamilyName, options),
+         ColumnFamilyDescriptor("pikachu", options)},
+        &read_only_handles, &read_only_db));
+    // The handles must be destroyed before the DB closes, also when an assert
+    // below fails.
+    Defer destroy_handles([&]() {
+      for (ColumnFamilyHandle* handle : read_only_handles) {
+        EXPECT_OK(read_only_db->DestroyColumnFamilyHandle(handle));
+      }
+    });
+    ASSERT_EQ(2, read_only_handles.size());
+
+    // The read-only open can write the info log, so the folder is read after
+    // the open.
+    const auto read_folder = [&](std::vector<std::string>* children,
+                                 std::string* current) {
+      ASSERT_OK(env_->GetChildren(dbname_, children));
+      std::sort(children->begin(), children->end());
+      ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), current));
+    };
+    std::vector<std::string> children_before;
+    std::string current_before;
+    read_folder(&children_before, &current_before);
+
+    Status s = read_only_db->DropColumnFamily(read_only_handles[1]);
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+    s = read_only_db->DropColumnFamilies({read_only_handles[1]});
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+
+    std::vector<std::string> children_after;
+    std::string current_after;
+    read_folder(&children_after, &current_after);
+    ASSERT_EQ(children_before, children_after);
+    ASSERT_EQ(current_before, current_after);
+    std::string value;
+    ASSERT_OK(
+        read_only_db->Get(ReadOptions(), read_only_handles[1], "foo", &value));
+    ASSERT_EQ("v1", value);
+  }
 }
 
 TEST_F(DBBasicTest, ReadOnlyDBFlushWAL) {
@@ -5738,6 +5801,53 @@ TEST_F(DBBasicTest, BestEffortsRecoveryWithVersionBuildingFailure) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+// Recovery replays the MANIFEST onto an empty base Version, so the recovered
+// LSM shape is only checked when the final Version is built. That failure has
+// to fail DB::Open; if it is lost, the column family opens with no files and
+// they become deletion candidates.
+TEST_F(DBBasicTest, OpenFailsWhenRecoveredVersionFailsConsistencyCheck) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "value_a"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "value_b"));
+  ASSERT_OK(Flush());
+  Close();
+
+  // The file-pair hook only fires for a level holding at least two files.
+  // During recovery that is the recovered Version, never the empty replay base,
+  // so it targets the one check that runs after the edits are applied. An
+  // injection on every check would fail replay itself and never reach that
+  // check.
+  bool armed = false;
+  bool injected = false;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack("VersionBuilder::CheckConsistency0",
+                                        [&](void*) { armed = !injected; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn", [&](void* arg) {
+        if (armed) {
+          ASSERT_NE(nullptr, arg);
+          *static_cast<Status*>(arg) = Status::Corruption("Inject corruption");
+          armed = false;
+          injected = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status s = TryReopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  ASSERT_TRUE(injected);
+
+  Reopen(options);
+  ASSERT_EQ("value_a", Get("a"));
+  ASSERT_EQ("value_b", Get("b"));
+}
+
 namespace {
 class TableFileListener : public EventListener {
  public:
@@ -6275,6 +6385,7 @@ TEST_F(DBBasicTest, ConcurrentlyCloseDB) {
   Options options = CurrentOptions();
   DestroyAndReopen(options);
   std::vector<std::thread> workers;
+  workers.reserve(10);
   for (int i = 0; i < 10; i++) {
     workers.emplace_back([&]() {
       auto s = db_->Close();
@@ -6987,9 +7098,9 @@ class DeadlineFS : public FileSystemWrapper {
 
  private:
   // The number of IOs to trigger the delay after
-  int delay_trigger_;
+  int delay_trigger_ = 0;
   // Current IO count
-  int io_count_;
+  int io_count_ = 0;
   // ReadOptions deadline for the Get/MultiGet/Iterator
   std::chrono::microseconds deadline_;
   // ReadOptions io_timeout for the Get/MultiGet/Iterator

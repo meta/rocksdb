@@ -6,10 +6,12 @@
 #ifdef GFLAGS
 #pragma once
 
+#include <atomic>
 #include <cinttypes>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "db_stress_tool/db_stress_compaction_service.h"
 #include "db_stress_tool/db_stress_shared_state.h"
@@ -22,6 +24,7 @@
 #include "rocksdb/unique_id.h"
 #include "util/atomic.h"
 #include "util/gflags_compat.h"
+#include "util/hash.h"
 #include "util/random.h"
 #include "utilities/fault_injection_fs.h"
 DECLARE_int32(compact_files_one_in);
@@ -68,50 +71,68 @@ class DbStressListener : public EventListener {
 
   ~DbStressListener() override { assert(num_pending_file_creations_ == 0); }
 
-  void OnDBShutdownBegin(DB* /*db*/) override { shutting_down_.Store(true); }
+  void OnDBShutdownBegin(DB* db) override {
+    // Remote compaction workers (DB::OpenAndCompact) share this listener and
+    // close their own DB instance after every job, which says nothing about
+    // the primary DB's compaction tracking. Until the primary DB is
+    // registered (for example, a DB closed during a failed open), treat any
+    // shutdown as the primary's.
+    DB* primary_db = primary_db_.Load();
+    if (primary_db == nullptr || db == primary_db) {
+      shutting_down_.Store(true);
+    }
+  }
 
-  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+  // Registers the primary DB's root DB (the DB* passed to OnDBShutdownBegin)
+  // once it is open.
+  void SetPrimaryDb(DB* root_db) { primary_db_.Store(root_db); }
+
+  void OnFlushCompleted(DB* db, const FlushJobInfo& info) override {
     assert(IsValidColumnFamilyName(info.cf_name));
     VerifyFilePath(info.file_path);
+    const std::vector<uint64_t> reported_files{info.file_number};
+    AddReportedFiles(reported_files);
     // pretending doing some work here
     RandomSleep();
+    MaybeLongSleep();
     if (db_fault_injection_fs_) {
       db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
     }
+    VerifyReportedFileSize(db, info.file_path, info.file_size);
     shared_->SetPersistedSeqno(info.largest_seqno);
+    RemoveReportedFiles(reported_files);
   }
 
   void OnFlushBegin(DB* /*db*/,
                     const FlushJobInfo& /*flush_job_info*/) override {
     RandomSleep();
     if (db_fault_injection_fs_) {
+      const uint32_t seed = NextFaultInjectionSeed();
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kRead, static_cast<uint32_t>(FLAGS_seed),
-          FLAGS_read_fault_one_in,
+          FaultInjectionIOType::kRead, seed, FLAGS_read_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kRead);
 
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kWrite, static_cast<uint32_t>(FLAGS_seed),
-          FLAGS_write_fault_one_in,
+          FaultInjectionIOType::kWrite, seed, FLAGS_write_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kWrite);
 
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kMetadataRead,
-          static_cast<uint32_t>(FLAGS_seed), FLAGS_metadata_read_fault_one_in,
+          FaultInjectionIOType::kMetadataRead, seed,
+          FLAGS_metadata_read_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kMetadataRead);
 
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kMetadataWrite,
-          static_cast<uint32_t>(FLAGS_seed), FLAGS_metadata_write_fault_one_in,
+          FaultInjectionIOType::kMetadataWrite, seed,
+          FLAGS_metadata_write_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
@@ -135,6 +156,21 @@ class DbStressListener : public EventListener {
         fprintf(stderr,
                 "OnTableFileDeleted for file tracked as being compacted "
                 "(between Begin and PreCommit): file_number=%" PRIu64 "\n",
+                file_number);
+        fflush(stderr);
+        std::abort();
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(reported_files_mu_);
+      uint64_t file_number = FileNumberFromPath(info.file_path);
+      if (file_number != 0 &&
+          reported_files_.find(file_number) != reported_files_.end()) {
+        fprintf(stderr,
+                "OnTableFileDeleted for file still being reported to "
+                "OnFlushCompleted, OnCompactionCompleted, "
+                "OnCompactFilesCompleted or OnExternalFileIngested: "
+                "file_number=%" PRIu64 "\n",
                 file_number);
         fflush(stderr);
         std::abort();
@@ -199,15 +235,9 @@ class DbStressListener : public EventListener {
     RandomSleep();
   }
 
-  void OnCompactionCompleted(DB* /*db*/, const CompactionJobInfo& ci) override {
-    assert(IsValidColumnFamilyName(ci.cf_name));
-    assert(ci.input_files.size() + ci.output_files.size() > 0U);
-    for (const auto& file_path : ci.input_files) {
-      VerifyFilePath(file_path);
-    }
-    for (const auto& file_path : ci.output_files) {
-      VerifyFilePath(file_path);
-    }
+  void OnCompactionCompleted(DB* db, const CompactionJobInfo& ci) override {
+    const std::vector<uint64_t> reported_files = VerifyCompactionFiles(db, ci);
+    AddReportedFiles(reported_files);
 
     // Verify that OnCompactionPreCommit fired before OnCompactionCompleted
     // for the same job, with matching input files.
@@ -242,37 +272,40 @@ class DbStressListener : public EventListener {
 
     // pretending doing some work here
     RandomSleep();
+    if (!reported_files.empty()) {
+      MaybeLongSleep();
+    }
+    RemoveReportedFiles(reported_files);
   }
 
   void OnSubcompactionBegin(const SubcompactionJobInfo& /* si */) override {
     if (db_fault_injection_fs_) {
+      const uint32_t seed = NextFaultInjectionSeed();
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kRead, static_cast<uint32_t>(FLAGS_seed),
-          FLAGS_read_fault_one_in,
+          FaultInjectionIOType::kRead, seed, FLAGS_read_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kRead);
 
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kWrite, static_cast<uint32_t>(FLAGS_seed),
-          FLAGS_write_fault_one_in,
+          FaultInjectionIOType::kWrite, seed, FLAGS_write_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kWrite);
 
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kMetadataRead,
-          static_cast<uint32_t>(FLAGS_seed), FLAGS_metadata_read_fault_one_in,
+          FaultInjectionIOType::kMetadataRead, seed,
+          FLAGS_metadata_read_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kMetadataRead);
 
       db_fault_injection_fs_->SetThreadLocalErrorContext(
-          FaultInjectionIOType::kMetadataWrite,
-          static_cast<uint32_t>(FLAGS_seed), FLAGS_metadata_write_fault_one_in,
+          FaultInjectionIOType::kMetadataWrite, seed,
+          FLAGS_metadata_write_fault_one_in,
           FLAGS_inject_error_severity == 1 /* retryable */,
           FLAGS_inject_error_severity == 2 /* has_data_loss*/);
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
@@ -313,6 +346,16 @@ class DbStressListener : public EventListener {
     --num_pending_file_creations_;
   }
 
+  void OnCompactFilesCompleted(DB* db, const CompactionJobInfo& ci) override {
+    const std::vector<uint64_t> reported_files = VerifyCompactionFiles(db, ci);
+    AddReportedFiles(reported_files);
+    RandomSleep();
+    if (!reported_files.empty()) {
+      MaybeLongSleep();
+    }
+    RemoveReportedFiles(reported_files);
+  }
+
   void OnMemTableSealed(const MemTableInfo& /*info*/) override {
     RandomSleep();
   }
@@ -324,10 +367,15 @@ class DbStressListener : public EventListener {
 
   void OnExternalFileIngested(DB* /*db*/,
                               const ExternalFileIngestionInfo& info) override {
+    const std::vector<uint64_t> reported_files{
+        FileNumberFromPath(info.internal_file_path)};
+    AddReportedFiles(reported_files);
     RandomSleep();
     // Here we assume that each generated external file is ingested
     // exactly once (or thrown away in case of crash)
     VerifyTableFileUniqueId(info.table_properties, info.internal_file_path);
+    MaybeLongSleep();
+    RemoveReportedFiles(reported_files);
   }
 
   void OnBackgroundError(BackgroundErrorReason /* reason */,
@@ -457,7 +505,7 @@ class DbStressListener : public EventListener {
 
   void VerifyFilePath(const std::string& file_path) {
 #ifndef NDEBUG
-    size_t pos = file_path.find_last_of("/");
+    size_t pos = file_path.find_last_of('/');
     if (pos == std::string::npos) {
       VerifyFileName(file_path);
     } else {
@@ -481,6 +529,106 @@ class DbStressListener : public EventListener {
         std::chrono::microseconds(Random::GetTLSInstance()->Uniform(5000)));
   }
 
+  // Checks the files of a completed compaction, and returns its new output
+  // files, which RocksDB keeps until the callback returns. RocksDB does not
+  // keep trivially moved files (outputs that are also inputs) for the
+  // callback, and outputs of a failed compaction were never installed.
+  std::vector<uint64_t> VerifyCompactionFiles(DB* db,
+                                              const CompactionJobInfo& ci) {
+    assert(IsValidColumnFamilyName(ci.cf_name));
+    assert(ci.input_files.size() + ci.output_files.size() > 0U);
+    assert(ci.output_files.size() == ci.output_file_infos.size());
+    for (const auto& file_path : ci.input_files) {
+      VerifyFilePath(file_path);
+    }
+    for (const auto& file_path : ci.output_files) {
+      VerifyFilePath(file_path);
+    }
+    std::vector<uint64_t> reported_files;
+    if (ci.status.ok() && !ci.aborted) {
+      std::unordered_set<uint64_t> input_files;
+      for (const auto& info : ci.input_file_infos) {
+        input_files.insert(info.file_number);
+      }
+      for (size_t i = 0; i < ci.output_file_infos.size(); ++i) {
+        const CompactionFileInfo& info = ci.output_file_infos[i];
+        if (input_files.find(info.file_number) == input_files.end()) {
+          reported_files.push_back(info.file_number);
+          VerifyReportedFileSize(db, ci.output_files[i], info.file_size);
+        }
+      }
+    }
+    return reported_files;
+  }
+
+  // RocksDB does not delete an SST file reported to OnFlushCompleted(),
+  // OnCompactionCompleted(), OnCompactFilesCompleted() or
+  // OnExternalFileIngested() before that callback
+  // returns, even if another compaction makes it obsolete meanwhile (see
+  // DBImpl::listener_pending_outputs_). These track the reported files for
+  // OnTableFileDeleted() to check.
+  void AddReportedFiles(const std::vector<uint64_t>& file_numbers) {
+    std::lock_guard<std::mutex> lock(reported_files_mu_);
+    reported_files_.insert(file_numbers.begin(), file_numbers.end());
+  }
+
+  // Returns a new seed for the thread-local fault contexts of one flush or
+  // subcompaction, so that each job, including a retry of a failed job, gets
+  // its own fault sequence. With the same sequence, a flush retried by the
+  // automatic error recovery would fail at the same I/O again, and the recovery
+  // would retry forever. The seed is a hash of the run seed (--seed) and a
+  // counter, because Random is a Lehmer generator and nearby seeds give
+  // closely related sequences. The listener is created again at each DB open,
+  // so the counter starts again at 0 after a reopen.
+  uint32_t NextFaultInjectionSeed() {
+    uint64_t hash_high = 0;
+    uint64_t hash_low = 0;
+    BijectiveHash2x64(
+        shared_->GetSeed(),
+        fault_injection_seed_counter_.fetch_add(1, std::memory_order_relaxed),
+        &hash_high, &hash_low);
+    return Lower32of64(hash_low);
+  }
+
+  // Checks a size that a callback reported against the file system. Only for
+  // files that RocksDB keeps until that callback returns (see
+  // AddReportedFiles()). Skips the check when the file system cannot report a
+  // size, e.g. under fault injection.
+  void VerifyReportedFileSize(DB* db, const std::string& file_path,
+                              uint64_t reported_size) {
+    uint64_t actual_size = 0;
+    IOStatus s = db->GetFileSystem()->GetFileSize(file_path, IOOptions(),
+                                                  &actual_size, nullptr);
+    if (s.ok() && actual_size != reported_size) {
+      fprintf(stderr,
+              "Listener reported size %" PRIu64
+              " for %s, but its size is %" PRIu64 "\n",
+              reported_size, file_path.c_str(), actual_size);
+      fflush(stderr);
+      std::abort();
+    }
+  }
+
+  // Occasionally holds a completion callback open for longer, so that other
+  // compactions have time to make a reported file obsolete and purge it.
+  // Otherwise the callbacks rarely last long enough for such a deletion to
+  // happen.
+  void MaybeLongSleep() {
+    if (Random::GetTLSInstance()->OneIn(10)) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(Random::GetTLSInstance()->Uniform(100000)));
+    }
+  }
+
+  void RemoveReportedFiles(const std::vector<uint64_t>& file_numbers) {
+    std::lock_guard<std::mutex> lock(reported_files_mu_);
+    for (uint64_t file_number : file_numbers) {
+      auto it = reported_files_.find(file_number);
+      assert(it != reported_files_.end());
+      reported_files_.erase(it);
+    }
+  }
+
  private:
   std::string db_name_;
   std::vector<DbPath> db_paths_;
@@ -489,6 +637,8 @@ class DbStressListener : public EventListener {
   UniqueIdVerifier unique_ids_;
   SharedState* shared_;
   std::shared_ptr<FaultInjectionTestFS> db_fault_injection_fs_;
+  // Counts the fault injection seeds handed out by NextFaultInjectionSeed().
+  std::atomic<uint64_t> fault_injection_seed_counter_{0};
   mutable std::mutex bg_pressure_mu_;
   BackgroundJobPressure last_bg_pressure_;
   // Files (by file_number) currently in flight from OnCompactionBegin to
@@ -497,14 +647,22 @@ class DbStressListener : public EventListener {
   // callback. Protected by compacting_files_mu_.
   std::mutex compacting_files_mu_;
   std::unordered_set<uint64_t> compacting_files_;
-  // Set when DBImpl begins shutdown to suppress false positives from stale
-  // tracking when compaction callbacks are skipped during shutdown.
+  // Set when the primary DB begins shutdown to suppress false positives from
+  // stale tracking when compaction callbacks are skipped during shutdown.
   Atomic<bool> shutting_down_{false};
+  // Root DB of the primary DB instance; null until SetPrimaryDb().
+  Atomic<DB*> primary_db_{nullptr};
   // Jobs that have passed OnCompactionPreCommit but not yet
   // OnCompactionCompleted. Maps job_id -> input file numbers.
   // Used to verify Begin -> PreCommit -> Completed ordering per job.
   // Protected by compacting_files_mu_.
   std::unordered_map<int, std::unordered_set<uint64_t>> precommitted_jobs_;
+  // SST files (by file_number) reported to OnFlushCompleted(),
+  // OnCompactionCompleted(), OnCompactFilesCompleted() or
+  // OnExternalFileIngested() whose callback has not returned yet. A multiset
+  // because concurrent callbacks can report the same file.
+  std::mutex reported_files_mu_;
+  std::unordered_multiset<uint64_t> reported_files_;
 
   // Extract file number from a file path like "/path/to/000123.sst".
   // Returns 0 if the path cannot be parsed.

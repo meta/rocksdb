@@ -510,6 +510,57 @@ class VersionStorageInfo {
                               dropped_blob_files_.end(), blob_file_number);
   }
 
+  // True if `blob_index` references a dropped blob file. Inlined, TTL and
+  // same-file blob indexes never do.
+  // REQUIRES: This version has been saved (see VersionBuilder::SaveTo)
+  bool IsDroppedBlobIndex(const BlobIndex& blob_index) const {
+    return IsDroppedBlobIndex(dropped_blob_files_, blob_index);
+  }
+
+  // Like the member function, for the dropped blob files in
+  // `dropped_blob_files`, which must be sorted and free of duplicates.
+  static bool IsDroppedBlobIndex(
+      const std::vector<uint64_t>& dropped_blob_files,
+      const BlobIndex& blob_index) {
+    return !blob_index.IsInlined() && !blob_index.HasTTL() &&
+           !blob_index.IsSameFile() &&
+           std::binary_search(dropped_blob_files.begin(),
+                              dropped_blob_files.end(),
+                              blob_index.file_number());
+  }
+
+  // How a read treats a value that references dropped blob files.
+  enum class DroppedBlobRead {
+    // The value references no dropped blob file.
+    kUnaffected,
+    // A wide-column entity reads as its columns not stored in dropped blob
+    // files.
+    kRemainingColumns,
+    // A blob value stored in a dropped blob file, or a wide-column entity
+    // with every column stored in one, reads as deleted.
+    kDeleted,
+  };
+
+  // Decides how reads treat `value`, an entry of `type`, given the dropped
+  // blob files. Compactions rewrite such entries the same way (see
+  // MissingBlobRepairIterator). For kRemainingColumns, also serializes the
+  // remaining columns into *remaining_columns if it is not null. A value of
+  // another type, or one that fails to decode, is kUnaffected, so that reading
+  // it reports the decoding error.
+  // REQUIRES: This version has been saved (see VersionBuilder::SaveTo)
+  DroppedBlobRead CheckDroppedBlobReferences(
+      ValueType type, const Slice& value,
+      std::string* remaining_columns) const {
+    return CheckDroppedBlobReferences(dropped_blob_files_, type, value,
+                                      remaining_columns);
+  }
+
+  // Like the member function, for the dropped blob files in
+  // `dropped_blob_files`, which must be sorted and free of duplicates.
+  static DroppedBlobRead CheckDroppedBlobReferences(
+      const std::vector<uint64_t>& dropped_blob_files, ValueType type,
+      const Slice& value, std::string* remaining_columns);
+
   // REQUIRES: `dropped_blob_files` is sorted and free of duplicates.
   void SetDroppedBlobFiles(std::vector<uint64_t>&& dropped_blob_files) {
     assert(
@@ -1156,31 +1207,45 @@ class Version {
   // Returns the version number of this version
   uint64_t GetVersionNumber() const { return version_number_; }
 
-  // REQUIRES: lock is held
   // On success, "tp" will contains the table properties of the file
-  // specified in "file_meta".  If the file name of "file_meta" is
-  // known ahead, passing it by a non-null "fname" can save a
-  // file-name conversion.
+  // specified in "file_meta", which is at "level" of this version (-1 if
+  // unknown, only with !allow_table_open). If the file name of "file_meta" is
+  // known ahead, passing it by a non-null "fname" can save a file-name
+  // conversion.
+  //
+  // The properties come from the file's TableReader if it is in the table
+  // cache. Otherwise, if allow_table_open and the table cache is unbounded
+  // (max_open_files == -1), this opens the file's TableReader into the table
+  // cache, where it stays. Such files are normally opened anyway: during
+  // DB::Open or LogAndApply, or by the open_files_async background opener.
+  // Otherwise, or if that open fails, the properties block is read directly
+  // from the file. A table open does more I/O than reading the properties
+  // block, so callers holding the DB mutex should pass
+  // allow_table_open = false.
   Status GetTableProperties(const ReadOptions& read_options,
                             std::shared_ptr<const TableProperties>* tp,
-                            const FileMetaData* file_meta,
+                            const FileMetaData* file_meta, int level,
+                            bool allow_table_open,
                             const std::string* fname = nullptr) const;
 
   // On success, *props will be populated with all SSTables' table properties.
   // The keys of `props` are the sst file name, the values of `props` are the
-  // tables' properties, represented as std::shared_ptr.
-  Status GetPropertiesOfAllTables(const ReadOptions& read_options,
-                                  TablePropertiesCollection* props) const;
+  // tables' properties, represented as std::shared_ptr. allow_table_open is
+  // as for GetTableProperties().
   Status GetPropertiesOfAllTables(const ReadOptions& read_options,
                                   TablePropertiesCollection* props,
-                                  int level) const;
+                                  bool allow_table_open) const;
+  Status GetPropertiesOfAllTables(const ReadOptions& read_options,
+                                  TablePropertiesCollection* props, int level,
+                                  bool allow_table_open) const;
   Status GetPropertiesOfTablesInRange(const ReadOptions& read_options,
                                       const autovector<UserKeyRange>& ranges,
-                                      TablePropertiesCollection* props) const;
+                                      TablePropertiesCollection* props,
+                                      bool allow_table_open) const;
   Status GetPropertiesOfTablesByLevel(
       const ReadOptions& read_options,
-      std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level)
-      const;
+      std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level,
+      bool allow_table_open) const;
 
   // Print summary of range delete tombstones in SST files into out_str,
   // with maximum max_entries_to_print entries printed out.
@@ -1436,7 +1501,9 @@ class VersionSet {
   // The live DB creation path has already sanitized these options for its
   // OPTIONS snapshot. Reuse that exact value when installing the new column
   // family so persistence and the in-memory configuration cannot drift.
-  Status LogAndApplyColumnFamilyAddWithSanitizedOptions(
+  // ReactiveVersionSet overrides it to return NotSupported, as it does for
+  // LogAndApply().
+  virtual Status LogAndApplyColumnFamilyAddWithSanitizedOptions(
       const ReadOptions& read_options, const WriteOptions& write_options,
       VersionEdit* edit, InstrumentedMutex* mu,
       FSDirectory* dir_contains_current_file,
@@ -1818,7 +1885,8 @@ class VersionSet {
                            const Slice& start, const Slice& end,
                            int start_level, int end_level,
                            TableReaderCaller caller,
-                           BlobSizeAccounting* blob_accounting = nullptr);
+                           BlobSizeAccounting* blob_accounting,
+                           Status* out_status);
 
   // Return the size of the current manifest file
   uint64_t manifest_file_size() const { return manifest_file_size_; }
@@ -1859,10 +1927,14 @@ class VersionSet {
     obsolete_blob_files_.emplace_back(blob_file_number, std::move(path));
   }
 
+  // Obsolete blob files numbered at or above `min_pending_output`, and
+  // obsolete SST files numbered at or above `min_listener_pending_output`, are
+  // left for a later call.
   void GetObsoleteFiles(std::vector<ObsoleteFileInfo>* files,
                         std::vector<ObsoleteBlobFileInfo>* blob_files,
                         std::vector<std::string>* manifest_filenames,
-                        uint64_t min_pending_output);
+                        uint64_t min_pending_output,
+                        uint64_t min_listener_pending_output);
 
   // REQUIRES: DB mutex held
   uint64_t GetObsoleteSstFilesSize() const;
@@ -1995,8 +2067,15 @@ class VersionSet {
                            const FdWithKeyRange& f, const Slice& start,
                            const Slice& end, TableReaderCaller caller);
 
+  // Like ApproximateSize(), with sub-block refinement for small ranges when
+  // supported by the table reader.
+  uint64_t ApproximateSizeSubBlock(const ReadOptions& read_options, Version* v,
+                                   const FdWithKeyRange& f, const Slice& start,
+                                   const Slice& end, TableReaderCaller caller,
+                                   bool block_cache_only, Status* out_status);
+
   struct MutableCFState {
-    uint64_t log_number;
+    uint64_t log_number = 0;
     std::string full_history_ts_low;
 
     explicit MutableCFState() = default;
@@ -2021,8 +2100,17 @@ class VersionSet {
 
   // FileOptions for MANIFEST writes -- applies the FS's
   // OptimizeForManifestWrite tuning, then re-applies the user-configured
-  // temperature so a custom FS can't override it.
+  // temperature so a custom FS can't override it. Sets
+  // io_options.type = IOType::kManifest, which WritableFileWriter applies to
+  // each IO it issues.
   FileOptions GetFileOptionsForManifestWrite() const;
+
+  // FileOptions for opening a MANIFEST to read it -- applies the FS's
+  // OptimizeForManifestRead tuning and sets io_options.type =
+  // IOType::kManifest. That type applies only to the open; call
+  // SequentialFileReader::SetIOType(IOType::kManifest) on the reader so that
+  // each read carries it too.
+  FileOptions GetFileOptionsForManifestRead() const;
 
   // Create a log::Writer over the given FSWritableFile with all standard
   // MANIFEST setup applied (preallocation block size, checksum-handoff
@@ -2147,16 +2235,16 @@ class VersionSet {
   uint64_t last_compacted_manifest_file_size_;
 
   // Auto-tuned max allowed size for the current manifest file
-  uint64_t tuned_max_manifest_file_size_;
+  uint64_t tuned_max_manifest_file_size_ = 0;
 
   // Saved copy of max_manifest_file_size in (Mutable)DBOptions
-  uint64_t min_max_manifest_file_size_;
+  uint64_t min_max_manifest_file_size_ = 0;
   // Saved, sanitized copy from (Mutable)DBOptions
-  unsigned max_manifest_space_amp_pct_;
+  unsigned max_manifest_space_amp_pct_ = 0;
   // Saved copy from (Mutable)DBOptions
-  size_t manifest_preallocation_size_;
+  size_t manifest_preallocation_size_ = 0;
   // Saved copy from (Mutable)DBOptions
-  bool verify_manifest_content_on_close_;
+  bool verify_manifest_content_on_close_ = false;
 
   // Obsolete files, or during DB shutdown any files not referenced by what's
   // left of the in-memory LSM state.
@@ -2256,7 +2344,7 @@ class ReactiveVersionSet : public VersionSet {
   // or blob files. Only used by the DB::OpenAndCompact remote-compaction path.
   void SetTrustManifestRecovery(bool v) { trust_manifest_recovery_ = v; }
 
-  // Returns the column family's log number as of the Version currently
+  // Returns the column family's log number
   // installed for it, i.e. the log number that the MANIFEST records that
   // Version was built from had put in effect. Data written to WALs older than
   // the returned number has been flushed by the primary into files the
@@ -2270,6 +2358,13 @@ class ReactiveVersionSet : public VersionSet {
   //
   // REQUIRES: db mutex
   uint64_t GetInstalledVersionLogNumber(uint32_t cf_id) const;
+
+  // Returns whether the newest state that the MANIFEST records read so far
+  // describe lists, for any column family, a file that could not be found or
+  // verified, so that no Version of that state can be installed.
+  //
+  // REQUIRES: db mutex
+  bool NewestStateHasMissingFiles();
 
 #ifndef NDEBUG
   uint64_t TEST_read_edits_in_atomic_group() const;
@@ -2287,6 +2382,21 @@ class ReactiveVersionSet : public VersionSet {
       log::Reader::Reporter* reporter,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);
 
+  // Opens the MANIFEST at `manifest_path` with a new reader that reports to
+  // `reporter`.
+  Status NewManifestReader(
+      const std::string& manifest_path, log::Reader::Reporter* reporter,
+      std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);
+
+  // Replaces `*manifest_reader`, which a failed read stopped, with a new reader
+  // of the same MANIFEST that starts at
+  // ManifestTailer::GetLastValidRecordEnd(). Returns Corruption if the file
+  // now belongs to another DB. On any failure, keeps the old reader, so that
+  // the next call tries again.
+  Status ReopenManifestAfterReadError(
+      std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
+      Status* manifest_read_status);
+
  private:
   std::unique_ptr<ManifestTailer> manifest_tailer_;
   // When true, MANIFEST recovery trusts the manifest and does not stat/open SST
@@ -2294,6 +2404,20 @@ class ReactiveVersionSet : public VersionSet {
   // VersionEditHandlerPointInTime::trust_manifest_recovery_). Set only for the
   // DB::OpenAndCompact remote-compaction path.
   bool trust_manifest_recovery_ = false;
+  // Resume after a failed MANIFEST read. Any other tailer error is final, and
+  // ReadAndApply() returns it without reading more records. A log reader never
+  // reads again after a failed read, so:
+  // 1. A catch-up that stopped at a failed read sets this flag and returns
+  //    IOError. The tailer has applied every record and every complete atomic
+  //    group before ManifestTailer::GetLastValidRecordEnd(), and none of an
+  //    atomic group that the failed read cut.
+  // 2. The next catch-up uses the reader from MaybeSwitchManifest() if CURRENT
+  //    names another MANIFEST. Otherwise ReopenManifestAfterReadError() makes
+  //    a new reader that starts at that offset. If that fails, the call returns
+  //    the error and keeps this flag.
+  // 3. ManifestTailer::PrepareToResumeAfterReadError() clears the read error
+  //    and the cut atomic group, which the new reader reads again.
+  bool resume_after_manifest_read_error_ = false;
   // Defers initial SecondaryDB SST validation and opening until after
   // OpenAsSecondary returns. Catch-up remains synchronous.
   const bool defer_sst_file_opening_;
@@ -2312,6 +2436,16 @@ class ReactiveVersionSet : public VersionSet {
       const std::vector<std::function<void(const Status&)>>& /*manifest_wcbs*/,
       const std::function<Status()>& /*pre_cb*/,
       int /*max_file_opening_threads*/) override {
+    return Status::NotSupported("not supported in reactive mode");
+  }
+
+  // The column family add path calls LogAndApplyImpl() directly, past the
+  // LogAndApply() override above, so it needs its own refusal.
+  Status LogAndApplyColumnFamilyAddWithSanitizedOptions(
+      const ReadOptions& /*read_options*/,
+      const WriteOptions& /*write_options*/, VersionEdit* /*edit*/,
+      InstrumentedMutex* /*mu*/, FSDirectory* /*dir_contains_current_file*/,
+      const ColumnFamilyOptions& /*sanitized_options*/) override {
     return Status::NotSupported("not supported in reactive mode");
   }
 

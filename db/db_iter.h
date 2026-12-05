@@ -9,6 +9,7 @@
 
 #pragma once
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -122,8 +123,6 @@ class DBIter final : public Iterator {
   // The purpose of this approach is to avoid perf regression happening
   // when multiple threads bump the atomic counters from a DBIter::Next().
   struct LocalStatistics {
-    explicit LocalStatistics() { ResetCounters(); }
-
     void ResetCounters() {
       next_count_ = 0;
       next_found_count_ = 0;
@@ -145,17 +144,17 @@ class DBIter final : public Iterator {
     }
 
     // Map to Tickers::NUMBER_DB_NEXT
-    uint64_t next_count_;
+    uint64_t next_count_ = 0;
     // Map to Tickers::NUMBER_DB_NEXT_FOUND
-    uint64_t next_found_count_;
+    uint64_t next_found_count_ = 0;
     // Map to Tickers::NUMBER_DB_PREV
-    uint64_t prev_count_;
+    uint64_t prev_count_ = 0;
     // Map to Tickers::NUMBER_DB_PREV_FOUND
-    uint64_t prev_found_count_;
+    uint64_t prev_found_count_ = 0;
     // Map to Tickers::ITER_BYTES_READ
-    uint64_t bytes_read_;
+    uint64_t bytes_read_ = 0;
     // Map to Tickers::NUMBER_ITER_SKIP
-    uint64_t skip_count_;
+    uint64_t skip_count_ = 0;
   };
 
   // No copying allowed
@@ -546,6 +545,22 @@ class DBIter final : public Iterator {
   bool MergeWithBlobBaseValue(const Slice& blob_index, const Slice& user_key);
   bool MergeWithWideColumnBaseValue(const Slice& entity, const Slice& user_key);
 
+  // True if the current entry, of `type`, reads as a deletion because its
+  // value, or every column of it, is stored in dropped blob files (see
+  // VersionStorageInfo::CheckDroppedBlobReferences()).
+  // REQUIRES: The current entry's value is prepared.
+  bool IsDeletedByDroppedBlobFiles(ValueType type) {
+    return UNLIKELY(!dropped_blob_files_.empty()) &&
+           (type == kTypeBlobIndex || type == kTypeWideColumnEntity) &&
+           CheckDeletedByDroppedBlobFiles(type);
+  }
+  bool CheckDeletedByDroppedBlobFiles(ValueType type);
+
+  // Replaces *entity with its columns not stored in dropped blob files, kept
+  // in *remaining_columns, if it has columns stored in them.
+  // REQUIRES: Not every column of *entity is stored in dropped blob files.
+  void RemoveDroppedBlobColumns(Slice* entity, std::string* remaining_columns);
+
   bool PrepareValueInternal() {
     // Capture this before PrepareValue(): PrepareValue() updates the wrapper
     // state to "prepared" on success. We still call PrepareValue()
@@ -688,7 +703,7 @@ class DBIter final : public Iterator {
   // sequence number if the seqno to time mapping is available. For a
   // kTypeValuePreferredSeqno entry, this is the write time specified by the
   // user.
-  uint64_t saved_write_unix_time_;
+  uint64_t saved_write_unix_time_ = std::numeric_limits<uint64_t>::max();
   DirtyTracked<ValueColumnsState> value_columns_state_;
   Slice pinned_value_;
   Statistics* statistics_;
@@ -723,6 +738,10 @@ class DBIter final : public Iterator {
   port::RWMutex* ingest_sst_lock_;
   // Number of the Version this iterator reads, or 0 if unknown.
   const uint64_t version_number_;
+  // The dropped blob files of the Version this iterator reads, whose values
+  // read as deleted (see VersionStorageInfo::GetDroppedBlobFiles()). A copy,
+  // because a tailing iterator keeps reading after that Version is freed.
+  const std::vector<uint64_t> dropped_blob_files_;
   const Slice* const timestamp_ub_;
   const Slice* const timestamp_lb_;
   const size_t timestamp_size_;

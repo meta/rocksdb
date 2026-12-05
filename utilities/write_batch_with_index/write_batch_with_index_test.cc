@@ -11,14 +11,39 @@
 
 #include <db/db_test_util.h>
 
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "db/column_family.h"
+#include "db/dbformat.h"
+#include "db/lookup_key.h"
+#include "db/merge_context.h"
+#include "db/version_set.h"
+#include "memory/arena.h"
 #include "memtable/wbwi_memtable.h"
+#include "options/cf_options.h"
 #include "port/stack_trace.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/merge_operator.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/types.h"
+#include "table/internal_iterator.h"
+#include "table/multiget_context.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/autovector.h"
+#include "util/coding.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators.h"
@@ -44,7 +69,7 @@ class ColumnFamilyHandleImplDummy : public ColumnFamilyHandleImpl {
 struct Entry {
   std::string key;
   std::string value;
-  WriteType type;
+  WriteType type = kPutRecord;
 };
 
 struct TestHandler : public WriteBatch::Handler {
@@ -390,7 +415,7 @@ class WBWIBaseTest : public testing::Test {
         if (result.empty()) {
           result = value;
         } else {
-          result = result + "," + value;
+          result.append(",").append(value);
         }
       }
     }
@@ -1518,7 +1543,7 @@ TEST_P(WriteBatchWithIndexTest, TestGetFromBatchMerge) {
 
   for (int i = 0; i < 5; i++) {
     ASSERT_OK(batch_->Merge("x", std::to_string(i)));
-    expected = expected + "," + std::to_string(i);
+    expected.append(",").append(std::to_string(i));
 
     if (i % 2 == 0) {
       ASSERT_OK(batch_->Put("y", std::to_string(i / 2)));
@@ -2556,6 +2581,7 @@ TEST_P(WriteBatchWithIndexTest, SingleDeleteDeltaIterTest) {
 TEST_P(WriteBatchWithIndexTest, MultiGetTest) {
   // MultiGet a lot of keys in order to force std::vector reallocations
   std::vector<std::string> keys;
+  keys.reserve(100);
   for (int i = 0; i < 100; ++i) {
     keys.emplace_back(std::to_string(i));
   }
@@ -2591,6 +2617,7 @@ TEST_P(WriteBatchWithIndexTest, MultiGetTest) {
   }
 
   std::vector<Slice> key_slices;
+  key_slices.reserve(keys.size());
   for (size_t i = 0; i < keys.size(); ++i) {
     key_slices.emplace_back(keys[i]);
   }
@@ -2634,6 +2661,7 @@ TEST_P(WriteBatchWithIndexTest, MultiGetTest2) {
   const int num_keys = 700;
   const int keys_per_pass = 100;
   std::vector<std::string> keys;
+  keys.reserve(num_keys);
   for (size_t i = 0; i < num_keys; ++i) {
     keys.emplace_back(std::to_string(i));
   }

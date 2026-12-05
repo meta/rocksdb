@@ -251,6 +251,10 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::unordered_map<uint32_t, std::string> do_not_open_column_families_;
   VersionEditParams version_edit_params_;
   bool no_error_if_files_missing_;
+  // Set by ManifestTailer when it starts reading another MANIFEST file, and
+  // cleared by the first record in that file with a last sequence number.
+  // That record is not required to be at least the previous file's.
+  bool last_sequence_from_previous_manifest_ = false;
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
@@ -452,8 +456,36 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   void PrepareToReadNewManifest() {
     initialized_ = false;
     ResetReadState();
+    // The new file restates the last sequence number in its first record that
+    // has one. Until that record, version_edit_params_ keeps the previous
+    // file's number, so that a read that stops before it still has a last
+    // sequence number for CheckIterationResult().
+    last_sequence_from_previous_manifest_ = true;
     cfs_awaiting_from_previous_manifest_ = cfs_awaiting_file_list_;
+    cfs_not_yet_in_manifest_.clear();
+    for (const auto& builder : builders_) {
+      cfs_not_yet_in_manifest_.insert(builder.first);
+    }
   }
+
+  // ReactiveVersionSet::ReadAndApply() calls this before it reads with a new
+  // reader that starts at GetLastValidRecordEnd(), after a failed MANIFEST read
+  // stopped the last Iterate(). Any other error stops all later reads, so
+  // status_ holds at most the read error, and clearing it is safe. The read
+  // buffer can hold the first records of an atomic group that the failed read
+  // cut. This clears them, and the new reader reads the group again.
+  void PrepareToResumeAfterReadError() {
+    status_ = Status::OK();
+    GetReadBuffer().Clear();
+  }
+
+  // Returns whether catch-up cannot build a Version of the newest state of a
+  // column family that this instance opened, because a file of that state was
+  // not found or failed verification. A column family that the current
+  // MANIFEST left out does not count: the primary dropped it before this
+  // instance read the drop record, and its builder keeps the state from the
+  // previous MANIFEST.
+  bool NewestStateHasMissingFiles();
 
   std::unordered_set<ColumnFamilyData*>& GetUpdatedColumnFamilies() {
     return cfds_changed_;
@@ -492,6 +524,12 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   // Column families that were awaiting their file list when the tailer
   // switched to the current MANIFEST, and that it has not added again.
   std::unordered_set<uint32_t> cfs_awaiting_from_previous_manifest_;
+  // Column families with a builder that the current MANIFEST has not added
+  // again since the tailer switched to it.
+  std::unordered_set<uint32_t> cfs_not_yet_in_manifest_;
+  // Column families that the snapshot opening a MANIFEST left out, because the
+  // primary dropped them. Their builders are never reset again.
+  std::unordered_set<uint32_t> cfs_left_out_of_manifest_;
 };
 
 class DumpManifestHandler : public VersionEditHandler {

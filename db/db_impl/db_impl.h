@@ -22,6 +22,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -115,6 +116,48 @@ struct SubsetCheckpointOptionsSnapshot {
   DBOptions db_options;
   std::vector<std::string> cf_names;
   std::vector<ColumnFamilyOptions> cf_options;
+};
+
+// Asks the next DBImpl::GetLiveFilesStorageInfo() call on this thread,
+// including one reached through wrapper overrides, to keep the table and blob
+// files it lists on disk until `pin` is cleaned up. Only the first such call
+// takes the request. It is fulfilled only if that call succeeds, on a DB that
+// owns its table files and is not being closed. Close() returns Aborted while
+// a pin is held. Cleaning up the pin takes the DB mutex and can delete files.
+// Requires `pin` without cleanups; must be destroyed on the creating thread.
+//
+// Interim: a thread-local, so the request reaches DBImpl through wrapper
+// overrides of the public GetLiveFilesStorageInfo() virtual without changing
+// it. Unsafe for a coroutine that suspends in the request's scope. A follow-up
+// should replace it with public API support that also lets a wrapper hold its
+// own files.
+class LiveFilesPinRequest {
+ public:
+  explicit LiveFilesPinRequest(Cleanable* pin);
+  ~LiveFilesPinRequest();
+  LiveFilesPinRequest(const LiveFilesPinRequest&) = delete;
+  LiveFilesPinRequest& operator=(const LiveFilesPinRequest&) = delete;
+  LiveFilesPinRequest(LiveFilesPinRequest&&) = delete;
+  LiveFilesPinRequest& operator=(LiveFilesPinRequest&&) = delete;
+
+  // Whether `pin` holds the files in pinned_files().
+  bool pinned() const { return pinned_; }
+  // Directory, "/" and file name of each held table and blob file.
+  const std::unordered_set<std::string>& pinned_files() const {
+    return pinned_files_;
+  }
+
+ private:
+  friend class DBImpl;
+  static LiveFilesPinRequest* Take();
+  void Fulfill(Cleanable* pin, std::unordered_set<std::string> files);
+
+  static thread_local LiveFilesPinRequest* current_;
+  LiveFilesPinRequest* const previous_;
+  Cleanable* const pin_;
+  bool taken_ = false;
+  bool pinned_ = false;
+  std::unordered_set<std::string> pinned_files_;
 };
 
 // Class to maintain directories for all database paths other than main one.
@@ -636,6 +679,14 @@ class DBImpl : public DB
 
   virtual bool IsFileDeletionsEnabled() const;
 
+  // Returns whether the newest MANIFEST state that this instance has read
+  // lists a file that the instance could not find or verify. Only secondary
+  // and follower instances keep replaying the MANIFEST after open, so other
+  // instances return false.
+  //
+  // REQUIRES: mutex_ held
+  virtual bool SecondaryHasMissingFiles() { return false; }
+
   Status GetStatsHistory(
       uint64_t start_time, uint64_t end_time,
       std::unique_ptr<StatsHistoryIterator>* stats_iterator) override;
@@ -689,12 +740,15 @@ class DBImpl : public DB
   // Shared body of GetLiveFilesStorageInfo and its subset-checkpoint variant.
   // include_cf_ids empty -> no filter; otherwise records skipped CF ids in
   // *excluded_cf_ids (which must be non-null in that case).
+  // A non-null pin_request is fulfilled only if the call succeeds; it requires
+  // empty include_cf_ids.
   Status GetLiveFilesStorageInfoImpl(
       const LiveFilesStorageInfoOptions& opts,
       const std::vector<uint32_t>& include_cf_ids,
       std::vector<LiveFileStorageInfo>* files,
       std::vector<uint32_t>* excluded_cf_ids,
-      SubsetCheckpointOptionsSnapshot* options_snapshot);
+      SubsetCheckpointOptionsSnapshot* options_snapshot,
+      LiveFilesPinRequest* pin_request);
 
   // Appends kColumnFamilyDrop records to the MANIFEST file at manifest_path for
   // the given column family ids. Used by Checkpoint to make a subset-CF
@@ -841,6 +895,11 @@ class DBImpl : public DB
       ColumnFamilyHandle* column_family,
       std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level)
       override;
+
+  Status GetPropertiesOfTables(
+      const ReadOptions& read_options,
+      const std::vector<uint64_t>& file_numbers,
+      std::vector<std::shared_ptr<const TableProperties>>* props) override;
 
   // ---- End of implementations of the DB interface ----
   SystemClock* GetSystemClock() const;
@@ -1149,6 +1208,8 @@ class DBImpl : public DB
   // If force == false and the last call was less than
   // db_options_.delete_obsolete_files_period_micros microseconds ago,
   // it will not fill up the job_context
+  // The directories are never listed if no_full_scan is true or this instance
+  // does not own its files.
   void FindObsoleteFiles(JobContext* job_context, bool force,
                          bool no_full_scan = false);
 
@@ -1163,6 +1224,12 @@ class DBImpl : public DB
 
   // Schedule a background job to actually delete obsolete files.
   void SchedulePurge();
+
+  // Call with mutex_ held, after dropping references that may have made files
+  // obsolete. Unlocks mutex_, then deletes those files and `sv_to_free` (if
+  // non-null), in a background purge job if `background_purge`.
+  void UnlockAndPurgeObsoleteFiles(SuperVersion* sv_to_free,
+                                   bool background_purge);
 
   // Thread-safe; does not require any DB lock.
   const ShardedSnapshotList& snapshots() const { return snapshots_; }
@@ -1435,6 +1502,9 @@ class DBImpl : public DB
 
   size_t TEST_GetWBMFlushableMemUsage();
   bool TEST_IsWBMFlushInitiatorFlushable() const;
+  FlushInitiator* TEST_GetWBMFlushInitiator() const {
+    return wbm_flush_initiator_.get();
+  }
 
   // Force current memtable contents to be flushed.
   Status TEST_FlushMemTable(bool wait = true, bool allow_write_stall = false,
@@ -1553,8 +1623,8 @@ class DBImpl : public DB
   const autovector<uint64_t>& TEST_GetFilesToQuarantine() const;
   size_t TEST_EstimateInMemoryStatsHistorySize() const;
 
-  uint64_t TEST_GetCurrentLogNumber() const {
-    InstrumentedMutexLock l(mutex());
+  uint64_t TEST_GetCurrentLogNumber() {
+    InstrumentedMutexLock l(&wal_write_mutex_);
     assert(!logs_.empty());
     return logs_.back().number;
   }
@@ -1925,6 +1995,10 @@ class DBImpl : public DB
                                    const Status& st,
                                    const CompactionJobStats& job_stats,
                                    int job_id);
+  void NotifyOnCompactFilesCompleted(ColumnFamilyData* cfd, Compaction* c,
+                                     const Status& st,
+                                     const CompactionJobStats& job_stats,
+                                     int job_id);
   // Fires the OnCompactionPreCommit listener callback. Mirrors
   // NotifyOnCompactionCompleted but is invoked before ReleaseCompactionFiles()
   // (i.e. while input files still have being_compacted == true). Idempotent:
@@ -1937,6 +2011,9 @@ class DBImpl : public DB
   void NotifyOnDBShutdownBegin();
   void NotifyOnMemTableSealed(ColumnFamilyData* cfd,
                               const MemTableInfo& mem_table_info);
+
+  void NotifyOnColumnFamilyImported(ColumnFamilyData* cfd,
+                                    ImportColumnFamilyJob& import_job);
 
   void NotifyOnExternalFileIngested(
       ColumnFamilyData* cfd, const ExternalSstFileIngestionJob& ingestion_job);
@@ -2365,7 +2442,7 @@ class DBImpl : public DB
     explicit WalFileNumberSize(uint64_t _number) : number(_number) {}
     WalFileNumberSize() {}
     void AddSize(uint64_t new_size) { size += new_size; }
-    uint64_t number;
+    uint64_t number = 0;
     uint64_t size = 0;
     bool getting_flushed = false;
   };
@@ -2662,6 +2739,14 @@ class DBImpl : public DB
   void ReleaseFileNumberFromPendingOutputs(
       std::unique_ptr<std::list<uint64_t>::iterator>& v);
 
+  // Adds `file_number` to listener_pending_outputs_ until the returned entry
+  // is passed to ReleaseListenerPendingOutput(). Returns no entry, and does
+  // nothing, if no listeners are configured.
+  std::optional<std::multiset<uint64_t>::iterator> CaptureListenerPendingOutput(
+      uint64_t file_number);
+  void ReleaseListenerPendingOutput(
+      std::optional<std::multiset<uint64_t>::iterator>& entry);
+
   // Rolls back one prepared file ingestion (delete its staged files, release
   // the reserved file numbers)
   void RollbackPreparedFileIngestion(FileIngestionHandleImpl* const h);
@@ -2675,7 +2760,7 @@ class DBImpl : public DB
   // Sets bg error if there is an error writing to WAL.
   IOStatus SyncClosedWals(const WriteOptions& write_options,
                           JobContext* job_context, VersionEdit* synced_wals,
-                          bool error_recovery_in_prog);
+                          bool retry_failed_wals);
 
   // Flush the in-memory write buffer to storage.  Switches to a new
   // log-file/memtable and writes a new descriptor iff successful. Then
@@ -3070,11 +3155,31 @@ class DBImpl : public DB
                                      log::Writer* log_writer,
                                      SequenceNumber sequence);
 
+  // The state of the current WAL after a WAL I/O error, as far as the caller
+  // knows. With manual_wal_flush, WALIOStatusCheck() marks a failure that may
+  // have lost records of the current WAL (see
+  // ErrorHandler::MarkManualWALWriteFailed()).
+  // - kMayHaveLostRecords: a buffer write of the current WAL failed, which
+  //   drops the buffer, or a sync of the current WAL failed, which leaves its
+  //   unsynced records in an unknown state. Callers also use it when they do
+  //   not know which WAL failed.
+  // - kHealthy: the current WAL lost no records. Either the sync or close of
+  //   a WAL that a memtable switch already closed failed (that switch wrote
+  //   the buffer of the closed WAL), or the WAL directory fsync failed after
+  //   the WAL files were written and synced. The failure does not set the
+  //   mark, so FlushWAL() keeps writing and syncing the current WAL.
+  enum class CurrentWALState { kMayHaveLostRecords, kHealthy };
+
+  // Sets *current_wal_state to the state of the current WAL when the write
+  // fails. With need_wal_sync, it syncs every WAL in logs_, closed WALs
+  // first, so a failed sync can be on a closed WAL. Then, with
+  // need_wal_dir_sync, it fsyncs the WAL directory.
   IOStatus WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                            log::Writer* log_writer, uint64_t* wal_used,
                            bool need_wal_sync, bool need_wal_dir_sync,
                            SequenceNumber sequence, size_t seq_inc,
-                           WalFileNumberSize& wal_file_number_size);
+                           WalFileNumberSize& wal_file_number_size,
+                           CurrentWALState* current_wal_state);
 
   IOStatus ConcurrentWriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                      uint64_t* wal_used,
@@ -3090,9 +3195,20 @@ class DBImpl : public DB
 
   // Used by WriteImpl to update bg_error_ when IO error happens, e.g., write
   // WAL, sync WAL fails, if paranoid check is enabled.
-  void WALIOStatusCheck(const IOStatus& status, uint64_t failed_wal_number = 0,
+  void WALIOStatusCheck(const IOStatus& status,
+                        CurrentWALState current_wal_state,
+                        uint64_t failed_wal_number = 0,
                         SequenceNumber failed_wal_sequence = 0,
                         SequenceNumber failed_wal_sequence_start = 0);
+
+  // Whether WALIOStatusCheck() records a WAL I/O error as a background error.
+  // If it does not (paranoid_checks is off, or the status is Busy or
+  // Incomplete), it resets the WAL writer and keeps using the WAL.
+  bool WALErrorBecomesBGError(const IOStatus& io_status) const {
+    return (immutable_db_options_.paranoid_checks && !io_status.ok() &&
+            !io_status.IsBusy() && !io_status.IsIncomplete()) ||
+           io_status.IsIOFenced();
+  }
 
   // Extends the inclusive WAL-number cutoff that must not receive more I/O.
   // This is lock-free because a WAL error can race with public SyncWAL().
@@ -3100,6 +3216,32 @@ class DBImpl : public DB
 
   // Used by WriteImpl to update bg_error_ in case of memtable insert error.
   void HandleMemTableInsertFailure(const Status& nonok_memtable_insert_status);
+
+  // Used by WriteImpl, PipelinedWriteImpl and SyncWALAndApplyToManifest()
+  // instead of ApplyWALToManifest() after a sync write group wrote its record
+  // to the WAL. Commits the synced WAL sizes in `synced_wals` to the MANIFEST.
+  // If that fails, the group skips the memtable insert, but its record stays
+  // in the WAL file `wal_number` with the sequence numbers `first_sequence` to
+  // `last_sequence`. Then this sets a background error, so that writes stop
+  // and recovery retires that WAL, and hides the record from
+  // GetUpdatesSince(). Caller must hold mutex_.
+  Status ApplyWALToManifestAfterWALWrite(const ReadOptions& read_options,
+                                         const WriteOptions& write_options,
+                                         VersionEdit* synced_wals,
+                                         uint64_t wal_number,
+                                         SequenceNumber first_sequence,
+                                         SequenceNumber last_sequence);
+
+  // Shared by SyncWAL() and the sync write path of WriteImpl() with
+  // two_write_queues. Syncs all WALs, including the current one, and commits
+  // their synced sizes to the MANIFEST. `written_wal_number` is 0 for
+  // SyncWAL(). For a write, it is the WAL file that holds the write group's
+  // record, with the sequence numbers `first_sequence` to `last_sequence`. A
+  // failed MANIFEST commit then goes through ApplyWALToManifestAfterWALWrite(),
+  // the same as the group's first MANIFEST commit.
+  Status SyncWALAndApplyToManifest(uint64_t written_wal_number,
+                                   SequenceNumber first_sequence,
+                                   SequenceNumber last_sequence);
 
   Status CompactFilesImpl(const CompactionOptions& compact_options,
                           ColumnFamilyData* cfd, Version* version,
@@ -3121,6 +3263,13 @@ class DBImpl : public DB
   // Commits the trivial move by calling LogAndApply on the prepared edit.
   // Returns: Status of the manifest write
   Status CommitTrivialMove(Compaction& c, bool& compaction_released);
+
+  // Sets the background error for a compaction that failed with `status` and
+  // IO status `io_s` (OK if the failure is not an IO error). While
+  // versions_->io_status() is not OK, an IO error is reported as a MANIFEST
+  // write error.
+  // REQUIRES: mutex held
+  void SetCompactionBGError(const Status& status, const IOStatus& io_s);
 
   // REQUIRES: mutex unlocked
   void TrackOrUntrackFiles(const std::vector<std::string>& existing_data_files,
@@ -3155,9 +3304,12 @@ class DBImpl : public DB
   Status RunLocalCompaction(std::function<void()> work, Env::Priority priority,
                             ColumnFamilyData* cfd,
                             const std::atomic<bool>& canceled, bool is_manual);
+  // Copies the input files of trivial copy compaction `c` to new files at its
+  // output temperature, appending their metadata to `out_files` without
+  // installing them. Must be called without the DB mutex held.
   IOStatus CopyTrivialCompactionFiles(Compaction* c, LogBuffer* log_buffer,
                                       std::vector<FileMetaData>* out_files,
-                                      int job_id, bool db_mutex_held);
+                                      int job_id);
   struct LocalCompactionTask {
     DBImpl* db;
     ColumnFamilyData* cfd;
@@ -3225,6 +3377,13 @@ class DBImpl : public DB
   bool EnqueuePendingFlush(const FlushRequest& req);
 
   void EnqueuePendingCompaction(ColumnFamilyData* cfd);
+  // Call with the DB mutex held after a compaction released its input files
+  // without installing a new version. Picking that compaction scored `cfd`
+  // without those files, so the score can be too low to schedule any more
+  // compaction. Recomputes the score and queues `cfd` if it needs compaction
+  // and its compactions are not aborted. Resuming aborted compactions queues
+  // it later.
+  void RescoreAndEnqueuePendingCompaction(ColumnFamilyData* cfd);
   void SchedulePendingPurge(std::string fname, std::string dir_to_sync,
                             FileType type, uint64_t number, int job_id);
   static void BGWorkCompaction(void* arg);
@@ -3243,12 +3402,15 @@ class DBImpl : public DB
   // Recursively removes all children of the DB session temporary directory.
   // Best effort: errors are logged, not returned. REQUIRES: mutex_ not held.
   void CleanupSessionTmpDir();
+  // `min_output_file_number` is the job's pending_outputs_ number, a lower
+  // bound on the numbers of the output files it creates.
   Status BackgroundCompaction(bool* madeProgress, JobContext* job_context,
                               LogBuffer* log_buffer,
                               PrepickedCompaction* prepicked_compaction,
                               Env::Priority thread_pri,
                               bool separate_remote_pool,
-                              int* deferred_compactions);
+                              int* deferred_compactions,
+                              uint64_t min_output_file_number);
   Status BackgroundFlush(bool* madeProgress, JobContext* job_context,
                          LogBuffer* log_buffer, FlushReason* reason,
                          bool* flush_rescheduled_to_retain_udt,
@@ -3329,7 +3491,7 @@ class DBImpl : public DB
   IOStatus SyncWalImpl(bool include_current_wal,
                        const WriteOptions& write_options,
                        JobContext* job_context, VersionEdit* synced_wals,
-                       bool error_recovery_in_prog);
+                       bool retry_failed_wals);
 
   // helper function to call after some of the logs_ were synced
   void MarkLogsSynced(uint64_t up_to, bool synced_dir, VersionEdit* edit);
@@ -3374,6 +3536,14 @@ class DBImpl : public DB
   FSDirectory* GetDataDir(ColumnFamilyData* cfd, size_t path_id) const;
 
   Status MaybeReleaseTimestampedSnapshotsAndCheck();
+
+  // Keeps the table and blob files of `versions` on disk until `pin` is
+  // cleaned up. Requires mutex_ held and `pin` without cleanups.
+  void PinVersionsWithLock(autovector<Version*> versions, Cleanable* pin);
+
+  // The cleanup PinVersionsWithLock() registers: drops the refs on
+  // `versions` (an autovector<Version*>) and deletes it.
+  static void ReleasePinnedVersions(void* db, void* versions);
 
   Status MaybeWriteWalMarkersToManifestOnClose();
 
@@ -3723,12 +3893,13 @@ class DBImpl : public DB
 
   // True when the OPTIONS file can lag the options or column families in
   // effect: the last OPTIONS file write failed, SetOptions() changed options
-  // and then failed before it wrote the file, or a column family batch with
-  // track_options_file_number_in_manifest stopped part way. Then SetOptions()
-  // and SetDBOptions() write the file even for a request that changes no
-  // option. A successful WriteOptionsFile() clears it, and so does a tracked
-  // column family change that commits a current snapshot. Protected by
-  // options_mutex_.
+  // and then failed before it wrote the file, or, with
+  // track_options_file_number_in_manifest, a column family create failed after
+  // its OPTIONS snapshot was written (a single create included) or a drop batch
+  // stopped part way. Then SetOptions() and SetDBOptions() write the file even
+  // for a request that changes no option. A successful WriteOptionsFile()
+  // clears it, and so does a tracked column family change that commits a
+  // current snapshot. Protected by options_mutex_.
   bool options_file_stale_ = false;
 
   // True when the seqno-to-time worker can lag the time options of the column
@@ -3993,14 +4164,53 @@ class DBImpl : public DB
 
   // For each background job, pending_outputs_ keeps the current file number at
   // the time that background job started.
-  // FindObsoleteFiles()/PurgeObsoleteFiles() never deletes any file that has
-  // number bigger than any of the file number in pending_outputs_. Since file
-  // numbers grow monotonically, this also means that pending_outputs_ is always
-  // sorted. After a background job is done executing, its file number is
-  // deleted from pending_outputs_, which allows PurgeObsoleteFiles() to clean
-  // it up.
+  // FindObsoleteFiles()/PurgeObsoleteFiles() never deletes an unrecognized
+  // file found by a directory scan whose number is bigger than any of the file
+  // numbers in pending_outputs_, because it may be an unfinished output of a
+  // running job. pending_outputs_ does not hold back obsolete SST files
+  // reported by VersionSet, because they were part of an installed Version and
+  // so are not unfinished (but see listener_pending_outputs_).
+  // Since file numbers grow monotonically, pending_outputs_ is always sorted.
+  // After a background job is done executing, its file number is deleted from
+  // pending_outputs_, which allows PurgeObsoleteFiles() to clean it up.
   // State is protected with db mutex.
   std::list<uint64_t> pending_outputs_;
+
+  // While a flush, compaction or column family import might still report its
+  // output files to listeners (OnFlushCompleted(), OnCompactionCompleted(),
+  // OnCompactFilesCompleted(), OnColumnFamilyImported()), its pending_outputs_
+  // number is also kept here. While an ingestion might still report its files
+  // (OnExternalFileIngested()), the smallest first reserved file number of its
+  // committed handles is kept here. The purge does not delete obsolete SST
+  // files reported by VersionSet that are numbered at or above the smallest
+  // entry, and a full-scan purge also keeps SST files that it finds in the DB
+  // directories at or above it, so neither deletes a reported file before the
+  // callbacks return. EventListener documents this as best effort ("File
+  // lifetime" in listener.h). A compaction registers just before installing
+  // its outputs, because it can run for a long time (e.g. a remote compaction
+  // waiting in CompactionService::Wait()). A flush registers when it starts,
+  // because flushes are short and a flush can install its outputs over several
+  // MANIFEST writes. CompactFiles() registers just before installing its
+  // outputs. An ingestion or import registers just before installing its
+  // files, and purges after releasing its entry. A flush, compaction or import
+  // holds a pending_outputs_ entry at or below its entry here until its
+  // callbacks return, but a prepared ingestion holds none, so only ingestions
+  // move the full-scan cutoff. Nothing is
+  // registered when no listeners are configured.
+  //
+  // This is a deliberate compromise with diminishing returns in mind: the
+  // number is only a lower bound, so this also keeps unrelated obsolete SST
+  // files created after the job started (for an ingestion, after it reserved
+  // its file numbers), for as long as the flush or the completion callbacks
+  // run. Tracking exact output file numbers would avoid that, but needs them
+  // passed out of MemTableList and CompactionJob at each install site, only to
+  // delete some files a little sooner. An ingestion knows its exact reserved
+  // file numbers (pending_ingestion_outputs_), but uses the same lower bound
+  // to keep a single mechanism for all jobs.
+  //
+  // A multiset because compactions register out of number order.
+  // State is protected with db mutex.
+  std::multiset<uint64_t> listener_pending_outputs_;
 
   // First file number -> reserved file count for external file ingestions.
   // Full-scan purge snapshots protect these SSTs until commit or cleanup.
@@ -4103,6 +4313,12 @@ class DBImpl : public DB
 
   // number of background obsolete file purge jobs, submitted to the HIGH pool
   int bg_purge_scheduled_ = 0;
+
+  // number of LiveFilesPinRequest pins not yet cleaned up
+  int num_live_file_pins_ = 0;
+  // Set by Close() once it has seen no pins, so no new pin is taken while it
+  // closes the DB. Cleared if Close() returns without closing.
+  bool new_pins_blocked_ = false;
 
   // number of pressure callbacks currently in progress (for destructor safety)
   int bg_pressure_callback_in_progress_ = 0;

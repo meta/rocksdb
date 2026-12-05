@@ -326,6 +326,10 @@ DEFINE_int32(block_size,
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().block_size),
              "Number of bytes in a block.");
 
+DEFINE_uint64(metadata_block_size,
+              ROCKSDB_NAMESPACE::BlockBasedTableOptions().metadata_block_size,
+              "Block size for partitioned metadata (index and filter blocks).");
+
 DEFINE_int32(format_version,
              static_cast<int32_t>(
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().format_version),
@@ -474,6 +478,11 @@ DEFINE_bool(charge_blob_cache, false,
             "Setting for "
             "CacheEntryRoleOptions::charged of "
             "kBlobCache");
+
+DEFINE_bool(charge_readahead_buffer, false,
+            "Setting for "
+            "CacheEntryRoleOptions::charged of "
+            "kReadaheadBuffer");
 
 DEFINE_bool(
     decouple_partitioned_filters,
@@ -788,6 +797,37 @@ DEFINE_int32(read_index, -1,
 
 DEFINE_bool(use_full_external_table, false,
             "Use the simple full external table test factory.");
+
+DEFINE_string(table_factory_uri, "",
+              "URI of a TableFactory to create with "
+              "TableFactory::CreateFromString(), such as one registered with "
+              "ObjectLibrary. Replaces the block-based table factory, so the "
+              "block-based table flags, the shared block cache and the filter "
+              "policy do not apply to it. Empty means none.");
+
+DEFINE_bool(structured_key_value, false,
+            "Generate schema-like keys and versioned row values instead of "
+            "the default keys and values. See "
+            "db_stress_structured_key_value.h for the formats.");
+
+DEFINE_uint64(structured_keys_per_key_space, 4096,
+              "Number of consecutive key indexes in each key space of "
+              "structured_key_value.");
+
+DEFINE_uint64(structured_key_fanout, 16,
+              "Number of keys that share the first 8-byte field of a two-field "
+              "structured_key_value key.");
+
+DEFINE_string(structured_key_space_type_weights, "2,3,2",
+              "Comma-separated weights of the key-space types of "
+              "structured_key_value, at most 8. Type 0 key spaces have "
+              "single-field keys, the other types two-field keys.");
+
+DEFINE_string(structured_value_version_weights,
+              "1:30,2:30,3:20,4:3,5:8,6:4,7:3,128:2",
+              "Comma-separated version:weight pairs of the row versions of "
+              "structured_key_value values. Versions are in [1, 255], and a "
+              "version that is a multiple of 4 has an opaque layout.");
 
 DEFINE_bool(test_backward_scan, true,
             "Test backward iteration (Prev, SeekForPrev) in stress tests.");
@@ -1295,10 +1335,16 @@ DEFINE_bool(in_place_update, false, "On true, does inplace update in memtable");
 
 DEFINE_string(memtablerep, "skip_list", "");
 
+// db_stress_tool.cc further limits the prefix size to the shortest key of the
+// configured key generator.
 inline static bool ValidatePrefixSize(const char* flagname, int32_t value) {
-  if (value < -1 || value > 8) {
-    fprintf(stderr, "Invalid value for --%s: %d. -1 <= PrefixSize <= 8\n",
-            flagname, value);
+  if (value < -1 ||
+      value > static_cast<int32_t>(
+                  ROCKSDB_NAMESPACE::kStructuredSingleFieldKeySize)) {
+    fprintf(
+        stderr, "Invalid value for --%s: %d. -1 <= PrefixSize <= %d\n",
+        flagname, value,
+        static_cast<int32_t>(ROCKSDB_NAMESPACE::kStructuredSingleFieldKeySize));
     return false;
   }
   return true;
@@ -1553,6 +1599,27 @@ DEFINE_uint64(
 DEFINE_uint64(wp_commit_cache_bits, 23ull,
               "Number of bits to represent write-prepared transaction db's "
               "commit cache. Default: 23 (8M entries)");
+
+DEFINE_int64(txn_write_batch_flush_threshold, 0,
+             "Sets TransactionDBOptions::default_write_batch_flush_threshold. "
+             "With the WRITE_UNPREPARED write policy, a transaction whose "
+             "write batch grows larger than this many bytes writes the batch "
+             "to the DB before Prepare(). 0 means no limit. db_crashtest.py "
+             "does not set this flag because of a known WRITE_UNPREPARED bug: "
+             "DB open writes the rollback of a recovered transaction without "
+             "adding it to the commit cache, so the rollback of a later "
+             "transaction that writes the same key can restore the value of "
+             "the recovered transaction. Use this flag only in manual runs "
+             "without write fault injection: an injected write fault in "
+             "another thread can set a background error, and then the "
+             "read-your-own-write check fails to write its batch and stops "
+             "db_stress, or its failed rollback makes the transaction "
+             "destructor assert. Default: 0");
+
+DEFINE_bool(txn_rollback_merge_operands, false,
+            "Sets TransactionDBOptions::rollback_merge_operands. When false, "
+            "the rollback of a transaction does not undo its merge operands "
+            "that are already in the DB. Default: false");
 
 DEFINE_bool(adaptive_readahead, false,
             "Carry forward internal auto readahead size from one file to next "
@@ -1932,6 +1999,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               ROCKSDB_NAMESPACE::ColumnFamilyOptions()
                   .min_tombstones_for_range_conversion,
               "Sets CF option min_tombstones_for_range_conversion.");
+
+DEFINE_uint32(
+    range_tombstone_conversion_cache_invalidation_threshold,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions()
+        .range_tombstone_conversion_cache_invalidation_threshold,
+    "Sets CF option range_tombstone_conversion_cache_invalidation_threshold.");
 
 DEFINE_bool(
     universal_reduce_file_locking,

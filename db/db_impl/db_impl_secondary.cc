@@ -1092,7 +1092,7 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
                         cfd->GetName().c_str());
         continue;
       }
-      VersionStorageInfo::LevelSummaryStorage tmp;
+      VersionStorageInfo::LevelSummaryStorage tmp{};
       ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                       "[%s] Level summary: %s\n", cfd->GetName().c_str(),
                       cfd->current()->storage_info()->LevelSummary(&tmp));
@@ -1186,8 +1186,8 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
   JobContext purge_files_job_context(0);
   {
     InstrumentedMutexLock lock_guard(&mutex_);
-    // Currently, secondary instance does not own the database files, thus it
-    // is unnecessary for the secondary to force full scan.
+    // Closes the files the primary deleted. A non-owner never scans the
+    // directories (see FindObsoleteFiles()).
     FindObsoleteFiles(&purge_files_job_context, /*force=*/false);
   }
   if (purge_files_job_context.HaveSomethingToDelete()) {
@@ -1195,6 +1195,12 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
   }
   purge_files_job_context.Clean();
   return s;
+}
+
+bool DBImplSecondary::SecondaryHasMissingFiles() {
+  mutex_.AssertHeld();
+  return static_cast_with_check<ReactiveVersionSet>(versions_.get())
+      ->NewestStateHasMissingFiles();
 }
 
 Status DB::OpenAsSecondary(const Options& options, const std::string& dbname,
@@ -2015,7 +2021,8 @@ Status DBImplSecondary::CompactWithoutInstallation(
   // The worker re-derives per-key placement from its own MANIFEST view, which
   // can be newer than the primary's input version. The primary installs
   // proximal-level outputs according to its own decisions, so decline on any
-  // disagreement and let the CompactionService fall back to local compaction.
+  // disagreement. The result records the decline so that the primary runs the
+  // compaction locally, even if the CompactionService reports a failure.
   // A proximal_level of 0 means an older primary that sent no decisions.
   bool placement_mismatch =
       input.proximal_level != 0 &&
@@ -2042,6 +2049,8 @@ Status DBImplSecondary::CompactWithoutInstallation(
         "Remote compaction worker's per-key placement differs from the "
         "primary's");
     c->ReleaseCompactionFiles(s);
+    result->status = s;
+    result->per_key_placement_mismatch = true;
     return s;
   }
 
@@ -2140,6 +2149,28 @@ Status CheckTableFactoryFromOptionsFile(const ConfigOptions& config_options,
   }
   return Status::OK();
 }
+
+// Returns the prefix_extractor value that `options_map`, or else the OPTIONS
+// file, sets for the column family, or an empty string if neither sets one.
+std::string PrefixExtractorFromOptions(
+    const RocksDBOptionsParser& parser, const std::string& cf_name,
+    const std::unordered_map<std::string, std::string>& options_map) {
+  const std::string kPrefixExtractor = "prefix_extractor";
+  if (const auto it = options_map.find(kPrefixExtractor);
+      it != options_map.end()) {
+    return it->second;
+  }
+  const std::vector<std::string>& cf_names = *parser.cf_names();
+  for (size_t i = 0; i < cf_names.size(); ++i) {
+    if (cf_names[i] != cf_name) {
+      continue;
+    }
+    const auto& cf_opt_map = parser.cf_opt_maps()->at(i);
+    const auto it = cf_opt_map.find(kPrefixExtractor);
+    return it == cf_opt_map.end() ? std::string() : it->second;
+  }
+  return std::string();
+}
 }  // namespace
 
 Status DB::OpenAndCompact(
@@ -2180,6 +2211,7 @@ Status DB::OpenAndCompact(
     return s;
   }
   base_db_options = *options_parser.db_opt();
+  all_column_families.reserve(options_parser.cf_opts()->size());
   for (size_t i = 0; i < options_parser.cf_opts()->size(); ++i) {
     all_column_families.emplace_back(options_parser.cf_names()->at(i),
                                      options_parser.cf_opts()->at(i));
@@ -2233,7 +2265,22 @@ Status DB::OpenAndCompact(
       cf.options.compaction_filter = override_options.compaction_filter;
       cf.options.compaction_filter_factory =
           override_options.compaction_filter_factory;
-      cf.options.prefix_extractor = override_options.prefix_extractor;
+      if (override_options.prefix_extractor != nullptr) {
+        cf.options.prefix_extractor = override_options.prefix_extractor;
+      } else if (cf.options.prefix_extractor == nullptr) {
+        // Parsing the OPTIONS file ignores a prefix extractor it cannot
+        // create, so the output files would silently lose their prefix
+        // filters.
+        const std::string requested = PrefixExtractorFromOptions(
+            options_parser, cf.name, override_options.options_map);
+        if (!requested.empty() && requested != kNullptrString) {
+          ROCKS_LOG_WARN(db_options.info_log,
+                         "Remote compaction cannot create prefix_extractor=%s "
+                         "of column family %s, so its output files have no "
+                         "prefix filter",
+                         requested.c_str(), cf.name.c_str());
+        }
+      }
       if (override_options.table_factory) {
         cf.options.table_factory = override_options.table_factory;
       } else {

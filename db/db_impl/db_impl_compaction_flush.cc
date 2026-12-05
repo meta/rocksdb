@@ -77,6 +77,14 @@ std::vector<uint64_t> MemTableIds(const autovector<ReadOnlyMemTable*>& mems) {
   return ids;
 }
 
+// The IO status of a commit (VersionSet::LogAndApply()) that failed with
+// `commit_status`: OK if the failure is not an IO error. Unlike
+// versions_->io_status(), it is never an older MANIFEST write error.
+IOStatus CommitIOStatus(const Status& commit_status) {
+  return commit_status.IsIOError() ? status_to_io_status(Status(commit_status))
+                                   : IOStatus::OK();
+}
+
 }  // namespace
 
 bool DBImpl::EnoughRoomForCompaction(
@@ -175,11 +183,11 @@ bool DBImpl::ShouldRescheduleFlushRequestToRetainUDT(
 IOStatus DBImpl::SyncClosedWals(const WriteOptions& write_options,
                                 JobContext* job_context,
                                 VersionEdit* synced_wals,
-                                bool error_recovery_in_prog) {
+                                bool retry_failed_wals) {
   TEST_SYNC_POINT("DBImpl::SyncClosedWals:Start");
 
   IOStatus io_s = SyncWalImpl(/*include_current_wal*/ false, write_options,
-                              job_context, synced_wals, error_recovery_in_prog);
+                              job_context, synced_wals, retry_failed_wals);
   if (!io_s.ok()) {
     TEST_SYNC_POINT("DBImpl::SyncClosedWals:Failed");
   } else {
@@ -266,10 +274,10 @@ Status DBImpl::FlushMemTableToOutputFile(
     // SyncClosedWals() may unlock and re-lock the wal_write_mutex multiple
     // times.
     VersionEdit synced_wals;
-    bool error_recovery_in_prog = error_handler_.IsRecoveryInProgress();
+    bool retry_failed_wals = error_handler_.CanRetryFailedWALWrites();
     mutex_.Unlock();
     log_io_s = SyncClosedWals(write_options, job_context, &synced_wals,
-                              error_recovery_in_prog);
+                              retry_failed_wals);
     mutex_.Lock();
     if (log_io_s.ok() && synced_wals.IsWalAddition()) {
       log_io_s = status_to_io_status(
@@ -434,7 +442,7 @@ Status DBImpl::FlushMemTableToOutputFile(
     const VersionStorageInfo* const storage_info = current->storage_info();
     assert(storage_info);
 
-    VersionStorageInfo::LevelSummaryStorage tmp;
+    VersionStorageInfo::LevelSummaryStorage tmp{};
     ROCKS_LOG_BUFFER(log_buffer, "[%s] Level summary: %s\n",
                      column_family_name.c_str(),
                      storage_info->LevelSummary(&tmp));
@@ -633,10 +641,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     // TODO (yanqin) investigate whether we should sync the closed logs for
     // single column family case.
     VersionEdit synced_wals;
-    bool error_recovery_in_prog = error_handler_.IsRecoveryInProgress();
+    bool retry_failed_wals = error_handler_.CanRetryFailedWALWrites();
     mutex_.Unlock();
     log_io_s = SyncClosedWals(write_options, job_context, &synced_wals,
-                              error_recovery_in_prog);
+                              retry_failed_wals);
     mutex_.Lock();
     if (log_io_s.ok() && synced_wals.IsWalAddition()) {
       log_io_s = status_to_io_status(
@@ -786,12 +794,16 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         }
       }
     }
-  } else if (!skip_set_bg_error) {
+  }
+  if (!s.ok() && !s.IsShutdownInProgress() && !skip_set_bg_error) {
     // When `skip_set_bg_error` is true, no memtable is picked so
     // there is no need to call Cancel() or RollbackMemtableFlush().
     //
-    // Need to undo atomic flush if something went wrong, i.e. s is not OK and
-    // it is not because of CF drop.
+    // Undo the atomic flush if a step before the wait for the install turn
+    // failed, for example a flush job or the directory sync. Nothing is
+    // installed then, so the picked memtables must become flushable again. A
+    // dropped column family was turned into OK above. A ShutdownInProgress
+    // status skips the rollback, because the DB is closing.
     // Have to cancel the flush jobs that have NOT executed because we need to
     // unref the versions and make their picked memtables flushable again.
     for (int i = 0; i != num_cfs; ++i) {
@@ -813,13 +825,6 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
   if (s.ok()) {
     const auto wait_to_install_func =
         [&]() -> std::pair<Status, bool /*continue to wait*/> {
-      if (!versions_->io_status().ok()) {
-        // Something went wrong elsewhere, we cannot count on waiting for our
-        // turn to write/sync to MANIFEST or CURRENT. Just return.
-        return std::make_pair(versions_->io_status(), false);
-      } else if (shutting_down_.load(std::memory_order_acquire)) {
-        return std::make_pair(Status::ShutdownInProgress(), false);
-      }
       bool ready = true;
       for (size_t i = 0; i != cfds.size(); ++i) {
         const auto& mems = jobs[i]->GetMemTables();
@@ -842,6 +847,19 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
           ready = false;
           break;
         }
+      }
+      if (!versions_->io_status().ok() &&
+          (!ready || error_handler_.IsDBStopped())) {
+        // A MANIFEST write failed and no new MANIFEST has been installed
+        // since. If this flush waits, the flush it waits for may be the one
+        // that failed and may never install, so stop waiting. If the DB is
+        // stopped, return the error too: after the wait only the recovery
+        // error is checked. Otherwise go on: the error may be from an older
+        // call that set no background error, and installing this flush writes
+        // the new MANIFEST that clears it.
+        return std::make_pair(versions_->io_status(), false);
+      } else if (shutting_down_.load(std::memory_order_acquire)) {
+        return std::make_pair(Status::ShutdownInProgress(), false);
       }
       return std::make_pair(Status::OK(), !ready);
     };
@@ -1026,7 +1044,7 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
       const VersionStorageInfo* const storage_info = current->storage_info();
       assert(storage_info);
 
-      VersionStorageInfo::LevelSummaryStorage tmp;
+      VersionStorageInfo::LevelSummaryStorage tmp{};
       ROCKS_LOG_BUFFER(log_buffer, "[%s] Level summary: %s\n",
                        column_family_name.c_str(),
                        storage_info->LevelSummary(&tmp));
@@ -1754,6 +1772,26 @@ Status DBImpl::CommitTrivialMove(Compaction& c, bool& compaction_released) {
   return status;
 }
 
+void DBImpl::SetCompactionBGError(const Status& status, const IOStatus& io_s) {
+  mutex_.AssertHeld();
+  if (io_s.ok()) {
+    error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+    return;
+  }
+  // A non-OK versions_->io_status() means that a MANIFEST write failed, or the
+  // CURRENT update, which cannot be told apart here (TODO: distinguish them).
+  // Either way the VersionSet has no MANIFEST writer and the new files of the
+  // failed edits are quarantined, so report a MANIFEST write error: error
+  // recovery writes a new MANIFEST before it succeeds. With auto resume, a
+  // retryable kCompaction error sets no background error, because the
+  // compaction retries by itself, so an automatic recovery already in progress
+  // would miss the failure.
+  const BackgroundErrorReason reason =
+      versions_->io_status().ok() ? BackgroundErrorReason::kCompaction
+                                  : BackgroundErrorReason::kManifestWrite;
+  error_handler_.SetBGError(io_s, reason);
+}
+
 Status DBImpl::CompactFilesImpl(
     const CompactionOptions& compact_options, ColumnFamilyData* cfd,
     Version* version, const std::vector<std::string>& input_file_names,
@@ -1867,6 +1905,10 @@ Status DBImpl::CompactFilesImpl(
     size_t moved_bytes = 0;
     PrepareTrivialMoveEdit(*c.get(), log_buffer, moved_files, moved_bytes);
     Status status = CommitTrivialMove(*c.get(), compaction_released);
+    CompactionJobStats compaction_job_stats;
+    compaction_job_stats.num_input_files = c->num_input_files(0);
+    compaction_job_stats.num_input_files_trivially_moved =
+        compaction_job_stats.num_input_files;
 
     if (status.ok()) {
       InstallSuperVersionAndScheduleWork(
@@ -1890,11 +1932,18 @@ Status DBImpl::CompactFilesImpl(
       if (!compaction_released) {
         c->ReleaseCompactionFiles(status);
       }
+      RescoreAndEnqueuePendingCompaction(c->column_family_data());
       ROCKS_LOG_BUFFER(log_buffer, "[%s] Trivial move failed: %s\n",
                        c->column_family_data()->GetName().c_str(),
                        status.ToString().c_str());
-      error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+      // Report the error in the same DB mutex hold as the failed commit.
+      // DB::CompactFiles() can start after error recovery has waited for
+      // running compactions, so a recovery attempt waiting for the mutex could
+      // otherwise finish without the error.
+      SetCompactionBGError(status, CommitIOStatus(status));
     }
+    NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
+                                  job_context->job_id);
 
     c.reset();
     --scheduled_compactions;
@@ -1953,8 +2002,8 @@ Status DBImpl::CompactFilesImpl(
   mutex_.Unlock();
   TEST_SYNC_POINT("CompactFilesImpl:0");
   TEST_SYNC_POINT("CompactFilesImpl:1");
-  // Ignore the status here, as it will be checked in the Install down below...
-  compaction_job.Run().PermitUncheckedError();
+  // Install() below returns the status of a failed compaction.
+  const bool compaction_ok = compaction_job.Run().ok();
   TEST_SYNC_POINT("CompactFilesImpl:2");
   TEST_SYNC_POINT("CompactFilesImpl:3");
   mutex_.Lock();
@@ -1963,6 +2012,10 @@ Status DBImpl::CompactFilesImpl(
     ReleaseOptionsFileNumber(min_options_file_number_elem);
   }
 
+  // Set just before new output files are installed, and released after
+  // NotifyOnCompactFilesCompleted() (see listener_pending_outputs_).
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output =
+      CaptureListenerPendingOutput(**pending_outputs_inserted_elem);
   bool compaction_released = false;
   Status status = compaction_job.Install(&compaction_released);
   if (!compaction_released) {
@@ -1973,6 +2026,8 @@ Status DBImpl::CompactFilesImpl(
     InstallSuperVersionAndScheduleWork(
         c->column_family_data(), job_context->superversion_contexts.data(),
         /*defer_snapshot_refresh=*/false);
+  } else {
+    RescoreAndEnqueuePendingCompaction(c->column_family_data());
   }
   // status above captures any error during compaction_job.Install, so its ok
   // not check compaction_job.io_status() explicitly if we're not calling
@@ -1985,15 +2040,7 @@ Status DBImpl::CompactFilesImpl(
     sfm->OnCompactionCompletion(c.get());
   }
 
-  ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
-
-  mutex_.Unlock();
-  if (compaction_job_info != nullptr) {
-    BuildCompactionJobInfo(cfd, c.get(), s, compaction_job_stats,
-                           job_context->job_id, compaction_job_info);
-  }
-  mutex_.Lock();
-
+  // Report an error before releasing the DB mutex, as for a trivial move.
   if (status.ok()) {
     // Done
   } else if (status.IsColumnFamilyDropped() || status.IsShutdownInProgress()) {
@@ -2014,13 +2061,34 @@ Status DBImpl::CompactFilesImpl(
                    "[%s] [JOB %d] Compaction error: %s",
                    c->column_family_data()->GetName().c_str(),
                    job_context->job_id, status.ToString().c_str());
-    IOStatus io_s = compaction_job.io_status();
-    if (!io_s.ok()) {
-      error_handler_.SetBGError(io_s, BackgroundErrorReason::kCompaction);
+    if (compaction_ok) {
+      // The commit failed.
+      SetCompactionBGError(status, CommitIOStatus(status));
     } else {
-      error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+      // The compaction failed before its commit, so it wrote nothing to the
+      // MANIFEST.
+      IOStatus io_s = compaction_job.io_status();
+      if (!io_s.ok()) {
+        error_handler_.SetBGError(io_s, BackgroundErrorReason::kCompaction);
+      } else {
+        error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
+      }
     }
   }
+
+  mutex_.Unlock();
+  TEST_SYNC_POINT("DBImpl::CompactFilesImpl:AfterInstallUnlocked");
+  if (compaction_job_info != nullptr) {
+    BuildCompactionJobInfo(cfd, c.get(), s, compaction_job_stats,
+                           job_context->job_id, compaction_job_info);
+  }
+  mutex_.Lock();
+  NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
+                                job_context->job_id);
+  ReleaseListenerPendingOutput(listener_pending_output);
+  // Released after the callback too, as for background compactions (see
+  // listener_pending_outputs_)
+  ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
 
   if (output_file_names != nullptr) {
     for (const auto& newf : c->edit()->GetNewFiles()) {
@@ -2141,6 +2209,29 @@ void DBImpl::NotifyOnCompactionCompleted(
   mutex_.Lock();
   // no need to signal bg_cv_ as it will be signaled at the end of the
   // flush process.
+}
+
+void DBImpl::NotifyOnCompactFilesCompleted(
+    ColumnFamilyData* cfd, Compaction* c, const Status& st,
+    const CompactionJobStats& compaction_job_stats, const int job_id) {
+  if (immutable_db_options_.listeners.empty()) {
+    return;
+  }
+  mutex_.AssertHeld();
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const int num_l0_files = cfd->current()->storage_info()->NumLevelFiles(0);
+  mutex_.Unlock();
+  {
+    CompactionJobInfo info{};
+    info.num_l0_files = num_l0_files;
+    BuildCompactionJobInfo(cfd, c, st, compaction_job_stats, job_id, &info);
+    for (const auto& listener : immutable_db_options_.listeners) {
+      listener->OnCompactFilesCompleted(this, info);
+    }
+  }
+  mutex_.Lock();
 }
 
 void DBImpl::NotifyOnCompactionPreCommit(
@@ -2684,11 +2775,11 @@ Status DBImpl::RunManualCompaction(
   assert(!manual.in_progress);
   assert(HasPendingManualCompaction());
   RemoveManualCompaction(&manual);
-  // if the manual job is unscheduled, try schedule other jobs in case there's
-  // any unscheduled compaction job which was blocked by exclusive manual
-  // compaction.
-  if (manual.status.IsIncomplete() &&
-      manual.status.subcode() == Status::SubCode::kManualCompactionPaused) {
+  // If the manual job did not succeed, try to schedule other jobs in case
+  // there is any unscheduled compaction job which was blocked by exclusive
+  // manual compaction, including the column family that the failed manual
+  // compaction requeued when it released its input files.
+  if (!manual.status.ok()) {
     MaybeScheduleFlushOrCompaction();
   }
   bg_cv_.SignalAll();
@@ -3634,12 +3725,8 @@ void DBImpl::ResumeCompactions(ColumnFamilyHandle* column_family) {
                  "[%s] ResumeCompactions: counter %d -> %d",
                  cfd->GetName().c_str(), before, current);
   if (current == 0) {
-    // TODO: Aborting an automatic compaction after PickCompaction()
-    // releases its inputs without recomputing the compaction score, so this
-    // EnqueuePendingCompaction() can observe a stale sub-trigger score and
-    // queue nothing, leaving the CF idle until the next flush. Pre-existing
-    // (ResumeAllCompactions() has the same gap); fix separately for both APIs
-    // by recomputing the score on the abort path.
+    // A compaction aborted after it was picked rescores the column family
+    // when it releases its inputs, but does not queue it.
     if (!RestoreParkedCompaction(cfd) && !cfd->IsDropped()) {
       EnqueuePendingCompaction(cfd);
     }
@@ -3673,7 +3760,21 @@ void DBImpl::ResumeAllCompactions() {
   // If this is the last resume call (abort counter back to 0), schedule
   // compactions that may have been waiting
   if (current == 0) {
-    // The stale-score TODO in ResumeCompactions() also applies here.
+    // A compaction aborted after it was picked rescores its column family
+    // when it releases its inputs, but does not queue it. Queue every column
+    // family that needs compaction, except those with their own abort still
+    // active: ResumeCompactions() queues them.
+    // Read-only and secondary DBs never schedule compactions, so queuing
+    // here would make WaitForCompact() wait forever.
+    if (opened_successfully_ && !read_only_ &&
+        !shutting_down_.load(std::memory_order_acquire)) {
+      for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+        if (!cfd->IsDropped() && cfd->initialized() &&
+            cfd->compaction_aborted() == 0) {
+          EnqueuePendingCompaction(cfd);
+        }
+      }
+    }
     MaybeScheduleFlushOrCompaction();
   }
 }
@@ -4013,7 +4114,7 @@ Status DBImpl::RunLocalCompaction(std::function<void()> work,
 
 IOStatus DBImpl::CopyTrivialCompactionFiles(
     Compaction* c, LogBuffer* log_buffer, std::vector<FileMetaData>* out_files,
-    int job_id, bool db_mutex_held) {
+    int job_id) {
   IOStatus io_s;
   ColumnFamilyData* const cfd = c->column_family_data();
   // Output whose creation was announced to listeners but has not finished.
@@ -4028,12 +4129,7 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
 
     // The output is a byte-for-byte copy of the input, so its table
     // properties are exactly the input's, including the SST unique ID.
-    // Loading them can read the input file, and listeners are called without
-    // the DB mutex.
     std::shared_ptr<const TableProperties> out_table_properties;
-    if (db_mutex_held) {
-      mutex_.Unlock();
-    }
     const TablePropertiesCollection& input_table_properties =
         c->GetOrInitInputTableProperties();
     auto input_table_properties_it = input_table_properties.find(in_fname);
@@ -4043,9 +4139,6 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
     EventHelpers::NotifyTableFileCreationStarted(
         cfd->ioptions().listeners, dbname_, cfd->GetName(), out_fname, job_id,
         TableFileCreationReason::kCompaction);
-    if (db_mutex_held) {
-      mutex_.Lock();
-    }
     unfinished_out_fname = out_fname;
 
     int64_t tmp_current_time = 0;
@@ -4113,6 +4206,7 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
     copy_files_compaction_io_options.type = IOType::kData;
     copy_files_compaction_io_options.io_activity = Env::IOActivity::kCompaction;
 
+    TEST_SYNC_POINT("DBImpl::CopyTrivialCompactionFiles:BeforeCopyFile");
     IOStatus copy_file_io_status = CopyFile(
         immutable_db_options_.fs.get() /* fileSystem */, in_fname /* source */,
         in_file->temperature /* src_temp_hint */, dest_writer /* dest_writer */,
@@ -4198,20 +4292,15 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
     if (out_table_properties) {
       c->SetOutputTableProperties(out_fname, out_table_properties);
     }
-    if (db_mutex_held) {
-      mutex_.Unlock();
-    }
     EventHelpers::LogAndNotifyTableFileCreationFinished(
         &event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(),
         out_fname, job_id, out_file_metadata.fd,
         out_file_metadata.oldest_blob_file_number,
+        out_file_metadata.temperature,
         out_table_properties ? *out_table_properties : TableProperties(),
         TableFileCreationReason::kCompaction, io_s,
         out_file_metadata.file_checksum,
         out_file_metadata.file_checksum_func_name);
-    if (db_mutex_held) {
-      mutex_.Lock();
-    }
     unfinished_out_fname.clear();
 
     out_files->push_back(std::move(out_file_metadata));
@@ -4219,17 +4308,12 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
 
   if (!unfinished_out_fname.empty()) {
     assert(!io_s.ok());
-    if (db_mutex_held) {
-      mutex_.Unlock();
-    }
     EventHelpers::LogAndNotifyTableFileCreationFinished(
         &event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(),
         unfinished_out_fname, job_id, FileDescriptor(), kInvalidBlobFileNumber,
-        TableProperties(), TableFileCreationReason::kCompaction, io_s,
-        kUnknownFileChecksum, kUnknownFileChecksumFuncName);
-    if (db_mutex_held) {
-      mutex_.Lock();
-    }
+        c->GetOutputTemperature(), TableProperties(),
+        TableFileCreationReason::kCompaction, io_s, kUnknownFileChecksum,
+        kUnknownFileChecksumFuncName);
   }
   return io_s;
 }
@@ -4294,7 +4378,7 @@ DBImpl::BGJobLimits DBImpl::GetBGJobLimits(int max_background_flushes,
                                            int max_background_compactions,
                                            int max_background_jobs,
                                            bool parallelize_compactions) {
-  BGJobLimits res;
+  BGJobLimits res{};
   if (max_background_flushes == -1 && max_background_compactions == -1) {
     // for our first stab implementing max_background_jobs, simply allocate a
     // quarter of the threads to flushes.
@@ -4584,6 +4668,23 @@ void DBImpl::EnqueuePendingCompaction(ColumnFamilyData* cfd) {
   }
 }
 
+void DBImpl::RescoreAndEnqueuePendingCompaction(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  // Without this, a column family that stopped writes because of too many L0
+  // files can keep a stale low score: with writes stopped there are no
+  // flushes, so no new version is installed to fix the score, and writes stay
+  // stopped.
+  cfd->current()->storage_info()->ComputeCompactionScore(
+      cfd->ioptions(), cfd->GetLatestMutableCFOptions(),
+      cfd->GetFullHistoryTsLow());
+  // While compactions are aborted, ResumeCompactions() or
+  // ResumeAllCompactions() queues the column family instead. Queuing it here
+  // would make WaitForCompact() wait until compactions are resumed.
+  if (!IsCompactionAborted(cfd)) {
+    EnqueuePendingCompaction(cfd);
+  }
+}
+
 void DBImpl::SchedulePendingPurge(std::string fname, std::string dir_to_sync,
                                   FileType type, uint64_t number, int job_id) {
   mutex_.AssertHeld();
@@ -4656,9 +4757,14 @@ void DBImpl::UnscheduleCompactionCallback(void* arg) {
           Status::Incomplete(Status::SubCode::kManualCompactionPaused);
     }
     if (ca.prepicked_compaction->compaction != nullptr) {
-      ca.prepicked_compaction->compaction->ReleaseCompactionFiles(
+      Compaction* c = ca.prepicked_compaction->compaction;
+      // The compaction still holds a reference to its column family.
+      ColumnFamilyData* cfd = c->column_family_data();
+      c->ReleaseCompactionFiles(
           Status::Incomplete(Status::SubCode::kManualCompactionPaused));
-      delete ca.prepicked_compaction->compaction;
+      // The caller holds the DB mutex.
+      ca.db->RescoreAndEnqueuePendingCompaction(cfd);
+      delete c;
     }
     delete ca.prepicked_compaction;
   }
@@ -5014,6 +5120,10 @@ void DBImpl::BackgroundCallFlush(Env::Priority thread_pri) {
     std::unique_ptr<std::list<uint64_t>::iterator>
         pending_outputs_inserted_elem(new std::list<uint64_t>::iterator(
             CaptureCurrentFileNumberInPendingOutputs()));
+    // Flushes are short, so this registers for OnFlushCompleted() from the
+    // start of the job (see listener_pending_outputs_).
+    std::optional<std::multiset<uint64_t>::iterator> listener_pending_output =
+        CaptureListenerPendingOutput(**pending_outputs_inserted_elem);
     FlushReason reason;
     bool flush_rescheduled_to_retain_udt = false;
     Status s =
@@ -5049,6 +5159,7 @@ void DBImpl::BackgroundCallFlush(Env::Priority thread_pri) {
 
     TEST_SYNC_POINT("DBImpl::BackgroundCallFlush:FlushFinish:0");
     ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
+    ReleaseListenerPendingOutput(listener_pending_output);
     // There is no need to find obsolete files if the flush job is rescheduled
     // to retain user-defined timestamps because the job doesn't get to the
     // stage of actually flushing the MemTables.
@@ -5132,9 +5243,10 @@ void DBImpl::BackgroundCallCompaction(PrepickedCompaction* prepicked_compaction,
                                 : (bg_thread_pri == Env::Priority::BOTTOM
                                        ? bg_bottom_compaction_scheduled_ > 0
                                        : bg_compaction_scheduled_ > 0));
-    Status s = BackgroundCompaction(
-        &made_progress, &job_context, &log_buffer, prepicked_compaction,
-        bg_thread_pri, separate_remote_pool, &deferred_compactions);
+    Status s = BackgroundCompaction(&made_progress, &job_context, &log_buffer,
+                                    prepicked_compaction, bg_thread_pri,
+                                    separate_remote_pool, &deferred_compactions,
+                                    **pending_outputs_inserted_elem);
     TEST_SYNC_POINT("BackgroundCallCompaction:1");
     if (s.IsBusy()) {
       bg_cv_.SignalAll();  // In case a waiter can proceed despite the error
@@ -5166,11 +5278,26 @@ void DBImpl::BackgroundCallCompaction(PrepickedCompaction* prepicked_compaction,
       immutable_db_options_.clock->SleepForMicroseconds(1000000);
       mutex_.Lock();
     } else if (s.IsManualCompactionPaused()) {
-      assert(prepicked_compaction);
-      ManualCompactionState* m = prepicked_compaction->manual_compaction_state;
-      assert(m);
-      ROCKS_LOG_BUFFER(&log_buffer, "[%s] [JOB %d] Manual compaction paused",
-                       m->cfd->GetName().c_str(), job_context.job_id);
+      // A manual compaction ends with this status when the user pauses or
+      // cancels it. An automatic compaction can also end with it: a remote
+      // compaction returns it when the CompactionService cancels the job, for
+      // example through OpenAndCompactOptions::canceled after the DB calls
+      // CompactionService::CancelAwaitingJobs() during close. An automatic
+      // compaction has no ManualCompactionState: its prepicked_compaction is
+      // null, or has a null manual_compaction_state when the compaction was
+      // forwarded to the bottom-priority pool.
+      const ManualCompactionState* m =
+          prepicked_compaction != nullptr
+              ? prepicked_compaction->manual_compaction_state
+              : nullptr;
+      if (m != nullptr) {
+        ROCKS_LOG_BUFFER(&log_buffer, "[%s] [JOB %d] Manual compaction paused",
+                         m->cfd->GetName().c_str(), job_context.job_id);
+      } else {
+        ROCKS_LOG_BUFFER(&log_buffer,
+                         "[JOB %d] Automatic compaction canceled: %s",
+                         job_context.job_id, s.ToString().c_str());
+      }
     }
 
     ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
@@ -5257,7 +5384,8 @@ void DBImpl::BackgroundCallCompaction(PrepickedCompaction* prepicked_compaction,
 Status DBImpl::BackgroundCompaction(
     bool* made_progress, JobContext* job_context, LogBuffer* log_buffer,
     PrepickedCompaction* prepicked_compaction, Env::Priority thread_pri,
-    bool separate_remote_pool, int* deferred_compactions) {
+    bool separate_remote_pool, int* deferred_compactions,
+    uint64_t min_output_file_number) {
   ManualCompactionState* manual_compaction =
       prepicked_compaction == nullptr
           ? nullptr
@@ -5269,6 +5397,18 @@ Status DBImpl::BackgroundCompaction(
       ++*deferred_compactions;
     } else {
       ++unscheduled_compactions_;
+    }
+  };
+  // Use after a compaction released its input files without installing a new
+  // version. With the separate remote pool, a new credit is deferred until
+  // this coordinator finishes, like the failed automatic compaction retry
+  // below.
+  const auto rescore_and_requeue = [&](ColumnFamilyData* cfd) {
+    const int unscheduled_before = unscheduled_compactions_;
+    RescoreAndEnqueuePendingCompaction(cfd);
+    if (separate_remote_pool && unscheduled_compactions_ > unscheduled_before) {
+      --unscheduled_compactions_;
+      restore_compaction_credit();
     }
   };
   TEST_SYNC_POINT("DBImpl::BackgroundCompaction:Start");
@@ -5298,6 +5438,11 @@ Status DBImpl::BackgroundCompaction(
     in_flight_cfd = c->column_family_data();
     BeginInFlightCompaction(in_flight_cfd);
   }
+  // Set just before new output files are installed, and released on return,
+  // after NotifyOnCompactionCompleted() (see listener_pending_outputs_).
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output;
+  Defer release_listener_pending_output(
+      [&]() { ReleaseListenerPendingOutput(listener_pending_output); });
   bool is_prepicked = is_manual || c;
   ColumnFamilyData* prepicked_cfd = nullptr;
   if (c) {
@@ -5361,6 +5506,7 @@ Status DBImpl::BackgroundCompaction(
     }
     if (c) {
       c->ReleaseCompactionFiles(status);
+      rescore_and_requeue(c->column_family_data());
       c.reset();
     }
     return status;
@@ -5397,6 +5543,7 @@ Status DBImpl::BackgroundCompaction(
       if (!enough_room) {
         // Then don't do the compaction
         c->ReleaseCompactionFiles(status);
+        rescore_and_requeue(c->column_family_data());
         c.reset();
         // m's vars will get set properly at the end of this function,
         // as long as status == CompactionTooLarge
@@ -5620,13 +5767,16 @@ Status DBImpl::BackgroundCompaction(
                             compaction_job_stats, job_context->job_id);
 
     std::vector<FileMetaData> out_files;
+    // As for other compactions, the copy runs without the DB mutex. The inputs
+    // are protected by being compacted and referenced by the input version, and
+    // the new file numbers by pending_outputs_.
+    mutex_.Unlock();
     if (separate_remote_pool) {
-      mutex_.Unlock();
       try {
         status = RunLocalCompaction(
             [&] {
               io_s = CopyTrivialCompactionFiles(c.get(), log_buffer, &out_files,
-                                                job_context->job_id, false);
+                                                job_context->job_id);
             },
             thread_pri, c->column_family_data(),
             is_manual ? manual_compaction->canceled
@@ -5635,11 +5785,11 @@ Status DBImpl::BackgroundCompaction(
       } catch (...) {
         status = Status::Aborted();
       }
-      mutex_.Lock();
     } else {
       io_s = CopyTrivialCompactionFiles(c.get(), log_buffer, &out_files,
-                                        job_context->job_id, true);
+                                        job_context->job_id);
     }
+    mutex_.Lock();
 
     // Update version set
     if (status.ok() && io_s.ok()) {
@@ -5661,6 +5811,8 @@ Status DBImpl::BackgroundCompaction(
 
       NotifyOnCompactionPreCommit(c->column_family_data(), c.get(), status,
                                   compaction_job_stats, job_context->job_id);
+      listener_pending_output =
+          CaptureListenerPendingOutput(min_output_file_number);
       status = versions_->LogAndApply(
           c->column_family_data(), read_options, write_options, c->edit(),
           &mutex_, directories_.GetDbDir(),
@@ -5742,7 +5894,7 @@ Status DBImpl::BackgroundCompaction(
         c->column_family_data(), job_context->superversion_contexts.data(),
         /*defer_snapshot_refresh=*/false);
 
-    VersionStorageInfo::LevelSummaryStorage tmp;
+    VersionStorageInfo::LevelSummaryStorage tmp{};
     c->column_family_data()->internal_stats()->IncBytesMoved(c->output_level(),
                                                              moved_bytes);
     {
@@ -5866,6 +6018,8 @@ Status DBImpl::BackgroundCompaction(
     // ReleaseCompactionFiles in its manifest write callback.
     NotifyOnCompactionPreCommit(c->column_family_data(), c.get(), status,
                                 compaction_job_stats, job_context->job_id);
+    listener_pending_output =
+        CaptureListenerPendingOutput(min_output_file_number);
     status = compaction_job.Install(&compaction_released);
     io_s = compaction_job.io_status();
     if (status.ok()) {
@@ -5934,19 +6088,7 @@ Status DBImpl::BackgroundCompaction(
   } else {
     ROCKS_LOG_WARN(immutable_db_options_.info_log, "Compaction error: %s",
                    status.ToString().c_str());
-    if (!io_s.ok()) {
-      // Error while writing to MANIFEST.
-      // In fact, versions_->io_status() can also be the result of renaming
-      // CURRENT file. With current code, it's just difficult to tell. So just
-      // be pessimistic and try write to a new MANIFEST.
-      // TODO: distinguish between MANIFEST write and CURRENT renaming
-      auto err_reason = versions_->io_status().ok()
-                            ? BackgroundErrorReason::kCompaction
-                            : BackgroundErrorReason::kManifestWrite;
-      error_handler_.SetBGError(io_s, err_reason);
-    } else {
-      error_handler_.SetBGError(status, BackgroundErrorReason::kCompaction);
-    }
+    SetCompactionBGError(status, io_s);
     if (c != nullptr && !is_manual && !error_handler_.IsBGWorkStopped()) {
       // Put this cfd back in the compaction queue so we can retry after some
       // time
@@ -5968,6 +6110,12 @@ Status DBImpl::BackgroundCompaction(
         restore_compaction_credit();
       }
     }
+  }
+  if (c != nullptr && !status.ok() &&
+      (is_manual || status.IsCompactionAborted())) {
+    // The compaction released its input files without installing a new
+    // version. A failed automatic compaction is requeued above.
+    rescore_and_requeue(c->column_family_data());
   }
   // this will unref its input_version and column_family_data
   c.reset();
@@ -6231,7 +6379,8 @@ void DBImpl::BuildCompactionJobInfo(
                               desc.GetPathId());
       compaction_job_info->input_files.push_back(fn);
       compaction_job_info->input_file_infos.push_back(CompactionFileInfo{
-          static_cast<int>(i), file_number, fmd->oldest_blob_file_number});
+          c->level(i), file_number, fmd->oldest_blob_file_number,
+          desc.GetFileSize(), fmd->temperature});
     }
   }
 
@@ -6242,7 +6391,8 @@ void DBImpl::BuildCompactionJobInfo(
     compaction_job_info->output_files.push_back(TableFileName(
         c->immutable_options().cf_paths, file_number, desc.GetPathId()));
     compaction_job_info->output_file_infos.push_back(CompactionFileInfo{
-        newf.first, file_number, meta.oldest_blob_file_number});
+        newf.first, file_number, meta.oldest_blob_file_number,
+        desc.GetFileSize(), meta.temperature});
   }
   compaction_job_info->blob_compression_type =
       c->mutable_cf_options().blob_compression_type;

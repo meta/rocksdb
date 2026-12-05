@@ -10,6 +10,7 @@
 #include "db/table_cache.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "db/dbformat.h"
@@ -198,9 +199,16 @@ Status TableCache::GetTableReader(
     // Route same-file ("embedded") blob reads through the CFD's BlobSource for
     // caching + stats. nullptr in non-DB contexts (e.g. repair).
     table_reader_options.blob_source = blob_source_;
+    // Attribution deliberately excludes file initialization and open-time
+    // preload; it does not account for every I/O needed by a cold request.
+    std::optional<ReadOptions> table_open_options;
+    if (ro.io_debug_context) {
+      table_open_options = ro;
+      table_open_options->io_debug_context = nullptr;
+    }
     s = mutable_cf_options.table_factory->NewTableReader(
-        ro, table_reader_options, std::move(file_reader),
-        file_meta.fd.GetFileSize(), table_reader,
+        table_open_options ? *table_open_options : ro, table_reader_options,
+        std::move(file_reader), file_meta.fd.GetFileSize(), table_reader,
         prefetch_index_and_filter_in_cache);
     TEST_SYNC_POINT("TableCache::GetTableReader:0");
   }
@@ -743,12 +751,15 @@ Status TableCache::GetTableProperties(
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta,
     std::shared_ptr<const TableProperties>* properties,
-    const MutableCFOptions& mutable_cf_options, bool no_io) {
+    const MutableCFOptions& mutable_cf_options, bool no_io, int level,
+    HistogramImpl* file_read_hist, bool prefetch_index_and_filter_in_cache) {
   TypedHandle* table_handle = nullptr;
   TableReader* table = nullptr;
-  Status s =
-      FindTable(read_options, file_options, internal_comparator, file_meta,
-                &table_handle, mutable_cf_options, &table, no_io);
+  Status s = FindTable(
+      read_options, file_options, internal_comparator, file_meta, &table_handle,
+      mutable_cf_options, &table, no_io, file_read_hist, /*skip_filters=*/false,
+      level, prefetch_index_and_filter_in_cache,
+      MaxFileSizeForL0MetaPin(mutable_cf_options), file_meta.temperature);
   if (!s.ok()) {
     return s;
   }
@@ -843,6 +854,33 @@ uint64_t TableCache::ApproximateSize(
   }
 
   return result;
+}
+
+bool TableCache::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, const Slice& start, const Slice& end,
+    const FileMetaData& file_meta, TableReaderCaller caller,
+    const InternalKeyComparator& internal_comparator,
+    const MutableCFOptions& mutable_cf_options, bool block_cache_only,
+    bool end_past_file, uint64_t* out_size, Status* out_status) {
+  assert(out_size != nullptr);
+  *out_size = 0;
+  bool handled = false;
+  TableReader* table_reader = nullptr;
+  TypedHandle* table_handle = nullptr;
+  Status s =
+      FindTable(read_options, file_options_, internal_comparator, file_meta,
+                &table_handle, mutable_cf_options, &table_reader);
+
+  if (s.ok() && table_reader != nullptr) {
+    handled = table_reader->ApproximateSizeSubBlock(
+        read_options, start, end, caller, block_cache_only, end_past_file,
+        out_size, out_status);
+  }
+  if (table_handle != nullptr) {
+    cache_.Release(table_handle);
+  }
+
+  return handled;
 }
 
 void TableCache::ReleaseObsolete(Cache* cache, uint64_t file_number,

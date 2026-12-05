@@ -257,6 +257,9 @@ class TableCache {
   // Get the table properties of a given table.
   // @no_io: indicates if we should load table to the cache if it is not present
   //         in table cache yet.
+  // @level, @file_read_hist, @prefetch_index_and_filter_in_cache: as for
+  //         FindTable(), applied if the table is opened here. Pass -1 and
+  //         nullptr if the table's level is unknown.
   // @returns: `properties` will be reset on success. Please note that we will
   //            return Status::Incomplete() if table is not present in cache and
   //            we set `no_io` to be true.
@@ -266,7 +269,9 @@ class TableCache {
                             const FileMetaData& file_meta,
                             std::shared_ptr<const TableProperties>* properties,
                             const MutableCFOptions& mutable_cf_options,
-                            bool no_io = false);
+                            bool no_io, int level,
+                            HistogramImpl* file_read_hist,
+                            bool prefetch_index_and_filter_in_cache);
 
   Status ApproximateKeyAnchors(const ReadOptions& ro,
                                const InternalKeyComparator& internal_comparator,
@@ -296,6 +301,20 @@ class TableCache {
                            TableReaderCaller caller,
                            const InternalKeyComparator& internal_comparator,
                            const MutableCFOptions& mutable_cf_options);
+
+  // Like ApproximateSize(), with sub-block refinement for small ranges when
+  // supported by the table reader. Returns true and writes `*out_size` when
+  // handled; returns false when FindTable fails or the table reader does not
+  // support sub-block refinement (so the caller can fall back to the kNone
+  // per-file estimate).
+  bool ApproximateSizeSubBlock(const ReadOptions& read_options,
+                               const Slice& start, const Slice& end,
+                               const FileMetaData& file_meta,
+                               TableReaderCaller caller,
+                               const InternalKeyComparator& internal_comparator,
+                               const MutableCFOptions& mutable_cf_options,
+                               bool block_cache_only, bool end_past_file,
+                               uint64_t* out_size, Status* out_status);
 
   CacheInterface& get_cache() { return cache_; }
 

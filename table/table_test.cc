@@ -83,6 +83,7 @@
 #include "table/meta_blocks.h"
 #include "table/plain/plain_table_factory.h"
 #include "table/sst_file_writer_collectors.h"
+#include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/simple_external_table_factory.h"
 #include "test_util/sync_point.h"
@@ -695,7 +696,7 @@ class Constructor {
   virtual bool AnywayDeleteIterator() const { return false; }
 
  protected:
-  const InternalKeyComparator* last_internal_comparator_;
+  const InternalKeyComparator* last_internal_comparator_ = nullptr;
 
  private:
   stl_wrappers::KVMap data_;
@@ -947,7 +948,7 @@ class TableConstructor : public Constructor {
   }
 
   const ReadOptions read_options_;
-  uint64_t file_num_;
+  uint64_t file_num_ = 0;
   std::unique_ptr<WritableFileWriter> file_writer_;
   std::unique_ptr<RandomAccessFileReader> file_reader_;
   std::unique_ptr<TableReader> table_reader_;
@@ -1141,7 +1142,7 @@ static std::vector<TestArgs> GenerateArgList() {
           test_type == PLAIN_TABLE_FULL_STR_PREFIX ||
           test_type == PLAIN_TABLE_TOTAL_ORDER) {
         // Plain table doesn't use restart index or compression.
-        TestArgs one_arg;
+        TestArgs one_arg{};
         one_arg.type = test_type;
         one_arg.reverse_compare = reverse_compare;
         one_arg.restart_interval = restart_intervals[0];
@@ -1163,7 +1164,7 @@ static std::vector<TestArgs> GenerateArgList() {
             for (uint32_t fv :
                  {kMinSupportedBbtFormatVersionForRead, 7U,
                   BlockBasedTableOptions::kLatestSupportedFormatVersion}) {
-              TestArgs one_arg;
+              TestArgs one_arg{};
               one_arg.type = test_type;
               one_arg.reverse_compare = reverse_compare;
               one_arg.restart_interval = restart_interval;
@@ -1636,7 +1637,7 @@ class BlockBasedTableTest : public BlockBasedTableTestBase,
                                     &trace_reader);
       EXPECT_OK(s);
       BlockCacheTraceReader reader(std::move(trace_reader));
-      BlockCacheTraceHeader header;
+      BlockCacheTraceHeader header{};
       EXPECT_OK(reader.ReadHeader(&header));
       uint32_t index = 0;
       while (s.ok()) {
@@ -1942,7 +1943,7 @@ TestIds GetUniqueId(TableProperties* tp, std::unordered_set<uint64_t>* seen,
   tp->db_id = db_id;
   tp->db_session_id = db_session_id;
   tp->orig_file_number = file_number;
-  TestIds t;
+  TestIds t{};
   {
     std::string euid;
     EXPECT_OK(GetExtendedUniqueIdFromTableProperties(*tp, &euid));
@@ -3121,7 +3122,7 @@ std::string ChecksumAsString(const std::string& data,
                      checksum_type, data.data(), data.size() - 1, data.back()));
   }
   // Little endian as in file
-  std::array<char, 4> raw_bytes;
+  std::array<char, 4> raw_bytes{};
   EncodeFixed32(raw_bytes.data(), v);
   return Slice(raw_bytes.data(), raw_bytes.size()).ToString(/*hex*/ true);
 }
@@ -3621,18 +3622,19 @@ TEST_F(GeneralTableTest, IndexBlockCommonPrefixEquivalence) {
   };
   const std::vector<Config> configs = {
       {"leaf_binary", BlockBasedTableOptions::kBinarySearch, false, false,
-       false},
-      {"leaf_binary_reverse", BlockBasedTableOptions::kBinarySearch, false,
-       true, false},
-      {"leaf_first_key", BlockBasedTableOptions::kBinarySearchWithFirstKey,
-       false, false, false},
-      {"leaf_hash", BlockBasedTableOptions::kHashSearch, false, false, true},
-      {"partitioned", BlockBasedTableOptions::kTwoLevelIndexSearch, false,
        false, false},
-      {"partitioned_reverse", BlockBasedTableOptions::kTwoLevelIndexSearch,
-       false, true, false},
-      {"partitioned_filters", BlockBasedTableOptions::kTwoLevelIndexSearch,
+      {"leaf_binary_reverse", BlockBasedTableOptions::kBinarySearch, false,
        true, false, false},
+      {"leaf_first_key", BlockBasedTableOptions::kBinarySearchWithFirstKey,
+       false, false, false, false},
+      {"leaf_hash", BlockBasedTableOptions::kHashSearch, false, false, true,
+       false},
+      {"partitioned", BlockBasedTableOptions::kTwoLevelIndexSearch, false,
+       false, false, false},
+      {"partitioned_reverse", BlockBasedTableOptions::kTwoLevelIndexSearch,
+       false, true, false, false},
+      {"partitioned_filters", BlockBasedTableOptions::kTwoLevelIndexSearch,
+       true, false, false, false},
       // Non-(reverse-)bytewise comparator with kEnabled: exercises the reader's
       // reconstruction path for stripped index blocks (leaf + partitioned).
       {"leaf_binary_custom_cmp", BlockBasedTableOptions::kBinarySearch, false,
@@ -4141,6 +4143,7 @@ TEST_P(BlockBasedTableTest, IndexSizeStat) {
   Random rnd(test::RandomSeed());
   std::vector<std::string> keys;
 
+  keys.reserve(100);
   for (int i = 0; i < 100; ++i) {
     keys.push_back(rnd.RandomString(10000));
   }
@@ -6237,8 +6240,7 @@ TEST(TableTest, LegacyFormatRejectionTests) {
   // Test legacy block-based magic number from LevelDB should be rejected
   {
     // Construct a fake footer with legacy block-based magic number
-    std::array<char, Footer::kVersion0EncodedLength> fake_footer;
-    std::fill(fake_footer.begin(), fake_footer.end(), 0);
+    std::array<char, Footer::kVersion0EncodedLength> fake_footer{};
     // Put legacy magic number at the end
     EncodeFixed64(fake_footer.data() + fake_footer.size() - 8,
                   0xdb4775248b80fb57ull /*legacy magic number*/);
@@ -6256,8 +6258,7 @@ TEST(TableTest, LegacyFormatRejectionTests) {
 
   // Test format_version=1 with new magic number should be rejected
   {
-    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer;
-    std::fill(fake_footer.begin(), fake_footer.end(), 0);
+    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer{};
     // Part 1: checksum type
     fake_footer[0] = kCRC32c;
     // Part 3: format_version=1 and new magic number
@@ -6276,8 +6277,7 @@ TEST(TableTest, LegacyFormatRejectionTests) {
 
   // Test format_version=0 with new magic number should be rejected
   {
-    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer;
-    std::fill(fake_footer.begin(), fake_footer.end(), 0);
+    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer{};
     // Part 1: checksum type
     fake_footer[0] = kCRC32c;
     // Part 3: format_version=0 and new magic number
@@ -8628,6 +8628,168 @@ class ExternalTablePointReadTest : public ExternalTableTest,
   const bool use_coroutine_;
 };
 
+TEST(TableFactoryTest, FileIsValidTable) {
+  class DirectIOSource : public test::StringSource {
+   public:
+    using test::StringSource::StringSource;
+    bool use_direct_io() const override { return true; }
+    IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                  Slice* result, char* scratch,
+                  IODebugContext* dbg) const override {
+      if (fail_read) {
+        return IOStatus::IOError("Injected read failure");
+      }
+      const size_t alignment = GetRequiredBufferAlignment();
+      if (offset % alignment != 0 || n % alignment != 0 ||
+          !AlignedBuffer::isAligned(scratch, alignment)) {
+        return IOStatus::InvalidArgument("Unaligned direct read");
+      }
+      return test::StringSource::Read(offset, n, options, result, scratch, dbg);
+    }
+    bool fail_read = false;
+  };
+
+  std::unique_ptr<TableFactory> block(NewBlockBasedTableFactory());
+  std::unique_ptr<TableFactory> plain(NewPlainTableFactory());
+  std::unique_ptr<TableFactory> cuckoo(NewCuckooTableFactory());
+  std::unique_ptr<TableFactory> adaptive(NewAdaptiveTableFactory());
+  std::shared_ptr<ExternalTableFactory> inner =
+      std::make_shared<SimpleExternalTableFactory>();
+  std::unique_ptr<TableFactory> external = NewExternalTableFactory(inner);
+
+  // An empty SimpleExternal table consists of only its footer.
+  test::StringSink sink;
+  std::unique_ptr<ExternalTableBuilder> builder(inner->NewTableBuilder(
+      ExternalTableBuilderOptions(
+          ReadOptions(), WriteOptions(),
+          std::shared_ptr<const SliceTransform>(), BytewiseComparator(),
+          "default", TableFileCreationReason::kMisc, FileSystem::Default()),
+      "", &sink));
+  ASSERT_OK(builder->Finish());
+
+  auto magic = [](uint64_t magic_number) {
+    std::string signature;
+    PutFixed64(&signature, magic_number);
+    return signature;
+  };
+  // Each signature should be recognized by exactly the listed factories.
+  const std::pair<std::string, std::vector<TableFactory*>> signatures[] = {
+      {magic(kBlockBasedTableMagicNumber), {block.get(), adaptive.get()}},
+      {magic(kPlainTableMagicNumber), {plain.get(), adaptive.get()}},
+      {magic(kLegacyPlainTableMagicNumber), {plain.get(), adaptive.get()}},
+      {magic(kCuckooTableMagicNumber), {cuckoo.get(), adaptive.get()}},
+      {sink.contents(), {external.get()}}};
+  for (const auto& [signature, recognizers] : signatures) {
+    for (TableFactory* factory : {block.get(), plain.get(), cuckoo.get(),
+                                  adaptive.get(), external.get()}) {
+      SCOPED_TRACE(std::string(factory->Name()) + " probing " +
+                   Slice(signature).ToString(/*hex=*/true));
+      // Native magic numbers straddle a direct I/O alignment boundary.
+      DirectIOSource file(std::string(4093, 'x') + signature);
+      const bool expected = std::find(recognizers.begin(), recognizers.end(),
+                                      factory) != recognizers.end();
+      bool matches = !expected;
+      ASSERT_OK(
+          factory->FileIsValidTable(IOOptions(), file, file.Size(), &matches));
+      ASSERT_EQ(matches, expected);
+      ASSERT_EQ(file.total_reads(), 1);
+    }
+  }
+
+  // Probes the reader passed to NewTableReader() without taking ownership.
+  auto* source = new DirectIOSource(std::string(4093, 'x') +
+                                    magic(kBlockBasedTableMagicNumber));
+  RandomAccessFileReader reader(std::unique_ptr<FSRandomAccessFile>(source),
+                                "");
+  bool matches = false;
+  ASSERT_OK(block->FileIsValidTable(IOOptions(), *AsFSRandomAccessFile(&reader),
+                                    source->Size(), &matches));
+  ASSERT_TRUE(matches);
+  ASSERT_EQ(source->total_reads(), 1);
+
+  test::StringSource unknown(std::string(8, '\0'));
+  matches = true;
+  ASSERT_OK(
+      block->FileIsValidTable(IOOptions(), unknown, unknown.Size(), &matches));
+  ASSERT_FALSE(matches);
+  ASSERT_EQ(unknown.total_reads(), 1);
+  ASSERT_TRUE(
+      block
+          ->FileIsValidTable(IOOptions(), unknown, unknown.Size() + 1, &matches)
+          .IsCorruption());
+  DirectIOSource failed(std::string(8, '\0'));
+  failed.fail_read = true;
+  matches = true;
+  ASSERT_TRUE(
+      block->FileIsValidTable(IOOptions(), failed, failed.Size(), &matches)
+          .IsIOError());
+  ASSERT_FALSE(matches);
+}
+
+TEST(TableFactoryTest, ConvertTableReaderOptions) {
+  Options options;
+  options.comparator = ReverseBytewiseComparator();
+  const ImmutableOptions ioptions(options);
+  const InternalKeyComparator internal_comparator(options.comparator);
+  const std::shared_ptr<const SliceTransform> prefix_extractor(
+      NewFixedPrefixTransform(3));
+  EnvOptions env_options;
+  env_options.use_direct_reads = true;
+  TableReaderOptions table_options(ioptions, prefix_extractor, nullptr,
+                                   env_options, internal_comparator, 0);
+  table_options.column_family_name = "external";
+  ReadOptions read_options;
+  read_options.io_activity = Env::IOActivity::kGet;
+
+  const ExternalTableOptions external_options(read_options, table_options);
+  const ExternalTableOptions copied_options(external_options);
+  ASSERT_EQ(external_options.prefix_extractor, prefix_extractor);
+  ASSERT_EQ(external_options.comparator, ReverseBytewiseComparator());
+  ASSERT_EQ(external_options.internal_key_comparator, &internal_comparator);
+  ASSERT_EQ(external_options.column_family_name, "external");
+  ASSERT_EQ(external_options.fs, FileSystem::Default());
+  ASSERT_NE(&external_options.file_options, &copied_options.file_options);
+  ASSERT_TRUE(external_options.file_options.use_direct_reads);
+  ASSERT_EQ(external_options.file_options.io_options.io_activity,
+            Env::IOActivity::kGet);
+  ASSERT_EQ(external_options.file_options.file_checksum_func_name,
+            kNoFileChecksumFuncName);
+  ASSERT_EQ(external_options.native_args, &table_options);
+}
+
+TEST(TableFactoryTest, ConvertTableBuilderOptions) {
+  Options options;
+  options.comparator = ReverseBytewiseComparator();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(3));
+  options.num_levels = 5;
+  const ImmutableOptions ioptions(options);
+  const MutableCFOptions moptions(options);
+  const ReadOptions read_options;
+  const WriteOptions write_options;
+  const InternalKeyComparator internal_comparator(options.comparator);
+  const std::string column_family_name = "external";
+  const TableBuilderOptions table_options(
+      ioptions, moptions, read_options, write_options, internal_comparator,
+      nullptr, kNoCompression, options.compression_opts, /*column_family_id=*/1,
+      column_family_name, /*level=*/2, /*newest_key_time=*/0,
+      /*is_bottommost=*/false, TableFileCreationReason::kCompaction,
+      /*oldest_key_time=*/0, "db-id", "session-id");
+
+  const ExternalTableBuilderOptions external_options(table_options);
+  ASSERT_EQ(&external_options.read_options, &read_options);
+  ASSERT_EQ(&external_options.write_options, &write_options);
+  ASSERT_EQ(external_options.prefix_extractor, options.prefix_extractor);
+  ASSERT_EQ(external_options.comparator, ReverseBytewiseComparator());
+  ASSERT_EQ(external_options.column_family_name, "external");
+  ASSERT_EQ(external_options.db_id, "db-id");
+  ASSERT_EQ(external_options.db_session_id, "session-id");
+  ASSERT_EQ(external_options.reason, TableFileCreationReason::kCompaction);
+  ASSERT_EQ(external_options.level_at_creation, 2);
+  ASSERT_EQ(external_options.num_levels, 5);
+  ASSERT_EQ(external_options.fs, FileSystem::Default());
+  ASSERT_EQ(external_options.native_args, &table_options);
+}
+
 TEST_F(ExternalTableTest, BootstrapConfig) {
   RegisterConfigurableSimpleExternalTableFactory();
 
@@ -9199,6 +9361,8 @@ TEST_P(ExternalTablePointReadTest, FullModeLiveWritesAndCompaction) {
 
   Options options = GetDefaultOptions();
   options.disable_auto_compactions = true;
+  options.flush_verify_memtable_count = true;
+  options.compaction_verify_record_count = true;
   options.merge_operator = MergeOperators::CreateStringAppendOperator();
   options.table_factory = NewExternalTableFactory(
       std::make_shared<SimpleFullExternalTableFactory>());
@@ -10221,7 +10385,8 @@ TEST_F(ExternalTableTest, IngestionTest) {
                                 {},
                                 {},
                                 Temperature::kUnknown,
-                                {{nullptr, nullptr}}}});
+                                {{nullptr, nullptr}},
+                                {}}});
   ASSERT_OK(s);
 
   iter.reset(db->NewIterator({}, cfh));
@@ -10249,7 +10414,7 @@ TEST_F(ExternalTableTest, IngestionTest) {
   writer.reset();
 
   s = db->IngestExternalFiles(
-      {{cfh, {ingest_file}, ifo, {}, {}, Temperature::kUnknown, {}}});
+      {{cfh, {ingest_file}, ifo, {}, {}, Temperature::kUnknown, {}, {}}});
   ASSERT_OK(s);
 
   std::string value;
@@ -10933,8 +11098,8 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
     EXPECT_OK(iter->status());
   }
   Options options_;
-  const Comparator* comparator_;
-  bool is_reverse_comparator_;
+  const Comparator* comparator_ = nullptr;
+  bool is_reverse_comparator_ = false;
   Random rnd{301};
 };
 
@@ -11835,6 +12000,7 @@ TEST(IndexFactoryCompatibilityTest, ConsumingReaderPreservesCachedContents) {
       // Each table reader must receive an independent Slice view, including
       // simultaneous opens using the same cached BlockContents.
       std::vector<std::thread> threads;
+      threads.reserve(4);
       for (int i = 0; i < 4; ++i) {
         threads.emplace_back(open_and_scan);
       }

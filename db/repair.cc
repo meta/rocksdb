@@ -255,7 +255,7 @@ class Repairer {
  private:
   struct TableInfo {
     FileMetaData meta;
-    uint32_t column_family_id;
+    uint32_t column_family_id = 0;
     std::string column_family_name;
   };
 
@@ -294,6 +294,7 @@ class Repairer {
     bool found_file = false;
     std::vector<std::string> to_search_paths;
 
+    to_search_paths.reserve(db_options_.db_paths.size() + 1);
     for (size_t path_id = 0; path_id < db_options_.db_paths.size(); path_id++) {
       to_search_paths.push_back(db_options_.db_paths[path_id].path);
     }
@@ -361,9 +362,9 @@ class Repairer {
 
   Status ConvertLogToTable(const std::string& wal_dir, uint64_t log) {
     struct LogReporter : public log::Reader::Reporter {
-      Env* env;
+      Env* env = nullptr;
       std::shared_ptr<Logger> info_log;
-      uint64_t lognum;
+      uint64_t lognum = 0;
       void Corruption(size_t bytes, const Status& s,
                       uint64_t log_number = kMaxSequenceNumber) override {
         // We print error messages for corruption, but continue repairing.
@@ -566,7 +567,9 @@ class Repairer {
       // TODO: plumb Env::IOActivity, Env::IOPriority
       const ReadOptions read_options;
       status = table_cache_->GetTableProperties(
-          file_options_, read_options, icmp_, t->meta, &props, default_mopts_);
+          file_options_, read_options, icmp_, t->meta, &props, default_mopts_,
+          /*no_io=*/false, /*level=*/-1, /*file_read_hist=*/nullptr,
+          /*prefetch_index_and_filter_in_cache=*/true);
     }
     if (status.ok()) {
       auto s =

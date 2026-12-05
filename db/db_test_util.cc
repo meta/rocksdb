@@ -353,6 +353,9 @@ Options DBTestBase::GetDefaultOptions() const {
   // Unit tests for this option sets level_compaction_dynamic_level_bytes=true
   // explicitly.
   options.level_compaction_dynamic_level_bytes = false;
+  // Lets tests that request coroutine reads take the native path rather than
+  // the synchronous fallback.
+  options.read_io_executor_threads = 1;
   options.env = env_;
   if (!env_->skip_fsync_) {
     options.track_and_verify_wals_in_manifest = true;
@@ -681,6 +684,7 @@ Status DBTestBase::TryReopenWithColumnFamilies(
   Close();
   EXPECT_EQ(cfs.size(), options.size());
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cfs.size());
   for (size_t i = 0; i < cfs.size(); ++i) {
     column_families.emplace_back(cfs[i], options[i]);
   }
@@ -703,6 +707,7 @@ Status DBTestBase::TryReopenReadOnlyWithColumnFamilies(
   Close();
   EXPECT_EQ(cfs.size(), options.size());
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cfs.size());
   for (size_t i = 0; i < cfs.size(); ++i) {
     column_families.emplace_back(cfs[i], options[i]);
   }
@@ -1035,6 +1040,7 @@ void DBTestBase::MultiGet(const std::vector<std::string>& k,
   statuses.resize(k.size());
   values.resize(k.size());
 
+  keys.reserve(k.size());
   for (size_t i = 0; i < k.size(); ++i) {
     keys.emplace_back(k[i]);
   }
@@ -1781,6 +1787,7 @@ void DBTestBase::VerifyDBFromMap(
 
   // MultiGet
   std::vector<Slice> key_slice;
+  key_slice.reserve(true_data.size());
   for (const auto& [k, _] : true_data) {
     key_slice.emplace_back(k);
   }
@@ -2004,6 +2011,7 @@ template class TargetCacheChargeTrackingCache<
 template class TargetCacheChargeTrackingCache<
     CacheEntryRole::kBlockBasedTableReader>;
 template class TargetCacheChargeTrackingCache<CacheEntryRole::kFileMetadata>;
+template class TargetCacheChargeTrackingCache<CacheEntryRole::kReadaheadBuffer>;
 
 const std::vector<Temperature> kKnownTemperatures = {
     Temperature::kHot, Temperature::kWarm, Temperature::kCool,

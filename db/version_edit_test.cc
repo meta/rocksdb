@@ -9,6 +9,8 @@
 
 #include "db/version_edit.h"
 
+#include <limits>
+
 #include "db/blob/blob_index.h"
 #include "rocksdb/advanced_options.h"
 #include "table/unique_id_impl.h"
@@ -1181,6 +1183,25 @@ TEST_F(SubcompactionProgressTest, BlobProgressDeltaEncodeDecode) {
   ASSERT_EQ(accumulated.blob_file_garbages,
             updated_progress.blob_file_garbages);
   ASSERT_EQ(accumulated.next_blob_file_number, 102);
+}
+
+// The output-file count is decoded before any file bytes, so it must not size
+// an allocation on its own.
+TEST_F(SubcompactionProgressTest, DecodeRejectsOutputFileCountBeyondInput) {
+  std::string output_files_field;
+  PutVarint32(&output_files_field, std::numeric_limits<uint32_t>::max());
+
+  std::string encoded;
+  PutVarint32(&encoded,
+              SubcompactionProgressPerLevelCustomTag::kOutputFilesDelta);
+  PutLengthPrefixedSlice(&encoded, output_files_field);
+  PutVarint32(&encoded, SubcompactionProgressPerLevelCustomTag::
+                            kSubcompactionProgressPerLevelTerminate);
+
+  Slice input(encoded);
+  SubcompactionProgressPerLevel per_level;
+  const Status s = per_level.DecodeFrom(&input);
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
 }
 
 TEST_F(SubcompactionProgressTest, UnknownTags) {

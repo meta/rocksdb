@@ -12,6 +12,8 @@
 #include "db/merge_context.h"
 #include "env/composite_env_wrapper.h"
 #include "env/fs_on_demand.h"
+#include "file/delete_scheduler.h"
+#include "file/sst_file_manager_impl.h"
 #include "logging/auto_roll_logger.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
@@ -121,7 +123,7 @@ Status DBImplFollower::TryCatchUpWithLeader() {
                         cfd->GetName().c_str());
         continue;
       }
-      VersionStorageInfo::LevelSummaryStorage tmp;
+      VersionStorageInfo::LevelSummaryStorage tmp{};
       ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                       "[%s] Level summary: %s\n", cfd->GetName().c_str(),
                       cfd->current()->storage_info()->LevelSummary(&tmp));
@@ -181,7 +183,7 @@ Status DBImplFollower::TryCatchUpWithLeader() {
   }
   purge_files_job_context.Clean();
 
-  TEST_SYNC_POINT("DBImplFollower::TryCatchupWithLeader:End");
+  TEST_SYNC_POINT_CALLBACK("DBImplFollower::TryCatchupWithLeader:End", &s);
 
   return s;
 }
@@ -216,7 +218,8 @@ void DBImplFollower::PeriodicRefresh() {
           &cv_, std::chrono::microseconds(wait_until));
     }
     if (!s.ok()) {
-      ROCKS_LOG_INFO(immutable_db_options_.info_log, "Catch up unsuccessful");
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "Catch up unsuccessful: %s", s.ToString().c_str());
     }
   }
 }
@@ -327,6 +330,28 @@ Status DB::OpenAsFollower(
     }
     impl->PublishSecondaryReadView();
     impl->MarkAsyncFileOpenNotNeeded();
+
+    // MANIFEST recovery opens the column families read-only. The follower
+    // owns its local files, so clean its paths using the local Env, whose
+    // directory listings don't include files on the leader.
+    Status cleanup_status;
+    if (!impl->wal_in_db_path_) {
+      cleanup_status = DeleteScheduler::CleanupWALDirectory(
+          db_options.env, impl->immutable_db_options_.GetWalDir());
+    }
+    auto* sfm = static_cast_with_check<SstFileManagerImpl>(
+        impl->immutable_db_options_.sst_file_manager.get());
+    for (const auto& cf : column_families) {
+      for (const auto& path : cf.options.cf_paths) {
+        cleanup_status.UpdateIfOk(
+            DeleteScheduler::CleanupDirectory(db_options.env, sfm, path.path));
+      }
+    }
+    if (!cleanup_status.ok()) {
+      ROCKS_LOG_WARN(impl->immutable_db_options_.info_log,
+                     "Error cleaning up follower trash files: %s",
+                     cleanup_status.ToString().c_str());
+    }
   }
   impl->mutex_.Unlock();
   impl->CleanupRetiredSecondaryReadViews();

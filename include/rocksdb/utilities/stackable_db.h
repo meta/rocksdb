@@ -4,11 +4,23 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "rocksdb/attribute_groups.h"
 #include "rocksdb/db.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
+#include "rocksdb/wal_iterator.h"
+#include "rocksdb/wide_columns.h"
 
 #ifdef _WIN32
 // Windows API macro interference
@@ -689,6 +701,13 @@ class StackableDB : public DB {
       std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level)
       override {
     return db_->GetPropertiesOfTablesByLevel(column_family, props_by_level);
+  }
+
+  Status GetPropertiesOfTables(
+      const ReadOptions& read_options,
+      const std::vector<uint64_t>& file_numbers,
+      std::vector<std::shared_ptr<const TableProperties>>* props) override {
+    return db_->GetPropertiesOfTables(read_options, file_numbers, props);
   }
 
   Status GetUpdatesSince(

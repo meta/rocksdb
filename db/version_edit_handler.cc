@@ -533,7 +533,6 @@ ColumnFamilyData* VersionEditHandler::DestroyCfAndCleanup(
 Status VersionEditHandler::MaybeCreateVersionBeforeApplyEdit(
     const VersionEdit& edit, ColumnFamilyData* cfd, bool force_create_version) {
   assert(cfd->initialized());
-  Status s;
   auto builder_iter = builders_.find(cfd->GetID());
   assert(builder_iter != builders_.end());
   auto* builder = builder_iter->second->version_builder();
@@ -542,19 +541,21 @@ Status VersionEditHandler::MaybeCreateVersionBeforeApplyEdit(
                           cfd->GetLatestMutableCFOptions(), io_tracer_,
                           version_set_->current_version_number_++,
                           epoch_number_requirement_);
-    s = builder->SaveTo(v->storage_info());
-    if (s.ok()) {
-      // Install new version
-      v->PrepareAppend(
-          read_options_,
-          !(version_set_->db_options_->skip_stats_update_on_db_open));
-      version_set_->AppendVersion(cfd, v);
-    } else {
+    Status s = builder->SaveTo(v->storage_info());
+    if (!s.ok()) {
+      // The recovered Version was not installed, so the column family's
+      // current Version is still empty. Applying `edit` would succeed against
+      // that empty base and mask this failure.
       delete v;
+      return s;
     }
+    // Install new version
+    v->PrepareAppend(
+        read_options_,
+        !(version_set_->db_options_->skip_stats_update_on_db_open));
+    version_set_->AppendVersion(cfd, v);
   }
-  s = builder->Apply(&edit);
-  return s;
+  return builder->Apply(&edit);
 }
 
 Status VersionEditHandler::LoadTables(ColumnFamilyData* cfd,
@@ -646,12 +647,14 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
                    edit.GetMinLogNumberToKeep()));
     }
     if (edit.HasLastSequence()) {
-      // `VersionEdit::last_sequence_`s are assumed to be non-decreasing. This
-      // is legacy behavior that cannot change without breaking downgrade
-      // compatibility.
+      // `VersionEdit::last_sequence_`s are assumed to be non-decreasing within
+      // one MANIFEST file. This is legacy behavior that cannot change without
+      // breaking downgrade compatibility.
       assert(!version_edit_params_.HasLastSequence() ||
+             last_sequence_from_previous_manifest_ ||
              version_edit_params_.GetLastSequence() <= edit.GetLastSequence());
       version_edit_params_.SetLastSequence(edit.GetLastSequence());
+      last_sequence_from_previous_manifest_ = false;
     }
     if (edit.HasLastCompactedManifestFileSize()) {
       version_set_->last_compacted_manifest_file_size_ =
@@ -742,6 +745,7 @@ VersionEditHandlerPointInTime::VersionEditHandlerPointInTime(
                          read_options, /*skip_load_table_files=*/false,
                          allow_incomplete_valid_version,
                          epoch_number_requirement),
+      atomic_update_versions_missing_(0),
       trust_manifest_recovery_(trust_manifest_recovery),
       defer_sst_file_opening_(defer_sst_file_opening) {
   assert(!record_missing_blob_files_as_dropped ||
@@ -1139,6 +1143,44 @@ Status ManifestTailer::Initialize() {
 
 Status ManifestTailer::ApplyVersionEdit(VersionEdit& edit,
                                         ColumnFamilyData** cfd) {
+  // RocksDB writes the DB ID in the first record of each MANIFEST while
+  // write_dbid_to_manifest is true. Catch-up switches to a new MANIFEST when
+  // CURRENT names another file, and it decides this from the file name alone.
+  // So the new MANIFEST can belong to another DB, for example one that was
+  // destroyed and created again at the same path, and its records do not
+  // continue the Versions that this instance built. Recovery at open sets the
+  // DB ID that this check compares with, so the check runs only in catch-up
+  // mode, and only when the MANIFEST that the instance opened had a DB ID.
+  if (Mode::kCatchUp == mode_ && edit.HasDbId() &&
+      version_edit_params_.HasDbId() &&
+      edit.GetDbId() != version_edit_params_.GetDbId()) {
+    return Status::Corruption(
+        "MANIFEST record has DB ID " + edit.GetDbId() +
+        ", but this instance opened DB ID " + version_edit_params_.GetDbId() +
+        ". The DB at this path was possibly created again. Reopen this "
+        "instance.");
+  }
+  // A new MANIFEST can restate a lower last sequence number than the previous
+  // one: after a restore from an older copy, or when a new MANIFEST replaces
+  // one whose last write failed. After a restore, a secondary can keep
+  // returning writes that it replayed from a WAL and that the copy does not
+  // have, because catch-up does not lower log numbers and so keeps their
+  // memtables. Compare with the previous MANIFEST, not with this instance: a
+  // secondary that replays WALs is normally ahead of the last MANIFEST write.
+  if (last_sequence_from_previous_manifest_ && edit.HasLastSequence() &&
+      version_edit_params_.HasLastSequence() &&
+      edit.GetLastSequence() < version_edit_params_.GetLastSequence()) {
+    ROCKS_LOG_WARN(version_set_->db_options()->info_log,
+                   "MANIFEST #%" PRIu64
+                   " restates last sequence number %" PRIu64
+                   ", lower than %" PRIu64
+                   " in the previous MANIFEST. If the DB was restored from an "
+                   "older copy, writes that this instance replayed from a WAL "
+                   "and that the copy does not have can stay visible until "
+                   "this instance is reopened.",
+                   version_set_->manifest_file_number(), edit.GetLastSequence(),
+                   version_edit_params_.GetLastSequence());
+  }
   Status s = VersionEditHandler::ApplyVersionEdit(edit, cfd);
   if (s.ok()) {
     assert(cfd);
@@ -1158,6 +1200,9 @@ Status ManifestTailer::ApplyVersionEdit(VersionEdit& edit,
         cfs_awaiting_file_list_.erase(cf_id);
       }
       cfs_awaiting_from_previous_manifest_.clear();
+      cfs_left_out_of_manifest_.insert(cfs_not_yet_in_manifest_.begin(),
+                                       cfs_not_yet_in_manifest_.end());
+      cfs_not_yet_in_manifest_.clear();
     }
   }
   return s;
@@ -1200,6 +1245,17 @@ Status ManifestTailer::OnColumnFamilyAdd(VersionEdit& edit,
 void ManifestTailer::AwaitFileList(uint32_t cf_id) {
   cfs_awaiting_file_list_.insert(cf_id);
   cfs_awaiting_from_previous_manifest_.erase(cf_id);
+  cfs_not_yet_in_manifest_.erase(cf_id);
+}
+
+bool ManifestTailer::NewestStateHasMissingFiles() {
+  for (const auto& builder : builders_) {
+    if (cfs_left_out_of_manifest_.count(builder.first) == 0 &&
+        !builder.second->version_builder()->ValidVersionAvailable()) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void ManifestTailer::CheckIterationResult(const log::Reader& reader,

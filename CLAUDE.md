@@ -118,6 +118,16 @@ when support is very large or unsafe, and document why.
 
 **Behavioral Compatibility:** Behavior changes are human judgment calls that must be intentional, well-documented (including release notes), and well researched for potential downstream production impact. Agents and reviewers must call out potential gaps, ambiguity, or adverse impacts in intentionality, documentation, and production impact. For an existing accepted input—including an undocumented, discouraged, or historically ignored value—the analysis should compare old and new observable behavior, including performance and resource impact, identify known direct callers and stored configurations, and add or update regression coverage as appropriate.
 
+**File Format Changes:** For formats with a version number, show a new
+feature with a version bump, not with an extra field or flag bit. Examples:
+`BlockBasedTableOptions::format_version` (`include/rocksdb/table.h`) adds
+features at each version (2..8) with no capability flags; blob files use the
+`BlobLogHeader` version. Readers reject unknown versions. MANIFEST records and
+table properties have no version: add a new tag or property key. If old
+readers must not silently ignore it, use a MANIFEST tag without
+`kTagSafeIgnoreMask` (or with `kCustomTagNonSafeIgnoreMask` for NewFile custom
+fields), so old readers fail to open the DB.
+
 **API Consistency:** New APIs should be consistent with existing patterns. Use similar naming conventions, parameter ordering, and return types. Reviewers will suggest changes to improve consistency with the broader codebase.
 
 **Documentation:** Public APIs must be thoroughly documented, without unnecessary embelishment nor dwelling on implementation details nor project planning. When non-obvious, include usage examples, parameter descriptions, known bugs or limitations, notes on thread safety, performance characteristics, and compatibility considerations. Re-read comments for ambiguous terminology and phrasing, such as ambiguously re-purposed programming jargon.
@@ -421,6 +431,14 @@ architectures.
     unit tests. This should be done every time unit test is updated.
 * Don't use sleep to wait for certain events to happen. This will cause test to
     be flaky. Instead, use sync point to synchronize thread progress.
+* When a test waits for an expected event (a condition variable, sync point or
+    background job) with a timeout, so that it fails instead of hanging, make
+    the timeout several minutes, even if the event normally takes
+    milliseconds. CI machines can stall, and RocksDB CI does not retry failed
+    tests, so tests must be stable. A passing test returns as soon as the event
+    happens, so only a regression waits out the timeout. It is much better to
+    penalize a regressor with a slow result than to disrupt the workflow of the
+    innocent.
 * Cap unit test execution with 60 seconds timeout.
 * To build and run unit tests locally, prefer these helper scripts:
     * `build_tools/rocksptest.sh <test_binary> [more_binaries...] [args...]`
@@ -481,6 +499,18 @@ architectures.
 
 ### Stress test
 * When adding a new feature, make sure stress test covers the new option.
+* The crash test finds bugs through breadth: many randomized configurations
+    and operations, run continuously. A check for one feature or possible
+    regression should be cheap and leave the general workload largely
+    unchanged. Catching a specific regression only occasionally per run is
+    fine, because the crash test runs constantly. Do not add machinery that
+    frequently forces one scenario (for example, calling DB APIs from listener
+    callbacks, or extra compactions or long sleeps to provoke one race). It
+    takes time and operations away from finding other failures. Cover a
+    specific scenario deterministically in unit tests instead.
+* When adding such a check, confirm that it can fire against a deliberately
+    broken build, even if only occasionally, and that it does not fire against
+    correct code.
 
 ### Component docs
 * For component-level design notes and implementation walkthroughs, start with

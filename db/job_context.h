@@ -30,7 +30,7 @@ struct SuperVersion;
 struct SuperVersionContext {
   struct WriteStallNotification {
     WriteStallInfo write_stall_info;
-    const ImmutableOptions* immutable_options;
+    const ImmutableOptions* immutable_options = nullptr;
   };
 
   autovector<SuperVersion*> superversions_to_free;
@@ -245,7 +245,7 @@ struct JobContext {
 
   // Used for remote compaction. To prevent OPTIONS files from getting
   // purged by PurgeObsoleteFiles() of the primary host
-  uint64_t min_options_file_number;
+  uint64_t min_options_file_number = 0;
   // Exact OPTIONS file committed by the current MANIFEST. Unlike
   // min_options_file_number, this protects one authoritative file even when
   // higher-numbered uncommitted OPTIONS files exist.
@@ -254,6 +254,8 @@ struct JobContext {
   uint64_t prev_log_number = 0;
 
   uint64_t min_pending_output = 0;
+  // The smallest DBImpl::listener_pending_outputs_ entry
+  uint64_t min_listener_pending_output = std::numeric_limits<uint64_t>::max();
   uint64_t prev_wals_total_size = 0;
   size_t num_alive_wal_files = 0;
   uint64_t size_log_to_delete = 0;
@@ -274,8 +276,7 @@ struct JobContext {
 
   explicit JobContext(int _job_id, bool create_superversion = false) {
     job_id = _job_id;
-    superversion_contexts.emplace_back(
-        SuperVersionContext(create_superversion));
+    superversion_contexts.emplace_back(create_superversion);
   }
 
   // Delete the default constructor

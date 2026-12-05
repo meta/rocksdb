@@ -23,14 +23,14 @@
 #ifdef GFLAGS
 #pragma once
 #include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <sys/types.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <queue>
 #include <thread>
@@ -42,6 +42,7 @@
 #include "db_stress_tool/db_stress_listener.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "db_stress_tool/db_stress_status.h"
+#include "db_stress_tool/db_stress_structured_key_value.h"
 #include "db_stress_tool/db_stress_test_base.h"
 #include "logging/logging.h"
 #include "monitoring/histogram.h"
@@ -138,6 +139,7 @@ DECLARE_int32(level0_file_num_compaction_trigger);
 DECLARE_int32(level0_slowdown_writes_trigger);
 DECLARE_int32(level0_stop_writes_trigger);
 DECLARE_int32(block_size);
+DECLARE_uint64(metadata_block_size);
 DECLARE_int32(format_version);
 DECLARE_bool(separate_key_value_in_data_block);
 DECLARE_int32(index_block_restart_interval);
@@ -169,6 +171,7 @@ DECLARE_bool(charge_filter_construction);
 DECLARE_bool(charge_table_reader);
 DECLARE_bool(charge_file_metadata);
 DECLARE_bool(charge_blob_cache);
+DECLARE_bool(charge_readahead_buffer);
 DECLARE_bool(decouple_partitioned_filters);
 DECLARE_int32(top_level_index_pinning);
 DECLARE_int32(partition_pinning);
@@ -201,6 +204,12 @@ DECLARE_int32(index_block_search_type);
 DECLARE_double(uniform_cv_threshold);
 DECLARE_bool(use_trie_index);
 DECLARE_bool(use_full_external_table);
+DECLARE_string(table_factory_uri);
+DECLARE_bool(structured_key_value);
+DECLARE_uint64(structured_keys_per_key_space);
+DECLARE_uint64(structured_key_fanout);
+DECLARE_string(structured_key_space_type_weights);
+DECLARE_string(structured_value_version_weights);
 DECLARE_int32(index_mode);
 DECLARE_int32(read_index);
 DECLARE_bool(test_backward_scan);
@@ -402,6 +411,8 @@ DECLARE_bool(two_write_queues);
 DECLARE_bool(use_only_the_last_commit_time_batch_for_recovery);
 DECLARE_uint64(wp_snapshot_cache_bits);
 DECLARE_uint64(wp_commit_cache_bits);
+DECLARE_int64(txn_write_batch_flush_threshold);
+DECLARE_bool(txn_rollback_merge_operands);
 
 DECLARE_bool(adaptive_readahead);
 DECLARE_bool(async_io);
@@ -501,6 +512,7 @@ DECLARE_bool(auto_refresh_iterator_with_snapshot);
 DECLARE_uint32(memtable_op_scan_flush_trigger);
 DECLARE_uint32(memtable_avg_op_scan_flush_trigger);
 DECLARE_uint32(min_tombstones_for_range_conversion);
+DECLARE_uint32(range_tombstone_conversion_cache_invalidation_threshold);
 DECLARE_uint32(ingest_wbwi_one_in);
 DECLARE_bool(universal_reduce_file_locking);
 DECLARE_bool(use_multiscan);
@@ -704,9 +716,10 @@ struct KeyGenContext {
 };
 extern KeyGenContext key_gen_ctx;
 
-// Generate a variable length key string from the given int64 val. The
-// order of the keys is preserved. The key could be anywhere from 8 to
-// max_key_len * 8 bytes.
+// Generate a key string from the given int64 val. With
+// --structured_key_value, StructuredKey() returns a 12- or 20-byte key (see
+// db_stress_structured_key_value.h). Otherwise, the order of the keys is
+// preserved and the key can be anywhere from 8 to max_key_len * 8 bytes.
 // The algorithm picks the length based on the
 // offset of the val within a configured window and the distribution of the
 // number of keys of various lengths in that window. For example, if x, y, x are
@@ -715,6 +728,9 @@ extern KeyGenContext key_gen_ctx;
 // {(x-1),0}..{(x-1),(y-1)},{(x-1),(y-1),0}..{(x-1),(y-1),(z-1)} and so on.
 // Additionally, a trailer of 0-7 bytes could be appended.
 inline std::string Key(int64_t val) {
+  if (FLAGS_structured_key_value) {
+    return StructuredKey(static_cast<uint64_t>(val));
+  }
   uint64_t window = key_gen_ctx.window;
   size_t levels = key_gen_ctx.weights.size();
   std::string key;
@@ -753,6 +769,9 @@ inline std::string Key(int64_t val) {
 
 // Given a string key, map it to an index into the expected values buffer
 inline bool GetIntVal(std::string big_endian_key, uint64_t* key_p) {
+  if (FLAGS_structured_key_value) {
+    return StructuredKeyToIndex(big_endian_key, key_p);
+  }
   size_t size_key = big_endian_key.size();
   std::vector<uint64_t> prefixes;
 
@@ -795,6 +814,10 @@ inline bool GetIntVal(std::string big_endian_key, uint64_t* key_p) {
 // expected values buffer.
 inline bool GetFirstIntValInPrefix(std::string big_endian_prefix,
                                    uint64_t* key_p) {
+  if (FLAGS_structured_key_value) {
+    *key_p = StructuredKeyLowerBound(big_endian_prefix);
+    return true;
+  }
   size_t size_key = big_endian_prefix.size();
   // Pad with zeros to make it a multiple of 8. This function may be called
   // with a prefix, in which case we return the first index that falls

@@ -8,9 +8,12 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -20,6 +23,7 @@
 #include <vector>
 
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/customizable.h"
@@ -27,7 +31,11 @@
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/types.h"
 #include "rocksdb/universal_compaction.h"
 #include "rocksdb/version.h"
@@ -39,7 +47,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-class Cache;
 class CompactionFilter;
 class CompactionFilterFactory;
 class Comparator;
@@ -54,7 +61,6 @@ class Snapshot;
 class MemTableRepFactory;
 class RateLimiter;
 class ReadScopedBlockBufferProvider;
-class Slice;
 class Statistics;
 class InternalKeyComparator;
 class WalFilter;
@@ -65,6 +71,7 @@ class IODispatcher;
 
 struct Options;
 struct DbPath;
+struct IODebugContext;
 
 using FileTypeSet = SmallEnumSet<FileType, FileType::kBlobFile>;
 using CompactionStyleSet =
@@ -472,28 +479,28 @@ struct CompactionServiceJobInfo {
   std::string db_session_id;
 
   // the id of the column family where the compaction happened.
-  uint32_t cf_id;
+  uint32_t cf_id = 0;
   // the name of the column family where the compaction happened.
   std::string cf_name;
 
-  uint64_t job_id;  // job_id is only unique within the current DB and session,
-                    // restart DB will reset the job_id. `db_id` and
-                    // `db_session_id` could help you build unique id across
-                    // different DBs and sessions.
+  uint64_t job_id = 0;  // job_id is only unique within the current DB and
+                        // session, restart DB will reset the job_id. `db_id`
+                        // and `db_session_id` could help you build unique id
+                        // across different DBs and sessions.
 
-  Env::Priority priority;
+  Env::Priority priority = Env::LOW;
 
   // Additional Compaction Details that can be useful in the CompactionService
-  CompactionReason compaction_reason;
-  bool is_full_compaction;
-  bool is_manual_compaction;
-  bool bottommost_level;
+  CompactionReason compaction_reason = CompactionReason::kUnknown;
+  bool is_full_compaction = false;
+  bool is_manual_compaction = false;
+  bool bottommost_level = false;
 
   // the smallest input level of the compaction.
   // (same as Compaction::start_level and CompactionJobInfo::base_input_level)
-  int base_input_level;
+  int base_input_level = 0;
   // the output level of the compaction.
-  int output_level;
+  int output_level = 0;
 
   // The execution pool selected for this job, independent of later DB option
   // updates.
@@ -815,11 +822,19 @@ struct DBOptions {
   // Default: 16
   int max_file_opening_threads = 16;
 
-  // Requested maximum number of threads in the shared read I/O executor.
-  // Opening a DB or SstFileReader can increase the executor to this size but
-  // cannot reduce it. Used exclusively for asynchronous read requests (e.g.
-  // GetAsync, MultiGetAsync).
-  int read_io_executor_threads = 1;
+  // Requested maximum number of threads in the shared read I/O executor, used
+  // only by asynchronous reads (e.g. GetAsync, MultiGetAsync, CoroDB::CoGet,
+  // CoroDB::CoMultiGet). Opening a DB or SstFileReader with a positive value
+  // creates the executor or grows it to this size, but never shrinks it. 0
+  // leaves the executor unchanged: until a DB or SstFileReader in the process
+  // opens with a positive value, the default FileSystem has no executor,
+  // starts no read threads or event loops, and the asynchronous read APIs fall
+  // back to synchronous reads. Negative values are rejected. Not written to
+  // the OPTIONS file; loading an OPTIONS file sets it only when the file
+  // carries it, as files written by older releases do.
+  //
+  // Default: 0
+  int read_io_executor_threads = 0;
 
   // If true, SST files are opened and validated asynchronously in the
   // background after DB::Open or DB::OpenAsSecondary returns. This reduces DB
@@ -1808,13 +1823,17 @@ struct DBOptions {
   //    the dropped blob files to a new MANIFEST and opens the DB.
   //
   // Afterwards:
-  // * Reads of a value stored in a dropped blob file return Corruption.
   // * Every compaction, automatic or manual, that reads a value stored in a
   //   dropped blob file discards it the same way as
   //   CompactRangeOptions::skip_missing_blob_files: a lost value becomes a
   //   deletion at its sequence number, so older versions of the key stay
   //   hidden, and a wide-column entity keeps its surviving columns. Such
   //   compactions run locally, bypassing DBOptions::compaction_service.
+  // * Reads return the same results before such a compaction runs: a value
+  //   stored in a dropped blob file reads as deleted (point lookups return
+  //   NotFound, iterators skip the key, and a merge on top of it merges with
+  //   no base value), and a wide-column entity reads as its surviving
+  //   columns. The BLOB_DB_DROPPED_BLOB_READ_COUNT ticker counts these reads.
   // * Compactions do not fail for lack of garbage accounting in dropped blob
   //   files.
   // * A deletion written in place of a lost value can later meet a
@@ -1833,9 +1852,13 @@ struct DBOptions {
   // DB::Open. A read-only DB applies the same recovery in memory but cannot
   // record dropped blob files in the MANIFEST. Secondary and follower instances
   // ignore this option. Legacy (stacked) BlobDB is not supported. Setting
-  // best_efforts_recovery as well has no additional effect. Like other DB
-  // options, this one is saved in the OPTIONS file, and every open with it set
-  // skips WAL replay, so set it only for an open that needs the repair.
+  // best_efforts_recovery as well has no additional effect.
+  //
+  // Unlike other DB options, this one is not saved in the OPTIONS file, so it
+  // applies only to the DB::Open it is passed to: options loaded with
+  // LoadLatestOptions() have it unset. Every open with it set skips WAL replay
+  // and records any blob file missing at that time as dropped, so set it only
+  // for an open that needs the repair.
   //
   // Default: false
   bool best_efforts_blob_db_repair = false;
@@ -2875,6 +2898,14 @@ struct ReadOptions {
   // an application level request that results in multiple RocksDB api calls
   const std::string* request_id = nullptr;
 
+  // Optional. Collect ReadSource information for this read (see
+  // rocksdb/read_source.h). RocksDB uses only this context's read_source_state;
+  // other fields are neither read nor filled in. The caller owns the context:
+  // keep it alive and do not change read_source_state until the read call
+  // returns or the iterator is destroyed, including IO cleanup. Copying
+  // ReadOptions copies only the pointer.
+  IODebugContext* io_debug_context = nullptr;
+
   // *** END per-request settings for internal team use only ***
 
   ReadOptions() {}
@@ -3531,6 +3562,65 @@ struct ImportColumnFamilyOptions {
 
 // Options used with DB::GetApproximateSizes()
 struct SizeApproximationOptions {
+  // Controls sub-block size estimation for small ranges in block-based SST
+  // files. By default (kNone), SST size estimation uses only index-block
+  // boundaries, so a range contained within a single data block reports 0
+  // bytes and a range straddling one data-block boundary can report a full
+  // data block. Non-block-based SST formats fall back to the kNone estimate.
+  // Range-tombstone-only SSTs (`data_size == 0`) intentionally differ from
+  // kNone: non-empty overlapping ranges return the full file size (avoiding
+  // kNone's non-monotonic half-file drop at file boundaries), and empty ranges
+  // (`start == end`) return 0.
+  //
+  // When enabled, each overlapping block-based SST file independently refines
+  // its estimate when `start` and `end` map (by index separators) to the same
+  // data block, the last data block with `end` past the file or last index key,
+  // or two adjacent data blocks (Cases 1-3 in
+  // BlockBasedTable::ApproximateSizeSubBlock()). Files where one or more full
+  // data blocks lie between the start and end blocks (or starting at or before
+  // the second-to-last block with `end` past the file) keep the index-block
+  // estimate without reading data blocks (Case 4). Because the index-block
+  // estimate omits the partial head of the end block, moving `start` earlier
+  // across the 2-to-3-block boundary within one file can decrease that file's
+  // estimate by up to one end data block (e.g. when compression makes the
+  // newly entered start block smaller on disk than the omitted head of the end
+  // block).
+  //
+  // Cost bound: each SST reads at most two boundary data blocks. Every
+  // overlapping L0 file can need this; in each non-empty lower level only the
+  // first and last overlapping files can, because intermediate files lie fully
+  // inside the range. One range therefore performs at most
+  // `2 * (overlapping L0 files + 2 * non-empty lower levels)` data-block
+  // lookups. An SST where one or more full data blocks lie between the bounds
+  // reads none.
+  //
+  // Both non-kNone modes consult the block cache (recording normal block-cache
+  // hit/miss statistics) and set `fill_cache = false` for data-block reads so
+  // estimation does not insert the data blocks it reads into the block cache
+  // (a temporary placeholder entry may still be charged while a block is
+  // inspected). A single non-cache-miss data-block read or corruption error
+  // (in either kBlockCacheOnly or kReadDataBlocks) fails the entire
+  // GetApproximateSizes() call and leaves `sizes` unspecified. If
+  // `files_size_error_margin > 0` and its shortcut condition holds, the error-
+  // margin shortcut takes precedence over `sub_block_estimation_mode`.
+  enum class SubBlockEstimationMode : uint8_t {
+    // Use index-block boundaries only (no data-block access).
+    kNone = 0,
+    // Refine eligible per-SST ranges by seeking within boundary data blocks
+    // already in the block cache. Never performs storage I/O for data blocks
+    // (index-block reads or table opens may still do I/O, as with kNone);
+    // falls back to the index-block estimate on a data-block cache miss.
+    // Non-cache-miss data-block errors (e.g. a corrupted cached block) fail
+    // the call and leave `sizes` unspecified.
+    kBlockCacheOnly = 1,
+    // Like kBlockCacheOnly, but may read and decompress boundary data blocks
+    // from storage on a block-cache miss (with fill_cache = false, so repeated
+    // calls on cold ranges re-read those blocks). A single non-OK data-block
+    // read or corruption error fails the entire GetApproximateSizes() call, and
+    // `sizes` is unspecified on error.
+    kReadDataBlocks = 2,
+  };
+
   // Defines whether the returned size should include the recently written
   // data in the memtables. If set to false, at least one of include_files or
   // include_blob_files must be true.
@@ -3574,6 +3664,9 @@ struct SizeApproximationOptions {
   // key versions can be counted more than once. Blob references still in
   // memtables and blobs embedded in SSTs are excluded. Default: false.
   bool allow_expensive_query = false;
+  // Sub-block size estimation mode for small SST ranges.
+  SubBlockEstimationMode sub_block_estimation_mode =
+      SubBlockEstimationMode::kNone;
 };
 
 struct CompactionServiceOptionsOverride {
@@ -3584,6 +3677,14 @@ struct CompactionServiceOptionsOverride {
   std::shared_ptr<MergeOperator> merge_operator = nullptr;
   const CompactionFilter* compaction_filter = nullptr;
   std::shared_ptr<CompactionFilterFactory> compaction_filter_factory = nullptr;
+  // If not set, the worker uses the prefix extractor from the primary's OPTIONS
+  // file (or from `options_map`), so that output files get the same prefix
+  // filters as files compacted on the primary. That holds only if the worker
+  // can create that extractor: one that is not registered with the worker's
+  // object registry, such as a custom SliceTransform, loads as null, and
+  // OpenAndCompact() logs a warning and writes the output files without a
+  // prefix filter. Set "prefix_extractor" to "nullptr" in `options_map` to
+  // compact without a prefix extractor.
   std::shared_ptr<const SliceTransform> prefix_extractor = nullptr;
   // If null, the column family uses the table factory loaded from the OPTIONS
   // file the primary referenced when it scheduled the compaction. That file is

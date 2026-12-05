@@ -104,6 +104,22 @@ INSTANTIATE_TEST_CASE_P(
 
 #endif  // !defined(ROCKSDB_VALGRIND_RUN) || defined(ROCKSDB_FULL_VALGRIND_RUN)
 
+TEST_P(TransactionTest, PipelinedWriteRequiresSingleQueueWriteCommitted) {
+  // Pipelined write cannot be combined with two write queues or with
+  // WritePrepared/WriteUnprepared (seq_per_batch). The DB is rejected at open
+  // instead of opening and then failing every write.
+  options.enable_pipelined_write = true;
+  Status s = ReOpen();
+  if (options.unordered_write || options.two_write_queues) {
+    ASSERT_EQ(s.code(), Status::Code::kInvalidArgument);
+  } else if (txn_db_options.write_policy != WRITE_COMMITTED) {
+    ASSERT_EQ(s.code(), Status::Code::kNotSupported);
+  } else {
+    ASSERT_OK(s);
+    ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  }
+}
+
 TEST_P(TransactionTest, TestUpperBoundUponDeletion) {
   // Reproduction from the original bug report, 11606
   // This test does writes without snapshot validation, and then tries to create
@@ -1189,6 +1205,7 @@ TEST_P(TransactionStressTest, DeadlockStress) {
   };
 
   std::vector<port::Thread> threads;
+  threads.reserve(NUM_TXN_THREADS);
   for (uint32_t i = 0; i < NUM_TXN_THREADS; i++) {
     threads.emplace_back(stress_thread, rnd.Next());
   }
@@ -1818,6 +1835,7 @@ TEST_P(TransactionTest, DISABLED_TwoPhaseMultiThreadTest) {
 
   // do all the writes
   std::vector<port::Thread> threads;
+  threads.reserve(NUM_TXN_THREADS);
   for (uint32_t i = 0; i < NUM_TXN_THREADS; i++) {
     threads.emplace_back(txn_write_thread);
   }
@@ -3329,6 +3347,7 @@ TEST_P(TransactionTest, MultiGetLargeBatchedTest) {
   ColumnFamilyOptions cf_options;
 
   std::vector<std::string> key_str;
+  key_str.reserve(100);
   for (int i = 0; i < 100; ++i) {
     key_str.emplace_back(std::to_string(i));
   }
@@ -3380,6 +3399,7 @@ TEST_P(TransactionTest, MultiGetLargeBatchedTest) {
 
   // MultiGet a lot of keys in order to force std::vector reallocations
   std::vector<Slice> keys;
+  keys.reserve(MultiGetContext::MAX_BATCH_SIZE + 32);
   for (int i = 0; i < MultiGetContext::MAX_BATCH_SIZE + 32; ++i) {
     keys.emplace_back(key_str[i]);
   }
@@ -5884,7 +5904,7 @@ TEST_P(TransactionStressTest, ExpiredTransactionDataRace1) {
   // In this test, txn1 should succeed committing,
   // as the callback is called after txn1 starts committing.
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
-      {{"TransactionTest::ExpirableTransactionDataRace:1"}});
+      {{"TransactionTest::ExpirableTransactionDataRace:1", ""}});
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
       "TransactionTest::ExpirableTransactionDataRace:1", [&](void* /*arg*/) {
         WriteOptions write_options;
@@ -6035,6 +6055,9 @@ TEST_P(MySQLStyleTransactionTest, TransactionStressTest) {
     }
   };
 
+  threads.reserve(
+      num_workers + num_checkers +
+      (with_slow_threads_ ? num_slow_checkers + num_slow_workers : 0));
   for (uint32_t i = 0; i < num_workers; i++) {
     threads.emplace_back(call_inserter);
   }

@@ -7,12 +7,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "db/db_test_util.h"
+#include "file/filename.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_compression.h"
@@ -300,6 +303,176 @@ TEST_F(DBTablePropertiesTest, CreateOnDeletionCollectorFactory) {
   ASSERT_EQ(0.5, del_factory->GetDeletionRatio());
 }
 
+TEST_F(DBTablePropertiesTest, GetPropertiesOfTables) {
+  // With an unbounded table cache, all table files stay open; otherwise
+  // GetPropertiesOfTables() reads the properties of files not in the table
+  // cache from the files.
+  for (const int max_open_files : {-1, 42}) {
+    SCOPED_TRACE("max_open_files=" + std::to_string(max_open_files));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.max_open_files = max_open_files;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"one"}, options);
+    // Two overlapping files in each column family
+    for (int table = 0; table < 4; ++table) {
+      const int cf = table % 2;
+      for (int i = 0; i < 10 + table; ++i) {
+        ASSERT_OK(Put(cf, Key(i), "val" + std::to_string(table)));
+      }
+      ASSERT_OK(Flush(cf));
+    }
+    std::map<uint64_t, std::string> expected;
+    std::map<uint64_t, int> cf_of_file;
+    for (int cf = 0; cf < 2; ++cf) {
+      TablePropertiesCollection cf_props;
+      ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[cf], &cf_props));
+      ASSERT_EQ(cf_props.size(), 2U);
+      for (const auto& [path, tp] : cf_props) {
+        expected[TableFileNameToNumber(path)] = tp->ToString();
+        cf_of_file[TableFileNameToNumber(path)] = cf;
+      }
+    }
+    std::vector<uint64_t> file_numbers;
+    file_numbers.reserve(expected.size());
+    for (const auto& [file_number, unused] : expected) {
+      file_numbers.push_back(file_number);
+    }
+    if (max_open_files != -1) {
+      // Start with no table file open
+      SyncPoint::GetInstance()->SetCallBack(
+          "VersionEditHandler::LoadTables:skip_load_table_files",
+          [&](void* skip_load) { *static_cast<bool*>(skip_load) = true; });
+      SyncPoint::GetInstance()->EnableProcessing();
+      ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      dbfull()->TEST_table_cache()->EraseUnRefEntries();
+      ASSERT_EQ(dbfull()->TEST_table_cache()->GetUsage(), 0U);
+    }
+
+    // Files of both column families, in another order, with a file number
+    // that the DB never used
+    const uint64_t kUnknownFileNumber = 1000000;
+    const std::vector<uint64_t> requested = {file_numbers[3], file_numbers[0],
+                                             kUnknownFileNumber,
+                                             file_numbers[2], file_numbers[1]};
+    std::vector<std::shared_ptr<const TableProperties>> props;
+    ASSERT_OK(db_->GetPropertiesOfTables(ReadOptions(), requested, &props));
+    ASSERT_EQ(props.size(), requested.size());
+    for (size_t i = 0; i < requested.size(); ++i) {
+      if (requested[i] == kUnknownFileNumber) {
+        ASSERT_EQ(props[i], nullptr);
+      } else {
+        ASSERT_NE(props[i], nullptr);
+        ASSERT_EQ(props[i]->ToString(), expected[requested[i]]);
+      }
+    }
+
+    ASSERT_OK(db_->GetPropertiesOfTables(ReadOptions(), {}, &props));
+    ASSERT_TRUE(props.empty());
+
+    ReadOptions cache_only;
+    cache_only.read_tier = kBlockCacheTier;
+    ASSERT_EQ(db_->GetPropertiesOfTables(cache_only, requested, &props).code(),
+              Status::kNotSupported);
+    ReadOptions get_activity;
+    get_activity.io_activity = Env::IOActivity::kGet;
+    ASSERT_EQ(
+        db_->GetPropertiesOfTables(get_activity, requested, &props).code(),
+        Status::kInvalidArgument);
+
+    // Files removed from the LSM tree give nullptr. The call looks up the
+    // Versions current at its start, so it still finds the files of column
+    // family "one", which a compaction removes during the call. It then
+    // deletes them, rather than leaving them for an unrelated purge.
+    // A compaction purges its inputs after CompactRange() returns
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[0], nullptr,
+                                nullptr));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::GetPropertiesOfTables:Pinned", [&](void* /*arg*/) {
+          ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1],
+                                      nullptr, nullptr));
+          ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(db_->GetPropertiesOfTables(ReadOptions(), file_numbers, &props));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(props.size(), file_numbers.size());
+    for (size_t i = 0; i < file_numbers.size(); ++i) {
+      if (cf_of_file[file_numbers[i]] == 0) {
+        ASSERT_EQ(props[i], nullptr);
+      } else {
+        ASSERT_NE(props[i], nullptr);
+        ASSERT_EQ(props[i]->ToString(), expected[file_numbers[i]]);
+      }
+      ASSERT_EQ(
+          env_->FileExists(MakeTableFileName(dbname_, file_numbers[i])).code(),
+          Status::kNotFound);
+    }
+    ASSERT_OK(db_->GetPropertiesOfTables(ReadOptions(), file_numbers, &props));
+    for (const auto& tp : props) {
+      ASSERT_EQ(tp, nullptr);
+    }
+    std::vector<uint64_t> compacted_numbers;
+    std::vector<std::string> compacted_expected;
+    for (int cf = 0; cf < 2; ++cf) {
+      TablePropertiesCollection compacted;
+      ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[cf], &compacted));
+      ASSERT_EQ(compacted.size(), 1U);
+      compacted_numbers.push_back(
+          TableFileNameToNumber(compacted.begin()->first));
+      compacted_expected.push_back(compacted.begin()->second->ToString());
+    }
+    ASSERT_OK(
+        db_->GetPropertiesOfTables(ReadOptions(), compacted_numbers, &props));
+    ASSERT_EQ(props.size(), 2U);
+    for (size_t i = 0; i < props.size(); ++i) {
+      ASSERT_NE(props[i], nullptr);
+      ASSERT_EQ(props[i]->ToString(), compacted_expected[i]);
+    }
+
+    // Files of a dropped column family give nullptr
+    ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+    ASSERT_OK(
+        db_->GetPropertiesOfTables(ReadOptions(), compacted_numbers, &props));
+    ASSERT_EQ(props.size(), 2U);
+    ASSERT_NE(props[0], nullptr);
+    ASSERT_EQ(props[1], nullptr);
+
+    // The call still finds the files of a column family dropped during the
+    // call, and then deletes them, rather than leaving them for an unrelated
+    // purge
+    CreateColumnFamilies({"two"}, options);
+    ASSERT_OK(Put(2, Key(0), "val"));
+    ASSERT_OK(Flush(2));
+    TablePropertiesCollection two_props;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[2], &two_props));
+    ASSERT_EQ(two_props.size(), 1U);
+    const std::string dropped_cf_file = two_props.begin()->first;
+    const std::vector<uint64_t> dropped_cf_numbers = {
+        TableFileNameToNumber(dropped_cf_file)};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::GetPropertiesOfTables:Pinned", [&](void* /*arg*/) {
+          ASSERT_OK(db_->DropColumnFamily(handles_[2]));
+          ASSERT_OK(db_->DestroyColumnFamilyHandle(handles_[2]));
+          handles_.pop_back();
+          ASSERT_OK(env_->FileExists(dropped_cf_file));
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(
+        db_->GetPropertiesOfTables(ReadOptions(), dropped_cf_numbers, &props));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(props.size(), 1U);
+    ASSERT_NE(props[0], nullptr);
+    ASSERT_EQ(props[0]->ToString(), two_props.begin()->second->ToString());
+    ASSERT_EQ(env_->FileExists(dropped_cf_file).code(), Status::kNotFound);
+  }
+}
+
 TEST_F(DBTablePropertiesTest, GetPropertiesOfTablesByLevelTest) {
   Random rnd(202);
   Options options;
@@ -532,6 +705,7 @@ TEST_P(DBTablePropertiesInRangeTest, GetPropertiesOfTablesInRange) {
     // the below loop requires that random_keys.size() to be even.
     auto n = 2 * (rnd.Uniform(50) + 1);
 
+    random_keys.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
       random_keys.push_back(test::RandomKey(&rnd, 5));
     }

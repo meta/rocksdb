@@ -51,6 +51,9 @@ class TestAdvisor : public LiveTuneAdvisor {
     recommendation->rationale = "test";
     recommendation->prompt = "the prompt";
     recommendation->response = "the \"answer\"";
+    recommendation->model = "test-model";
+    recommendation->usage["input_tokens"] = 1234567;
+    recommendation->usage["seconds"] = 2.5;
     return Status::OK();
   }
 
@@ -502,6 +505,9 @@ TEST_F(LiveTunerTest, KeptWhenBetterAndVerdictKeeps) {
   EXPECT_EQ(status.recommendation.objectives[0].metric, "latency");
   EXPECT_EQ(status.recommendation.prompt, "the prompt");
   EXPECT_EQ(status.recommendation.response, "the \"answer\"");
+  EXPECT_EQ(status.recommendation.model, "test-model");
+  EXPECT_EQ(status.recommendation.usage.at("input_tokens"), 1234567);
+  EXPECT_EQ(status.recommendation.usage.at("seconds"), 2.5);
   // The end of the cycle, once, with the change and its evidence.
   const std::vector<LiveTuneCycleResult> results =
       verdict->listener()->Results();
@@ -518,6 +524,9 @@ TEST_F(LiveTunerTest, KeptWhenBetterAndVerdictKeeps) {
   EXPECT_EQ(results[0].baseline.at("latency"), 100);
   ASSERT_TRUE(verdict->WaitFor(
       "\"prompt\": \"the prompt\", \"response\": \"the \\\"answer\\\"\""));
+  ASSERT_TRUE(verdict->WaitFor(
+      "\"model\": \"test-model\", \"usage\": {\"input_tokens\": 1234567, "
+      "\"seconds\": 2.5}"));
 
   // The next cycle's advisor sees what this one did.
   auto next =
@@ -653,6 +662,27 @@ TEST_F(LiveTunerTest, RevertedWhenConstraintBreaks) {
 
   EXPECT_EQ(MaxWriteBufferNumber(db_.get()), 2);
   EXPECT_TRUE(verdict->Watches().empty());
+}
+
+TEST_F(LiveTunerTest, RevertedWhenAConstraintMetricIsNotMeasured) {
+  // The baseline measures errors; the changed DB no longer does.
+  auto verdict =
+      std::make_shared<TestVerdict>(true, [](DB* db, LiveTuneMetrics* m) {
+        LatencyBetterAt4(db, m);
+        if (MaxWriteBufferNumber(db) != 4) {
+          (*m)["errors"] = 0;
+        }
+      });
+  LiveTuneOptions o = TuneOptions(To4(), verdict);
+  LiveTuneConstraint no_errors;
+  no_errors.metric = "errors";
+  no_errors.max = 0;
+  o.intent.constraints.push_back(no_errors);
+  ASSERT_OK(StartLiveTuneCycle(db_.get(), o));
+  ASSERT_TRUE(
+      verdict->WaitFor("\"outcome\": \"constraint: errors not measured\""));
+
+  EXPECT_EQ(MaxWriteBufferNumber(db_.get()), 2);
 }
 
 TEST_F(LiveTunerTest, SetOptionValuesLeavesNothingHalfApplied) {

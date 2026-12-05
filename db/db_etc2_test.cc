@@ -12,11 +12,17 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <set>
+#include <thread>
+#include <utility>
 
 #include "db/db_test_util.h"
+#include "db/log_format.h"
+#include "db/log_writer.h"
 #include "db/read_callback.h"
 #include "db/version_edit.h"
 #include "env/fs_readonly.h"
+#include "file/writable_file_writer.h"
 #include "options/options_helper.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
@@ -63,8 +69,9 @@ TEST_F(DBTest2, OpenForReadOnly) {
   // There should not be any subdirectories -- this is not checked here
   std::vector<std::string> files;
   ASSERT_OK(env_->GetChildren(dbname, &files));
+  const std::string dbname_prefix = dbname + "/";
   for (auto& f : files) {
-    ASSERT_OK(env_->DeleteFile(dbname + "/" + f));
+    ASSERT_OK(env_->DeleteFile(dbname_prefix + f));
   }
   // <dbname> should be empty now and we should be able to delete it
   ASSERT_OK(env_->DeleteDir(dbname));
@@ -94,8 +101,9 @@ TEST_F(DBTest2, OpenForReadOnlyWithColumnFamilies) {
   // There should not be any subdirectories -- this is not checked here
   std::vector<std::string> files;
   ASSERT_OK(env_->GetChildren(dbname, &files));
+  const std::string dbname_prefix = dbname + "/";
   for (auto& f : files) {
-    ASSERT_OK(env_->DeleteFile(dbname + "/" + f));
+    ASSERT_OK(env_->DeleteFile(dbname_prefix + f));
   }
   // <dbname> should be empty now and we should be able to delete it
   ASSERT_OK(env_->DeleteDir(dbname));
@@ -213,7 +221,7 @@ class PrefixFullBloomWithReverseComparator
   PrefixFullBloomWithReverseComparator()
       : DBTestBase("prefix_bloom_reverse", /*env_do_fsync=*/true) {}
   void SetUp() override { if_cache_filter_ = GetParam(); }
-  bool if_cache_filter_;
+  bool if_cache_filter_ = false;
 };
 
 TEST_P(PrefixFullBloomWithReverseComparator,
@@ -358,8 +366,8 @@ class DBTestSharedWriteBufferAcrossCFs
     use_old_interface_ = std::get<0>(GetParam());
     cost_cache_ = std::get<1>(GetParam());
   }
-  bool use_old_interface_;
-  bool cost_cache_;
+  bool use_old_interface_ = false;
+  bool cost_cache_ = false;
 };
 
 TEST_P(DBTestSharedWriteBufferAcrossCFs, SharedWriteBufferAcrossCFs) {
@@ -773,12 +781,12 @@ TEST_F(DBTest2, WalFilterTest) {
   // Create 3 batches with two keys each
   std::vector<std::vector<std::string>> batch_keys(3);
 
-  batch_keys[0].push_back("key1");
-  batch_keys[0].push_back("key2");
-  batch_keys[1].push_back("key3");
-  batch_keys[1].push_back("key4");
-  batch_keys[2].push_back("key5");
-  batch_keys[2].push_back("key6");
+  batch_keys[0].emplace_back("key1");
+  batch_keys[0].emplace_back("key2");
+  batch_keys[1].emplace_back("key3");
+  batch_keys[1].emplace_back("key4");
+  batch_keys[2].emplace_back("key5");
+  batch_keys[2].emplace_back("key6");
 
   // Test with all WAL processing options
   for (int option = 0;
@@ -968,12 +976,12 @@ TEST_F(DBTest2, WalFilterTestWithChangeBatch) {
 
   std::vector<std::vector<std::string>> batch_keys(3);
 
-  batch_keys[0].push_back("key1");
-  batch_keys[0].push_back("key2");
-  batch_keys[1].push_back("key3");
-  batch_keys[1].push_back("key4");
-  batch_keys[2].push_back("key5");
-  batch_keys[2].push_back("key6");
+  batch_keys[0].emplace_back("key1");
+  batch_keys[0].emplace_back("key2");
+  batch_keys[1].emplace_back("key3");
+  batch_keys[1].emplace_back("key4");
+  batch_keys[2].emplace_back("key5");
+  batch_keys[2].emplace_back("key6");
 
   Options options = OptionsForLogIterTest();
   DestroyAndReopen(options);
@@ -1060,12 +1068,12 @@ TEST_F(DBTest2, WalFilterTestWithChangeBatchExtraKeys) {
 
   std::vector<std::vector<std::string>> batch_keys(3);
 
-  batch_keys[0].push_back("key1");
-  batch_keys[0].push_back("key2");
-  batch_keys[1].push_back("key3");
-  batch_keys[1].push_back("key4");
-  batch_keys[2].push_back("key5");
-  batch_keys[2].push_back("key6");
+  batch_keys[0].emplace_back("key1");
+  batch_keys[0].emplace_back("key2");
+  batch_keys[1].emplace_back("key3");
+  batch_keys[1].emplace_back("key4");
+  batch_keys[2].emplace_back("key5");
+  batch_keys[2].emplace_back("key6");
 
   Options options = OptionsForLogIterTest();
   DestroyAndReopen(options);
@@ -1156,8 +1164,7 @@ TEST_F(DBTest2, WalFilterTestWithColumnFamilies) {
           // (i.e. isn't flushed to SST file(s) for column_family_id)
           // add it to the cf_wal_keys_ map for verification.
           if (log_number_ >= log_number_for_cf) {
-            cf_wal_keys_[column_family_id].push_back(
-                std::string(key.data(), key.size()));
+            cf_wal_keys_[column_family_id].emplace_back(key.data(), key.size());
           }
           return Status::OK();
         }
@@ -1187,12 +1194,12 @@ TEST_F(DBTest2, WalFilterTestWithColumnFamilies) {
 
   std::vector<std::vector<std::string>> batch_keys_pre_flush(3);
 
-  batch_keys_pre_flush[0].push_back("key1");
-  batch_keys_pre_flush[0].push_back("key2");
-  batch_keys_pre_flush[1].push_back("key3");
-  batch_keys_pre_flush[1].push_back("key4");
-  batch_keys_pre_flush[2].push_back("key5");
-  batch_keys_pre_flush[2].push_back("key6");
+  batch_keys_pre_flush[0].emplace_back("key1");
+  batch_keys_pre_flush[0].emplace_back("key2");
+  batch_keys_pre_flush[1].emplace_back("key3");
+  batch_keys_pre_flush[1].emplace_back("key4");
+  batch_keys_pre_flush[2].emplace_back("key5");
+  batch_keys_pre_flush[2].emplace_back("key6");
 
   Options options = OptionsForLogIterTest();
   DestroyAndReopen(options);
@@ -1216,12 +1223,12 @@ TEST_F(DBTest2, WalFilterTestWithColumnFamilies) {
   // Do some more writes
   std::vector<std::vector<std::string>> batch_keys_post_flush(3);
 
-  batch_keys_post_flush[0].push_back("key7");
-  batch_keys_post_flush[0].push_back("key8");
-  batch_keys_post_flush[1].push_back("key9");
-  batch_keys_post_flush[1].push_back("key10");
-  batch_keys_post_flush[2].push_back("key11");
-  batch_keys_post_flush[2].push_back("key12");
+  batch_keys_post_flush[0].emplace_back("key7");
+  batch_keys_post_flush[0].emplace_back("key8");
+  batch_keys_post_flush[1].emplace_back("key9");
+  batch_keys_post_flush[1].emplace_back("key10");
+  batch_keys_post_flush[2].emplace_back("key11");
+  batch_keys_post_flush[2].emplace_back("key12");
 
   // Write given keys in given batches
   for (size_t i = 0; i < batch_keys_post_flush.size(); i++) {
@@ -2058,8 +2065,8 @@ class PinL0IndexAndFilterBlocksTest
     table_options.block_cache->EraseUnRefEntries();
   }
 
-  bool infinite_max_files_;
-  bool disallow_preload_;
+  bool infinite_max_files_ = false;
+  bool disallow_preload_ = false;
 };
 
 TEST_P(PinL0IndexAndFilterBlocksTest,
@@ -3385,8 +3392,8 @@ class CancelCompactionListener : public EventListener {
 
   std::atomic<size_t> num_compaction_started_;
   std::atomic<size_t> num_compaction_ended_;
-  Status::Code code_;
-  Status::SubCode subcode_;
+  Status::Code code_ = Status::kOk;
+  Status::SubCode subcode_ = Status::kNone;
 };
 
 TEST_F(DBTest2, CancelManualCompactionWithListener) {
@@ -4172,6 +4179,266 @@ TEST_F(DBTest2, LiveFilesStorageInfoReadOnlyKeepsDeletionsEnabled) {
   std::vector<LiveFileStorageInfo> infos;
   ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
   ASSERT_TRUE(dbfull()->IsFileDeletionsEnabled());
+}
+
+namespace {
+std::set<std::string> TableAndBlobPaths(
+    const std::vector<LiveFileStorageInfo>& infos) {
+  std::set<std::string> paths;
+  for (const auto& info : infos) {
+    if (info.file_type == kTableFile || info.file_type == kBlobFile) {
+      paths.insert(info.directory + "/" + info.relative_filename);
+    }
+  }
+  return paths;
+}
+}  // namespace
+
+TEST_F(DBTest2, LiveFilesPinRequestKeepsFilesUntilCleanup) {
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  Reopen(options);
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  std::set<std::string> pinned_paths;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+    pinned_paths = std::set<std::string>(pin_request.pinned_files().begin(),
+                                         pin_request.pinned_files().end());
+  }
+  ASSERT_EQ(pinned_paths, TableAndBlobPaths(infos));
+  ASSERT_EQ(pinned_paths.size(), 2);
+  ASSERT_OK(db_->EnableFileDeletions());
+
+  ASSERT_OK(Put("key", "new_value"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  for (const auto& path : pinned_paths) {
+    ASSERT_OK(env_->FileExists(path)) << path;
+  }
+  ASSERT_TRUE(dbfull()->Close().IsAborted());
+
+  pin.Reset();
+  for (const auto& path : pinned_paths) {
+    ASSERT_TRUE(env_->FileExists(path).IsNotFound()) << path;
+  }
+  ASSERT_OK(dbfull()->Close());
+}
+
+TEST_F(DBTest2, LiveFilesPinRequestHoldsFilesCompactedDuringListing) {
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("key", "new_value"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_->DisableFileDeletions());
+  // Runs after the listing has read the current Versions and released the DB
+  // mutex, while it is still reading file sizes and WAL files.
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::GetLiveFilesStorageInfo:BeforeOptionsFileSize",
+      [&](void* /*arg*/) {
+        CompactRangeOptions cro;
+        cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+        ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  const std::set<std::string> listed = TableAndBlobPaths(infos);
+  ASSERT_EQ(listed.size(), 2);
+
+  ASSERT_OK(db_->EnableFileDeletions());
+  for (const auto& path : listed) {
+    ASSERT_OK(env_->FileExists(path)) << path;
+  }
+  pin.Reset();
+  for (const auto& path : listed) {
+    ASSERT_TRUE(env_->FileExists(path).IsNotFound()) << path;
+  }
+}
+
+TEST_F(DBTest2, LiveFilesPinRequestNotFulfilledOnFailedListing) {
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_->DisableFileDeletions());
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::GetLiveFilesStorageInfo:BeforeOptionsFileSize",
+      [&](void* /*arg*/) {
+        ASSERT_OK(env_->DeleteFile(OptionsFileName(
+            dbname_, dbfull()->GetVersionSet()->options_file_number())));
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_NOK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_FALSE(pin_request.pinned());
+  }
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(pin.HasCleanups());
+  ASSERT_OK(db_->EnableFileDeletions());
+  ASSERT_OK(dbfull()->Close());
+}
+
+TEST_F(DBTest2, LiveFilesPinRequestFromFlushListenerDoesNotDeadlock) {
+  class NestedPinListener : public EventListener {
+   public:
+    void OnManualFlushScheduled(
+        DB* db, const std::vector<ManualFlushInfo>& /*info*/) override {
+      if (std::exchange(nested_, true)) {
+        return;
+      }
+      LiveFilesStorageInfoOptions opts;
+      opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+      std::vector<LiveFileStorageInfo> infos;
+      Cleanable pin;
+      LiveFilesPinRequest pin_request(&pin);
+      nested_status_ = db->GetLiveFilesStorageInfo(opts, &infos);
+      nested_pinned_ = pin_request.pinned();
+    }
+    bool nested_ = false;
+    Status nested_status_;
+    bool nested_pinned_ = false;
+  };
+  auto listener = std::make_shared<NestedPinListener>();
+  Options options = CurrentOptions();
+  options.listeners.push_back(listener);
+  Reopen(options);
+  ASSERT_OK(Put("key", "value"));
+
+  ASSERT_OK(db_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = 0;
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+  ASSERT_TRUE(listener->nested_);
+  ASSERT_OK(listener->nested_status_);
+  ASSERT_TRUE(listener->nested_pinned_);
+  pin.Reset();
+  ASSERT_OK(db_->EnableFileDeletions());
+  ASSERT_OK(dbfull()->Close());
+}
+
+TEST_F(DBTest2, LiveFilesPinRequestDuringCloseFromWaitForCompact) {
+  // Close() aborts on this snapshot, after WaitForCompact() has stopped new
+  // background jobs and while the listing is about to flush.
+  const Snapshot* const snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(db_->DisableFileDeletions());
+
+  std::thread closer;
+  Status closer_status;
+  bool closer_started = false;
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushAllColumnFamilies:BeforeFlushMemTable", [&](void*) {
+        if (std::exchange(closer_started, true)) {
+          return;
+        }
+        closer = std::thread([&]() {
+          WaitForCompactOptions wco;
+          wco.close_db = true;
+          closer_status = db_->WaitForCompact(wco);
+        });
+        closer.join();
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = 0;
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(closer_started);
+  ASSERT_TRUE(closer_status.IsAborted()) << closer_status.ToString();
+
+  pin.Reset();
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(db_->EnableFileDeletions());
+  ASSERT_OK(dbfull()->Close());
+}
+
+TEST_F(DBTest2, LiveFilesPinRequestAfterCloseAbortedBySnapshots) {
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  auto snapshot =
+      dbfull()->CreateTimestampedSnapshot(kMaxSequenceNumber, /*ts=*/1);
+  ASSERT_OK(snapshot.first);
+  ASSERT_TRUE(dbfull()->Close().IsAborted());
+
+  ASSERT_OK(db_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+  pin.Reset();
+  ASSERT_OK(db_->EnableFileDeletions());
+  snapshot.second.reset();
+  ASSERT_OK(dbfull()->Close());
+}
+
+TEST_F(DBTest2, CloseWithPinnedFilesKeepsTimestampedSnapshots) {
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(
+      dbfull()->CreateTimestampedSnapshot(kMaxSequenceNumber, /*ts=*/1).first);
+
+  ASSERT_OK(db_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+  ASSERT_OK(db_->EnableFileDeletions());
+
+  ASSERT_TRUE(dbfull()->Close().IsAborted());
+  ASSERT_NE(dbfull()->GetTimestampedSnapshot(/*ts=*/1), nullptr);
+
+  pin.Reset();
+  ASSERT_OK(dbfull()->Close());
 }
 
 TEST_F(DBTest2, TestNumPread) {
@@ -6247,6 +6514,7 @@ TEST_F(DBTest2, MultiDBParallelOpenTest) {
   std::vector<std::thread> open_threads;
   std::vector<std::unique_ptr<DB>> dbs(kNumDbs);
   options.create_if_missing = true;
+  open_threads.reserve(kNumDbs);
   for (int i = 0; i < kNumDbs; ++i) {
     open_threads.emplace_back(
         [&](int dbnum) {
@@ -7471,11 +7739,11 @@ TEST_F(DBTest2, VariousFileTemperatures) {
       }
     }
 
-    Temperature optimize_manifest_temperature;
-    Temperature optimize_wal_temperature;
-    Temperature expected_manifest_temperature;
-    Temperature expected_other_metadata_temperature;
-    Temperature expected_wal_temperature;
+    Temperature optimize_manifest_temperature = Temperature::kUnknown;
+    Temperature optimize_wal_temperature = Temperature::kUnknown;
+    Temperature expected_manifest_temperature = Temperature::kUnknown;
+    Temperature expected_other_metadata_temperature = Temperature::kUnknown;
+    Temperature expected_wal_temperature = Temperature::kUnknown;
     std::array<RelaxedAtomic<int>, kNumberFileTypes> counts;
   };
 
@@ -9114,6 +9382,318 @@ TEST_F(DBTest2, GetFileChecksumsFromCurrentManifestCRC32) {
     ASSERT_EQ(live_files[i].file_checksum, stored_checksum);
     ASSERT_EQ(live_files[i].file_checksum_func_name, stored_func_name);
   }
+}
+
+// The DB ID is read from the MANIFEST file of an open DB, from the new MANIFEST
+// file that a reopen writes, and from a MANIFEST file of a closed DB.
+TEST_F(DBTest2, GetDbIdentityFromManifest) {
+  Options options = CurrentOptions();
+  DestroyAndReopen(options);
+  std::string db_id;
+  ASSERT_OK(db_->GetDbIdentity(db_id));
+  ASSERT_FALSE(db_id.empty());
+  // The function does not write, so it works on a read-only file system.
+  std::shared_ptr<FileSystem> read_only_fs =
+      std::make_shared<ReadOnlyFileSystem>(env_->GetFileSystem());
+  const auto expect_db_id = [&](uint64_t manifest_number) {
+    std::string read_db_id;
+    ASSERT_OK(experimental::GetDbIdentityFromManifest(
+        read_only_fs.get(), DescriptorFileName(dbname_, manifest_number),
+        &read_db_id));
+    ASSERT_EQ(db_id, read_db_id);
+  };
+
+  const uint64_t first_manifest = dbfull()->TEST_Current_Manifest_FileNo();
+  expect_db_id(first_manifest);
+
+  Reopen(options);
+  const uint64_t second_manifest = dbfull()->TEST_Current_Manifest_FileNo();
+  ASSERT_NE(first_manifest, second_manifest);
+  expect_db_id(second_manifest);
+
+  Close();
+  expect_db_id(second_manifest);
+}
+
+// A MANIFEST file with no DB ID gives NotFound, a record that fails its
+// checksum gives Corruption, and a missing file gives the file system error.
+TEST_F(DBTest2, GetDbIdentityFromManifestErrors) {
+  Options options = CurrentOptions();
+  options.write_dbid_to_manifest = false;
+  DestroyAndReopen(options);
+  const std::string manifest_path =
+      DescriptorFileName(dbname_, dbfull()->TEST_Current_Manifest_FileNo());
+  Close();
+  FileSystem* fs = env_->GetFileSystem().get();
+  std::string db_id;
+
+  Status s = experimental::GetDbIdentityFromManifest(fs, manifest_path, &db_id);
+  ASSERT_EQ(Status::Code::kNotFound, s.code());
+  ASSERT_TRUE(db_id.empty());
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(fs, manifest_path, &contents));
+  ASSERT_GT(contents.size(), size_t{log::kHeaderSize});
+  contents[log::kHeaderSize] ^= 1;
+  const std::string damaged_path = manifest_path + ".damaged";
+  ASSERT_OK(WriteStringToFile(fs, contents, damaged_path));
+  s = experimental::GetDbIdentityFromManifest(fs, damaged_path, &db_id);
+  ASSERT_EQ(Status::Code::kCorruption, s.code());
+
+  s = experimental::GetDbIdentityFromManifest(
+      fs, DescriptorFileName(dbname_, 999999), &db_id);
+  ASSERT_EQ(Status::Code::kIOError, s.code());
+  ASSERT_EQ(Status::SubCode::kPathNotFound, s.subcode());
+}
+
+namespace {
+// Returns the contents of a log file in the MANIFEST file format with the given
+// records.
+std::string LogFileWithRecords(const std::vector<std::string>& records) {
+  test::StringSink* sink = new test::StringSink();
+  std::unique_ptr<FSWritableFile> sink_holder(sink);
+  log::Writer writer(std::make_unique<WritableFileWriter>(
+                         std::move(sink_holder), "manifest", FileOptions()),
+                     0 /* log_number */, false /* recycle_log_files */);
+  for (const std::string& record : records) {
+    EXPECT_OK(writer.AddRecord(WriteOptions(), record));
+  }
+  EXPECT_OK(writer.WriteBuffer(WriteOptions()));
+  return sink->contents_;
+}
+
+std::string EncodeVersionEdit(const VersionEdit& edit) {
+  std::string record;
+  EXPECT_TRUE(edit.EncodeTo(&record));
+  return record;
+}
+}  // namespace
+
+// The DB ID can be in a later record than the first. When a record in an
+// earlier log block fails its checksum, the function returns Corruption, not
+// the DB ID of the later record: it does not skip damaged data.
+TEST_F(DBTest2, GetDbIdentityFromManifestInLaterRecord) {
+  const std::string kDbId = "db-id-in-a-later-record";
+  // log::Reader drops the rest of a log block after a checksum failure and
+  // continues with the next block. The record with the DB ID must start in a
+  // block after the damaged one, so that the reader would return it if the
+  // function ignored the error. The first record has a column family name of
+  // 2 * log::kBlockSize bytes, so it fills blocks 0 and 1 and ends in block 2,
+  // where the record with the DB ID follows. The test changes the first payload
+  // byte of block 0.
+  VersionEdit first;
+  first.AddColumnFamily(std::string(2 * log::kBlockSize, 'c'));
+  VersionEdit second;
+  second.SetDBId(kDbId);
+  std::string contents =
+      LogFileWithRecords({EncodeVersionEdit(first), EncodeVersionEdit(second)});
+  FileSystem* fs = env_->GetFileSystem().get();
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  const std::string path = dbname_ + "/manifest_with_later_db_id";
+  std::string db_id;
+
+  ASSERT_OK(WriteStringToFile(fs, contents, path));
+  ASSERT_OK(experimental::GetDbIdentityFromManifest(fs, path, &db_id));
+  ASSERT_EQ(kDbId, db_id);
+
+  // One changed byte in the payload of the first record.
+  contents[log::kHeaderSize] ^= 1;
+  ASSERT_OK(WriteStringToFile(fs, contents, path));
+  db_id.clear();
+  Status s = experimental::GetDbIdentityFromManifest(fs, path, &db_id);
+  ASSERT_EQ(Status::Code::kCorruption, s.code());
+  ASSERT_TRUE(db_id.empty());
+}
+
+// An empty file, and a file truncated inside the header or the body of the
+// record with the DB ID, give NotFound: a truncated record at the end of the
+// file counts as the end of the file. A record that passes its checksum but
+// cannot be decoded gives Corruption.
+TEST_F(DBTest2, GetDbIdentityFromManifestTruncatedOrUndecodable) {
+  const std::string kDbId = "db-id";
+  VersionEdit edit;
+  edit.SetDBId(kDbId);
+  const std::string contents = LogFileWithRecords({EncodeVersionEdit(edit)});
+  ASSERT_GT(contents.size(), size_t{log::kHeaderSize});
+  FileSystem* fs = env_->GetFileSystem().get();
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  const std::string path = dbname_ + "/manifest_copy";
+  std::string db_id;
+
+  ASSERT_OK(WriteStringToFile(fs, contents, path));
+  ASSERT_OK(experimental::GetDbIdentityFromManifest(fs, path, &db_id));
+  ASSERT_EQ(kDbId, db_id);
+
+  for (size_t size :
+       {size_t{0}, size_t{log::kHeaderSize - 1}, contents.size() - 1}) {
+    SCOPED_TRACE("size=" + std::to_string(size));
+    ASSERT_OK(WriteStringToFile(fs, contents.substr(0, size), path));
+    db_id.clear();
+    Status s = experimental::GetDbIdentityFromManifest(fs, path, &db_id);
+    ASSERT_EQ(Status::Code::kNotFound, s.code());
+    ASSERT_TRUE(db_id.empty());
+  }
+
+  // Tag 0 is not a VersionEdit tag.
+  ASSERT_OK(
+      WriteStringToFile(fs, LogFileWithRecords({std::string(1, '\0')}), path));
+  Status s = experimental::GetDbIdentityFromManifest(fs, path, &db_id);
+  ASSERT_EQ(Status::Code::kCorruption, s.code());
+}
+
+// The column families read from the MANIFEST file of an open DB, from the new
+// MANIFEST file that a reopen writes, and from that file after the DB closes,
+// match the handles of the DB. A dropped column family leaves a gap in the IDs
+// and is not in the map.
+TEST_F(DBTest2, GetColumnFamiliesFromManifest) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  ASSERT_EQ(handles_.size(), 4);
+  ASSERT_EQ(handles_[2]->GetName(), "two");
+  ASSERT_OK(db_->DropColumnFamily(handles_[2]));
+  std::map<uint32_t, std::string> expected;
+  for (ColumnFamilyHandle* handle : handles_) {
+    if (handle->GetName() != "two") {
+      expected[handle->GetID()] = handle->GetName();
+    }
+  }
+  ASSERT_EQ(expected.size(), 3);
+  ASSERT_EQ(expected.count(0), 1);
+
+  // The function does not write, so it works on a read-only file system.
+  std::shared_ptr<FileSystem> read_only_fs =
+      std::make_shared<ReadOnlyFileSystem>(env_->GetFileSystem());
+  const auto expect_column_families = [&](uint64_t manifest_number) {
+    std::map<uint32_t, std::string> column_families;
+    ASSERT_OK(experimental::GetColumnFamiliesFromManifest(
+        read_only_fs.get(), DescriptorFileName(dbname_, manifest_number),
+        &column_families));
+    ASSERT_EQ(expected, column_families);
+  };
+
+  const uint64_t first_manifest = dbfull()->TEST_Current_Manifest_FileNo();
+  expect_column_families(first_manifest);
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "three"}, options);
+  const uint64_t second_manifest = dbfull()->TEST_Current_Manifest_FileNo();
+  ASSERT_NE(first_manifest, second_manifest);
+  for (ColumnFamilyHandle* handle : handles_) {
+    ASSERT_EQ(expected[handle->GetID()], handle->GetName());
+  }
+  expect_column_families(second_manifest);
+
+  Close();
+  expect_column_families(second_manifest);
+}
+
+namespace {
+VersionEdit AddColumnFamilyEdit(uint32_t id, const std::string& name) {
+  VersionEdit edit;
+  edit.AddColumnFamily(name);
+  edit.SetColumnFamily(id);
+  return edit;
+}
+
+// An AddColumnFamilyEdit() in an atomic group that has remaining_entries more
+// records after it.
+VersionEdit AtomicAddColumnFamilyEdit(uint32_t id, const std::string& name,
+                                      uint32_t remaining_entries) {
+  VersionEdit edit = AddColumnFamilyEdit(id, name);
+  edit.MarkAtomicGroup(remaining_entries);
+  return edit;
+}
+}  // namespace
+
+// A record that is truncated at the end of the file counts as the end of the
+// file, and an atomic group that the file does not complete is not applied, so
+// only the column families of the records before them are in the map.
+TEST_F(DBTest2, GetColumnFamiliesFromManifestTruncatedTail) {
+  FileSystem* fs = env_->GetFileSystem().get();
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  const std::string path = dbname_ + "/manifest_with_column_families";
+  const std::string contents =
+      LogFileWithRecords({EncodeVersionEdit(AddColumnFamilyEdit(1, "one")),
+                          EncodeVersionEdit(AddColumnFamilyEdit(2, "two"))});
+  std::map<uint32_t, std::string> column_families;
+
+  ASSERT_OK(WriteStringToFile(fs, contents, path));
+  ASSERT_OK(
+      experimental::GetColumnFamiliesFromManifest(fs, path, &column_families));
+  const std::map<uint32_t, std::string> both{
+      {0, kDefaultColumnFamilyName}, {1, "one"}, {2, "two"}};
+  ASSERT_EQ(both, column_families);
+
+  ASSERT_OK(
+      WriteStringToFile(fs, contents.substr(0, contents.size() - 1), path));
+  ASSERT_OK(
+      experimental::GetColumnFamiliesFromManifest(fs, path, &column_families));
+  const std::map<uint32_t, std::string> first{{0, kDefaultColumnFamilyName},
+                                              {1, "one"}};
+  ASSERT_EQ(first, column_families);
+
+  ASSERT_OK(WriteStringToFile(
+      fs,
+      LogFileWithRecords(
+          {EncodeVersionEdit(AddColumnFamilyEdit(1, "one")),
+           EncodeVersionEdit(AtomicAddColumnFamilyEdit(2, "two", 1))}),
+      path));
+  ASSERT_OK(
+      experimental::GetColumnFamiliesFromManifest(fs, path, &column_families));
+  ASSERT_EQ(first, column_families);
+}
+
+// A missing file gives the file system error. A file with no applied record, a
+// record that fails its checksum or cannot be decoded, an atomic group that is
+// not consistent, a record that adds an ID that the file already has, and a
+// record that drops an ID that the file does not have give Corruption. A null
+// argument gives InvalidArgument.
+TEST_F(DBTest2, GetColumnFamiliesFromManifestErrors) {
+  FileSystem* fs = env_->GetFileSystem().get();
+  std::map<uint32_t, std::string> column_families;
+  Status s = experimental::GetColumnFamiliesFromManifest(
+      fs, DescriptorFileName(dbname_, 999999), &column_families);
+  ASSERT_EQ(Status::Code::kIOError, s.code());
+  ASSERT_EQ(Status::SubCode::kPathNotFound, s.subcode());
+
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  const std::string path = dbname_ + "/manifest_with_column_families";
+  const std::string one =
+      LogFileWithRecords({EncodeVersionEdit(AddColumnFamilyEdit(1, "one"))});
+  VersionEdit drop;
+  drop.SetColumnFamily(5);
+  drop.DropColumnFamily();
+  std::string damaged = one;
+  damaged[log::kHeaderSize] ^= 1;
+  const std::vector<std::pair<std::string, std::string>> corrupt_files{
+      {"empty", ""},
+      {"truncated first record", one.substr(0, one.size() - 1)},
+      {"only record in an incomplete atomic group",
+       LogFileWithRecords(
+           {EncodeVersionEdit(AtomicAddColumnFamilyEdit(1, "one", 1))})},
+      {"checksum failure", damaged},
+      // Tag 0 is not a VersionEdit tag.
+      {"undecodable record", LogFileWithRecords({std::string(1, '\0')})},
+      {"atomic group with a normal record in it",
+       LogFileWithRecords(
+           {EncodeVersionEdit(AtomicAddColumnFamilyEdit(1, "one", 1)),
+            EncodeVersionEdit(AddColumnFamilyEdit(2, "two"))})},
+      {"ID added twice",
+       LogFileWithRecords({EncodeVersionEdit(AddColumnFamilyEdit(1, "one")),
+                           EncodeVersionEdit(AddColumnFamilyEdit(1, "two"))})},
+      {"drop of a missing ID", LogFileWithRecords({EncodeVersionEdit(drop)})}};
+  for (const auto& [description, contents] : corrupt_files) {
+    SCOPED_TRACE(description);
+    ASSERT_OK(WriteStringToFile(fs, contents, path));
+    s = experimental::GetColumnFamiliesFromManifest(fs, path, &column_families);
+    ASSERT_EQ(Status::Code::kCorruption, s.code());
+  }
+
+  ASSERT_OK(WriteStringToFile(fs, one, path));
+  s = experimental::GetColumnFamiliesFromManifest(nullptr, path,
+                                                  &column_families);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code());
+  s = experimental::GetColumnFamiliesFromManifest(fs, path, nullptr);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code());
 }
 
 // Parameterized by (allow_concurrent_memtable_write,

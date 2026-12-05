@@ -540,17 +540,26 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
   TEST_SYNC_POINT("BlockBasedTable::Get:AfterFilterMatch");
   if (may_match) {
     IndexBlockIter iiter_on_stack;
+    std::optional<FastPartitionIndexGetIter> fast_part_iiter_on_stack;
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter =
-        NewIndexIterator(read_options, need_upper_bound_check, &iiter_on_stack,
-                         get_context, &lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
+    if (rep_->partition_index_reader != nullptr) {
+      iiter = rep_->partition_index_reader->TryNewFastGetIterator(
+          read_options, &iiter_on_stack, &fast_part_iiter_on_stack, get_context,
+          &lookup_context);
+    }
+    if (iiter == nullptr) {
+      iiter = NewIndexIterator(read_options, need_upper_bound_check,
+                               &iiter_on_stack, get_context, &lookup_context);
+    }
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
+    if (iiter != &iiter_on_stack && (!fast_part_iiter_on_stack.has_value() ||
+                                     iiter != &(*fast_part_iiter_on_stack))) {
       iiter_unique_ptr.reset(iiter);
     }
 
@@ -1030,17 +1039,27 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
 
   if (!sst_file_range.empty()) {
     IndexBlockIter iiter_on_stack;
+    std::optional<FastPartitionIndexGetIter> fast_part_iiter_on_stack;
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter = NewIndexIterator(
-        read_options, need_upper_bound_check, &iiter_on_stack,
-        sst_file_range.begin()->get_context, &metadata_lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
+    if (rep_->partition_index_reader != nullptr) {
+      iiter = rep_->partition_index_reader->TryNewFastGetIterator(
+          read_options, &iiter_on_stack, &fast_part_iiter_on_stack,
+          sst_file_range.begin()->get_context, &metadata_lookup_context);
+    }
+    if (iiter == nullptr) {
+      iiter = NewIndexIterator(
+          read_options, need_upper_bound_check, &iiter_on_stack,
+          sst_file_range.begin()->get_context, &metadata_lookup_context);
+    }
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
+    if (iiter != &iiter_on_stack && (!fast_part_iiter_on_stack.has_value() ||
+                                     iiter != &(*fast_part_iiter_on_stack))) {
       iiter_unique_ptr.reset(iiter);
     }
 

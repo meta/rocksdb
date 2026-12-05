@@ -374,13 +374,15 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
   // When the DB is stopped, it's possible that there are some .trash files that
   // were not deleted yet, when we open the DB we will find these .trash files
   // and schedule them to be deleted (or delete immediately if SstFileManager
-  // was not used)
-  auto sfm =
-      static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
-  for (size_t i = 0; i < result.cf_paths.size(); i++) {
-    DeleteScheduler::CleanupDirectory(db_options.env, sfm,
-                                      result.cf_paths[i].path)
-        .PermitUncheckedError();
+  // was not used). A read-only or secondary instance does not own them.
+  if (!read_only) {
+    auto sfm =
+        static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
+    for (size_t i = 0; i < result.cf_paths.size(); i++) {
+      DeleteScheduler::CleanupDirectory(db_options.env, sfm,
+                                        result.cf_paths[i].path)
+          .PermitUncheckedError();
+    }
   }
 
   if (result.cf_paths.empty()) {
@@ -1333,8 +1335,11 @@ Status ColumnFamilyData::RangesOverlapWithMemtables(
 
   auto read_seq = super_version->current->version_set()->LastSequence();
   ReadRangeDelAggregator range_del_agg(&internal_comparator_, read_seq);
+  // Set refresh_if_lagging to true because overlap checks need every range
+  // tombstone, including conversions missing from the cache.
   auto* active_range_del_iter = super_version->mem->NewRangeTombstoneIterator(
-      read_opts, read_seq, false /* immutable_memtable */);
+      read_opts, read_seq, false /* immutable_memtable */,
+      true /* refresh_if_lagging */);
   range_del_agg.AddTombstones(
       std::unique_ptr<FragmentedRangeTombstoneIterator>(active_range_del_iter));
   Status status;
@@ -1465,6 +1470,10 @@ void ColumnFamilyData::InstallSuperVersion(
 
   SuperVersion* new_superversion = sv_context->new_superversion.release();
   new_superversion->mutable_cf_options = GetLatestMutableCFOptions();
+  // A replacement memtable can be constructed with an older options copy.
+  mem_->SetRangeTombstoneConversionCacheInvalidationThreshold(
+      new_superversion->mutable_cf_options
+          .range_tombstone_conversion_cache_invalidation_threshold);
   new_superversion->Init(this, mem_, imm_.current(), current_,
                          new_seqno_to_time_mapping.has_value()
                              ? std::move(new_seqno_to_time_mapping.value())
@@ -1557,24 +1566,6 @@ Status ColumnFamilyData::ValidateOptions(
     return Status::InvalidArgument(
         "A table factory that cannot build tables requires "
         "disallow_memtable_writes");
-  }
-
-  if (cf_options.ttl > 0 && cf_options.ttl != kDefaultTtl) {
-    if (!cf_options.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName())) {
-      return Status::NotSupported(
-          "TTL is only supported in Block-Based Table format. ");
-    }
-  }
-
-  if (cf_options.periodic_compaction_seconds > 0 &&
-      cf_options.periodic_compaction_seconds != kDefaultPeriodicCompSecs) {
-    if (!cf_options.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName())) {
-      return Status::NotSupported(
-          "Periodic Compaction is only supported in "
-          "Block-Based Table format. ");
-    }
   }
 
   const auto* ucmp = cf_options.comparator;
@@ -1755,6 +1746,22 @@ Status ColumnFamilyData::SetOptions(
     // FIXME: we should call SanitizeOptions() too or consolidate it with
     // ValidateOptions().
     s = ValidateOptions(db_opts, cf_opts);
+  }
+  // A switch to another table format can break a running column family:
+  // existing files are opened with the new factory, and settings derived from
+  // the old one are not updated. For compatibility, only reject a switch to a
+  // non-block-based factory with a different Name() while ttl or
+  // periodic_compaction_seconds is nonzero. Some applications switch with
+  // both options at 0.
+  if (s.ok() && cf_opts.table_factory != mutable_cf_options_.table_factory &&
+      (cf_opts.ttl > 0 || cf_opts.periodic_compaction_seconds > 0) &&
+      !cf_opts.table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName()) &&
+      strcmp(cf_opts.table_factory->Name(),
+             mutable_cf_options_.table_factory->Name()) != 0) {
+    s = Status::NotSupported(
+        "Cannot switch to a non-block-based table factory while ttl or "
+        "periodic compaction is enabled");
   }
   if (s.ok()) {
     mutable_cf_options_ = MutableCFOptions(cf_opts);

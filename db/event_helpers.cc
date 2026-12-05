@@ -73,9 +73,9 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
     const std::vector<std::shared_ptr<EventListener>>& listeners,
     const std::string& db_name, const std::string& cf_name,
     const std::string& file_path, int job_id, const FileDescriptor& fd,
-    uint64_t oldest_blob_file_number, const TableProperties& table_properties,
-    TableFileCreationReason reason, const Status& s,
-    const std::string& file_checksum,
+    uint64_t oldest_blob_file_number, Temperature temperature,
+    const TableProperties& table_properties, TableFileCreationReason reason,
+    const Status& s, const std::string& file_checksum,
     const std::string& file_checksum_func_name) {
   if (!event_logger && listeners.empty()) {
     s.PermitUncheckedError();
@@ -186,6 +186,7 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
   info.cf_name = cf_name;
   info.file_path = file_path;
   info.file_size = fd.file_size;
+  info.temperature = temperature;
   info.job_id = job_id;
   info.table_properties = table_properties;
   info.reason = reason;

@@ -200,8 +200,8 @@ Status BuildTable(
         EventHelpers::LogAndNotifyTableFileCreationFinished(
             event_logger, ioptions.listeners, dbname,
             tboptions.column_family_name, fname, job_id, meta->fd,
-            kInvalidBlobFileNumber, tp, tboptions.reason, s, file_checksum,
-            file_checksum_func_name);
+            kInvalidBlobFileNumber, meta->temperature, tp, tboptions.reason, s,
+            file_checksum, file_checksum_func_name);
         return s;
       }
 
@@ -368,7 +368,8 @@ Status BuildTable(
             meta->compensated_range_deletion_size += versions->ApproximateSize(
                 approx_opts, tboptions.read_options, version, kv.first.Encode(),
                 tombstone_end.Encode(), 0 /* start_level */, -1 /* end_level */,
-                TableReaderCaller::kFlush);
+                TableReaderCaller::kFlush, /*blob_accounting=*/nullptr,
+                /*out_status=*/nullptr);
           }
           last_tombstone_start_user_key = range_del_it->start_key();
         }
@@ -608,8 +609,8 @@ Status BuildTable(
   // Output to event logger and fire events.
   EventHelpers::LogAndNotifyTableFileCreationFinished(
       event_logger, ioptions.listeners, dbname, tboptions.column_family_name,
-      fname, job_id, meta->fd, meta->oldest_blob_file_number, tp,
-      tboptions.reason, status_for_listener, file_checksum,
+      fname, job_id, meta->fd, meta->oldest_blob_file_number, meta->temperature,
+      tp, tboptions.reason, status_for_listener, file_checksum,
       file_checksum_func_name);
 
   return s;

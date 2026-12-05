@@ -136,6 +136,20 @@ bool FullFilterBlockReader::PrefixMayMatch(
   return MayMatch(prefix, get_context, lookup_context, read_options);
 }
 
+bool FullFilterBlockReader::MayMatch(FilterBitsReader* filter_bits_reader,
+                                     const Slice& entry) {
+  if (filter_bits_reader) {
+    if (filter_bits_reader->MayMatch(entry)) {
+      PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
+      return true;
+    } else {
+      PERF_COUNTER_ADD(bloom_sst_miss_count, 1);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool FullFilterBlockReader::MayMatch(const Slice& entry,
                                      GetContext* get_context,
                                      BlockCacheLookupContext* lookup_context,
@@ -151,19 +165,7 @@ bool FullFilterBlockReader::MayMatch(const Slice& entry,
 
   assert(filter_block.GetValue());
 
-  FilterBitsReader* const filter_bits_reader =
-      filter_block.GetValue()->filter_bits_reader();
-
-  if (filter_bits_reader) {
-    if (filter_bits_reader->MayMatch(entry)) {
-      PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
-      return true;
-    } else {
-      PERF_COUNTER_ADD(bloom_sst_miss_count, 1);
-      return false;
-    }
-  }
-  return true;
+  return MayMatch(filter_block.GetValue()->filter_bits_reader(), entry);
 }
 
 void FullFilterBlockReader::KeysMayMatch(

@@ -274,7 +274,7 @@ class BlockFetcherTest : public testing::Test {
 
  private:
   std::string test_dir_;
-  Env* env_;
+  Env* env_ = nullptr;
   std::shared_ptr<FileSystem> fs_;
   BlockBasedTableFactory table_factory_;
   Options options_;
@@ -317,7 +317,9 @@ class BlockFetcherTest : public testing::Test {
     ASSERT_OK(BlockBasedTable::Open(ro, ioptions, EnvOptions(), *table_options,
                                     comparator, std::move(file), file_size,
                                     0 /* block_protection_bytes_per_key */,
-                                    &table_reader, 0 /* tail_size */));
+                                    &table_reader, 0 /* tail_size */,
+                                    /*table_reader_cache_res_mgr=*/nullptr,
+                                    /*readahead_cache_res_mgr=*/nullptr));
 
     table->reset(static_cast<BlockBasedTable*>(table_reader.release()));
   }
@@ -432,7 +434,7 @@ TEST_F(BlockFetcherTest, FetchIndexBlock) {
     CreateTable(table_name, compression);
 
     CountedMemoryAllocator allocator;
-    MemcpyStats memcpy_stats;
+    MemcpyStats memcpy_stats{};
     BlockContents indexes[NumModes];
     std::string index_datas[NumModes];
     for (int i = 0; i < NumModes; ++i) {

@@ -1,0 +1,1 @@
+`periodic_compaction_seconds` and `ttl` can now be set explicitly with table formats other than block-based table, where opening the DB, creating a column family or calling `SetOptions()` used to return `NotSupported`. Their 30-day defaults still apply only to block-based tables.

@@ -46,6 +46,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -103,7 +104,8 @@ struct LiveTuneObjective {
 // A limit a change must not break, checked on every validation window:
 // absolute (max, min) and relative to the baseline in percent
 // (max_increase_pct, max_decrease_pct). A metric whose baseline is zero breaks
-// max_increase_pct on any increase.
+// max_increase_pct on any increase. A watch window that doesn't measure the
+// metric breaks the constraint.
 struct LiveTuneConstraint {
   std::string metric;
   std::optional<double> max;
@@ -217,6 +219,12 @@ struct LiveTuneRecommendation {
   // GetRecommendation() fails.
   std::string prompt;
   std::string response;
+  // The model the advisor asked and what the call cost (e.g. input_tokens,
+  // output_tokens, seconds), as far as the advisor reports them. A value the
+  // advisor does not know is left out, never set to 0. Kept in the status and
+  // the events even when GetRecommendation() fails.
+  std::string model;
+  std::map<std::string, double> usage;
 };
 
 // An applied recommendation being watched, with its windows so far.

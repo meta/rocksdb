@@ -11,9 +11,8 @@
 
 #pragma once
 
-#include <time.h>
-
 #include <atomic>
+#include <ctime>
 #include <memory>
 
 #include "file/writable_file_writer.h"
@@ -140,7 +139,7 @@ class EnvLogger : public Logger {
       port::TimeVal now_tv;
       port::GetTimeOfDay(&now_tv, nullptr);
       const time_t seconds = now_tv.tv_sec;
-      struct tm t;
+      struct tm t{};
       port::LocalTimeR(&seconds, &t);
       p += snprintf(p, limit - p, "%04d/%02d/%02d-%02d:%02d:%02d.%06d %llu ",
                     t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour,

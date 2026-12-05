@@ -36,6 +36,7 @@
 #include "db_stress_tool/db_stress_table_properties_collector.h"
 #include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "file/file_util.h"
+#include "file/filename.h"
 #include "options/options_parser.h"
 #include "port/port.h"
 #include "rocksdb/cache.h"
@@ -1432,8 +1433,9 @@ void StressTest::InitializeListenersForOpen(
     SharedState* shared,
     const std::vector<ColumnFamilyDescriptor>& cf_descriptors) {
   options_.listeners.clear();
-  options_.listeners.emplace_back(new DbStressListener(
-      GetDbPath(), options_.db_paths, cf_descriptors, shared));
+  db_stress_listener_ = std::make_shared<DbStressListener>(
+      GetDbPath(), options_.db_paths, cf_descriptors, shared);
+  options_.listeners.emplace_back(db_stress_listener_);
   RegisterAdditionalListeners();
 
   if (!FLAGS_listener_uri.empty()) {
@@ -1611,7 +1613,10 @@ bool StressTest::BuildOptionsTable() {
     return true;
   }
 
-  bool keepRibbonFilterPolicyOnly = FLAGS_bloom_before_level != INT_MAX;
+  const bool is_block_based_table = options_.table_factory->IsInstanceOf(
+      TableFactory::kBlockBasedTableName());
+  const bool keepRibbonFilterPolicyOnly =
+      is_block_based_table && FLAGS_bloom_before_level != INT_MAX;
 
   std::unordered_map<std::string, std::vector<std::string>> options_tbl = {
       {"write_buffer_size",
@@ -1677,18 +1682,21 @@ bool StressTest::BuildOptionsTable() {
            "1",
            "2",
        }},
-      {"block_based_table_factory",
-       {
-           keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:2.35}"
-                                      : "{filter_policy=bloomfilter:2.34}",
-           "{filter_policy=ribbonfilter:5.67:-1}",
-           keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:8.9:3}"
-                                      : "{filter_policy=nullptr}",
-           "{block_size=" + std::to_string(FLAGS_block_size) + "}",
-           "{block_size=" +
-               std::to_string(FLAGS_block_size + (FLAGS_seed & 0xFFFU)) + "}",
-       }},
   };
+  if (is_block_based_table) {
+    options_tbl.emplace(
+        "block_based_table_factory",
+        std::vector<std::string>{
+            keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:2.35}"
+                                       : "{filter_policy=bloomfilter:2.34}",
+            "{filter_policy=ribbonfilter:5.67:-1}",
+            keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:8.9:3}"
+                                       : "{filter_policy=nullptr}",
+            "{block_size=" + std::to_string(FLAGS_block_size) + "}",
+            "{block_size=" +
+                std::to_string(FLAGS_block_size + (FLAGS_seed & 0xFFFU)) + "}",
+        });
+  }
   if (FLAGS_use_multiscan == 0) {
     // TODO: this can fail MultiScan when consecutive data blocks share the
     // same user at boundary. MultiScan uses user key to locate the block to
@@ -1821,10 +1829,10 @@ void StressTest::FinishInitDb(SharedState* shared) {
     }
   }
   if (FLAGS_use_txn && !FLAGS_use_optimistic_txn) {
-    // It's OK here without sync because unsynced data cannot be lost at this
-    // point
-    // - even with sync_fault_injection=1 as the
-    // file is still directly writable until after FinishInitDb()
+    // The commits and rollbacks below cannot be lost as unsynced data. Every
+    // write policy creates the recovered transactions with WriteOptions::sync
+    // set, so these writes are synced even when MaybeEnableOpenFaultInjection()
+    // has turned off direct writes to the file system.
     ProcessRecoveredPreparedTxns(shared);
   }
 
@@ -2406,6 +2414,29 @@ Status StressTest::CommitTxn(Transaction& txn, ThreadState* thread) {
                 txn.GetName().c_str(), s.ToString().c_str(),
                 rollback_s.ToString().c_str(), rollback_recovery_retries,
                 resume_busy_count, last_resume_status.c_str());
+        // The transaction stays prepared in the DB, and the caller resets the
+        // expected values of its keys to their old values. The test cannot
+        // keep those expected values correct:
+        // - When the transaction object is destroyed, its locks are released,
+        //   so other threads can write and commit the same keys.
+        // - When db_stress starts again, ProcessRecoveredPreparedTxns()
+        //   commits or rolls back the recovered transaction at random. A
+        //   commit makes the writes of the failed transaction visible, for
+        //   example a Delete of a key that the expected state marks as a
+        //   pending Put. In WriteCommitted these writes also win over later
+        //   writes to the same key.
+        // - A DB reopen in the same process does not resolve the transaction
+        //   either. It stays prepared until db_stress starts again, and then
+        //   the case above applies.
+        // Stop now, so that this message is the first and only error, instead
+        // of a later verification failure that looks like data loss.
+        if (thread != nullptr) {
+          thread->shared->SafeTerminate();
+        }
+        // Without a thread state (DB preload), no worker thread of this DB has
+        // started yet, so no other thread can print an error for this DB at
+        // the same time.
+        std::terminate();
       }
     }
     if (thread && FLAGS_create_timestamped_snapshot_one_in > 0 &&
@@ -2870,7 +2901,7 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_get_properties_of_all_tables_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kTableProperties);
-        Status status = TestGetPropertiesOfAllTables();
+        Status status = TestGetPropertiesOfAllTables(thread);
         ProcessStatus(shared, "TestGetPropertiesOfAllTables", status);
       }
 
@@ -4535,6 +4566,7 @@ Status StressTest::TestBackupRestore(
     // `ListColumnFamilies` to get names because it won't necessarily give
     // the same order as `column_family_names_`.
     assert(FLAGS_clear_column_family_one_in == 0);
+    cf_descriptors.reserve(column_family_names_.size());
     for (const auto& name : column_family_names_) {
       cf_descriptors.emplace_back(name, ColumnFamilyOptions(db_opt));
     }
@@ -4762,6 +4794,9 @@ Status StressTest::TestApproximateSize(
     sao.include_memtables = thread->rand.OneIn(2);
     sao.include_blob_files = thread->rand.OneIn(2);
     sao.allow_expensive_query = thread->rand.OneIn(2);
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            thread->rand.Uniform(3));
     if (sao.include_memtables || sao.include_blob_files) {
       sao.include_files = thread->rand.OneIn(2);
     }
@@ -5097,9 +5132,37 @@ void StressTest::TestGetProperty(ThreadState* thread) const {
   }
 }
 
-Status StressTest::TestGetPropertiesOfAllTables() const {
+Status StressTest::TestGetPropertiesOfAllTables(ThreadState* thread) const {
   TablePropertiesCollection props;
-  return db_->GetPropertiesOfAllTables(&props);
+  Status s = db_->GetPropertiesOfAllTables(&props);
+  if (!s.ok()) {
+    return s;
+  }
+  // GetPropertiesOfTables() must agree on a random subset of the files. It
+  // gives nullptr for a file that a compaction removed in between.
+  std::vector<uint64_t> file_numbers;
+  std::vector<const TableProperties*> expected;
+  for (const auto& [path, tp] : props) {
+    if (thread->rand.OneIn(2)) {
+      file_numbers.push_back(TableFileNameToNumber(path));
+      expected.push_back(tp.get());
+    }
+  }
+  std::vector<std::shared_ptr<const TableProperties>> subset;
+  s = db_->GetPropertiesOfTables(ReadOptions(), file_numbers, &subset);
+  if (!s.ok()) {
+    return s;
+  }
+  for (size_t i = 0; i < file_numbers.size(); ++i) {
+    if (subset[i] != nullptr &&
+        subset[i]->ToString() != expected[i]->ToString()) {
+      VerificationAbort(thread->shared,
+                        "GetPropertiesOfTables() and "
+                        "GetPropertiesOfAllTables() disagree on file " +
+                            std::to_string(file_numbers[i]));
+    }
+  }
+  return s;
 }
 
 void StressTest::TestCompactFiles(ThreadState* thread,
@@ -5488,7 +5551,17 @@ void StressTest::TestCompactRange(ThreadState* thread, int64_t rand_key,
 
   const Snapshot* pre_snapshot = nullptr;
   uint32_t pre_hash = 0;
-  if (thread->rand.OneIn(2)) {
+  // With ingest_external_file_atomic_replace_one_in, a concurrent atomic range
+  // replacement ingestion runs with snapshot_consistency=false. Like
+  // DeleteFilesInRange, it can drop files that an existing snapshot still
+  // reads. So the data that pre_snapshot sees in this key range can change
+  // while CompactRange runs, and the hash check would fail even when
+  // CompactRange is correct. Skip the check in this mode, for the same reason
+  // that db_stress rejects acquire_snapshot_one_in with it. The random number
+  // is drawn in both modes, so the random sequence of the test does not change.
+  const bool check_hash = thread->rand.OneIn(2) &&
+                          FLAGS_ingest_external_file_atomic_replace_one_in == 0;
+  if (check_hash) {
     // Temporarily disable error injection to for validation
     if (db_fault_injection_fs_) {
       db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
@@ -5649,6 +5722,13 @@ void StressTest::PrintEnv() const {
         fprintf(stdout, "Commit cache bits         : %d\n",
                 static_cast<int>(FLAGS_wp_commit_cache_bits));
       }
+      if (static_cast<uint64_t>(TxnDBWritePolicy::WRITE_UNPREPARED) ==
+          FLAGS_txn_write_policy) {
+        fprintf(stdout, "Write batch flush thresh. : %" PRId64 "\n",
+                FLAGS_txn_write_batch_flush_threshold);
+      }
+      fprintf(stdout, "Rollback merge operands   : %s\n",
+              FLAGS_txn_rollback_merge_operands ? "true" : "false");
       fprintf(stdout, "last cwb for recovery    : %s\n",
               FLAGS_use_only_the_last_commit_time_batch_for_recovery ? "true"
                                                                      : "false");
@@ -5719,6 +5799,10 @@ void StressTest::PrintEnv() const {
           FLAGS_use_multiget ? "true" : "false");
   fprintf(stdout, "Use full external table   : %s\n",
           FLAGS_use_full_external_table ? "true" : "false");
+  fprintf(stdout, "Table factory URI         : %s\n",
+          FLAGS_table_factory_uri.c_str());
+  fprintf(stdout, "Structured key-value      : %s\n",
+          FLAGS_structured_key_value ? "true" : "false");
   fprintf(stdout, "Use async DB API          : %s\n",
           FLAGS_use_async_db_api ? "true" : "false");
   fprintf(stdout, "Use GetEntity             : %s\n",
@@ -5834,6 +5918,51 @@ void StressTest::PrintEnv() const {
   fprintf(stdout, "------------------------------------------------\n");
 }
 
+Status StressTest::OpenTransactionDB(
+    SharedState* shared,
+    const std::vector<ColumnFamilyDescriptor>& cf_descriptors) {
+  TransactionDBOptions txn_db_options;
+  // Match the 10-minute lock_timeout used for explicit transactions
+  // in NewTxn(), rather than the 1-second default which is too short
+  // for stress tests under heavy contention (see T228932399).
+  txn_db_options.default_lock_timeout = 600000;
+  assert(FLAGS_txn_write_policy <= TxnDBWritePolicy::WRITE_UNPREPARED);
+  txn_db_options.write_policy =
+      static_cast<TxnDBWritePolicy>(FLAGS_txn_write_policy);
+  if (FLAGS_unordered_write) {
+    assert(txn_db_options.write_policy == TxnDBWritePolicy::WRITE_PREPARED);
+    options_.unordered_write = true;
+    options_.two_write_queues = true;
+    txn_db_options.skip_concurrency_control = true;
+  } else {
+    options_.two_write_queues = FLAGS_two_write_queues;
+  }
+  txn_db_options.wp_snapshot_cache_bits =
+      static_cast<size_t>(FLAGS_wp_snapshot_cache_bits);
+  txn_db_options.wp_commit_cache_bits =
+      static_cast<size_t>(FLAGS_wp_commit_cache_bits);
+  txn_db_options.use_per_key_point_lock_mgr = FLAGS_use_per_key_point_lock_mgr;
+  txn_db_options.default_write_batch_flush_threshold =
+      FLAGS_txn_write_batch_flush_threshold;
+  txn_db_options.rollback_merge_operands = FLAGS_txn_rollback_merge_operands;
+  PrepareTxnDbOptions(shared, txn_db_options);
+  Status s = TransactionDB::Open(options_, txn_db_options, GetDbPath(),
+                                 cf_descriptors, &column_families_, &txn_db_);
+  if (!s.ok()) {
+    // TransactionDB::Open() deletes the column family handles on failure.
+    // When the failure comes after DBImpl::Open(), it leaves the deleted
+    // handles in column_families_, so clear them here without deleting.
+    column_families_.clear();
+    txn_db_ = nullptr;
+    return s;
+  }
+  // Do not swap the order of the following.
+  db_owner_.reset(txn_db_);
+  db_ = txn_db_;
+  db_aptr_.store(txn_db_, std::memory_order_release);
+  return s;
+}
+
 void StressTest::Open(SharedState* shared, bool reopen) {
   assert(db_ == nullptr);
   assert(txn_db_ == nullptr);
@@ -5893,6 +6022,21 @@ void StressTest::Open(SharedState* shared, bool reopen) {
   if (FLAGS_use_full_external_table) {
     options_.table_factory = NewExternalTableFactory(
         std::make_shared<SimpleFullExternalTableFactory>());
+  }
+  if (!FLAGS_table_factory_uri.empty()) {
+    ConfigOptions config_options;
+    config_options.ignore_unknown_options = false;
+    config_options.ignore_unsupported_options = false;
+    Status s = TableFactory::CreateFromString(
+        config_options, FLAGS_table_factory_uri, &options_.table_factory);
+    if (!s.ok()) {
+      fprintf(stderr, "Failed to create table factory from URI '%s': %s\n",
+              FLAGS_table_factory_uri.c_str(), s.ToString().c_str());
+      // Open() runs during single-threaded startup, before worker threads.
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      exit(1);
+    }
+    assert(options_.table_factory != nullptr);
   }
   if (FLAGS_prefix_size == 0 && FLAGS_rep_factory == kHashSkipList) {
     fprintf(stderr,
@@ -6034,8 +6178,11 @@ void StressTest::Open(SharedState* shared, bool reopen) {
       cf_descriptors.emplace_back(name, ColumnFamilyOptions(options_));
       column_family_names_.push_back(name);
     }
-    // TODO; test transaction DB Open with fault injection
-    if (!FLAGS_use_txn) {
+    // The OptimisticTransactionDB stays out of the open fault loop below.
+    // OptimisticTransactionDB::Open() adds no recovery work on top of
+    // DB::Open(), so open fault injection would test the same code as for a
+    // plain DB.
+    if (!FLAGS_use_txn || !FLAGS_use_optimistic_txn) {
       OpenFaultInjectionConfig open_fault_injection;
       open_fault_injection.sync_fault = FLAGS_sync_fault_injection;
       open_fault_injection.metadata_read_one_in =
@@ -6049,8 +6196,10 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
         const bool open_fault_injection_enabled = MaybeEnableOpenFaultInjection(
             db_fault_injection_fs_, GetDbPath(), open_fault_injection);
-        // StackableDB-based BlobDB
-        if (FLAGS_use_blob_db) {
+        if (FLAGS_use_txn) {
+          s = OpenTransactionDB(shared, cf_descriptors);
+        } else if (FLAGS_use_blob_db) {
+          // StackableDB-based BlobDB
           blob_db::BlobDBOptions blob_db_options;
           blob_db_options.blob_file_size = FLAGS_blob_db_file_size;
           blob_db_options.enable_garbage_collection = FLAGS_blob_db_enable_gc;
@@ -6087,8 +6236,10 @@ void StressTest::Open(SharedState* shared, bool reopen) {
             s = db_->GetRootDB()->WaitForCompact(WaitForCompactOptions());
             if (!s.ok()) {
               CleanUpColumnFamilies();
+              db_aptr_.store(nullptr, std::memory_order_release);
               db_owner_.reset();
               db_ = nullptr;
+              txn_db_ = nullptr;
               secondary_db_.reset();
             }
           }
@@ -6121,64 +6272,27 @@ void StressTest::Open(SharedState* shared, bool reopen) {
     } else {
       InitializeListenersForOpen(shared, cf_descriptors);
 
-      if (FLAGS_use_optimistic_txn) {
-        OptimisticTransactionDBOptions optimistic_txn_db_options;
-        optimistic_txn_db_options.validate_policy =
-            static_cast<OccValidationPolicy>(FLAGS_occ_validation_policy);
+      OptimisticTransactionDBOptions optimistic_txn_db_options;
+      optimistic_txn_db_options.validate_policy =
+          static_cast<OccValidationPolicy>(FLAGS_occ_validation_policy);
 
-        if (FLAGS_share_occ_lock_buckets) {
-          optimistic_txn_db_options.shared_lock_buckets =
-              MakeSharedOccLockBuckets(FLAGS_occ_lock_bucket_count);
-        } else {
-          optimistic_txn_db_options.occ_lock_buckets =
-              FLAGS_occ_lock_bucket_count;
-          optimistic_txn_db_options.shared_lock_buckets = nullptr;
-        }
-        s = OptimisticTransactionDB::Open(
-            options_, optimistic_txn_db_options, GetDbPath(), cf_descriptors,
-            &column_families_, &optimistic_txn_db_);
-        DB_STRESS_ASSERT_OK_MSG(s,
-                                "Error in opening the OptimisticTransactionDB");
-        {
-          db_owner_.reset(optimistic_txn_db_);
-          db_ = optimistic_txn_db_;
-          db_aptr_.store(optimistic_txn_db_, std::memory_order_release);
-        }
+      if (FLAGS_share_occ_lock_buckets) {
+        optimistic_txn_db_options.shared_lock_buckets =
+            MakeSharedOccLockBuckets(FLAGS_occ_lock_bucket_count);
       } else {
-        TransactionDBOptions txn_db_options;
-        // Match the 10-minute lock_timeout used for explicit transactions
-        // in NewTxn(), rather than the 1-second default which is too short
-        // for stress tests under heavy contention (see T228932399).
-        txn_db_options.default_lock_timeout = 600000;
-        assert(FLAGS_txn_write_policy <= TxnDBWritePolicy::WRITE_UNPREPARED);
-        txn_db_options.write_policy =
-            static_cast<TxnDBWritePolicy>(FLAGS_txn_write_policy);
-        if (FLAGS_unordered_write) {
-          assert(txn_db_options.write_policy ==
-                 TxnDBWritePolicy::WRITE_PREPARED);
-          options_.unordered_write = true;
-          options_.two_write_queues = true;
-          txn_db_options.skip_concurrency_control = true;
-        } else {
-          options_.two_write_queues = FLAGS_two_write_queues;
-        }
-        txn_db_options.wp_snapshot_cache_bits =
-            static_cast<size_t>(FLAGS_wp_snapshot_cache_bits);
-        txn_db_options.wp_commit_cache_bits =
-            static_cast<size_t>(FLAGS_wp_commit_cache_bits);
-        txn_db_options.use_per_key_point_lock_mgr =
-            FLAGS_use_per_key_point_lock_mgr;
-        PrepareTxnDbOptions(shared, txn_db_options);
-        s = TransactionDB::Open(options_, txn_db_options, GetDbPath(),
-                                cf_descriptors, &column_families_, &txn_db_);
-        DB_STRESS_ASSERT_OK_MSG(s, "Error in opening the TransactionDB");
-
-        // Do not swap the order of the following.
-        {
-          db_owner_.reset(txn_db_);
-          db_ = txn_db_;
-          db_aptr_.store(txn_db_, std::memory_order_release);
-        }
+        optimistic_txn_db_options.occ_lock_buckets =
+            FLAGS_occ_lock_bucket_count;
+        optimistic_txn_db_options.shared_lock_buckets = nullptr;
+      }
+      s = OptimisticTransactionDB::Open(options_, optimistic_txn_db_options,
+                                        GetDbPath(), cf_descriptors,
+                                        &column_families_, &optimistic_txn_db_);
+      DB_STRESS_ASSERT_OK_MSG(s,
+                              "Error in opening the OptimisticTransactionDB");
+      {
+        db_owner_.reset(optimistic_txn_db_);
+        db_ = optimistic_txn_db_;
+        db_aptr_.store(optimistic_txn_db_, std::memory_order_release);
       }
     }
     DB_STRESS_ASSERT_OK_MSG(s, "Error in opening the DB");
@@ -6231,6 +6345,10 @@ void StressTest::Open(SharedState* shared, bool reopen) {
   if (!s.ok()) {
     fprintf(stderr, "open error: %s\n", s.ToString().c_str());
     port::ImmediateExit(1);
+  }
+
+  if (db_stress_listener_) {
+    db_stress_listener_->SetPrimaryDb(db_->GetRootDB());
   }
 
   if (db_->GetLatestSequenceNumber() < shared->GetPersistedSeqno()) {
@@ -6926,6 +7044,7 @@ void InitializeOptionsFromFlags(
       static_cast<PinningTier>(FLAGS_unpartitioned_pinning);
   block_based_options.checksum = checksum_type_e;
   block_based_options.block_size = FLAGS_block_size;
+  block_based_options.metadata_block_size = FLAGS_metadata_block_size;
   block_based_options.cache_usage_options.options_overrides.insert(
       {CacheEntryRole::kCompressionDictionaryBuildingBuffer,
        {/*.charged = */ FLAGS_charge_compression_dictionary_building_buffer
@@ -6949,6 +7068,11 @@ void InitializeOptionsFromFlags(
   block_based_options.cache_usage_options.options_overrides.insert(
       {CacheEntryRole::kBlobCache,
        {/*.charged = */ FLAGS_charge_blob_cache
+            ? CacheEntryRoleOptions::Decision::kEnabled
+            : CacheEntryRoleOptions::Decision::kDisabled}});
+  block_based_options.cache_usage_options.options_overrides.insert(
+      {CacheEntryRole::kReadaheadBuffer,
+       {/*.charged = */ FLAGS_charge_readahead_buffer
             ? CacheEntryRoleOptions::Decision::kEnabled
             : CacheEntryRoleOptions::Decision::kDisabled}});
   block_based_options.format_version =
@@ -7389,6 +7513,8 @@ void InitializeOptionsFromFlags(
   options.memtable_op_scan_flush_trigger = FLAGS_memtable_op_scan_flush_trigger;
   options.min_tombstones_for_range_conversion =
       FLAGS_min_tombstones_for_range_conversion;
+  options.range_tombstone_conversion_cache_invalidation_threshold =
+      FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
   options.compaction_options_universal.reduce_file_locking =
       FLAGS_universal_reduce_file_locking;
 }

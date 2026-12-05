@@ -1,0 +1,1 @@
+Fixed a bug where a sync write that failed after writing its WAL record (for example, when recording WAL sizes in the MANIFEST failed with `track_and_verify_wals_in_manifest=true`) could cause a later `DB::Open()` to fail with "Sequence number is being set backwards", a later write to share its sequence numbers, or a reopen to bring back only part of the failed write.

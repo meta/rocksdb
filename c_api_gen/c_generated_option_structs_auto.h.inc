@@ -1107,6 +1107,14 @@ rocksdb_options_set_min_tombstones_for_range_conversion(rocksdb_options_t* opt,
 extern ROCKSDB_LIBRARY_API uint32_t
 rocksdb_options_get_min_tombstones_for_range_conversion(rocksdb_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void
+rocksdb_options_set_range_tombstone_conversion_cache_invalidation_threshold(
+    rocksdb_options_t* opt, uint32_t v);
+
+extern ROCKSDB_LIBRARY_API uint32_t
+rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
+    rocksdb_options_t* opt);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_cf_allow_ingest_behind(
     rocksdb_options_t* opt, unsigned char v);
 
@@ -1713,6 +1721,14 @@ rocksdb_size_approximation_options_set_allow_expensive_query(
 
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_size_approximation_options_get_allow_expensive_query(
+    rocksdb_size_approximation_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_size_approximation_options_set_sub_block_estimation_mode(
+    rocksdb_size_approximation_options_t* opt, int v);
+
+extern ROCKSDB_LIBRARY_API int
+rocksdb_size_approximation_options_get_sub_block_estimation_mode(
     rocksdb_size_approximation_options_t* opt);
 
 /* LiveFilesStorageInfoOptions */
