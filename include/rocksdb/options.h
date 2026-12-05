@@ -3096,7 +3096,8 @@ struct CompactionOptions {
 
   // Create output compaction file using this file temperature. If unset, will
   // default to "last_level_temperature" if output level is last level otherwise
-  // "default_write_temperature"
+  // "default_write_temperature". CompactFiles() returns InvalidArgument for a
+  // value that is not one of the Temperature enumerators kUnknown through kIce.
   Temperature output_temperature_override = Temperature::kUnknown;
 
   // Option to optimize the manual compaction by enabling trivial move for non

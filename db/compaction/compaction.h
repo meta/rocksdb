@@ -456,6 +456,10 @@ class Compaction {
       const MutableCFOptions& mutable_cf_options,
       Temperature output_temperature_override, bool last_level_output);
 
+  Temperature output_temperature_override() const {
+    return output_temperature_override_;
+  }
+
   uint32_t max_subcompactions() const { return max_subcompactions_; }
 
   bool enable_blob_garbage_collection() const {
