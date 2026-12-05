@@ -121,6 +121,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   compaction_input.merge_before_filter =
       merge_order == CompactionFilter::MergeOrder::kMergeBeforeFilter;
   compaction_input.output_level = compaction->output_level();
+  compaction_input.output_temperature_override =
+      compaction->output_temperature_override();
   compaction_input.db_id = db_id_;
 
   uint64_t oldest_input_blob_file_number = kInvalidBlobFileNumber;
@@ -501,6 +503,33 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     db_options_.compaction_service->OnInstallation(
         response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
     return CompactionServiceJobStatus::kUseLocal;
+  }
+
+  // A worker that predates CompactionServiceInput::output_temperature_override
+  // ignores it and writes the output at its default temperature. Never install
+  // such output; nothing has been imported yet, so fall back to local
+  // compaction as above.
+  const Temperature output_temperature_override =
+      compaction->output_temperature_override();
+  if (output_temperature_override != Temperature::kUnknown) {
+    for (const CompactionServiceOutputFile& file :
+         compaction_result.output_files) {
+      if (file.file_temperature == output_temperature_override) {
+        continue;
+      }
+      ROCKS_LOG_WARN(
+          db_options_.info_log,
+          "[%s] [JOB %d] Remote compaction returned output at "
+          "temperature %s instead of %s; falling back to local "
+          "compaction",
+          compaction->column_family_data()->GetName().c_str(), job_id_,
+          temperature_to_string[file.file_temperature].c_str(),
+          temperature_to_string[output_temperature_override].c_str());
+      compaction_result.status.PermitUncheckedError();
+      db_options_.compaction_service->OnInstallation(
+          response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
+      return CompactionServiceJobStatus::kUseLocal;
+    }
   }
   sub_compact->status = compaction_result.status;
   if (!sub_compact->status.ok()) {
@@ -1498,6 +1527,10 @@ static std::unordered_map<std::string, OptionTypeInfo> cs_input_type_info = {
     {"output_level",
      {offsetof(struct CompactionServiceInput, output_level), OptionType::kInt,
       OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+    {"output_temperature_override",
+     {offsetof(struct CompactionServiceInput, output_temperature_override),
+      OptionType::kTemperature, OptionVerificationType::kNormal,
+      OptionTypeFlags::kNone}},
     {"db_id",
      {offsetof(struct CompactionServiceInput, db_id),
       OptionType::kEncodedString}},
@@ -2101,6 +2134,7 @@ Status CompactionServiceInput::Read(const std::string& data_str,
     obj->blob_gc_cutoff_file_number = 0;
     obj->blob_file_number_start = kInvalidBlobFileNumber;
     obj->blob_file_number_limit = kInvalidBlobFileNumber;
+    obj->output_temperature_override = Temperature::kUnknown;
     ConfigOptions cf;
     cf.invoke_prepare_options = false;
     cf.ignore_unknown_options = true;

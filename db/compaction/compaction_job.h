@@ -704,6 +704,13 @@ struct CompactionServiceInput {
   uint64_t blob_file_number_limit = kInvalidBlobFileNumber;
   int output_level = 0;
 
+  // The primary's CompactionOptions::output_temperature_override, also used
+  // for the target temperature of a FIFO temperature change compaction.
+  // kUnknown means no override, or an older primary. An older worker ignores
+  // this field; the primary then runs the compaction locally if the output
+  // files do not have this temperature.
+  Temperature output_temperature_override = Temperature::kUnknown;
+
   // db_id is used to generate unique id of sst on the remote compactor
   std::string db_id;
 
