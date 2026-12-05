@@ -42,6 +42,13 @@ class FIFOCompactionPicker : public CompactionPicker {
 
   bool NeedsCompaction(const VersionStorageInfo* vstorage) const override;
 
+  // Whether a file with `file_temperature` needs a temperature change
+  // compaction when its age matches a `file_temperature_age_thresholds` entry
+  // with `threshold_temperature`
+  static bool NeedsTemperatureChange(const MutableCFOptions& mutable_cf_options,
+                                     Temperature file_temperature,
+                                     Temperature threshold_temperature);
+
  private:
   Compaction* PickTTLCompaction(const std::string& cf_name,
                                 const MutableCFOptions& mutable_cf_options,
