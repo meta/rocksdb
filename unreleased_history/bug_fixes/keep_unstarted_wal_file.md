@@ -1,0 +1,1 @@
+Fixed a bug where, with `async_wal_precreate` and without `track_and_verify_wals`, a WAL file that is created but fails to start is deleted while file deletions are disabled, which could cause a backup or checkpoint to fail.
