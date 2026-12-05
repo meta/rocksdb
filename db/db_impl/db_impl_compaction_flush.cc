@@ -794,12 +794,16 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         }
       }
     }
-  } else if (!skip_set_bg_error) {
+  }
+  if (!s.ok() && !s.IsShutdownInProgress() && !skip_set_bg_error) {
     // When `skip_set_bg_error` is true, no memtable is picked so
     // there is no need to call Cancel() or RollbackMemtableFlush().
     //
-    // Need to undo atomic flush if something went wrong, i.e. s is not OK and
-    // it is not because of CF drop.
+    // Undo the atomic flush if a step before the wait for the install turn
+    // failed, for example a flush job or the directory sync. Nothing is
+    // installed then, so the picked memtables must become flushable again. A
+    // dropped column family was turned into OK above. A ShutdownInProgress
+    // status skips the rollback, because the DB is closing.
     // Have to cancel the flush jobs that have NOT executed because we need to
     // unref the versions and make their picked memtables flushable again.
     for (int i = 0; i != num_cfs; ++i) {
