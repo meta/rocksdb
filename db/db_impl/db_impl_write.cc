@@ -1229,6 +1229,9 @@ Status DBImpl::WriteImpl(
   Status pre_release_cb_status;
   size_t seq_inc = 0;
   uint64_t wal_write_number = 0;
+  // Set when the group's WAL record was written, but a later step failed
+  // before the memtable insert. See the use below.
+  bool wal_written_without_memtable_insert = false;
   if (status.ok()) {
     if (deferred_put_entities != nullptr) {
       my_batch->Clear();
@@ -1402,6 +1405,10 @@ Status DBImpl::WriteImpl(
       }
     } else {
       if (status.ok() && !write_options.disableWAL) {
+        // cur_wal_number_ changes only in write_thread_, and this thread is
+        // the leader of write_thread_. So the group's record goes to the WAL
+        // cur_wal_number_.
+        wal_write_number = cur_wal_number_;
         PERF_TIMER_GUARD(write_wal_time);
         // LastAllocatedSequence is increased inside WriteToWAL under
         // wal_write_mutex_ to ensure ordered events in WAL
@@ -1432,17 +1439,23 @@ Status DBImpl::WriteImpl(
         InstrumentedMutexLock l(&mutex_);
         // TODO: plumb Env::IOActivity, Env::IOPriority
         const ReadOptions read_options;
-        status = ApplyWALToManifest(read_options, write_options, &synced_wals);
+        status = ApplyWALToManifestAfterWALWrite(
+            read_options, write_options, &synced_wals, wal_write_number,
+            current_sequence, last_sequence);
       }
 
       // Requesting sync with two_write_queues_ is expected to be very rare. We
       // hence provide a simple implementation that is not necessarily
-      // efficient.
+      // efficient. It does what FlushWAL(true) or SyncWAL() does, but a failed
+      // MANIFEST commit of the synced WAL sizes is handled like the commit
+      // above.
       if (status.ok() && two_write_queues_) {
         if (manual_wal_flush_) {
-          status = FlushWAL(true);
-        } else {
-          status = SyncWAL();
+          status = FlushWAL(WriteOptions(), /*sync=*/false);
+        }
+        if (status.ok()) {
+          status = SyncWALAndApplyToManifest(wal_write_number, current_sequence,
+                                             last_sequence);
         }
       }
     }
@@ -1476,6 +1489,15 @@ Status DBImpl::WriteImpl(
           next_sequence += WriteBatchInternal::Count(writer->batch);
         }
       }
+    }
+
+    if (!two_write_queues_ && !write_options.disableWAL && io_s.ok() &&
+        !status.ok()) {
+      // The WAL write succeeded, but a later step failed, for example the
+      // MANIFEST commit of the synced WAL sizes in
+      // ApplyWALToManifestAfterWALWrite(). The group skips the memtable
+      // insert, but its record stays in the WAL.
+      wal_written_without_memtable_insert = true;
     }
 
     if (status.ok()) {
@@ -1586,6 +1608,18 @@ Status DBImpl::WriteImpl(
             "DBImpl::WriteImpl:AfterWBWIIngestBeforeSetLastSequence:resume");
         versions_->SetLastSequence(last_sequence);
       }
+    } else if (wal_written_without_memtable_insert) {
+      // The failed group's record is in the WAL with the sequence numbers up
+      // to last_sequence. Publish them anyway, so that, while the DB stays
+      // open, a later group does not write the same sequence numbers to a WAL.
+      // If two WAL records share sequence numbers, WAL replay either fails
+      // ("Sequence number is being set backwards") or gives two entries the
+      // same sequence number. No memtable holds these sequence numbers, so they
+      // become a gap. A reopen that replays this WAL before recovery retires it
+      // can still recover the failed group. Only the single write queue needs
+      // this: the pipelined write path and two_write_queues take the sequence
+      // numbers before the WAL write.
+      versions_->SetLastSequence(last_sequence);
     }
     if (!w.status.ok()) {
       if (wal_context.prev_size < SIZE_MAX) {
@@ -1732,7 +1766,10 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       InstrumentedMutexLock l(&mutex_);
       // TODO: plumb Env::IOActivity, Env::IOPriority
       const ReadOptions read_options;
-      w.status = ApplyWALToManifest(read_options, write_options, &synced_wals);
+      w.status = ApplyWALToManifestAfterWALWrite(
+          read_options, write_options, &synced_wals,
+          wal_context.wal_file_number_size->number, current_sequence,
+          current_sequence + total_count - 1);
     }
     write_thread_.ExitAsBatchGroupLeader(wal_write_group, w.status);
   }
@@ -2169,6 +2206,53 @@ void DBImpl::HandleMemTableInsertFailure(const Status& status) {
   assert(!error_handler_.IsBGWorkStopped());
   error_handler_.SetBGError(status, BackgroundErrorReason::kMemTable);
   mutex_.Unlock();
+}
+
+Status DBImpl::ApplyWALToManifestAfterWALWrite(
+    const ReadOptions& read_options, const WriteOptions& write_options,
+    VersionEdit* synced_wals, uint64_t wal_number,
+    SequenceNumber first_sequence, SequenceNumber last_sequence) {
+  mutex_.AssertHeld();
+  Status status = versions_->LogAndApplyToDefaultColumnFamily(
+      read_options, write_options, synced_wals, &mutex_,
+      directories_.GetDbDir());
+  TEST_SYNC_POINT_CALLBACK(
+      "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply", &status);
+  if (status.ok()) {
+    return status;
+  }
+  // Without a background error, writes would continue in the WAL that holds
+  // the failed record. Get() would not return the failed write, but a reopen
+  // would replay it. For a batch that spans column families, a flush of only
+  // some of them would make the reopen bring back only part of the batch.
+  // With the error, writes stop. Its severity comes from the existing rules
+  // for BackgroundErrorReason::kManifestWrite in ErrorHandler. If the severity
+  // allows recovery (automatic, or by DB::Resume()), the recovery flushes
+  // every column family and switches to a new WAL, so the failed write never
+  // comes back. Otherwise the DB stays stopped until it is reopened, and the
+  // reopen replays the whole failed write.
+  //
+  // Report the MANIFEST IO error when there is one, as ApplyWALToManifest()
+  // does. Otherwise report the commit status, for example when another edit
+  // in the same MANIFEST group commit failed before the MANIFEST write and
+  // io_status() stayed OK. This function does not call ApplyWALToManifest(),
+  // so that one failure sets the background error only once.
+  const IOStatus manifest_io_status = versions_->io_status();
+  if (manifest_io_status.IsIOError()) {
+    error_handler_.SetBGError(manifest_io_status,
+                              BackgroundErrorReason::kManifestWrite);
+  } else {
+    error_handler_.SetBGError(status, BackgroundErrorReason::kManifestWrite);
+  }
+  // A WAL iterator from GetUpdatesSince() stops before the failed record, as
+  // after a file-scoped WAL write error. This fence lasts while the DB is open.
+  // Every caller passes the number of the WAL that the group wrote to.
+  assert(wal_number != 0);
+  if (wal_number != 0 && first_sequence <= last_sequence) {
+    wal_manager_.RecordIndeterminateWriteSequence(wal_number, first_sequence,
+                                                  last_sequence);
+  }
+  return status;
 }
 
 Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
