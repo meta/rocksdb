@@ -1041,6 +1041,27 @@ TEST_P(FullBloomTest, CorruptFilters) {
     OpenRaw(cft.Reset(CACHE_LINE_SIZE, 130U << 8, 255, fill));
     ASSERT_TRUE(Matches("hello"));
     ASSERT_TRUE(Matches("world"));
+
+    // Bad filter bits (always true): FastLocalBloom requires a non-zero
+    // multiple of 64 bytes (block size). Truncated lengths (< 64) have
+    // len >> 6 == 0 and must not read past the filter buffer.
+    for (uint32_t bad_len : {1U, 32U, 63U, 65U, 127U}) {
+      OpenRaw(cft.Reset(bad_len, 6U << 8, 255, fill));
+      ASSERT_TRUE(Matches("hello"));
+      ASSERT_TRUE(Matches("world"));
+
+      // Also test an exact-sized heap allocation so sanitizers catch any
+      // out-of-bounds read past the end of the filter slice.
+      std::vector<char> exact(bad_len + 5, fill ? '\xff' : '\0');
+      exact[bad_len] = static_cast<char>(-1);
+      exact[bad_len + 1] = 0;
+      exact[bad_len + 2] = 6;
+      exact[bad_len + 3] = 0;
+      exact[bad_len + 4] = 0;
+      OpenRaw(Slice(exact.data(), exact.size()));
+      ASSERT_TRUE(Matches("hello"));
+      ASSERT_TRUE(Matches("world"));
+    }
   }
 
   // #########################################################
