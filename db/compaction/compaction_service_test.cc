@@ -22,6 +22,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "db/blob/blob_log_sequential_reader.h"
@@ -44,6 +45,7 @@
 #include "test_util/mock_time_env.h"
 #include "util/cast_util.h"
 #include "util/defer.h"
+#include "util/string_util.h"
 #include "utilities/merge_operators/string_append/stringappend.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -9099,10 +9101,10 @@ TEST_F(CompactionServiceTest, RemoteEventListener) {
 }
 
 namespace {
-// Runs each remote compaction in two attempts. The first attempt stops after
-// it saves progress. The second attempt resumes after the saved output files
-// are deleted, so the resume fails and the primary compacts locally.
-class FailedResumeCompactionService : public MyTestCompactionService {
+// Runs each remote compaction in two attempts. The first attempt puts each key
+// in its own output file and stops after it saves progress. Subclasses run the
+// second attempt, which resumes from that progress, in ResumeAttempt().
+class CancelThenResumeCompactionService : public MyTestCompactionService {
  public:
   using MyTestCompactionService::MyTestCompactionService;
 
@@ -9143,6 +9145,38 @@ class FailedResumeCompactionService : public MyTestCompactionService {
     SyncPoint::GetInstance()->ClearAllCallBacks();
     EXPECT_TRUE(s.IsManualCompactionPaused()) << s.ToString();
 
+    return ResumeAttempt(scheduled_job_id, compaction_input, options_override,
+                         result);
+  }
+
+ protected:
+  virtual CompactionServiceJobStatus ResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) = 0;
+
+  Status RunResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) {
+    OpenAndCompactOptions open_options;
+    open_options.allow_resumption = true;
+    return DB::OpenAndCompact(open_options, db_path_, scheduled_job_id,
+                              compaction_input, result, options_override);
+  }
+};
+
+// The second attempt resumes after the saved output files are deleted, so the
+// resume fails and the primary compacts locally.
+class FailedResumeCompactionService : public CancelThenResumeCompactionService {
+ public:
+  using CancelThenResumeCompactionService::CancelThenResumeCompactionService;
+
+ protected:
+  CompactionServiceJobStatus ResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) override {
     Env* env = options_override.env;
     const std::string output_dir = GetOutputPath(scheduled_job_id);
     std::vector<std::string> children;
@@ -9155,12 +9189,117 @@ class FailedResumeCompactionService : public MyTestCompactionService {
       }
     }
 
-    canceled.store(false);
-    s = DB::OpenAndCompact(open_options, db_path_, scheduled_job_id,
-                           compaction_input, result, options_override);
+    Status s = RunResumeAttempt(scheduled_job_id, compaction_input,
+                                options_override, result);
     EXPECT_TRUE(s.IsCorruption()) << s.ToString();
     return CompactionServiceJobStatus::kUseLocal;
   }
+};
+
+// Fails the next read of a table file, once, after FailNextRead().
+class FailNextTableReadFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailNextTableReadFileSystem(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+
+  static const char* kClassName() { return "FailNextTableReadFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  // The next table file read returns `make_error()` instead of reading.
+  void FailNextRead(std::function<IOStatus()> make_error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    make_next_read_error_ = std::move(make_error);
+  }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& file_opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    IOStatus s = target()->NewRandomAccessFile(fname, file_opts, result, dbg);
+    if (s.ok() && EndsWith(fname, ".sst")) {
+      result->reset(new TableFile(std::move(*result), this));
+    }
+    return s;
+  }
+
+ private:
+  class TableFile : public FSRandomAccessFileOwnerWrapper {
+   public:
+    TableFile(std::unique_ptr<FSRandomAccessFile>&& file,
+              FailNextTableReadFileSystem* fs)
+        : FSRandomAccessFileOwnerWrapper(std::move(file)), fs_(fs) {}
+
+    IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                  Slice* result, char* scratch,
+                  IODebugContext* dbg) const override {
+      std::function<IOStatus()> make_error = fs_->TakeNextReadError();
+      if (make_error) {
+        return make_error();
+      }
+      return target()->Read(offset, n, options, result, scratch, dbg);
+    }
+
+   private:
+    FailNextTableReadFileSystem* const fs_;
+  };
+
+  std::function<IOStatus()> TakeNextReadError() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(make_next_read_error_, nullptr);
+  }
+
+  std::mutex mutex_;
+  std::function<IOStatus()> make_next_read_error_;
+};
+
+// The second attempt fails the first input file read of the seek to the saved
+// resume key, once, with the status that `make_seek_error` returns. The
+// primary then compacts locally.
+class ResumeSeekErrorCompactionService
+    : public CancelThenResumeCompactionService {
+ public:
+  ResumeSeekErrorCompactionService(
+      std::string db_path, Options& options,
+      std::shared_ptr<Statistics>& statistics,
+      std::shared_ptr<FailNextTableReadFileSystem> fs,
+      std::function<IOStatus()> make_seek_error)
+      : CancelThenResumeCompactionService(
+            std::move(db_path), options, statistics,
+            std::vector<std::shared_ptr<EventListener>>{},
+            std::vector<std::shared_ptr<TablePropertiesCollectorFactory>>{}),
+        fs_(std::move(fs)),
+        make_seek_error_(std::move(make_seek_error)) {}
+
+  Status GetResumeStatus() {
+    InstrumentedMutexLock l(&mutex_);
+    return resume_status_;
+  }
+
+ protected:
+  CompactionServiceJobStatus ResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) override {
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
+        "BeforeSeek",
+        [this](void*) { fs_->FailNextRead(make_seek_error_); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status s = RunResumeAttempt(scheduled_job_id, compaction_input,
+                                options_override, result);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    {
+      InstrumentedMutexLock l(&mutex_);
+      resume_status_ = s;
+    }
+    return CompactionServiceJobStatus::kUseLocal;
+  }
+
+ private:
+  std::shared_ptr<FailNextTableReadFileSystem> fs_;
+  std::function<IOStatus()> make_seek_error_;
+  Status resume_status_;
 };
 }  // namespace
 
@@ -9212,6 +9351,60 @@ TEST_F(CompactionServiceTest, FailedResumeReportsSubcompactionCompleted) {
   ASSERT_GT(listener->corruption_count, 0);
   for (int key = 0; key < 4; ++key) {
     ASSERT_EQ(Get(Key(key)), "value1");
+  }
+}
+
+TEST_F(CompactionServiceTest, ResumeReportsInputReadError) {
+  const std::function<IOStatus()> make_retryable_io_error = [] {
+    IOStatus s = IOStatus::IOError("injected read error");
+    s.SetRetryable(true);
+    return s;
+  };
+  // A NotFound must fail the resumed attempt too. Taken as "no progress to
+  // resume", it would start the attempt over from the first key and overwrite
+  // the restored output files.
+  const std::function<IOStatus()> make_not_found = [] {
+    return IOStatus::NotFound("injected missing data");
+  };
+
+  auto fs =
+      std::make_shared<FailNextTableReadFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(NewCompositeEnv(fs));
+  // The DB uses env, so close it before env goes out of scope, also when an
+  // assertion fails.
+  Defer close_db([this]() { Close(); });
+
+  for (const std::function<IOStatus()>& make_seek_error :
+       {make_retryable_io_error, make_not_found}) {
+    const IOStatus expected = make_seek_error();
+    SCOPED_TRACE(expected.ToString());
+
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.env = env.get();
+    std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+    auto cs = std::make_shared<ResumeSeekErrorCompactionService>(
+        dbname_, options, statistics, fs, make_seek_error);
+    options.compaction_service = cs;
+    DestroyAndReopen(options);
+
+    for (int i = 0; i < 2; ++i) {
+      for (int key = 0; key < 4; ++key) {
+        ASSERT_OK(Put(Key(key), "value" + std::to_string(i)));
+      }
+      ASSERT_OK(Flush());
+    }
+
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+
+    // The resumed attempt returns the seek's read error unchanged.
+    IOStatus resume_status = status_to_io_status(cs->GetResumeStatus());
+    ASSERT_EQ(resume_status.ToString(), expected.ToString());
+    ASSERT_EQ(resume_status.code(), expected.code());
+    ASSERT_EQ(resume_status.GetRetryable(), expected.GetRetryable());
+    for (int key = 0; key < 4; ++key) {
+      ASSERT_EQ(Get(Key(key)), "value1");
+    }
   }
 }
 
