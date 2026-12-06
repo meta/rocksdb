@@ -542,7 +542,11 @@ class DBIter final : public Iterator {
   // If user-defined timestamp is enabled, `user_key` includes timestamp.
   bool MergeWithNoBaseValue(const Slice& user_key);
   bool MergeWithPlainBaseValue(const Slice& value, const Slice& user_key);
-  bool MergeWithBlobBaseValue(const Slice& blob_index, const Slice& user_key);
+  // Reads the blob that `blob_index` refers to with `blob_user_key`, the user
+  // key of the blob index entry, and passes `user_key` to the merge operator.
+  bool MergeWithBlobBaseValue(const Slice& blob_index,
+                              const Slice& blob_user_key,
+                              const Slice& user_key);
   bool MergeWithWideColumnBaseValue(const Slice& entity, const Slice& user_key);
 
   // True if the current entry, of `type`, reads as a deletion because its
@@ -746,6 +750,10 @@ class DBIter final : public Iterator {
   const Slice* const timestamp_lb_;
   const size_t timestamp_size_;
   std::string saved_timestamp_;
+  // Used only inside FindValueForCurrentKey(), when timestamp_size_ > 0: the
+  // user key of the blob index entry in pinned_value_. A member, like ikey_,
+  // so that its buffer is reused from key to key.
+  std::string blob_base_user_key_;
   std::optional<MultiScanArgs> scan_opts_;
   size_t scan_index_{0};
   ReadOnlyMemTable* const active_mem_;
