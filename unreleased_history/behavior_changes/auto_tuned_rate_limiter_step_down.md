@@ -1,0 +1,1 @@
+With `auto_tuned=true`, a tune period with no throttled requests now lowers the rate limit by one 5% step, the same as any other period of low demand, instead of dropping it straight to the floor (1/20 of the maximum). After a quiet stretch with light traffic, a burst of compaction no longer runs at 5% of the maximum for up to about 10 minutes while the limit climbs back.

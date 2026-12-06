@@ -164,7 +164,10 @@ class RateLimiter {
 // @mode: Mode indicates which types of operations count against the limit.
 // @auto_tuned: Enables dynamic adjustment of rate limit within the range
 //              `[rate_bytes_per_sec / 20, rate_bytes_per_sec]`, according to
-//              the recent demand for background I/O.
+//              the recent demand for background I/O. The limit is retuned
+//              once every 100 refill periods and moves by about 5% each time,
+//              so going from one end of the range to the other takes about
+//              60 tune periods (10 minutes with the default refill period).
 // @single_burst_bytes: The maximum number of bytes that can be granted in a
 //                      single call to `Request()`. Zero is a special value
 //                      meaning the number of bytes per refill.
