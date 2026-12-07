@@ -13,7 +13,10 @@ int main() {
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
@@ -23,6 +26,7 @@ int main() {
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/table.h"
@@ -32,7 +36,6 @@ int main() {
 #include "util/gflags_compat.h"
 #include "util/random.h"
 #include "util/stop_watch.h"
-#include "util/string_util.h"
 #include "utilities/merge_operators.h"
 
 using GFLAGS_NAMESPACE::ParseCommandLineFlags;
