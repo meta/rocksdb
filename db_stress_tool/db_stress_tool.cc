@@ -22,12 +22,14 @@
 
 #ifdef GFLAGS
 #include <iostream>
+#include <string>
 #include <thread>
 
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_driver.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/convenience.h"
 #include "table/format.h"
 #include "util/cast_util.h"
