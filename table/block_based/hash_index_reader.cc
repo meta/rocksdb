@@ -8,8 +8,23 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/hash_index_reader.h"
 
+#include <cassert>
+
+#include "db/dbformat.h"
+#include "file/random_access_file_reader.h"
+#include "options/cf_options.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
+#include "table/block_based/block_based_table_factory.h"
+#include "table/block_based/block_type.h"
+#include "table/block_based/reader_common.h"
 #include "table/block_fetcher.h"
+#include "table/format.h"
 #include "table/meta_blocks.h"
+#include "table/persistent_cache_options.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 Status HashIndexReader::Create(const BlockBasedTable* table,

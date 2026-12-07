@@ -10,11 +10,11 @@
 #include "table/block_based/index_builder.h"
 
 #include <cassert>
-#include <cinttypes>
 #include <list>
 #include <string>
 
 #include "db/dbformat.h"
+#include "port/likely.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/flush_block_policy.h"
 #include "table/block_based/partitioned_filter_block.h"
