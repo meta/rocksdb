@@ -512,7 +512,7 @@ public class TimestampedWriteTest {
   }
 
   @Test
-  public void timestampedPutAcceptsHeapBufferSlices() throws Exception {
+  public void timestampedWritesAcceptHeapBufferSlices() throws Exception {
     try (final Options options = new Options().setCreateIfMissing(true).setComparator(
              BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
         final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
@@ -522,7 +522,9 @@ public class TimestampedWriteTest {
             new ColumnFamilyDescriptor("versions".getBytes(UTF_8), cfOptions));
         final WriteOptions write = new WriteOptions();
         final Slice ts = new Slice(new byte[] {10, 0, 0, 0, 0, 0, 0, 0});
-        final ReadOptions read = new ReadOptions().setTimestamp(ts)) {
+        final Slice deleteTs = new Slice(new byte[] {20, 0, 0, 0, 0, 0, 0, 0});
+        final ReadOptions read = new ReadOptions().setTimestamp(ts);
+        final ReadOptions readAfterDelete = new ReadOptions().setTimestamp(deleteTs)) {
       for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
         final byte[] expected = (handle == null ? "default" : "named").getBytes(UTF_8);
         final ByteBuffer key = inputBuffer("key".getBytes(UTF_8), false, 2);
@@ -541,6 +543,33 @@ public class TimestampedWriteTest {
       }
       assertThat(db.get(read, "key".getBytes(UTF_8))).isEqualTo("default".getBytes(UTF_8));
       assertThat(db.get(cf, read, "key".getBytes(UTF_8))).isEqualTo("named".getBytes(UTF_8));
+      for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
+        final String context = "delete: target=" + (handle == null ? "default" : "named");
+        final ByteBuffer key = inputBuffer("key".getBytes(UTF_8), false, 2);
+        final ByteBuffer timestamp = inputBuffer(new byte[] {20, 0, 0, 0, 0, 0, 0, 0}, false, 3);
+        final byte[] keyBytes = key.array().clone();
+        final byte[] timestampBytes = timestamp.array().clone();
+        deleteBuffers(db, handle, write, key, timestamp);
+        assertConsumed(key, 5);
+        assertConsumed(timestamp, 11);
+        assertThat(key.array()).as(context + ", key backing").isEqualTo(keyBytes);
+        assertThat(timestamp.array()).as(context + ", timestamp backing").isEqualTo(timestampBytes);
+        final byte[] expected = (handle == null ? "default" : "named").getBytes(UTF_8);
+        if (handle == null) {
+          assertThat(db.get(readAfterDelete, "key".getBytes(UTF_8))).as(context).isNull();
+          assertThat(db.get(cf, readAfterDelete, "key".getBytes(UTF_8)))
+              .as(context + ", named CF unchanged")
+              .isEqualTo("named".getBytes(UTF_8));
+          assertThat(db.get(read, "key".getBytes(UTF_8)))
+              .as(context + ", history")
+              .isEqualTo(expected);
+        } else {
+          assertThat(db.get(cf, readAfterDelete, "key".getBytes(UTF_8))).as(context).isNull();
+          assertThat(db.get(cf, read, "key".getBytes(UTF_8)))
+              .as(context + ", history")
+              .isEqualTo(expected);
+        }
+      }
     }
   }
 
@@ -608,11 +637,26 @@ public class TimestampedWriteTest {
         assertThat(timestampBuffer.limit()).as("%s, timestamp limit", bufferContext).isEqualTo(11);
         assertThat(valueBuffer.position()).as("%s, value position", bufferContext).isEqualTo(4);
         assertThat(valueBuffer.limit()).as("%s, value limit", bufferContext).isEqualTo(5);
+        final String deleteContext = "delete: target=" + target + ", heap buffers";
+        try {
+          deleteBuffers(db, handle, write, keyBuffer, timestampBuffer);
+          fail("Expected sync delete without WAL to be rejected: " + deleteContext);
+        } catch (final RocksDBException e) {
+          assertThat(e.getStatus().getCode())
+              .as(deleteContext)
+              .isEqualTo(Status.Code.InvalidArgument);
+        }
+        assertThat(keyBuffer.position()).as("%s, key position", deleteContext).isEqualTo(2);
+        assertThat(keyBuffer.limit()).as("%s, key limit", deleteContext).isEqualTo(4);
+        assertThat(timestampBuffer.position())
+            .as("%s, timestamp position", deleteContext)
+            .isEqualTo(3);
+        assertThat(timestampBuffer.limit()).as("%s, timestamp limit", deleteContext).isEqualTo(11);
         assertThat(db.get(read, key))
-            .as("%s, default CF unchanged", bufferContext)
+            .as("target=%s, default CF unchanged after heap put/delete", target)
             .isEqualTo(original);
         assertThat(db.get(cf, read, key))
-            .as("%s, named CF unchanged", bufferContext)
+            .as("target=%s, named CF unchanged after heap put/delete", target)
             .isEqualTo(original);
       }
     }
@@ -683,16 +727,14 @@ public class TimestampedWriteTest {
           assertUnconsumed(key, 2, 4);
           assertUnconsumed(timestamp, 3, 10);
           assertUnconsumed(value, 4, 6);
-          if (direct) {
-            try {
-              deleteBuffers(db, handle, write, key, timestamp);
-              fail("Expected an invalid timestamp to be rejected");
-            } catch (final RocksDBException e) {
-              assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
-            }
-            assertUnconsumed(key, 2, 4);
-            assertUnconsumed(timestamp, 3, 10);
+          try {
+            deleteBuffers(db, handle, write, key, timestamp);
+            fail("Expected an invalid timestamp to be rejected");
+          } catch (final RocksDBException e) {
+            assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
           }
+          assertUnconsumed(key, 2, 4);
+          assertUnconsumed(timestamp, 3, 10);
         }
       }
     }
@@ -719,8 +761,12 @@ public class TimestampedWriteTest {
         final ByteBuffer key = inputBuffer(new byte[] {1}, heapArgument != 0, 2);
         final ByteBuffer timestamp =
             inputBuffer(new byte[] {10, 0, 0, 0, 0, 0, 0, 0}, heapArgument != 1, 3);
-        assertThatThrownBy(() -> db.delete(write, key, timestamp))
-            .isInstanceOf(AssertionError.class);
+        for (final ColumnFamilyHandle handle :
+            new ColumnFamilyHandle[] {null, db.getDefaultColumnFamily()}) {
+          assertThatThrownBy(() -> deleteBuffers(db, handle, write, key, timestamp))
+              .isInstanceOf(RocksDBException.class)
+              .hasMessage("ByteBuffer parameters must all be direct, or must all be indirect");
+        }
         assertUnconsumed(key, 2, 3);
         assertUnconsumed(timestamp, 3, 11);
       }

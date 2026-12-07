@@ -2667,21 +2667,29 @@ public class RocksDB extends RocksObject {
    *
    * <p>Each input uses its position and limit. On success, each position is set
    * to its limit; limits are unchanged. On failure, positions are unchanged.
-   * Only direct buffers are supported.
+   * All inputs must be direct buffers or all must be array-backed heap buffers.
    *
    * @param writeOpts write policy
    * @param key logical key without a timestamp suffix, using its position and limit
    * @param timestamp timestamp bytes matching the comparator's format and length, using its
    *     position and limit
    *
-   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws RocksDBException if inputs mix direct and heap buffers, or the native deletion fails,
+   *     including invalid timestamps
    */
   public void delete(final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp)
       throws RocksDBException {
-    assert key.isDirect();
-    assert timestamp.isDirect();
-    deleteDirectWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, key.position(),
-        key.remaining(), timestamp, timestamp.position(), timestamp.remaining());
+    if (key.isDirect() && timestamp.isDirect()) {
+      deleteDirectWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, key.position(),
+          key.remaining(), timestamp, timestamp.position(), timestamp.remaining());
+    } else if (!key.isDirect() && !timestamp.isDirect()) {
+      assert key.hasArray();
+      assert timestamp.hasArray();
+      delete(writeOpts, key.array(), key.arrayOffset() + key.position(), key.remaining(),
+          timestamp.array(), timestamp.arrayOffset() + timestamp.position(), timestamp.remaining());
+    } else {
+      throw new RocksDBException(BB_ALL_DIRECT_OR_INDIRECT);
+    }
     key.position(key.limit());
     timestamp.position(timestamp.limit());
   }
@@ -2698,7 +2706,7 @@ public class RocksDB extends RocksObject {
    *
    * <p>Each input uses its position and limit. On success, each position is set
    * to its limit; limits are unchanged. On failure, positions are unchanged.
-   * Only direct buffers are supported.
+   * All inputs must be direct buffers or all must be array-backed heap buffers.
    *
    * @param columnFamilyHandle target column family, including the default handle
    * @param writeOpts write policy
@@ -2706,15 +2714,24 @@ public class RocksDB extends RocksObject {
    * @param timestamp timestamp bytes matching the comparator's format and length, using its
    *     position and limit
    *
-   * @throws RocksDBException if the native deletion fails, including invalid timestamps
+   * @throws RocksDBException if inputs mix direct and heap buffers, or the native deletion fails,
+   *     including invalid timestamps
    */
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final ByteBuffer key, final ByteBuffer timestamp) throws RocksDBException {
-    assert key.isDirect();
-    assert timestamp.isDirect();
-    deleteDirectWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_,
-        writeOpts.nativeHandle_, key, key.position(), key.remaining(), timestamp,
-        timestamp.position(), timestamp.remaining());
+    if (key.isDirect() && timestamp.isDirect()) {
+      deleteDirectWithTimestamp(nativeHandle_, columnFamilyHandle.nativeHandle_,
+          writeOpts.nativeHandle_, key, key.position(), key.remaining(), timestamp,
+          timestamp.position(), timestamp.remaining());
+    } else if (!key.isDirect() && !timestamp.isDirect()) {
+      assert key.hasArray();
+      assert timestamp.hasArray();
+      delete(columnFamilyHandle, writeOpts, key.array(), key.arrayOffset() + key.position(),
+          key.remaining(), timestamp.array(), timestamp.arrayOffset() + timestamp.position(),
+          timestamp.remaining());
+    } else {
+      throw new RocksDBException(BB_ALL_DIRECT_OR_INDIRECT);
+    }
     key.position(key.limit());
     timestamp.position(timestamp.limit());
   }
@@ -2897,14 +2914,19 @@ public class RocksDB extends RocksObject {
    *
    * @param writeOpt WriteOptions to be used with delete operation
    * @param key Key to delete within database. It is using position and limit.
-   *     Supports direct buffer only.
+   *     Supports direct and array-backed heap buffers. On success, the position is set to
+   *     the limit; the limit is unchanged. On failure, the position is unchanged.
    *
    * @throws RocksDBException thrown if error happens in underlying
    *    native library.
    */
   public void delete(final WriteOptions writeOpt, final ByteBuffer key) throws RocksDBException {
-    assert key.isDirect();
-    deleteDirect(nativeHandle_, writeOpt.nativeHandle_, key, key.position(), key.remaining(), 0);
+    if (key.isDirect()) {
+      deleteDirect(nativeHandle_, writeOpt.nativeHandle_, key, key.position(), key.remaining(), 0);
+    } else {
+      assert key.hasArray();
+      delete(writeOpt, key.array(), key.arrayOffset() + key.position(), key.remaining());
+    }
     key.position(key.limit());
   }
 
@@ -2917,16 +2939,22 @@ public class RocksDB extends RocksObject {
    *     instance
    * @param writeOpt WriteOptions to be used with delete operation
    * @param key Key to delete within database. It is using position and limit.
-   *     Supports direct buffer only.
+   *     Supports direct and array-backed heap buffers. On success, the position is set to
+   *     the limit; the limit is unchanged. On failure, the position is unchanged.
    *
    * @throws RocksDBException thrown if error happens in underlying
    *    native library.
    */
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpt,
       final ByteBuffer key) throws RocksDBException {
-    assert key.isDirect();
-    deleteDirect(nativeHandle_, writeOpt.nativeHandle_, key, key.position(), key.remaining(),
-        columnFamilyHandle.nativeHandle_);
+    if (key.isDirect()) {
+      deleteDirect(nativeHandle_, writeOpt.nativeHandle_, key, key.position(), key.remaining(),
+          columnFamilyHandle.nativeHandle_);
+    } else {
+      assert key.hasArray();
+      delete(columnFamilyHandle, writeOpt, key.array(), key.arrayOffset() + key.position(),
+          key.remaining());
+    }
     key.position(key.limit());
   }
 
