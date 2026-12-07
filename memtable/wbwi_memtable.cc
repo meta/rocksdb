@@ -5,7 +5,13 @@
 
 #include "memtable/wbwi_memtable.h"
 
+#include <algorithm>
+#include <new>
+
 #include "db/memtable.h"
+#include "memory/arena.h"
+#include "port/likely.h"
+#include "table/multiget_context.h"
 
 namespace ROCKSDB_NAMESPACE {
 

@@ -11,21 +11,24 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#include "cache/cache_entry_roles.h"
 #include "cache/cache_reservation_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "memtable/flush_initiator.h"
 #include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
 #include "util/atomic.h"
-#include "util/coding.h"
 #include "util/mutexlock.h"
 #include "util/threadpool_imp.h"
 
