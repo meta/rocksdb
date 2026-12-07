@@ -6,7 +6,10 @@
 #include "db/blob/blob_file_cache.h"
 
 #include <cassert>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
@@ -16,9 +19,12 @@
 #include "file/writable_file_writer.h"
 #include "options/cf_options.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"

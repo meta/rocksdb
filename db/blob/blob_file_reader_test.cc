@@ -5,21 +5,26 @@
 
 #include "db/blob/blob_file_reader.h"
 
+#include <array>
 #include <cassert>
+#include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "db/blob/blob_contents.h"
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
 #include "env/composite_env_wrapper.h"
 #include "env/mock_env.h"
+#include "file/file_prefetch_buffer.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
 #include "file/writable_file_writer.h"
 #include "options/cf_options.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"

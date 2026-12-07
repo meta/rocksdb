@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -16,13 +17,16 @@
 
 #include "file/random_access_file_reader.h"
 #include "file/writable_file_writer.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/table.h"
 #include "table/format.h"
 #include "test_util/sync_point.h"
+#include "util/aligned_buffer.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/crc32c.h"
 
 namespace ROCKSDB_NAMESPACE {

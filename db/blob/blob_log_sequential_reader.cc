@@ -6,8 +6,16 @@
 
 #include "db/blob/blob_log_sequential_reader.h"
 
+#include <cassert>
+#include <cstddef>
+#include <utility>
+
 #include "file/random_access_file_reader.h"
 #include "monitoring/statistics_impl.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {

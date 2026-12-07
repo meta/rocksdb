@@ -18,13 +18,17 @@
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_write_batch_transformer.h"
 #include "port/port.h"
+#include "rocksdb/blob_file_partition_strategy.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/options.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 #include "util/hash_containers.h"
 namespace ROCKSDB_NAMESPACE {
 
