@@ -14,6 +14,7 @@
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/compaction/file_pri.h"
+#include "options/options_helper.h"
 #include "rocksdb/advanced_options.h"
 #include "table/mock_table.h"
 #include "table/unique_id_impl.h"
@@ -1762,6 +1763,101 @@ TEST_F(CompactionPickerTest, FIFOToHotAndWarm) {
     ASSERT_EQ(compaction->GetOutputTemperature(), Temperature::kWarm);
     ASSERT_EQ(1U, compaction->num_input_files(0));
     ASSERT_EQ(1U, compaction->input(0, 0)->fd.GetNumber());
+  }
+}
+
+TEST_F(CompactionPickerTest, FIFOTemperatureChangeOnlyIfOutputDiffers) {
+  // A file is picked only if the compaction would give it a different
+  // temperature. A threshold temperature of kUnknown is no output temperature
+  // override, so the output gets the temperature Compaction would give it
+  // without an override.
+  constexpr Temperature kNotPicked = Temperature::kLastTemperature;
+  struct TestCase {
+    Temperature threshold_temperature;
+    Temperature default_write_temperature;
+    // FIFO sanitizes this to kUnknown on DB::Open(), but SetOptions() does not
+    Temperature last_level_temperature;
+    Temperature file_temperature;
+    Temperature expected_output_temperature;
+  };
+  const TestCase kTestCases[] = {
+      // Rewriting would keep the file's temperature
+      {Temperature::kUnknown, Temperature::kHot, Temperature::kUnknown,
+       Temperature::kHot, kNotPicked},
+      {Temperature::kUnknown, Temperature::kHot, Temperature::kCold,
+       Temperature::kCold, kNotPicked},
+      // A file already at the threshold temperature
+      {Temperature::kUnknown, Temperature::kHot, Temperature::kUnknown,
+       Temperature::kUnknown, kNotPicked},
+      {Temperature::kUnknown, Temperature::kHot, Temperature::kCold,
+       Temperature::kUnknown, kNotPicked},
+      {Temperature::kWarm, Temperature::kHot, Temperature::kUnknown,
+       Temperature::kWarm, kNotPicked},
+      // Rewriting changes the file's temperature
+      {Temperature::kUnknown, Temperature::kHot, Temperature::kUnknown,
+       Temperature::kCold, Temperature::kHot},
+      {Temperature::kUnknown, Temperature::kHot, Temperature::kCold,
+       Temperature::kHot, Temperature::kCold},
+      {Temperature::kUnknown, Temperature::kUnknown, Temperature::kCold,
+       Temperature::kWarm, Temperature::kCold},
+      {Temperature::kUnknown, Temperature::kUnknown, Temperature::kUnknown,
+       Temperature::kCold, Temperature::kUnknown},
+      {Temperature::kWarm, Temperature::kHot, Temperature::kUnknown,
+       Temperature::kHot, Temperature::kWarm},
+      {Temperature::kWarm, Temperature::kWarm, Temperature::kUnknown,
+       Temperature::kHot, Temperature::kWarm},
+  };
+  const uint64_t kThreshold = 1000;
+  for (const TestCase& tc : kTestCases) {
+    SCOPED_TRACE(
+        "threshold=" + temperature_to_string[tc.threshold_temperature] +
+        " default_write=" +
+        temperature_to_string[tc.default_write_temperature] +
+        " last_level=" + temperature_to_string[tc.last_level_temperature] +
+        " file=" + temperature_to_string[tc.file_temperature]);
+    NewVersionStorage(1, kCompactionStyleFIFO);
+    fifo_options_.max_table_files_size = 1000000000;
+    fifo_options_.file_temperature_age_thresholds = {
+        {tc.threshold_temperature, kThreshold}};
+    mutable_cf_options_.compaction_options_fifo = fifo_options_;
+    mutable_cf_options_.default_write_temperature =
+        tc.default_write_temperature;
+    mutable_cf_options_.last_level_temperature = tc.last_level_temperature;
+
+    ImmutableOptions fifo_ioptions = ioptions_;
+    fifo_ioptions.compaction_style = kCompactionStyleFIFO;
+    // As file_temperature_age_thresholds requires, so that the compaction
+    // outputs to the last level
+    fifo_ioptions.num_levels = 1;
+    FIFOCompactionPicker fifo_compaction_picker(fifo_ioptions, &icmp_);
+
+    int64_t current_time = 0;
+    ASSERT_OK(Env::Default()->GetCurrentTime(&current_time));
+    // Far past the threshold, so that the file stays eligible however slowly
+    // the test runs
+    const uint64_t newest_key_time =
+        static_cast<uint64_t>(current_time) - 100 * kThreshold;
+    Add(0, 1U, "200", "300", 100000, 0, 100, 200, 0, false, tc.file_temperature,
+        kUnknownOldestAncestorTime, newest_key_time);
+    UpdateVersionStorageInfo();
+
+    std::unique_ptr<Compaction> compaction(
+        fifo_compaction_picker.PickCompaction(
+            cf_name_, mutable_cf_options_, mutable_db_options_,
+            /*existing_snapshots=*/{}, /*snapshot_checker=*/nullptr,
+            vstorage_.get(), &log_buffer_, /*full_history_ts_low=*/""));
+    if (tc.expected_output_temperature == kNotPicked) {
+      ASSERT_FALSE(fifo_compaction_picker.NeedsCompaction(vstorage_.get()));
+      ASSERT_EQ(compaction.get(), nullptr);
+    } else {
+      ASSERT_TRUE(fifo_compaction_picker.NeedsCompaction(vstorage_.get()));
+      ASSERT_NE(compaction.get(), nullptr);
+      ASSERT_EQ(compaction->compaction_reason(),
+                CompactionReason::kChangeTemperature);
+      ASSERT_EQ(compaction->GetOutputTemperature(),
+                tc.expected_output_temperature);
+      ASSERT_EQ(1U, compaction->num_input_files(0));
+    }
   }
 }
 
