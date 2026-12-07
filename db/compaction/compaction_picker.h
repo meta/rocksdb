@@ -157,6 +157,17 @@ class CompactionPicker {
                                   const Slice& largest_user_key, int level,
                                   bool range_limit_exclusive) const;
 
+  // A running compaction can move newer data from above an imported level to
+  // below it, even when it produces no output at the imported level itself.
+  bool RangeOverlapsCompactionCrossingLevel(const Slice& smallest_user_key,
+                                            const Slice& largest_user_key,
+                                            int level) const;
+
+  // A bottommost L0 output may discard deletions or zero sequences using its
+  // picked Version; installing older data below it invalidates that decision.
+  bool RangeOverlapsBottommostL0Compaction(const Slice& smallest_user_key,
+                                           const Slice& largest_user_key) const;
+
   // Stores the minimal range that covers all entries in inputs in
   // *smallest, *largest.
   // REQUIRES: inputs is not empty
@@ -234,8 +245,13 @@ class CompactionPicker {
                              int output_level, int* parent_index,
                              const FileMetaData* starting_l0_file = nullptr);
 
-  // Register this compaction in the set of running compactions
+  // Register this compaction in the set of running compactions. The
+  // one-argument form preserves placeholder-only handling for external
+  // ingestion; ordinary compactions still register their actual L0 inputs.
   void RegisterCompaction(Compaction* c);
+
+  // External ingestion may reserve real L0 files as well as placeholders.
+  void RegisterCompaction(Compaction* c, bool has_live_l0_inputs);
 
   // Remove this compaction from the set of running compactions
   void UnregisterCompaction(Compaction* c);

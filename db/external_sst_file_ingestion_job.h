@@ -4,8 +4,11 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "db/column_family.h"
@@ -17,6 +20,7 @@
 #include "options/db_options.h"
 #include "rocksdb/db.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/lsm_edit.h"
 #include "rocksdb/sst_file_writer.h"
 #include "util/autovector.h"
 
@@ -24,6 +28,45 @@ namespace ROCKSDB_NAMESPACE {
 
 class Directories;
 class SystemClock;
+struct JobContext;
+
+// Owned LSM-edit policy and layout for one ingestion job. LSM-edit sequence,
+// deletion and rewrite decisions use this spec; ordinary ingestion's options
+// retain their separate contract, including its snapshot_consistency flag.
+struct LsmEditJobSpec {
+  // Target level of each file, parallel to the paths passed to Prepare().
+  std::vector<int> levels;
+
+  LsmEditDeletionMode deletion_mode = LsmEditDeletionMode::kFilesInRange;
+
+  bool allow_replacement_file_relocation = false;
+
+  bool merge_incoming_files = false;
+  bool merge_existing_files = false;
+  bool split_existing_files = false;
+  bool snapshot_consistency = true;
+  bool has_snapshot_checker = false;
+  std::vector<bool> zero_sequence_numbers;
+
+  // Files removed when deletion_mode is kExplicitFiles.
+  std::vector<LsmEditFileDeletion> delete_files;
+  std::vector<LsmEditLevelSplit> level_splits;
+
+  // See LsmEditOptions::probe_straddling_files.
+  bool probe_straddling_files = true;
+
+  bool AllowsNoAddedFiles() const {
+    return deletion_mode == LsmEditDeletionMode::kExplicitFiles &&
+           (!delete_files.empty() || !level_splits.empty());
+  }
+  bool IsPureLevelSplit() const {
+    return !level_splits.empty() && levels.empty() && delete_files.empty();
+  }
+  bool AddsNoData() const {
+    return deletion_mode == LsmEditDeletionMode::kExplicitFiles &&
+           levels.empty();
+  }
+};
 
 struct KeyRangeInfo {
   // Smallest internal key in an external file or for a batch of external files.
@@ -120,6 +163,8 @@ class ExternalFileRangeChecker {
 struct IngestedFileInfo : public KeyRangeInfo {
   // External file path
   std::string external_file_path;
+  // Only this input is normalized; non-reset inputs retain their histories.
+  bool zero_sequence_numbers = false;
   // NOTE: use below two fields for all `*Overlap*` types of checks instead of
   // smallest_internal_key.user_key() and largest_internal_key.user_key().
   // The smallest / largest user key contained in the file for key range checks.
@@ -139,6 +184,7 @@ struct IngestedFileInfo : public KeyRangeInfo {
   uint64_t num_entries;
   // total number of range deletions in external file
   uint64_t num_range_deletions;
+  bool entry_stats_initialized = false;
   // Id of column family this file should be ingested into
   uint32_t cf_id;
   // TableProperties read from external file
@@ -188,9 +234,17 @@ struct IngestedFileInfo : public KeyRangeInfo {
   // file is already in the DB directory and must not be unlinked as a caller
   // input when move_files is enabled.
   bool generated_for_ingestion = false;
+  bool table_creation_announced = false;
+  bool existing_file = false;
+  bool registered_with_sst_file_manager = false;
+  uint64_t oldest_ancestor_time = 0;
 
   SequenceNumber largest_seqno = kMaxSequenceNumber;
   SequenceNumber smallest_seqno = kMaxSequenceNumber;
+
+  // Level this file must be installed at, as declared through
+  // DB::ApplyLsmEdit(). Negative means the job picks the level itself.
+  int declared_level = -1;
 };
 
 // A batch of files.
@@ -252,30 +306,42 @@ Status CheckExternalFileNotTooOld(const std::string& file_path,
                                   const MutableCFOptions& mutable_cf_options,
                                   Logger* info_log);
 
+// Stages changes for one column family against a referenced SuperVersion.
+// Preparation links or copies inputs, builds requested rewrites and records
+// validated file identities without holding the DB mutex. The DB driver
+// revalidates the destination before Run constructs the VersionEdit with writes
+// stopped and the mutex held. Reservations protect the edit through
+// installation; cleanup releases staged data while preserving quarantined
+// outputs.
 class ExternalSstFileIngestionJob {
  public:
   ExternalSstFileIngestionJob(
-      VersionSet* versions, ColumnFamilyData* cfd,
+      VersionSet* versions, ColumnFamilyDataRef cfd_ref,
       const ImmutableDBOptions& db_options,
       const MutableDBOptions& mutable_db_options, const EnvOptions& env_options,
       const ShardedSnapshotList* db_snapshots,
       const IngestExternalFileOptions& ingestion_options,
-      Directories* directories, EventLogger* event_logger,
-      const std::shared_ptr<IOTracer>& io_tracer)
-      : clock_(db_options.clock),
+      std::optional<LsmEditJobSpec> lsm_edit_spec, Directories* directories,
+      EventLogger* event_logger, const std::shared_ptr<IOTracer>& io_tracer,
+      std::shared_ptr<JobContext> rewrite_snapshot_context, int job_id)
+      : cfd_ref_(std::move(cfd_ref)),
+        clock_(db_options.clock),
         fs_(db_options.fs, io_tracer),
         versions_(versions),
-        cfd_(cfd),
-        ucmp_(cfd ? cfd->user_comparator() : nullptr),
+        cfd_(cfd_ref_.get()),
+        ucmp_(cfd_ ? cfd_->user_comparator() : nullptr),
         file_range_checker_(ucmp_),
         db_options_(db_options),
         mutable_db_options_(mutable_db_options),
         env_options_(env_options),
         db_snapshots_(db_snapshots),
         ingestion_options_(ingestion_options),
+        lsm_edit_spec_(std::move(lsm_edit_spec)),
+        rewrite_snapshot_context_(std::move(rewrite_snapshot_context)),
         directories_(directories),
         event_logger_(event_logger),
         job_start_time_(clock_->NowMicros()),
+        job_id_(job_id),
         max_assigned_seqno_(0),
         io_tracer_(io_tracer) {
     assert(directories != nullptr);
@@ -301,7 +367,9 @@ class ExternalSstFileIngestionJob {
     return ingestion_options_;
   }
 
-  // Prepare the job by copying external files into the DB.
+  // Stage inputs and requested rewrites, validate their histories and record
+  // probes against `sv`. REQUIRES: DB mutex not held; `sv` referenced
+  // throughout.
   Status Prepare(const std::vector<std::string>& external_files_paths,
                  const std::vector<std::string>& files_checksums,
                  const std::vector<std::string>& files_checksum_func_names,
@@ -320,11 +388,31 @@ class ExternalSstFileIngestionJob {
   // Thread-safe
   Status NeedsFlush(bool* flush_needed, SuperVersion* super_version);
 
+  // Reject currently known admission failures before write queues are entered.
+  // Referenced SuperVersion; DB mutex not held. Run() rechecks after fencing.
+  Status ValidateLsmEditBeforeWriteStall(SuperVersion* sv) const;
+
   void SetFlushedBeforeRun() { flushed_before_run_ = true; }
+  void PreserveQuarantinedFiles(const autovector<uint64_t>& files);
+
+  // Probe previously unseen straddlers against a referenced SuperVersion.
+  // REQUIRES: DB mutex not held.
+  Status RefreshStraddlingFileProbes(SuperVersion* sv);
+  bool ShouldProbeStraddlingFiles() const;
+  bool NeedsSurvivingSequenceValidation() const;
+  Status ValidatePreservedRangeFlushBoundary(SuperVersion* sv) const;
+  // Call without the DB mutex, while the supplied Version remains referenced.
+  Status RevalidateDeclaredLevelSurvivors(
+      const VersionStorageInfo* vstorage) const;
 
   // Will execute the ingestion job and prepare edit() to be applied.
   // REQUIRES: Mutex held
   Status Run();
+
+  // Prevent new compaction picks after write-queue admission through validation
+  // and installation. The preliminary flush runs before this gate.
+  // REQUIRES: Mutex held. Released by UnregisterRange(), including failed Run.
+  void BeginLsmEditInstallation();
 
   // Register key range involved in this ingestion job
   // to prevent key range conflict with other ongoing compaction/file ingestion.
@@ -348,6 +436,7 @@ class ExternalSstFileIngestionJob {
   void Cleanup(const Status& status);
 
   VersionEdit* edit() { return &edit_; }
+  const VersionEdit* edit() const { return &edit_; }
 
   const autovector<IngestedFileInfo>& files_to_ingest() const {
     return files_to_ingest_;
@@ -370,6 +459,23 @@ class ExternalSstFileIngestionJob {
     return ingestion_options_.file_opening_threads;
   }
 
+  bool IsLsmEdit() const { return lsm_edit_spec_.has_value(); }
+
+  bool RequiresLsmEditSnapshotFence() const {
+    return lsm_edit_spec_ && !lsm_edit_spec_->IsPureLevelSplit();
+  }
+
+  void SetLsmEditVersionNumber(uint64_t version_number) {
+    assert(IsLsmEdit());
+    lsm_edit_version_number_ = version_number;
+  }
+
+  uint64_t LsmEditVersionNumber() const { return lsm_edit_version_number_; }
+
+  bool AssignsLsmEditGlobalSeqnos() const {
+    return assign_lsm_edit_global_seqnos_;
+  }
+
   size_t NumFilesToPrepare(
       size_t num_external_files,
       const std::optional<RangeOpt>& atomic_replace_range) const;
@@ -389,6 +495,19 @@ class ExternalSstFileIngestionJob {
       const std::optional<RangeOpt>& atomic_replace_range) const;
 
   bool HasPartialOverlap(const VersionStorageInfo* vstorage) const;
+  Status ValidateDeclaredLevelPlacement(SuperVersion* sv);
+  bool DeclaredFileFitsInStorage(
+      const IngestedFileInfo* file, int level,
+      const VersionStorageInfo* storage,
+      const VersionEdit::DeletedFiles& deleted) const;
+  Status RevalidateStraddlingFileProbes(
+      const autovector<std::pair<int, const FileMetaData*>>& files) const;
+
+  // Prepare and pre-admission Refresh probe their referenced Versions.
+  // Refresh after queue admission includes files published by preflush.
+  // Run revalidates retained straddler identities against the checked set;
+  // subsequent layout changes return TryAgain.
+  Status PrepareStraddlingFileProbes(SuperVersion* sv);
 
   Status PrepareAtomicReplaceRangeTombstone(const Slice& start,
                                             const Slice& limit,
@@ -396,6 +515,36 @@ class ExternalSstFileIngestionJob {
                                             SuperVersion* super_version);
 
   void ActivateAtomicReplaceRangeTombstone();
+
+  Status PickLsmEditTombstoneLevel(
+      const autovector<std::pair<int, const FileMetaData*>>& straddling_files);
+
+  void RelocateLsmEditReplacementFiles(int tombstone_level);
+
+  // Implements merge_incoming_files, optionally including destination inputs.
+  Status MergeIncomingFiles(SuperVersion* sv, uint64_t next_file_number);
+  FSDirectory* GetDataDir(size_t path_id) const;
+  // Implements split_existing_files around the incoming range's two bounds.
+  Status SplitExistingFiles(SuperVersion* sv, uint64_t next_file_number);
+  // Implements level_splits across every selected SST and arbitrary cut points.
+  Status SplitDeclaredLevels(SuperVersion* sv, uint64_t next_file_number);
+  Status ValidateLevelSplits() const;
+  // Tests the fresh-sequence contract documented in rocksdb/lsm_edit.h.
+  bool QualifiesForLsmEditGlobalSeqnos() const;
+  Status ValidateLevelSplitSurvivors(const VersionStorageInfo* storage) const;
+  std::vector<Slice> FileSplitPoints(const FileMetaData& file,
+                                     const LsmEditLevelSplit& split) const;
+
+  void SelectExistingMergeInputs(int level, const KeyRangeInfo& incoming_range,
+                                 SuperVersion* sv);
+  Status AddRewrittenExistingFileDeletions(const VersionStorageInfo* storage);
+
+  // Writes one output for a merge or split partition; output_bounds clips
+  // entries/tombstones for a split and is null for a full merged output.
+  Status BuildMergedFile(const std::vector<IngestedFileInfo*>& inputs,
+                         int level, uint64_t file_number, SuperVersion* sv,
+                         IngestedFileInfo* output,
+                         const RangeOpt* output_bounds);
 
   Status ResetTableReader(const std::string& external_file,
                           uint64_t new_file_number,
@@ -476,6 +625,70 @@ class ExternalSstFileIngestionJob {
       SequenceNumber* assigned_seqno,
       std::optional<int> prev_batch_uppermost_level);
 
+  // Validate the levels declared through DB::ApplyLsmEdit() and record each on
+  // its IngestedFileInfo. `external_files_paths` is only used for error
+  // messages.
+  Status RecordDeclaredLevels(
+      const std::vector<std::string>& external_files_paths);
+
+  // Assign the generated covering tombstone first, followed by replacement
+  // files from deeper to shallower levels, preserving input order within L0.
+  // REQUIRES: Mutex held
+  Status AssignLsmEditGlobalSequenceNumbers(SequenceNumber last_seqno);
+
+  // Verify that overlapping files declared at different levels preserve the
+  // LSM invariant that an entry in the shallower level is newer than an
+  // intersecting entry in the deeper level, or both points have sequence zero
+  // and use source priority. Overlapping L0 runs use input order and may tie.
+  // A range tombstone must be strictly newer than the points it deletes.
+  Status ValidateDeclaredLevelSequenceOrder(SuperVersion* super_version);
+
+  // Verify that added files also preserve sequence-number ordering against
+  // overlapping live files not removed by this edit.
+  // Preparation uses a pinned Version and runs without the DB mutex.
+  Status ValidateDeclaredLevelSurvivingFileSequenceOrder(
+      SuperVersion* super_version);
+  struct DeclaredLevelSurvivor {
+    size_t added_index;
+    int level;
+    const FileMetaData* file;
+  };
+  std::vector<DeclaredLevelSurvivor> GetDeclaredLevelSurvivors(
+      const VersionStorageInfo* vstorage,
+      const VersionEdit::DeletedFiles& deleted) const;
+
+  // Add `file` to edit_ and to the synthetic compaction inputs that block
+  // concurrent compactions until the MANIFEST edit is durable.
+  Status DeleteLiveFile(int level, const FileMetaData* file);
+
+  // Validate the caller-declared deletions against the current Version and
+  // add them to edit_.
+  // REQUIRES: Mutex held
+  Status AddExplicitFileDeletions(const VersionStorageInfo* vstorage);
+
+  // Validate the level `file_to_ingest` declared through DB::ApplyLsmEdit()
+  // and record it as the picked level. Sequence assignment, including eligible
+  // sequence-zero replacements, is handled separately.
+  // REQUIRES: Mutex held
+  Status UseDeclaredLevelForIngestedFile(IngestedFileInfo* file_to_ingest);
+
+  // Like IngestedFileFitInLevel(), but ignores the files this job is about to
+  // remove, so a declared level occupied only by doomed files is still usable.
+  // REQUIRES: Mutex held
+  bool DeclaredFileFitsInLevel(const IngestedFileInfo* file_to_ingest,
+                               int level) const;
+
+  // Verify that no key in [start, limit) survives outside the files the edit
+  // is about to delete, so that installing `add_files` with their own sequence
+  // numbers cannot shadow or resurrect existing data. `straddling_files` are
+  // the files that overlap the range without being contained in it, paired
+  // with their level; each is probed with an iterator.
+  // REQUIRES: Referenced SuperVersion; DB mutex not held.
+  Status ProbeStraddlingFiles(
+      SuperVersion* super_version,
+      const autovector<std::pair<int, const FileMetaData*>>& straddling_files,
+      bool* contains_entries);
+
   // File that we want to ingest behind always goes to the lowest level;
   // we just check that it fits in the level, that the CF allows ingest_behind,
   // and that we don't have 0 seqnums at the upper levels.
@@ -501,7 +714,7 @@ class ExternalSstFileIngestionJob {
   // Create equivalent `Compaction` objects to this file ingestion job
   // , which will be used to check range conflict with other ongoing
   // compactions.
-  void CreateEquivalentFileIngestingCompactions();
+  Status CreateEquivalentFileIngestingCompactions();
 
   // Add `file` at `level` to the files deleted by this job's atomic replace.
   // Fails if `file` is already being compacted.
@@ -510,7 +723,11 @@ class ExternalSstFileIngestionJob {
 
   // Remove all the internal files created, called when ingestion job fails.
   void DeleteInternalFiles();
+  Status RegisterGeneratedFile(IngestedFileInfo* file);
+  Status DeleteInternalFile(IngestedFileInfo* file);
 
+  // Releases last, after snapshots, table readers and staged-file metadata.
+  ColumnFamilyDataRef cfd_ref_;
   SystemClock* clock_;
   FileSystemPtr fs_;
   VersionSet* versions_;
@@ -518,12 +735,29 @@ class ExternalSstFileIngestionJob {
   const Comparator* ucmp_;
   ExternalFileRangeChecker file_range_checker_;
   const ImmutableDBOptions& db_options_;
-  const MutableDBOptions& mutable_db_options_;
-  const EnvOptions& env_options_;
+  // Preparation runs without the DB mutex; retain owned option snapshots.
+  const MutableDBOptions mutable_db_options_;
+  const EnvOptions env_options_;
   const ShardedSnapshotList* db_snapshots_;
   autovector<IngestedFileInfo> files_to_ingest_;
+  autovector<IngestedFileInfo> merged_input_files_;
+  autovector<IngestedFileInfo> merged_existing_files_;
+  // Original identities replaced by destination merge/split outputs.
+  std::vector<LsmEditFileDeletion> rewritten_existing_deletions_;
+  // Sorted identities whose sequence histories were validated in preparation;
+  // newly flushed L0 files can also pass commit via strict metadata ordering.
+  std::vector<std::pair<int, uint64_t>> prepared_sequence_survivors_;
+  VersionEdit::DeletedFiles sequence_validation_deletions_;
+  SequenceNumber max_merged_input_seqno_ = 0;
   std::vector<FileBatchInfo> file_batches_to_ingest_;
   const IngestExternalFileOptions ingestion_options_;
+  // Set when this job backs a DB::ApplyLsmEdit() call rather than an ingestion.
+  const std::optional<LsmEditJobSpec> lsm_edit_spec_;
+  bool requires_source_priority_for_equal_sequences_ = false;
+  // History pinned while rewriting live files or merging snapshot-visible
+  // inputs; shared by all column families prepared in this call.
+  std::shared_ptr<JobContext> rewrite_snapshot_context_;
+  bool assign_lsm_edit_global_seqnos_ = false;
   std::optional<KeyRangeInfo> atomic_replace_range_;
   std::optional<IngestedFileInfo> atomic_replace_range_tombstone_;
   bool atomic_replace_range_tombstone_active_{false};
@@ -531,7 +765,9 @@ class ExternalSstFileIngestionJob {
   EventLogger* event_logger_;
   VersionEdit edit_;
   uint64_t job_start_time_;
+  int job_id_;
   SequenceNumber max_assigned_seqno_;
+  uint64_t lsm_edit_version_number_ = 0;
   // Set in ExternalSstFileIngestionJob::Prepare(), if true all files are
   // ingested in L0
   bool files_overlap_{false};
@@ -540,20 +776,29 @@ class ExternalSstFileIngestionJob {
   // Flag indicating whether the column family is flushed after `Prepare` and
   // before `Run`.
   bool flushed_before_run_{false};
+  bool lsm_edit_installation_registered_{false};
 
   // Below are variables used in (un)registering range for this ingestion job
   //
   // FileMetaData used in inputs of compactions equivalent to this ingestion
   // job
   std::vector<FileMetaData*> compaction_input_metdatas_;
+  // Live files this edit deletes. These are real Version metadata pointers, not
+  // copies, so their being_compacted flag is cleared before unregistering.
+  std::vector<std::pair<int, const FileMetaData*>>
+      deleted_file_compaction_inputs_;
   // Compactions equivalent to this ingestion job
   std::vector<Compaction*> file_ingesting_compactions_;
 
-  // Existing files deleted by atomic replace. Their version is retained until
-  // UnregisterRange() clears their being_compacted flags.
-  std::vector<FileMetaData*> files_to_replace_;
+  // Retain the current Version until deleted-file reservations are released.
   Version* files_to_replace_version_{nullptr};
-  bool files_to_replace_marked_{false};
+  // Immutable file identities whose contents were checked against the edit's
+  // range. Nonempty identities can be retained only by a covering tombstone.
+  std::set<std::pair<int, uint64_t>> prepared_empty_straddlers_;
+  std::set<std::pair<int, uint64_t>> prepared_nonempty_straddlers_;
+  // Failed MANIFEST writes can leave these outputs needed by recovery.
+  std::set<uint64_t> quarantined_files_;
+  bool declared_placement_validated_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

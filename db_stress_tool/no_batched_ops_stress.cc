@@ -2686,20 +2686,29 @@ class NonBatchedOpsStressTest : public StressTest {
   void TestIngestExternalFile(ThreadState* thread,
                               const std::vector<int>& rand_column_families,
                               const std::vector<int64_t>& rand_keys) override {
+    const bool use_lsm_edit =
+        !FLAGS_use_txn && options_.comparator->timestamp_size() == 0 &&
+        options_.table_factory->GetOptions<BlockBasedTableOptions>() !=
+            nullptr &&
+        FLAGS_ingest_external_file_width >= 2 &&
+        thread->rand.OneInOpt(FLAGS_ingest_external_file_lsm_edit_one_in);
     // When true, we create two sst files, the first one with regular puts for
     // a continuous range of keys, the second one with a standalone range
     // deletion for all the keys. This is to exercise the standalone range
     // deletion file's compaction input optimization.
-    bool test_standalone_range_deletion = thread->rand.OneInOpt(
-        FLAGS_test_ingest_standalone_range_deletion_one_in);
+    bool test_standalone_range_deletion =
+        !use_lsm_edit &&
+        thread->rand.OneInOpt(
+            FLAGS_test_ingest_standalone_range_deletion_one_in);
     bool test_atomic_replace_range =
         !test_standalone_range_deletion &&
-        thread->rand.OneInOpt(FLAGS_ingest_external_file_atomic_replace_one_in);
+        (use_lsm_edit || thread->rand.OneInOpt(
+                             FLAGS_ingest_external_file_atomic_replace_one_in));
     // When true, reuse the writer's metadata via IngestExternalFileArg's
     // file_infos so ingestion skips re-opening and scanning the file. Not
     // combined with the standalone range deletion mode (a range-del-only file).
     bool use_file_info =
-        !test_standalone_range_deletion &&
+        !use_lsm_edit && !test_standalone_range_deletion &&
         thread->rand.OneInOpt(FLAGS_ingest_external_file_use_file_info_one_in);
 
     Status s;
@@ -2711,13 +2720,17 @@ class NonBatchedOpsStressTest : public StressTest {
     int64_t key_limit = std::min(shared->GetMaxKey(),
                                  key_base + FLAGS_ingest_external_file_width);
     if (test_atomic_replace_range) {
+      std::optional<MutexLock> selection_lock;
+      if (use_lsm_edit) {
+        selection_lock.emplace(shared->GetMutexForKey(column_family, 0));
+      }
       auto range = PickAtomicReplaceRange(
           thread, db_, column_families_[column_family], shared);
       if (range.has_value()) {
         key_base = range->first;
         key_limit = range->second;
       } else {
-        test_atomic_replace_range = false;
+        test_atomic_replace_range = use_lsm_edit;
       }
     }
     std::vector<std::unique_ptr<MutexLock>> range_locks;
@@ -2951,7 +2964,8 @@ class NonBatchedOpsStressTest : public StressTest {
           << ", test_atomic_replace_range: " << test_atomic_replace_range
           << ", use_prepare_commit: " << use_prepare_commit
           << ", use_separate_prepare_calls: " << use_separate_prepare_calls
-          << ", use_file_info: " << use_file_info;
+          << ", use_file_info: " << use_file_info
+          << ", use_lsm_edit: " << use_lsm_edit;
       IngestExternalFileArg arg;
       arg.column_family = column_families_[column_family];
       arg.external_files = external_files;
@@ -2970,7 +2984,67 @@ class NonBatchedOpsStressTest : public StressTest {
         }
       }
       bool attempted_atomic_replace = false;
-      if (use_prepare_commit) {
+      bool attempted_lsm_level_split = false;
+      bool lsm_edit_committed = false;
+      if (use_lsm_edit) {
+        LsmEdit edit;
+        edit.column_family = column_families_[column_family];
+        edit.deletion_mode = LsmEditDeletionMode::kFilesInRange;
+        edit.range = RangeOpt(atomic_replace_start, atomic_replace_limit);
+        for (const auto& path : external_files) {
+          LsmEditFile file;
+          file.path = path;
+          file.level = 0;
+          edit.add_files.push_back(std::move(file));
+        }
+        LsmEditOptions lsm_options;
+        lsm_options.move_files = ingest_options.move_files;
+        lsm_options.fill_cache = ingest_options.fill_cache;
+        lsm_options.probe_straddling_files = thread->rand.OneInOpt(2);
+        lsm_options.merge_incoming_files = thread->rand.OneInOpt(4);
+        const auto& current_options =
+            db_->GetOptions(column_families_[column_family]);
+        uint64_t blob_files = 0;
+        if (current_options.num_levels > 1 &&
+            current_options.compaction_style != kCompactionStyleFIFO &&
+            !FLAGS_use_blob_db && !current_options.enable_blob_files &&
+            thread->rand.OneInOpt(4) &&
+            db_->GetIntProperty(column_families_[column_family],
+                                DB::Properties::kNumBlobFiles, &blob_files) &&
+            blob_files == 0) {
+          edit.deletion_mode = LsmEditDeletionMode::kExplicitFiles;
+          edit.range = RangeOpt();
+          edit.add_files.clear();
+          edit.level_splits = {{current_options.num_levels - 1,
+                                {Key(key_base), Key(key_limit)}}};
+          lsm_options.merge_incoming_files = false;
+          lsm_options.allow_blocking_flush = false;
+          // Repartitioning changes files but leaves expected key values intact.
+          dropped_without_commit = true;
+          attempted_lsm_level_split = true;
+        }
+        attempted_atomic_replace = true;
+        if (use_prepare_commit) {
+          std::unique_ptr<FileIngestionHandle> handle;
+          s = db_->PrepareLsmEdit(lsm_options, {edit}, &handle);
+          if (s.ok()) {
+            if (thread->rand.OneInOpt(4)) {
+              if (thread->rand.OneInOpt(2)) {
+                s = handle->Abort();
+              } else {
+                handle.reset();
+              }
+              dropped_without_commit = true;
+            } else {
+              s = db_->CommitFileIngestionHandle(std::move(handle));
+              lsm_edit_committed = s.ok();
+            }
+          }
+        } else {
+          s = db_->ApplyLsmEdit(lsm_options, {edit});
+          lsm_edit_committed = s.ok();
+        }
+      } else if (use_prepare_commit) {
         std::vector<std::unique_ptr<FileIngestionHandle>> handles;
         handles.reserve(use_separate_prepare_calls ? external_files.size() : 1);
         if (use_separate_prepare_calls) {
@@ -3017,10 +3091,38 @@ class NonBatchedOpsStressTest : public StressTest {
         attempted_atomic_replace = test_atomic_replace_range;
         s = db_->IngestExternalFiles({arg});
       }
+      const bool active_lsm_snapshot =
+          use_lsm_edit && s.IsInvalidArgument() &&
+          s.ToString().find("snapshots are active") != std::string::npos;
+      const bool nonempty_lsm_range =
+          use_lsm_edit && s.IsInvalidArgument() &&
+          (s.ToString().find("LSM edit range is not empty") !=
+               std::string::npos ||
+           s.ToString().find(
+               "LSM edit range partially overlaps an existing file and "
+               "probe_straddling_files is disabled") != std::string::npos);
+      const bool mixed_lsm_memtables =
+          use_lsm_edit && s.IsInvalidArgument() &&
+          s.ToString().find(
+              "Preserved-sequence LSM replacement cannot flush memtables "
+              "spanning the range boundary") != std::string::npos;
+      const bool split_blob_race =
+          attempted_lsm_level_split && s.IsNotSupported() &&
+          s.ToString().find(
+              "LSM edit merge cannot resolve this blob reference") !=
+              std::string::npos;
       if (attempted_atomic_replace && !s.ok() &&
-          IsRetryableAtomicReplaceError(s)) {
+          (IsRetryableAtomicReplaceError(s) || active_lsm_snapshot ||
+           nonempty_lsm_range || mixed_lsm_memtables || split_blob_race)) {
         dropped_without_commit = true;
         retryable_atomic_replace_error = true;
+      }
+      if (use_lsm_edit) {
+        if (!attempted_lsm_level_split) {
+          thread->stats.AddLsmRangeResult(lsm_edit_committed);
+        } else if (lsm_edit_committed) {
+          thread->stats.AddLsmLevelSplitCommit();
+        }
       }
     }
     if (!s.ok() || dropped_without_commit) {

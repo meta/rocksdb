@@ -874,6 +874,8 @@ Status CheckpointImpl::ExportColumnFamily(
     // Export of files succeeded. Fill in the metadata information.
     auto result_metadata = new ExportImportFilesMetaData();
     result_metadata->db_comparator_name = handle->GetComparator()->Name();
+    result_metadata->requires_source_priority_for_equal_sequences =
+        db_metadata.requires_source_priority_for_equal_sequences;
     for (const auto& level_metadata : db_metadata.levels) {
       for (const auto& file_metadata : level_metadata.files) {
         LiveFileMetaData live_file_metadata;

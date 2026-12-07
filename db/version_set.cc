@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <list>
 #include <map>
+#include <queue>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -45,6 +46,7 @@
 #include "db/version_edit_handler.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
+#include "file/file_io_listener.h"
 #include "file/file_util.h"
 #include "file/filename.h"
 #include "file/line_file_reader.h"
@@ -2343,6 +2345,8 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
 
   const auto& ioptions = cfd_->ioptions();
   auto* vstorage = storage_info();
+  cf_meta->requires_source_priority_for_equal_sequences =
+      vstorage->RequiresSourcePriorityForEqualSequences();
 
   for (int level = 0; level < cfd_->NumberLevels(); level++) {
     uint64_t level_size = 0;
@@ -2409,6 +2413,8 @@ void Version::GetColumnFamilyMetaData(
 
   const auto& ioptions = cfd_->ioptions();
   auto* vstorage = storage_info();
+  cf_meta->requires_source_priority_for_equal_sequences =
+      vstorage->RequiresSourcePriorityForEqualSequences();
 
   int first_level = (options.level >= 0) ? options.level : 0;
   int last_level =
@@ -3453,6 +3459,13 @@ void VersionStorageInfo::GenerateLevelFilesBrief() {
 void VersionStorageInfo::PrepareForVersionAppend(
     const ImmutableOptions& immutable_options,
     const MutableCFOptions& mutable_cf_options) {
+  PrepareForVersionAppend(immutable_options, mutable_cf_options, nullptr);
+}
+
+void VersionStorageInfo::PrepareForVersionAppend(
+    const ImmutableOptions& immutable_options,
+    const MutableCFOptions& mutable_cf_options,
+    const VersionStorageInfo* reusable_sequence_policies) {
   ComputeCompensatedSizes();
   UpdateNumNonEmptyLevels();
   CalculateBaseBytes(immutable_options, mutable_cf_options);
@@ -3462,10 +3475,28 @@ void VersionStorageInfo::PrepareForVersionAppend(
   GenerateLevel0NonOverlapping();
   GenerateBottommostFiles();
   GenerateFileLocationIndex();
+  if (reusable_sequence_policies) {
+    assert(num_levels_ == reusable_sequence_policies->num_levels_);
+    may_have_equal_sequence_runs_ =
+        reusable_sequence_policies->may_have_equal_sequence_runs_;
+    may_have_multiple_zero_sequence_runs_ =
+        reusable_sequence_policies->may_have_multiple_zero_sequence_runs_;
+    requires_source_priority_for_equal_sequences_ =
+        reusable_sequence_policies
+            ->requires_source_priority_for_equal_sequences_;
+  } else {
+    UpdateSequenceRunPolicies();
+  }
 }
 
 void Version::PrepareAppend(const ReadOptions& read_options,
                             bool update_stats) {
+  PrepareAppend(read_options, update_stats, nullptr);
+}
+
+void Version::PrepareAppend(
+    const ReadOptions& read_options, bool update_stats,
+    const VersionStorageInfo* reusable_sequence_policies) {
   TEST_SYNC_POINT_CALLBACK(
       "Version::PrepareAppend:forced_check",
       static_cast<void*>(&storage_info_.force_consistency_checks_));
@@ -3474,7 +3505,8 @@ void Version::PrepareAppend(const ReadOptions& read_options,
     UpdateAccumulatedStats(read_options);
   }
 
-  storage_info_.PrepareForVersionAppend(cfd_->ioptions(), mutable_cf_options_);
+  storage_info_.PrepareForVersionAppend(cfd_->ioptions(), mutable_cf_options_,
+                                        reusable_sequence_policies);
 }
 
 bool Version::MaybeInitializeFileMetaData(const ReadOptions& read_options,
@@ -4427,6 +4459,121 @@ VersionStorageInfo::GetBlobFileMetaDataLB(uint64_t blob_file_number) const {
         assert(lhs);
         return lhs->GetBlobFileNumber() < rhs;
       });
+}
+
+bool VersionStorageInfo::AnyOverlappingRuns(bool zero_only) const {
+  struct Cursor {
+    int level;
+    size_t index;
+  };
+  const auto file = [this](const Cursor& cursor) -> const FileMetaData* {
+    return files_[cursor.level][cursor.index];
+  };
+  const auto later = [&](const Cursor& a, const Cursor& b) {
+    return sstableKeyCompare(user_comparator_, file(a)->smallest,
+                             file(b)->smallest) > 0;
+  };
+  std::priority_queue<Cursor, std::vector<Cursor>, decltype(later)> heap(later);
+  const auto advance = [&](Cursor cursor) {
+    while (cursor.index < files_[cursor.level].size()) {
+      if (!zero_only || file(cursor)->fd.smallest_seqno == 0) {
+        heap.push(cursor);
+        return;
+      }
+      ++cursor.index;
+    }
+  };
+  for (size_t i = 0; i < files_[0].size(); ++i) {
+    if (!zero_only || files_[0][i]->fd.smallest_seqno == 0) {
+      heap.push({0, i});
+    }
+  }
+  for (int level = 1; level < num_levels_; ++level) {
+    advance({level, 0});
+  }
+  const FileMetaData* furthest = nullptr;
+  int furthest_level = -1;
+  // Nonzero levels are sorted, disjoint runs; each L0 file is its own run.
+  // The heap visits only metadata, in O(files * log(runs)) time.
+  while (!heap.empty()) {
+    const Cursor cursor = heap.top();
+    heap.pop();
+    const FileMetaData* current = file(cursor);
+    if (furthest != nullptr &&
+        (cursor.level == 0 || cursor.level != furthest_level) &&
+        sstableKeyCompare(user_comparator_, furthest->largest,
+                          current->smallest) >= 0) {
+      return true;
+    }
+    if (furthest == nullptr ||
+        sstableKeyCompare(user_comparator_, current->largest,
+                          furthest->largest) > 0) {
+      furthest = current;
+      furthest_level = cursor.level;
+    }
+    if (cursor.level > 0) {
+      advance({cursor.level, cursor.index + 1});
+    }
+  }
+  return false;
+}
+
+// Ordinary Versions keep the original iterator policy. Marked Versions retain
+// conservative tie flags until metadata proves no equal-sequence runs remain;
+// that proof also clears the requirement for the next MANIFEST snapshot.
+void VersionStorageInfo::UpdateSequenceRunPolicies() {
+  if (!requires_source_priority_for_equal_sequences_) {
+    may_have_equal_sequence_runs_ = false;
+    may_have_multiple_zero_sequence_runs_ = false;
+    return;
+  }
+  TEST_SYNC_POINT("VersionStorageInfo::UpdateSequenceRunPolicies:Start");
+  std::vector<std::pair<SequenceNumber, SequenceNumber>> run_sequences;
+  bool has_unknown_sequence_range = false;
+  run_sequences.reserve(files_[0].size() + num_levels_);
+  for (int level = 0; level < num_levels_; ++level) {
+    SequenceNumber smallest = kMaxSequenceNumber;
+    SequenceNumber largest = 0;
+    for (const FileMetaData* file : files_[level]) {
+      const bool unknown = file->fd.smallest_seqno == kMaxSequenceNumber ||
+                           file->fd.largest_seqno == kMaxSequenceNumber;
+      has_unknown_sequence_range |= unknown;
+      const SequenceNumber low = unknown ? 0 : file->fd.smallest_seqno;
+      const SequenceNumber high =
+          unknown ? kMaxSequenceNumber : file->fd.largest_seqno;
+      if (level == 0) {
+        run_sequences.emplace_back(low, high);
+      } else {
+        smallest = std::min(smallest, low);
+        largest = std::max(largest, high);
+      }
+    }
+    if (level > 0 && !files_[level].empty()) {
+      run_sequences.emplace_back(smallest, largest);
+    }
+  }
+  may_have_multiple_zero_sequence_runs_ =
+      has_unknown_sequence_range ||
+      (std::count_if(run_sequences.begin(), run_sequences.end(),
+                     [](const auto& range) { return range.first == 0; }) > 1 &&
+       AnyOverlappingRuns(/*zero_only=*/true));
+  std::sort(run_sequences.begin(), run_sequences.end());
+  may_have_equal_sequence_runs_ = has_unknown_sequence_range;
+  SequenceNumber previous_max = 0;
+  for (size_t i = 0; i < run_sequences.size(); ++i) {
+    if (i > 0 && run_sequences[i].first <= previous_max) {
+      may_have_equal_sequence_runs_ = true;
+      break;
+    }
+    previous_max = run_sequences[i].second;
+  }
+  if (may_have_equal_sequence_runs_ && !has_unknown_sequence_range) {
+    may_have_equal_sequence_runs_ = AnyOverlappingRuns(/*zero_only=*/false);
+  }
+  if (!may_have_equal_sequence_runs_) {
+    requires_source_priority_for_equal_sequences_ = false;
+    cleared_source_priority_requirement_ = true;
+  }
 }
 
 void VersionStorageInfo::SetFinalized() {
@@ -5658,6 +5805,7 @@ struct VersionSet::ManifestWriter {
   const autovector<VersionEdit*>& edit_list;
   const std::function<void(const Status&)> manifest_write_callback;
   int max_file_opening_threads;
+  const ScopedDeferredFileIOListeners::Context listener_context;
 
   explicit ManifestWriter(
       InstrumentedMutex* mu, ColumnFamilyData* _cfd,
@@ -5669,7 +5817,8 @@ struct VersionSet::ManifestWriter {
         cfd(_cfd),
         edit_list(e),
         manifest_write_callback(manifest_wcb),
-        max_file_opening_threads(_max_file_opening_threads) {}
+        max_file_opening_threads(_max_file_opening_threads),
+        listener_context(ScopedDeferredFileIOListeners::CaptureContext()) {}
   // No copying allowed
   ManifestWriter(const ManifestWriter&) = delete;
   ManifestWriter& operator=(const ManifestWriter&) = delete;
@@ -5810,6 +5959,8 @@ Status VersionSet::Close(FSDirectory* db_dir, InstrumentedMutex* mu) {
                               /*offset=*/0);
 
     for (auto& listener : cfd->ioptions().listeners) {
+      const ScopedEventListenerCallback callback_scope(
+          listener.get(), LsmEditCallbackSafety::kDisallow);
       listener->OnIOError(io_error_info);
     }
     io_s.PermitUncheckedError();
@@ -5890,6 +6041,8 @@ Status VersionSet::Close(FSDirectory* db_dir, InstrumentedMutex* mu) {
                                 content_manifest_name, /*length=*/0,
                                 /*offset=*/0);
       for (auto& listener : db_options_->listeners) {
+        const ScopedEventListenerCallback callback_scope(
+            listener.get(), LsmEditCallbackSafety::kDisallow);
         listener->OnIOError(io_error_info);
       }
       corrupt_io_s.PermitUncheckedError();
@@ -6005,6 +6158,7 @@ void VersionSet::Reset() {
   manifest_last_valid_record_end_ = 0;
   manifest_last_valid_record_end_file_number_ = 0;
   force_new_manifest_on_open_ = false;
+  source_priority_manifest_rollover_needed_ = false;
   last_compacted_manifest_file_size_ = 0;
   TuneMaxManifestFileSize();
   obsolete_files_.clear();
@@ -6107,6 +6261,9 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
 
   // Mark v finalized
   v->storage_info_.SetFinalized();
+  if (v->storage_info()->ClearedSourcePriorityRequirement()) {
+    source_priority_manifest_rollover_needed_ = true;
+  }
 
   // Make "v" current
   assert(v->refs_ == 0);
@@ -6173,6 +6330,8 @@ Status VersionSet::ProcessManifestWrites(
   // Supports opening table readers with multiple threads, mostly useful for
   // batched external sst file ingestion.
   int batch_max_file_opening_threads = 1;
+  ScopedDeferredFileIOListeners::Context batch_listener_context =
+      first_writer.listener_context;
 
   assert(!manifest_writers_.empty());
   assert(manifest_writers_.front() == &first_writer);
@@ -6211,6 +6370,11 @@ Status VersionSet::ProcessManifestWrites(
     for (;;) {
       assert(!(*it)->edit_list.front()->IsColumnFamilyManipulation());
       last_writer = *it;
+      if (last_writer->listener_context) {
+        assert(!batch_listener_context ||
+               batch_listener_context == last_writer->listener_context);
+        batch_listener_context = last_writer->listener_context;
+      }
       batch_max_file_opening_threads =
           std::max(batch_max_file_opening_threads,
                    last_writer->max_file_opening_threads);
@@ -6329,10 +6493,13 @@ Status VersionSet::ProcessManifestWrites(
       }
       const auto* next = (*it)->edit_list.front();
       if (next->IsColumnFamilyManipulation() ||
-          next->IsNoManifestWriteDummy() || next->IsNoGroupCommit()) {
+          next->IsNoManifestWriteDummy() || next->IsNoGroupCommit() ||
+          (batch_listener_context && (*it)->listener_context &&
+           batch_listener_context != (*it)->listener_context)) {
         // no group commits for column family add or drop
         // nor for dummy skipping manifest write
         // nor for an edit marked with MarkNoGroupCommit()
+        // nor across distinct deferred listener owners
         break;
       }
     }
@@ -6426,7 +6593,8 @@ Status VersionSet::ProcessManifestWrites(
     enforced_limit = std::max(enforced_limit, new_limit);
   }
   if (!skip_manifest_write &&
-      (!descriptor_log_ || prev_manifest_file_size >= enforced_limit)) {
+      (!descriptor_log_ || source_priority_manifest_rollover_needed_ ||
+       prev_manifest_file_size >= enforced_limit)) {
     TEST_SYNC_POINT("VersionSet::ProcessManifestWrites:BeforeNewManifest");
     new_descriptor_log = true;
   } else {
@@ -6478,11 +6646,24 @@ Status VersionSet::ProcessManifestWrites(
       for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
         // NOTE: normally called with DB mutex released, but we don't
         // want to release the DB mutex in this mode of LogAndApply
-        versions[i]->PrepareAppend(read_options, update_stats);
+        const VersionStorageInfo* base =
+            versions[i]->cfd()->current()->storage_info();
+        const VersionEdit* edit = first_writer.edit_list.front();
+        const bool same_layout =
+            first_writer.edit_list.size() == 1 && edit->GetNewFiles().empty() &&
+            edit->GetDeletedFiles().empty() &&
+            versions[i]
+                    ->storage_info()
+                    ->RequiresSourcePriorityForEqualSequences() ==
+                base->RequiresSourcePriorityForEqualSequences();
+        versions[i]->PrepareAppend(read_options, update_stats,
+                                   same_layout ? base : nullptr);
       }
     }
   } else {
     FileOptions opt_file_opts = GetFileOptionsForManifestWrite();
+    ScopedDeferredFileIOListeners::ScopedContext listener_scope(
+        batch_listener_context);
     mu->Unlock();
     TEST_SYNC_POINT("VersionSet::LogAndApply:WriteManifestStart");
     TEST_SYNC_POINT_CALLBACK("VersionSet::LogAndApply:WriteManifest", nullptr);
@@ -6679,6 +6860,7 @@ Status VersionSet::ProcessManifestWrites(
   // Append the old manifest file to the obsolete_manifest_ list to be deleted
   // by PurgeObsoleteFiles later.
   if (s.ok() && new_descriptor_log) {
+    source_priority_manifest_rollover_needed_ = false;
     descriptor_log_ = std::move(new_desc_log_ptr);
     obsolete_manifests_.emplace_back(
         DescriptorFileName("", manifest_file_number_));
@@ -6698,6 +6880,11 @@ Status VersionSet::ProcessManifestWrites(
     } else if (first_writer.edit_list.front()->IsColumnFamilyDrop()) {
       assert(batch_edits.size() == 1);
       assert(max_last_sequence == descriptor_last_sequence_);
+      if (first_writer.cfd->current()
+              ->storage_info()
+              ->RequiresSourcePriorityForEqualSequences()) {
+        source_priority_manifest_rollover_needed_ = true;
+      }
       first_writer.cfd->SetDropped();
       first_writer.cfd->UnrefAndTryDelete();
     } else {
@@ -7002,6 +7189,13 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
   mu->AssertHeld();
   assert(!edit->IsColumnFamilyManipulation());
   assert(max_last_sequence != nullptr);
+  if (cfd != nullptr &&
+      (!edit->GetNewFiles().empty() || !edit->GetDeletedFiles().empty()) &&
+      cfd->current()
+          ->storage_info()
+          ->RequiresSourcePriorityForEqualSequences()) {
+    edit->RequireSourcePriorityForEqualSequences();
+  }
 
   if (edit->HasLogNumber()) {
     assert(edit->GetLogNumber() >= cfd->GetLogNumber());
@@ -7426,7 +7620,11 @@ Status VersionSet::Recover(
     }
   }
 
-  if (s.ok() && !read_only && db_options_->reuse_manifest_on_open &&
+  if (s.ok() && !read_only && source_priority_manifest_rollover_needed_) {
+    force_new_manifest_on_open_ = true;
+  }
+  if (s.ok() && !read_only && !source_priority_manifest_rollover_needed_ &&
+      db_options_->reuse_manifest_on_open &&
       manifest_recovery_last_valid_record_end_ > 0) {
     s = ReopenManifestForAppend(manifest_path);
   }
@@ -8277,6 +8475,9 @@ Status VersionSet::WriteCurrentStateToManifest(
 
       const auto* vstorage = current->storage_info();
       assert(vstorage);
+      if (vstorage->RequiresSourcePriorityForEqualSequences()) {
+        edit.RequireSourcePriorityForEqualSequences();
+      }
 
       for (int level = 0; level < cfd->NumberLevels(); level++) {
         const auto& level_files = vstorage->LevelFiles(level);
@@ -8926,7 +9127,9 @@ InternalIterator* VersionSet::MakeInputIterator(
   assert(num <= space);
   InternalIterator* result = NewCompactionMergingIterator(
       &c->column_family_data()->internal_comparator(), list,
-      static_cast<int>(num), range_tombstones, /*arena=*/nullptr,
+      static_cast<int>(num),
+      c->input_version()->storage_info()->MayHaveEqualSequenceRuns(),
+      range_tombstones, /*arena=*/nullptr,
       c->column_family_data()->internal_stats());
   delete[] list;
   return result;

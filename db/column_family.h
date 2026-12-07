@@ -295,6 +295,15 @@ void GetInternalTblPropCollFactory(
     InternalTblPropCollFactories* internal_tbl_prop_coll_factories);
 
 class ColumnFamilySet;
+class ColumnFamilyData;
+
+struct ColumnFamilyDataUnrefDeleter {
+  DBImpl* db = nullptr;
+  void operator()(ColumnFamilyData* cfd) const;
+};
+
+using ColumnFamilyDataRef =
+    std::unique_ptr<ColumnFamilyData, ColumnFamilyDataUnrefDeleter>;
 
 // This class keeps all the data that a column family needs.
 // Most methods require DB mutex held, unless otherwise noted
@@ -494,6 +503,14 @@ class ColumnFamilyData {
   // See documentation in compaction_picker.h
   // REQUIRES: DB mutex held
   bool NeedsCompaction() const;
+  // LSM edits block all compaction picks while installing their Version.
+  // REQUIRES: DB mutex held.
+  bool HasInstallingLsmEdit() const { return num_installing_lsm_edits_ != 0; }
+  void BeginLsmEditInstallation() { ++num_installing_lsm_edits_; }
+  void EndLsmEditInstallation() {
+    assert(num_installing_lsm_edits_ > 0);
+    --num_installing_lsm_edits_;
+  }
   // REQUIRES: DB mutex held
   Compaction* PickCompaction(
       const MutableCFOptions& mutable_options,
@@ -825,6 +842,7 @@ class ColumnFamilyData {
   // worker invocations, backs the public rocksdb.num-running-compactions
   // property, and excludes CompactFiles). Protected by the DB mutex.
   int num_in_flight_compactions_{0};
+  int num_installing_lsm_edits_{0};
 
   uint64_t prev_compaction_needed_bytes_;
 

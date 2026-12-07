@@ -32,6 +32,7 @@
 #include "db/table_properties_collector.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
+#include "file/file_io_listener.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "memtable/flush_initiator.h"
@@ -47,6 +48,11 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+void ColumnFamilyDataUnrefDeleter::operator()(ColumnFamilyData* cfd) const {
+  assert(db != nullptr);
+  db->ReleasePreparedColumnFamily(cfd);
+}
+
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
     : cfd_(column_family_data), db_(db), mutex_(mutex) {
@@ -58,6 +64,8 @@ ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
 ColumnFamilyHandleImpl::~ColumnFamilyHandleImpl() {
   if (cfd_ != nullptr) {
     for (auto& listener : cfd_->ioptions().listeners) {
+      const ScopedEventListenerCallback callback_scope(
+          listener.get(), LsmEditCallbackSafety::kDisallow);
       listener->OnColumnFamilyHandleDeletionStarted(this);
     }
     // Job id == 0 means that this is not our background process, but rather
@@ -1296,6 +1304,10 @@ Compaction* ColumnFamilyData::PickCompaction(
     const std::vector<SequenceNumber>& existing_snapshots,
     const SnapshotChecker* snapshot_checker, LogBuffer* log_buffer,
     bool require_max_output_level) {
+  if (HasInstallingLsmEdit()) {
+    TEST_SYNC_POINT("ColumnFamilyData::PickCompaction:BlockedByLsmEdit");
+    return nullptr;
+  }
   auto* result = compaction_picker_->PickCompaction(
       GetName(), mutable_options, mutable_db_options, existing_snapshots,
       snapshot_checker, current_->storage_info(), log_buffer,
@@ -1389,6 +1401,11 @@ Compaction* ColumnFamilyData::CompactRange(
     const InternalKey* begin, const InternalKey* end,
     InternalKey** compaction_end, bool* conflict,
     uint64_t max_file_num_to_ignore, const std::string& trim_ts) {
+  if (HasInstallingLsmEdit()) {
+    *conflict = true;
+    TEST_SYNC_POINT("ColumnFamilyData::CompactRange:BlockedByLsmEdit");
+    return nullptr;
+  }
   auto* result = compaction_picker_->PickCompactionForCompactRange(
       GetName(), mutable_cf_options, mutable_db_options,
       current_->storage_info(), input_level, output_level,

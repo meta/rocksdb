@@ -1836,6 +1836,23 @@ int main(int argc, char** argv) {
         rocksdb_export_import_files_metadata_get_db_comparator_name(
             export_metadata);
     CheckEqual("leveldb.BytewiseComparator", comparator_name, 26);
+    CheckCondition(
+        !rocksdb_export_import_files_metadata_get_requires_source_priority_for_equal_sequences(
+            export_metadata));
+    rocksdb_export_import_files_metadata_set_requires_source_priority_for_equal_sequences(
+        export_metadata, 1);
+    rocksdb_export_import_files_metadata_t* rebuilt_metadata =
+        rocksdb_export_import_files_metadata_create();
+    rocksdb_export_import_files_metadata_set_db_comparator_name(
+        rebuilt_metadata, comparator_name);
+    rocksdb_export_import_files_metadata_set_files(
+        rebuilt_metadata,
+        rocksdb_export_import_files_metadata_get_files(export_metadata));
+    rocksdb_export_import_files_metadata_destroy(export_metadata);
+    export_metadata = rebuilt_metadata;
+    CheckCondition(
+        rocksdb_export_import_files_metadata_get_requires_source_priority_for_equal_sequences(
+            export_metadata));
     rocksdb_free((void*)comparator_name);
     rocksdb_checkpoint_object_destroy(checkpoint);
     checkpoint = NULL;

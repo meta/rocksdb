@@ -555,6 +555,7 @@ struct rocksdb_livefile_t {
 };
 struct rocksdb_livefiles_t {
   std::vector<LiveFileMetaData> rep;
+  bool requires_source_priority_for_equal_sequences = false;
 };
 struct rocksdb_column_family_handle_t {
   ColumnFamilyHandle* rep;
@@ -7839,6 +7840,8 @@ rocksdb_livefiles_t* rocksdb_export_import_files_metadata_get_files(
     rocksdb_export_import_files_metadata_t* export_import_metadata) {
   auto files = new rocksdb_livefiles_t;
   files->rep = std::vector(export_import_metadata->rep->files);
+  files->requires_source_priority_for_equal_sequences =
+      export_import_metadata->rep->requires_source_priority_for_equal_sequences;
   return files;
 }
 
@@ -7846,6 +7849,8 @@ void rocksdb_export_import_files_metadata_set_files(
     rocksdb_export_import_files_metadata_t* metadata,
     rocksdb_livefiles_t* files) {
   metadata->rep->files = std::move(files->rep);
+  metadata->rep->requires_source_priority_for_equal_sequences |=
+      files->requires_source_priority_for_equal_sequences;
   delete files;
 }
 
@@ -7853,6 +7858,17 @@ void rocksdb_export_import_files_metadata_destroy(
     rocksdb_export_import_files_metadata_t* metadata) {
   delete metadata->rep;
   delete metadata;
+}
+
+unsigned char
+rocksdb_export_import_files_metadata_get_requires_source_priority_for_equal_sequences(
+    const rocksdb_export_import_files_metadata_t* metadata) {
+  return metadata->rep->requires_source_priority_for_equal_sequences;
+}
+
+void rocksdb_export_import_files_metadata_set_requires_source_priority_for_equal_sequences(
+    rocksdb_export_import_files_metadata_t* metadata, unsigned char required) {
+  metadata->rep->requires_source_priority_for_equal_sequences = required != 0;
 }
 
 /* Transactions */

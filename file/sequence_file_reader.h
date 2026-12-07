@@ -12,6 +12,7 @@
 #include <string>
 
 #include "env/file_system_tracer.h"
+#include "file/file_io_listener.h"
 #include "port/port.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
@@ -33,9 +34,8 @@ class SequentialFileReader {
     info.offset = offset;
     info.length = length;
 
-    for (auto& listener : listeners_) {
-      listener->OnFileReadFinish(info);
-    }
+    ScopedDeferredFileIOListeners::Notify(
+        listeners_, &EventListener::OnFileReadFinish, info);
     info.status.PermitUncheckedError();
   }
 
@@ -43,6 +43,8 @@ class SequentialFileReader {
       const std::vector<std::shared_ptr<EventListener>>& listeners) {
     std::for_each(listeners.begin(), listeners.end(),
                   [this](const std::shared_ptr<EventListener>& e) {
+                    const ScopedEventListenerCallback callback_scope(
+                        e.get(), LsmEditCallbackSafety::kDisallow);
                     if (e->ShouldBeNotifiedOnFileIO()) {
                       listeners_.emplace_back(e);
                     }

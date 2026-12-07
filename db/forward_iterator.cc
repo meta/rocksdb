@@ -25,6 +25,20 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+bool MinIterComparator::operator()(InternalIterator* a,
+                                   InternalIterator* b) const {
+  assert(a != nullptr);
+  assert(b != nullptr);
+  assert(comparator_ != nullptr);
+  assert(source_priority_ != nullptr);
+  assert(source_ranks_ != nullptr);
+  if (!*source_priority_) {
+    return comparator_->Compare(a->key(), b->key()) > 0;
+  }
+  const int cmp = comparator_->CompareKeySeq(a->key(), b->key());
+  return cmp != 0 ? cmp > 0 : source_ranks_->at(a) > source_ranks_->at(b);
+}
+
 // Usage:
 //     ForwardLevelIterator iter;
 //     iter.SetFileIndex(file_index);
@@ -234,7 +248,9 @@ ForwardIterator::ForwardIterator(DBImpl* db, const ReadOptions& read_options,
       prefix_extractor_(current_sv->mutable_cf_options.prefix_extractor.get()),
       user_comparator_(cfd->user_comparator()),
       allow_unprepared_value_(allow_unprepared_value),
-      immutable_min_heap_(MinIterComparator(&cfd_->internal_comparator())),
+      immutable_min_heap_(MinIterComparator(
+          &cfd_->internal_comparator(), &source_priority_for_equal_sequences_,
+          &source_ranks_)),
       sv_(current_sv),
       mutable_iter_(nullptr),
       current_(nullptr),
@@ -307,6 +323,8 @@ void ForwardIterator::SVCleanup() {
 }
 
 void ForwardIterator::Cleanup(bool release_sv) {
+  ClearImmutableHeap();
+  source_ranks_.clear();
   if (mutable_iter_ != nullptr) {
     DeleteIterator(mutable_iter_, true /* is_arena */);
   }
@@ -337,6 +355,7 @@ bool ForwardIterator::Valid() const {
 }
 
 void ForwardIterator::SeekToFirst() {
+  deferred_renewal_ = false;
   if (sv_ == nullptr) {
     RebuildIterators(true);
   } else if (sv_->version_number != cfd_->GetSuperVersionNumber()) {
@@ -355,6 +374,7 @@ bool ForwardIterator::IsOverUpperBound(const Slice& internal_key) const {
 }
 
 void ForwardIterator::Seek(const Slice& internal_key) {
+  deferred_renewal_ = false;
   if (sv_ == nullptr) {
     RebuildIterators(true);
   } else if (sv_->version_number != cfd_->GetSuperVersionNumber()) {
@@ -399,15 +419,16 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
               cfd_->internal_comparator().InternalKeyComparator::Compare(
                   prev_key_.GetInternalKey(), internal_key) > 0)) {
         // Some iterators are trimmed. Need to rebuild.
-        RebuildIterators(true);
+        // Rebuild the selected view without changing it during this seek.
+        RebuildIterators(false);
+        if (!status_.ok()) {
+          return;
+        }
         // Already seeked mutable iter, so seek again
         seek_to_first ? mutable_iter_->SeekToFirst()
                       : mutable_iter_->Seek(internal_key);
       }
-      {
-        auto tmp = MinIterHeap(MinIterComparator(&cfd_->internal_comparator()));
-        immutable_min_heap_.swap(tmp);
-      }
+      ClearImmutableHeap();
       for (size_t i = 0; i < imm_iters_.size(); i++) {
         auto* m = imm_iters_[i];
         seek_to_first ? m->SeekToFirst() : m->Seek(internal_key);
@@ -539,26 +560,52 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
 void ForwardIterator::Next() {
   assert(valid_);
   bool update_prev_key = false;
+  bool position_rebuilt = false;
 
-  if (sv_ == nullptr || sv_->version_number != cfd_->GetSuperVersionNumber()) {
-    std::string current_key = key().ToString();
-    Slice old_key(current_key.data(), current_key.size());
-
-    if (sv_ == nullptr) {
-      RebuildIterators(true);
+  if (!deferred_renewal_ &&
+      (sv_ == nullptr ||
+       sv_->version_number != cfd_->GetSuperVersionNumber())) {
+    SuperVersion* replacement = nullptr;
+    bool keep_key_view = sv_ != nullptr && source_priority_for_equal_sequences_;
+    if (sv_ != nullptr && !keep_key_view) {
+      replacement = cfd_->GetReferencedSuperVersion(db_);
+      keep_key_view =
+          replacement->current->storage_info()->MayHaveEqualSequenceRuns();
+    }
+    if (keep_key_view) {
+      if (replacement) {
+        SVCleanup(
+            db_, replacement,
+            read_options_.background_purge_on_iterator_cleanup ||
+                db_->immutable_db_options().avoid_unnecessary_blocking_io);
+      }
+      deferred_renewal_key_ = ExtractUserKey(key()).ToString();
+      deferred_renewal_ = true;
     } else {
-      RenewIterators();
-    }
+      std::string current_key = key().ToString();
+      Slice old_key(current_key.data(), current_key.size());
 
-    SeekInternal(old_key, false, false);
-    if (read_options_.async_io) {
-      SeekInternal(old_key, false, true);
-    }
+      if (sv_ == nullptr) {
+        RebuildIterators(true);
+      } else {
+        RenewIterators(replacement);
+      }
+      if (!status_.ok()) {
+        return;
+      }
 
-    if (!valid_ || key().compare(old_key) != 0) {
-      return;
+      SeekInternal(old_key, false, false);
+      if (read_options_.async_io) {
+        SeekInternal(old_key, false, true);
+      }
+
+      if (!valid_ || key().compare(old_key) != 0) {
+        return;
+      }
+      position_rebuilt = true;
     }
-  } else if (current_ != mutable_iter_) {
+  }
+  if (!position_rebuilt && current_ != mutable_iter_) {
     // It is going to advance immutable iterator
 
     if (is_prev_set_ && prefix_extractor_) {
@@ -577,6 +624,34 @@ void ForwardIterator::Next() {
     }
   }
 
+  AdvanceCurrent(update_prev_key);
+  if (deferred_renewal_ &&
+      (!valid_ || user_comparator_->Compare(ExtractUserKey(key()),
+                                            deferred_renewal_key_) != 0)) {
+    const Status previous_status = status();
+    if (!previous_status.ok()) {
+      return;
+    }
+    const std::string completed_key = std::move(deferred_renewal_key_);
+    deferred_renewal_ = false;
+    RenewIterators();
+    if (!status_.ok()) {
+      return;
+    }
+    const InternalKey boundary(completed_key, 0, kTypeDeletion);
+    SeekInternal(boundary.Encode(), false, false);
+    if (read_options_.async_io) {
+      SeekInternal(boundary.Encode(), false, true);
+    }
+    while (valid_ && user_comparator_->Compare(ExtractUserKey(key()),
+                                               completed_key) == 0) {
+      AdvanceCurrent(false);
+    }
+  }
+  TEST_SYNC_POINT_CALLBACK("ForwardIterator::Next:Return", this);
+}
+
+void ForwardIterator::AdvanceCurrent(bool update_prev_key) {
   current_->Next();
   if (current_ != mutable_iter_) {
     if (!current_->status().ok()) {
@@ -595,7 +670,6 @@ void ForwardIterator::Next() {
     }
   }
   UpdateCurrent();
-  TEST_SYNC_POINT_CALLBACK("ForwardIterator::Next:Return", this);
 }
 
 Slice ForwardIterator::key() const {
@@ -770,6 +844,7 @@ void ForwardIterator::RebuildIterators(bool refresh_sv) {
         /*seek_target=*/nullptr, /*prefix_filtered_table=*/nullptr));
   }
   BuildLevelIterators(vstorage, sv_);
+  UpdateSourcePriority();
   current_ = nullptr;
   is_prev_set_ = false;
 
@@ -782,9 +857,12 @@ void ForwardIterator::RebuildIterators(bool refresh_sv) {
 }
 
 void ForwardIterator::RenewIterators() {
-  SuperVersion* svnew;
+  RenewIterators(cfd_->GetReferencedSuperVersion(db_));
+}
+
+void ForwardIterator::RenewIterators(SuperVersion* svnew) {
+  ClearImmutableHeap();
   assert(sv_);
-  svnew = cfd_->GetReferencedSuperVersion(db_);
 
   if (mutable_iter_ != nullptr) {
     DeleteIterator(mutable_iter_, true /* is_arena */);
@@ -875,6 +953,7 @@ void ForwardIterator::RenewIterators() {
   is_prev_set_ = false;
   SVCleanup();
   sv_ = svnew;
+  UpdateSourcePriority();
 
   UpdateChildrenPinnedItersMgr();
   if (!range_del_agg.IsEmpty()) {
@@ -907,6 +986,7 @@ void ForwardIterator::BuildLevelIterators(const VersionStorageInfo* vstorage,
 }
 
 void ForwardIterator::ResetIncompleteIterators() {
+  ClearImmutableHeap();
   const auto& l0_files = sv_->current->storage_info()->LevelFiles(0);
   for (size_t i = 0; i < l0_iters_.size(); ++i) {
     assert(i < l0_files.size());
@@ -935,9 +1015,54 @@ void ForwardIterator::ResetIncompleteIterators() {
 
   current_ = nullptr;
   is_prev_set_ = false;
+  UpdateSourcePriority();
+}
+
+void ForwardIterator::ClearImmutableHeap() {
+  assert(cfd_ != nullptr);
+  MinIterHeap empty(MinIterComparator(&cfd_->internal_comparator(),
+                                      &source_priority_for_equal_sequences_,
+                                      &source_ranks_));
+  immutable_min_heap_.swap(empty);
+}
+
+void ForwardIterator::UpdateSourcePriority() {
+  assert(sv_ != nullptr);
+  assert(sv_->current != nullptr);
+  const VersionStorageInfo* storage = sv_->current->storage_info();
+  source_priority_for_equal_sequences_ = storage->MayHaveEqualSequenceRuns();
+  if (version_change_callback_) {
+    version_change_callback_(*storage);
+  }
+  source_ranks_.clear();
+  if (!source_priority_for_equal_sequences_) {
+    return;
+  }
+  source_ranks_.reserve(1 + imm_iters_.size() + l0_iters_.size() +
+                        level_iters_.size());
+  source_ranks_.emplace(mutable_iter_, 0);
+  for (size_t i = 0; i < imm_iters_.size(); ++i) {
+    if (imm_iters_[i]) {
+      source_ranks_.emplace(imm_iters_[i], 1 + i);
+    }
+  }
+  const size_t l0_rank = 1 + imm_iters_.size();
+  for (size_t i = 0; i < l0_iters_.size(); ++i) {
+    if (l0_iters_[i]) {
+      source_ranks_.emplace(l0_iters_[i], l0_rank + i);
+    }
+  }
+  const size_t level_rank = l0_rank + l0_iters_.size();
+  for (size_t i = 0; i < level_iters_.size(); ++i) {
+    if (level_iters_[i]) {
+      source_ranks_.emplace(level_iters_[i], level_rank + i);
+    }
+  }
 }
 
 void ForwardIterator::UpdateCurrent() {
+  assert(cfd_ != nullptr);
+  assert(mutable_iter_ != nullptr);
   if (immutable_min_heap_.empty() && !mutable_iter_->Valid()) {
     current_ = nullptr;
   } else if (immutable_min_heap_.empty()) {
@@ -949,9 +1074,13 @@ void ForwardIterator::UpdateCurrent() {
     current_ = immutable_min_heap_.top();
     assert(current_ != nullptr);
     assert(current_->Valid());
-    int cmp = cfd_->internal_comparator().InternalKeyComparator::Compare(
-        mutable_iter_->key(), current_->key());
-    assert(cmp != 0);
+    const int cmp =
+        source_priority_for_equal_sequences_
+            ? cfd_->internal_comparator().CompareKeySeq(mutable_iter_->key(),
+                                                        current_->key())
+            : cfd_->internal_comparator().InternalKeyComparator::Compare(
+                  mutable_iter_->key(), current_->key());
+    assert(source_priority_for_equal_sequences_ || cmp != 0);
     if (cmp > 0) {
       immutable_min_heap_.pop();
     } else {

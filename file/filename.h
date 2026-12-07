@@ -186,6 +186,14 @@ IOStatus SetCurrentFile(const WriteOptions& write_options, FileSystem* fs,
                         Temperature temp,
                         FSDirectory* dir_contains_current_file);
 
+// Report whether CURRENT's rename was attempted. After an attempted rename,
+// a non-OK result can still have published the descriptor.
+IOStatus SetCurrentFile(const WriteOptions& write_options, FileSystem* fs,
+                        const std::string& dbname, uint64_t descriptor_number,
+                        Temperature temp,
+                        FSDirectory* dir_contains_current_file,
+                        bool* rename_attempted);
+
 // Make the IDENTITY file for the db
 Status SetIdentityFile(const WriteOptions& write_options, Env* env,
                        const std::string& dbname, Temperature temp,

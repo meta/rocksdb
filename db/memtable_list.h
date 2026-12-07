@@ -176,6 +176,10 @@ class MemTableListVersion {
 
   int NumFlushed() const { return static_cast<int>(memlist_history_.size()); }
 
+  // Unflushed immutable memtables; keep this list Version referenced while
+  // using the returned list or its memtables.
+  const std::list<ReadOnlyMemTable*>& GetMemTables() const { return memlist_; }
+
   // Gets the newest user defined timestamps from the immutable memtables.
   // This returns the newest user defined timestamp found in the most recent
   // immutable memtable. This should only be called when user defined timestamp

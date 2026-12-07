@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@
 #include "rocksdb/block_cache_trace_writer.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/lsm_edit.h"
 #include "rocksdb/metadata.h"
 #include "rocksdb/multi_scan.h"
 #include "rocksdb/options.h"
@@ -183,12 +185,15 @@ class ColumnFamilyHandle {
 // A handle MUST NOT outlive the DB that produced it.
 class FileIngestionHandle {
  public:
+  static constexpr SequenceNumber kUnknownSequenceNumber =
+      std::numeric_limits<SequenceNumber>::max();
+
   virtual ~FileIngestionHandle() = default;
 
   // Cancel this prepared ingestion: delete the staged files and release the
-  // reserved file numbers, leaving the DB unchanged. The handle is spent
-  // afterwards. Equivalent to simply destroying the handle, but explicit and
-  // returns a Status.
+  // reserved file numbers, leaving the DB unchanged. On success it is spent.
+  // An LSM-edit handle returns NotSupported in unsafe callback contexts and
+  // stays prepared; retain it until outside that callback before discarding it.
   virtual Status Abort() = 0;
 
   // Metadata of the ingested files this handle will make visible on commit.
@@ -210,8 +215,8 @@ class FileIngestionHandle {
   //   largestkey
   //   num_entries
   //   num_deletions
-  //   smallest_seqno, largest_seqno: only with allow_db_generated_files;
-  //     otherwise commit assigns them
+  //   smallest_seqno, largest_seqno: known only when commit preserves them;
+  //     otherwise both are kUnknownSequenceNumber (distinct from known zero)
   //
   // Left at defaults (commit decides them):
   //   epoch_number
@@ -529,13 +534,18 @@ class DB {
   // status in case there are any errors. This will not fsync the WAL files.
   // If syncing is required, the caller must first call SyncWAL(), or Write()
   // using an empty write batch with WriteOptions.sync=true.
-  // Regardless of the return status, the DB must be freed.
+  // Except when Aborted() permits a retry, the DB must be freed regardless of
+  // the return status.
   //
-  // If the return status is Aborted(), closing fails because there is
-  // unreleased snapshot in the system. In this case, users can release
-  // the unreleased snapshots and try again and expect it to succeed. For
-  // other status, re-calling Close() will be no-op and return the original
-  // close status. If the return status is NotSupported(), then the DB
+  // If the return status is Aborted(), unreleased user snapshots or outstanding
+  // FileIngestionHandles prevent closing. Release the snapshots and commit,
+  // abort or destroy the handles before retrying. Internal background-job
+  // snapshot pins are drained during closing. Closing from a listener callback
+  // also returns Aborted while deferred ingestion cleanup is pending; retry
+  // outside that callback. Destruction still drains cleanup before shutting
+  // down. A listener must not destroy the DB whose operation is invoking it.
+  // For other status, re-calling Close() will be no-op and return the
+  // original close status. If the return status is NotSupported(), then the DB
   // implementation does cleanup in the destructor
   //
   // WaitForCompact() with WaitForCompactOptions.close_db=true will be a good
@@ -2789,6 +2799,94 @@ class DB {
     return CommitFileIngestionHandles(std::move(handles));
   }
 
+  // EXPERIMENTAL
+  //
+  // ApplyLsmEdit() applies a caller-declared, range-scoped arrangement of SST
+  // files in one atomic MANIFEST write covering every LsmEdit in `edits`.
+  //
+  // Where IngestExternalFile() derives placement -- it probes the LSM level by
+  // level and picks the lowest one each file fits in -- ApplyLsmEdit() takes
+  // the placement as input and validates it (see LsmEditFile::level). A caller
+  // that already knows the shape it wants, typically because the files came
+  // out of an LSM it built itself, can therefore transplant that shape instead
+  // of first flattening it into something the placement heuristic will
+  // reproduce.
+  //
+  // In LsmEditDeletionMode::kFilesInRange, every existing file wholly inside
+  // `range` is removed and its logical contents are replaced by `add_files`.
+  // Eligible sequence-zero external SSTs receive fresh global sequences; a
+  // covering tombstone hides old data in retained boundary-straddling files.
+  // Files whose sequences must be preserved instead require probing those
+  // straddlers to establish they contain nothing affecting the range.
+  // In LsmEditDeletionMode::kExplicitFiles, exactly the files named in
+  // `delete_files` are removed and unlisted files remain, including files
+  // inside the range. Caller-supplied additions and explicit deletions must be
+  // wholly inside `range`. Destination merging/splitting can replace wider
+  // source files and produce wider outputs while retaining out-of-range data.
+  // Added files use their declared levels unless
+  // LsmEditOptions::allow_replacement_file_relocation permits moving eligible
+  // sequence-zero replacement files upward.
+  //
+  // See LsmEdit::add_files for global-sequence eligibility and ordering. Other
+  // files retain their sequence numbers. The destination sequence watermark
+  // advances when needed so subsequent writes are newer than installed data.
+  // Layouts that may contain equal-key/sequence pairs persist a required
+  // MANIFEST ordering marker. Older binaries refuse to open that MANIFEST.
+  // Preserved-sequence replacements handle boundary-straddling files per
+  // LsmEditOptions::probe_straddling_files.
+  //
+  // Explicit-file sequence validation reads SSTs during preparation, without
+  // stopping writes. Commit returns TryAgain if overlapping surviving files
+  // changed meanwhile. Ambiguous sequence ranges can require scanning each
+  // overlapping file pair; pure level splits and range replacement avoid this
+  // additional survivor scan.
+  //
+  // REQUIRES: each edit corresponds to a different column family.
+  //
+  // Not supported for column families with user-defined timestamps.
+  virtual Status ApplyLsmEdit(const LsmEditOptions& /*options*/,
+                              const std::vector<LsmEdit>& /*edits*/) {
+    return Status::NotSupported("ApplyLsmEdit");
+  }
+
+  // Stage an LSM edit without installing it. Linking, checksums, incoming
+  // merging, splitting and straddler probes run here, before the caller takes
+  // application write locks. CommitFileIngestionHandle() revalidates the
+  // destination and installs the edit atomically; races return TryAgain.
+  // A pending MANIFEST write anywhere in the DB also returns TryAgain, because
+  // waiting with write queues held can block that writer's callbacks. A failed
+  // commit releases the handle's staged outputs; prepare again before retrying.
+  // *handle is an in/out parameter. On success it owns the new preparation.
+  // A previous preparation is released before argument validation, except
+  // unsafe callback rejection or cleanup-worker startup failure preserves it.
+  // In a permitted callback, release of a previous unconsumed preparation is
+  // handed to background cleanup.
+  // Other preparation failures leave *handle empty.
+  // The handle retains its column families until cleanup. Dropping a target
+  // CF after preparation makes commit fail, while prepared metadata remains
+  // available for abort/cleanup.
+  // A callback-rejected commit consumes its handles but can discard their files
+  // asynchronously; Close waits for that discard outside callbacks.
+  // The DB must remain open until the handle is committed or aborted. The
+  // handle owns its staged files; GetPreparedFiles() exposes their metadata
+  // for an application that builds a later edit from these immutable outputs.
+  // Eligible sequence-zero range replacements receive their sequences only at
+  // commit; GetPreparedFiles() reports kUnknownSequenceNumber for them.
+  // Multiple handles for the same CF cannot be combined when they are LSM
+  // edits. Commit all affected CFs in one PrepareLsmEdit() handle instead.
+  // Allocation failures while staging under the prepared owner or doing
+  // guarded commit work roll back and return MemoryLimit. Early preparation
+  // allocations can propagate bad_alloc. Failure inside queue/flush/MANIFEST
+  // internals or partial SuperVersion publication is unrecoverable and
+  // terminates the process; committed files are preserved for reopen.
+  // Dropped-CF reclamation likewise cannot recover allocation failure after
+  // obsolete-file discovery has transferred file ownership to purge.
+  virtual Status PrepareLsmEdit(
+      const LsmEditOptions& /*options*/, const std::vector<LsmEdit>& /*edits*/,
+      std::unique_ptr<FileIngestionHandle>* /*handle*/) {
+    return Status::NotSupported("PrepareLsmEdit");
+  }
+
   // CreateColumnFamilyWithImport() will create a new column family with
   // column_family_name and import external SST files specified in `metadata`
   // into this column family.
@@ -3146,6 +3244,24 @@ Status DestroyDB(const std::string& name, const Options& options,
 //
 // With this API, we will warn and skip data associated with column families not
 // specified in column_families.
+//
+// A MANIFEST declaring required source-priority ordering cannot be rebuilt
+// from SST metadata alone; repair returns NotSupported before replacing it.
+// Missing or corrupt MANIFEST metadata permits best-effort file ordering.
+// Recovered point ties can require the ordering marker. Equal-sequence
+// tombstone/covered-point ties and point ties involving merge operands are
+// unsupported.
+// Non-corruption failures opening/scanning pre-existing SSTs or reading
+// MANIFESTs stop repair. WAL I/O/batch errors and failures validating tables
+// generated from WALs also stop repair. Corrupt pre-existing SSTs can still be
+// skipped; references to unrecovered column families are skipped with a
+// warning. Repair can write the required ordering marker for recovered point
+// ties; older binaries reject that repaired MANIFEST. Failed validation
+// preserves the original recovery inputs before metadata publication.
+// Interrupted or ambiguous publication can retain an unpublished marked
+// MANIFEST that blocks a retry; establish its publication outcome before
+// cleanup. Removing the marker requires proof of disjoint run key or sequence
+// ranges and a MANIFEST rewrite. Heavy table overlap can require quadratic I/O.
 //
 // @param column_families Descriptors for known column families
 Status RepairDB(const std::string& dbname, const DBOptions& db_options,

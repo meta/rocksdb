@@ -1025,12 +1025,26 @@ DEFINE_int32(ingest_external_file_one_in, 0,
 DEFINE_int32(ingest_external_file_width, 100,
              "The width of the ingested external files.");
 
+DEFINE_int32(
+    ingest_external_file_lsm_edit_one_in, 0,
+    "Use ApplyLsmEdit/PrepareLsmEdit once per N generated ingestions: "
+    "sequence-zero L0 range replacement (optionally merged) or a supported "
+    "last-level split. Reuses expected-state and prepare/commit rollback "
+    "controls. Requires non-transactional mode, block-based tables, "
+    "ingest_external_file_width >= 2 and no user-defined timestamps. "
+    "Level splits exclude FIFO and CFs with separate blob files enabled "
+    "or retained.");
+
 DEFINE_int32(ingest_external_file_prepare_commit_one_in, 0,
              "If non-zero, an ingestion that would call IngestExternalFile() "
              "instead uses the two-phase PrepareFileIngestion()/"
              "CommitFileIngestion() API once for every N such ingestions on "
              "average, occasionally dropping the prepared handle without "
              "committing to exercise the rollback path. 0 disables it.");
+
+DEFINE_bool(require_lsm_edit_range_commit, false,
+            "Fail a completed non-verification workload unless at least one "
+            "LSM range replacement commits successfully.");
 
 DEFINE_int32(ingest_external_file_use_file_info_one_in, 0,
              "If non-zero, the ingestexternalfile flow reuses each file's "

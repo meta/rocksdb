@@ -260,6 +260,8 @@ DECLARE_int32(parallel_checkpoint_one_in);
 DECLARE_int32(subset_cf_checkpoint_one_in);
 DECLARE_int32(ingest_external_file_one_in);
 DECLARE_int32(ingest_external_file_width);
+DECLARE_int32(ingest_external_file_lsm_edit_one_in);
+DECLARE_bool(require_lsm_edit_range_commit);
 DECLARE_int32(ingest_external_file_prepare_commit_one_in);
 DECLARE_int32(ingest_external_file_use_file_info_one_in);
 DECLARE_int32(ingest_external_file_atomic_replace_one_in);

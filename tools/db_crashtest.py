@@ -357,6 +357,7 @@ default_params = {
     "uniform_cv_threshold": lambda: random.choice([-1, 0.2, 1000]),
     "ingest_external_file_one_in": lambda: random.choice([1000, 1000000]),
     "ingest_external_file_prepare_commit_one_in": lambda: random.choice([0, 1, 2]),
+    "ingest_external_file_lsm_edit_one_in": lambda: random.choice([0, 1, 5]),
     "ingest_external_file_use_file_info_one_in": lambda: random.choice([0, 1, 2]),
     "ingest_external_file_atomic_replace_one_in": lambda: random.choice([0, 5, 10]),
     "ingest_external_file_with_embedded_blobs": lambda: random.choice([0, 1]),
@@ -2166,6 +2167,19 @@ def finalize_and_sanitize(src_params):
     ):
         dest_params["ingest_external_file_atomic_replace_one_in"] = 0
     elif dest_params.get("ingest_external_file_atomic_replace_one_in", 0) > 0:
+        dest_params["acquire_snapshot_one_in"] = 0
+    if (
+        dest_params.get("ingest_external_file_one_in", 0) <= 0
+        or (
+            dest_params.get("ingest_external_file_width") is not None
+            and dest_params["ingest_external_file_width"] < 2
+        )
+        or dest_params.get("use_txn", 0) != 0
+        or dest_params.get("user_timestamp_size", 0) > 0
+        or dest_params.get("use_multiscan") == 1
+    ):
+        dest_params["ingest_external_file_lsm_edit_one_in"] = 0
+    elif dest_params.get("ingest_external_file_lsm_edit_one_in", 0) > 0:
         dest_params["acquire_snapshot_one_in"] = 0
     # Embedded blobs in ingested files require ingestion to be enabled and
     # block-based table format_version >= 7.

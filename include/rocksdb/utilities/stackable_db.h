@@ -278,6 +278,17 @@ class StackableDB : public DB {
     return db_->CommitFileIngestionHandles(std::move(handles));
   }
 
+  using DB::ApplyLsmEdit;
+  Status PrepareLsmEdit(const LsmEditOptions& options,
+                        const std::vector<LsmEdit>& edits,
+                        std::unique_ptr<FileIngestionHandle>* handle) override {
+    return db_->PrepareLsmEdit(options, edits, handle);
+  }
+  Status ApplyLsmEdit(const LsmEditOptions& options,
+                      const std::vector<LsmEdit>& edits) override {
+    return db_->ApplyLsmEdit(options, edits);
+  }
+
   using DB::CreateColumnFamilyWithImport;
   Status CreateColumnFamilyWithImport(
       const ColumnFamilyOptions& options, const std::string& column_family_name,
