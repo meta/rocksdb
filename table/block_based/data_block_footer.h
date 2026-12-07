@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"

@@ -7,7 +7,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+#include "file/file_prefetch_buffer.h"
+#include "file/readahead_file_info.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/format.h"
+#include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
 class BlockPrefetcher {
