@@ -5,10 +5,12 @@
 
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
+#include <type_traits>
 #include <utility>
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/dbformat.h"
 #include "db/merge_helper.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
@@ -17,8 +19,6 @@
 #include "rocksdb/db.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
 #include "util/cast_util.h"
-#include "util/coding.h"
-#include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
