@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 
-#include "db/dbformat.h"
-#include "rocksdb/comparator.h"
 #include "rocksdb/index_factory.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"

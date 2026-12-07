@@ -8,24 +8,37 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "db/dbformat.h"
 #include "db/kv_checksum.h"
 #include "db/pinned_iterators_manager.h"
+#include "monitoring/statistics_impl.h"
 #include "port/malloc.h"
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/types.h"
 #include "table/block_based/block_prefix_index.h"
 #include "table/block_based/data_block_hash_index.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
 #include "test_util/sync_point.h"
+#include "util/coding_lean.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {

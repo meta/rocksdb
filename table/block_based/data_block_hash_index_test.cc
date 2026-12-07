@@ -5,20 +5,40 @@
 
 #include "table/block_based/data_block_hash_index.h"
 
+#include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "db/dbformat.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
+#include "file/random_access_file_reader.h"
+#include "file/writable_file_writer.h"
+#include "options/cf_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/options.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "table/block_based/block.h"
-#include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
+#include "table/format.h"
 #include "table/get_context.h"
 #include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/coding.h"
+#include "util/cast_util.h"
+#include "util/coding_lean.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {

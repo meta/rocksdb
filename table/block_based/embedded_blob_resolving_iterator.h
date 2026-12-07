@@ -9,13 +9,21 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
+#include <cassert>
+#include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 
 #include "db/blob/blob_index.h"
 #include "db/dbformat.h"
 #include "db/pinned_iterators_manager.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/internal_iterator.h"
 
