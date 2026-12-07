@@ -402,7 +402,6 @@ set(JAVA_TEST_CLASSES
   src/test/java/org/rocksdb/TableFilterTest.java
   src/test/java/org/rocksdb/TimedEnvTest.java
   src/test/java/org/rocksdb/TimestampedWriteTest.java
-  src/test/java/org/rocksdb/TimestampedWriteTestHelper.java
   src/test/java/org/rocksdb/TransactionDBOptionsTest.java
   src/test/java/org/rocksdb/TransactionDBTest.java
   src/test/java/org/rocksdb/TransactionOptionsTest.java

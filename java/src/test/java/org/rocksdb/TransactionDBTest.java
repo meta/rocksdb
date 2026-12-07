@@ -7,7 +7,9 @@ package org.rocksdb;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assert.fail;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import org.junit.Rule;
 import org.junit.Test;
@@ -29,9 +31,8 @@ public class TransactionDBTest {
   }
 
   @Test
-  public void timestampedWritesAreNotSupported() throws RocksDBException {
-    try (final Options options = new Options().setCreateIfMissing(true).setComparator(
-             BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+  public void timestampedWritesReportNativeErrors() throws RocksDBException {
+    try (final Options options = new Options().setCreateIfMissing(true);
         final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
             BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
         final WriteOptions write = new WriteOptions();
@@ -40,7 +41,32 @@ public class TransactionDBTest {
             TransactionDB.open(options, transactionOptions, dbFolder.getRoot().getAbsolutePath());
         final ColumnFamilyHandle cf = db.createColumnFamily(
             new ColumnFamilyDescriptor("versions".getBytes(UTF_8), cfOptions))) {
-      TimestampedWriteTestHelper.assertTimestampedWritesAreNotSupported(db, cf, write);
+      final byte[] key = {1};
+      final byte[] timestamp = {10, 0, 0, 0, 0, 0, 0, 0};
+      try {
+        db.put(cf, key, timestamp, new byte[] {2});
+        fail("Expected a native error for a timestamped column-family write");
+      } catch (final RocksDBException e) {
+        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NotSupported);
+      }
+      final ByteBuffer keyBuffer = ByteBuffer.wrap(key);
+      final ByteBuffer timestampBuffer = ByteBuffer.wrap(timestamp);
+      try {
+        db.delete(cf, write, keyBuffer, timestampBuffer);
+        fail("Expected a native error for a timestamped buffer delete");
+      } catch (final RocksDBException e) {
+        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NotSupported);
+      }
+      assertThat(keyBuffer.position()).isZero();
+      assertThat(keyBuffer.limit()).isEqualTo(key.length);
+      assertThat(timestampBuffer.position()).isZero();
+      assertThat(timestampBuffer.limit()).isEqualTo(timestamp.length);
+      try {
+        db.put(key, timestamp, new byte[] {2});
+        fail("Expected a native error for a timestamp on an ordinary column family");
+      } catch (final RocksDBException e) {
+        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
+      }
     }
   }
 
