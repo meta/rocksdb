@@ -5,6 +5,7 @@
 
 #include "logging/event_logger.h"
 
+#include <cstdarg>
 #include <limits>
 #include <string>
 
