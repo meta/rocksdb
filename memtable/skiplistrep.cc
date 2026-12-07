@@ -3,14 +3,29 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 //
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <new>
 #include <random>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "memory/allocator.h"
 #include "memory/arena.h"
 #include "memtable/inlineskiplist.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/options_type.h"
-#include "util/string_util.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
