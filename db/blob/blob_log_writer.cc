@@ -5,15 +5,19 @@
 
 #include "db/blob/blob_log_writer.h"
 
+#include <cassert>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "db/blob/blob_log_format.h"
 #include "file/writable_file_writer.h"
 #include "monitoring/statistics_impl.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
-#include "util/coding.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {

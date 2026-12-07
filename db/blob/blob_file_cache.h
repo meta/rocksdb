@@ -6,18 +6,24 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "cache/cache_helpers.h"
 #include "cache/typed_cache.h"
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_read_request.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/options.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class Cache;
 struct ImmutableOptions;
 struct FileOptions;
 class HistogramImpl;

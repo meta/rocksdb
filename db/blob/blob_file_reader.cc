@@ -6,23 +6,30 @@
 #include "db/blob/blob_file_reader.h"
 
 #include <cassert>
+#include <cstddef>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "db/blob/blob_contents.h"
 #include "db/blob/blob_log_format.h"
 #include "file/file_prefetch_buffer.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
+#include "memory/memory_allocator_impl.h"
+#include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/perf_context.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "table/format.h"
 #include "table/multiget_context.h"
 #include "test_util/sync_point.h"
 #include "util/aligned_buffer.h"
-#include "util/compression.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 
 #include "db/blob/blob_constants.h"
 #include "rocksdb/rocksdb_namespace.h"
