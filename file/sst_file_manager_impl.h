@@ -5,13 +5,20 @@
 
 #pragma once
 
+#include <cstdint>
+#include <list>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "db/compaction/compaction.h"
 #include "file/delete_scheduler.h"
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/sst_file_manager.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 class ErrorHandler;

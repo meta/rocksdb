@@ -5,13 +5,20 @@
 
 #include "file/sst_file_manager_impl.h"
 
+#include <algorithm>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/version_edit.h"
+#include "file/filename.h"
 #include "logging/logging.h"
-#include "port/port.h"
+#include "options/cf_options.h"
 #include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/sst_file_manager.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
