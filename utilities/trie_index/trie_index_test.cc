@@ -4,12 +4,15 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
-#include <cinttypes>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -18,17 +21,28 @@
 #include <vector>
 
 #include "db/dbformat.h"
+#include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "file/writable_file_writer.h"
 #include "options/cf_options.h"
 #include "options/options_helper.h"
 #include "port/port.h"
+#include "rocksdb/advanced_iterator.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/index_factory.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/sst_file_reader.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_builder.h"
 #include "table/block_based/user_defined_index_wrapper.h"
@@ -36,6 +50,7 @@
 #include "table/table_builder.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/coding.h"
 #include "util/random.h"
 #include "utilities/merge_operators.h"
 #include "utilities/trie_index/bitvector.h"
