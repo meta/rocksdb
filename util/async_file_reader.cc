@@ -7,6 +7,10 @@
 #if USE_COROUTINES
 #include "util/async_file_reader.h"
 
+#include <functional>
+#include <memory>
+
+#include "rocksdb/slice.h"
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
