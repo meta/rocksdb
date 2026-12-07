@@ -25,6 +25,7 @@
 #include "util/random.h"
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
+#include "utilities/merge_operators.h"
 
 #ifndef GFLAGS
 bool FLAGS_enable_print = false;
@@ -1178,6 +1179,82 @@ TEST_F(OptionsUtilTest, WalDirInOptins) {
   db.reset();
   ASSERT_OK(LoadLatestOptions(ignore_opts, dbname_, &db_opts, &cf_descs));
   ASSERT_EQ(db_opts.wal_dir, "");
+}
+
+TEST_F(OptionsUtilTest, StringAppendOperatorDelimiterRoundTrip) {
+  const std::vector<std::string> delimiters = {
+      "\n", "\r",  "\t",    " ",  "",    ", ",  " x", "x ",
+      "\\", "x\\y", "x\\\\y", ";",  "{}",  "{a}", "#",  std::string(1, '\0'),
+      "\x01",
+  };
+
+  ConfigOptions co;
+  co.env = env_.get();
+
+  for (const std::string& delim : delimiters) {
+    Options app_opts = NewTestOptions(/*track_options_file_number=*/true);
+    app_opts.merge_operator = MergeOperators::CreateStringAppendOperator(delim);
+    ASSERT_OK(DestroyDB(dbname_, app_opts));
+
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(app_opts, dbname_, &db));
+    ASSERT_OK(db->Put(WriteOptions(), "list", "a"));
+    ASSERT_OK(db->Merge(WriteOptions(), "list", "b"));
+    ASSERT_OK(db->Merge(WriteOptions(), "list", "c"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(db->Merge(WriteOptions(), "list", "d"));
+    ASSERT_OK(db->Close());
+    db.reset();
+
+    DBOptions loaded_db_opts;
+    std::vector<ColumnFamilyDescriptor> loaded_cf_descs;
+    ASSERT_OK(
+        LoadLatestOptions(co, dbname_, &loaded_db_opts, &loaded_cf_descs));
+    ASSERT_EQ(loaded_cf_descs.size(), 1U);
+    ASSERT_NE(loaded_cf_descs[0].options.merge_operator, nullptr);
+    const std::string* loaded_delim =
+        loaded_cf_descs[0].options.merge_operator->GetOptions<std::string>(
+            "Delimiter");
+    ASSERT_NE(loaded_delim, nullptr);
+    ASSERT_EQ(*loaded_delim, delim);
+    ASSERT_OK(CheckOptionsCompatibility(co, dbname_, loaded_db_opts,
+                                        loaded_cf_descs));
+
+    Options loaded_opts(loaded_db_opts, loaded_cf_descs[0].options);
+    loaded_opts.env = env_.get();
+    ASSERT_OK(DB::Open(loaded_opts, dbname_, &db));
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db->CompactRange(cro, nullptr, nullptr));
+    ASSERT_OK(db->Close());
+    db.reset();
+
+    ASSERT_OK(DB::Open(app_opts, dbname_, &db));
+    std::string val;
+    ASSERT_OK(db->Get(ReadOptions(), "list", &val));
+    ASSERT_EQ(val, "a" + delim + "b" + delim + "c" + delim + "d");
+    ASSERT_OK(db->Close());
+    db.reset();
+    ASSERT_OK(DestroyDB(dbname_, app_opts));
+  }
+
+  // CheckOptionsCompatibility rejects mismatched delimiters by default.
+  Options write_opts = NewTestOptions(/*track_options_file_number=*/true);
+  write_opts.merge_operator = MergeOperators::CreateStringAppendOperator("\n");
+  ASSERT_OK(DestroyDB(dbname_, write_opts));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(write_opts, dbname_, &db));
+  ASSERT_OK(db->Close());
+  db.reset();
+
+  for (const std::string& wrong_delim : {std::string(","), std::string("")}) {
+    ColumnFamilyOptions wrong_cf(write_opts);
+    wrong_cf.merge_operator =
+        MergeOperators::CreateStringAppendOperator(wrong_delim);
+    Status s = CheckOptionsCompatibility(
+        co, dbname_, write_opts, {{kDefaultColumnFamilyName, wrong_cf}});
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  }
 }
 }  // namespace ROCKSDB_NAMESPACE
 
