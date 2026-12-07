@@ -5,12 +5,18 @@
 
 #include "db/blob/blob_source.h"
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "cache/cache_reservation_manager.h"
 #include "cache/charged_cache.h"
 #include "cache/compressed_secondary_cache.h"
 #include "db/blob/blob_contents.h"
@@ -19,10 +25,21 @@
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
 #include "db/db_test_util.h"
+#include "file/file_prefetch_buffer.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
+#include "file/writable_file_writer.h"
+#include "monitoring/histogram.h"
 #include "options/cf_options.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/db.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/secondary_cache.h"
+#include "test_util/testharness.h"
+#include "util/aligned_buffer.h"
 #include "util/compression.h"
 #include "util/random.h"
 

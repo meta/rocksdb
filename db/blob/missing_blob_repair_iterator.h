@@ -8,13 +8,20 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "db/blob/blob_file_meta.h"
 #include "db/blob/blob_index.h"
+#include "db/dbformat.h"
 #include "db/version_set.h"
 #include "db/wide/wide_column_serialization.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 #include "table/internal_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
