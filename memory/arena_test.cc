@@ -12,6 +12,13 @@
 #ifndef OS_WIN
 #include <sys/resource.h>
 #endif
+
+#include <cstdint>
+#include <iterator>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "port/jemalloc_helper.h"
 #include "port/port.h"
 #include "test_util/testharness.h"
