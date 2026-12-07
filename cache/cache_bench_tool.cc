@@ -7,10 +7,12 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
+#include <string>
 
 #include "cache/cache_key.h"
 #include "cache/sharded_cache.h"
@@ -26,8 +28,7 @@
 #include "rocksdb/system_clock.h"
 #include "rocksdb/table_properties.h"
 #include "table/block_based/block_based_table_reader.h"
-#include "table/block_based/cachable_entry.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/distributed_mutex.h"
 #include "util/gflags_compat.h"
 #include "util/hash.h"

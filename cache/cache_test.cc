@@ -9,19 +9,27 @@
 
 #include "rocksdb/cache.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
 #include <forward_list>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cache/lru_cache.h"
+#include "cache/sharded_cache.h"
 #include "cache/typed_cache.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/slice.h"
 #include "table/block_based/block_cache.h"
 #include "test_util/secondary_cache_test_util.h"
 #include "test_util/testharness.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/hash_containers.h"
 #include "util/string_util.h"
 
