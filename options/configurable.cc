@@ -5,10 +5,14 @@
 
 #include "rocksdb/configurable.h"
 
-#include "logging/logging.h"
+#include <cassert>
+#include <utility>
+
 #include "options/configurable_helper.h"
 #include "options/options_helper.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/customizable.h"
+#include "rocksdb/options.h"
 #include "rocksdb/status.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
