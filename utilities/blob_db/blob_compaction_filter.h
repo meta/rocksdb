@@ -4,13 +4,24 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_log_writer.h"
 #include "monitoring/statistics_impl.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
 #include "utilities/blob_db/blob_db_gc_stats.h"
 #include "utilities/blob_db/blob_db_impl.h"
+#include "utilities/blob_db/blob_file.h"
 #include "utilities/compaction_filters/layered_compaction_filter_base.h"
 
 namespace ROCKSDB_NAMESPACE {
