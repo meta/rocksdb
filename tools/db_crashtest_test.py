@@ -1032,6 +1032,57 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(1, finalized["disable_wal"])
         self.assertEqual(0, finalized["test_batches_snapshots"])
 
+    def test_atomic_flush_is_random_with_wal_enabled(self):
+        db_crashtest = self.load_db_crashtest()
+        for name, profile in (
+            ("default", {}),
+            ("cf_consistency", db_crashtest.cf_consistency_params),
+        ):
+            base = dict(db_crashtest.default_params)
+            base.update(profile)
+            # finalize_and_sanitize() forces disable_wal=0 with
+            # inplace_update_support=1, which is drawn once at import time.
+            base["inplace_update_support"] = 0
+            seen_with_wal = set()
+            for seed in range(64):
+                with self.subTest(profile=name, seed=seed):
+                    db_crashtest.random.seed(seed)
+                    finalized = db_crashtest.finalize_and_sanitize(
+                        self.build_params(base, {"disable_wal": 0})
+                    )
+                    if finalized["disable_wal"] == 0:
+                        seen_with_wal.add(finalized["atomic_flush"])
+                    if finalized["atomic_flush"] == 1:
+                        self.assertEqual(0, finalized["enable_pipelined_write"])
+
+                    db_crashtest.random.seed(seed)
+                    finalized = db_crashtest.finalize_and_sanitize(
+                        self.build_params(base, {"disable_wal": 1})
+                    )
+                    self.assertEqual(1, finalized["disable_wal"])
+                    self.assertEqual(1, finalized["atomic_flush"])
+            self.assertEqual({0, 1}, seen_with_wal, name)
+
+    def test_finalize_disables_atomic_flush_for_memtable_only_timestamps(self):
+        db_crashtest = self.load_db_crashtest()
+        params = self.build_params(
+            db_crashtest.default_params,
+            {
+                "atomic_flush": 1,
+                "disable_wal": 0,
+                "inplace_update_support": 0,
+                "persist_user_defined_timestamps": 0,
+                # gen_cmd_params() adds this from the command line arguments.
+                "test_best_efforts_recovery": 0,
+                "user_timestamp_size": 8,
+            },
+        )
+
+        finalized = db_crashtest.finalize_and_sanitize(params)
+
+        self.assertEqual(0, finalized["atomic_flush"])
+        self.assertEqual(0, finalized["disable_wal"])
+
     def test_finalize_file_scoped_wal_fault_profile(self):
         db_crashtest = self.load_db_crashtest()
         params = self.build_params(

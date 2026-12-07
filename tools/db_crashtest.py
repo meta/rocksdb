@@ -264,6 +264,10 @@ _INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
     "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
+    # Runs with disable_wal=1 get atomic flush from finalize_and_sanitize(),
+    # except some best-efforts recovery runs; this draw adds it to runs with
+    # the WAL enabled.
+    "atomic_flush": lambda: random.choice([0, 0, 0, 1]),
     "backup_max_size": 100 * 1024 * 1024,
     # Consider larger number when backups considered more stable
     "backup_one_in": lambda: random.choice([1000, 100000]),
@@ -1090,6 +1094,9 @@ full_external_table_params = {
 }
 
 cf_consistency_params = {
+    # With the WAL enabled, cover both cross-CF consistency from WAL replay
+    # alone and from atomic flush on top of the WAL.
+    "atomic_flush": lambda: random.randint(0, 1),
     "disable_wal": lambda: random.randint(0, 1),
     "reopen": 0,
     "test_cf_consistency": 1,
@@ -1838,10 +1845,12 @@ def finalize_and_sanitize(src_params):
         else:
             dest_params["unordered_write"] = 0
     if dest_params.get("disable_wal", 0) == 1:
+        # Without the WAL, RocksDB guarantees that a crash recovers a prefix of
+        # the writes across column families only with atomic flush.
+        dest_params["atomic_flush"] = 1
         # WAL-disabled stress runs do not support in-process reopen. Blob
         # direct write v1 relies on this path so crash testing stays within its
         # SST/blob-manifest recovery envelope rather than WAL replay.
-        dest_params["atomic_flush"] = 1
         dest_params["sync"] = 0
         dest_params["write_fault_one_in"] = 0
         dest_params["reopen"] = 0
