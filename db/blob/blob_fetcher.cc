@@ -5,10 +5,15 @@
 
 #include "db/blob/blob_fetcher.h"
 
+#include <cassert>
+#include <vector>
+
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/same_file_blob_reader.h"
 #include "db/version_set.h"
+#include "file/file_prefetch_buffer.h"
+#include "port/likely.h"
 
 namespace ROCKSDB_NAMESPACE {
 

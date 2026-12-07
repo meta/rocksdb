@@ -7,9 +7,11 @@
 
 #include <cassert>
 #include <optional>
+#include <string>
 
 #include "db/blob/blob_garbage_meter.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "table/internal_iterator.h"
 #include "test_util/sync_point.h"

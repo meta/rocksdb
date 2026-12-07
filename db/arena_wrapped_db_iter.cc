@@ -9,14 +9,20 @@
 
 #include "db/arena_wrapped_db_iter.h"
 
+#include <new>
+#include <utility>
+
+#include "db/range_tombstone_fragmenter.h"
+#include "file/file_util.h"
 #include "memory/arena.h"
+#include "monitoring/instrumented_mutex.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
 #include "table/internal_iterator.h"
-#include "table/iterator_wrapper.h"
-#include "util/user_comparator_wrapper.h"
+#include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
 

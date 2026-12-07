@@ -7,12 +7,15 @@
 
 #include <cassert>
 #include <memory>
+#include <utility>
 
 #include "db/blob/blob_file_reader.h"
 #include "logging/logging.h"
+#include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
 #include "test_util/sync_point.h"
 #include "trace_replay/io_tracer.h"
 #include "util/hash.h"
