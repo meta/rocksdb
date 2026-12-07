@@ -124,6 +124,12 @@ class SubcompactionCompletion {
   size_t remaining_ = 0;
 };
 
+bool HasSubcompactionProgressToResume(const SubcompactionProgress& progress) {
+  return progress.output_level_progress.GetNumProcessedOutputRecords() > 0 ||
+         progress.proximal_output_level_progress
+                 .GetNumProcessedOutputRecords() > 0;
+}
+
 }  // namespace
 
 const char* GetCompactionReasonString(CompactionReason compaction_reason) {
@@ -2226,15 +2232,17 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
 
   assert(input_iter);
 
-  Status status =
-      MaybeResumeSubcompactionProgressOnInputIterator(sub_compact, input_iter);
-
-  if (status.IsNotFound()) {
+  if (HasSubcompactionProgressToResume(
+          sub_compact->GetSubcompactionProgressRef())) {
+    Status resume_status = MaybeResumeSubcompactionProgressOnInputIterator(
+        sub_compact, input_iter);
+    if (!resume_status.ok()) {
+      sub_compact->status = resume_status;
+      NotifyOnSubcompactionCompleted(sub_compact);
+      return;
+    }
+  } else {
     input_iter->SeekToFirst();
-  } else if (!status.ok()) {
-    sub_compact->status = status;
-    NotifyOnSubcompactionCompleted(sub_compact);
-    return;
   }
 
   MergeHelper merge(
@@ -2270,9 +2278,9 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
       CreateFileHandlers(sub_compact, boundaries, blob_file_builder.get(),
                          iterators.blob_counter.get());
 
-  status = ProcessKeyValue(sub_compact, cfd, c_iter.get(), open_file_func,
-                           close_file_func, defer_blob_output_preparation,
-                           prev_cpu_micros);
+  Status status = ProcessKeyValue(
+      sub_compact, cfd, c_iter.get(), open_file_func, close_file_func,
+      defer_blob_output_preparation, prev_cpu_micros);
 
   status = FinalizeProcessKeyValueStatus(cfd, input_iter, c_iter.get(), status);
 
@@ -3539,6 +3547,8 @@ Status CompactionJob::RestoreBlobCompactionProgress(
 }
 
 // Attempt to resume compaction from a previously persisted compaction progress.
+// REQUIRES: HasSubcompactionProgressToResume() for the subcompaction's
+// progress.
 //
 // RETURNS:
 // - Status::OK():
@@ -3549,30 +3559,37 @@ Status CompactionJob::RestoreBlobCompactionProgress(
 // processed for record count verification
 // * SST and blob file-number generation advanced to prevent conflicts with
 // existing outputs
-// - Status::NotFound(): No valid progress to resume from
-// - Status::Incomplete(): Blob state cannot be resumed safely
 // - Status::Corruption(): Resume key is invalid, beyond input range, or output
 // restoration failed
+// - The input iterator's error status after seeking to the resume key (for
+// example, an IOError reading an input file), returned unchanged
 Status CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator(
     SubcompactionState* sub_compact, InternalIterator* input_iter) {
   const ReadOptions read_options(Env::IOActivity::kCompaction);
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
   SubcompactionProgress& subcompaction_progress =
       sub_compact->GetSubcompactionProgressRef();
-
-  if (subcompaction_progress.output_level_progress
-              .GetNumProcessedOutputRecords() == 0 &&
-      subcompaction_progress.proximal_output_level_progress
-              .GetNumProcessedOutputRecords() == 0) {
-    return Status::NotFound("No subcompaction progress to resume");
-  }
+  assert(HasSubcompactionProgressToResume(subcompaction_progress));
 
   ROCKS_LOG_INFO(db_options_.info_log, "[%s] [JOB %d] Resuming compaction : %s",
                  cfd->GetName().c_str(), job_id_,
                  subcompaction_progress.ToString().c_str());
 
+  TEST_SYNC_POINT(
+      "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
+      "BeforeSeek");
   input_iter->Seek(subcompaction_progress.next_internal_key_to_compact);
 
+  // An iterator that hit an error is also invalid, so check the status first,
+  // and return the error as a compaction that starts fresh would.
+  if (!input_iter->status().ok()) {
+    ROCKS_LOG_ERROR(db_options_.info_log,
+                    "[%s] [JOB %d] Iterator has error after seeking to "
+                    "the key to resume: %s",
+                    cfd->GetName().c_str(), job_id_,
+                    input_iter->status().ToString().c_str());
+    return input_iter->status();
+  }
   if (!input_iter->Valid()) {
     ROCKS_LOG_ERROR(db_options_.info_log,
                     "[%s] [JOB %d] Iterator is invalid after "
@@ -3581,15 +3598,6 @@ Status CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator(
                     cfd->GetName().c_str(), job_id_);
     return Status::Corruption(
         "The key to resume is beyond the input data range");
-  } else if (!input_iter->status().ok()) {
-    ROCKS_LOG_ERROR(db_options_.info_log,
-                    "[%s] [JOB %d] Iterator has error after seeking to "
-                    "the key to resume: %s",
-                    cfd->GetName().c_str(), job_id_,
-                    input_iter->status().ToString().c_str());
-    return Status::Corruption(
-        "Iterator has error status after seeking to the key: " +
-        input_iter->status().ToString());
   }
 
   sub_compact->compaction_job_stats.has_accurate_num_input_records =
