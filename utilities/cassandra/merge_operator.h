@@ -4,7 +4,13 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "utilities/cassandra/cassandra_options.h"
 

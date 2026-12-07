@@ -5,8 +5,18 @@
 
 #pragma once
 
+#include <cassert>
+#include <memory>
+
 #include "db/arena_wrapped_db_iter.h"
+#include "monitoring/statistics_impl.h"
 #include "rocksdb/iterator.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
 #include "util/stop_watch.h"
 #include "utilities/blob_db/blob_db_impl.h"
 

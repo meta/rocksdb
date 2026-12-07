@@ -6,13 +6,15 @@
 #include "merge_operator.h"
 
 #include <cassert>
+#include <deque>
 #include <memory>
+#include <unordered_map>
+#include <utility>
 
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/utilities/options_type.h"
 #include "utilities/cassandra/format.h"
-#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE::cassandra {
 static std::unordered_map<std::string, OptionTypeInfo>

@@ -4,7 +4,12 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #include <memory>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "test_util/testharness.h"
 #include "utilities/cassandra/format.h"
 #include "utilities/cassandra/test_utils.h"
