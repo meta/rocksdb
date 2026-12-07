@@ -4,9 +4,13 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <unordered_set>
 
 #include "db/blob/blob_log_format.h"
@@ -16,6 +20,9 @@
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace blob_db {
