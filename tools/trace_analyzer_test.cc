@@ -7,6 +7,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <string>
+
+#include "rocksdb/io_status.h"
+
 #ifndef GFLAGS
 #include <cstdio>
 int main() {
@@ -17,7 +21,6 @@ int main() {
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <sstream>
 #include <thread>
 
@@ -32,7 +35,6 @@ int main() {
 #include "tools/trace_analyzer_tool.h"
 #include "trace_replay/trace_replay.h"
 #include "utilities/fault_injection_env.h"
-#include "utilities/trace/file_trace_reader_writer.h"
 
 namespace ROCKSDB_NAMESPACE {
 

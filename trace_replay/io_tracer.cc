@@ -5,18 +5,18 @@
 
 #include "trace_replay/io_tracer.h"
 
+#include <cassert>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
-#include <cstdlib>
+#include <utility>
 
 #include "db/db_impl/db_impl.h"
-#include "db/dbformat.h"
+#include "rocksdb/db.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "util/coding.h"
-#include "util/hash.h"
-#include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 IOTraceWriter::IOTraceWriter(SystemClock* clock,

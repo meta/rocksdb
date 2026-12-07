@@ -5,24 +5,37 @@
 //
 #include "rocksdb/utilities/ldb_cmd.h"
 
+#include <array>
+#include <cassert>
 #include <cinttypes>
+#include <cstdio>
 #include <iomanip>
+#include <iostream>
+#include <iterator>
 #include <memory>
+#include <sstream>
 #include <utility>
 
 #include "db/db_test_util.h"
-#include "db/version_edit.h"
 #include "db/version_set.h"
+#include "db/write_controller.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
+#include "gtest/gtest.h"
+#include "options/db_options.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/options_util.h"
+#include "rocksdb/write_buffer_manager.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"

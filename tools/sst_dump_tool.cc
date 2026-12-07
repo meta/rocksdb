@@ -6,19 +6,42 @@
 
 #include "rocksdb/sst_dump_tool.h"
 
+#include <cassert>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <memory>
 #include <regex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "db/dbformat.h"
 #include "db_stress_tool/db_stress_compression_manager.h"
 #include "options/options_helper.h"
-#include "port/port.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/ldb_cmd.h"
+#include "rocksdb/version.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
+#include "table/format.h"
 #include "table/sst_file_dumper.h"
 
 namespace ROCKSDB_NAMESPACE {
