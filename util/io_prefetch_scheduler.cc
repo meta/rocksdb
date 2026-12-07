@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -17,7 +19,10 @@
 #include "monitoring/statistics_impl.h"
 #include "port/port.h"
 #include "rocksdb/io_dispatcher.h"
+#include "rocksdb/options.h"
+#include "rocksdb/statistics.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/format.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
 

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif

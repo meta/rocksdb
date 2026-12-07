@@ -10,8 +10,10 @@
   is under the MIT license.
 */
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 
 #if defined(__x86_64__)
