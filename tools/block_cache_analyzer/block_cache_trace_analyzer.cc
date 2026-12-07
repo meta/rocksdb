@@ -13,11 +13,13 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <sstream>
 
 #include "monitoring/histogram.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/trace_record.h"
 #include "util/gflags_compat.h"
