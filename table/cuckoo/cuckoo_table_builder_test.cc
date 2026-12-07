@@ -5,18 +5,29 @@
 
 #include "table/cuckoo/cuckoo_table_builder.h"
 
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <initializer_list>
 #include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "db/dbformat.h"
 #include "file/random_access_file_reader.h"
 #include "file/writable_file_writer.h"
+#include "options/cf_options.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/options.h"
+#include "rocksdb/table.h"
 #include "table/meta_blocks.h"
 #include "test_util/testharness.h"
-#include "test_util/testutil.h"
 
 namespace ROCKSDB_NAMESPACE {
 extern const uint64_t kCuckooTableMagicNumber;

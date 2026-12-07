@@ -5,19 +5,34 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <list>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "block_cache.h"
+#include "db/dbformat.h"
+#include "file/file_prefetch_buffer.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "table/block_based/block.h"
+#include "table/block_based/block_builder.h"
+#include "table/block_based/cachable_entry.h"
+#include "table/block_based/filter_block.h"
 #include "table/block_based/filter_block_reader_common.h"
+#include "table/block_based/filter_policy_internal.h"
 #include "table/block_based/full_filter_block.h"
 #include "table/block_based/index_builder.h"
+#include "table/block_based/parsed_full_filter_block.h"
+#include "table/format.h"
+#include "trace_replay/block_cache_tracer.h"
 #include "util/atomic.h"
 #include "util/autovector.h"
 #include "util/hash_containers.h"
