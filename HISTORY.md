@@ -42,7 +42,6 @@
 * The first `BackupEngine::CreateNewBackup()` after `BackupEngine::Open()` no longer checks the backup FileSystem for each shared table and blob file when the shared directories held no files at Open. This saves one metadata call per file on remote backup storage.
 * With `max_background_operations > 1`, `BackupEngine` can rename newly copied shared files in parallel, reducing backup time when renames are a bottleneck.
 
-
 ## 11.15.1 (11/22/2026)
 ### Bug Fixes
 * Fixed a compatibility regression in 11.15.0: OPTIONS files saved `read_io_executor_threads=0`, which releases 11.9 through 11.14 reject in a read-write `DB::Open()`, so those releases failed to open such a DB read-write with options loaded from the file (for example with `LoadLatestOptions()`). OPTIONS files written from now on omit `read_io_executor_threads`. Files written by earlier releases still carry their saved value until a release with this fix opens the DB read-write or calls `SetOptions()`.
