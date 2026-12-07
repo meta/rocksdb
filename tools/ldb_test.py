@@ -119,6 +119,25 @@ class LDBTestCase(unittest.TestCase):
         """Uses the default test DB and requires a nonzero ldb exit status."""
         self.assertRunErrorFull("{} {}".format(self.dbParam(self.DB_NAME), params))
 
+    def runLdb(self, params):
+        """
+        Uses the default test db. Returns ldb's own exit status and its stdout
+        lines, without piping ldb through an output filter.
+        """
+        process = subprocess.Popen(
+            "./ldb {} {}".format(self.dbParam(self.DB_NAME), params),
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        output, _ = process.communicate()
+        lines = [
+            line
+            for line in output.decode("utf-8").splitlines()
+            if "Created bg thread" not in line
+        ]
+        return process.returncode, lines
+
     def testSimpleStringPutGet(self):
         print("Running testSimpleStringPutGet...")
         self.assertRunFAIL("put x1 y1")
@@ -610,6 +629,65 @@ class LDBTestCase(unittest.TestCase):
         self.assertRunOK("delete --hex 0x6133", "OK")
         self.assertRunOK("scan", "a1 ==> b1\na2 ==> b2\na4 ==> b4")
         self.assertRunOK("checkconsistency", "OK")
+
+    def testScanSeekForPrev(self):
+        print("Running testScanSeekForPrev...")
+        self.assertRunOK("put --create_if_missing x1 y1", "OK")
+        self.assertRunOK("batchput x2 y2 x3 y3 x4 y4 x5 y5", "OK")
+        self.assertRunOK("deleterange x2 x4", "OK")
+
+        # x2 and x3 are covered by the range tombstone [x2, x4).
+        for params, expected in [
+            ("scan --from=x3 --seek_for_prev --max_keys=1", ["x1 ==> y1"]),
+            ("scan --from=x3 --max_keys=1", ["x4 ==> y4"]),
+            ("scan --from=x4 --seek_for_prev --max_keys=1", ["x4 ==> y4"]),
+            ("scan --from=x3 --seek_for_prev --to=x5", ["x1 ==> y1", "x4 ==> y4"]),
+            ("scan --from=x4 --seek_for_prev --reverse", ["x4 ==> y4", "x1 ==> y1"]),
+            ("scan --reverse", ["x5 ==> y5", "x4 ==> y4", "x1 ==> y1"]),
+            ("scan --reverse --max_keys=2 --no_value", ["x5", "x4"]),
+            ("scan --from=x0 --seek_for_prev", []),
+            (
+                "scan --hex --from=0x7833 --seek_for_prev --max_keys=1",
+                ["0x7831 ==> 0x7931"],
+            ),
+            # Valued forms of the switches
+            ("scan --from=x3 --seek_for_prev=true --max_keys=1", ["x1 ==> y1"]),
+            ("scan --from=x3 --seek_for_prev=false --max_keys=1", ["x4 ==> y4"]),
+            ("scan --reverse=true --max_keys=1", ["x5 ==> y5"]),
+            ("scan --reverse=false --max_keys=1", ["x1 ==> y1"]),
+        ]:
+            self.assertEqual((0, expected), self.runLdb(params), params)
+
+        # Invalid, malformed and mixed switch spellings fail without printing
+        # entries.
+        for params in [
+            "scan --seek_for_prev",
+            "scan --seek_for_prev=true",
+            "scan --from=x3 --seek_for_prev=yes",
+            "scan --reverse --to=x3",
+            "scan --reverse=true --to=x3",
+            "scan --reverse=1",
+            "scan --reverse=",
+            "scan --reverse=true=",
+            "scan --from=x3 --seek_for_prev=",
+            "scan --reverse --reverse=bad",
+            "scan --reverse --reverse=false",
+            "scan --reverse=false --reverse",
+        ]:
+            self.assertEqual((1, []), self.runLdb(params), params)
+
+        self.assertRunOK("create_column_family two", "OK")
+        self.assertRunOK("batchput --column_family=two z1 w1 z3 w3", "OK")
+        self.assertEqual(
+            (0, ["z1 ==> w1"]),
+            self.runLdb(
+                "scan --column_family=two --from=z2 --seek_for_prev --max_keys=1"
+            ),
+        )
+        self.assertEqual(
+            (0, ["z3 ==> w3", "z1 ==> w1"]),
+            self.runLdb("scan --column_family=two --reverse"),
+        )
 
     def testTtlPutGet(self):
         print("Running testTtlPutGet...")
