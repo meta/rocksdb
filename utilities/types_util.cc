@@ -8,8 +8,11 @@
 
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 
 #include "db/dbformat.h"
+#include "util/coding.h"
+#include "util/coding_lean.h"
 
 namespace ROCKSDB_NAMESPACE {
 
