@@ -9,10 +9,15 @@
 
 #pragma once
 #include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
 
 #include "file/sequence_file_reader.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 // Returns a WritableFile.
