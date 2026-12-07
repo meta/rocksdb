@@ -3545,7 +3545,22 @@ class DBImpl : public DB
   // `versions` (an autovector<Version*>) and deletes it.
   static void ReleasePinnedVersions(void* db, void* versions);
 
-  Status MaybeWriteWalMarkersToManifestOnClose();
+  // Called by CloseHelper(). Does nothing unless optimize_manifest_for_recovery
+  // is set and the DB was opened read-write. Writes a per-CF LogNumber edit for
+  // each CF with no unflushed data, plus the global WAL markers when every CF
+  // is empty and 2PC is off, so that the next open has no WAL marker to update
+  // in the MANIFEST. `precreated_wal_number` is the number of the unused WAL
+  // file that async WAL precreation left on disk, or 0 if there is none. The
+  // next open counts that empty file as a WAL, so the markers must count it
+  // too.
+  //
+  // Limit: when every CF has unflushed data at close, this writes nothing. The
+  // next open with avoid_flush_during_recovery, and with the WAL files in a DB
+  // path, can then still write one NextFileNumber edit, because files created
+  // after the last MANIFEST write (such as the WAL that the previous open
+  // created, or a precreated WAL) have numbers above the NextFileNumber in the
+  // MANIFEST.
+  Status MaybeWriteWalMarkersToManifestOnClose(uint64_t precreated_wal_number);
 
   Status CloseHelper();
 

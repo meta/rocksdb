@@ -477,6 +477,104 @@ TEST_F(DBBasicTest, OptimizeManifestForRecoveryAdvancesWalMarkersOnClose) {
   ASSERT_EQ("v", Get("k"));
 }
 
+// With async_wal_precreate, the DB creates the next WAL file early, both after
+// a memtable switch and at the end of DB::Open(). If nothing uses it, the empty
+// file stays on disk after Close(). The next open counts that file when it
+// computes each CF's LogNumber, so the close-time WAL markers must count it
+// too. Otherwise a clean reopen writes MANIFEST edits, or with
+// reuse_manifest_on_open=false a whole new MANIFEST. The cases with
+// async_wal_precreate=false are the control.
+TEST_F(DBBasicTest, AsyncWalPrecreateDoesNotRewriteManifestOnReopen) {
+  // Counts the MANIFEST records written while the DB reopens.
+  auto count_manifest_records_on_reopen = [&](const Options& options) {
+    std::atomic<int> records{0};
+    auto* sp = ROCKSDB_NAMESPACE::SyncPoint::GetInstance();
+    sp->SetCallBack("VersionSet::ProcessManifestWrites:AddRecord",
+                    [&](void*) { records.fetch_add(1); });
+    sp->EnableProcessing();
+    Reopen(options);
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    return records.load();
+  };
+  // Closes the DB and returns the WAL number that the close-time markers
+  // counted. Also returns the number of the newest live WAL before the close
+  // in live_wal.
+  auto close_and_capture_max_wal = [&](uint64_t* live_wal) {
+    *live_wal = dbfull()->TEST_LogfileNumber();
+    uint64_t captured = 0;
+    auto* sp = ROCKSDB_NAMESPACE::SyncPoint::GetInstance();
+    sp->SetCallBack("DBImpl::CloseHelper:CapturedMaxWal", [&](void* arg) {
+      captured = *static_cast<uint64_t*>(arg);
+    });
+    sp->EnableProcessing();
+    Close();
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    return captured;
+  };
+  // Returns the largest WAL file number in the DB directory.
+  auto largest_wal_on_disk = [&]() {
+    std::vector<std::string> files;
+    EXPECT_OK(env_->GetChildren(dbname_, &files));
+    uint64_t largest = 0;
+    for (const auto& f : files) {
+      uint64_t number = 0;
+      FileType type;
+      if (ParseFileName(f, &number, &type) && type == kWalFile) {
+        largest = std::max(largest, number);
+      }
+    }
+    return largest;
+  };
+  for (bool precreate : {false, true}) {
+    for (bool reuse_manifest : {false, true}) {
+      SCOPED_TRACE("async_wal_precreate=" + std::to_string(precreate) +
+                   " reuse_manifest_on_open=" + std::to_string(reuse_manifest));
+      Options options = CurrentOptions();
+      options.create_if_missing = true;
+      options.optimize_manifest_for_recovery = true;
+      options.reuse_manifest_on_open = reuse_manifest;
+      options.async_wal_precreate = precreate;
+      // WAL recycling turns off async WAL precreation.
+      options.recycle_log_file_num = 0;
+      DestroyAndReopen(options);
+      // With precreation on, a precreated WAL must be on disk at close, so the
+      // counted number is larger than the newest live WAL. Without this check
+      // the precreation cases would pass like the control cases if no
+      // precreated file were left.
+      auto check_precreated_wal = [&](uint64_t live, uint64_t counted) {
+        if (precreate) {
+          ASSERT_GT(counted, live);
+        } else {
+          ASSERT_EQ(counted, live);
+        }
+      };
+      // This part leaves the precreated WAL from the last memtable switch.
+      // Every CF is flushed, so the reopen has nothing to recover.
+      ASSERT_OK(Put("k", "v"));
+      ASSERT_OK(Flush());
+      ASSERT_OK(Put("k2", "v2"));
+      ASSERT_OK(Flush());
+      uint64_t live_wal = 0;
+      uint64_t max_wal = close_and_capture_max_wal(&live_wal);
+      ASSERT_EQ(largest_wal_on_disk(), max_wal);
+      ASSERT_NO_FATAL_FAILURE(check_precreated_wal(live_wal, max_wal));
+      ASSERT_EQ(0, count_manifest_records_on_reopen(options));
+      ASSERT_EQ("v", Get("k"));
+      ASSERT_EQ("v2", Get("k2"));
+      // This part leaves the precreated WAL from DB::Open(): the DB reopens
+      // with no writes.
+      max_wal = close_and_capture_max_wal(&live_wal);
+      ASSERT_EQ(largest_wal_on_disk(), max_wal);
+      ASSERT_NO_FATAL_FAILURE(check_precreated_wal(live_wal, max_wal));
+      ASSERT_EQ(0, count_manifest_records_on_reopen(options));
+      ASSERT_EQ("v", Get("k"));
+      Close();
+    }
+  }
+}
+
 // Shared-option matrix: default-off and disable-before-close should both fall
 // back to recovery-time MANIFEST work, while enable-through-close should avoid
 // MANIFEST appends on a clean reopen.
