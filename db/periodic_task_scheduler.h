@@ -6,6 +6,15 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
 #include "util/timer.h"
 
 namespace ROCKSDB_NAMESPACE {

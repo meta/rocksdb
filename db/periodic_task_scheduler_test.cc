@@ -6,12 +6,25 @@
 
 #include "db/periodic_task_scheduler.h"
 
+#include <iterator>
+#include <memory>
 #include <set>
+#include <unordered_map>
+#include <vector>
 
 #include "db/column_family.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
 #include "env/composite_env_wrapper.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/options.h"
+#include "rocksdb/types.h"
 #include "test_util/mock_time_env.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 

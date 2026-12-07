@@ -5,12 +5,23 @@
 
 #pragma once
 
+#include <cassert>
 #include <functional>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "rocksdb/comparator.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
+#include "util/autovector.h"
 #include "util/heap.h"
 
 namespace ROCKSDB_NAMESPACE {
