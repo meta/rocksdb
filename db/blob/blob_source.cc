@@ -5,8 +5,12 @@
 
 #include "db/blob/blob_source.h"
 
+#include <algorithm>
 #include <cassert>
+#include <map>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
@@ -17,9 +21,13 @@
 #include "db/blob/blob_log_format.h"
 #include "file/random_access_file_reader.h"
 #include "memory/memory_allocator_impl.h"
+#include "monitoring/perf_context_imp.h"
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
-#include "table/get_context.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/env.h"
+#include "rocksdb/perf_context.h"
 #include "table/multiget_context.h"
 
 namespace ROCKSDB_NAMESPACE {

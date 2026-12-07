@@ -6,15 +6,28 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
 #include <memory>
+#include <string>
 
+#include "cache/cache_helpers.h"
 #include "cache/cache_key.h"
 #include "cache/typed_cache.h"
 #include "db/blob/blob_contents.h"
 #include "db/blob/blob_file_cache.h"
+#include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_read_request.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/options.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
 #include "table/block_based/cachable_entry.h"
 #include "util/autovector.h"
 

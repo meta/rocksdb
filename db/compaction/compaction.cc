@@ -9,14 +9,26 @@
 
 #include "db/compaction/compaction.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <limits>
+#include <set>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
 #include "db/column_family.h"
+#include "db/compaction/compaction_picker.h"
 #include "db/dbformat.h"
+#include "db/version_set.h"
+#include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/env.h"
 #include "rocksdb/sst_partitioner.h"
+#include "rocksdb/table.h"
+#include "rocksdb/universal_compaction.h"
 #include "test_util/sync_point.h"
 #include "util/string_util.h"
 
