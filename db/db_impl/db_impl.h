@@ -92,6 +92,7 @@ class Arena;
 class ArenaWrappedDBIter;
 class Cleanable;
 class FileIngestionHandleImpl;
+class DeferredFileIngestionCleanup;
 class SameFileBlobReader;
 class InMemoryStatsHistoryIterator;
 class LiveTuner;
@@ -273,6 +274,9 @@ class DBImpl : public DB
 #endif
 {
  public:
+  void ReleasePreparedColumnFamily(ColumnFamilyData* cfd);
+  void CleanupDroppedColumnFamilies();
+
   DBImpl(const DBOptions& options, const std::string& dbname,
          const bool seq_per_batch = false, const bool batch_per_txn = true,
          bool read_only = false);
@@ -805,6 +809,12 @@ class DBImpl : public DB
 
   Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) override;
+
+  Status ApplyLsmEdit(const LsmEditOptions& options,
+                      const std::vector<LsmEdit>& edits) override;
+  Status PrepareLsmEdit(const LsmEditOptions& options,
+                        const std::vector<LsmEdit>& edits,
+                        std::unique_ptr<FileIngestionHandle>* handle) override;
 
   using DB::CreateColumnFamilyWithImport;
   Status CreateColumnFamilyWithImport(
@@ -1453,6 +1463,8 @@ class DBImpl : public DB
   // Initialize a brand new DB. The DB directory is expected to be empty before
   // calling it. Push new manifest file name into `new_filenames`.
   Status NewDB(std::vector<std::string>* new_filenames);
+  Status NewDB(std::vector<std::string>* new_filenames,
+               const std::string& supplied_db_id);
 
   // This is to be used only by internal rocksdb classes.
   static Status Open(const DBOptions& db_options, const std::string& name,
@@ -2377,6 +2389,7 @@ class DBImpl : public DB
   friend class WriteUnpreparedTxnDB;
   friend class WriteUnpreparedTxn;
   friend class FileIngestionHandleImpl;
+  friend class DeferredFileIngestionCleanup;
 
   friend class ForwardIterator;
   friend struct SuperVersion;
@@ -2754,6 +2767,17 @@ class DBImpl : public DB
   // Rolls back one prepared file ingestion (delete its staged files, release
   // the reserved file numbers)
   void RollbackPreparedFileIngestion(FileIngestionHandleImpl* const h);
+
+  // Shared prepare phase of PrepareFileIngestion() and ApplyLsmEdit().
+  // `lsm_edit_specs` is either empty, for plain file ingestion, or parallel to
+  // `args`, giving each column family's declared LSM placement.
+  Status PrepareFileIngestionImpl(
+      const std::vector<IngestExternalFileArg>& args,
+      const std::vector<std::optional<LsmEditJobSpec>>& lsm_edit_specs,
+      std::unique_ptr<FileIngestionHandle>* handle);
+
+  Status CheckAndFlushLsmEditCommit(
+      const std::vector<ExternalSstFileIngestionJob*>& jobs);
 
   // Similar to pending_outputs, preserve OPTIONS file. Used for remote
   // compaction.
@@ -3513,7 +3537,7 @@ class DBImpl : public DB
     kAcquireDBMutex,
   };
   SnapshotImpl* GetSnapshotImpl(bool is_write_conflict_boundary,
-                                SnapshotLockMode lock_mode);
+                                SnapshotLockMode lock_mode, SnapshotKind kind);
 
   // Updates compaction state after the oldest snapshot advances and also
   // reconciles `installed_cfd`, when non-null, if its Version has not processed
@@ -3590,6 +3614,10 @@ class DBImpl : public DB
       bool defer_snapshot_refresh,
       std::optional<std::shared_ptr<SeqnoToTimeMapping>>
           new_seqno_to_time_mapping = {});
+  void InstallSuperVersionOnly(
+      ColumnFamilyData* cfd, SuperVersionContext* sv_context,
+      std::optional<std::shared_ptr<SeqnoToTimeMapping>>
+          new_seqno_to_time_mapping);
 
   // A variant of InstallSuperVersionAndScheduleWork() that must be used for
   // new CFs or for changes to mutable_cf_options. This is so that it can
@@ -3981,6 +4009,7 @@ class DBImpl : public DB
   // (i.e. whenever a flush is done, even if it didn't make any progress)
   // * whenever there is an error in background purge, flush or compaction
   // * whenever num_running_ingest_file_ goes to 0.
+  // * whenever num_running_lsm_edits_ goes to 0.
   // * whenever pending_purge_obsolete_files_ goes to 0.
   // * whenever disable_delete_obsolete_files_ goes to 0.
   // * whenever SetOptions successfully updates options.
@@ -4182,6 +4211,9 @@ class DBImpl : public DB
   ShardedSnapshotList snapshots_;
 
   TimestampedSnapshotList timestamped_snapshots_;
+  // Even generations describe stable logical LSM publications. This also
+  // detects consecutive single-CF edits that do not advance entry sequences.
+  std::atomic<uint64_t> lsm_edit_publication_epoch_{0};
 
   // For each background job, pending_outputs_ keeps the current file number at
   // the time that background job started.
@@ -4425,9 +4457,21 @@ class DBImpl : public DB
   // REQUIRES: mutex held
   int num_running_ingest_file_ = 0;
 
+  // Number of running LSM jobs that can change snapshot visibility.
+  // While nonzero, new snapshots wait so low-sequence edits do not appear
+  // inside them.
+  // Pure level splits preserve snapshot visibility and are not counted.
+  // REQUIRES: mutex held
+  int num_running_lsm_edits_ = 0;
+
   // Number of FileIngestionHandle objects produced by PrepareFileIngestion()
   // that have not been committed or destroyed yet.
-  std::atomic<uint32_t> num_outstanding_prepared_ingestions_{0};
+  std::atomic<size_t> num_outstanding_prepared_ingestions_{0};
+  bool dropped_cf_cleanup_pending_ = false;
+  std::atomic<uint32_t> num_deferred_prepared_ingestions_{0};
+  std::shared_ptr<DeferredFileIngestionCleanup> deferred_ingestion_cleanup_;
+  Status EnsureDeferredIngestionCleanup();
+  void WaitForDeferredIngestionCleanup();
 
   WalManager wal_manager_;
 

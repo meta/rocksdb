@@ -72,7 +72,14 @@ Status DBImpl::PromoteL0(ColumnFamilyHandle* column_family, int target_level) {
   JobContext job_context(next_job_id_.fetch_add(1), true);
   {
     InstrumentedMutexLock l(&mutex_);
-    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
+    auto* cfd =
+        static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+    TEST_SYNC_POINT("DBImpl::PromoteL0:BeforeLsmEditCheck");
+    if (cfd->HasInstallingLsmEdit()) {
+      job_context.Clean();
+      status = Status::TryAgain("LSM edit installation blocks PromoteL0");
+      return status;
+    }
     const auto* vstorage = cfd->current()->storage_info();
 
     if (target_level >= vstorage->num_levels()) {

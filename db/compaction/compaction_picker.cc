@@ -347,6 +347,73 @@ bool CompactionPicker::RangeOverlapWithCompaction(
   return false;
 }
 
+bool CompactionPicker::RangeOverlapsCompactionCrossingLevel(
+    const Slice& smallest_user_key, const Slice& largest_user_key,
+    int level) const {
+  const Comparator* comparator = icmp_->user_comparator();
+  for (const Compaction* compaction : compactions_in_progress_) {
+    const int deepest_output =
+        std::max(compaction->output_level(), compaction->GetProximalLevel());
+    if (compaction->start_level() >= level || deepest_output <= level) {
+      continue;
+    }
+    if (comparator->CompareWithoutTimestamp(
+            smallest_user_key, compaction->GetLargestUserKey()) > 0 ||
+        comparator->CompareWithoutTimestamp(
+            largest_user_key, compaction->GetSmallestUserKey()) < 0) {
+      continue;
+    }
+    for (size_t i = 0; i < compaction->num_input_levels(); ++i) {
+      if (compaction->level(i) >= level) {
+        continue;
+      }
+      const auto& files = *compaction->inputs(i);
+      // Real nonzero-level inputs retain Version key order. Synthetic
+      // ingestion reservations can contain caller-ordered deleted files.
+      if (compaction->level(i) > 0 &&
+          compaction->compaction_reason() !=
+              CompactionReason::kExternalSstIngestion) {
+        const auto& first =
+            std::lower_bound(files.begin(), files.end(), smallest_user_key,
+                             [&](const FileMetaData* file, const Slice& key) {
+                               return comparator->CompareWithoutTimestamp(
+                                          file->largest.user_key(), key) < 0;
+                             });
+        if (first != files.end() &&
+            comparator->CompareWithoutTimestamp((*first)->smallest.user_key(),
+                                                largest_user_key) <= 0) {
+          return true;
+        }
+        continue;
+      }
+      for (const FileMetaData* file : files) {
+        if (comparator->CompareWithoutTimestamp(
+                smallest_user_key, file->largest.user_key()) <= 0 &&
+            comparator->CompareWithoutTimestamp(
+                largest_user_key, file->smallest.user_key()) >= 0) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool CompactionPicker::RangeOverlapsBottommostL0Compaction(
+    const Slice& smallest_user_key, const Slice& largest_user_key) const {
+  const Comparator* comparator = icmp_->user_comparator();
+  for (const Compaction* compaction : compactions_in_progress_) {
+    if (compaction->output_level() == 0 && compaction->bottommost_level() &&
+        comparator->CompareWithoutTimestamp(
+            smallest_user_key, compaction->GetLargestUserKey()) <= 0 &&
+        comparator->CompareWithoutTimestamp(
+            largest_user_key, compaction->GetSmallestUserKey()) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CompactionPicker::FilesRangeOverlapWithCompaction(
     const std::vector<CompactionInputFiles>& inputs, int level,
     int proximal_level) const {
@@ -1230,6 +1297,11 @@ Status CompactionPicker::SanitizeAndConvertCompactionInputFiles(
 }
 
 void CompactionPicker::RegisterCompaction(Compaction* c) {
+  RegisterCompaction(c, false);
+}
+
+void CompactionPicker::RegisterCompaction(Compaction* c,
+                                          bool has_live_l0_inputs) {
   if (c == nullptr) {
     return;
   }
@@ -1241,7 +1313,8 @@ void CompactionPicker::RegisterCompaction(Compaction* c) {
   // number without actual meaning as file ingestion technically does not have
   // an input level like other compactions
   if ((c->start_level() == 0 &&
-       c->compaction_reason() != CompactionReason::kExternalSstIngestion) ||
+       (c->compaction_reason() != CompactionReason::kExternalSstIngestion ||
+        has_live_l0_inputs)) ||
       ioptions_.compaction_style == kCompactionStyleUniversal) {
     level0_compactions_in_progress_.insert(c);
   }

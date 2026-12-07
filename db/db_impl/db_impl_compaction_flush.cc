@@ -18,6 +18,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
+#include "file/file_io_listener.h"
 #include "file/file_util.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
@@ -531,8 +532,14 @@ Status DBImpl::FlushMemTablesToOutputFiles(
   assert(bg_flush_args.size() == 1);
   InitSnapshotContext(job_context);
 
+  // Snapshot setup can release mutex_; the flush candidates may have changed.
   const auto& bg_flush_arg = bg_flush_args[0];
   ColumnFamilyData* cfd = bg_flush_arg.cfd_;
+  TEST_SYNC_POINT_CALLBACK(
+      "DBImpl::FlushMemTablesToOutputFiles:AfterSnapshotContext", &mutex_);
+  if (cfd->IsDropped() || !cfd->imm()->IsFlushPending()) {
+    return Status::OK();
+  }
   // intentional infrequent copy for each flush
   const MutableCFOptions mutable_cf_options_copy =
       cfd->GetLatestMutableCFOptions();
@@ -577,6 +584,15 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
 #endif /* !NDEBUG */
 
   InitSnapshotContext(job_context);
+  TEST_SYNC_POINT_CALLBACK(
+      "DBImpl::AtomicFlushMemTablesToOutputFiles:AfterSnapshotContext",
+      &mutex_);
+  // Keep partially completed flushes so their durable prefix is still joined.
+  if (std::all_of(cfds.begin(), cfds.end(), [](auto* cfd) {
+        return cfd->IsDropped() || cfd->imm()->NumNotFlushed() == 0;
+      })) {
+    return Status::OK();
+  }
   autovector<FSDirectory*> distinct_output_dirs;
   autovector<std::string> distinct_output_dir_paths;
   std::vector<std::unique_ptr<FlushJob>> jobs;
@@ -1163,6 +1179,8 @@ void DBImpl::NotifyOnFlushBegin(ColumnFamilyData* cfd, FileMetaData* file_meta,
     info.largest_seqno = file_meta->fd.largest_seqno;
     info.flush_reason = flush_reason;
     for (const auto& listener : immutable_db_options_.listeners) {
+      const ScopedEventListenerCallback callback_scope(
+          listener.get(), LsmEditCallbackSafety::kDisallow);
       listener->OnFlushBegin(this, info);
     }
   }
@@ -1195,6 +1213,8 @@ void DBImpl::NotifyOnFlushCompleted(
       info->triggered_writes_slowdown = triggered_writes_slowdown;
       info->triggered_writes_stop = triggered_writes_stop;
       for (const auto& listener : immutable_db_options_.listeners) {
+        const ScopedEventListenerCallback callback_scope(
+            listener.get(), LsmEditCallbackSafety::kDisallow);
         listener->OnFlushCompleted(this, *info);
       }
       TEST_SYNC_POINT(
@@ -1799,6 +1819,9 @@ Status DBImpl::CompactFilesImpl(
     int output_path_id, JobContext* job_context, LogBuffer* log_buffer,
     CompactionJobInfo* compaction_job_info) {
   mutex_.AssertHeld();
+  if (cfd->HasInstallingLsmEdit()) {
+    return Status::Aborted("LSM edit installation blocks CompactFiles");
+  }
 
   if (shutting_down_.load(std::memory_order_acquire)) {
     return Status::ShutdownInProgress();
@@ -2172,6 +2195,8 @@ void DBImpl::NotifyOnCompactionBegin(ColumnFamilyData* cfd, Compaction* c,
     info.num_l0_files = num_l0_files;
     BuildCompactionJobInfo(cfd, c, st, job_stats, job_id, &info);
     for (const auto& listener : immutable_db_options_.listeners) {
+      const ScopedEventListenerCallback callback_scope(
+          listener.get(), LsmEditCallbackSafety::kDisallow);
       listener->OnCompactionBegin(this, info);
     }
     info.status.PermitUncheckedError();
@@ -2203,6 +2228,8 @@ void DBImpl::NotifyOnCompactionCompleted(
     info.num_l0_files = num_l0_files;
     BuildCompactionJobInfo(cfd, c, st, compaction_job_stats, job_id, &info);
     for (const auto& listener : immutable_db_options_.listeners) {
+      const ScopedEventListenerCallback callback_scope(
+          listener.get(), LsmEditCallbackSafety::kDisallow);
       listener->OnCompactionCompleted(this, info);
     }
   }
@@ -2267,6 +2294,8 @@ void DBImpl::NotifyOnCompactionPreCommit(
     info.num_l0_files = num_l0_files;
     BuildCompactionJobInfo(cfd, c, st, compaction_job_stats, job_id, &info);
     for (const auto& listener : immutable_db_options_.listeners) {
+      const ScopedEventListenerCallback callback_scope(
+          listener.get(), LsmEditCallbackSafety::kDisallow);
       listener->OnCompactionPreCommit(this, info);
     }
     info.status.PermitUncheckedError();
@@ -2291,6 +2320,9 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
 
   InstrumentedMutexLock guard_lock(&mutex_);
 
+  if (cfd->HasInstallingLsmEdit()) {
+    return Status::TryAgain("LSM edit installation blocks level refitting");
+  }
   auto* vstorage = cfd->current()->storage_info();
   if (vstorage->LevelFiles(level).empty()) {
     return Status::OK();
@@ -2815,6 +2847,8 @@ void DBImpl::NotifyOnManualFlushScheduled(
     info.push_back({cfd->GetID(), cfd->GetName(), flush_reason});
   }
   for (const auto& listener : immutable_db_options_.listeners) {
+    const ScopedEventListenerCallback callback_scope(
+        listener.get(), LsmEditCallbackSafety::kDisallow);
     listener->OnManualFlushScheduled(this, info);
   }
 }
@@ -4476,6 +4510,8 @@ void DBImpl::NotifyOnBackgroundJobPressureChanged() {
   bg_pressure_callback_in_progress_++;
   mutex_.Unlock();
   for (const auto& listener : immutable_db_options_.listeners) {
+    const ScopedEventListenerCallback callback_scope(
+        listener.get(), LsmEditCallbackSafety::kDisallow);
     listener->OnBackgroundJobPressureChanged(this, pressure);
   }
   mutex_.Lock();
@@ -4650,7 +4686,12 @@ bool DBImpl::EnqueuePendingFlush(const FlushRequest& flush_req) {
 
 void DBImpl::EnqueuePendingCompaction(ColumnFamilyData* cfd) {
   mutex_.AssertHeld();
-  if (reject_new_background_jobs_ || cfd->IsDropped()) {
+  if (reject_new_background_jobs_ || cfd->IsDropped() ||
+      cfd->HasInstallingLsmEdit()) {
+    if (cfd->HasInstallingLsmEdit()) {
+      TEST_SYNC_POINT_CALLBACK("EnqueuePendingCompaction::BlockedByLsmEdit",
+                               cfd);
+    }
     return;
   }
   if (!cfd->queued_for_compaction() && cfd->NeedsCompaction()) {
@@ -5184,6 +5225,7 @@ void DBImpl::BackgroundCallFlush(Env::Priority thread_pri) {
         PurgeObsoleteFiles(job_context);
       }
       job_context.Clean();
+      TEST_SYNC_POINT("DBImpl::BackgroundCallFlush:SnapshotCleanedUp");
       mutex_.Lock();
     }
     TEST_SYNC_POINT("DBImpl::BackgroundCallFlush:ContextCleanedUp");
@@ -5584,6 +5626,12 @@ Status DBImpl::BackgroundCompaction(
     }
 
     ColumnFamilyData* cfd = nullptr;
+    Defer release_picked_cf([this, &cfd]() {
+      mutex_.AssertHeld();
+      if (cfd != nullptr) {
+        cfd->UnrefAndTryDelete();
+      }
+    });
 
     if (!need_repick) {
       auto pick_result = PickCompactionFromQueue(&task_token, log_buffer);
@@ -5599,19 +5647,10 @@ Status DBImpl::BackgroundCompaction(
       cfd = std::get<CompactionQueuePicked>(pick_result).cfd;
       assert(cfd != nullptr);
 
-      // We unreference here because the following code will take a Ref() on
-      // this cfd if it is going to use it (Compaction class holds a
-      // reference).
-      // This will all happen under a mutex so we don't have to be afraid of
-      // somebody else deleting it.
-      if (cfd->UnrefAndTryDelete()) {
-        // This was the last reference of the column family, so no need to
-        // compact.
-        return Status::OK();
-      }
     } else {
       cfd = c->column_family_data();
       assert(cfd);
+      cfd->Ref();
       ResetBottomPriCompactionIntent(cfd, c);
       assert(c == nullptr);
     }
@@ -5634,10 +5673,20 @@ Status DBImpl::BackgroundCompaction(
         InitSnapshotContext(job_context);
         assert(is_snapshot_supported_ || snapshots_.empty());
       }
-      c.reset(cfd->PickCompaction(
-          mutable_cf_options, mutable_db_options_, job_context->snapshot_seqs,
-          job_context->snapshot_checker, log_buffer,
-          thread_pri == Env::Priority::BOTTOM /* require_max_output_level */));
+      // Snapshot setup may wait on an LSM edit and release the DB mutex.
+      if (shutting_down_.load(std::memory_order_acquire) ||
+          bg_work_paused_ > 0 || bg_compaction_paused_ > 0 ||
+          HasExclusiveManualCompaction()) {
+        rescore_and_requeue(cfd);
+        return Status::OK();
+      }
+      if (!cfd->IsDropped() && !mutable_cf_options.disable_auto_compactions) {
+        c.reset(cfd->PickCompaction(
+            mutable_cf_options, mutable_db_options_, job_context->snapshot_seqs,
+            job_context->snapshot_checker, log_buffer,
+            thread_pri ==
+                Env::Priority::BOTTOM /* require_max_output_level */));
+      }
       if (c != nullptr && in_flight_cfd == nullptr) {
         in_flight_cfd = cfd;
         BeginInFlightCompaction(in_flight_cfd);
@@ -6432,9 +6481,8 @@ void DBImpl::BuildCompactionJobInfo(
 // new SuperVersion() inside of the mutex. We do similar thing
 // for superversion_to_free
 
-void DBImpl::InstallSuperVersionAndScheduleWork(
+void DBImpl::InstallSuperVersionOnly(
     ColumnFamilyData* cfd, SuperVersionContext* sv_context,
-    bool defer_snapshot_refresh,
     std::optional<std::shared_ptr<SeqnoToTimeMapping>>
         new_seqno_to_time_mapping) {
   mutex_.AssertHeld();
@@ -6453,6 +6501,21 @@ void DBImpl::InstallSuperVersionAndScheduleWork(
   }
   cfd->InstallSuperVersion(sv_context, &mutex_,
                            std::move(new_seqno_to_time_mapping));
+
+  // Update max_total_in_memory_state_
+  max_total_in_memory_state_ =
+      max_total_in_memory_state_ - old_memtable_size +
+      cfd->GetLatestMutableCFOptions().write_buffer_size *
+          cfd->GetLatestMutableCFOptions().max_write_buffer_number;
+}
+
+void DBImpl::InstallSuperVersionAndScheduleWork(
+    ColumnFamilyData* cfd, SuperVersionContext* sv_context,
+    bool defer_snapshot_refresh,
+    std::optional<std::shared_ptr<SeqnoToTimeMapping>>
+        new_seqno_to_time_mapping) {
+  InstallSuperVersionOnly(cfd, sv_context,
+                          std::move(new_seqno_to_time_mapping));
 
   // Refresh the seqno->time preserve-window bound used to gate bottommost file
   // marking, so a file whose largest seqno is still within the preserve window
@@ -6480,12 +6543,6 @@ void DBImpl::InstallSuperVersionAndScheduleWork(
   // compactions.
   EnqueuePendingCompaction(cfd);
   MaybeScheduleFlushOrCompaction();
-
-  // Update max_total_in_memory_state_
-  max_total_in_memory_state_ =
-      max_total_in_memory_state_ - old_memtable_size +
-      cfd->GetLatestMutableCFOptions().write_buffer_size *
-          cfd->GetLatestMutableCFOptions().max_write_buffer_number;
 }
 
 // ShouldPurge is called by FindObsoleteFiles when doing a full scan,
@@ -6537,7 +6594,8 @@ void DBImpl::InitSnapshotContext(JobContext* job_context) {
     // in snapshot_seqs and force compaction iterator to consider such
     // snapshots.
     const Snapshot* snapshot = GetSnapshotImpl(
-        /*is_write_conflict_boundary=*/false, SnapshotLockMode::kDBMutexHeld);
+        /*is_write_conflict_boundary=*/false, SnapshotLockMode::kDBMutexHeld,
+        SnapshotKind::kJob);
     managed_snapshot.reset(new ManagedSnapshot(this, snapshot));
   }
   // The SnapshotChecker path above already adds a managed snapshot to

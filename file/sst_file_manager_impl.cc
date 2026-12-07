@@ -65,6 +65,9 @@ Status SstFileManagerImpl::OnAddFile(const std::string& file_path) {
   if (s.ok()) {
     MutexLock l(&mu_);
     OnAddFileImpl(file_path, file_size);
+    max_allowed_space_reached_.store(
+        max_allowed_space_ != 0 && total_files_size_ >= max_allowed_space_,
+        std::memory_order_release);
   }
   TEST_SYNC_POINT_CALLBACK("SstFileManagerImpl::OnAddFile",
                            const_cast<std::string*>(&file_path));
@@ -75,6 +78,9 @@ Status SstFileManagerImpl::OnAddFile(const std::string& file_path,
                                      uint64_t file_size) {
   MutexLock l(&mu_);
   OnAddFileImpl(file_path, file_size);
+  max_allowed_space_reached_.store(
+      max_allowed_space_ != 0 && total_files_size_ >= max_allowed_space_,
+      std::memory_order_release);
   TEST_SYNC_POINT_CALLBACK("SstFileManagerImpl::OnAddFile",
                            const_cast<std::string*>(&file_path));
   return Status::OK();
@@ -84,6 +90,9 @@ Status SstFileManagerImpl::OnDeleteFile(const std::string& file_path) {
   {
     MutexLock l(&mu_);
     OnDeleteFileImpl(file_path);
+    max_allowed_space_reached_.store(
+        max_allowed_space_ != 0 && total_files_size_ >= max_allowed_space_,
+        std::memory_order_release);
   }
   TEST_SYNC_POINT_CALLBACK("SstFileManagerImpl::OnDeleteFile",
                            const_cast<std::string*>(&file_path));
@@ -113,6 +122,9 @@ Status SstFileManagerImpl::OnMoveFile(const std::string& old_path,
     }
     OnAddFileImpl(new_path, tracked_files_[old_path]);
     OnDeleteFileImpl(old_path);
+    max_allowed_space_reached_.store(
+        max_allowed_space_ != 0 && total_files_size_ >= max_allowed_space_,
+        std::memory_order_release);
   }
   TEST_SYNC_POINT("SstFileManagerImpl::OnMoveFile");
   return Status::OK();
@@ -122,6 +134,9 @@ Status SstFileManagerImpl::OnUntrackFile(const std::string& file_path) {
   {
     MutexLock l(&mu_);
     OnDeleteFileImpl(file_path);
+    max_allowed_space_reached_.store(
+        max_allowed_space_ != 0 && total_files_size_ >= max_allowed_space_,
+        std::memory_order_release);
   }
   TEST_SYNC_POINT_CALLBACK("SstFileManagerImpl::OnUntrackFile",
                            const_cast<std::string*>(&file_path));
@@ -131,6 +146,9 @@ Status SstFileManagerImpl::OnUntrackFile(const std::string& file_path) {
 void SstFileManagerImpl::SetMaxAllowedSpaceUsage(uint64_t max_allowed_space) {
   MutexLock l(&mu_);
   max_allowed_space_ = max_allowed_space;
+  max_allowed_space_reached_.store(
+      max_allowed_space_ != 0 && total_files_size_ >= max_allowed_space_,
+      std::memory_order_release);
 }
 
 void SstFileManagerImpl::SetCompactionBufferSize(
@@ -140,11 +158,7 @@ void SstFileManagerImpl::SetCompactionBufferSize(
 }
 
 bool SstFileManagerImpl::IsMaxAllowedSpaceReached() {
-  MutexLock l(&mu_);
-  if (max_allowed_space_ <= 0) {
-    return false;
-  }
-  return total_files_size_ >= max_allowed_space_;
+  return max_allowed_space_reached_.load(std::memory_order_acquire);
 }
 
 bool SstFileManagerImpl::IsMaxAllowedSpaceReachedIncludingCompactions() {
@@ -228,6 +242,7 @@ uint64_t SstFileManagerImpl::GetTotalSize() {
 std::unordered_map<std::string, uint64_t>
 SstFileManagerImpl::GetTrackedFiles() {
   MutexLock l(&mu_);
+  TEST_SYNC_POINT("SstFileManagerImpl::GetTrackedFiles:Locked");
   return tracked_files_;
 }
 
@@ -473,15 +488,13 @@ void SstFileManagerImpl::WaitForEmptyTrashBucket(int32_t bucket) {
 
 void SstFileManagerImpl::OnAddFileImpl(const std::string& file_path,
                                        uint64_t file_size) {
-  auto tracked_file = tracked_files_.find(file_path);
-  if (tracked_file != tracked_files_.end()) {
-    // File was added before, we will just update the size
+  auto [tracked_file, inserted] =
+      tracked_files_.try_emplace(file_path, file_size);
+  if (!inserted) {
     total_files_size_ -= tracked_file->second;
-    total_files_size_ += file_size;
-  } else {
-    total_files_size_ += file_size;
+    tracked_file->second = file_size;
   }
-  tracked_files_[file_path] = file_size;
+  total_files_size_ += file_size;
 }
 
 void SstFileManagerImpl::OnDeleteFileImpl(const std::string& file_path) {

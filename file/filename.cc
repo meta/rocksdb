@@ -460,6 +460,18 @@ IOStatus SetCurrentFile(const WriteOptions& write_options, FileSystem* fs,
                         const std::string& dbname, uint64_t descriptor_number,
                         Temperature temp,
                         FSDirectory* dir_contains_current_file) {
+  return SetCurrentFile(write_options, fs, dbname, descriptor_number, temp,
+                        dir_contains_current_file, nullptr);
+}
+
+IOStatus SetCurrentFile(const WriteOptions& write_options, FileSystem* fs,
+                        const std::string& dbname, uint64_t descriptor_number,
+                        Temperature temp,
+                        FSDirectory* dir_contains_current_file,
+                        bool* rename_attempted) {
+  if (rename_attempted) {
+    *rename_attempted = false;
+  }
   // Remove leading "dbname/" and add newline to manifest file name
   std::string manifest = DescriptorFileName(dbname, descriptor_number);
   Slice contents = manifest;
@@ -479,6 +491,9 @@ IOStatus SetCurrentFile(const WriteOptions& write_options, FileSystem* fs,
   TEST_SYNC_POINT_CALLBACK("SetCurrentFile:BeforeRename", &s);
   if (s.ok()) {
     TEST_KILL_RANDOM_WITH_WEIGHT("SetCurrentFile:0", REDUCE_ODDS2);
+    if (rename_attempted) {
+      *rename_attempted = true;
+    }
     s = fs->RenameFile(tmp, CurrentFileName(dbname), opts, nullptr);
     TEST_KILL_RANDOM_WITH_WEIGHT("SetCurrentFile:1", REDUCE_ODDS2);
     TEST_SYNC_POINT_CALLBACK("SetCurrentFile:AfterRename", &s);

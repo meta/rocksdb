@@ -553,7 +553,8 @@ struct MemTableInfo {
 struct ExternalFileIngestionInfo {
   // the name of the column family
   std::string cf_name;
-  // Path of the file outside the DB
+  // Path of the file outside the DB; empty for generated LsmEditJobInfo
+  // outputs.
   std::string external_file_path;
   // Path of the file inside the DB
   std::string internal_file_path;
@@ -599,6 +600,26 @@ struct ColumnFamilyImportInfo {
   uint32_t cf_id = 0;
   // Every table file that the import added to the new column family
   std::vector<ImportedTableFileInfo> files;
+};
+
+// EXPERIMENTAL: the logical file changes installed by one column-family edit.
+// Deletion identities refer to live files removed from the LSM, independently
+// of when their physical files become eligible for deletion.
+struct LsmEditJobInfo {
+  uint32_t cf_id = 0;
+  std::string cf_name;
+  // Each deletion is {level, live file number} from the pre-edit layout.
+  std::vector<std::pair<int, uint64_t>> deleted_files;
+  // These three vectors are parallel, in installation order. Generated
+  // outputs have an empty external_file_path in their added_files entry.
+  std::vector<ExternalFileIngestionInfo> added_files;
+  std::vector<int> added_file_levels;
+  std::vector<uint64_t> added_file_numbers;
+  // Installed Version number, captured in the successful MANIFEST callback
+  // under the DB mutex. Orders edits within one open DB instance and column
+  // family; it is not an entry sequence or a persistent identifier after
+  // reopen.
+  uint64_t version_number = 0;
 };
 
 // Result of auto background error recovery
@@ -687,11 +708,35 @@ struct BackgroundJobPressure {
 //
 // Otherwise, callback functions should not run for an extended period of
 // time before the function returns, because this will slow RocksDB.
+// A callback must not destroy the DB whose operation is invoking it.
 //
-// [Threading] All EventListener callback will be called using the
-// actual thread that involves in that specific event.   For example, it
+// [Threading] Callbacks normally run on the thread involved in the event.
+// For example, it
 // is the RocksDB background flush thread that does the actual flush to
 // call EventListener::OnFlushCompleted().
+// File I/O notifications associated with ApplyLsmEdit may be deferred to
+// the committing thread until installation releases its locks and snapshot
+// fence. Their operation timestamps and other event metadata are preserved.
+// They are delivered before OnExternalFileIngested for that edit.
+// Deferred notification storage has bounded entry/payload budgets. If a budget
+// or allocation fails, OnIOError reports
+// MemoryLimit after installation locks are released, with an empty file path
+// for the unavailable payload. This does not change the installation result.
+// LSM edits lease every configured listener through commit and queued I/O
+// delivery, including listeners that currently opt out of file I/O. File
+// registrations outlive the opt-in query, and later registrations may differ.
+// Sharing any listener therefore serializes edits across DBs. Overflow is
+// reported to listeners whose registered events were lost, without querying
+// their current opt-in answer again. Reentrant LSM edit commits whose lease
+// depends on the current callback or committing thread return NotSupported,
+// including partial listener-set overlap and background flush/compaction
+// lifecycle callbacks. Synchronous lifecycle callbacks may run while a writer
+// waits for them. Starting or committing an LSM edit there returns NotSupported
+// before queue admission. Only OnExternalFileIngested and OnLsmEditCompleted
+// may initiate a no-blocking-flush edit, after their caller has released its
+// queues and locks. An enclosing unsafe callback or an active shared listener
+// lease still rejects that nested edit. Other callback delivery remains
+// synchronous.
 //
 // [Locking] All EventListener callbacks are designed to be called without
 // the current thread holding any DB mutex. This is to prevent potential
@@ -968,6 +1013,25 @@ class EventListener : public Customizable {
   // function does.
   virtual void OnColumnFamilyImported(DB* /*db*/,
                                       const ColumnFamilyImportInfo& /*info*/) {}
+
+  // Called after atomic installation and release of the edit's locks and
+  // snapshot fence, once per affected column family, including deletion-only
+  // edits. All edits in the call are visible. Added files include generated
+  // merge, split and range-tombstone outputs.
+  // Column families observed dropped when post-commit notification starts are
+  // skipped; a listener may drop a CF after that observation.
+  // Edits that remove no live files also issue OnExternalFileIngested for
+  // unchanged caller-supplied SSTs, excluding generated outputs.
+  // Replacing destination files through merging/splitting counts as removal.
+  // Concurrent or reentrant edits can deliver notifications out of installation
+  // order. Track logical LSM-edit changes with this callback instead of the
+  // legacy per-file callback, ordering pending events by version_number within
+  // each DB instance and column family. Do not discard an older whole-edit
+  // event: it may describe files untouched by a newer event. Other file changes
+  // still require their respective flush/compaction callbacks.
+  // A callback or metadata-allocation exception can interrupt notification
+  // delivery after installation; it does not roll back the committed edit.
+  virtual void OnLsmEditCompleted(DB* /*db*/, const LsmEditJobInfo& /*info*/) {}
 
   // A callback function for RocksDB which will be called before setting the
   // background error status to a non-OK value. The new background error status

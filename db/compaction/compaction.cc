@@ -354,7 +354,6 @@ Compaction::Compaction(
               : EvaluateProximalLevel(vstorage, mutable_cf_options_,
                                       immutable_options_, start_level_,
                                       output_level_)) {
-  MarkFilesBeingCompacted(true);
   if (max_subcompactions_ == 0) {
     max_subcompactions_ = _mutable_db_options.max_subcompactions;
   }
@@ -416,6 +415,7 @@ Compaction::Compaction(
   }
 
   PopulateProximalLevelOutputRange();
+  MarkFilesBeingCompacted(true);
 }
 
 void Compaction::PopulateProximalLevelOutputRange() {

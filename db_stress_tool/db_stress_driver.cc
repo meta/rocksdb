@@ -255,6 +255,12 @@ bool RunStressTestImpl(SharedState* shared) {
       threads[0]->stats.Merge(threads[i]->stats);
     }
     threads[0]->stats.Report((db_label + "Stress Test").c_str());
+    if (FLAGS_require_lsm_edit_range_commit &&
+        threads[0]->stats.LsmRangeCommits() == 0) {
+      fprintf(stderr, "%sNo successful LSM range replacements committed\n",
+              db_label.c_str());
+      shared->SetVerificationFailure();
+    }
   }
 
   for (unsigned int i = 0; i < n; i++) {

@@ -1168,21 +1168,28 @@ TEST_F(DBTestCompactionFilter, MergeBeforeFilterRepairRuntimeGuard) {
   DestroyAndReopen(options);
   ASSERT_OK(Put("sst", "preserved"));
   ASSERT_OK(Flush());
-  ASSERT_OK(Put("wal", "not-installed"));
+  ASSERT_OK(Put("wal", "recoverable"));
   Close();
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
   options.compaction_filter_factory = factory;
   ASSERT_OK(ValidateCompactionFilterOptions(options));
-  // Repair retains its best-effort policy: a failed WAL conversion is logged
-  // and archived, while existing SST files are still recovered.
-  ASSERT_OK(RepairDB(dbname_, options));
+  const Status repaired = RepairDB(dbname_, options);
+  ASSERT_EQ(Status::kInvalidArgument, repaired.code()) << repaired.ToString();
   ASSERT_EQ(1, factory->creations.load());
-  // The filter was created but never saw a key, and the WAL data is absent.
   ASSERT_TRUE(trace.Events().empty());
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  ASSERT_EQ(current_before, current_after);
   options.compaction_filter_factory.reset();
   Reopen(options);
   ASSERT_EQ("preserved", Get("sst"));
-  ASSERT_EQ("NOT_FOUND", Get("wal"));
-  ASSERT_EQ(1, TotalTableFiles());
+  ASSERT_EQ("recoverable", Get("wal"));
+  Close();
+  ASSERT_OK(RepairDB(dbname_, options));
+  Reopen(options);
+  ASSERT_EQ("preserved", Get("sst"));
+  ASSERT_EQ("recoverable", Get("wal"));
   Close();
 }
 

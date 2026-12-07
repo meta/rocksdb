@@ -355,6 +355,9 @@ struct ColumnFamilyMetaData {
   size_t blob_file_count = 0;
   // The metadata of the blobs in this column family.
   std::vector<BlobMetaData> blob_files;
+  // Equal-key/sequence point ties require the level/L0-run priority described
+  // in lsm_edit.h. Export/import must preserve this MANIFEST requirement.
+  bool requires_source_priority_for_equal_sequences = false;
 };
 
 // Metadata returned as output from ExportColumnFamily() and used as input to
@@ -362,5 +365,7 @@ struct ColumnFamilyMetaData {
 struct ExportImportFilesMetaData {
   std::string db_comparator_name;       // Used to safety check at import.
   std::vector<LiveFileMetaData> files;  // Vector of file metadata.
+  // Must be retained when transferring metadata for an exported LSM layout.
+  bool requires_source_priority_for_equal_sequences = false;
 };
 }  // namespace ROCKSDB_NAMESPACE

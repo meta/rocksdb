@@ -43,6 +43,9 @@ class Stats {
   long verified_errors_ = 0;
   long num_compact_files_succeed_ = 0;
   long num_compact_files_failed_ = 0;
+  uint64_t lsm_range_commits_ = 0;
+  uint64_t lsm_range_rollbacks_ = 0;
+  uint64_t lsm_level_split_commits_ = 0;
   int next_report_ = 0;
   size_t bytes_ = 0;
   uint64_t last_op_finish_ = 0;
@@ -71,6 +74,9 @@ class Stats {
     seconds_ = 0;
     num_compact_files_succeed_ = 0;
     num_compact_files_failed_ = 0;
+    lsm_range_commits_ = 0;
+    lsm_range_rollbacks_ = 0;
+    lsm_level_split_commits_ = 0;
     start_ = SystemClock::Default()->NowMicros();
     last_op_finish_ = start_;
     finish_ = start_;
@@ -95,6 +101,9 @@ class Stats {
     seconds_ += other.seconds_;
     num_compact_files_succeed_ += other.num_compact_files_succeed_;
     num_compact_files_failed_ += other.num_compact_files_failed_;
+    lsm_range_commits_ += other.lsm_range_commits_;
+    lsm_range_rollbacks_ += other.lsm_range_rollbacks_;
+    lsm_level_split_commits_ += other.lsm_level_split_commits_;
     if (other.start_ < start_) {
       start_ = other.start_;
     }
@@ -175,8 +184,31 @@ class Stats {
 
   void AddNumCompactFilesFailed(long n) { num_compact_files_failed_ += n; }
 
+  void AddLsmRangeResult(bool committed) {
+    if (committed) {
+      ++lsm_range_commits_;
+    } else {
+      ++lsm_range_rollbacks_;
+    }
+  }
+
+  void AddLsmLevelSplitCommit() { ++lsm_level_split_commits_; }
+
+  uint64_t LsmRangeCommits() const { return lsm_range_commits_; }
+
   void Report(const char* name) {
     std::string extra;
+    // Lock stdout so multi-DB reports don't interleave.
+    static port::Mutex report_mutex;
+    MutexLock l(&report_mutex);
+    if (lsm_range_commits_ + lsm_range_rollbacks_ + lsm_level_split_commits_ >
+        0) {
+      fprintf(stdout,
+              "%-12s: LSM range commits=%" PRIu64 " rollbacks=%" PRIu64
+              " level split commits=%" PRIu64 "\n",
+              name, lsm_range_commits_, lsm_range_rollbacks_,
+              lsm_level_split_commits_);
+    }
     if (bytes_ < 1 || done_ < 1) {
       fprintf(stderr, "No writes or ops?\n");
       return;
@@ -187,9 +219,6 @@ class Stats {
     double rate = bytes_mb / elapsed;
     double throughput = (double)done_ / elapsed;
 
-    // Lock stdout so multi-DB reports don't interleave.
-    static port::Mutex report_mutex;
-    MutexLock l(&report_mutex);
     fprintf(stdout, "%-12s: ", name);
     fprintf(stdout, "%.3f micros/op %ld ops/sec\n", seconds_ * 1e6 / done_,
             (long)throughput);

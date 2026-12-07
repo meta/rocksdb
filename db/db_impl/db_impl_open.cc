@@ -326,7 +326,15 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
 }
 
 Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
+  return NewDB(new_filenames, std::string());
+}
+
+Status DBImpl::NewDB(std::vector<std::string>* new_filenames,
+                     const std::string& supplied_db_id) {
   VersionEdit new_db_edit;
+  if (!supplied_db_id.empty()) {
+    SetDBId(std::string(supplied_db_id), false, &new_db_edit);
+  }
   const WriteOptions write_options(Env::IOActivity::kDBOpen);
   Status s = SetupDBId(write_options, /*read_only=*/false, /*is_new_db=*/true,
                        /*is_retry=*/false, &new_db_edit);

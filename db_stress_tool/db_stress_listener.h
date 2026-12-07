@@ -378,6 +378,18 @@ class DbStressListener : public EventListener {
     RemoveReportedFiles(reported_files);
   }
 
+  void OnLsmEditCompleted(DB*, const LsmEditJobInfo& info) override {
+    RandomSleep();
+    if (info.deleted_files.empty()) {
+      return;  // Unchanged external inputs also receive the legacy callback.
+    }
+    for (const auto& file : info.added_files) {
+      if (!file.external_file_path.empty()) {
+        VerifyTableFileUniqueId(file.table_properties, file.internal_file_path);
+      }
+    }
+  }
+
   void OnBackgroundError(BackgroundErrorReason /* reason */,
                          Status* /* bg_error */) override {
     RandomSleep();

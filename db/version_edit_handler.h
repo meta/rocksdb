@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <set>
 #include <utility>
 
 #include "db/version_builder.h"
@@ -258,6 +259,7 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
+  std::set<uint32_t> source_priority_marked_cfs_;
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   // If false, only a complete Version for which all files consisting it can be
   // found is considered a valid Version. If true, besides complete Version, an
@@ -455,6 +457,7 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   void PrepareToReadNewManifest() {
     initialized_ = false;
+    source_priority_marked_cfs_.clear();
     ResetReadState();
     // The new file restates the last sequence number in its first record that
     // has one. Until that record, version_edit_params_ keeps the previous

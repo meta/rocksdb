@@ -131,6 +131,45 @@ class DBCrashTestTest(unittest.TestCase):
         args.update(overrides)
         return SimpleNamespace(**args)
 
+    def test_lsm_ingestion_snapshot_profile_admission(self):
+        db_crashtest = self.load_db_crashtest()
+        cases = [
+            (1, 0, 100, 0),
+            (5, 0, 10000, 0),
+            (0, 0, 100, 100),
+            (1, 1, 100, 100),
+        ]
+        for lsm_frequency, transactional, snapshots, expected in cases:
+            with self.subTest(lsm=lsm_frequency, transactional=transactional):
+                params = self.build_params(
+                    db_crashtest.default_params,
+                    {
+                        "ingest_external_file_one_in": 1,
+                        "ingest_external_file_width": 20,
+                        "ingest_external_file_lsm_edit_one_in": lsm_frequency,
+                        "ingest_external_file_atomic_replace_one_in": 0,
+                        "acquire_snapshot_one_in": snapshots,
+                        "use_txn": transactional,
+                        "user_timestamp_size": 0,
+                        "use_multiscan": 0,
+                        "compaction_style": 0,
+                        "inplace_update_support": 0,
+                        "enable_compaction_filter": 0,
+                        "unordered_write": 0,
+                        "test_batches_snapshots": 0,
+                        "sync_fault_injection": 0,
+                        "disable_wal": 0,
+                        "manual_wal_flush_one_in": 0,
+                        "enable_blob_direct_write": 0,
+                    },
+                )
+                finalized = db_crashtest.finalize_and_sanitize(params)
+                self.assertEqual(expected, finalized["acquire_snapshot_one_in"])
+                if transactional:
+                    self.assertEqual(
+                        0, finalized["ingest_external_file_lsm_edit_one_in"]
+                    )
+
     def test_merge_before_filter_profile_selection_and_snapshots(self):
         db_crashtest = self.load_db_crashtest()
         compatible = {
@@ -145,6 +184,7 @@ class DBCrashTestTest(unittest.TestCase):
             "enable_blob_direct_write": 0,
             "remote_compaction_worker_threads": 0,
             "ingest_external_file_atomic_replace_one_in": 0,
+            "ingest_external_file_lsm_edit_one_in": 0,
             "use_txn": 0,
             "use_optimistic_txn": 0,
             "test_multi_ops_txns": 0,
@@ -756,6 +796,7 @@ class DBCrashTestTest(unittest.TestCase):
         )
         # In-place updates would disable the snapshots asserted below.
         db_crashtest.default_params["inplace_update_support"] = 0
+        db_crashtest.default_params["ingest_external_file_lsm_edit_one_in"] = 0
 
         # Choose the blob overlay whenever it is consulted. The full external
         # table profile must bypass that random overlay.

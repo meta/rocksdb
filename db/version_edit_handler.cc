@@ -222,6 +222,13 @@ Status VersionEditHandler::Initialize() {
 Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
                                             ColumnFamilyData** cfd) {
   Status s;
+  if (edit.RequiresSourcePriorityForEqualSequences()) {
+    source_priority_marked_cfs_.insert(edit.GetColumnFamily());
+  }
+  if (edit.IsColumnFamilyDrop() &&
+      source_priority_marked_cfs_.erase(edit.GetColumnFamily()) != 0) {
+    version_set_->source_priority_manifest_rollover_needed_ = true;
+  }
   if (edit.IsColumnFamilyAdd()) {
     s = OnColumnFamilyAdd(edit, cfd);
   } else if (edit.IsColumnFamilyDrop()) {

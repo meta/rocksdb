@@ -204,9 +204,42 @@ class VersionStorageInfo {
 
   void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
                                const MutableCFOptions& mutable_cf_options);
+  void PrepareForVersionAppend(
+      const ImmutableOptions& immutable_options,
+      const MutableCFOptions& mutable_cf_options,
+      const VersionStorageInfo* reusable_sequence_policies);
 
   // REQUIRES: PrepareForVersionAppend has been called
   void SetFinalized();
+  void UpdateSequenceRunPolicies();
+
+  // A run is one L0 file or one nonzero level. Source priority breaks supported
+  // equal user-key/sequence point ties by preferring shallower levels and,
+  // within L0, newer runs. All read and
+  // compaction iterators use that same order; the required MANIFEST marker
+  // prevents older readers from interpreting the layout with ordinary ordering.
+  // MayHaveEqualSequenceRuns selects iterator tie ordering.
+  // MayHaveMultipleZeroSequenceRuns disables skipping remaining versions after
+  // a zero-sequence point. Both are false for finalized unmarked Versions.
+  // UpdateSequenceRunPolicies clears the requirement only when metadata proves
+  // that run key or sequence ranges are disjoint; the next MANIFEST snapshot
+  // then removes historical markers.
+  bool MayHaveEqualSequenceRuns() const {
+    return may_have_equal_sequence_runs_;
+  }
+  bool MayHaveMultipleZeroSequenceRuns() const {
+    return may_have_multiple_zero_sequence_runs_;
+  }
+  bool RequiresSourcePriorityForEqualSequences() const {
+    return requires_source_priority_for_equal_sequences_;
+  }
+  bool ClearedSourcePriorityRequirement() const {
+    return cleared_source_priority_requirement_;
+  }
+  void SetRequiresSourcePriorityForEqualSequences(bool required) {
+    requires_source_priority_for_equal_sequences_ = required;
+    cleared_source_priority_requirement_ = false;
+  }
 
   // Update the accumulated stats from a file-meta.
   void UpdateAccumulatedStats(FileMetaData* file_meta);
@@ -798,6 +831,7 @@ class VersionStorageInfo {
   const Comparator* user_comparator() const { return user_comparator_; }
 
  private:
+  bool AnyOverlappingRuns(bool zero_only) const;
   void ComputeCompensatedSizes();
   void UpdateNumNonEmptyLevels();
   void CalculateBaseBytes(const ImmutableOptions& ioptions,
@@ -866,6 +900,11 @@ class VersionStorageInfo {
 
   // If true, means that files in L0 have keys with non overlapping ranges
   bool level0_non_overlapping_;
+
+  bool may_have_equal_sequence_runs_ = true;
+  bool may_have_multiple_zero_sequence_runs_ = true;
+  bool requires_source_priority_for_equal_sequences_ = false;
+  bool cleared_source_priority_requirement_ = false;
 
   // An index into files_by_compaction_pri_ that specifies the first
   // file that is not yet compacted
@@ -1183,6 +1222,8 @@ class Version {
   // populates derived data structures. Call without mutex held. It needs to be
   // called before appending the version to the version set.
   void PrepareAppend(const ReadOptions& read_options, bool update_stats);
+  void PrepareAppend(const ReadOptions& read_options, bool update_stats,
+                     const VersionStorageInfo* reusable_sequence_policies);
 
   // Reference count management (so Versions do not disappear out from
   // under live iterators)
@@ -1462,6 +1503,9 @@ class VersionSet {
   void UpdatedMutableDbOptions(const MutableDBOptions& updated_options,
                                InstrumentedMutex* mu);
 
+  // REQUIRES: DB mutex held.
+  bool HasPendingManifestWrites() const { return !manifest_writers_.empty(); }
+
   Status LogAndApplyToDefaultColumnFamily(
       const ReadOptions& read_options, const WriteOptions& write_options,
       VersionEdit* edit, InstrumentedMutex* mu,
@@ -1634,6 +1678,8 @@ class VersionSet {
                       const std::vector<ColumnFamilyDescriptor>& cf_descs = {});
 
   const std::string& DbSessionId() const { return db_session_id_; }
+  const std::string& DbName() const { return dbname_; }
+  const std::string& DbId() const { return db_id_; }
 
   // Return the current manifest file number
   uint64_t manifest_file_number() const { return manifest_file_number_; }
@@ -2200,6 +2246,9 @@ class VersionSet {
 
   // Current size of manifest file
   uint64_t manifest_file_size_;
+  // A clean snapshot must supersede historical ordering markers after proof
+  // clears the live requirement or a marked column family is dropped.
+  bool source_priority_manifest_rollover_needed_ = false;
 
   // File offset at the end of the last successfully completed logical unit
   // during MANIFEST recovery. For atomic groups, this advances only after the

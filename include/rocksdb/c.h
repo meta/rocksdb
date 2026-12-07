@@ -4178,6 +4178,14 @@ rocksdb_export_import_files_metadata_get_files(
 extern ROCKSDB_LIBRARY_API void rocksdb_export_import_files_metadata_set_files(
     rocksdb_export_import_files_metadata_t*, rocksdb_livefiles_t*);
 
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_export_import_files_metadata_get_requires_source_priority_for_equal_sequences(
+    const rocksdb_export_import_files_metadata_t*);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_export_import_files_metadata_set_requires_source_priority_for_equal_sequences(
+    rocksdb_export_import_files_metadata_t*, unsigned char);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_export_import_files_metadata_destroy(
     rocksdb_export_import_files_metadata_t*);
 
