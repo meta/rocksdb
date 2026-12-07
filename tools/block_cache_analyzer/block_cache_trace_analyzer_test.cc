@@ -15,6 +15,8 @@ int main() {
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "rocksdb/db.h"
@@ -27,6 +29,7 @@ int main() {
 #include "tools/block_cache_analyzer/block_cache_trace_analyzer.h"
 #include "trace_replay/block_cache_tracer.h"
 #include "util/string_util.h"
+#include "utilities/simulator_cache/cache_simulator.h"
 
 namespace ROCKSDB_NAMESPACE {
 

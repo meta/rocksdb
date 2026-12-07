@@ -7,9 +7,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cassert>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <string>
 
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace secondary_cache_test_util {

@@ -11,8 +11,14 @@
 #include <utility>
 #include <vector>
 
+#include "rocksdb/comparator.h"
 #include "rocksdb/external_table.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
 
 #if USE_COROUTINES
 #include "folly/coro/Coroutine.h"

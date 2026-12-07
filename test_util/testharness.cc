@@ -9,10 +9,15 @@
 
 #include "test_util/testharness.h"
 
+#include <cassert>
 #include <cstdlib>
+#include <ostream>
 #include <regex>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include "gtest/gtest.h"
 
 #ifndef OS_WIN
 #include <unistd.h>

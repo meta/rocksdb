@@ -9,6 +9,12 @@
 
 #pragma once
 
+#include <cstdio>
+#include <memory>
+
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+
 #ifdef OS_AIX
 #include "gtest/gtest.h"
 #else

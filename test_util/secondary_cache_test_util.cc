@@ -6,6 +6,14 @@
 #include "test_util/secondary_cache_test_util.h"
 
 #include <array>
+#include <cstdint>
+
+#include "gtest/gtest.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE::secondary_cache_test_util {
 

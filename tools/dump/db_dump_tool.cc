@@ -6,10 +6,16 @@
 #include "rocksdb/db_dump_tool.h"
 
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
+#include <memory>
 
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {

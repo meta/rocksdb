@@ -15,11 +15,16 @@
 
 #include "db/dbformat.h"
 #include "file/file_util.h"
+#include "rocksdb/advanced_iterator.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/slice_transform.h"
 #include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
 #include "table/format.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/crc32c.h"
 
 namespace ROCKSDB_NAMESPACE {
