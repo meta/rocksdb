@@ -456,6 +456,18 @@ class Compaction {
   // 3. Default write temperature
   Temperature GetOutputTemperature(bool is_proximal_level = false) const;
 
+  // The output temperature of a compaction with these options and output
+  // temperature override (kUnknown for none), by the rules above.
+  // `last_level_output` is whether the output goes to the last level and not
+  // to the proximal level.
+  static Temperature ComputeOutputTemperature(
+      const MutableCFOptions& mutable_cf_options,
+      Temperature output_temperature_override, bool last_level_output);
+
+  Temperature output_temperature_override() const {
+    return output_temperature_override_;
+  }
+
   uint32_t max_subcompactions() const { return max_subcompactions_; }
 
   bool enable_blob_garbage_collection() const {

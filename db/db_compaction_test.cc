@@ -28,6 +28,7 @@
 #include "db/table_cache.h"
 #include "env/mock_env.h"
 #include "file/filename.h"
+#include "options/options_helper.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_options.h"
@@ -11694,6 +11695,126 @@ TEST_F(DBCompactionTest, FIFOChangeTemperature) {
 
       ASSERT_EQ(2, before_compaction_calls);
       ASSERT_EQ(2, after_compaction_calls);
+
+      Destroy(options);
+    }
+  }
+}
+
+TEST_F(DBCompactionTest, FIFOTemperatureChangeOnlyIfOutputDiffers) {
+  // An SST file of a FIFO column family with a temperature threshold should
+  // be compacted for a temperature change at most once, unless options change.
+  // With a threshold temperature of kUnknown, the output gets
+  // last_level_temperature if set, otherwise default_write_temperature, which
+  // the file already has.
+  const uint64_t kThreshold = 1000;
+  const Temperature kWriteTemperature = Temperature::kHot;
+  struct TestCase {
+    Temperature threshold_temperature;
+    // Set with SetOptions(), because DB::Open() clears it for FIFO
+    Temperature last_level_temperature;
+    // Of the old file after compactions. kWriteTemperature means that the old
+    // file is never compacted.
+    Temperature expected_temperature;
+  };
+  const TestCase kTestCases[] = {
+      {Temperature::kWarm, Temperature::kUnknown, Temperature::kWarm},
+      {Temperature::kUnknown, Temperature::kUnknown, kWriteTemperature},
+      {Temperature::kUnknown, Temperature::kCold, Temperature::kCold},
+  };
+  using FileList = std::vector<std::pair<uint64_t, Temperature>>;
+  // File numbers and temperatures, newest file first
+  auto get_files = [&]() {
+    ColumnFamilyMetaData metadata;
+    db_->GetColumnFamilyMetaData(&metadata);
+    FileList files;
+    for (const SstFileMetaData& file : metadata.levels[0].files) {
+      files.emplace_back(file.file_number, file.temperature);
+    }
+    return files;
+  };
+  for (bool trivial_copy : {false, true}) {
+    for (const TestCase& tc : kTestCases) {
+      SCOPED_TRACE(
+          "trivial_copy=" + std::to_string(trivial_copy) +
+          " threshold=" + temperature_to_string[tc.threshold_temperature] +
+          " last_level=" + temperature_to_string[tc.last_level_temperature]);
+      Options options = CurrentOptions();
+      options.compaction_style = kCompactionStyleFIFO;
+      options.num_levels = 1;
+      // Needed for the newest key times that make files old enough
+      options.max_open_files = -1;
+      // Starts with only manual compactions, so that repeated compactions
+      // fail the test instead of running forever
+      options.disable_auto_compactions = true;
+      options.default_write_temperature = kWriteTemperature;
+      options.compaction_options_fifo.max_table_files_size = 100000000;
+      options.compaction_options_fifo.file_temperature_age_thresholds = {
+          {tc.threshold_temperature, kThreshold}};
+      options.compaction_options_fifo
+          .allow_trivial_copy_when_change_temperature = trivial_copy;
+      env_->SetMockSleep();
+      DestroyAndReopen(options);
+      if (tc.last_level_temperature != Temperature::kUnknown) {
+        ASSERT_OK(db_->SetOptions(
+            {{"last_level_temperature",
+              temperature_to_string[tc.last_level_temperature]}}));
+        ASSERT_EQ(tc.last_level_temperature,
+                  db_->GetOptions().last_level_temperature);
+      }
+
+      ASSERT_OK(Put(Key(0), "value"));
+      ASSERT_OK(Flush());
+      // Far past the threshold, so that the file stays eligible however
+      // slowly the test runs
+      env_->MockSleepForSeconds(100 * kThreshold);
+      // A young file. Its flush also makes the DB reevaluate whether the old
+      // file needs compaction.
+      ASSERT_OK(Put(Key(1), "value"));
+      ASSERT_OK(Flush());
+
+      FileList files = get_files();
+      ASSERT_EQ(2U, files.size());
+      const uint64_t young_file_number = files[0].first;
+      uint64_t old_file_number = files[1].first;
+      ASSERT_EQ(kWriteTemperature, files[0].second);
+      ASSERT_EQ(kWriteTemperature, files[1].second);
+
+      uint64_t pending = 0;
+      if (tc.expected_temperature != kWriteTemperature) {
+        ASSERT_TRUE(
+            db_->GetIntProperty(DB::Properties::kCompactionPending, &pending));
+        ASSERT_EQ(1U, pending);
+        ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+        files = get_files();
+        ASSERT_EQ(2U, files.size());
+        ASSERT_EQ(young_file_number, files[0].first);
+        ASSERT_NE(old_file_number, files[1].first);
+        old_file_number = files[1].first;
+      }
+      const FileList expected_files = {
+          {young_file_number, kWriteTemperature},
+          {old_file_number, tc.expected_temperature}};
+      ASSERT_EQ(expected_files, get_files());
+
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(
+            db_->GetIntProperty(DB::Properties::kCompactionPending, &pending));
+        ASSERT_EQ(0U, pending);
+        ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+        ASSERT_EQ(expected_files, get_files());
+      }
+
+      // Nor do automatic compactions compact the old file
+      ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+      ASSERT_OK(Put(Key(2), "value"));
+      ASSERT_OK(Flush());
+      ASSERT_OK(dbfull()->TEST_WaitForCompact());
+      files = get_files();
+      ASSERT_EQ(3U, files.size());
+      ASSERT_EQ(kWriteTemperature, files[0].second);
+      files.erase(files.begin());
+      ASSERT_EQ(expected_files, files);
 
       Destroy(options);
     }

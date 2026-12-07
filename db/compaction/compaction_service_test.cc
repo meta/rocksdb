@@ -8100,6 +8100,153 @@ TEST_F(CompactionServiceTest, UnexpectedProximalOutputFallsBackToLocal) {
             my_cs->GetFinalCompactionServiceJobStatus());
 }
 
+namespace {
+// Returns the temperature of the SST file at `level` of the default column
+// family whose smallest user key is `smallest_key`.
+Temperature FileTemperature(DB* db, int level,
+                            const std::string& smallest_key) {
+  ColumnFamilyMetaData metadata;
+  db->GetColumnFamilyMetaData(&metadata);
+  for (const SstFileMetaData& file : metadata.levels[level].files) {
+    if (file.smallestkey == smallest_key) {
+      return file.temperature;
+    }
+  }
+  ADD_FAILURE() << "No file at level " << level << " starts at "
+                << smallest_key;
+  return Temperature::kLastTemperature;
+}
+
+// Makes remote compactions run as on a worker that predates
+// CompactionServiceInput::output_temperature_override, which ignores it.
+void SimulateWorkerIgnoringOutputTemperatureOverride() {
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionServiceJob::ProcessKeyValueCompactionWithCompactionService",
+      [](void* arg) {
+        static_cast<CompactionServiceInput*>(arg)->output_temperature_override =
+            Temperature::kUnknown;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+}
+}  // namespace
+
+// A FIFO compaction that rewrites a file to change its temperature passes the
+// target temperature as the compaction's output temperature override. A
+// remote compaction must write its output at that temperature; otherwise the
+// file still lacks the target temperature and FIFO picks it again, endlessly.
+// With a worker that ignores the override, the primary runs the compaction
+// locally instead.
+TEST_F(CompactionServiceTest, FIFOTemperatureChangeRewritesOnce) {
+  for (bool old_worker : {false, true}) {
+    SCOPED_TRACE("old_worker=" + std::to_string(old_worker));
+    Options options = CurrentOptions();
+    options.compaction_style = kCompactionStyleFIFO;
+    options.num_levels = 1;
+    options.max_open_files = -1;
+    options.disable_auto_compactions = true;
+    options.compaction_options_fifo.max_table_files_size = 1024 * 1024 * 1024;
+    options.compaction_options_fifo.file_temperature_age_thresholds = {
+        {Temperature::kCold, 3000}};
+    options.compaction_options_fifo.allow_trivial_copy_when_change_temperature =
+        false;
+    options.default_write_temperature = Temperature::kHot;
+    env_->SetMockSleep();
+    ReopenWithCompactionService(&options);
+    MyTestCompactionService* const my_cs = GetCompactionService();
+    if (old_worker) {
+      SimulateWorkerIgnoringOutputTemperatureOverride();
+    }
+
+    // The file of key1 is written at time T. The file of key2 gets its first
+    // key at T+10000 and is flushed at T+12000. At T+14000, with the 3000
+    // second threshold, the file of key1 is old enough for kCold, before and
+    // after a rewrite, and the file of key2 is not. Each of these holds with
+    // 1000 seconds to spare, because file times come from the real clock plus
+    // the mock sleeps.
+    ASSERT_OK(Put("key1", "value1"));
+    ASSERT_OK(Flush());
+    env_->MockSleepForSeconds(10000);
+    ASSERT_OK(Put("key2", "value2"));
+    env_->MockSleepForSeconds(2000);
+    ASSERT_OK(Flush());
+    env_->MockSleepForSeconds(2000);
+    ASSERT_EQ(Temperature::kHot, FileTemperature(db_.get(), 0, "key1"));
+
+    // Each CompactRange() runs at most one FIFO compaction, picked as an
+    // automatic compaction would be. The first one changes the temperature of
+    // the file of key1; the second one must find nothing to do.
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+      EXPECT_EQ(Temperature::kCold, FileTemperature(db_.get(), 0, "key1"));
+      EXPECT_EQ(Temperature::kHot, FileTemperature(db_.get(), 0, "key2"));
+    }
+    ASSERT_EQ(1, my_cs->GetCompactionNum());
+    ASSERT_EQ(old_worker ? 1 : 0, my_cs->GetUseLocalInstallationCount());
+    CompactionServiceResult result;
+    my_cs->GetResult(&result);
+    ASSERT_OK(result.status);
+    ASSERT_EQ(1U, result.output_files.size());
+    ASSERT_EQ(old_worker ? Temperature::kHot : Temperature::kCold,
+              result.output_files[0].file_temperature);
+    ASSERT_EQ("value1", Get("key1"));
+    ASSERT_EQ("value2", Get("key2"));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+}
+
+// CompactFiles() writes its output at CompactionOptions::
+// output_temperature_override when the compaction runs remotely, or runs the
+// compaction locally with a worker that ignores the override.
+TEST_F(CompactionServiceTest, CompactFilesOutputTemperatureOverride) {
+  for (bool old_worker : {false, true}) {
+    SCOPED_TRACE("old_worker=" + std::to_string(old_worker));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.default_write_temperature = Temperature::kHot;
+    ReopenWithCompactionService(&options);
+    MyTestCompactionService* const my_cs = GetCompactionService();
+    if (old_worker) {
+      SimulateWorkerIgnoringOutputTemperatureOverride();
+    }
+    for (const char* key : {"a", "b"}) {
+      ASSERT_OK(Put(key, "value"));
+      ASSERT_OK(Flush());
+    }
+    ColumnFamilyMetaData metadata;
+    db_->GetColumnFamilyMetaData(&metadata);
+    std::vector<std::string> input_files;
+    for (const SstFileMetaData& file : metadata.levels[0].files) {
+      ASSERT_EQ(Temperature::kHot, file.temperature);
+      input_files.push_back(file.db_path + "/" + file.name);
+    }
+    ASSERT_EQ(2U, input_files.size());
+
+    // A value without a name cannot be serialized for the worker. It is
+    // rejected before any compaction runs, and the DB stays writable.
+    CompactionOptions compact_options;
+    for (Temperature unnamed :
+         {Temperature{0x01}, Temperature::kLastTemperature}) {
+      compact_options.output_temperature_override = unnamed;
+      ASSERT_EQ(Status::Code::kInvalidArgument,
+                db_->CompactFiles(compact_options, input_files, 1).code());
+    }
+    ASSERT_EQ(0, my_cs->GetCompactionNum());
+    ASSERT_OK(Put("c", "value"));
+
+    compact_options.output_temperature_override = Temperature::kCold;
+    ASSERT_OK(db_->CompactFiles(compact_options, input_files, 1));
+    ASSERT_EQ(1, my_cs->GetCompactionNum());
+    ASSERT_EQ(old_worker ? 1 : 0, my_cs->GetUseLocalInstallationCount());
+    ASSERT_EQ(Temperature::kCold, FileTemperature(db_.get(), 1, "a"));
+    ASSERT_EQ("value", Get("a"));
+    ASSERT_EQ("value", Get("b"));
+    ASSERT_EQ("value", Get("c"));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+}
+
 // With preserve_internal_time_seconds, a remote compaction keeps the sequence
 // numbers of recent writes in the bottommost level, as a local one does.
 TEST_F(CompactionServiceTest, PreserveInternalTimeKeepsRecentSeqnos) {
