@@ -9,12 +9,13 @@
 
 #include "cache/sharded_cache.h"
 
-#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 
 #include "env/unique_id_gen.h"
 #include "rocksdb/env.h"
+#include "rocksdb/memory_allocator.h"
 #include "util/hash.h"
 #include "util/math.h"
 #include "util/mutexlock.h"

@@ -8,6 +8,8 @@
 #include <cassert>
 #include <utility>
 
+#include "cache/cache_key.h"
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_contents.h"
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_completion_callback.h"
@@ -15,20 +17,23 @@
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
 #include "db/blob/blob_source.h"
-#include "db/event_helpers.h"
 #include "db/version_set.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
+#include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
-#include "options/options_helper.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
 #include "test_util/sync_point.h"
 #include "trace_replay/io_tracer.h"
 #include "util/compression.h"
+#include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
 

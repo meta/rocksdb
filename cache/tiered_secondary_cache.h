@@ -5,8 +5,21 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
+#include <memory>
+#include <utility>
+
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/secondary_cache.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
