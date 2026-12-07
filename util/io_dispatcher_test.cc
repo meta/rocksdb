@@ -12,35 +12,60 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
+#include "db/table_properties_collector.h"
+#include "db/version_edit.h"
+#include "file/file_util.h"
+#include "file/random_access_file_reader.h"
 #include "file/writable_file_writer.h"
-#include "options/options_helper.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/perf_level.h"
 #include "rocksdb/read_source.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_reader_caller.h"
+#include "table/block_based/block.h"
 #include "table/block_based/block_based_table_builder.h"
-#include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/cachable_entry.h"
+#include "table/internal_iterator.h"
+#include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "trace_replay/block_cache_tracer.h"
 #include "util/aligned_buffer.h"
 #include "util/compression.h"
 #include "util/parallel_async_io_materializer.h"
+#include "util/random.h"
 
 // Enable io_uring support for this test
 extern "C" bool RocksDbIOUringEnable() { return true; }

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 
 #include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #ifdef __FreeBSD__
 #include <sys/types.h>
@@ -14,7 +15,7 @@
 #ifdef __OpenBSD__
 #include <sys/wait.h>
 #endif
-#include <vector>
+#include <string>
 
 #include "test_util/testharness.h"
 #include "util/coding.h"

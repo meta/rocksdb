@@ -5,6 +5,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/coding_lean.h"
 #include "util/math.h"
 

@@ -5,9 +5,17 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "util/coding.h"
 #include "util/crc32c.h"
 #include "util/math.h"
