@@ -5,6 +5,8 @@
 
 #include "cache/cache_helpers.h"
 
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compression_type.h"
 namespace ROCKSDB_NAMESPACE {
 
 void ReleaseCacheHandleCleanup(void* arg1, void* arg2) {

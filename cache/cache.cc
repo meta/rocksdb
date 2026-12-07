@@ -9,8 +9,15 @@
 
 #include "rocksdb/cache.h"
 
+#include <cassert>
+#include <cstring>
+#include <unordered_map>
+
 #include "cache/lru_cache.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/secondary_cache.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/options_type.h"
 #include "util/string_util.h"

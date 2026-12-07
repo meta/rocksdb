@@ -7,8 +7,10 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 #include "rocksdb/cache.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 
