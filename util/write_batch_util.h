@@ -5,9 +5,11 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <cstdint>
 #include <unordered_set>
 #include <vector>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/write_batch.h"
