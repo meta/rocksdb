@@ -8,7 +8,9 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {

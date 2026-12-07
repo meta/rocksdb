@@ -16,6 +16,7 @@
 #include <charconv>
 #include <cstring>
 #include <new>
+#include <sstream>
 
 #include "db_stress_tool/db_stress_test_base.h"
 #include "port/port.h"

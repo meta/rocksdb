@@ -5,12 +5,15 @@
 
 #pragma once
 #include <cinttypes>
+#include <cstdio>
 #include <memory>
 #include <queue>
+#include <string>
 #include <unordered_set>
 
 #include "monitoring/histogram.h"
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/snapshot.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/system_clock.h"
