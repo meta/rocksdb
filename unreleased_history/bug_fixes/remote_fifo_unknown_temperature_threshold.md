@@ -1,0 +1,1 @@
+Fixed a bug where remote compaction (`CompactionService`) could repeatedly rewrite an SST file for FIFO `file_temperature_age_thresholds` with temperature `kUnknown`, when the worker's options gave compaction output a different temperature than the primary's.
