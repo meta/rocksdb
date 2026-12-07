@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #endif  // OS_WIN
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
