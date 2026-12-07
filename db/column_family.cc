@@ -1420,6 +1420,8 @@ Compaction* ColumnFamilyData::CompactRange(
 
 SuperVersion* ColumnFamilyData::GetReferencedSuperVersion(DBImpl* db) {
   SuperVersion* sv = GetThreadLocalSuperVersion(db);
+  TEST_SYNC_POINT_CALLBACK(
+      "ColumnFamilyData::GetReferencedSuperVersion:ThreadLocalInUse", this);
   sv->Ref();
   if (!ReturnThreadLocalSuperVersion(sv)) {
     // This Unref() corresponds to the Ref() in GetThreadLocalSuperVersion()

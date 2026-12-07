@@ -69,10 +69,16 @@ class IteratorBase : public Cleanable {
   // Note that you will need to call a Seek*() function to get the iterator
   // back into a valid state before calling a function that assumes the
   // state is already valid, like Next().
+  // Refresh can release the memory backing keys and values that the iterator
+  // reported as pinned (see the "rocksdb.iterator.is-key-pinned" and
+  // "rocksdb.iterator.is-value-pinned" properties and ReadOptions::pin_data).
+  // With ReadOptions::auto_refresh_iterator_with_snapshot, Seek(),
+  // SeekForPrev(), Next() and Prev() can refresh the iterator too.
   virtual Status Refresh() { return Refresh(nullptr); }
 
   // Similar to Refresh() but the iterator will be reading the latest DB state
-  // under the given snapshot.
+  // under the given snapshot. Pinned keys and values are affected as with
+  // Refresh().
   virtual Status Refresh(const class Snapshot*) {
     return Status::NotSupported("Refresh() is not supported");
   }

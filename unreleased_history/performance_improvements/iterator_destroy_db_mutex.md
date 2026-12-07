@@ -1,1 +1,1 @@
-Reduce DB mutex contention during iterator destruction for live column families, fixing a regression introduced in 11.5.0.
+Iterator destruction no longer takes the DB mutex to release a column family reference, fixing DB mutex contention introduced in 11.5.0.

@@ -1137,6 +1137,9 @@ class DBImpl : public DB
   // memtable range tombstone iterator used by the underlying merging iterator.
   // This range tombstone iterator can be refreshed later by db_iter.
   // @param read_options Must outlive the returned iterator.
+  // @param super_version Referenced by the caller. The returned iterator,
+  // also an error iterator, takes over that reference and releases it when it
+  // is destroyed.
   // @param sequence The snapshot sequence captured when the DB iterator was
   // created. Child iterators must use this instead of dereferencing
   // read_options.snapshot, which may be released before lazy initialization.

@@ -3474,17 +3474,16 @@ InternalIterator* DBImpl::NewInternalIterator(
     if (internal_iter == nullptr) {
       internal_iter = NewEmptyInternalIterator<Slice>(arena);
     }
-    SuperVersionHandle* cleanup = new SuperVersionHandle(
-        this, &mutex_, super_version,
-        read_options.background_purge_on_iterator_cleanup ||
-            immutable_db_options_.avoid_unnecessary_blocking_io);
-    internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
-
-    return internal_iter;
   } else {
-    CleanupSuperVersion(super_version);
+    internal_iter = NewErrorInternalIterator<Slice>(s, arena);
   }
-  return NewErrorInternalIterator<Slice>(s, arena);
+  // The returned iterator owns the SuperVersion reference, also on error.
+  SuperVersionHandle* cleanup = new SuperVersionHandle(
+      this, &mutex_, super_version,
+      read_options.background_purge_on_iterator_cleanup ||
+          immutable_db_options_.avoid_unnecessary_blocking_io);
+  internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
+  return internal_iter;
 }
 
 void DBImpl::CleanupIteratorSuperVersion(SuperVersion* super_version,

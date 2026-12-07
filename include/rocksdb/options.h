@@ -2701,11 +2701,11 @@ struct ReadOptions {
   // InvalidArgument.
   bool prefix_same_as_start = false;
 
-  // Keep the blocks loaded by the iterator pinned in memory as long as the
-  // iterator is not deleted, If used when reading from tables created with
-  // BlockBasedTableOptions::use_delta_encoding = false,
-  // Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed to
-  // return 1.
+  // Keep the blocks loaded by the iterator pinned in memory until the iterator
+  // is deleted or refreshed (see Iterator::Refresh()). If used when reading
+  // from tables created with BlockBasedTableOptions::use_delta_encoding =
+  // false, Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed
+  // to return 1.
   bool pin_data = false;
 
   // For iterators, RocksDB does auto-readahead on noticing more than two
@@ -2806,6 +2806,11 @@ struct ReadOptions {
   //         auto-refreshing iterator will not prevent user timestamp
   //         information from being dropped during iteration. Auto-refresh might
   //         be disabled for this combination in the future.
+  //
+  // NOTE 3: An automatic refresh, which Seek(), SeekForPrev(), Next() and
+  //         Prev() can do, releases the keys and values that the iterator
+  //         reported as pinned (see pin_data and Iterator::Refresh()). Copy
+  //         any that are needed longer.
   //
   // Default: false
   bool auto_refresh_iterator_with_snapshot = false;
