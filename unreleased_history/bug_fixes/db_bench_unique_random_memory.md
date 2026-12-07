@@ -1,0 +1,1 @@
+Fixed db_bench `filluniquerandom` and related benchmarks allocating 8 bytes of memory per key up front, which crashed with `std::bad_alloc` for very large `--num`. The key order for a given `--seed` differs from previous releases.
