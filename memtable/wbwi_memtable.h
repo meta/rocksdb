@@ -4,8 +4,36 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+#include "db/dbformat.h"
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "db/merge_context.h"
+#include "db/read_callback.h"
+#include "db/version_edit.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
+#include "rocksdb/wide_columns.h"
+#include "rocksdb/write_batch.h"
+#include "table/get_context.h"
+#include "table/internal_iterator.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 // An implementation of the ReadOnlyMemTable interface based on the content

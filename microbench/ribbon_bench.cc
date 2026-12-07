@@ -5,9 +5,24 @@
 
 // this is a simple micro-benchmark for compare ribbon filter vs. other filter
 // for more comprehensive, please check the dedicate util/filter_bench.
+
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "benchmark/benchmark.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "table/block_based/mock_block_based_table.h"
+#include "util/coding_lean.h"
+#include "util/fastrange.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 
