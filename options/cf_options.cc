@@ -7,9 +7,13 @@
 
 #include <cassert>
 #include <cinttypes>
+#include <climits>
+#include <cstdio>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
+#include <utility>
 
 #include "logging/logging.h"
 #include "options/configurable_helper.h"
@@ -27,9 +31,9 @@
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
-#include "util/cast_util.h"
 #include "util/string_util.h"
 
 // NOTE: in this file, many option flags that were deprecated

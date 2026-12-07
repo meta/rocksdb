@@ -5,11 +5,13 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 #include "monitoring/thread_status_updater.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/thread_status.h"
 
 namespace ROCKSDB_NAMESPACE {

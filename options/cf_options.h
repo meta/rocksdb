@@ -5,12 +5,31 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "db/dbformat.h"
 #include "options/db_options.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/blob_file_partition_strategy.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/types.h"
+#include "rocksdb/universal_compaction.h"
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {

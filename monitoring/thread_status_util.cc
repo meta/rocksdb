@@ -5,6 +5,8 @@
 
 #include "monitoring/thread_status_util.h"
 
+#include <memory>
+
 #include "monitoring/thread_status_updater.h"
 #include "rocksdb/env.h"
 #include "rocksdb/system_clock.h"

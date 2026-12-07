@@ -5,6 +5,7 @@
 
 #include "rocksdb/customizable.h"
 
+#include <cstddef>
 #include <sstream>
 
 #include "options/options_helper.h"
