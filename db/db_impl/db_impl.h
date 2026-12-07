@@ -2347,8 +2347,12 @@ class DBImpl : public DB
 
   void InvokeWalFilterIfNeededOnColumnFamilyToWalNumberMap();
 
-  // Return true to proceed with current WAL record whose content is stored in
-  // `batch`. Return false to skip current WAL record.
+  // Applies the WAL filter, if any, to the record in `batch`, which the
+  // filter may replace. `status` must be OK on entry. Returns true to apply
+  // the record, with `status` still OK. Returns false to skip it; `status`
+  // then holds any error. Sets `stop_replay` when no further records should
+  // be replayed. With `paranoid_checks == false`, `kCorruptedRecord` and an
+  // unknown option are treated like `kContinueProcessing`.
   bool InvokeWalFilterIfNeededOnWalRecord(uint64_t wal_number,
                                           const std::string& wal_fname,
                                           log::Reader::Reporter& reporter,
@@ -2812,6 +2816,8 @@ class DBImpl : public DB
 
   void SetupLogFileProcessing(uint64_t wal_number);
 
+  // On success, `reader` is set to read the WAL. If the WAL file cannot be
+  // opened, returns that error and leaves `reader` unset.
   Status InitializeLogReader(uint64_t wal_number, bool is_retry,
                              std::string& fname,
 
