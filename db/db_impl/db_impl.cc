@@ -4447,18 +4447,30 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       if (i > 0) {
         sv_cleanup_func();
       }
+      if (acquire_mutex) {
+        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
+        // The DB mutex keeps every column family on its current SuperVersion
+        // until this try has referenced them all, so this try never needs a
+        // retry. The last try of a read without a snapshot takes the mutex for
+        // that reason. A kPersistedTier read takes it on its first try, which
+        // is then its only try, so that it sees one view of all column
+        // families.
+        //
+        // Take the mutex before reading the sequence number. Then no flush
+        // can install a SuperVersion between the two steps and drop a version
+        // that this sequence number needs. A sequence number read before the
+        // mutex has no such guarantee: a write and a flush between the two
+        // steps can replace the only version at or below it. The read then
+        // misses the key, or returns a value that was overwritten or deleted
+        // before the read started.
+        mutex_.Lock();
+      }
       if (read_options.snapshot == nullptr) {
         *snapshot = GetLastPublishedSequence();
       } else {
         *snapshot =
             static_cast_with_check<const SnapshotImpl>(read_options.snapshot)
                 ->number_;
-      }
-      if (acquire_mutex) {
-        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
-        // We're close to max number of retries. For the last retry,
-        // acquire the lock so we're sure to succeed
-        mutex_.Lock();
       }
       for (auto cf_iter = cf_list->begin(); cf_iter != cf_list->end();
            ++cf_iter) {
@@ -4490,8 +4502,8 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         if (read_options.snapshot != nullptr || acquire_mutex) {
           // If user passed a snapshot, then we don't care if a memtable is
           // sealed or compaction happens because the snapshot would ensure
-          // that older key versions are kept around. If this is the last
-          // retry, then we have the lock so nothing bad can happen
+          // that older key versions are kept around. If this try holds the
+          // mutex, no SuperVersion can change, so nothing bad can happen.
           continue;
         }
         // We could get the earliest sequence number for the whole list of
