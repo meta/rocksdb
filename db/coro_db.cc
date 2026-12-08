@@ -10,14 +10,21 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <coroutine>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "folly/Executor.h"
+#include "folly/coro/Coroutine.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/Nothrow.h"
+#include "folly/coro/ViaIfAsync.h"
+#include "folly/coro/WithAsyncStack.h"
 #include "folly/executors/IOExecutor.h"
 #include "folly/io/async/EventBase.h"
+#include "folly/lang/MustUseImmediately.h"
+#include "folly/tracing/AsyncStack.h"
 #include "rocksdb/coro_db.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/sst_file_reader.h"

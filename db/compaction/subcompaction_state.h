@@ -10,16 +10,33 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_garbage_meter.h"
+#include "db/column_family.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/compaction/compaction_outputs.h"
+#include "db/dbformat.h"
 #include "db/internal_stats.h"
 #include "db/output_validator.h"
 #include "db/range_del_aggregator.h"
+#include "db/version_edit.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
