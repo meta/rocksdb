@@ -518,6 +518,9 @@ class ScanCommand : public LDBCommand {
 
   static void Help(std::string& ret);
 
+  static const std::string ARG_SEEK_FOR_PREV;
+  static const std::string ARG_REVERSE;
+
  private:
   std::string start_key_;
   std::string end_key_;
@@ -526,6 +529,18 @@ class ScanCommand : public LDBCommand {
   int max_keys_scanned_;
   bool no_value_;
   bool get_write_unix_time_;
+  bool seek_for_prev_;
+  bool reverse_;
+
+  // Returns true for a bare `--<name>` flag or `--<name>=true`, and false when
+  // the switch is absent or `--<name>=false`. Any other value (including an
+  // empty one) and any mix of the bare and valued forms fails the command. A
+  // repeated valued form keeps its last value, as for other options.
+  bool ParseSwitch(const std::string& name);
+
+  // Returns NotSupported if the column family's table format cannot run the
+  // requested --seek_for_prev or --reverse iteration.
+  Status CheckIterationModeSupported(ColumnFamilyHandle* cfh);
 };
 
 class DeleteCommand : public LDBCommand {
