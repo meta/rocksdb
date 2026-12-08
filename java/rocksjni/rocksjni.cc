@@ -3516,6 +3516,11 @@ void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLow(
 void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLowDirect(
     JNIEnv* env, jclass, jlong jdb_handle, jlong jcf_handle, jobject jts_low,
     jint jts_low_offset, jint jts_low_len) {
+  if (jts_low_offset < 0 || jts_low_len < 0) {
+    ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(
+        env, "Invalid timestamp argument");
+    return;
+  }
   auto* db = reinterpret_cast<ROCKSDB_NAMESPACE::DB*>(jdb_handle);
   auto* cf = jcf_handle == 0
                  ? db->DefaultColumnFamily()
@@ -3525,8 +3530,9 @@ void Java_org_rocksdb_RocksDB_increaseFullHistoryTsLowDirect(
   if (jts_low_len > 0) {
     const char* ts_low_data =
         static_cast<const char*>(env->GetDirectBufferAddress(jts_low));
-    if (ts_low_data == nullptr || env->GetDirectBufferCapacity(jts_low) <
-                                      (jts_low_offset + jts_low_len)) {
+    if (ts_low_data == nullptr ||
+        env->GetDirectBufferCapacity(jts_low) <
+            static_cast<jlong>(jts_low_offset) + jts_low_len) {
       ROCKSDB_NAMESPACE::RocksDBExceptionJni::ThrowNew(
           env, "Invalid timestamp argument");
       return;

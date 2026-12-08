@@ -74,6 +74,14 @@ public class TimestampedWriteTest {
       db.delete(db.getDefaultColumnFamily(), write, empty, encodeU64Ts(20));
       assertThat(db.get(read.setTimestamp(initial), empty)).isEmpty();
       assertThat(db.get(read.setTimestamp(deleted), empty)).isNull();
+      try (final Slice directValue = new Slice(encodeU64Ts(30));
+          final Slice directDeleted = new Slice(encodeU64Ts(40))) {
+        db.put(write, ByteBuffer.allocateDirect(0), inputBuffer(encodeU64Ts(30), true, 0),
+            ByteBuffer.allocateDirect(0));
+        assertThat(db.get(read.setTimestamp(directValue), empty)).isEmpty();
+        db.delete(write, ByteBuffer.allocateDirect(0), inputBuffer(encodeU64Ts(40), true, 0));
+        assertThat(db.get(read.setTimestamp(directDeleted), empty)).isNull();
+      }
     }
   }
 
@@ -745,30 +753,77 @@ public class TimestampedWriteTest {
     try (final Options options = new Options().setCreateIfMissing(true).setComparator(
              BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
         final RocksDB db = RocksDB.open(options, dbFolder.newFolder().getAbsolutePath());
-        final WriteOptions write = new WriteOptions()) {
+        final WriteOptions write = new WriteOptions();
+        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
+            BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
+        final ColumnFamilyHandle cf = db.createColumnFamily(
+            new ColumnFamilyDescriptor("buffers".getBytes(UTF_8), cfOptions))) {
       for (int heapArgument = 0; heapArgument < 3; ++heapArgument) {
         final ByteBuffer key = inputBuffer(new byte[] {1}, heapArgument != 0, 2);
         final ByteBuffer timestamp =
             inputBuffer(new byte[] {10, 0, 0, 0, 0, 0, 0, 0}, heapArgument != 1, 3);
         final ByteBuffer value = inputBuffer(new byte[] {2}, heapArgument != 2, 4);
-        assertThatThrownBy(() -> db.put(write, key, timestamp, value))
-            .isInstanceOf(RocksDBException.class);
-        assertUnconsumed(key, 2, 3);
-        assertUnconsumed(timestamp, 3, 11);
-        assertUnconsumed(value, 4, 5);
+        for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
+          assertThatThrownBy(() -> {
+            if (handle == null) {
+              db.put(write, key, timestamp, value);
+            } else {
+              db.put(handle, write, key, timestamp, value);
+            }
+          })
+              .as("heapArgument=%s, named=%s", heapArgument, handle != null)
+              .isInstanceOf(RocksDBException.class)
+              .hasMessage("ByteBuffer parameters must all be direct, or must all be indirect");
+          assertUnconsumed(key, 2, 3);
+          assertUnconsumed(timestamp, 3, 11);
+          assertUnconsumed(value, 4, 5);
+        }
       }
       for (int heapArgument = 0; heapArgument < 2; ++heapArgument) {
         final ByteBuffer key = inputBuffer(new byte[] {1}, heapArgument != 0, 2);
         final ByteBuffer timestamp =
             inputBuffer(new byte[] {10, 0, 0, 0, 0, 0, 0, 0}, heapArgument != 1, 3);
-        for (final ColumnFamilyHandle handle :
-            new ColumnFamilyHandle[] {null, db.getDefaultColumnFamily()}) {
+        for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
           assertThatThrownBy(() -> deleteBuffers(db, handle, write, key, timestamp))
               .isInstanceOf(RocksDBException.class)
               .hasMessage("ByteBuffer parameters must all be direct, or must all be indirect");
         }
         assertUnconsumed(key, 2, 3);
         assertUnconsumed(timestamp, 3, 11);
+      }
+      for (int readOnlyArgument = 0; readOnlyArgument < 3; ++readOnlyArgument) {
+        final ByteBuffer[] inputs = {inputBuffer(new byte[] {1}, false, 2),
+            inputBuffer(encodeU64Ts(10), false, 3), inputBuffer(new byte[] {2}, false, 4)};
+        inputs[readOnlyArgument] = inputs[readOnlyArgument].asReadOnlyBuffer();
+        final ByteBuffer key = inputs[0];
+        final ByteBuffer timestamp = inputs[1];
+        final ByteBuffer value = inputs[2];
+        for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
+          assertThatThrownBy(() -> {
+            if (handle == null) {
+              db.put(write, key, timestamp, value);
+            } else {
+              db.put(handle, write, key, timestamp, value);
+            }
+          })
+              .as("readOnlyArgument=%s, named=%s", readOnlyArgument, handle != null)
+              .isInstanceOf(UnsupportedOperationException.class);
+          assertUnconsumed(key, 2, 3);
+          assertUnconsumed(timestamp, 3, 11);
+          assertUnconsumed(value, 4, 5);
+        }
+      }
+      for (int readOnlyArgument = 0; readOnlyArgument < 2; ++readOnlyArgument) {
+        final ByteBuffer[] inputs = {
+            inputBuffer(new byte[] {1}, false, 2), inputBuffer(encodeU64Ts(10), false, 3)};
+        inputs[readOnlyArgument] = inputs[readOnlyArgument].asReadOnlyBuffer();
+        for (final ColumnFamilyHandle handle : new ColumnFamilyHandle[] {null, cf}) {
+          assertThatThrownBy(() -> deleteBuffers(db, handle, write, inputs[0], inputs[1]))
+              .as("readOnlyArgument=%s, named=%s", readOnlyArgument, handle != null)
+              .isInstanceOf(UnsupportedOperationException.class);
+          assertUnconsumed(inputs[0], 2, 3);
+          assertUnconsumed(inputs[1], 3, 11);
+        }
       }
     }
   }

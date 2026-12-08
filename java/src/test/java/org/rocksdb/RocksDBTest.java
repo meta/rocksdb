@@ -4,16 +4,16 @@
 //  (found in the LICENSE.Apache file in the root directory).
 package org.rocksdb;
 
-import org.junit.*;
-import org.junit.rules.ExpectedException;
-import org.junit.rules.TemporaryFolder;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.fail;
 
 import java.nio.ByteBuffer;
 import java.util.*;
-
-import static java.nio.charset.StandardCharsets.UTF_8;
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.Assert.fail;
+import org.junit.*;
+import org.junit.rules.ExpectedException;
+import org.junit.rules.TemporaryFolder;
 
 public class RocksDBTest {
 
@@ -644,6 +644,22 @@ public class RocksDBTest {
               .as(context + ", named after delete")
               .isEqualTo(target == null ? namedValue : null);
         }
+      }
+      for (final ColumnFamilyHandle target : new ColumnFamilyHandle[] {null, cf}) {
+        final ByteBuffer key = ByteBuffer.wrap(new byte[] {9, 1, 0, 2, 9}).asReadOnlyBuffer();
+        key.position(1);
+        key.limit(4);
+        assertThatThrownBy(() -> {
+          if (target == null) {
+            db.delete(write, key);
+          } else {
+            db.delete(target, write, key);
+          }
+        })
+            .as("read-only heap, named=%s", target != null)
+            .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(key.position()).isEqualTo(1);
+        assertThat(key.limit()).isEqualTo(4);
       }
     }
   }

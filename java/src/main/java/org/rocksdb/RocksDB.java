@@ -1169,7 +1169,9 @@ public class RocksDB extends RocksObject {
    *     position and limit
    * @param value value copied by this call, using its position and limit
    *
-   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws RocksDBException if inputs mix direct and heap buffers, or the native write fails,
+   *     including invalid timestamps
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
    */
   public void put(final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp,
       final ByteBuffer value) throws RocksDBException {
@@ -1178,9 +1180,6 @@ public class RocksDB extends RocksObject {
           key.remaining(), timestamp, timestamp.position(), timestamp.remaining(), value,
           value.position(), value.remaining());
     } else if (!key.isDirect() && !timestamp.isDirect() && !value.isDirect()) {
-      assert key.hasArray();
-      assert timestamp.hasArray();
-      assert value.hasArray();
       put(writeOpts, key.array(), key.arrayOffset() + key.position(), key.remaining(),
           timestamp.array(), timestamp.arrayOffset() + timestamp.position(), timestamp.remaining(),
           value.array(), value.arrayOffset() + value.position(), value.remaining());
@@ -1212,7 +1211,9 @@ public class RocksDB extends RocksObject {
    *     position and limit
    * @param value value copied by this call, using its position and limit
    *
-   * @throws RocksDBException if the native write fails, including invalid timestamps
+   * @throws RocksDBException if inputs mix direct and heap buffers, or the native write fails,
+   *     including invalid timestamps
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
    */
   public void put(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final ByteBuffer key, final ByteBuffer timestamp, final ByteBuffer value)
@@ -1222,9 +1223,6 @@ public class RocksDB extends RocksObject {
           writeOpts.nativeHandle_, key, key.position(), key.remaining(), timestamp,
           timestamp.position(), timestamp.remaining(), value, value.position(), value.remaining());
     } else if (!key.isDirect() && !timestamp.isDirect() && !value.isDirect()) {
-      assert key.hasArray();
-      assert timestamp.hasArray();
-      assert value.hasArray();
       put(columnFamilyHandle, writeOpts, key.array(), key.arrayOffset() + key.position(),
           key.remaining(), timestamp.array(), timestamp.arrayOffset() + timestamp.position(),
           timestamp.remaining(), value.array(), value.arrayOffset() + value.position(),
@@ -2676,6 +2674,7 @@ public class RocksDB extends RocksObject {
    *
    * @throws RocksDBException if inputs mix direct and heap buffers, or the native deletion fails,
    *     including invalid timestamps
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
    */
   public void delete(final WriteOptions writeOpts, final ByteBuffer key, final ByteBuffer timestamp)
       throws RocksDBException {
@@ -2683,8 +2682,6 @@ public class RocksDB extends RocksObject {
       deleteDirectWithTimestamp(nativeHandle_, 0, writeOpts.nativeHandle_, key, key.position(),
           key.remaining(), timestamp, timestamp.position(), timestamp.remaining());
     } else if (!key.isDirect() && !timestamp.isDirect()) {
-      assert key.hasArray();
-      assert timestamp.hasArray();
       delete(writeOpts, key.array(), key.arrayOffset() + key.position(), key.remaining(),
           timestamp.array(), timestamp.arrayOffset() + timestamp.position(), timestamp.remaining());
     } else {
@@ -2716,6 +2713,7 @@ public class RocksDB extends RocksObject {
    *
    * @throws RocksDBException if inputs mix direct and heap buffers, or the native deletion fails,
    *     including invalid timestamps
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
    */
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpts,
       final ByteBuffer key, final ByteBuffer timestamp) throws RocksDBException {
@@ -2724,8 +2722,6 @@ public class RocksDB extends RocksObject {
           writeOpts.nativeHandle_, key, key.position(), key.remaining(), timestamp,
           timestamp.position(), timestamp.remaining());
     } else if (!key.isDirect() && !timestamp.isDirect()) {
-      assert key.hasArray();
-      assert timestamp.hasArray();
       delete(columnFamilyHandle, writeOpts, key.array(), key.arrayOffset() + key.position(),
           key.remaining(), timestamp.array(), timestamp.arrayOffset() + timestamp.position(),
           timestamp.remaining());
@@ -2919,12 +2915,12 @@ public class RocksDB extends RocksObject {
    *
    * @throws RocksDBException thrown if error happens in underlying
    *    native library.
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
    */
   public void delete(final WriteOptions writeOpt, final ByteBuffer key) throws RocksDBException {
     if (key.isDirect()) {
       deleteDirect(nativeHandle_, writeOpt.nativeHandle_, key, key.position(), key.remaining(), 0);
     } else {
-      assert key.hasArray();
       delete(writeOpt, key.array(), key.arrayOffset() + key.position(), key.remaining());
     }
     key.position(key.limit());
@@ -2944,6 +2940,7 @@ public class RocksDB extends RocksObject {
    *
    * @throws RocksDBException thrown if error happens in underlying
    *    native library.
+   * @throws UnsupportedOperationException if a non-direct buffer has no accessible backing array
    */
   public void delete(final ColumnFamilyHandle columnFamilyHandle, final WriteOptions writeOpt,
       final ByteBuffer key) throws RocksDBException {
@@ -2951,7 +2948,6 @@ public class RocksDB extends RocksObject {
       deleteDirect(nativeHandle_, writeOpt.nativeHandle_, key, key.position(), key.remaining(),
           columnFamilyHandle.nativeHandle_);
     } else {
-      assert key.hasArray();
       delete(columnFamilyHandle, writeOpt, key.array(), key.arrayOffset() + key.position(),
           key.remaining());
     }

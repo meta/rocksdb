@@ -1884,7 +1884,8 @@ class JniUtil {
    * @param env (IN) A pointer to the java environment
    * @param ja (IN) The non-null java byte array to copy
    * @param ja_off (IN) The offset in the java byte array to start copying from
-   * @param ja_len (IN) The non-negative number of bytes to copy
+   * @param ja_len (IN) The number of bytes to copy; a negative length throws
+   *     ArrayIndexOutOfBoundsException
    * @param has_exception (OUT) will be set to JNI_TRUE
    *     if an ArrayIndexOutOfBoundsException occurs, or JNI_FALSE on success
    *
@@ -1894,15 +1895,19 @@ class JniUtil {
   static std::string copyStdString(JNIEnv* env, const jbyteArray ja,
                                    const jint ja_off, const jsize ja_len,
                                    jboolean* has_exception) {
+    if (ja_len < 0) {
+      jbyte dummy = 0;
+      env->GetByteArrayRegion(ja, ja_off, ja_len, &dummy);
+      *has_exception = env->ExceptionCheck();
+      return std::string();
+    }
     std::string str(static_cast<size_t>(ja_len), '\0');
-    if (ja_len > 0) {
-      env->GetByteArrayRegion(ja, ja_off, ja_len,
-                              reinterpret_cast<jbyte*>(str.data()));
-      if (env->ExceptionCheck()) {
-        // exception thrown: ArrayIndexOutOfBoundsException
-        *has_exception = JNI_TRUE;
-        return std::string();
-      }
+    env->GetByteArrayRegion(ja, ja_off, ja_len,
+                            reinterpret_cast<jbyte*>(str.data()));
+    if (env->ExceptionCheck()) {
+      // exception thrown: ArrayIndexOutOfBoundsException
+      *has_exception = JNI_TRUE;
+      return std::string();
     }
     *has_exception = JNI_FALSE;
     return str;
