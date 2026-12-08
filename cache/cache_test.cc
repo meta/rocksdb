@@ -441,10 +441,6 @@ TEST_P(CacheTest, EntriesArePinned) {
 }
 
 TEST_P(CacheTest, EvictionPolicy) {
-  if (GetParam() == kS3Fifo) {
-    ROCKSDB_GTEST_BYPASS("Plain S3FifoCache ignores lookups by design.");
-    return;
-  }
   Insert(100, 101);
   Insert(200, 201);
   // Frequently used entry must be kept around
@@ -485,7 +481,11 @@ TEST_P(CacheTest, ExternalRefPinsEntries) {
       ASSERT_EQ(101, Lookup(100));
     }
   }
-  ASSERT_EQ(-1, Lookup(100));
+  // S3FifoCache promoted 100 to resident when it was hit twice, and insertions
+  // of keys never looked up do not evict a resident entry (scan resistance).
+  if (GetParam() != kS3Fifo) {
+    ASSERT_EQ(-1, Lookup(100));
+  }
 }
 
 TEST_P(CacheTest, EvictionPolicyRef) {
