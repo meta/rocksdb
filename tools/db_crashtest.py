@@ -1023,6 +1023,29 @@ def apply_liveness_remote_defaults(params, args):
         params["periodic_compaction_seconds"] = lambda: random.choice([0, 1800])
     if getattr(args, "daily_offpeak_time_utc", None) is None:
         params["daily_offpeak_time_utc"] = ""
+    # Run one DB, so that its flushes never wait behind another DB's.
+    #
+    # Background: wbm_flush_policy=2 (kFlushLargestAcrossDBs) makes db_stress
+    # run two DBs on one Env. DB::Open() sizes the Env's flush thread pool to
+    # the largest per-DB flush limit, not the sum, so with one flush slot per
+    # DB the two DBs share one flush thread and their flush jobs take turns.
+    # db_stress operations that flush and wait, such as get_live_files, wait
+    # for their own DB's flush. They also wait to switch memtables while one
+    # more immutable memtable or L0 file would slow down or stop writes, so
+    # they can first wait for earlier flushes and compactions. On a remote DB,
+    # flushes are slow, and memtables keep growing while their flush waits for
+    # the other DB's. In one observed run, one DB's 10-column-family flush took
+    # about 500 seconds, the other DB's next flush waited behind it for more
+    # than 7 minutes, and all of that other DB's threads waited in
+    # get_live_files until the liveness watchdog aborted the test.
+    if getattr(args, "wbm_flush_policy", None) is None:
+        params["wbm_flush_policy"] = lambda: random.choice(
+            [
+                policy
+                for policy in _WBM_FLUSH_POLICIES
+                if policy != _WBM_FLUSH_LARGEST_ACROSS_DBS
+            ]
+        )
 
 
 simple_default_params = {
