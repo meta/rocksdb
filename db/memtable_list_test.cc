@@ -6,19 +6,31 @@
 #include "db/memtable_list.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "db/column_family.h"
 #include "db/merge_context.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/status.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/string_util.h"
+#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {

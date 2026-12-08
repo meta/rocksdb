@@ -6,6 +6,10 @@
 #include "db/merge_helper.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <initializer_list>
+#include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,7 +18,6 @@
 #include "test_util/merge_filter_test_util.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/coding.h"
 #include "util/vector_iterator.h"
 #include "utilities/merge_operators.h"
 

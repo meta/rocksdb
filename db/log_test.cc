@@ -7,16 +7,41 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include "db/dbformat.h"
+#include "db/log_format.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "file/sequence_file_reader.h"
 #include "file/writable_file_writer.h"
+#include "port/port.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
+#include "util/compression.h"
 #include "util/crc32c.h"
+#include "util/hash_containers.h"
 #include "util/random.h"
+#include "util/xxhash.h"
 #include "utilities/memory_allocators.h"
 
 namespace ROCKSDB_NAMESPACE::log {
