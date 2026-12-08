@@ -6,10 +6,13 @@
 #include "table/block_based/multi_scan_index_iterator.h"
 
 #include <algorithm>
+#include <cassert>
+#include <utility>
 
 #include "monitoring/perf_context_imp.h"
 #include "monitoring/statistics_impl.h"
 #include "rocksdb/options.h"
+#include "rocksdb/perf_context.h"
 
 namespace ROCKSDB_NAMESPACE {
 

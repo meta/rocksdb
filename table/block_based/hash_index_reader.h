@@ -8,7 +8,21 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <cstddef>
+#include <memory>
+#include <utility>
+
+#include "file/file_prefetch_buffer.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "table/block_based/block.h"
+#include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_prefix_index.h"
+#include "table/block_based/cachable_entry.h"
 #include "table/block_based/index_reader_common.h"
+#include "table/internal_iterator.h"
+#include "trace_replay/block_cache_tracer.h"
 
 namespace ROCKSDB_NAMESPACE {
 // Index that leverages an internal hash table to quicken the lookup for a given
