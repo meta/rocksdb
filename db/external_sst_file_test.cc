@@ -383,6 +383,11 @@ class ExternalSSTFileTest
                                      IngestExternalFileOptions(), handle);
   }
 
+  void RunWithFailedCommit(const std::function<Status()>& commit,
+                           bool retryable, int* sst_files_at_commit);
+  void CheckFailedCommitKeepsQuarantinedFiles(bool move_files,
+                                              bool atomic_replace);
+
  protected:
   int last_file_id_ = 0;
   bool two_phase_ingest_ = false;
@@ -713,6 +718,232 @@ TEST_F(ExternalSSTFileTest,
   ASSERT_EQ("NOT_FOUND", Get("b"));
   ASSERT_EQ("new-c", Get("c"));
   ASSERT_EQ("new-d", Get("d"));
+}
+
+// Background for the FailedCommit* tests: when an ingestion's MANIFEST write
+// fails after its record is synced, the record can still be in the MANIFEST
+// that CURRENT names. RocksDB then quarantines the ingested file numbers. The
+// rollback of the failed ingestion must keep those files, because a reopen
+// replays the record and needs them.
+//
+// Runs commit(), which must commit one ingestion, and fails the MANIFEST
+// write of that commit with an IOError after the record is synced. Without
+// `retryable`, no automatic recovery writes a new MANIFEST before a reopen.
+// The arming waits for the commit, because the prepare step writes the
+// MANIFEST too (to reserve file numbers). Sets *sst_files_at_commit to the
+// number of SST files in the DB directory when the commit starts.
+void ExternalSSTFileTest::RunWithFailedCommit(
+    const std::function<Status()>& commit, bool retryable,
+    int* sst_files_at_commit) {
+  std::atomic<bool> fail_manifest{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [this, &fail_manifest, sst_files_at_commit](void*) {
+        *sst_files_at_commit = GetSstFileCount(dbname_);
+        fail_manifest.store(true);
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest",
+      [&fail_manifest, retryable](void* io_status) {
+        if (fail_manifest.exchange(false)) {
+          IOStatus error = IOStatus::IOError("injected MANIFEST error");
+          error.SetRetryable(retryable);
+          *static_cast<IOStatus*>(io_status) = error;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s = commit();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  ASSERT_FALSE(fail_manifest.load());
+  if (!retryable) {
+    ASSERT_EQ(Status::Code::kIOError, dbfull()->TEST_GetBGError().code());
+  }
+}
+
+// Runs one ingestion whose commit fails as RunWithFailedCommit() describes,
+// checks that the quarantined files still exist, and checks the data after a
+// reopen. With `atomic_replace`, the old file partially overlaps the replace
+// range, so the commit also adds a range-deletion file. With `move_files`, the
+// ingestion must hard-link the file (no copy fallback). The test then deletes
+// the input file and writes a different file at the same path before the
+// reopen, which must not change the kept file.
+void ExternalSSTFileTest::CheckFailedCommitKeepsQuarantinedFiles(
+    bool move_files, bool atomic_replace) {
+  Options options = CurrentOptions();
+  // The atomic replace adds a range-deletion file only with universal
+  // compaction.
+  options.compaction_style = kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  // In the atomic replace case, the file "a".."f" partially overlaps the
+  // replace range ["b", "e"), so the ingestion adds a range-deletion file.
+  ASSERT_OK(GenerateAndAddExternalFile(
+      options, {{"a", "old-a"}, {"b", "old-b"}, {"f", "old-f"}}));
+  std::string new_file;
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"c", "new-c"}}, &new_file));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {new_file};
+  arg.options.move_files = move_files;
+  arg.options.failed_move_fall_back_to_copy = !move_files;
+  if (atomic_replace) {
+    arg.options.snapshot_consistency = false;
+    arg.atomic_replace_range = {{"b", "e"}};
+  }
+  int sst_files_at_commit = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      RunWithFailedCommit([&]() { return db_->IngestExternalFiles({arg}); },
+                          /*retryable=*/false, &sst_files_at_commit));
+
+  const autovector<uint64_t>& quarantine =
+      dbfull()->TEST_GetFilesToQuarantine();
+  const std::vector<uint64_t> quarantined(quarantine.begin(), quarantine.end());
+  ASSERT_EQ(atomic_replace ? 2 : 1, quarantined.size());
+  for (uint64_t file_number : quarantined) {
+    EXPECT_OK(env_->FileExists(MakeTableFileName(dbname_, file_number)))
+        << file_number;
+  }
+  if (move_files) {
+    // A failed ingestion does not delete the input file of move_files.
+    ASSERT_OK(env_->FileExists(new_file));
+    ASSERT_OK(env_->DeleteFile(new_file));
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(new_file));
+    ASSERT_OK(writer.Put("c", "other-c"));
+    ASSERT_OK(writer.Put("d", "other-d"));
+    ASSERT_OK(writer.Finish());
+  }
+
+  Close();
+  ASSERT_OK(TryReopen(options));
+  EXPECT_EQ("old-a", Get("a"));
+  EXPECT_EQ(atomic_replace ? "NOT_FOUND" : "old-b", Get("b"));
+  EXPECT_EQ("new-c", Get("c"));
+  EXPECT_EQ("old-f", Get("f"));
+}
+
+TEST_F(ExternalSSTFileTest, FailedCommitKeepsQuarantinedCopiedFile) {
+  CheckFailedCommitKeepsQuarantinedFiles(/*move_files=*/false,
+                                         /*atomic_replace=*/false);
+}
+
+TEST_F(ExternalSSTFileTest, FailedCommitKeepsQuarantinedMovedFile) {
+  CheckFailedCommitKeepsQuarantinedFiles(/*move_files=*/true,
+                                         /*atomic_replace=*/false);
+}
+
+TEST_F(ExternalSSTFileTest, FailedCommitKeepsQuarantinedRangeDeletionFile) {
+  CheckFailedCommitKeepsQuarantinedFiles(/*move_files=*/false,
+                                         /*atomic_replace=*/true);
+}
+
+// An atomic replace prepares a range-deletion file when the replace range
+// partially overlaps an existing file. The commit uses that file only if the
+// partial overlap still exists then. Here a compaction removes the partial
+// overlap between the prepare and the commit, so the commit does not use the
+// range-deletion file. That file is not in the failed record and is not
+// quarantined, so the rollback must still delete it.
+TEST_F(ExternalSSTFileTest, FailedCommitDeletesUnusedRangeDeletionFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  // The file "a".."f" partially overlaps the replace range ["b", "e").
+  ASSERT_OK(GenerateAndAddExternalFile(
+      options, {{"a", "old-a"}, {"b", "old-b"}, {"f", "old-f"}}));
+  std::string new_file;
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"c", "new-c"}}, &new_file));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {new_file};
+  arg.options.snapshot_consistency = false;
+  arg.atomic_replace_range = {{"b", "e"}};
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+
+  // Delete "a" and "f" and compact. The only file left holds "b", which is
+  // inside the replace range, so no file partially overlaps it any more.
+  ASSERT_OK(Delete("a"));
+  ASSERT_OK(Delete("f"));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  ASSERT_EQ(1, live_files.size());
+  ASSERT_EQ("b", live_files[0].smallestkey);
+  ASSERT_EQ("b", live_files[0].largestkey);
+  // The compaction can return before its job deletes the input files, and the
+  // forced purge skips files that another job is deleting.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  dbfull()->TEST_DeleteObsoleteFiles();
+
+  int sst_files_at_commit = 0;
+  ASSERT_NO_FATAL_FAILURE(RunWithFailedCommit(
+      [&]() { return db_->CommitFileIngestionHandle(std::move(handle)); },
+      /*retryable=*/false, &sst_files_at_commit));
+
+  // At the commit, the DB directory holds the compacted file, the ingested
+  // file and the range-deletion file. After the rollback, only the compacted
+  // file and the quarantined ingested file are left.
+  EXPECT_EQ(3, sst_files_at_commit);
+  const autovector<uint64_t>& quarantine =
+      dbfull()->TEST_GetFilesToQuarantine();
+  const std::vector<uint64_t> quarantined(quarantine.begin(), quarantine.end());
+  ASSERT_EQ(1, quarantined.size());
+  EXPECT_OK(env_->FileExists(MakeTableFileName(dbname_, quarantined[0])));
+  EXPECT_EQ(2, GetSstFileCount(dbname_));
+
+  // The failed record replaces the compacted file with the ingested file.
+  Close();
+  ASSERT_OK(TryReopen(options));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+  EXPECT_EQ("new-c", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("f"));
+}
+
+// With a retryable MANIFEST error, the automatic recovery writes a new
+// MANIFEST, which ends the quarantine, and purges with a full directory scan.
+// The test makes the recovery run after the rollback decided to keep the file
+// but before the rollback released the pending-output reservation, so the
+// recovery's purge skips the file. The rollback must then delete it, because
+// no other full-scan purge runs before the test checks the directory. The
+// recovery waits before it takes the DB mutex, because the rollback needs that
+// mutex to read the quarantine.
+TEST_F(ExternalSSTFileTest, FailedCommitDeletesKeptFileAfterRecovery) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(GenerateAndAddExternalFile(options, {{"a", "old-a"}}));
+
+  std::string new_file;
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"b", "new-b"}}, &new_file));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {new_file};
+  const int sst_files_before = GetSstFileCount(dbname_);
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::RollbackPreparedFileIngestion:AfterRollBack",
+        "RecoverFromRetryableBGIOError:BeforeStart"},
+       {"RecoverFromRetryableBGIOError:RecoverSuccess",
+        "DBImpl::RollbackPreparedFileIngestion:BeforeRelease"}});
+  int sst_files_at_commit = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      RunWithFailedCommit([&]() { return db_->IngestExternalFiles({arg}); },
+                          /*retryable=*/true, &sst_files_at_commit));
+  // The recovery succeeded before the rollback returned.
+  EXPECT_OK(dbfull()->TEST_GetBGError());
+  EXPECT_TRUE(dbfull()->TEST_GetFilesToQuarantine().empty());
+  EXPECT_EQ(sst_files_before, GetSstFileCount(dbname_));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
+
+  Close();
+  ASSERT_OK(TryReopen(options));
+  EXPECT_EQ("old-a", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("b"));
 }
 
 TEST_F(ExternalSSTFileTest, ParallelFileOpenWithFileOpeningThreads) {
