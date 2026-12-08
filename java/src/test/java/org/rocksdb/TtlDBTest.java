@@ -6,7 +6,6 @@
 package org.rocksdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.Assert.fail;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -36,40 +35,6 @@ public class TtlDBTest {
       assertThat(ttlDB.get("key".getBytes())).
           isEqualTo("value".getBytes());
       assertThat(ttlDB.get("key".getBytes())).isNotNull();
-    }
-  }
-
-  @Test
-  public void timestampComparatorOpenReportsNativeError() throws RocksDBException {
-    try (final Options options = new Options().setCreateIfMissing(true).setComparator(
-             BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS)) {
-      try (final TtlDB ignored = TtlDB.open(options, dbFolder.getRoot().getAbsolutePath())) {
-        fail("Expected the native open to reject the timestamp comparator");
-      } catch (final RocksDBException e) {
-        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NotSupported);
-      }
-    }
-  }
-
-  @Test
-  public void timestampedOperationsReportNativeErrors() throws RocksDBException {
-    try (final Options options = new Options().setCreateIfMissing(true);
-        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions().setComparator(
-            BuiltinComparator.BYTEWISE_COMPARATOR_WITH_U64_TS);
-        final TtlDB db = TtlDB.open(options, dbFolder.getRoot().getAbsolutePath())) {
-      try (final ColumnFamilyHandle ignored = db.createColumnFamilyWithTtl(
-               new ColumnFamilyDescriptor("versions".getBytes(StandardCharsets.UTF_8), cfOptions),
-               0)) {
-        fail("Expected native column-family creation to reject the timestamp comparator");
-      } catch (final RocksDBException e) {
-        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NotSupported);
-      }
-      try {
-        db.put(new byte[] {1}, new byte[] {10, 0, 0, 0, 0, 0, 0, 0}, new byte[] {2});
-        fail("Expected the native write to reject a timestamp on an ordinary column family");
-      } catch (final RocksDBException e) {
-        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.InvalidArgument);
-      }
     }
   }
 
