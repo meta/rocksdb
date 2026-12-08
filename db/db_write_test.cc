@@ -13,9 +13,11 @@
 #include "db/db_test_util.h"
 #include "db/write_batch_internal.h"
 #include "db/write_thread.h"
+#include "file/file_util.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "test_util/sync_point.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/fault_injection_env.h"
@@ -1069,6 +1071,104 @@ TEST_P(DBWriteTest, IngestWriteBatchWithIndex) {
   DestroyAndReopen(options);
   // Should fail when trying to ingest to non-existent column family
   ASSERT_NOK(db_->IngestWriteBatchWithIndex(wo, wbwi2));
+}
+
+// With unordered_write, a write group allocates its sequence numbers before its
+// WAL write and moves LastSequence() only when it succeeds, so a failed WAL
+// write leaves LastSequence() behind LastAllocatedSequence(). File ingestion
+// and import take sequence numbers relative to LastSequence() while writes are
+// stopped; they must not reuse or go below the failed write's sequence numbers.
+TEST_F(DBWriteTestUnparameterized, IngestAndImportAfterFailedUnorderedWrite) {
+  std::shared_ptr<FaultInjectionTestFS> fault_fs(
+      new FaultInjectionTestFS(env_->GetFileSystem()));
+  std::unique_ptr<Env> fault_fs_env(NewCompositeEnv(fault_fs));
+  Options options = CurrentOptions();
+  options.env = fault_fs_env.get();
+  options.unordered_write = true;
+  // A failed WAL write then sets no background error, so the DB keeps running
+  // without DB::Resume().
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  // Close before fault_fs_env goes away, even when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  VersionSet* versions = dbfull()->GetVersionSet();
+
+  // Fails the WAL write of a batch that allocates two sequence numbers.
+  auto fail_wal_write = [&]() {
+    WriteBatch batch;
+    ASSERT_OK(batch.Put("failed_key1", "value"));
+    ASSERT_OK(batch.Put("failed_key2", "value"));
+    fault_fs->SetFilesystemActive(
+        false, IOStatus::IOError("Injected WAL write error"));
+    const Status s = db_->Write(WriteOptions(), &batch);
+    fault_fs->SetFilesystemActive(true);
+    ASSERT_EQ(s.code(), Status::Code::kIOError);
+    ASSERT_GE(versions->LastAllocatedSequence(), versions->LastSequence() + 2);
+  };
+  ASSERT_OK(Put("key0", "value0"));
+
+  // Ingestion with a live snapshot assigns a global sequence number.
+  const std::string sst_file =
+      test::PerThreadDBPath("db_write_test_ingest.sst");
+  {
+    SstFileWriter sst_file_writer(EnvOptions(), options);
+    ASSERT_OK(sst_file_writer.Open(sst_file));
+    ASSERT_OK(sst_file_writer.Put("key1", "value1"));
+    ASSERT_OK(sst_file_writer.Finish());
+  }
+  ASSERT_NO_FATAL_FAILURE(fail_wal_write());
+  SequenceNumber allocated_before = versions->LastAllocatedSequence();
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->IngestExternalFile({sst_file}, IngestExternalFileOptions()));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(env_->DeleteFile(sst_file));
+  ASSERT_GT(versions->LastAllocatedSequence(), allocated_before);
+  ASSERT_EQ(versions->LastSequence(), versions->LastAllocatedSequence());
+  ASSERT_EQ("value1", Get("key1"));
+
+  // Import a column family whose largest sequence number lies strictly between
+  // LastSequence() and LastAllocatedSequence().
+  ASSERT_NO_FATAL_FAILURE(fail_wal_write());
+  allocated_before = versions->LastAllocatedSequence();
+  const SequenceNumber import_seqno = versions->LastSequence() + 1;
+  const std::string source_dbname =
+      test::PerThreadDBPath("db_write_test_export_source");
+  const std::string export_dir = test::PerThreadDBPath("db_write_test_export");
+  Options source_options = CurrentOptions();
+  ASSERT_OK(DestroyDB(source_dbname, source_options));
+  if (env_->FileExists(export_dir).ok()) {
+    ASSERT_OK(DestroyDir(env_, export_dir));
+  }
+  ExportImportFilesMetaData* metadata = nullptr;
+  {
+    std::unique_ptr<DB> source_db;
+    ASSERT_OK(DB::Open(source_options, source_dbname, &source_db));
+    for (SequenceNumber i = 1; i <= import_seqno; ++i) {
+      ASSERT_OK(source_db->Put(WriteOptions(), "import" + std::to_string(i),
+                               "value"));
+    }
+    Checkpoint* checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(source_db.get(), &checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+    ASSERT_OK(checkpoint->ExportColumnFamily(source_db->DefaultColumnFamily(),
+                                             export_dir, &metadata));
+  }
+  ASSERT_NE(metadata, nullptr);
+  std::unique_ptr<ExportImportFilesMetaData> metadata_guard(metadata);
+  ASSERT_EQ(metadata->files.size(), 1U);
+  ASSERT_EQ(metadata->files[0].largest_seqno, import_seqno);
+  ColumnFamilyHandle* import_cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamilyWithImport(
+      options, "imported", ImportColumnFamilyOptions(), *metadata, &import_cf));
+  ASSERT_EQ(versions->LastAllocatedSequence(), allocated_before);
+  ASSERT_EQ(versions->LastSequence(), allocated_before);
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), import_cf, "import1", &value));
+  ASSERT_EQ(value, "value");
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(import_cf));
+
+  ASSERT_OK(DestroyDB(source_dbname, source_options));
+  ASSERT_OK(DestroyDir(env_, export_dir));
 }
 
 INSTANTIATE_TEST_CASE_P(DBWriteTestInstance, DBWriteTest,

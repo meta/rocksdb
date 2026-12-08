@@ -2819,11 +2819,11 @@ void DBImpl::NotifyOnManualFlushScheduled(
   }
 }
 
-void DBImpl::MaybeSyncLastSequenceWithAllocatedForRecovery(
+void DBImpl::MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(
     FlushReason flush_reason) {
   mutex_.AssertHeld();
   if (two_write_queues_ && IsRecoveryFlush(flush_reason)) {
-    versions_->SyncLastSequenceWithAllocated();
+    versions_->SyncLastAndPublishedSequenceWithAllocated();
   }
 }
 
@@ -2951,7 +2951,7 @@ Status DBImpl::FlushMemTableImpl(ColumnFamilyData* cfd,
     // sync. Refresh sequence state at the actual memtable-switch fence, after
     // both write queues are drained and before `SwitchMemtable()` consumes
     // `LastSequence()`.
-    MaybeSyncLastSequenceWithAllocatedForRecovery(flush_reason);
+    MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(flush_reason);
 
     if (!cfd->mem()->IsEmpty() || !cached_recoverable_state_empty_.load() ||
         IsRecoveryFlush(flush_reason)) {
@@ -3185,7 +3185,7 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     // sync. Refresh sequence state at the atomic memtable-switch fence, after
     // both write queues are drained and before `SwitchMemtable()` consumes
     // `LastSequence()`.
-    MaybeSyncLastSequenceWithAllocatedForRecovery(flush_reason);
+    MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(flush_reason);
 
     SelectColumnFamiliesForAtomicFlush(&cfds, candidate_cfds, flush_reason);
 

@@ -2995,13 +2995,23 @@ class DBImpl : public DB
 
   // REQUIRES: mutex locked and write queues drained up to the recovery flush
   // fence that is about to switch memtables.
-  void MaybeSyncLastSequenceWithAllocatedForRecovery(FlushReason flush_reason);
+  void MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(
+      FlushReason flush_reason);
 
   // Like the memtable-switch fence, but does not wait for a write queue whose
   // leader is in a write stall: that leader has not allocated sequence numbers
   // yet, and it can be waiting for this recovery.
   // REQUIRES: mutex locked, two_write_queues
-  void SyncLastSequenceWithAllocatedAtRecoveryStart();
+  void SyncLastAndPublishedSequenceWithAllocatedAtRecoveryStart();
+
+  // For file ingestion and import, which take sequence numbers relative to
+  // LastSequence(). Where writes allocate sequence numbers before their WAL
+  // write (two write queues, unordered_write), LastSequence() can be behind
+  // LastAllocatedSequence(): after a write that failed after allocating, and
+  // with WritePrepared or WriteUnprepared after a commit, which the second
+  // write queue writes.
+  // REQUIRES: mutex locked, all write queues entered
+  void MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles();
 
   Status RetryFlushesForErrorRecovery(FlushReason flush_reason, bool wait);
 

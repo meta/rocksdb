@@ -2103,9 +2103,17 @@ Status DBImpl::WriteImplWALOnly(
     }
   }
   if (publish_last_seq == kDoPublishLastSeq) {
-    versions_->SetLastSequence(last_sequence + seq_inc);
     // Currently we only use kDoPublishLastSeq in unordered_write
     assert(immutable_db_options_.unordered_write);
+    // With a separately published sequence (WritePrepared), a failed write
+    // must not advance LastSequence(): its pre-release callbacks did not run,
+    // so its sequence numbers are neither prepared nor published. The next
+    // DB::Resume(), file ingestion or import advances both over them (see
+    // VersionSet::SyncLastAndPublishedSequenceWithAllocated()); before that, a
+    // later write group can move LastSequence() past them.
+    if (status.ok() || last_seq_same_as_publish_seq_) {
+      versions_->SetLastSequence(last_sequence + seq_inc);
+    }
   }
   if (immutable_db_options_.unordered_write && status.ok()) {
     pending_memtable_writes_ += memtable_write_cnt;
