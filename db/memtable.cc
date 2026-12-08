@@ -11,13 +11,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
+#include <stdexcept>
 
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_partition_manager.h"
-#include "db/blob/blob_index.h"
 #include "db/dbformat.h"
 #include "db/kv_checksum.h"
 #include "db/merge_context.h"
@@ -30,23 +32,25 @@
 #include "memory/arena.h"
 #include "memory/memory_usage.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
 #include "monitoring/statistics_impl.h"
 #include "options/options_helper.h"
 #include "port/lang.h"
 #include "port/port.h"
+#include "rocksdb/advanced_iterator.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/env.h"
-#include "rocksdb/iterator.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/types.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/internal_iterator.h"
 #include "table/iterator_wrapper.h"
-#include "table/merging_iterator.h"
+#include "test_util/sync_point.h"
 #include "util/atomic.h"
 #include "util/autovector.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -5,24 +5,47 @@
 //
 #pragma once
 
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <list>
+#include <memory>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+#include "db/dbformat.h"
 #include "db/logs_with_prep_tracker.h"
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "db/merge_context.h"
 #include "db/range_del_aggregator.h"
+#include "db/read_callback.h"
+#include "db/seqno_to_time_mapping.h"
+#include "db/version_edit.h"
 #include "file/filename.h"
 #include "logging/log_buffer.h"
+#include "memory/arena.h"
 #include "monitoring/instrumented_mutex.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
+#include "table/get_context.h"
+#include "table/internal_iterator.h"
 #include "util/autovector.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
