@@ -9,7 +9,18 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
+#include "db/compaction/compaction.h"
 #include "db/compaction/compaction_picker.h"
+#include "db/dbformat.h"
+#include "db/version_set.h"
+#include "logging/log_buffer.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 class FIFOCompactionPicker : public CompactionPicker {

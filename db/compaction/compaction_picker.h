@@ -9,19 +9,32 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "db/compaction/compaction.h"
+#include "db/dbformat.h"
 #include "db/snapshot_checker.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
+#include "logging/log_buffer.h"
 #include "options/cf_options.h"
+#include "options/db_options.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/env.h"
+#include "rocksdb/metadata.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
