@@ -42,13 +42,18 @@
 
 #pragma once
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "memory/allocator.h"
 #include "port/likely.h"
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "test_util/sync_point.h"

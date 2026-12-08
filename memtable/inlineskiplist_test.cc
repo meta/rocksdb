@@ -9,9 +9,11 @@
 
 #include "memtable/inlineskiplist.h"
 
+#include <algorithm>
 #include <set>
 #include <unordered_set>
 
+#include "memory/arena.h"
 #include "memory/concurrent_arena.h"
 #include "rocksdb/env.h"
 #include "test_util/testharness.h"
