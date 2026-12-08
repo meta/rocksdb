@@ -6,10 +6,13 @@
 #include "env/fs_on_demand.h"
 
 #include <algorithm>
-#include <set>
+#include <cstddef>
+#include <iterator>
+#include <unordered_set>
+#include <vector>
 
 #include "file/filename.h"
-#include "port/port.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {

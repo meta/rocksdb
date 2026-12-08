@@ -5,6 +5,7 @@
 //
 #include "rocksdb/file_system.h"
 
+#include <mutex>
 #include <utility>
 
 #include "env/composite_env_wrapper.h"
@@ -15,6 +16,8 @@
 #include "logging/env_logger.h"
 #include "options/db_options.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env_encryption.h"
+#include "rocksdb/system_clock.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"

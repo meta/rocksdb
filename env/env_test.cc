@@ -13,18 +13,30 @@
 
 #if defined(ROCKSDB_IOURING_PRESENT)
 #include <liburing.h>
-#include <sys/uio.h>
 #endif
 
 #include <sys/types.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #ifdef OS_LINUX
 #include <fcntl.h>
@@ -58,10 +70,20 @@
 #endif
 
 #include "db/db_impl/db_impl.h"
+#include "env/composite_env_wrapper.h"
 #include "env/emulated_clock.h"
 #include "env/env_chroot.h"
 #include "env/env_encryption_ctr.h"
 #include "env/fs_readonly.h"
+#include "file/writable_file_writer.h"
+#include "port/lang.h"
+#include "port/sys_time.h"
+#include "rocksdb/db.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #ifdef OS_LINUX
 #include "env/io_posix.h"
 #endif
@@ -71,7 +93,6 @@
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
 #include "options/options_helper.h"
-#include "port/malloc.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/convenience.h"

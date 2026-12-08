@@ -5,6 +5,10 @@
 
 #include "env/fs_remap.h"
 
+#include <vector>
+
+#include "rocksdb/status.h"
+
 namespace ROCKSDB_NAMESPACE {
 
 RemapFileSystem::RemapFileSystem(const std::shared_ptr<FileSystem>& base)

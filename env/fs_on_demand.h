@@ -4,9 +4,16 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 // A FileSystem that links files to a local (destination) directory from a

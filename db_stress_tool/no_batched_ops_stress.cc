@@ -7,11 +7,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
+#include <string>
+
 #include "db/dbformat.h"
 #include "db_stress_tool/db_stress_listener.h"
 #include "db_stress_tool/db_stress_shared_state.h"
-#include "db_stress_tool/expected_state.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 #ifdef GFLAGS
 #include <algorithm>
 #include <cinttypes>
@@ -25,6 +28,7 @@
 
 #include "db/wide/wide_columns_helper.h"
 #include "db_stress_tool/db_stress_common.h"
+#include "db_stress_tool/db_stress_stat.h"
 #include "monitoring/thread_status_util.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "utilities/fault_injection_fs.h"
