@@ -4807,6 +4807,47 @@ TEST_F(DBSecondaryTestWithTimestamp, IteratorsReadTimestampSizeMismatch) {
   Close();
 }
 
+TEST_F(DBSecondaryTestWithTimestamp, IncreaseFullHistoryTsLowNotSupported) {
+  Options options = CurrentOptions();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string write_ts;
+  PutFixed64(&write_ts, 1);
+  std::string ts_low;
+  PutFixed64(&ts_low, 2);
+  std::string new_ts_low;
+  PutFixed64(&new_ts_low, 3);
+  ASSERT_OK(db_->Put(WriteOptions(), "foo", write_ts, "value"));
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+  Close();
+  options.max_open_files = -1;
+  ASSERT_OK(ReopenAsSecondary(options));
+
+  std::string actual_ts_low;
+  ASSERT_OK(
+      db_->GetFullHistoryTsLow(db_->DefaultColumnFamily(), &actual_ts_low));
+  EXPECT_EQ(ts_low, actual_ts_low);
+  for (const std::string& attempted_ts_low :
+       {new_ts_low, write_ts, std::string("bad")}) {
+    SCOPED_TRACE(Slice(attempted_ts_low).ToString(true));
+    EXPECT_EQ(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(),
+                                            attempted_ts_low)
+                  .ToString(),
+              "Not implemented: Not supported operation in secondary mode.");
+    ASSERT_OK(
+        db_->GetFullHistoryTsLow(db_->DefaultColumnFamily(), &actual_ts_low));
+    EXPECT_EQ(ts_low, actual_ts_low);
+  }
+
+  Reopen(options);
+  ASSERT_OK(
+      db_->GetFullHistoryTsLow(db_->DefaultColumnFamily(), &actual_ts_low));
+  EXPECT_EQ(ts_low, actual_ts_low);
+  Close();
+}
+
 TEST_F(DBSecondaryTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {
   Options options = CurrentOptions();
   options.env = env_;

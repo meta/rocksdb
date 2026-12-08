@@ -370,8 +370,10 @@ TEST_F(DBReadOnlyTestWithTimestamp, IncreaseFullHistoryTsLowNotSupported) {
     EXPECT_EQ(ts_low, actual_ts_low);
     EXPECT_EQ(
         db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), new_ts_low)
-            .code(),
-        Status::Code::kNotSupported);
+            .ToString(),
+        compacted
+            ? "Not implemented: Not supported in compacted db mode."
+            : "Not implemented: Not supported operation in read only mode.");
     ASSERT_OK(
         db_->GetFullHistoryTsLow(db_->DefaultColumnFamily(), &actual_ts_low));
     EXPECT_EQ(ts_low, actual_ts_low);
@@ -381,6 +383,7 @@ TEST_F(DBReadOnlyTestWithTimestamp, IncreaseFullHistoryTsLowNotSupported) {
         db_->GetFullHistoryTsLow(db_->DefaultColumnFamily(), &actual_ts_low));
     EXPECT_EQ(ts_low, actual_ts_low);
   }
+  Close();
 }
 
 TEST_F(DBReadOnlyTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {

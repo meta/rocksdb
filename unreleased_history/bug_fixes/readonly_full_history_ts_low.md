@@ -1,1 +1,1 @@
-Fixed `IncreaseFullHistoryTsLow()` modifying databases opened with `DB::OpenForReadOnly()`, including compacted read-only instances.
+Fixed `IncreaseFullHistoryTsLow()` modifying read-only databases and inconsistently rejecting updates on secondary and follower instances.
