@@ -1830,6 +1830,11 @@ DEFINE_bool(use_adaptive_mutex_lru,
             ROCKSDB_NAMESPACE::LRUCacheOptions().use_adaptive_mutex,
             "LRUCacheOptions.use_adaptive_mutex");
 
+DEFINE_bool(s3fifo_charge_ghost_metadata,
+            ROCKSDB_NAMESPACE::S3FifoCacheOptions().charge_ghost_metadata,
+            "S3FifoCacheOptions.charge_ghost_metadata, for "
+            "--cache_type=s3fifo_cache");
+
 DEFINE_uint64(manifest_preallocation_size,
               ROCKSDB_NAMESPACE::Options().manifest_preallocation_size,
               "Options.manifest_preallocation_size");

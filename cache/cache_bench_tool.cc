@@ -4,6 +4,7 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #ifdef GFLAGS
+#include <array>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <string>
 
 #include "cache/cache_key.h"
+#include "cache/s3fifo_cache.h"
 #include "cache/sharded_cache.h"
 #include "db/db_impl/db_impl.h"
 #include "monitoring/histogram.h"
@@ -113,6 +115,15 @@ DEFINE_bool(early_exit, false,
 DEFINE_bool(histograms, true,
             "Whether to track and print histogram statistics.");
 
+DEFINE_bool(histograms_by_op, false,
+            "With --histograms, also print the latency of each kind of "
+            "operation: lookup hit, lookup miss, lookup miss then insert, "
+            "insert, erase. Each covers what the combined histogram times for "
+            "that operation: an insert (also after a miss) includes creating "
+            "its value of --value_bytes, and a hit excludes its Release, which "
+            "runs after the timer stops. Without --lean, a hit also includes "
+            "hashing its whole value (--value_bytes).");
+
 DEFINE_bool(report_problems, true, "Whether to ReportProblems() at the end.");
 
 DEFINE_uint32(seed, 0, "Hashing/random seed to use. 0 = choose at random");
@@ -121,6 +132,10 @@ DEFINE_string(secondary_cache_uri, "",
               "Full URI for creating a custom secondary cache object");
 
 DEFINE_string(cache_type, "hyper_clock_cache", "Type of block cache.");
+
+DEFINE_bool(s3fifo_charge_ghost_metadata,
+            ROCKSDB_NAMESPACE::S3FifoCacheOptions().charge_ghost_metadata,
+            "For s3fifo_cache: S3FifoCacheOptions::charge_ghost_metadata");
 
 DEFINE_bool(use_jemalloc_no_dump_allocator, false,
             "Whether to use JemallocNoDumpAllocator");
@@ -248,12 +263,26 @@ class SharedState {
   size_t pinned_count_ = 0;
 };
 
+// Kinds of operation timed separately with --histograms_by_op.
+enum OpKind : size_t {
+  kOpLookupHit,
+  kOpLookupMiss,
+  kOpLookupMissInsert,
+  kOpInsert,
+  kOpErase,
+  kNumOpKinds,
+};
+
+const char* const kOpKindNames[kNumOpKinds] = {
+    "Lookup hit", "Lookup miss", "Lookup miss then insert", "Insert", "Erase"};
+
 // Per-thread state for concurrent executions of the same benchmark.
 struct ThreadState {
   uint32_t tid;
   Random64 rnd;
   SharedState* shared;
   HistogramImpl latency_ns_hist;
+  std::array<HistogramImpl, kNumOpKinds> op_latency_ns_hist;
   uint64_t duration_us = 0;
 
   ThreadState(uint32_t index, SharedState* _shared)
@@ -441,6 +470,29 @@ class CacheBench {
       opts.memory_allocator = allocator;
       ConfigureSecondaryCache(opts);
       return NewLRUCache(opts);
+    } else if (FLAGS_cache_type == "s3fifo_cache") {
+      S3FifoCacheOptions opts;
+      opts.capacity = FLAGS_cache_size;
+      opts.num_shard_bits = FLAGS_num_shard_bits;
+      opts.memory_allocator = allocator;
+      opts.hash_seed = BitwiseAnd(FLAGS_seed, INT32_MAX);
+      opts.charge_ghost_metadata = FLAGS_s3fifo_charge_ghost_metadata;
+      ConfigureSecondaryCache(opts);
+      const Status s = ValidateS3FifoCacheOptions(opts);
+      if (!s.ok()) {
+        fprintf(stderr, "S3FifoCache: %s\n", s.ToString().c_str());
+        exit(1);  // NOLINT(concurrency-mt-unsafe)
+      }
+      std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+      if (cache == nullptr) {
+        // The options are valid, so a shard could not reserve address space
+        // for its slot table.
+        fprintf(stderr,
+                "S3FifoCache: could not reserve address space for slot "
+                "tables.\n");
+        exit(1);  // NOLINT(concurrency-mt-unsafe)
+      }
+      return cache;
     } else {
       fprintf(stderr, "Cache type not supported.\n");
       exit(1);  // NOLINT(concurrency-mt-unsafe)
@@ -566,6 +618,17 @@ class CacheBench {
         combined.Merge(threads[i]->latency_ns_hist);
       }
       printf("%s", combined.ToString().c_str());
+
+      if (FLAGS_histograms_by_op) {
+        for (size_t op = 0; op < kNumOpKinds; op++) {
+          HistogramImpl by_op;
+          for (uint32_t i = 0; i < FLAGS_threads; i++) {
+            by_op.Merge(threads[i]->op_latency_ns_hist[op]);
+          }
+          printf("\n%s latency (ns):\n%s", kOpKindNames[op],
+                 by_op.ToString().c_str());
+        }
+      }
 
       if (FLAGS_gather_stats) {
         printf("\nGather stats latency (us):\n");
@@ -739,6 +802,7 @@ class CacheBench {
       if (FLAGS_histograms) {
         timer.Start();
       }
+      OpKind op_kind = kNumOpKinds;
 
       if (random_op < lookup_insert_threshold_) {
         // do lookup
@@ -746,6 +810,7 @@ class CacheBench {
                                      Cache::Priority::LOW);
         if (handle) {
           ++lookup_hits;
+          op_kind = kOpLookupHit;
           if (!FLAGS_lean) {
             // do something with the data
             result += NPHash64(static_cast<char*>(cache_->Value(handle)),
@@ -754,6 +819,7 @@ class CacheBench {
           pinned.push_back(handle);
         } else {
           ++lookup_misses;
+          op_kind = kOpLookupMissInsert;
           // do insert
           Status s = cache_->Insert(
               key, createValue(thread->rnd, cache_->memory_allocator()),
@@ -762,12 +828,14 @@ class CacheBench {
         }
       } else if (random_op < insert_threshold_) {
         // do insert
+        op_kind = kOpInsert;
         Status s = cache_->Insert(
             key, createValue(thread->rnd, cache_->memory_allocator()), &helper3,
             FLAGS_value_bytes, &pinned.emplace_back());
         assert(s.ok());
       } else if (random_op < blind_insert_threshold_) {
         // insert without keeping a handle
+        op_kind = kOpInsert;
         Status s = cache_->Insert(
             key, createValue(thread->rnd, cache_->memory_allocator()), &helper3,
             FLAGS_value_bytes);
@@ -778,6 +846,7 @@ class CacheBench {
                                      Cache::Priority::LOW);
         if (handle) {
           ++lookup_hits;
+          op_kind = kOpLookupHit;
           if (!FLAGS_lean) {
             // do something with the data
             result += NPHash64(static_cast<char*>(cache_->Value(handle)),
@@ -786,16 +855,22 @@ class CacheBench {
           pinned.push_back(handle);
         } else {
           ++lookup_misses;
+          op_kind = kOpLookupMiss;
         }
       } else if (random_op < erase_threshold_) {
         // do erase
+        op_kind = kOpErase;
         cache_->Erase(key);
       } else {
         // Should be extremely unlikely (noop)
         assert(random_op >= kHundredthUint64 * 100U);
       }
       if (FLAGS_histograms) {
-        thread->latency_ns_hist.Add(timer.ElapsedNanos());
+        const uint64_t elapsed_ns = timer.ElapsedNanos();
+        thread->latency_ns_hist.Add(elapsed_ns);
+        if (FLAGS_histograms_by_op && op_kind != kNumOpKinds) {
+          thread->op_latency_ns_hist[op_kind].Add(elapsed_ns);
+        }
       }
       if (FLAGS_usleep > 0) {
         unsigned us =
