@@ -9,7 +9,12 @@
 
 #include "util/thread_local.h"
 
+#include <atomic>
+#include <cassert>
 #include <cstdlib>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "port/likely.h"
 #include "util/mutexlock.h"

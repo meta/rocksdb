@@ -13,15 +13,21 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <new>
-#include <semaphore>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/data_structure.h"
+#include "rocksdb/options.h"
 #include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
-#include "test_util/testharness.h"
+#include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "util/bit_fields.h"
 #include "util/cast_util.h"

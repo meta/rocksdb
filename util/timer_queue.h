@@ -25,13 +25,17 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <mutex>
 #include <queue>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "test_util/sync_point.h"
 
 // Allows execution of handlers at a specified time in the future

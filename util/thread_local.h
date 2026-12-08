@@ -10,12 +10,14 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {

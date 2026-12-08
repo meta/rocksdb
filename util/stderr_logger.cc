@@ -6,7 +6,11 @@
 
 #include "util/stderr_logger.h"
 
-#include "port/malloc.h"
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <memory>
+
 #include "port/sys_time.h"
 
 namespace ROCKSDB_NAMESPACE {
