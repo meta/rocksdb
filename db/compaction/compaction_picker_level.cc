@@ -9,13 +9,28 @@
 
 #include "db/compaction/compaction_picker_level.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "db/compaction/compaction.h"
 #include "db/version_edit.h"
+#include "db/version_set.h"
 #include "logging/log_buffer.h"
+#include "options/db_options.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/options.h"
 #include "test_util/sync_point.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 

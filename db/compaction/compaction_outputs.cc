@@ -10,10 +10,21 @@
 
 #include "db/compaction/compaction_outputs.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstring>
 
 #include "db/builder.h"
+#include "db/range_tombstone_fragmenter.h"
+#include "db/version_set.h"
 #include "logging/logging.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/options.h"
+#include "rocksdb/table_reader_caller.h"
+#include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
 

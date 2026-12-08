@@ -9,8 +9,14 @@
 
 #pragma once
 
+#include <string>
+
 #include "db/compaction/compaction_picker.h"
+#include "db/dbformat.h"
 #include "db/snapshot_checker.h"
+#include "options/cf_options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 class UniversalCompactionPicker : public CompactionPicker {

@@ -9,7 +9,13 @@
 
 #pragma once
 
+#include <string>
+
 #include "db/compaction/compaction_picker.h"
+#include "db/dbformat.h"
+#include "options/cf_options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 // Picking compactions for leveled compaction. See wiki page
