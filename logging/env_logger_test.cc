@@ -6,6 +6,10 @@
 
 #include "logging/env_logger.h"
 
+#include <functional>
+#include <vector>
+
+#include "port/port.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 

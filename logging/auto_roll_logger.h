@@ -7,13 +7,22 @@
 // where enough posix functionality is available.
 
 #pragma once
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
 #include <list>
+#include <memory>
 #include <queue>
 #include <string>
 
 #include "file/filename.h"
 #include "port/port.h"
 #include "port/util_logger.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
 

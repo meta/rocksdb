@@ -6,11 +6,15 @@
 #include "logging/auto_roll_logger.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <vector>
 
 #include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/system_clock.h"
 #include "util/mutexlock.h"
 
