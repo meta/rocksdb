@@ -487,12 +487,13 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // enter a probation queue; an entry hit at least twice before it reaches the
 // probation head moves to a resident queue. In each shard, probation evicts
 // first while it holds more than a small share of the shard (details in
-// cache/s3fifo_cache.h) or while resident is empty. Lookup, Ref and most
-// Releases take no lock. Cache::Priority is ignored; pinned entries are never
-// evicted. An insert can also find nothing to evict while nothing is pinned,
-// when every resident entry of its shard is hit often enough during the insert
-// to outlast the clock (in practice only small shards whose entries are all
-// hot): it is then dropped (no handle), admitted over capacity (with a
+// cache/s3fifo_cache.h) or while resident is empty. Keys recently evicted from
+// probation are remembered; re-inserted, they go to resident. Lookup, Ref and
+// most Releases take no lock. Cache::Priority is ignored; pinned entries are
+// never evicted. An insert can also find nothing to evict while nothing is
+// pinned, when every resident entry of its shard is hit often enough during
+// the insert to outlast the clock (in practice only small shards whose entries
+// are all hot): it is then dropped (no handle), admitted over capacity (with a
 // handle), or under strict_capacity_limit refused with MemoryLimit (with a
 // handle). Unlike LRUCache, a Release never evicts for being over capacity, an
 // entry holds at most 16383 references (then Lookup misses and Ref returns
@@ -502,9 +503,10 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // later distinct CacheItemHelpers of a cache, or any entry while every slot of
 // its shard's table is taken) is not cached: with a handle it is handed out as
 // a standalone entry that Lookup cannot find (under strict_capacity_limit only
-// if it fits, else MemoryLimit), else dropped.
-// Memory: about 71 bytes of metadata per entry (charged against capacity under
-// kFullChargeCacheMetadata) plus up to about 2.7 MiB of address space reserved
+// if it fits, else MemoryLimit), else dropped. Memory: about 95 to 119 bytes of
+// metadata per entry, remembered keys included (charged against capacity under
+// kFullChargeCacheMetadata, the remembered keys only with charge_ghost_metadata
+// on), plus up to about 2.7 MiB of address space reserved
 // per shard (committed up front on Windows). Not charged: per-thread state, and
 // about 16 KiB resident per shard from construction, so an explicit
 // num_shard_bits near the maximum costs gigabytes (about 8 GiB at 19 bits).
@@ -525,6 +527,23 @@ struct S3FifoCacheOptions : public ShardedCacheOptions {
   // effect. The default value is true if RocksDB is compiled with
   // -DROCKSDB_DEFAULT_TO_ADAPTIVE_MUTEX, false otherwise.
   bool use_adaptive_mutex = kDefaultToAdaptiveMutex;
+
+  // Whether the remembered keys (the ghost queue) count against capacity
+  // under kFullChargeCacheMetadata (kDontChargeCacheMetadata charges no
+  // metadata). The ghost lets a key evicted from probation return straight to
+  // resident; it costs 24 to 48 bytes per entry the table holds at its load
+  // factor, at most 1.5 MiB per shard (briefly 2.25 MiB while it resizes).
+  //   true (default): capacity bounds memory. The ghost is charged with the
+  //     slot table it is sized from and takes its room from cached data
+  //     (0.0001 to 0.0027 lower hit ratio in cache_bench).
+  //   false: the ghost is not charged, so memory exceeds capacity by about
+  //     24-48 / (average entry charge + 71): about 1% with 4 KiB blocks and
+  //     0.3-0.6% with 8 KiB ones, up to 10% when entries average about 410
+  //     bytes, and more for smaller ones (15% at 256 bytes). Table growth then
+  //     costs the slot table's charge alone, which also moves the points
+  //     where an insert is refused as never fitting or where a growth step
+  //     waits for room.
+  bool charge_ghost_metadata = true;
 
   // No positional constructor: set the fields (capacity, num_shard_bits, ...)
   // by name.
