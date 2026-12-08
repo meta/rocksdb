@@ -5,12 +5,20 @@
 
 #include "table/cuckoo/cuckoo_table_factory.h"
 
+#include <cstddef>
+#include <cstdio>
+#include <unordered_map>
+#include <utility>
+
 #include "db/dbformat.h"
 #include "options/configurable_helper.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/options_type.h"
 #include "table/cuckoo/cuckoo_table_builder.h"
 #include "table/cuckoo/cuckoo_table_reader.h"
 #include "table/format.h"
+#include "table/table_builder.h"
+#include "table/table_reader.h"
 
 namespace ROCKSDB_NAMESPACE {
 

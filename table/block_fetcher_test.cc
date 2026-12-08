@@ -5,12 +5,24 @@
 
 #include "table/block_fetcher.h"
 
+#include <gtest/gtest.h>
+
+#include <array>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "db/dbformat.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "file/file_util.h"
+#include "file/writable_file_writer.h"
 #include "options/options_helper.h"
-#include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/perf_level.h"
@@ -20,7 +32,13 @@
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_cache.h"
 #include "table/format.h"
+#include "table/internal_iterator.h"
+#include "table/meta_blocks.h"
+#include "table/table_builder.h"
+#include "table/table_reader.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "util/compression.h"
 #include "util/defer.h"
 #include "utilities/memory_allocators.h"
 

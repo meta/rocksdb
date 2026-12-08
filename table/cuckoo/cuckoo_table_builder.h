@@ -11,7 +11,12 @@
 #include <vector>
 
 #include "db/version_edit.h"
+#include "file/writable_file_writer.h"
 #include "port/port.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"

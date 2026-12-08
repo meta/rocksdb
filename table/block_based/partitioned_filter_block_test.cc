@@ -5,19 +5,33 @@
 
 #include "table/block_based/partitioned_filter_block.h"
 
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cassert>
 #include <map>
 #include <set>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
 
-#include "block_cache.h"
 #include "index_builder.h"
+#include "options/cf_options.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/env.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/table.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_cache.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "table/format.h"
+#include "table/multiget_context.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/coding.h"
-#include "util/hash.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 

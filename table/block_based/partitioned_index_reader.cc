@@ -8,10 +8,24 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/partitioned_index_reader.h"
 
-#include "block_cache.h"
+#include <cassert>
+#include <functional>
+
+#include "db/dbformat.h"
 #include "file/random_access_file_reader.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_reader_caller.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/block_type.h"
 #include "table/block_based/partitioned_index_iterator.h"
+#include "table/format.h"
+#include "table/internal_iterator.h"
+#include "table/two_level_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {

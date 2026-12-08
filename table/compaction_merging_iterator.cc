@@ -5,7 +5,23 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #include "table/compaction_merging_iterator.h"
 
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <string>
+#include <utility>
+
 #include "db/internal_stats.h"
+#include "db/pinned_iterators_manager.h"
+#include "port/likely.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "table/internal_iterator.h"
+#include "table/iterator_wrapper.h"
+#include "test_util/sync_point.h"
+#include "util/heap.h"
 
 namespace ROCKSDB_NAMESPACE {
 class CompactionMergingIterator : public InternalIterator {
