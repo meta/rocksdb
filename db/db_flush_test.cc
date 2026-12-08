@@ -7,28 +7,83 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
 #include <future>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
 
+#include "db/blob/blob_file_meta.h"
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "db/dbformat.h"
+#include "db/flush_job.h"
+#include "db/internal_stats.h"
+#include "db/memtable.h"
+#include "db/memtable_list.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
 #include "env/mock_env.h"
 #include "file/filename.h"
+#include "gtest/gtest.h"
+#include "monitoring/instrumented_mutex.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/memtablerep.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
+#include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/write_batch.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/format.h"
+#include "table/table_builder.h"
 #include "test_util/sync_point.h"
+#include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/defer.h"
 #include "util/mutexlock.h"
+#include "util/random.h"
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 

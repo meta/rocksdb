@@ -5,28 +5,48 @@
 //
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_file_meta.h"
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
-#include "db/job_context.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
-#include "file/file_util.h"
+#include "db/wal_edit.h"
+#include "db/wal_manager.h"
+#include "env/file_system_tracer.h"
 #include "file/filename.h"
 #include "logging/logging.h"
+#include "monitoring/instrumented_mutex.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
+#include "options/options_helper.h"
 #include "options/options_parser.h"
 #include "port/port.h"
-#include "rocksdb/db.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
 #include "rocksdb/wal_iterator.h"
 #include "test_util/sync_point.h"
-#include "util/file_checksum_helper.h"
-#include "util/mutexlock.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 
