@@ -236,6 +236,10 @@ the commit message into a pull request description.
 Avoid a paragraph indented to continue a list item after a nested list.
 This does not render as expected on Phabricator, so avoid it.
 
+Refer to a related change by both its Phabricator diff number and its GitHub
+pull request number, as in `D123456789/#12345`, so readers in either tool can
+find it. When only one of the two is known, use that one.
+
 Both tools render a collapsible section, which suits long supporting material
 such as in-depth explanations, thorough benchmark reports, detailed
 alternatives considered, and file-by-file implementation notes. Start it with
@@ -247,17 +251,17 @@ anything.
 
 ## Reference summaries
 
-- [PR #15583](https://github.com/meta/rocksdb/pull/15583), a large change:
-  background on why SST files need three different times leads to the
+- D129668538/[#15583](https://github.com/meta/rocksdb/pull/15583), a large
+  change: background on why SST files need three different times leads to the
   problem; previous behavior is listed case by case; headings separate new
   behavior, implementation, and compatibility; limitations are recorded.
   The summary is long because the PR is a collection of interlinked changes
   that affect quite a few features and behaviors in subtle ways.
-- [PR #10408](https://github.com/meta/rocksdb/pull/10408), a refactor:
+- D38172617/[#10408](https://github.com/meta/rocksdb/pull/10408), a refactor:
   problem, solution, details. It defines precise terms to replace an
   ambiguous one; a short test plan fits a change with no functional effect.
-- [PR #14732](https://github.com/meta/rocksdb/pull/14732), a focused bug fix:
-  previous behavior and its consequence, why the input is invalid, the scope
-  of the fix, and a regression test covering every entry point.
+- D104753911/[#14732](https://github.com/meta/rocksdb/pull/14732), a focused
+  bug fix: previous behavior and its consequence, why the input is invalid,
+  the scope of the fix, and a regression test covering every entry point.
 
 Use these as models for reasoning and proportion, not as templates to copy.
