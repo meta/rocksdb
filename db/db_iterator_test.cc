@@ -15,6 +15,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1873,59 +1874,595 @@ bool RunWhileHoldingDBMutex(DBImpl* db, std::function<void()> work,
   worker.join();
   return ready;
 }
-}  // namespace
 
-// While the iterator's column family is live, the column family set, the
-// column family handle and the current SuperVersion each hold a reference to
-// it, so the iterator never drops one of the last two references and its
-// destruction does not wait for the DB mutex.
-TEST_F(DBIteratorBaseTest, IteratorDestroyDoesNotWaitForDBMutex) {
-  CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
-  ASSERT_OK(Put(1, "foo", "v"));
-
-  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[1]));
-  iter->SeekToFirst();
-  ASSERT_EQ(IterStatus(iter.get()), "foo->v");
-
-  std::promise<void> destroyed;
-  const bool destroyed_while_held = RunWhileHoldingDBMutex(
-      dbfull(),
-      [&] {
-        iter.reset();
-        destroyed.set_value();
-      },
-      destroyed.get_future());
-  ASSERT_TRUE(destroyed_while_held);
+// Reads the entries from the current position with Next(). The status is
+// checked separately.
+std::string ReadToEnd(Iterator* iter) {
+  std::string result;
+  for (; iter->Valid(); iter->Next()) {
+    result += iter->key().ToString() + "->" + iter->value().ToString() + ";";
+  }
+  return result;
 }
 
-// After the column family is dropped and its handle destroyed, only the
-// current SuperVersion and the iterator hold references to it, so destroying
-// the iterator drops one of the last two references. It must take the DB
-// mutex. This test asserts that iterator destruction reaches the pre-lock hook.
-// It does not assert that the SuperVersion or column family is freed.
-TEST_F(DBIteratorBaseTest, IteratorDestroyAfterCfDropWaitsForDBMutex) {
-  CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
-  ASSERT_OK(Put(1, "foo", "v"));
+// Reads every entry with Seek() and Next(), which also run auto-refresh.
+std::string ReadAllEntries(Iterator* iter) {
+  iter->Seek("");
+  return ReadToEnd(iter);
+}
+}  // namespace
 
-  ColumnFamilyHandle* cf = handles_[1];
-  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cf));
+// Destroying an iterator releases its SuperVersion, which takes the DB mutex
+// only for the last reference to a SuperVersion that is no longer installed.
+// In none of these cases does the iterator hold such a reference, so
+// destruction completes while another thread holds the DB mutex.
+TEST_F(DBIteratorBaseTest, IteratorDestroyDoesNotWaitForDBMutex) {
+  enum class Setup {
+    kLazy,
+    kPrepared,
+    kPositioned,
+    kRefreshed,
+    kHandleDestroyed,
+    kCfDropped,
+    // Another iterator pins the same SuperVersion. Destroying the handle
+    // releases the installed SuperVersion. Without the other iterator, this
+    // iterator would then hold the last reference to it, and its destruction
+    // would take the DB mutex.
+    kCfDroppedAndHandleDestroyed,
+  };
+  struct Case {
+    const char* name;
+    Setup setup;
+  };
+  const std::vector<Case> cases = {
+      {"lazy", Setup::kLazy},
+      {"prepared", Setup::kPrepared},
+      {"positioned", Setup::kPositioned},
+      {"refreshed", Setup::kRefreshed},
+      {"handle destroyed", Setup::kHandleDestroyed},
+      {"cf dropped", Setup::kCfDropped},
+      {"cf dropped and handle destroyed", Setup::kCfDroppedAndHandleDestroyed},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const Case& c = cases[i];
+    SCOPED_TRACE(c.name);
+    ColumnFamilyHandle* cf = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(CurrentOptions(),
+                                      "cf" + std::to_string(i), &cf));
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "v"));
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cf));
+    std::unique_ptr<Iterator> other;
+    if (c.setup == Setup::kPrepared) {
+      MultiScanArgs scan_opts(BytewiseComparator());
+      scan_opts.insert(Slice("foo"));
+      iter->Prepare(scan_opts);
+      ASSERT_OK(iter->status());
+    } else if (c.setup != Setup::kLazy) {
+      if (c.setup == Setup::kRefreshed) {
+        ASSERT_OK(iter->Refresh());
+      }
+      iter->SeekToFirst();
+      ASSERT_EQ(IterStatus(iter.get()), "foo->v");
+    }
+    if (c.setup == Setup::kCfDroppedAndHandleDestroyed) {
+      other.reset(db_->NewIterator(ReadOptions(), cf));
+      other->SeekToFirst();
+      ASSERT_EQ(IterStatus(other.get()), "foo->v");
+    }
+    if (c.setup == Setup::kCfDropped ||
+        c.setup == Setup::kCfDroppedAndHandleDestroyed) {
+      ASSERT_OK(db_->DropColumnFamily(cf));
+    }
+    if (c.setup == Setup::kHandleDestroyed ||
+        c.setup == Setup::kCfDroppedAndHandleDestroyed) {
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+      cf = nullptr;
+    }
+
+    std::promise<void> destroyed;
+    const bool destroyed_while_held = RunWhileHoldingDBMutex(
+        dbfull(),
+        [&] {
+          iter.reset();
+          destroyed.set_value();
+        },
+        destroyed.get_future());
+    ASSERT_TRUE(destroyed_while_held);
+
+    other.reset();
+    if (cf != nullptr) {
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  }
+}
+
+// An iterator keeps its column family allocated only through the SuperVersion
+// it pins. Refresh must keep working after the column family is dropped and
+// its last handle destroyed, both when the iterator pins an older SuperVersion
+// (a flush installed a newer one before the drop) and when it pins the
+// installed one. In the second case, destroying the last handle releases the
+// installed SuperVersion and the thread-local SuperVersion cache while the
+// iterator still reads the column family. The explicit-refresh cases refresh
+// twice, so the second refresh starts from that state. The auto-refresh cases
+// refresh once, in the first scan, and the second scan checks that the
+// iterator stays current.
+//
+// Explicit refreshes see the writes made after the iterator was created. With
+// the installed SuperVersion, a refresh keeps the iterator in place if the
+// memtable already had a range deletion when the iterator built its internal
+// iterator, and rebuilds it if the range deletion is new to the memtable or
+// the memtable does not support tailing iteration. A DB iterator builds its
+// internal iterator at its first use: a prepared or positioned iterator builds
+// it before the writes below, and a lazy one in its first refresh, after them,
+// so a lazy iterator already holds the new range deletion. The lazy row that
+// must rebuild therefore uses a memtable without tailing iterator support.
+// Auto-refresh moves the iterator to the newer SuperVersion but keeps reading
+// the original snapshot.
+TEST_P(DBIteratorTest, RefreshAfterCfDropAndHandleDestroy) {
+  enum class Init { kLazy, kPrepared, kPositioned };
+  enum class Refresh { kRefresh, kRefreshWithSnapshot, kAutoRefresh };
+  struct Case {
+    const char* name;
+    Init init;
+    bool flush_before_drop;
+    Refresh refresh;
+    // A memtable without tailing iterator support.
+    bool sorted_hash_memtable;
+    bool ignore_range_deletions;
+    bool range_del_before_iter;
+  };
+  const std::vector<Case> cases = {
+      {.name = "installed sv, lazy, sorted hash memtable",
+       .init = Init::kLazy,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = true,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "installed sv, prepared",
+       .init = Init::kPrepared,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "installed sv, positioned",
+       .init = Init::kPositioned,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "installed sv, ignore range deletions",
+       .init = Init::kPositioned,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = true,
+       .range_del_before_iter = false},
+      {.name = "installed sv, refresh with snapshot",
+       .init = Init::kPositioned,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefreshWithSnapshot,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "installed sv, sorted hash memtable",
+       .init = Init::kPositioned,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = true,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = true},
+      {.name = "installed sv, in place, lazy",
+       .init = Init::kLazy,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = true},
+      {.name = "installed sv, in place, positioned",
+       .init = Init::kPositioned,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = true},
+      {.name = "installed sv, in place, refresh with snapshot",
+       .init = Init::kPositioned,
+       .flush_before_drop = false,
+       .refresh = Refresh::kRefreshWithSnapshot,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = true},
+      {.name = "older sv, lazy",
+       .init = Init::kLazy,
+       .flush_before_drop = true,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "older sv, prepared",
+       .init = Init::kPrepared,
+       .flush_before_drop = true,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "older sv, positioned",
+       .init = Init::kPositioned,
+       .flush_before_drop = true,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "older sv, ignore range deletions",
+       .init = Init::kPositioned,
+       .flush_before_drop = true,
+       .refresh = Refresh::kRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = true,
+       .range_del_before_iter = false},
+      {.name = "older sv, refresh with snapshot, sorted hash memtable",
+       .init = Init::kPositioned,
+       .flush_before_drop = true,
+       .refresh = Refresh::kRefreshWithSnapshot,
+       .sorted_hash_memtable = true,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "older sv, auto refresh, lazy",
+       .init = Init::kLazy,
+       .flush_before_drop = true,
+       .refresh = Refresh::kAutoRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+      {.name = "older sv, auto refresh, positioned",
+       .init = Init::kPositioned,
+       .flush_before_drop = true,
+       .refresh = Refresh::kAutoRefresh,
+       .sorted_hash_memtable = false,
+       .ignore_range_deletions = false,
+       .range_del_before_iter = false},
+  };
+
+  const Options options = CurrentOptions();
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const Case& c = cases[i];
+    SCOPED_TRACE(c.name);
+    ColumnFamilyOptions cf_options(options);
+    if (c.sorted_hash_memtable) {
+      cf_options.memtable_factory.reset(NewSortedHashRepFactory(16));
+    }
+    ColumnFamilyHandle* cf = nullptr;
+    ASSERT_OK(
+        db_->CreateColumnFamily(cf_options, "cf" + std::to_string(i), &cf));
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "a", "1"));
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "b", "1"));
+    if (c.range_del_before_iter) {
+      // Covers no key.
+      ASSERT_OK(db_->DeleteRange(WriteOptions(), cf, "x", "y"));
+    }
+
+    ReadOptions ro;
+    ro.ignore_range_deletions = c.ignore_range_deletions;
+    const Snapshot* snapshot = nullptr;
+    if (c.refresh == Refresh::kAutoRefresh) {
+      snapshot = db_->GetSnapshot();
+      ro.snapshot = snapshot;
+      ro.auto_refresh_iterator_with_snapshot = true;
+    }
+    std::unique_ptr<Iterator> iter(NewIterator(ro, cf));
+    if (c.init == Init::kPrepared) {
+      MultiScanArgs scan_opts(BytewiseComparator());
+      scan_opts.insert(Slice("a"));
+      iter->Prepare(scan_opts);
+      ASSERT_OK(iter->status());
+    } else if (c.init == Init::kPositioned) {
+      iter->SeekToFirst();
+      ASSERT_EQ(IterStatus(iter.get()), "a->1");
+    }
+
+    // Writes the iterator does not see until it refreshes.
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "c", "2"));
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), cf, "a", "b"));
+    if (c.flush_before_drop) {
+      ASSERT_OK(db_->Flush(FlushOptions(), cf));
+    }
+    if (c.refresh == Refresh::kRefreshWithSnapshot) {
+      snapshot = db_->GetSnapshot();
+    }
+    ASSERT_OK(db_->DropColumnFamily(cf));
+    uint64_t installed_sv_number = 0;
+    ASSERT_TRUE(db_->GetIntProperty(
+        cf, DB::Properties::kCurrentSuperVersionNumber, &installed_sv_number));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    std::string iter_sv_number;
+    if (c.refresh == Refresh::kAutoRefresh) {
+      ASSERT_OK(iter->GetProperty("rocksdb.iterator.super-version-number",
+                                  &iter_sv_number));
+      ASSERT_NE(iter_sv_number, std::to_string(installed_sv_number));
+    }
+
+    std::string expected;
+    if (c.refresh == Refresh::kAutoRefresh) {
+      expected = "a->1;b->1;";
+    } else if (c.ignore_range_deletions && !c.flush_before_drop) {
+      // The iterator ignores the range deletion, and an in-place refresh does
+      // not reload the memtable range tombstones, so key a stays visible
+      // unless a flush already dropped it.
+      expected = "a->1;b->1;c->2;";
+    } else {
+      expected = "b->1;c->2;";
+    }
+    for (int round = 0; round < 2; ++round) {
+      SCOPED_TRACE("refresh " + std::to_string(round));
+      if (c.refresh == Refresh::kRefresh) {
+        ASSERT_OK(iter->Refresh());
+      } else if (c.refresh == Refresh::kRefreshWithSnapshot) {
+        ASSERT_OK(iter->Refresh(snapshot));
+      }
+      ASSERT_EQ(ReadAllEntries(iter.get()), expected);
+      ASSERT_OK(iter->status());
+      // For auto-refresh, the first scan refreshes the iterator, and the
+      // second one finds it current.
+      ASSERT_OK(iter->GetProperty("rocksdb.iterator.super-version-number",
+                                  &iter_sv_number));
+      ASSERT_EQ(iter_sv_number, std::to_string(installed_sv_number));
+    }
+    iter.reset();
+    if (snapshot != nullptr) {
+      db_->ReleaseSnapshot(snapshot);
+    }
+  }
+}
+
+// The column family is dropped and its last handle destroyed while a refresh
+// that rebuilds the iterator holds the thread-local SuperVersion. The refresh
+// must keep the thread-local SuperVersion cache from being released under it.
+// The next refresh then runs in the state where no SuperVersion is installed.
+TEST_P(DBIteratorTest, RefreshWhileCfDroppedAndHandleDestroyed) {
+  ColumnFamilyOptions cf_options(CurrentOptions());
+  // A memtable without tailing iterator support makes every refresh rebuild.
+  cf_options.memtable_factory.reset(NewSortedHashRepFactory(16));
+  ColumnFamilyHandle* cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(cf_options, "pikachu", &cf));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "a", "1"));
+
+  std::unique_ptr<Iterator> iter(NewIterator(ReadOptions(), cf));
   iter->SeekToFirst();
-  ASSERT_EQ(IterStatus(iter.get()), "foo->v");
+  ASSERT_EQ(IterStatus(iter.get()), "a->1");
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "b", "2"));
 
-  ASSERT_OK(db_->DropColumnFamily(cf));
-  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
-  handles_.erase(std::begin(handles_) + 1);
-
-  std::promise<void> reached_lock;
+  const std::thread::id test_thread = std::this_thread::get_id();
+  bool armed = true;
+  int drops = 0;
   SyncPoint::GetInstance()->SetCallBack(
-      "ArenaWrappedDBIter::ColumnFamilyDataUnrefDeleter:BeforeDBMutexLock",
-      [&](void*) { reached_lock.set_value(); });
+      "ColumnFamilyData::GetReferencedSuperVersion:ThreadLocalInUse",
+      [&](void* arg) {
+        // armed is read only by the test thread.
+        if (std::this_thread::get_id() != test_thread || !armed ||
+            static_cast<ColumnFamilyData*>(arg)->GetName() != "pikachu") {
+          return;
+        }
+        armed = false;
+        ++drops;
+        ASSERT_OK(db_->DropColumnFamily(cf));
+        ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+      });
   SyncPoint::GetInstance()->EnableProcessing();
-  const bool reached_lock_while_held = RunWhileHoldingDBMutex(
-      dbfull(), [&] { iter.reset(); }, reached_lock.get_future());
+  ASSERT_OK(iter->Refresh());
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
-  ASSERT_TRUE(reached_lock_while_held);
+  ASSERT_EQ(drops, 1);
+
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE("refresh " + std::to_string(round));
+    if (round > 0) {
+      ASSERT_OK(iter->Refresh());
+    }
+    ASSERT_EQ(ReadAllEntries(iter.get()), "a->1;b->2;");
+    ASSERT_OK(iter->status());
+  }
+}
+
+// An in-place refresh reads only the SuperVersion the iterator pins, so it
+// completes while another thread holds the DB mutex. That includes a column
+// family that was dropped and whose last handle was destroyed, which has no
+// installed SuperVersion and no thread-local SuperVersion cache left.
+TEST_P(DBIteratorTest, RefreshInPlaceDoesNotWaitForDBMutex) {
+  for (bool drop : {false, true}) {
+    SCOPED_TRACE(drop ? "cf dropped and handle destroyed" : "live cf");
+    ColumnFamilyHandle* cf = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(CurrentOptions(),
+                                      drop ? "dropped" : "live", &cf));
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "a", "1"));
+    // A range deletion in the memtable before the iterator is created makes
+    // the in-place refresh reload the memtable range tombstones.
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), cf, "x", "y"));
+    std::unique_ptr<Iterator> iter(NewIterator(ReadOptions(), cf));
+    iter->SeekToFirst();
+    ASSERT_EQ(IterStatus(iter.get()), "a->1");
+    std::string sv_number_before;
+    ASSERT_OK(iter->GetProperty("rocksdb.iterator.super-version-number",
+                                &sv_number_before));
+
+    // A memtable write leaves the SuperVersion unchanged.
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "b", "2"));
+    if (drop) {
+      ASSERT_OK(db_->DropColumnFamily(cf));
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+      cf = nullptr;
+    }
+
+    std::promise<void> refreshed;
+    Status refresh_status;
+    const bool refreshed_while_held = RunWhileHoldingDBMutex(
+        dbfull(),
+        [&] {
+          refresh_status = iter->Refresh();
+          refreshed.set_value();
+        },
+        refreshed.get_future());
+    ASSERT_TRUE(refreshed_while_held);
+    ASSERT_OK(refresh_status);
+
+    ASSERT_EQ(ReadAllEntries(iter.get()), "a->1;b->2;");
+    ASSERT_OK(iter->status());
+    std::string sv_number_after;
+    ASSERT_OK(iter->GetProperty("rocksdb.iterator.super-version-number",
+                                &sv_number_after));
+    ASSERT_EQ(sv_number_after, sv_number_before);
+    iter.reset();
+    if (cf != nullptr) {
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  }
+}
+
+// A refresh that rebuilds the iterator returns the error of the new internal
+// iterator. On a dropped column family whose last handle is destroyed, the
+// SuperVersion that keeps the column family allocated must stay pinned through
+// failed builds, at lazy initialization and at refresh, so that a later refresh
+// can still rebuild the iterator. The memtable has no tailing iterator
+// support, so every refresh rebuilds.
+TEST_F(DBIteratorBaseTest, RefreshReturnsInternalIteratorError) {
+  for (bool drop : {false, true}) {
+    SCOPED_TRACE(drop ? "cf dropped and handle destroyed" : "live cf");
+    ColumnFamilyOptions cf_options(CurrentOptions());
+    cf_options.memtable_factory.reset(NewSortedHashRepFactory(16));
+    ColumnFamilyHandle* cf = nullptr;
+    ASSERT_OK(
+        db_->CreateColumnFamily(cf_options, drop ? "dropped" : "live", &cf));
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "v"));
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cf));
+    if (drop) {
+      ASSERT_OK(db_->DropColumnFamily(cf));
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+      cf = nullptr;
+    }
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::NewInternalIterator:StatusCallback", [](void* arg) {
+          *static_cast<Status*>(arg) = Status::IOError("injected");
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(iter->status().code(), Status::kIOError);
+    ASSERT_EQ(iter->Refresh().code(), Status::kIOError);
+    ASSERT_EQ(iter->status().code(), Status::kIOError);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_OK(iter->Refresh());
+    ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;");
+    ASSERT_OK(iter->status());
+    iter.reset();
+    if (cf != nullptr) {
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  }
+}
+
+// A refresh that keeps the SuperVersion keeps the iterator in place, and with
+// it the scan options of an earlier Prepare(). That includes a column family
+// that was dropped and whose last handle was destroyed, which has no installed
+// SuperVersion left.
+TEST_P(DBIteratorTest, RefreshWithSameSuperVersionKeepsPreparedScan) {
+  for (bool drop : {false, true}) {
+    SCOPED_TRACE(drop ? "cf dropped and handle destroyed" : "live cf");
+    ColumnFamilyHandle* cf = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(CurrentOptions(),
+                                      drop ? "dropped" : "live", &cf));
+    for (const char* key : {"a", "b", "d"}) {
+      ASSERT_OK(db_->Put(WriteOptions(), cf, key, "1"));
+    }
+    ASSERT_OK(db_->Flush(FlushOptions(), cf));
+    // Prepare() keeps the memtable in the iterator only if it overlaps a
+    // prepared range.
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "c", "1"));
+
+    Slice upper_bound("b");
+    ReadOptions ro;
+    ro.iterate_upper_bound = &upper_bound;
+    std::unique_ptr<Iterator> iter(NewIterator(ro, cf));
+    MultiScanArgs scan_opts(BytewiseComparator());
+    scan_opts.insert(Slice("a"), Slice("b"));
+    scan_opts.insert(Slice("c"), Slice("d"));
+    iter->Prepare(scan_opts);
+    ASSERT_OK(iter->status());
+    iter->Seek("a");
+    ASSERT_EQ(ReadToEnd(iter.get()), "a->1;");
+    ASSERT_OK(iter->status());
+
+    // A memtable write leaves the SuperVersion unchanged.
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "c1", "2"));
+    if (drop) {
+      ASSERT_OK(db_->DropColumnFamily(cf));
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+      cf = nullptr;
+    }
+    ASSERT_OK(iter->Refresh());
+
+    // The prepared scan still checks the bound of its next range.
+    upper_bound = "e";
+    iter->Seek("c");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(iter->status().code(), Status::kInvalidArgument);
+
+    upper_bound = "d";
+    iter->Seek("c");
+    ASSERT_EQ(ReadToEnd(iter.get()), "c->1;c1->2;");
+    ASSERT_OK(iter->status());
+    iter.reset();
+    if (cf != nullptr) {
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  }
+}
+
+// Destroying the last iterator on a dropped column family whose handles are
+// destroyed frees the column family, and with it the blob cache when the
+// column family options held its last reference. The blob values the iterator
+// still pins, as a plain value or as resolved entity columns, must be released
+// before that.
+TEST_F(DBIteratorBaseTest, IteratorDestroyAfterCfDropReleasesPinnedBlob) {
+  const std::string blob_value(64, 'x');
+  for (bool entity : {false, true}) {
+    SCOPED_TRACE(entity ? "entity" : "plain value");
+    ColumnFamilyHandle* cf = nullptr;
+    {
+      ColumnFamilyOptions cf_options(CurrentOptions());
+      cf_options.enable_blob_files = true;
+      cf_options.min_blob_size = 0;
+      cf_options.blob_cache = NewLRUCache(1 << 20);
+      ASSERT_OK(db_->CreateColumnFamily(cf_options, entity ? "entity" : "plain",
+                                        &cf));
+    }
+    const WideColumns columns{{"col", blob_value}};
+    if (entity) {
+      ASSERT_OK(db_->PutEntity(WriteOptions(), cf, "foo", columns));
+    } else {
+      ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", blob_value));
+    }
+    ASSERT_OK(db_->Flush(FlushOptions(), cf));
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cf));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    if (entity) {
+      ASSERT_EQ(iter->columns(), columns);
+    } else {
+      ASSERT_EQ(iter->value(), blob_value);
+    }
+
+    ASSERT_OK(db_->DropColumnFamily(cf));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    iter.reset();
+  }
 }
 
 // SetOptions not defined in ROCKSDB LITE

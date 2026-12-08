@@ -791,6 +791,25 @@ class NonBatchedOpsStressTest : public StressTest {
               cf, new_name.c_str());
         }
         thread->shared->LockColumnFamily(cf);
+        // Sometimes keep an iterator across the drop and the destruction of
+        // the column family's handle, then seek, refresh and destroy it.
+        // Iterators must keep working after both.
+        std::string read_ts_str;
+        Slice read_ts;
+        ReadOptions dropped_cf_read_opts;
+        std::unique_ptr<Iterator> dropped_cf_iter;
+        if (thread->rand.OneIn(2)) {
+          if (FLAGS_user_timestamp_size > 0) {
+            read_ts_str = GetReadTimestamp();
+            read_ts = read_ts_str;
+            dropped_cf_read_opts.timestamp = &read_ts;
+          }
+          dropped_cf_iter.reset(
+              db_->NewIterator(dropped_cf_read_opts, column_families_[cf]));
+          if (thread->rand.OneIn(2)) {
+            dropped_cf_iter->SeekToFirst();
+          }
+        }
         Status s = db_->DropColumnFamily(column_families_[cf]);
         if (!s.ok()) {
           fprintf(stderr, "dropping column family error: %s\n",
@@ -798,6 +817,21 @@ class NonBatchedOpsStressTest : public StressTest {
           thread->shared->SafeTerminate();
         }
         delete column_families_[cf];
+        if (dropped_cf_iter != nullptr) {
+          // Only memory safety is checked here. The status can be an injected
+          // error, or NotSupported where the iterator cannot refresh.
+          dropped_cf_iter->SeekToFirst();
+          Status iter_s = dropped_cf_iter->Refresh();
+          if (iter_s.ok()) {
+            dropped_cf_iter->SeekToFirst();
+            iter_s = dropped_cf_iter->status();
+          }
+          if (!iter_s.ok()) {
+            fprintf(stdout, "[CF %d] iterator after drop: %s\n", cf,
+                    iter_s.ToString().c_str());
+          }
+          dropped_cf_iter.reset();
+        }
         if (FLAGS_test_cf_lifecycle) {
           column_families_[cf] = nullptr;
           thread->shared->ClearColumnFamily(cf);
