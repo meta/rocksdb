@@ -5,16 +5,23 @@
 
 #include "trace_replay/block_cache_tracer.h"
 
+#include <cassert>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
+#include "rocksdb/db.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/trace_record.h"
+#include "trace_replay/trace_replay.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/hash.h"
 #include "util/string_util.h"
 
