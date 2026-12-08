@@ -8278,10 +8278,15 @@ TEST_P(ReadPathRangeTombstoneTest, BasicInsertion) {
 
     if (flush_before_read) {
       ASSERT_OK(Flush());
-      // After dropping the IsEmpty() fast-path in conversion, the now-empty
-      // active memtable is a valid conversion target; the per-CF
+      // After dropping the IsEmpty() fast-path in conversion, the active
+      // memtable after the flush is a valid conversion target; the per-CF
       // ingest_sst_lock (held shared by ingestion) is the mechanism that
       // gates conversion vs ingestion, not memtable emptiness.
+      //
+      // A conversion needs a read seqno above the earliest seqno of the
+      // mutable memtable (see DBIter::MaybeInsertRangeTombstone()), so one
+      // more write follows the flush. It deletes a key that does not exist.
+      ASSERT_OK(Delete("z"));
       attempted_insert_ranges_.clear();
       VerifyIteration({"a", "g", "h", "n"});
       ASSERT_EQ(attempted_insert_ranges_.size(), 2);
@@ -10269,7 +10274,8 @@ TEST_P(ReadPathRangeTombstoneTest, AtomicIngestionSurvivesOlderIterators) {
 }
 
 // An iterator created after an ingestion sees the ingested files, so the
-// barrier must still let it convert.
+// barrier must still let it convert once one more write follows the
+// ingestion.
 TEST_P(ReadPathRangeTombstoneTest, IteratorCreatedAfterIngestionConverts) {
   for (bool seqno_zero : {true, false}) {
     SCOPED_TRACE(seqno_zero ? "ingested with seqno zero"
@@ -10300,6 +10306,14 @@ TEST_P(ReadPathRangeTombstoneTest, IteratorCreatedAfterIngestionConverts) {
     IngestExternalFileOptions ifo;
     ifo.allow_blocking_flush = false;
     ASSERT_OK(db_->IngestExternalFile({file}, ifo));
+    // When the file gets a new seqno, a conversion needs a read seqno above it
+    // (see MemTable::AddLogicallyRedundantRangeTombstone()), so one more write
+    // follows the ingestion. It deletes a key that does not exist. An
+    // ingestion with seqno zero assigns no new seqno, so the scan converts
+    // with no extra write.
+    if (!seqno_zero) {
+      ASSERT_OK(Delete("z"));
+    }
 
     {
       std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));

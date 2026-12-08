@@ -359,9 +359,9 @@ class ReadOnlyMemTable {
   // - memtable switches to immutable state
   // - an existing range tombstone has the same start and sequence, or a bounded
   //   lookup finds a visible tombstone covering the candidate
-  // - the per-memtable ingest seqno barrier already exceeds `seq` (an
+  // - the per-memtable ingest seqno barrier is at or above `seq` (an
   //   ingestion has committed an L0 file at a seq that this converted
-  //   tombstone would shadow) or an ingestion is in progress.
+  //   tombstone would shadow or equal) or an ingestion is in progress.
   // - `version_number`, the number of the Version the converting iterator
   //   reads, is below the per-memtable ingest version barrier (the iterator
   //   cannot see a file ingested while this memtable was active).
@@ -945,7 +945,7 @@ class MemTable final : public ReadOnlyMemTable {
 
   // Monotonically raises ingest_seqno_barrier_ to `y` (no-op if `y` is not
   // greater than the current value). The conversion's barrier check
-  // (`seq < ingest_seqno_barrier_.LoadRelaxed()`) refuses converted
+  // (`seq <= ingest_seqno_barrier_.LoadRelaxed()`) refuses converted
   // range tombstones that would shadow a just-installed L0 file.
   //
   // REQUIRES: DB mutex held by the caller. The DB mutex serializes all

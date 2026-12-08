@@ -8966,7 +8966,7 @@ Status DBImpl::CommitFileIngestionHandles(
     // converter can be reading or about to read the barrier while we
     // update it. After we explicitly release the ReadLocks before exact
     // snapshot maintenance, the next conversion observes the new barrier and
-    // refuses any insert with insert_seq < assigned.
+    // refuses any insert at or below `assigned`.
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         auto* cfd = job->GetColumnFamilyData();

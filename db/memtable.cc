@@ -1048,8 +1048,13 @@ bool MemTable::AddLogicallyRedundantRangeTombstone(
   // After ingestion releases its read lock, an iterator with an older
   // snapshot could still try to convert a tombstone whose seq sits
   // below the just-ingested file's seq. The barrier persists past the end
-  // of the ingestion that bumped it and refuses such inserts.
-  if (seq < ingest_seqno_barrier_.LoadRelaxed()) {
+  // of the ingestion that bumped it and refuses such inserts. The barrier is
+  // the largest seqno of the ingested files (one that the ingestion assigned,
+  // or one that a DB-generated file kept), so an insert at the barrier is
+  // refused too: the new tombstone must have a larger seqno than every entry
+  // of the ingested file, which is an older sorted run (see the comment
+  // above).
+  if (seq <= ingest_seqno_barrier_.LoadRelaxed()) {
     return false;
   }
   // The iterator's Version predates an ingestion, so the deleted run it saw

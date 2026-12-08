@@ -1462,16 +1462,17 @@ struct AdvancedColumnFamilyOptions {
   // Even if the above restrictions are met, there are still scenarios where a
   // converted range tombstone may be discarded:
   //   * The snapshot's active mutable memtable has already become immutable.
-  //   * The iterator's snapshot seq is below the active memtable's earliest
-  //     sequence number.
+  //   * The iterator's snapshot seq is at or below the active memtable's
+  //     earliest sequence number, for example in a scan right after a flush,
+  //     before the next write.
   //   * A bounded lookup in the active memtable finds a visible range
   //     tombstone that covers the candidate range.
   //   * A WritePrepared/WriteUnprepared transaction read callback is in use
   //     and the snapshot seq is at or above its min uncommitted seq.
   //   * An IngestExternalFile call is currently in flight on this column
-  //     family OR the inserted range tombstone seqno would be lower than the
-  //     ingested file seqno OR the iterator's Version predates a file
-  //     ingested while the active memtable was current.
+  //     family OR the inserted range tombstone seqno would not be higher
+  //     than the ingested file seqno OR the iterator's Version predates a
+  //     file ingested while the active memtable was current.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
