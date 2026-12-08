@@ -389,6 +389,12 @@ bool S3FifoCacheShard::HoldersExceedLoadFactor(size_t own_evicted) const {
          used_length_ * kGrowNumerator;
 }
 
+bool S3FifoCacheShard::AtOccupancyLimit() const {
+  return used_length_ == max_length_ &&
+         (occupancy_.Get() + 1) * kGrowDenominator >
+             max_length_ * kGrowNumerator;
+}
+
 S3FifoCacheShard::S3FifoCacheShard(
     size_t capacity, bool strict_capacity_limit, bool use_adaptive_mutex,
     CacheMetadataChargePolicy metadata_charge_policy,
@@ -411,8 +417,11 @@ S3FifoCacheShard::S3FifoCacheShard(
       used_length_(0),
       max_length_(MaxLengthFor(capacity)),
       occupancy_(0),
+      probation_usage_(0),
+      probation_entries_(0),
       detached_pinned_usage_(0),
       detached_slots_(0),
+      resident_hand_(nullptr),
       aside_slot_(SlotIndexAt(max_length_)),
       aside_unpinned_(false),
       mutex_(use_adaptive_mutex),
@@ -439,10 +448,11 @@ S3FifoCacheShard::S3FifoCacheShard(
     return;
   }
   // Make empty circular linked lists.
-  for (uint16_t queue : {kFifoSlot, aside_slot_}) {
+  for (uint16_t queue : {kProbationSlot, kResidentSlot, aside_slot_}) {
     Slot(queue)->next = queue;
     Slot(queue)->prev = queue;
   }
+  resident_hand_ = resident();
   used_length_ = std::min(kInitialLength, max_length_);
   length_info_.store(UsedLengthToLengthInfo(used_length_),
                      std::memory_order_relaxed);
@@ -491,7 +501,7 @@ void S3FifoCacheShard::EraseUnRefEntries() {
   autovector<S3FifoHandle*> last_reference_list;
   {
     DMutexLock l(mutex_);
-    for (S3FifoHandle* queue : {fifo(), aside()}) {
+    for (S3FifoHandle* queue : {probation(), resident(), aside()}) {
       S3FifoHandle* cur = Next(queue);
       while (cur != queue) {
         S3FifoHandle* next = Next(cur);
@@ -502,7 +512,7 @@ void S3FifoCacheShard::EraseUnRefEntries() {
             cur->state.compare_exchange_strong(s, 0,
                                                std::memory_order_acquire)) {
           assert(s & S3FifoHandle::kInCache);
-          FIFO_Remove(cur);
+          FIFO_Remove(cur, (s & S3FifoHandle::kInProbation) != 0);
           RemoveFromTable(cur);
           assert(usage_.Get() >= cur->SlotCharge());
           usage_ -= cur->SlotCharge();
@@ -607,9 +617,27 @@ void S3FifoCacheShard::ApplyToSomeEntries(
   }
 }
 
-void S3FifoCacheShard::TEST_GetFIFOList(S3FifoHandle** fifo) {
+size_t S3FifoCacheShard::TEST_GetProbationUsage() const {
   DMutexLock l(mutex_);
-  *fifo = Slot(kFifoSlot);
+  return probation_usage_;
+}
+
+size_t S3FifoCacheShard::TEST_GetProbationBudget() const {
+  DMutexLock l(mutex_);
+  return ProbationBudget();
+}
+
+size_t S3FifoCacheShard::ProbationBudget() const {
+  const size_t capacity = capacity_.Get();
+  const size_t table = GetTableMetaCharge();
+  const size_t base = capacity > table ? capacity - table : 0;
+  return base / 100 * kProbationPercent +
+         (base % 100) * kProbationPercent / 100;
+}
+
+void S3FifoCacheShard::TEST_GetProbationList(S3FifoHandle** fifo) {
+  DMutexLock l(mutex_);
+  *fifo = probation();
 }
 
 S3FifoCacheShard::Stats S3FifoCacheShard::GetStats() {
@@ -662,40 +690,82 @@ bool S3FifoCacheShard::TEST_FreeListMatchesTable() {
   return listed == unoccupied;
 }
 
-size_t S3FifoCacheShard::TEST_GetFIFOSize() {
+size_t S3FifoCacheShard::TEST_GetProbationSize() {
   DMutexLock l(mutex_);
   size_t size = 0;
-  for (S3FifoHandle* h = Next(fifo()); h != fifo(); h = Next(h)) {
+  for (S3FifoHandle* h = Next(probation()); h != probation(); h = Next(h)) {
     size++;
   }
   return size;
 }
 
-void S3FifoCacheShard::FIFO_Remove(S3FifoHandle* e) {
+size_t S3FifoCacheShard::TEST_GetProbationEntries() {
+  DMutexLock l(mutex_);
+  return probation_entries_;
+}
+
+size_t S3FifoCacheShard::TEST_CountProbationEntries() {
+  DMutexLock l(mutex_);
+  size_t n = 0;
+  for (S3FifoHandle* h = Next(probation()); h != probation(); h = Next(h)) {
+    n += h->InProbation() ? 1 : 0;
+  }
+  for (S3FifoHandle* h = Next(aside()); h != aside(); h = Next(h)) {
+    n += h->InProbation() ? 1 : 0;
+  }
+  return n;
+}
+
+void S3FifoCacheShard::FIFO_Remove(S3FifoHandle* e, bool in_probation) {
   assert(e->next != kNoLink);
   assert(e->prev != kNoLink);
+  if (e == resident_hand_) {
+    S3FifoHandle* next = ResidentNext(e);
+    resident_hand_ = next == e ? resident() : next;
+  }
   Next(e)->prev = e->prev;
   Prev(e)->next = e->next;
   e->prev = e->next = kNoLink;
   e->aside.store(0, std::memory_order_relaxed);
+  // kInProbation is already cleared when a claim or Detach removes e;
+  // in_probation says it was set.
+  if (in_probation) {
+    assert(probation_usage_ >= e->SlotCharge());
+    probation_usage_ -= e->SlotCharge();
+    assert(probation_entries_ > 0);
+    --probation_entries_;
+  }
   // Queue membership does not affect usage_.
 }
 
-void S3FifoCacheShard::FIFO_Append(S3FifoHandle* e) { LinkAtTail(fifo(), e); }
+void S3FifoCacheShard::FIFO_Append(S3FifoHandle* queue, S3FifoHandle* e) {
+  assert(e->InProbation() == (queue == probation()));
+  LinkAtTail(queue, e);
+  if (queue == probation()) {
+    probation_usage_ += e->SlotCharge();
+    ++probation_entries_;
+  }
+}
 
 void S3FifoCacheShard::LinkAtTail(S3FifoHandle* queue, S3FifoHandle* e) {
   assert(e->next == kNoLink);
   assert(e->prev == kNoLink);
-  // Append to tail: queue->prev is newest and queue->next is oldest.
+  // Append to tail. For probation and aside queue->prev is newest and
+  // queue->next is oldest. For resident the tail is just before the hand,
+  // which is the dummy head itself when resident is empty.
+  S3FifoHandle* before = queue == resident() ? resident_hand_ : queue;
   const uint16_t idx = IndexOf(e);
-  e->next = IndexOf(queue);
-  e->prev = queue->prev;
+  e->next = IndexOf(before);
+  e->prev = before->prev;
   Prev(e)->next = idx;
-  queue->prev = idx;
+  before->prev = idx;
+  if (queue == resident() && resident_hand_ == resident()) {
+    resident_hand_ = e;
+  }
 }
 
 void S3FifoCacheShard::MoveToTail(S3FifoHandle* e, S3FifoHandle* queue) {
-  FIFO_Remove(e);
+  FIFO_Remove(e, /*in_probation=*/false);
   LinkAtTail(queue, e);
 }
 
@@ -719,11 +789,11 @@ void S3FifoCacheShard::ReturnUnpinnedAside() {
     TEST_SYNC_POINT("S3FifoCacheShard::EvictionVisit");
     S3FifoHandle* e = Next(aside());
     // A Lookup may pin e right after this check; it is then a pinned entry
-    // in the queue, as after any other race with a hit.
+    // in its queue, as after any other race with a hit.
     if (e->HasRefs()) {
       SetAside(e);
     } else {
-      MoveToTail(e, fifo());
+      MoveToTail(e, e->InProbation() ? probation() : resident());
     }
   }
 }
@@ -741,7 +811,7 @@ bool S3FifoCacheShard::ReturnUnpinnedAsideChunk(S3FifoHandle* last) {
     if (e->HasRefs()) {
       SetAside(e);
     } else {
-      MoveToTail(e, fifo());
+      MoveToTail(e, e->InProbation() ? probation() : resident());
     }
     if (at_last) {
       return true;
@@ -750,20 +820,25 @@ bool S3FifoCacheShard::ReturnUnpinnedAsideChunk(S3FifoHandle* last) {
   return false;
 }
 
-void S3FifoCacheShard::EvictFromFIFO(size_t charge,
-                                     autovector<S3FifoHandle*>* deleted) {
+S3FifoHandle* S3FifoCacheShard::ResidentNext(S3FifoHandle* e) {
+  S3FifoHandle* next = Next(e);
+  return next == resident() ? Next(next) : next;
+}
+
+void S3FifoCacheShard::EvictToFit(size_t charge, IncomingProbation incoming,
+                                  autovector<S3FifoHandle*>* deleted) {
   if (FitsIn(usage_.Get(), charge, capacity_.Get())) {
     return;
   }
   EvictionData data;
   data.need_charge = Excess(usage_.Get(), charge, capacity_.Get());
-  EvictNeed(&data, deleted);
+  EvictNeed(&data, incoming, deleted);
 }
 
-void S3FifoCacheShard::EvictNeed(EvictionData* data,
+void S3FifoCacheShard::EvictNeed(EvictionData* data, IncomingProbation incoming,
                                  autovector<S3FifoHandle*>* deleted) {
   ReturnUnpinnedAside();
-  EvictFromQueue(data, deleted);
+  EvictFromQueues(data, incoming, deleted);
   // Eviction returns only kAsideChecksPerEviction aside entries per call,
   // so after a burst of pins is released most of the shard may wait on the
   // aside list. When it falls short, return them kAsideReturnChunk at a
@@ -780,10 +855,53 @@ void S3FifoCacheShard::EvictNeed(EvictionData* data,
     bool walked = false;
     while (!walked && !data->Done()) {
       walked = ReturnUnpinnedAsideChunk(last);
-      EvictFromQueue(data, deleted);
+      EvictFromQueues(data, incoming, deleted);
     }
     if (!walked) {
       aside_unpinned_.store(true, std::memory_order_relaxed);
+    }
+  }
+}
+
+void S3FifoCacheShard::EvictFromQueues(EvictionData* data,
+                                       IncomingProbation incoming,
+                                       autovector<S3FifoHandle*>* deleted) {
+  // The budget selects the queue from the probation charge plus the incoming
+  // entry's charge, so probation pays for its own arrivals. The incoming entry
+  // is predicted before eviction and can miss, only for this insert's queue
+  // choice: an insert that then finds no slot is handed out standalone,
+  // counted. Pinned probation entries count as well, though they can be
+  // neither evicted nor promoted, so many long-held pins keep probation over
+  // its budget. The eviction by count at the occupancy limit (policy step 5,
+  // need_charge 0) compares the probation entries, with the incoming one, with
+  // 12% of the entries in the table instead; an eviction for charge compares
+  // charges there too. Either pass can free nothing (all pinned), so the
+  // other queue is always tried when need remains.
+  bool probation_first = Next(resident()) == resident();
+  if (!probation_first && data->need_charge == 0 && AtOccupancyLimit()) {
+    const size_t entries = probation_entries_ + (incoming.adds_entry ? 1 : 0);
+    probation_first = entries * 100 > occupancy_.Get() * kProbationPercent;
+  } else if (!probation_first) {
+    probation_first =
+        !FitsIn(probation_usage_, incoming.charge, ProbationBudget());
+  }
+  if (probation_first) {
+    EvictFromProbation(data, deleted);
+    if (!data->Done()) {
+      EvictFromResident(data, deleted);
+    }
+  } else {
+    EvictFromResident(data, deleted);
+    if (!data->Done()) {
+      // The resident pass above fell short. The probation pass may have
+      // promoted unpinned entries into resident at freq 0, which a second
+      // resident pass can evict once its hand reaches them (after every older
+      // resident entry), so resident runs again when the probation pass
+      // promoted anything and need remains.
+      const bool promoted = EvictFromProbation(data, deleted);
+      if (promoted && !data->Done()) {
+        EvictFromResident(data, deleted);
+      }
     }
   }
 }
@@ -798,36 +916,129 @@ void S3FifoCacheShard::EvictClaimed(S3FifoHandle* e, EvictionData* data,
   deleted->push_back(e);
 }
 
-void S3FifoCacheShard::EvictFromQueue(EvictionData* data,
-                                      autovector<S3FifoHandle*>* deleted) {
-  // Each step consumes the head: evict it, or move it to the tail (or aside)
-  // if pinned. The pass ends after the entry that was newest when it began,
-  // so it visits each entry at most once and an all-pinned shard terminates
-  // having evicted nothing. Eviction claims the entry with a CAS that
-  // requires refs == 0, so a concurrent Lookup either pins it first (and it
-  // moves to the tail as pinned) or misses. The pinned move never touches
+bool S3FifoCacheShard::EvictFromProbation(EvictionData* data,
+                                          autovector<S3FifoHandle*>* deleted) {
+  // Each step consumes the head: promote, evict, or move a pinned entry to
+  // the tail (or aside). The pass ends after the entry that was newest when it
+  // began, so it visits at most the initial number of entries and never
+  // revisits a moved pin. Promotion frees nothing; the pass continues. Moves
+  // touch only links and the probation charge: usage_ is unchanged. Promotion
+  // and eviction claim the entry with a CAS that requires refs == 0, so a
+  // concurrent Lookup either pins it first (and it moves to the tail as pinned)
+  // or loses the race: after an eviction it misses; after a promotion it
+  // retries and hits the now-resident entry. The pinned move never touches
   // state.
+  bool promoted = false;
   size_t rotated = 0;
-  S3FifoHandle* const last = Prev(fifo());
-  bool at_last = Next(fifo()) == fifo();
+  S3FifoHandle* const last = Prev(probation());
+  bool at_last = Next(probation()) == probation();
   while (!at_last && !data->Done()) {
     TEST_SYNC_POINT("S3FifoCacheShard::EvictionVisit");
-    S3FifoHandle* cur = Next(fifo());
+    S3FifoHandle* cur = Next(probation());
     at_last = cur == last;
     uint16_t s = cur->state.load(std::memory_order_relaxed);
     assert(s & S3FifoHandle::kInCache);
+    assert(s & S3FifoHandle::kInProbation);
+    const bool promote =
+        cur->freq.load(std::memory_order_relaxed) >= kPromoteThreshold;
+    // Acquire pairs with the seq_cst decrement in Release, so the last
+    // holder's reads of the value happen before an evicted entry is freed.
     if ((s & S3FifoHandle::kRefMask) != 0 ||
-        !cur->state.compare_exchange_strong(s, 0, std::memory_order_acquire)) {
+        !cur->state.compare_exchange_strong(
+            s,
+            promote ? static_cast<uint16_t>(s & ~S3FifoHandle::kInProbation)
+                    : uint16_t{0},
+            std::memory_order_acquire)) {
       if (rotated++ < kPinnedRotationsPerPass) {
-        MoveToTail(cur, fifo());
+        MoveToTail(cur, probation());
         ++stats_.pinned_rotations;
       } else {
         SetAside(cur);
         ++stats_.set_aside;
       }
     } else {
-      FIFO_Remove(cur);
-      EvictClaimed(cur, data, deleted);
+      if (promote) {
+        FIFO_Remove(cur, /*in_probation=*/true);
+        FIFO_Append(resident(), cur);
+        cur->freq.store(0, std::memory_order_relaxed);
+        promoted = true;
+      } else {
+        if (cur->freq.load(std::memory_order_relaxed) == 0) {
+          ++stats_.evicted_without_hit;
+        }
+        FIFO_Remove(cur, /*in_probation=*/true);
+        EvictClaimed(cur, data, deleted);
+      }
+    }
+  }
+  return promoted;
+}
+
+void S3FifoCacheShard::EvictFromResident(EvictionData* data,
+                                         autovector<S3FifoHandle*>* deleted) {
+  // Every step rotates (advances the hand past), evicts or sets aside the
+  // head; a pass ends when the hand cycles back to its marker. The marker
+  // is re-anchored by breaking out on every eviction. An eviction claims the
+  // head with a CAS that requires refs == 0; losing it to a concurrent Lookup
+  // is the same as meeting a pinned head.
+  int idle_passes = 0;
+  // Pinned entries passed in this call since the last idle pass. A pass that
+  // evicts or re-anchors ends early and does not reset it, so it bounds the
+  // pinned entries passed per call until an idle pass; when evicting passes
+  // carry the hand around resident more than once, it counts the same pinned
+  // entry again.
+  size_t rotated = 0;
+  while (!data->Done() && Next(resident()) != resident() &&
+         idle_passes < kMaxResidentIdlePasses) {
+    S3FifoHandle* start = resident_hand_;
+    bool evicted_this_pass = false;
+    bool reanchored = false;
+    do {
+      TEST_SYNC_POINT("S3FifoCacheShard::EvictionVisit");
+      // The entry at the hand (unrelated to S3FifoHandle::head): the oldest in
+      // clock order, which this step rotates past, evicts or sets aside.
+      S3FifoHandle* head = resident_hand_;
+      uint16_t s = head->state.load(std::memory_order_relaxed);
+      const uint8_t freq = head->freq.load(std::memory_order_relaxed);
+      if ((s & S3FifoHandle::kRefMask) == 0 && freq > 0) {
+        // Recently hit: spend one hit and rotate.
+        head->freq.store(static_cast<uint8_t>(freq - 1),
+                         std::memory_order_relaxed);
+        resident_hand_ = ResidentNext(head);
+        continue;
+      }
+      // Acquire pairs with the seq_cst decrement in Release, so the last
+      // holder's reads of the value happen before it is freed.
+      if ((s & S3FifoHandle::kRefMask) == 0 &&
+          head->state.compare_exchange_strong(s, 0,
+                                              std::memory_order_acquire)) {
+        assert(s == S3FifoHandle::kInCache);
+        FIFO_Remove(head, /*in_probation=*/false);
+        EvictClaimed(head, data, deleted);
+        evicted_this_pass = true;
+        idle_passes = 0;
+        break;
+      }
+      // Pinned, or the claim lost to a concurrent Lookup.
+      if (rotated++ < kPinnedRotationsPerPass) {
+        resident_hand_ = ResidentNext(head);
+        ++stats_.pinned_rotations;
+        continue;
+      }
+      // FIFO_Remove moves the hand past head. Setting the marker aside
+      // re-anchors the pass, as an eviction does, without counting it idle:
+      // every such step removes an entry.
+      SetAside(head);
+      ++stats_.set_aside;
+      if (head == start) {
+        reanchored = true;
+        break;
+      }
+    } while (!data->Done() && Next(resident()) != resident() &&
+             resident_hand_ != start);
+    if (!evicted_this_pass && !reanchored) {
+      ++idle_passes;
+      rotated = 0;
     }
   }
 }
@@ -837,8 +1048,10 @@ void S3FifoCacheShard::NotifyEvicted(
   autovector<S3FifoHandle*> slots;
   UniqueId64x2 buf;
   for (S3FifoHandle* entry : evicted_handles) {
-    // was_hit is always false: FIFO keeps no hit state, so eviction
-    // callbacks cannot distinguish hits.
+    // was_hit stays false: resident freq decays and promotion resets it, so
+    // freq does not record ever-hit for every victim (probation victims at
+    // freq 0 were never hit; see Stats::evicted_without_hit). Sticky hit
+    // tracking waits for a consumer.
     // A callback returning true took ownership of obj.
     if (!eviction_callback_ ||
         !eviction_callback_(KeyOf(entry, &buf), entry, false)) {
@@ -1020,7 +1233,9 @@ void S3FifoCacheShard::SetCapacity(size_t capacity) {
   {
     DMutexLock l(mutex_);
     capacity_ = capacity;
-    EvictFromFIFO(0, &last_reference_list);
+    // The probation budget is derived at each use (see ProbationBudget), so
+    // it already tracks the new capacity when eviction below runs.
+    EvictToFit(0, IncomingProbation{}, &last_reference_list);
   }
 
   NotifyEvicted(last_reference_list);
@@ -1093,19 +1308,21 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
   const bool helper_overflow = helper_index == S3FifoHelperRegistry::kFull;
   const bool large_charge = total_charge > std::numeric_limits<uint32_t>::max();
   const bool slotless = helper_overflow || large_charge;
+
   bool scan = false;
   {
     DMutexLock l(mutex_);
     // Step 1: reclaim retired slots.
     scan = MaybeReclaim(&heap_keys);
 
-    // Free the space following strict FIFO policy until enough space
-    // is freed or no unpinned entry remains. Skipped when the insert cannot be
-    // cached or handed out anyway, so evicting would only empty the shard: an
-    // entry that eviction cannot make room for (strict, or without a handle;
-    // see EvictionCannotMakeRoom) and a slotless entry without a handle. A
-    // slotless entry with a handle evicts unless, under strict_capacity_limit,
-    // eviction cannot make room for it, as in CreateStandalone.
+    // Skip eviction when the entry will be refused or dropped anyway:
+    // handle-less inserts that are slotless or that eviction cannot make room
+    // for, and strict inserts that eviction cannot make room for (see
+    // EvictionCannotMakeRoom). Otherwise evict for it (a strict slotless
+    // insert with a handle too, as in CreateStandalone). A slotless entry does
+    // not count against the probation budget; a zero-charge one adds a
+    // probation entry.
+    const IncomingProbation incoming{slotless ? 0 : total_charge, !slotless};
     // Step 2: evict by the policy for the charge.
     const bool skip_eviction =
         handle == nullptr
@@ -1115,7 +1332,7 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
             : strict_capacity_limit_ &&
                   EvictionCannotMakeRoom(total_charge, !slotless, &heap_keys);
     if (!skip_eviction) {
-      EvictFromFIFO(total_charge, &last_reference_list);
+      EvictToFit(total_charge, incoming, &last_reference_list);
     }
 
     // Step 3: shrink a table left empty.
@@ -1148,12 +1365,13 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
       // Insert into the cache. Note that the cache might get larger than its
       // capacity if not enough space was freed up.
       // Eviction also makes room for a growth step's metadata charge (below).
-      // Under strict_capacity_limit the table only grows when the growth
-      // also fits, so an admitted insert never ends above capacity; without
-      // it, usage ends above capacity only when eviction cannot free enough
-      // (every remaining entry pinned), when the entry is larger than the
-      // whole shard, or when an overwrite finds no free slot and the table
-      // grows past capacity.
+      // Under strict_capacity_limit the table only grows when the growth also
+      // fits, so an admitted insert never ends above capacity; without it,
+      // usage ends above capacity only when eviction cannot free enough (every
+      // remaining entry pinned, or every unpinned resident entry hit often
+      // enough to outlast the clock; see kMaxResidentIdlePasses), when the
+      // entry is larger than the whole shard, or when an overwrite finds no
+      // free slot and the table grows past capacity.
       S3FifoHandle* old = FindInTable(key, hash);
       // A slotless entry skips the table: growth, the occupancy eviction
       // and the slot itself.
@@ -1170,7 +1388,7 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
           if (!FitsIn(usage_.Get(), needed, capacity_.Get())) {
             EvictionData data;
             data.need_charge = Excess(usage_.Get(), needed, capacity_.Get());
-            EvictNeed(&data, &last_reference_list);
+            EvictNeed(&data, incoming, &last_reference_list);
             // No WouldGrowOnNewInsert() recheck: EvictNeed changes neither
             // used_length_ nor max_length_, so GrowOneHome's precondition still
             // holds. Eviction can only lower occupancy_, and then this step
@@ -1194,16 +1412,14 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
           GrowOneHomeCharged();
         }
         // Step 5: at the table's limit, evict one entry by occupancy.
-        if (old == nullptr && used_length_ == max_length_ &&
-            (occupancy_.Get() + 1) * kGrowDenominator >
-                max_length_ * kGrowNumerator) {
+        if (old == nullptr && AtOccupancyLimit()) {
           // The table is as large as it gets: also evict one entry by
           // occupancy, keeping its load factor, so retired slots have time to
           // be reclaimed. An overwrite keeps occupancy, and this eviction
           // could pick old itself, which Detach below must find in cache.
           EvictionData data;
           data.need_count = 1;
-          EvictNeed(&data, &last_reference_list);
+          EvictNeed(&data, incoming, &last_reference_list);
           stats_.occupancy_evictions += data.freed_count;
         }
         // Step 6: allocate a slot, reclaiming or growing if none is free.
@@ -1238,7 +1454,7 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
               !FitsIn(usage_.Get(), needed, capacity_.Get())) {
             EvictionData data;
             data.need_charge = Excess(usage_.Get(), needed, capacity_.Get());
-            EvictNeed(&data, &last_reference_list);
+            EvictNeed(&data, incoming, &last_reference_list);
           }
           if (strict_capacity_limit_
                   ? FitsIn(usage_.Get(), needed, capacity_.Get())
@@ -1259,10 +1475,12 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
         assert(!large_charge);
         e->SetSlotCharge(static_cast<uint32_t>(total_charge));
         e->next = e->prev = kNoLink;
+        e->freq.store(0, std::memory_order_relaxed);
         // The final state, set before the chain publishes e to Lookup.
         // Release: GetPinnedUsage reads the charge after an acquire load
         // of state, without the chain.
         e->state.store(static_cast<uint16_t>(S3FifoHandle::kInCache |
+                                             S3FifoHandle::kInProbation |
                                              (handle != nullptr ? 1 : 0)),
                        std::memory_order_release);
         LinkIntoChain(e);
@@ -1274,7 +1492,7 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
           }
         }
         usage_ += total_charge;
-        FIFO_Append(e);
+        FIFO_Append(probation(), e);
         if (handle != nullptr) {
           *handle = e;
         }
@@ -1386,7 +1604,7 @@ S3FifoHandle* S3FifoCacheShard::Lookup(const Slice& key, HashCref hash,
   if (e != nullptr) {
     s = e->state.load(std::memory_order_relaxed);
     do {
-      // At the 15-bit ref cap, one more ref would carry into kInCache: miss
+      // At the 14-bit ref cap, one more ref would carry into kInCache: miss
       // instead, as for an entry being removed.
       if ((s & S3FifoHandle::kInCache) == 0 ||
           (s & S3FifoHandle::kRefMask) == S3FifoHandle::kRefMask) {
@@ -1406,13 +1624,17 @@ S3FifoHandle* S3FifoCacheShard::Lookup(const Slice& key, HashCref hash,
   if (e == nullptr) {
     return nullptr;
   }
-  // A hit moves nothing.
+  // Credit the hit, saturating at kMaxFrequency.
+  const uint8_t freq = e->freq.load(std::memory_order_relaxed);
+  if (freq < kMaxFrequency) {
+    e->freq.store(static_cast<uint8_t>(freq + 1), std::memory_order_relaxed);
+  }
   return e;
 }
 
 bool S3FifoCacheShard::Ref(S3FifoHandle* e) {
   // To create another reference - entry must be already externally referenced.
-  // Refused at the 15-bit ref cap, where one more would carry into kInCache.
+  // Refused at the 14-bit ref cap, where one more would carry into kInCache.
   uint16_t s = e->state.load(std::memory_order_relaxed);
   do {
     assert((s & S3FifoHandle::kRefMask) > 0);
@@ -1476,9 +1698,9 @@ bool S3FifoCacheShard::ReleaseLocked(S3FifoHandle* e, bool erase_if_last_ref) {
       // out of the cache, and nothing puts an entry back in it, so a last ref
       // on an entry still in the cache was erased above.
       assert(desired == 0);
-      // The FIFO queue may still hold pinned entries, so unlike LRU there
+      // The queues may still hold pinned entries, so unlike LRU there
       // is no emptiness assertion here.
-      FIFO_Remove(e);
+      FIFO_Remove(e, (s & S3FifoHandle::kInProbation) != 0);
       RemoveFromTable(e);
     } else {
       // Detached (erased/overwritten) or standalone.
@@ -1507,7 +1729,8 @@ bool S3FifoCacheShard::Detach(S3FifoHandle* e) {
   const uint16_t s =
       e->state.fetch_and(S3FifoHandle::kRefMask, std::memory_order_acq_rel);
   assert(s & S3FifoHandle::kInCache);
-  FIFO_Remove(e);
+  const bool in_probation = (s & S3FifoHandle::kInProbation) != 0;
+  FIFO_Remove(e, in_probation);
   RemoveFromTable(e);
   if ((s & S3FifoHandle::kRefMask) == 0) {
     assert(usage_.Get() >= e->SlotCharge());
@@ -1572,7 +1795,7 @@ S3FifoHandle* S3FifoCacheShard::CreateStandalone(
     if (!(strict_capacity_limit_ &&
           !FitsIn(GetTableMetaCharge() + detached_pinned_usage_.Get(),
                   e->total_charge, capacity_.Get()))) {
-      EvictFromFIFO(e->total_charge, &last_reference_list);
+      EvictToFit(e->total_charge, IncomingProbation{}, &last_reference_list);
     }
 
     // Uncharged or refused when it does not fit under strict_capacity_limit,
@@ -1818,6 +2041,7 @@ S3FifoCacheShard::Stats S3FifoCache::GetStats() {
     total.occupancy_evictions += s.occupancy_evictions;
     total.pinned_rotations += s.pinned_rotations;
     total.set_aside += s.set_aside;
+    total.evicted_without_hit += s.evicted_without_hit;
     total.table_full_standalone += s.table_full_standalone;
     total.helper_overflow_standalone += s.helper_overflow_standalone;
     total.large_charge_standalone += s.large_charge_standalone;
