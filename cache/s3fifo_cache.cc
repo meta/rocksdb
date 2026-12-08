@@ -467,11 +467,7 @@ S3FifoCacheShard::S3FifoCacheShard(
       length_info_(0),
       slots_base_(nullptr),
       usage_(0),
-      // kFirstSlot + homes + 1 slots, in whole groups of three.
-      slots_(MemMapping::AllocateLazyZeroed(
-          (kFirstSlot + MaxLengthFor(capacity) + 1 + S3FifoSlotGroup::kSlots -
-           1) /
-          S3FifoSlotGroup::kSlots * sizeof(S3FifoSlotGroup))),
+      slots_(MemMapping::AllocateLazyZeroed(ReservationBytes(capacity))),
       used_length_(0),
       max_length_(MaxLengthFor(capacity)),
       occupancy_(0),
@@ -2729,20 +2725,67 @@ void S3FifoCache::ReportProblems(
 
 }  // namespace s3fifo_cache
 
-std::shared_ptr<Cache> S3FifoCacheOptions::MakeSharedCache() const {
-  if (num_shard_bits >= 20) {
-    return nullptr;  // The cache cannot be sharded into too many fine pieces.
+const std::unordered_map<std::string, OptionTypeInfo>&
+S3FifoCacheOptionsTypeInfo() {
+  static const std::unordered_map<std::string, CacheMetadataChargePolicy>
+      metadata_charge_policy_string_map = {
+          {"kDontChargeCacheMetadata", kDontChargeCacheMetadata},
+          {"kFullChargeCacheMetadata", kFullChargeCacheMetadata},
+      };
+  // hash_seed is left out: it is an expert option for diagnostics and
+  // testing, and an options string is how one value reaches many hosts, where
+  // a fixed seed would place each block in the same shard and home on all of
+  // them (the default, kHostHashSeed, is repeatable per host already).
+  static const std::unordered_map<std::string, OptionTypeInfo> type_info = {
+      {"capacity",
+       {offsetof(struct S3FifoCacheOptions, capacity), OptionType::kSizeT,
+        OptionVerificationType::kNormal}},
+      {"num_shard_bits",
+       {offsetof(struct S3FifoCacheOptions, num_shard_bits), OptionType::kInt,
+        OptionVerificationType::kNormal}},
+      {"strict_capacity_limit",
+       {offsetof(struct S3FifoCacheOptions, strict_capacity_limit),
+        OptionType::kBoolean, OptionVerificationType::kNormal}},
+      {"metadata_charge_policy",
+       OptionTypeInfo::Enum<CacheMetadataChargePolicy>(
+           offsetof(struct S3FifoCacheOptions, metadata_charge_policy),
+           &metadata_charge_policy_string_map)},
+      {"use_adaptive_mutex",
+       {offsetof(struct S3FifoCacheOptions, use_adaptive_mutex),
+        OptionType::kBoolean, OptionVerificationType::kNormal}},
+      {"charge_ghost_metadata",
+       {offsetof(struct S3FifoCacheOptions, charge_ghost_metadata),
+        OptionType::kBoolean, OptionVerificationType::kNormal}},
+  };
+  return type_info;
+}
+
+Status ValidateS3FifoCacheOptions(const S3FifoCacheOptions& opts) {
+  if (opts.num_shard_bits >= 20) {
+    return Status::InvalidArgument("s3fifo_cache.num_shard_bits",
+                                   "must be negative (automatic) or 0 to 19");
   }
-  // For sanitized options
+  const int bits = opts.num_shard_bits < 0
+                       ? S3FifoCache::DefaultShardBits(opts.capacity)
+                       : opts.num_shard_bits;
+  // Each shard gets ceil(capacity / shards) (ComputePerShardCapacity), which
+  // wraps to a tiny value past SIZE_MAX - (shards - 1), e.g. capacity=-1.
+  const size_t num_shards = size_t{1} << bits;
+  if (opts.capacity > std::numeric_limits<size_t>::max() - (num_shards - 1)) {
+    return Status::InvalidArgument(
+        "s3fifo_cache.capacity",
+        "must be at most SIZE_MAX - (shards - 1), or each shard's share wraps");
+  }
+  return Status::OK();
+}
+
+std::shared_ptr<Cache> S3FifoCacheOptions::MakeSharedCache() const {
+  if (!ValidateS3FifoCacheOptions(*this).ok()) {
+    return nullptr;
+  }
   S3FifoCacheOptions opts = *this;
   if (opts.num_shard_bits < 0) {
     opts.num_shard_bits = S3FifoCache::DefaultShardBits(capacity);
-  }
-  // Each shard gets ceil(capacity / shards) (ComputePerShardCapacity), which
-  // wraps to a tiny value past SIZE_MAX - (shards - 1).
-  const size_t num_shards = size_t{1} << opts.num_shard_bits;
-  if (capacity > std::numeric_limits<size_t>::max() - (num_shards - 1)) {
-    return nullptr;
   }
   std::shared_ptr<S3FifoCache> fifo = std::make_shared<S3FifoCache>(opts);
   if (fifo->ReservationFailed()) {

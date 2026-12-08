@@ -482,7 +482,8 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
   std::shared_ptr<Cache> MakeSharedCache() const;
 };
 
-// EXPERIMENTAL: the API is subject to change.
+// EXPERIMENTAL: the API and the s3fifo_cache:// option string are subject to
+// change.
 // S3FifoCache - A sharded cache with S3-FIFO eviction (SOSP '23): new entries
 // enter a probation queue; an entry hit at least twice before it reaches the
 // probation head moves to a resident queue. In each shard, probation evicts
@@ -506,20 +507,26 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // if it fits, else MemoryLimit), else dropped. Memory: about 95 to 119 bytes of
 // metadata per entry, remembered keys included (charged against capacity under
 // kFullChargeCacheMetadata, the remembered keys only with charge_ghost_metadata
-// on), plus up to about 2.7 MiB of address space reserved
-// per shard (committed up front on Windows). Not charged: per-thread state, and
-// about 16 KiB resident per shard from construction, so an explicit
-// num_shard_bits near the maximum costs gigabytes (about 8 GiB at 19 bits).
-// MakeSharedCache returns nullptr if a reservation fails (e.g. under
-// vm.overcommit_memory=2 or a limited address space), if num_shard_bits is 20
-// or more, or if capacity is above SIZE_MAX - (shards - 1). num_shard_bits = -1
-// keeps shards in [4 MiB, 128 MiB] (fits 4 KiB entries) up to 512 GiB (at most
-// 12 bits); set it for larger caches or smaller entries, else keep the default
-// (hits take no lock, so more shards do not help concurrent hits). Each shard's
-// table is reserved for its capacity at construction, so build a cache that
-// SetCapacity may raise a lot at its largest capacity and lower it.
+// on), plus up to about 2.7 MiB of address space reserved per shard (committed
+// up front on Windows). Not charged: per-thread state, and about 16 KiB
+// resident per shard from construction, so an explicit num_shard_bits near the
+// maximum costs gigabytes (about 8 GiB at 19 bits). MakeSharedCache returns
+// nullptr if a reservation fails (e.g. under vm.overcommit_memory=2 or a
+// limited address space), if num_shard_bits is 20 or more, or if capacity is
+// above SIZE_MAX - (shards - 1);
+// Cache::CreateFromString("s3fifo_cache://...") reports each of these as
+// InvalidArgument. A RocksDB release without S3FifoCache accepts the string
+// under the default ignore_unsupported_options and leaves the option as it was
+// (block_cache keeps the default cache; blob_cache stays unset); to detect
+// that, check after parsing that the cache is non-null and its Name() is
+// "S3FifoCache". The string takes no hash_seed. num_shard_bits
+// = -1 keeps shards in [4 MiB, 128 MiB] (fits 4 KiB entries) up to 512 GiB (at
+// most 12 bits); set it for larger caches or smaller entries, else keep the
+// default (hits take no lock, so more shards do not help concurrent hits). Each
+// shard's table is reserved for its capacity at construction, so build a cache
+// that SetCapacity may raise a lot at its largest capacity and lower it.
 // GetPinnedUsage scans all tables, O(homes), under the caller's lock (the DB
-// mutex for rocksdb.block-cache-pinned-usage). Only MakeSharedCache builds it.
+// mutex for rocksdb.block-cache-pinned-usage).
 // Details: cache/s3fifo_cache.h.
 struct S3FifoCacheOptions : public ShardedCacheOptions {
   // Whether to use adaptive mutexes for cache shards. Note that adaptive
