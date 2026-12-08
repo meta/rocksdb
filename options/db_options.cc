@@ -5,7 +5,10 @@
 
 #include "options/db_options.h"
 
+#include <cassert>
 #include <cinttypes>
+#include <map>
+#include <utility>
 
 #include "logging/logging.h"
 #include "options/configurable_helper.h"
@@ -14,6 +17,7 @@
 #include "port/port.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/configurable.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/listener.h"

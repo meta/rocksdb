@@ -5,16 +5,24 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/types.h"
+#include "rocksdb/universal_compaction.h"
 
 namespace ROCKSDB_NAMESPACE {
 struct ColumnFamilyOptions;

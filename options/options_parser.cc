@@ -5,8 +5,12 @@
 
 #include "options/options_parser.h"
 
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -15,15 +19,18 @@
 #include "file/file_util.h"
 #include "file/line_file_reader.h"
 #include "file/writable_file_writer.h"
-#include "options/cf_options.h"
-#include "options/db_options.h"
 #include "options/options_helper.h"
-#include "port/port.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
-#include "rocksdb/utilities/options_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/table.h"
+#include "rocksdb/version.h"
 #include "test_util/sync_point.h"
-#include "util/cast_util.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {

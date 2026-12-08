@@ -9,14 +9,19 @@
 
 #include "rocksdb/options.h"
 
+#include <cassert>
 #include <cinttypes>
 #include <limits>
+#include <map>
 #include <memory>
+#include <sstream>
 
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
 #include "options/db_options.h"
 #include "options/options_helper.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/comparator.h"
@@ -24,13 +29,12 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/merge_operator.h"
-#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_file_manager.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
-#include "rocksdb/wal_filter.h"
+#include "rocksdb/universal_compaction.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "util/compression.h"
 
