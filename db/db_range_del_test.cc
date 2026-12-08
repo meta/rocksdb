@@ -4764,6 +4764,210 @@ TEST_F(DBRangeDelTest, SeekForPrevTest) {
   iter2.reset();
 }
 
+// A converted range tombstone must get a larger sequence number than every
+// entry of an older sorted run, because MergingIterator relies on that. This
+// test builds the case where a conversion right after a flush would get the
+// same sequence number as an entry of an SST file, with point tombstones only:
+// 1. Delete k35, k34 and then k33, the last one at sequence number S.
+// 2. A scan with upper bound k35 sees the tombstones of k33 and k34 and
+//    converts them into a range tombstone that starts at k33, at S.
+// 3. A flush with no write after it, and a compaction into L1, move all of
+//    these into one L1 file. At the same sequence number a range tombstone
+//    sorts before a point key, so the smallest key of the L1 file becomes
+//    (k33, S, kTypeRangeDeletion). The new memtable's earliest sequence number
+//    is S.
+// 4. A scan at S sees the tombstone of k33, because the range tombstone has
+//    the same sequence number and does not cover it. So it sees a run of 3
+//    tombstones, k33 to k35. A conversion of that run at S would start at the
+//    same internal key as the L1 file, and a later reverse scan would leave a
+//    stale range tombstone entry in MergingIterator's heap.
+// The test checks that the scan at S does not convert, and that a scan after
+// one more write does.
+TEST_F(DBRangeDelTest, NoConversionAtFlushedPointTombstoneSequenceNumber) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.disable_auto_compactions = true;
+  options.num_levels = 4;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+
+  // L2 holds k30, k34 and k40. It keeps the compaction into L1 from dropping
+  // the tombstones.
+  ASSERT_OK(Put("k30", "v"));
+  ASSERT_OK(Put("k34", "v"));
+  ASSERT_OK(Put("k40", "v"));
+  CompactRangeOptions cro;
+  cro.change_level = true;
+  cro.target_level = 2;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+  ASSERT_OK(Delete("k35"));
+  ASSERT_OK(Delete("k34"));
+  ASSERT_OK(Delete("k33"));
+  const SequenceNumber seq = db_->GetLatestSequenceNumber();
+  {
+    const Slice upper("k35");
+    ReadOptions ro;
+    ro.iterate_upper_bound = &upper;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->Seek("k31");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  ASSERT_EQ(1,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+  ASSERT_OK(Flush());
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(1, meta.levels[0].files.size());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(),
+                              {meta.levels[0].files[0].name}, 1));
+  std::vector<std::vector<FileMetaData>> files;
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files);
+  ASSERT_EQ(0, files[0].size());
+  ASSERT_EQ(1, files[1].size());
+  ParsedInternalKey smallest;
+  ASSERT_OK(ParseInternalKey(files[1][0].smallest.Encode(), &smallest,
+                             /*log_err_key=*/false));
+  ASSERT_EQ("k33", smallest.user_key.ToString());
+  ASSERT_EQ(seq, smallest.sequence);
+  ASSERT_EQ(kTypeRangeDeletion, smallest.type);
+
+  const std::vector<std::string> expected = {"k40", "k30"};
+  auto reverse_scan = [&]() {
+    std::vector<std::string> keys;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      keys.push_back(iter->key().ToString());
+    }
+    EXPECT_OK(iter->status());
+    return keys;
+  };
+  ASSERT_EQ(seq, db_->GetLatestSequenceNumber());
+  ASSERT_EQ(expected, reverse_scan());
+  ASSERT_EQ(1,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(expected, reverse_scan());
+
+  // One more write raises the read sequence number above S, so the scan
+  // converts the run, and the next scan reads through the new range
+  // tombstone.
+  ASSERT_OK(Delete("k1"));
+  ASSERT_EQ(expected, reverse_scan());
+  ASSERT_EQ(2,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(expected, reverse_scan());
+}
+
+// A converted range tombstone must get a larger sequence number than every
+// entry of an older sorted run, because MergingIterator relies on that. The
+// test builds the case where a conversion right after an ingestion would get
+// the same sequence number as the ingested entries:
+// 1. One file is ingested at global sequence number G. It holds Delete of k61,
+//    k62 and k63 and DeleteRange [k61, k65). The point tombstones are not
+//    covered by the range tombstone, because they have the same sequence
+//    number, so a scan sees a run of 3 visible tombstones.
+// 2. The file overlaps an L0 file, so it lands in L0. A compaction moves both
+//    files into one L1 file. At the same sequence number a range tombstone
+//    sorts before a point key, so the smallest key of the L1 file becomes
+//    (k61, G, kTypeRangeDeletion).
+// 3. With no write after the ingestion, a reverse scan reads at G. A
+//    conversion of [k61, k65) at G would have the same internal key as the
+//    start of the L1 file. Then a later reverse scan that moves from that file
+//    to the file before it, or past the start of L1, leaves a stale range
+//    tombstone entry in MergingIterator's heap.
+// In the second case, the memtable is switched after the ingestion with no
+// write. The new memtable has no ingestion cutoff, and its earliest sequence
+// number is G, so the scan at G must not convert there either.
+// The test checks that the scan at G does not convert, and that a scan after
+// one more write does.
+TEST_F(DBRangeDelTest, NoConversionAtIngestedSequenceNumber) {
+  for (const bool switch_memtable : {false, true}) {
+    SCOPED_TRACE(switch_memtable ? "memtable switched" : "same memtable");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    options.num_levels = 4;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+
+    // L2 holds k60, k62 and k65. k62 keeps the compaction into L1 from dropping
+    // the point tombstones of k61, k62 and k63 and the range tombstone.
+    ASSERT_OK(Put("k60", "v"));
+    ASSERT_OK(Put("k62", "v"));
+    ASSERT_OK(Put("k65", "v"));
+    CompactRangeOptions cro;
+    cro.change_level = true;
+    cro.target_level = 2;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+    // An L0 file that overlaps the ingested file.
+    ASSERT_OK(Put("k64", "v"));
+    ASSERT_OK(Flush());
+    // A memtable key, so that the memtable is a child of MergingIterator. It
+    // does not overlap the ingested file, so the ingestion does not flush.
+    ASSERT_OK(Put("k3", "v"));
+
+    const std::string file = dbname_ + "/ingest.sst";
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.DeleteRange("k61", "k65"));
+    ASSERT_OK(writer.Delete("k61"));
+    ASSERT_OK(writer.Delete("k62"));
+    ASSERT_OK(writer.Delete("k63"));
+    ASSERT_OK(writer.Finish());
+    ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+    const SequenceNumber ingested_seq = db_->GetLatestSequenceNumber();
+
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(&meta);
+    ASSERT_EQ(2, meta.levels[0].files.size());
+    std::vector<std::string> l0_files;
+    for (const auto& f : meta.levels[0].files) {
+      l0_files.push_back(f.name);
+    }
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), l0_files, 1));
+    std::vector<std::vector<FileMetaData>> files;
+    dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files);
+    ASSERT_EQ(0, files[0].size());
+    ASSERT_EQ(1, files[1].size());
+    ParsedInternalKey smallest;
+    ASSERT_OK(ParseInternalKey(files[1][0].smallest.Encode(), &smallest,
+                               /*log_err_key=*/false));
+    ASSERT_EQ("k61", smallest.user_key.ToString());
+    ASSERT_EQ(ingested_seq, smallest.sequence);
+    ASSERT_EQ(kTypeRangeDeletion, smallest.type);
+    if (switch_memtable) {
+      ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    }
+
+    const std::vector<std::string> expected = {"k65", "k60", "k3"};
+    auto reverse_scan = [&]() {
+      std::vector<std::string> keys;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        keys.push_back(iter->key().ToString());
+      }
+      EXPECT_OK(iter->status());
+      return keys;
+    };
+    ASSERT_EQ(ingested_seq, db_->GetLatestSequenceNumber());
+    ASSERT_EQ(expected, reverse_scan());
+    ASSERT_EQ(0,
+              TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ(expected, reverse_scan());
+
+    // One more write raises the read sequence number above G, so the scan
+    // converts the run, and the next scan reads through the new range
+    // tombstone.
+    ASSERT_OK(Delete("k1"));
+    ASSERT_EQ(expected, reverse_scan());
+    ASSERT_EQ(1,
+              TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ(expected, reverse_scan());
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

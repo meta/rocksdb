@@ -1891,8 +1891,14 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   auto earliest_seq = active_mem_->GetEarliestSequenceNumber();
   // Skip if the iterator's snapshot predates the memtable. Otherwise entries
   // added with seqno between sequence_ and earliest_seq will be unintentionally
-  // covered.
-  if (sequence_ < earliest_seq) {
+  // covered. Skip also if sequence_ equals earliest_seq. earliest_seq is a
+  // bound, not a sequence number that only this memtable uses. For example, a
+  // memtable created by a flush or a memtable switch starts with the DB's last
+  // sequence number, so an older memtable or an SST file can hold an entry
+  // with that number. A converted range tombstone must have a larger sequence
+  // number than every entry of an older sorted run (see
+  // MemTable::AddLogicallyRedundantRangeTombstone()).
+  if (sequence_ <= earliest_seq) {
     RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
     return;
   }
