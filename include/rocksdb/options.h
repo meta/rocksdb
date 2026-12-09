@@ -598,6 +598,19 @@ class CompactionService : public Customizable {
   virtual void OnInstallation(const std::string& /*scheduled_job_id*/,
                               CompactionServiceJobStatus /*status*/) {}
 
+  // Like OnInstallation(), plus the installation's status: the error that
+  // failed it (kFailure), why the remote result was declined (kUseLocal), or
+  // OK (kSuccess). For kUseLocal, rely on the status message, not its code.
+  // kSuccess means the result was imported; the compaction can still fail
+  // after that, for example when its output files are verified. RocksDB calls
+  // only this one; the default forwards to OnInstallation(), so services that
+  // override only OnInstallation() keep working.
+  virtual void OnInstallationWithStatus(const std::string& scheduled_job_id,
+                                        CompactionServiceJobStatus status,
+                                        const Status& /*install_status*/) {
+    OnInstallation(scheduled_job_id, status);
+  }
+
   ~CompactionService() override = default;
 };
 
