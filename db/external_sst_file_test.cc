@@ -10,6 +10,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -4329,6 +4330,389 @@ TEST_P(ExternalSSTFileTest,
   }
   Close();
   Destroy(options, true /* delete_cf_paths */);
+}
+
+// A multi column family read without a snapshot must not see part of an atomic
+// ingestion that assigns no new sequence number to some of its files. In these
+// examples, both column families hold only "a" in an SST file, and one
+// IngestExternalFiles() call ingests one file into each of them while the read
+// runs. The read must see the ingestion in both column families. Two cases:
+// - Between the references. Each file holds a new key that overlaps no data,
+//   and no snapshot exists, so both files get sequence number 0 and the latest
+//   sequence number does not move. The ingestion runs after the read has
+//   referenced and checked default, and before it references "other". Without
+//   the check of DBImpl::ingestion_install_epoch_, the read keeps the old
+//   SuperVersion of default and gets the new one of "other".
+// - Mixed sequence numbers. The default file holds a new key and gets
+//   sequence number 0. The "other" file holds "a", which overlaps the SST
+//   file, so it gets the next sequence number S. The ingestion runs after the
+//   read has read its sequence number, which is below S, and before its first
+//   reference. Without the check, the read gets both new SuperVersions, finds
+//   the new key in default, and reads the old "a" in "other", because the new
+//   one is above its sequence number.
+TEST_F(ExternalSSTFileTest,
+       MultiCFReadDoesNotSeePartOfIngestionWithoutNewSequence) {
+  enum class Read { kMultiGet, kNewIterators };
+  struct Case {
+    const char* name;
+    // The reference of a column family before which the ingestion runs.
+    int ingest_before_ref;
+    // Whether the "other" file overlaps the existing "a".
+    bool other_overlaps;
+  };
+  const Case cases[] = {{"between references", 2, false},
+                        {"mixed sequence numbers", 1, true}};
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", "va"));
+  ASSERT_OK(Put(1, "a", "va"));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  int round = 0;
+  for (const Case& c : cases) {
+    for (Read read : {Read::kMultiGet, Read::kNewIterators}) {
+      SCOPED_TRACE(std::string(c.name) + ", read " +
+                   std::to_string(static_cast<int>(read)));
+      const std::string value = "new" + std::to_string(round);
+      const std::string new_key = "x" + std::to_string(round);
+      ++round;
+      const std::vector<std::string> keys = {
+          new_key, c.other_overlaps ? std::string("a") : new_key};
+      std::vector<IngestExternalFileArg> args(2);
+      for (int cf = 0; cf < 2; ++cf) {
+        const std::string file = sst_files_dir_ + "partial_" + value + "_" +
+                                 std::to_string(cf) + ".sst";
+        SstFileWriter writer(EnvOptions(), options, handles_[cf]);
+        ASSERT_OK(writer.Open(file));
+        ASSERT_OK(writer.Put(keys[cf], value));
+        ASSERT_OK(writer.Finish());
+        args[cf].column_family = handles_[cf];
+        args[cf].external_files = {file};
+      }
+      const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+
+      constexpr char kBeforeRef[] = "DBImpl::MultiCFSnapshot::BeforeRefSV";
+      bool ingested = false;
+      int refs = 0;
+      SyncPoint::GetInstance()->SetCallBack(kBeforeRef, [&](void*) {
+        if (ingested || ++refs != c.ingest_before_ref) {
+          return;
+        }
+        ingested = true;
+        ASSERT_OK(db_->IngestExternalFiles(args));
+      });
+      SyncPoint::GetInstance()->EnableProcessing();
+
+      std::vector<std::string> found;
+      std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+      if (read == Read::kMultiGet) {
+        const std::vector<Slice> key_slices = {keys[0], keys[1]};
+        std::vector<std::string> values;
+        const std::vector<Status> statuses =
+            db_->MultiGet(ReadOptions(), cfs, key_slices, &values);
+        for (int cf = 0; cf < 2; ++cf) {
+          found.push_back(statuses[cf].ok() ? values[cf]
+                                            : statuses[cf].ToString());
+        }
+      } else {
+        std::vector<Iterator*> raw;
+        ASSERT_OK(db_->NewIterators(ReadOptions(), cfs, &raw));
+        std::vector<std::unique_ptr<Iterator>> iters(raw.begin(), raw.end());
+        for (int cf = 0; cf < 2; ++cf) {
+          iters[cf]->Seek(keys[cf]);
+          ASSERT_OK(iters[cf]->status());
+          found.push_back(iters[cf]->Valid() && iters[cf]->key() == keys[cf]
+                              ? iters[cf]->value().ToString()
+                              : "NotFound");
+        }
+      }
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearCallBack(kBeforeRef);
+      ASSERT_TRUE(ingested);
+      // Only the "other" file of the mixed case gets a new sequence number.
+      ASSERT_EQ(seq_before + (c.other_overlaps ? 1 : 0),
+                db_->GetLatestSequenceNumber());
+      const std::vector<std::string> expected = {value, value};
+      EXPECT_EQ(expected, found);
+    }
+  }
+}
+
+// A compaction of one column family leads the MANIFEST write group that
+// commits an ingestion into two column families. When the group's MANIFEST
+// write is done, the compaction installs the new SuperVersion of its column
+// family, which has the ingested file, before the ingestion wakes up and
+// installs the SuperVersion of the other column family. A multi column family
+// read without a snapshot in that window must not see the ingestion in one
+// column family only. In this example, the ingested files hold "x", overlap no
+// data and get sequence number 0, so the read sequence number cannot hide
+// them. Schedule:
+// 1. A flush of "blocker" writes the MANIFEST and pauses there.
+// 2. A CompactFiles() of default queues behind it as a MANIFEST writer, and
+//    only then the commit of the prepared ingestion queues behind the
+//    compaction.
+// 3. The flush resumes. The compaction leads the next write group, which also
+//    commits the ingestion. The compaction then installs default's new
+//    SuperVersion and returns.
+// 4. The ingestion wakes up as a follower and pauses with the DB mutex
+//    released. The read runs. Its tries without the DB mutex retry, and its
+//    last try, which holds the DB mutex, waits for the ingestion (the sync
+//    point DBImpl::MultiCFSnapshot:WaitForIngestion lets the ingestion go on).
+// The test identifies the compaction and the ingestion by their threads, and
+// checks that the compaction led the write group, so a different order fails
+// the test instead of letting the read pass without the wait.
+TEST_F(ExternalSSTFileTest, MultiCFReadDuringIngestionCommittedByCompaction) {
+  // kPersistedMultiGet is a batched MultiGet() with kPersistedTier. It holds
+  // the DB mutex on its first try, which is its only try, so it must wait
+  // there. The other two reads wait on their last try.
+  enum class Read { kMultiGet, kNewIterators, kPersistedMultiGet };
+  for (Read read :
+       {Read::kMultiGet, Read::kNewIterators, Read::kPersistedMultiGet}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.max_background_jobs = 8;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other", "blocker"}, options);
+    env_->SetBackgroundThreads(4, Env::Priority::HIGH);
+    ASSERT_OK(Put(0, "a", "old"));
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(Put(0, "k", "old"));
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(Put(1, "k", "old"));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Put(2, "o", "old"));
+    // The compaction moves the file with "a" in default to L1.
+    std::string compaction_input;
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(handles_[0], &meta);
+    for (const auto& file : meta.levels[0].files) {
+      if (file.smallestkey == "a") {
+        compaction_input = file.name;
+      }
+    }
+    ASSERT_FALSE(compaction_input.empty());
+    std::vector<IngestExternalFileArg> args(2);
+    for (int cf = 0; cf < 2; ++cf) {
+      const std::string path =
+          sst_files_dir_ + "grouped_" + std::to_string(cf) + ".sst";
+      SstFileWriter writer(EnvOptions(), options, handles_[cf]);
+      ASSERT_OK(writer.Open(path));
+      ASSERT_OK(writer.Put("x", "new"));
+      ASSERT_OK(writer.Finish());
+      args[cf].column_family = handles_[cf];
+      args[cf].external_files = {path};
+    }
+    std::unique_ptr<FileIngestionHandle> handle;
+    ASSERT_OK(db_->PrepareFileIngestion(args, &handle));
+    const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+    // No background job may write the MANIFEST during the schedule below, so
+    // that the first MANIFEST writer that pauses is the flush of "blocker".
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+    // The schedule state is on the heap, and the callbacks capture a pointer
+    // to it, because background threads of the DB run some of them. It uses
+    // port::Mutex and port::CondVar, whose timed wait TSAN understands.
+    struct Schedule {
+      port::Mutex mu;
+      port::CondVar cv{&mu};
+      bool blocker_writing = false;
+      bool release_blocker = false;
+      bool read_window = false;
+      bool release_ingestion = false;
+      bool read_waited = false;
+      int locked_tries = 0;
+      std::thread::id compaction_thread;
+      std::thread::id ingestion_thread;
+      bool compaction_queued = false;
+      bool ingestion_queued = false;
+      bool compaction_led = false;
+      bool ingestion_led = false;
+    };
+    const auto schedule = std::make_unique<Schedule>();
+    Schedule* const st = schedule.get();
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", [st](void*) {
+          MutexLock l(&st->mu);
+          const std::thread::id self = std::this_thread::get_id();
+          st->compaction_queued |= self == st->compaction_thread;
+          st->ingestion_queued |= self == st->ingestion_thread;
+          st->cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone", [st](void*) {
+          MutexLock l(&st->mu);
+          const std::thread::id self = std::this_thread::get_id();
+          st->compaction_led |= self == st->compaction_thread;
+          st->ingestion_led |= self == st->ingestion_thread;
+          st->cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifestStart", [st](void*) {
+          MutexLock l(&st->mu);
+          if (st->blocker_writing) {
+            return;
+          }
+          st->blocker_writing = true;
+          st->cv.SignalAll();
+          while (!st->release_blocker) {
+            st->cv.Wait();
+          }
+        });
+    // The ingestion, a follower in the compaction's write group, pauses here
+    // with the DB mutex released. Other followers go on.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone", [st](void* arg) {
+          {
+            MutexLock l(&st->mu);
+            if (st->read_window ||
+                std::this_thread::get_id() != st->ingestion_thread) {
+              return;
+            }
+            st->read_window = true;
+            st->cv.SignalAll();
+          }
+          auto* db_mutex = static_cast<InstrumentedMutex*>(arg);
+          db_mutex->Unlock();
+          {
+            MutexLock l(&st->mu);
+            while (!st->release_ingestion) {
+              st->cv.Wait();
+            }
+          }
+          db_mutex->Lock();
+        });
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::MultiCFSnapshot::LastTry",
+                                          [st](void*) {
+                                            MutexLock l(&st->mu);
+                                            ++st->locked_tries;
+                                          });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::MultiCFSnapshot:WaitForIngestion", [st](void*) {
+          MutexLock l(&st->mu);
+          st->read_waited = true;
+          st->release_ingestion = true;
+          st->cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Each wait of the test thread for the schedule is bounded, so a wrong
+    // schedule fails the test instead of hanging it. The read's own wait on
+    // bg_cv_ is not bounded; the WaitForIngestion callback lets the ingestion
+    // go on before that wait starts.
+    const auto wait_for = [st](const std::function<bool()>& pred) {
+      const uint64_t deadline_us =
+          SystemClock::Default()->NowMicros() + 5 * 60 * 1000 * 1000;
+      MutexLock l(&st->mu);
+      while (!pred()) {
+        if (st->cv.TimedWait(deadline_us)) {
+          return pred();
+        }
+      }
+      return true;
+    };
+    port::Thread blocker;
+    port::Thread compaction;
+    port::Thread ingestion;
+    Defer release_all([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->release_blocker = true;
+        st->release_ingestion = true;
+        st->cv.SignalAll();
+      }
+      for (auto* t : {&blocker, &compaction, &ingestion}) {
+        if (t->joinable()) {
+          t->join();
+        }
+      }
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+
+    blocker = port::Thread([&]() { EXPECT_OK(Flush(2)); });
+    ASSERT_TRUE(wait_for([st] { return st->blocker_writing; }));
+    compaction = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->compaction_thread = std::this_thread::get_id();
+      }
+      EXPECT_OK(db_->CompactFiles(CompactionOptions(), handles_[0],
+                                  {compaction_input}, 1));
+    });
+    ASSERT_TRUE(wait_for([st] { return st->compaction_queued; }));
+    ingestion = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->ingestion_thread = std::this_thread::get_id();
+      }
+      EXPECT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+    });
+    ASSERT_TRUE(wait_for([st] { return st->ingestion_queued; }));
+    {
+      MutexLock l(&st->mu);
+      st->release_blocker = true;
+      st->cv.SignalAll();
+    }
+    ASSERT_TRUE(
+        wait_for([st] { return st->read_window || st->ingestion_led; }));
+    {
+      MutexLock l(&st->mu);
+      ASSERT_TRUE(st->compaction_led);
+      ASSERT_FALSE(st->ingestion_led);
+    }
+    // CompactFiles() returns after it installs default's new SuperVersion,
+    // which has the ingested file of default.
+    compaction.join();
+
+    std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+    std::vector<std::string> found;
+    if (read == Read::kMultiGet) {
+      std::vector<std::string> values;
+      const std::vector<Status> statuses =
+          db_->MultiGet(ReadOptions(), cfs, {Slice("x"), Slice("x")}, &values);
+      for (int cf = 0; cf < 2; ++cf) {
+        found.push_back(statuses[cf].ok() ? values[cf]
+                                          : statuses[cf].ToString());
+      }
+    } else if (read == Read::kPersistedMultiGet) {
+      ReadOptions ro;
+      ro.read_tier = kPersistedTier;
+      Slice keys[] = {"x", "x"};
+      PinnableSlice values[2];
+      Status statuses[2];
+      db_->MultiGet(ro, /*num_keys=*/2, cfs.data(), keys, values, statuses);
+      for (int cf = 0; cf < 2; ++cf) {
+        found.push_back(statuses[cf].ok() ? values[cf].ToString()
+                                          : statuses[cf].ToString());
+      }
+    } else {
+      std::vector<Iterator*> raw;
+      ASSERT_OK(db_->NewIterators(ReadOptions(), cfs, &raw));
+      std::vector<std::unique_ptr<Iterator>> iters(raw.begin(), raw.end());
+      for (auto& iter : iters) {
+        iter->Seek("x");
+        ASSERT_OK(iter->status());
+        found.push_back(iter->Valid() && iter->key() == "x"
+                            ? iter->value().ToString()
+                            : "NotFound");
+      }
+    }
+    const std::vector<std::string> expected = {"new", "new"};
+    EXPECT_EQ(expected, found);
+    {
+      MutexLock l(&st->mu);
+      EXPECT_TRUE(st->read_waited);
+      // Only the try that waited held the DB mutex.
+      EXPECT_EQ(1, st->locked_tries);
+      st->release_ingestion = true;
+      st->cv.SignalAll();
+    }
+    ingestion.join();
+    // The ingested files got sequence number 0.
+    ASSERT_EQ(seq_before, db_->GetLatestSequenceNumber());
+  }
 }
 
 TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamiliesPrepareFail) {
