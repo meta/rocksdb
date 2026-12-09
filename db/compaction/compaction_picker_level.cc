@@ -491,6 +491,20 @@ void LevelCompactionBuilder::SetupOtherFilesWithRoundRobinExpansion() {
     if (start_lvl_curr_bytes_to_compact > start_lvl_max_bytes_to_compact) {
       return;
     }
+    // ExpandInputsToCleanCut() may have pulled in files after `f`, when `f`
+    // starts a chain of files whose boundaries share user keys. Continue after
+    // the last selected file, so that no file is added twice. A file added
+    // twice would end the input list with an earlier file, which shortens the
+    // key range that ExpandInputsToCleanCut() computes and can give a set that
+    // splits a user key.
+    while (i + 1 < level_files.size() &&
+           level_files[i] != start_level_inputs_.files.back()) {
+      ++i;
+    }
+    // ExpandInputsToCleanCut() refills the list in level order and keeps `f`,
+    // so the last selected file is at or after `f`, and the search above always
+    // finds it.
+    assert(level_files[i] == start_level_inputs_.files.back());
   }
 }
 

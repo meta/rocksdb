@@ -14069,6 +14069,29 @@ TEST_F(DBCompactionTest, ReadTriggeredCompaction) {
   }
 }
 
+namespace {
+// Runs a manual L0->L1 compaction for the round-robin tests below and starts a
+// new output file before entry `n` when `cut_before(n)` returns true. Entries
+// count from 0, in the order that the compaction writes them. With the right
+// data, the cuts make adjacent L1 files share boundary user keys.
+void CompactL0WithOutputCuts(DBImpl* db,
+                             const std::function<bool(int)>& cut_before) {
+  std::atomic<int> entry_count{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
+        auto* p = static_cast<std::pair<bool*, const Slice>*>(arg);
+        if (cut_before(entry_count.fetch_add(1))) {
+          *(p->first) = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db->TEST_CompactRange(0, nullptr, nullptr);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+}
+}  // namespace
+
 // Regression test for a bug in SetupOtherFilesWithRoundRobinExpansion where
 // duplicate files are added to the compaction input, corrupting
 // ExpandInputsToCleanCut and violating the clean-cut invariant. The bug
@@ -14103,19 +14126,7 @@ TEST_F(DBCompactionTest, RoundRobinCleanCutWithSharedBoundary) {
   // user keys is needed so that ExpandInputsToCleanCut expands the picked
   // file to multiple files, and the duplicate in the round-robin loop causes
   // GetRange to return a truncated range that drops files from the set.
-  std::atomic<int> key_count{0};
-  SyncPoint::GetInstance()->SetCallBack(
-      "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
-        auto* p = static_cast<std::pair<bool*, const Slice>*>(arg);
-        int n = key_count.fetch_add(1);
-        if (n > 0 && n % 3 == 0) {
-          *(p->first) = true;
-        }
-      });
-  SyncPoint::GetInstance()->EnableProcessing();
-  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
+  CompactL0WithOutputCuts(dbfull(), [](int n) { return n > 0 && n % 3 == 0; });
 
   ColumnFamilyMetaData cf_meta;
   db_->GetColumnFamilyMetaData(&cf_meta);
@@ -14131,6 +14142,89 @@ TEST_F(DBCompactionTest, RoundRobinCleanCutWithSharedBoundary) {
   for (int k = 0; k < 3; k++) {
     ASSERT_EQ(Get("key" + std::to_string(k)), "v4");
   }
+}
+
+// Same invariant as RoundRobinCleanCutWithSharedBoundary, but the shared
+// boundary chain starts at the first file that the round-robin loop adds. The
+// first file of the pick, [a], comes from PickFileToCompact(). So it is
+// ExpandInputsToCleanCut() inside the loop that pulls in the rest of the chain,
+// and the loop must not then add those files again.
+TEST_F(DBCompactionTest, RoundRobinCleanCutWhenLoopExpandsChain) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.compaction_pri = kRoundRobin;
+  options.level_compaction_dynamic_level_bytes = false;
+  options.max_bytes_for_level_base = 100;
+  options.disable_auto_compactions = true;
+  // A non-empty compression_per_level keeps the round-robin pick from being
+  // extended as a trivial move, so it goes through the expansion loop.
+  options.compression_per_level.assign(options.num_levels, kNoCompression);
+  DestroyAndReopen(options);
+
+  const std::vector<std::string> chain_keys = {"c", "d", "e", "f"};
+  for (const auto& k : chain_keys) {
+    ASSERT_OK(Put(k, "v1"));
+  }
+  // Two overlapping L0 files, so L0->L1 is a real compaction, not a move.
+  ASSERT_OK(Flush());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put("a", "new"));
+  ASSERT_OK(Put("b", "v"));
+  for (const auto& k : chain_keys) {
+    ASSERT_OK(Put(k, "v2"));
+  }
+  ASSERT_OK(Put("g", "v"));
+  // The loop must go on after the chain is pulled in, so a file must follow
+  // the chain. Any file of at least max_bytes_for_level_base (100 bytes) keeps
+  // the size limit from stopping the loop at the chain.
+  ASSERT_OK(Put("z", std::string(10000, 'z')));
+  ASSERT_OK(Flush());
+
+  // Compaction input order is a, b, c@v2, c@v1, d@v2, d@v1, e@v2, e@v1, f@v2,
+  // f@v1, g, z. Cutting before entries 1, 3, 5, 7, 9 and 11 gives the L1 files
+  // [a] [b c] [c d] [d e] [e f] [f g] [z]: the first file stands alone and the
+  // next five are chained by shared user keys.
+  const std::set<int> cut_before = {1, 3, 5, 7, 9, 11};
+  CompactL0WithOutputCuts(dbfull(),
+                          [&](int n) { return cut_before.count(n) > 0; });
+  db_->ReleaseSnapshot(snapshot);
+
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  std::vector<std::pair<std::string, std::string>> l1_ranges;
+  for (const auto& file : cf_meta.levels[1].files) {
+    l1_ranges.emplace_back(file.smallestkey, file.largestkey);
+  }
+  const std::vector<std::pair<std::string, std::string>> expected_l1_ranges = {
+      {"a", "a"}, {"b", "c"}, {"c", "d"}, {"d", "e"},
+      {"e", "f"}, {"f", "g"}, {"z", "z"}};
+  ASSERT_EQ(l1_ranges, expected_l1_ranges);
+
+  // Records the number of L1 input files of the first size-triggered pick from
+  // L1. That pick must hold [a], the five chain files and [z], which shows that
+  // the loop ran past the chain.
+  size_t first_l1_pick_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr && first_l1_pick_files == 0 && c->start_level() == 1 &&
+            c->compaction_reason() == CompactionReason::kLevelMaxLevelSize) {
+          first_l1_pick_files = c->num_input_files(0);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(dbfull()->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(first_l1_pick_files, 7U);
+
+  ASSERT_EQ(Get("a"), "new");
+  ASSERT_EQ(Get("b"), "v");
+  for (const auto& k : chain_keys) {
+    ASSERT_EQ(Get(k), "v2");
+  }
+  ASSERT_EQ(Get("g"), "v");
 }
 
 // Regression test:

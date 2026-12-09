@@ -5374,6 +5374,73 @@ TEST_F(CompactionPickerU64TsTest, UniversalPickCompactionWithFullHistoryTsLow) {
   ASSERT_EQ(2U, compaction->num_input_files(0));
 }
 
+// With compaction_pri = kRoundRobin, the expansion loop adds the next L1 file
+// to the pick, and ExpandInputsToCleanCut() pulls in the chain of files that
+// share boundary user keys with it. The loop must then continue after the
+// chain, and must not add a chain file a second time.
+//
+// Each shared boundary is one user key with two timestamps: the left file ends
+// with the newer version and the right file starts with the older one. The
+// file sizes in this example are chosen so that the size limit stops the loop
+// only after the last file:
+//   L1: 11 [a] 12 [b c] 13 [c d] 14 [d e] 15 [e f] 16 [f g] 17 [z]
+//   L2: 21 [a]
+// The pick starts at file 11 (no cursor). The loop adds file 12, which pulls
+// in files 13 to 16, and then adds file 17.
+TEST_F(CompactionPickerU64TsTest, RoundRobinExpansionSkipsFilesAlreadyPicked) {
+  ioptions_.compaction_pri = kRoundRobin;
+  mutable_cf_options_.max_compaction_bytes = 100000000u;
+  // L1 holds 1600 bytes, so the pick may take up to 1500 bytes. Files 11 to 16
+  // hold 600 bytes, so the loop goes on to file 17.
+  mutable_cf_options_.max_bytes_for_level_base = 100;
+  mutable_cf_options_.max_bytes_for_level_multiplier = 10;
+  NewVersionStorage(6, kCompactionStyleLevel);
+  vstorage_->ResizeCompactCursors(6);
+
+  const std::string old_ts = MakeU64Timestamp(1);
+  const std::string new_ts = MakeU64Timestamp(2);
+  auto add_file = [&](int level, uint32_t file_number, const char* smallest,
+                      const char* largest, uint64_t file_size,
+                      const std::string& ts_of_smallest,
+                      const std::string& ts_of_largest) {
+    Add(level, file_number, smallest, largest, file_size, /*path_id=*/0,
+        /*smallest_seq=*/100, /*largest_seq=*/100,
+        /*compensated_file_size=*/0, /*marked_for_compact=*/false,
+        Temperature::kUnknown, kUnknownOldestAncestorTime,
+        kUnknownNewestKeyTime, ts_of_smallest, ts_of_largest);
+  };
+  add_file(1, 11U, "a", "a", 100U, old_ts, old_ts);
+  add_file(1, 12U, "b", "c", 100U, old_ts, new_ts);
+  add_file(1, 13U, "c", "d", 100U, old_ts, new_ts);
+  add_file(1, 14U, "d", "e", 100U, old_ts, new_ts);
+  add_file(1, 15U, "e", "f", 100U, old_ts, new_ts);
+  add_file(1, 16U, "f", "g", 100U, old_ts, old_ts);
+  add_file(1, 17U, "z", "z", 1000U, old_ts, old_ts);
+  // An L2 file under file 11 keeps the pick from becoming a trivial move.
+  add_file(2, 21U, "a", "a", 100U, old_ts, old_ts);
+  UpdateVersionStorageInfo();
+
+  LevelCompactionPicker local_level_compaction_picker =
+      LevelCompactionPicker(ioptions_, &icmp_);
+  std::unique_ptr<Compaction> compaction(
+      local_level_compaction_picker.PickCompaction(
+          cf_name_, mutable_cf_options_, mutable_db_options_,
+          /*existing_snapshots=*/{}, /*snapshot_checker=*/nullptr,
+          vstorage_.get(), &log_buffer_, /*full_history_ts_low=*/""));
+  ASSERT_NE(nullptr, compaction);
+  ASSERT_EQ(1, compaction->start_level());
+  ASSERT_EQ(2, compaction->output_level());
+  std::vector<uint64_t> start_level_files;
+  for (size_t i = 0; i < compaction->num_input_files(0); ++i) {
+    start_level_files.push_back(compaction->input(0, i)->fd.GetNumber());
+  }
+  const std::vector<uint64_t> expected_start_level_files = {11U, 12U, 13U, 14U,
+                                                            15U, 16U, 17U};
+  ASSERT_EQ(expected_start_level_files, start_level_files);
+  ASSERT_EQ(1U, compaction->num_input_files(1));
+  ASSERT_EQ(21U, compaction->input(1, 0)->fd.GetNumber());
+}
+
 // ============================================================================
 // FIFO Ratio-Based Compaction Picker Unit Tests
 // Tests the actual FIFOCompactionPicker with use_kv_ratio_compaction option
