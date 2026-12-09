@@ -792,6 +792,19 @@ def _dump_record(struct_name: str, header: Path) -> dict:
                 and node.get("name") == struct_name
                 and node.get("completeDefinition")
             ):
+                for sub in walk_ast(node):
+                    # Work through the "kind" of the sub, implement use of the comments.
+                    # Remove each kind from the loop when we're done, then remove the loop.
+                    if (
+                        sub.get("kind") in ("FieldDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXRecordDecl")
+                    ):
+                        for child in sub.get("inner", []):
+                            if (
+                                child.get("kind") in ("FullComment")
+                            ):
+                                print(f'Node {sub.get("kind")} {sub.get("name")}')
+                                for com in walk_ast(child):
+                                    print(f'Comment {com.get("kind")} {com.get("name")} {com.get("text")}')
                 return node
     raise RuntimeError(f"Could not find AST definition for {struct_name}")
 
@@ -807,15 +820,28 @@ def _public_base_names(node: dict) -> list[str]:
             names.append(simple)
     return names
 
+def _declaration_comments(node: dict) -> list[list[str]]:
+    for child in node.get("inner", []):
+        if (child.get("kind") in ("FullComment")):
+            paras = []                    
+            for para in child.get("inner", []):
+                if (para.get("kind") in ("ParagraphComment")):
+                    texts = []
+                    for text in walk_ast(para):
+                        if (text.get("kind") in ("TextComment") and text.get("text")):
+                            texts.append(text.get("text"))
+                    if len(texts) > 0:
+                        paras.append(texts)
+            return paras       
 
-def discover_fields(family: FamilyConfig) -> list[tuple[str, str]]:
+def discover_fields(family: FamilyConfig) -> list[tuple[str, str, list[list[str]]]]:
     # Include fields inherited from public base classes that are not themselves
     # managed families, so a family whose fields live in a shared base (e.g.
     # BackupEngineOptions : CheckpointOrBackupEngineOptions) still exposes them.
     # Base fields precede own fields, matching C++ subobject layout. Managed
     # bases are skipped so each managed family owns exactly its own fields (e.g.
     # ColumnFamilyOptions does not absorb AdvancedColumnFamilyOptions).
-    fields: list[tuple[str, str]] = []
+    fields: list[tuple[str, str, list[list[str]]]] = []
     seen_bases: set[str] = set()
 
     def collect(struct_name: str) -> None:
@@ -852,12 +878,14 @@ def discover_fields(family: FamilyConfig) -> list[tuple[str, str]]:
             else:
                 members = []
             for member in members:
+                comments = _declaration_comments(child)
                 fields.append(
                     (
                         member["name"],
                         _normalize_qual_type(
                             member["type"]["qualType"], struct_name
                         ),
+                        comments
                     )
                 )
 
@@ -930,7 +958,7 @@ def scalar_return_type(qual_type: str) -> str | None:
     return None
 
 
-def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) -> list[dict] | None:
+def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, comments: list[list[str]]) -> list[dict] | None:
     expr = family.field_expr_format.format(
         receiver_name=family.c_receiver_name, field_name=field_name
     )
@@ -947,6 +975,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_type": c_type,
                 "value_name": "v",
                 "field": expr,
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
@@ -955,6 +984,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "receiver_name": family.c_receiver_name,
                 "return_type": c_type,
                 "expr": expr,
+                "comments": comments,
             },
         ]
 
@@ -969,6 +999,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_type": scalar_type,
                 "value_name": "v",
                 "field": expr,
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
@@ -977,6 +1008,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "receiver_name": family.c_receiver_name,
                 "return_type": scalar_type,
                 "expr": expr,
+                "comments": comments,
             },
         ]
 
@@ -990,6 +1022,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_type": "const char*",
                 "value_name": "v",
                 "field": expr,
+                "comments": comments,
             },
             {
                 "kind": "string_field_getter",
@@ -999,7 +1032,8 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "len_type": "size_t*",
                 "len_name": "size",
                 "expr": expr,
-            },
+                "comments": comments,
+           },
         ]
 
     if qual_type == "std::chrono::microseconds":
@@ -1013,6 +1047,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_name": "microseconds",
                 "field": expr,
                 "value_expr": "std::chrono::microseconds(microseconds)",
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
@@ -1021,6 +1056,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "receiver_name": family.c_receiver_name,
                 "return_type": "uint64_t",
                 "expr": f"{expr}.count()",
+                "comments": comments,
             },
         ]
 
@@ -1035,6 +1071,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_name": "v",
                 "field": expr,
                 "value_expr": f"static_cast<decltype({expr})>(v)",
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
@@ -1043,6 +1080,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "receiver_name": family.c_receiver_name,
                 "return_type": family.enum_c_type,
                 "expr": f"static_cast<{family.enum_c_type}>({expr})",
+                "comments": comments,
             },
         ]
 
@@ -1050,7 +1088,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
 
 
 def build_metadata_specs(
-    family: FamilyConfig, field_name: str, qual_type: str
+    family: FamilyConfig, field_name: str, qual_type: str, comments: list[list[str]]
 ) -> list[dict] | None:
     expr = family.field_expr_format.format(
         receiver_name=family.c_receiver_name, field_name=field_name
@@ -1067,6 +1105,7 @@ def build_metadata_specs(
                 "len_type": "size_t*",
                 "len_name": "size",
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1078,6 +1117,7 @@ def build_metadata_specs(
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1090,6 +1130,7 @@ def build_metadata_specs(
                 "receiver_name": family.c_receiver_name,
                 "return_type": "unsigned char",
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1103,6 +1144,7 @@ def build_metadata_specs(
                 "receiver_name": family.c_receiver_name,
                 "return_type": scalar_type,
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1115,6 +1157,7 @@ def build_metadata_specs(
                 "receiver_name": family.c_receiver_name,
                 "return_type": family.enum_c_type,
                 "expr": f"static_cast<{family.enum_c_type}>({expr})",
+                "comments": comments,
             }
         ]
 
@@ -1151,14 +1194,14 @@ def apply_abi_type_overrides(specs: list[dict] | None) -> list[dict] | None:
     return specs
 
 
-def build_specs(family: FamilyConfig, field_name: str, qual_type: str) -> list[dict] | None:
+def build_specs(family: FamilyConfig, field_name: str, qual_type: str, comments: list[list[str]]) -> list[dict] | None:
     if family.mode == "options":
         return apply_abi_type_overrides(
-            build_option_specs(family, field_name, qual_type)
+            build_option_specs(family, field_name, qual_type, comments)
         )
     if family.mode == "metadata":
         return apply_abi_type_overrides(
-            build_metadata_specs(family, field_name, qual_type)
+            build_metadata_specs(family, field_name, qual_type, comments)
         )
     raise ValueError(f"Unknown family mode: {family.mode}")
 
@@ -1252,7 +1295,7 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
         for family in output_group.families:
             fields = discover_fields(family)
             blocked_fields = blocklist.get(family.struct_name, {})
-            discovered_field_names = {field_name for field_name, _ in fields}
+            discovered_field_names = {field_name for field_name, _, _ in fields}
             for blocked_field_name in sorted(blocked_fields):
                 if blocked_field_name not in discovered_field_names:
                     errors.append(
@@ -1260,10 +1303,10 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
                         f"{family.struct_name}.{blocked_field_name} not found in "
                         f"{family.header.relative_to(ROOT)}"
                     )
-            for field_name, qual_type in fields:
+            for field_name, qual_type, comments in fields:
                 if field_name in blocked_fields:
                     continue
-                specs = build_specs(family, field_name, qual_type)
+                specs = build_specs(family, field_name, qual_type, comments)
                 if specs is None:
                     errors.append(
                         "unsupported field in managed family: "

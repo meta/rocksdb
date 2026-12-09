@@ -4,6 +4,7 @@ import static org.rocksdb.japigen.function.Functions.javaTypeOf;
 
 import java.util.List;
 import java.util.Optional;
+import org.apache.commons.text.StringEscapeUtils;
 import org.rocksdb.japigen.CFunction;
 
 public class Receiver extends AnalysedFunction {
@@ -68,6 +69,24 @@ public class Receiver extends AnalysedFunction {
         String.format("Expected a subclass of %s with formatReceiver() supported", getClass()));
   }
 
+  void formatComment(StringBuilder sb, String commentType) {
+    sb.append("/**\n").append(" * ").append(commentType).append("\n");
+    var comments = cFunction.comments();
+    int count = comments == null ? 0 : comments.stream().mapToInt(List::size).sum();
+    if (count > 0) {
+      for (List<String> block : comments) {
+        if (!block.isEmpty()) {
+          sb.append(" *\n");
+        }
+        for (String text : block) {
+          // expect text to come with its own spacing
+          sb.append(" *").append(StringEscapeUtils.escapeHtml4(text)).append("\n");
+        }
+      }
+    }
+    sb.append(" */\n");
+  }
+
   static class Getter extends Receiver {
     Getter(String source, CFunction cFunction) {
       super(source, cFunction);
@@ -75,7 +94,7 @@ public class Receiver extends AnalysedFunction {
 
     @Override
     public void formatReceiver(StringBuilder sb, String receiverName) {
-      sb.append("// GETTER\n");
+      formatComment(sb, "GETTER");
       sb.append(String.format(
           """
         public %s %s() {
@@ -98,8 +117,7 @@ public class Receiver extends AnalysedFunction {
 
     @Override
     public void formatReceiver(StringBuilder sb, String receiverName) {
-      sb.append("// STRING GETTER\n");
-      sb.append(String.format("// TODO STRING_GET() %s\n", cFunction));
+      formatComment(sb, "STRING GETTER");
       sb.append(String.format("""
         public String %s() {
         MemorySegment sizeSegment = FFMArena.smallAuto().allocate(ValueLayout.JAVA_LONG, 1L);
@@ -122,6 +140,7 @@ public class Receiver extends AnalysedFunction {
     public void formatReceiver(StringBuilder sb, String receiverName) {
       // There are only 2? of these.
       // Emit a comment, but do not emit a method.
+      formatComment(sb, "STATUS GETTER");
       sb.append("// STATUS GETTER is not currently implemented\n");
       sb.append(String.format("// TODO STATUS_GET() %s\n", cFunction));
     }
@@ -134,7 +153,7 @@ public class Receiver extends AnalysedFunction {
 
     @Override
     public void formatReceiver(StringBuilder sb, String receiverName) {
-      sb.append("// SETTER\n");
+      formatComment(sb, "SETTER");
       sb.append(String.format("""
         public void %s(%s %s) {
         %s(%s,%s);
