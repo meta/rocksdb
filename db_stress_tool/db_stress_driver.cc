@@ -10,9 +10,13 @@
 
 #include "db_stress_tool/db_stress_shared_state.h"
 #ifdef GFLAGS
+#include <memory>
 #include <mutex>
+#include <string>
 
 #include "db_stress_tool/db_stress_common.h"
+#include "port/port.h"
+#include "rocksdb/env.h"
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -6,8 +6,11 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
+#include <tuple>
 
 #include "rocksdb/compression_type.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "util/autovector.h"

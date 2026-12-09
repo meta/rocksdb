@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +16,7 @@
 
 #include "logging/log_buffer.h"
 #include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 

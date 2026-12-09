@@ -20,6 +20,7 @@
 #include <functional>
 #include <mutex>
 #include <queue>
+#include <utility>
 
 #include "rocksdb/rocksdb_namespace.h"
 

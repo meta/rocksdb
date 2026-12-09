@@ -9,22 +9,49 @@
 
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstring>
 #include <deque>
+#include <memory>
+#include <set>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "db/dbformat.h"
 #include "env/composite_env_wrapper.h"
 #include "file/writable_file_writer.h"
+#include "port/port.h"
+#include "rocksdb/advanced_compression.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/data_structure.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/types.h"
 #include "table/internal_iterator.h"
+#include "util/cast_util.h"
+#include "util/coding.h"
+#include "util/coding_lean.h"
+#include "util/compression.h"
 #include "util/defer.h"
+#include "util/hash.h"
 #include "util/mutexlock.h"
+#include "util/random.h"
 
 #ifdef ROCKSDB_UNITTESTS_WITH_CUSTOM_OBJECTS_FROM_STATIC_LIBS
 extern "C" {

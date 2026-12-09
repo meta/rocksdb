@@ -113,6 +113,26 @@ class TableReader {
                                    const Slice& start, const Slice& end,
                                    TableReaderCaller caller) = 0;
 
+  // Like ApproximateSize(), but when supported by the table format, refines
+  // small ranges (see BlockBasedTable::ApproximateSizeSubBlock() for Cases 1-4
+  // and error rules) by seeking within boundary data blocks (with
+  // `fill_cache = false`).
+  //
+  // Returns true and writes `*out_size` when handled by this table format;
+  // returns false when this table format does not support sub-block refinement
+  // so the caller can fall back to its default per-file estimation path.
+  // When `end_past_file` is true, the caller has already determined that `end`
+  // is strictly past the table's largest key.
+  // Non-cache-miss data-block read errors are recorded in `*out_status` when
+  // non-null.
+  virtual bool ApproximateSizeSubBlock(
+      const ReadOptions& /*read_options*/, const Slice& /*start*/,
+      const Slice& /*end*/, TableReaderCaller /*caller*/,
+      bool /*block_cache_only*/, bool /*end_past_file*/, uint64_t* /*out_size*/,
+      Status* /*out_status*/) {
+    return false;
+  }
+
   struct Anchor {
     Anchor(const Slice& _user_key, size_t _range_size)
         : user_key(_user_key.ToStringView()), range_size(_range_size) {}

@@ -12,8 +12,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
+#include <initializer_list>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "memory/allocator.h"
 #include "memtable/flush_initiator.h"

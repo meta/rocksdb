@@ -6,13 +6,20 @@
 #include "cache/compressed_secondary_cache.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 
 #include "memory/memory_allocator_impl.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/statistics_impl.h"
+#include "rocksdb/statistics.h"
+#include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/compression.h"
+#include "util/mutexlock.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {

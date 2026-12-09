@@ -47,6 +47,7 @@ namespace ROCKSDB_NAMESPACE {
 class Cache;
 class FilterBlockReader;
 class FullFilterBlockReader;
+class PartitionIndexReader;
 class Footer;
 class InternalKeyComparator;
 class Iterator;
@@ -372,6 +373,38 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   uint64_t ApproximateSize(const ReadOptions& read_options, const Slice& start,
                            const Slice& end, TableReaderCaller caller) override;
 
+  // Like ApproximateSize(), with sub-block refinement for small ranges.
+  //
+  // The index-only estimate is `offset(end block) - offset(start block)`, which
+  // counts the entire start block and none of the end block:
+  //   data blocks:  | B0 | B1 | B2 | B3 |   (B3 is the last block)
+  //   Case 1 (same block):           [s..e]         refine within that block
+  //   Case 2 (start in last block,
+  //           end past file / index):[s..|          refine tail of last block
+  //   Case 3 (adjacent blocks):   [s..|..e]         tail of start + head of end
+  //   Case 4 (1+ full blocks between, or start
+  //           <= B2 with end past):[s..|####|..e]   index-only estimate, no
+  //                                                 data-block reads
+  //
+  // When `end_past_file` is true, index Seek(end) is skipped and `end` is
+  // treated as past the last data block (avoiding shortened last-block index
+  // successors keeping Seek(end) valid on the last block).
+  //
+  // Errors:
+  // - If an index read fails, returns false without setting `*out_status` so
+  //   the caller falls back to the kNone per-file estimate.
+  // - If `block_cache_only` is true and a boundary data block is not cached
+  //   (Status::Incomplete), falls back to the index-only estimate (which is 0
+  //   for Case 1).
+  // - Any other data-block error (in both `block_cache_only` and full-read
+  //   modes) sets `*out_status` and writes `*out_size = 0`; the caller then
+  //   fails the entire GetApproximateSizes() call.
+  bool ApproximateSizeSubBlock(const ReadOptions& read_options,
+                               const Slice& start, const Slice& end,
+                               TableReaderCaller caller, bool block_cache_only,
+                               bool end_past_file, uint64_t* out_size,
+                               Status* out_status) override;
+
   Status ApproximateKeyAnchors(const ReadOptions& read_options,
                                std::vector<Anchor>& anchors) override;
 
@@ -532,6 +565,7 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   friend class FilterBlockReaderCommon;
 
   friend class PartitionIndexReader;
+  friend class FastPartitionIndexGetIter;
 
   friend class UncompressionDictReader;
 
@@ -754,6 +788,24 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
       const InternalIteratorBase<IndexValue>& index_iter,
       uint64_t data_size) const;
 
+  // Estimate the portion of `block_span` covered by `[start, end)` within the
+  // data block at `handle`. `block_span` is the number of bytes this block
+  // takes in the SST data section: the next block's offset (or `data_size` for
+  // the last block) minus this block's offset. It includes the block trailer
+  // (and any alignment padding), so the result uses the same units as the
+  // index-only estimate. Passing nullptr for `start` or `end` uses the
+  // beginning or end of the block, respectively.
+  // Returns true and writes *out_bytes on success; returns false on block-cache
+  // miss (when `block_cache_only` is true) or read/corruption error (recording
+  // non-cache-miss errors in *out_status when non-null).
+  bool ApproximateDataBlockRangeBytes(const ReadOptions& read_options,
+                                      const BlockHandle& handle,
+                                      uint64_t block_span, const Slice* start,
+                                      const Slice* end, bool block_cache_only,
+                                      BlockCacheLookupContext* lookup_context,
+                                      double* out_bytes,
+                                      Status* out_status) const;
+
   // Helper functions for DumpTable()
   Status DumpIndexBlock(std::ostream& out_stream);
   Status DumpDataBlocks(std::ostream& out_stream,
@@ -856,6 +908,8 @@ struct BlockBasedTable::Rep {
   Slice udi_index_contents;
 
   std::unique_ptr<IndexReader> index_reader;
+  // Non-null when `index_reader` is an unwrapped `PartitionIndexReader`.
+  const PartitionIndexReader* partition_index_reader = nullptr;
   std::unique_ptr<FilterBlockReader> filter;
   std::unique_ptr<UncompressionDictReader> uncompression_dict_reader;
 

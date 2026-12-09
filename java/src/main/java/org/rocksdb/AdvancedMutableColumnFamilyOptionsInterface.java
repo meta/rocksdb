@@ -129,6 +129,27 @@ public interface AdvancedMutableColumnFamilyOptionsInterface<
   int minTombstonesForRangeConversion();
 
   /**
+   * Sets the number of range tombstones in the active memtable at which read-path range
+   * tombstone conversions stop invalidating the cache. Applies when read-path conversion
+   * is enabled. The count includes user-issued and converted range tombstones. The
+   * default is 300. Set to 0 to disable the threshold.
+   *
+   * @param threshold the range tombstone count, represented as an unsigned int
+   * @return the reference to the current options
+   */
+  @Experimental("Caution: the range tombstone conversion cache threshold is experimental")
+  T setRangeTombstoneConversionCacheInvalidationThreshold(int threshold);
+
+  /**
+   * Returns the range tombstone count at which read-path range tombstone conversions stop
+   * invalidating the cache.
+   *
+   * @return the threshold as an unsigned int, or 0 if disabled
+   */
+  @Experimental("Caution: the range tombstone conversion cache threshold is experimental")
+  int rangeTombstoneConversionCacheInvalidationThreshold();
+
+  /**
    * Enable whole key bloom filter in memtable. Note this will only take effect
    * if memtable_prefix_bloom_size_ratio is not 0. Enabling whole key filtering
    * can potentially reduce CPU usage for point-look-ups.
@@ -503,13 +524,14 @@ public interface AdvancedMutableColumnFamilyOptionsInterface<
   boolean reportBgIoStats();
 
   /**
-   * Non-bottom-level files older than TTL will go through the compaction
-   * process. This needs {@link MutableDBOptionsInterface#maxOpenFiles()} to be
-   * set to -1.
+   * Level compaction: non-bottom-level files older than TTL will go through
+   * the compaction process.
+   * FIFO compaction: files older than TTL will be deleted. This needs
+   * {@link MutableDBOptionsInterface#maxOpenFiles()} to be set to -1.
+   * Universal compaction: same as {@link #setPeriodicCompactionSeconds(long)},
+   * applied when the DB is opened.
    * <p>
-   * Enabled only for level compaction for now.
-   * <p>
-   * Default: 0 (disabled)
+   * Default: 30 days with block based tables, 0 (disabled) otherwise.
    * <p>
    * Dynamically changeable through
    * {@link RocksDB#setOptions(ColumnFamilyHandle, MutableColumnFamilyOptions)}.
@@ -537,26 +559,27 @@ public interface AdvancedMutableColumnFamilyOptionsInterface<
    * filters periodically. Users can also use the feature to clear up SST
    * files using old format.
    * <p>
-   * A file's age is computed by looking at file_creation_time or
-   * oldest_ancestor_time table properties in order, if they have valid
-   * non-zero values; if not, the age is based on the file's last modified time
-   * (given by the underlying Env).
+   * A file's age is computed from its file_creation_time or, if that is not
+   * known, its oldest_ancestor_time. Both are recorded in the MANIFEST, and
+   * block based tables also store them in table properties. If neither is
+   * known, the age is based on the file's last modified time (given by the
+   * underlying Env).
    * <p>
-   * Supported in Level and FIFO compaction.
-   * In FIFO compaction, this option has the same meaning as TTL and whichever
-   * stricter will be used.
-   * Pre-req: max_open_file == -1.
+   * Supported in Level and Universal compaction. It has no effect in FIFO
+   * compaction.
    * unit: seconds. Ex: 7 days = 7 * 24 * 60 * 60
    * <p>
    * Values:
    * 0: Turn off Periodic compactions.
-   * UINT64_MAX - 1 (i.e 0xfffffffffffffffe): Let RocksDB control this feature
-   *     as needed. For now, RocksDB will change this value to 30 days
-   *     (i.e 30 * 24 * 60 * 60) so that every file goes through the compaction
-   *     process at least once every 30 days if not compacted sooner.
-   *     In FIFO compaction, since the option has the same meaning as ttl,
-   *     when this value is left default, and ttl is left to 0, 30 days will be
-   *     used. Otherwise, min(ttl, periodic_compaction_seconds) will be used.
+   * UINT64_MAX - 1 (i.e 0xfffffffffffffffe): Let RocksDB pick the default:
+   * <ul>
+   *   <li>30 days with block based tables and universal compaction</li>
+   *   <li>30 days with block based tables, leveled compaction and a
+   *   compaction filter</li>
+   *   <li>0 (disabled) otherwise</li>
+   * </ul>
+   * With universal compaction, the smaller nonzero value of this option and
+   * ttl is used.
    * <p>
    * Default: 0xfffffffffffffffe (allow RocksDB to auto-tune)
    * <p>

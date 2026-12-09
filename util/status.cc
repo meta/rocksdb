@@ -9,12 +9,11 @@
 
 #include "rocksdb/status.h"
 
+#include <cstdint>
 #include <cstdio>
 #ifdef OS_WIN
 #endif
 #include <cstring>
-
-#include "port/port.h"
 
 namespace ROCKSDB_NAMESPACE {
 

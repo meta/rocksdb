@@ -22,12 +22,14 @@
 
 #ifdef GFLAGS
 #include <iostream>
+#include <string>
 #include <thread>
 
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_driver.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/convenience.h"
 #include "table/format.h"
 #include "util/cast_util.h"
@@ -489,10 +491,6 @@ int db_stress_tool(int argc, char** argv) {
     if (FLAGS_use_blob_db) {
       return ReturnValidationError(
           "blob direct write is only supported with integrated BlobDB");
-    }
-    if (FLAGS_use_merge || FLAGS_use_full_merge_v1) {
-      return ReturnValidationError(
-          "blob direct write stress does not support merge");
     }
     if (FLAGS_experimental_mempurge_threshold > 0.0) {
       return ReturnValidationError(

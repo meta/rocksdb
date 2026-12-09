@@ -6,7 +6,12 @@
 
 #include "db/manifest_ops.h"
 
+#include <cassert>
+
 #include "file/filename.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 

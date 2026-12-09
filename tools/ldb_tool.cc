@@ -5,7 +5,12 @@
 //
 #include "rocksdb/ldb_tool.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "rocksdb/utilities/ldb_cmd.h"
+#include "rocksdb/utilities/ldb_cmd_execute_result.h"
+#include "rocksdb/version.h"
 #include "tools/ldb_cmd_impl.h"
 
 namespace ROCKSDB_NAMESPACE {

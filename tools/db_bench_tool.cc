@@ -335,6 +335,15 @@ DEFINE_int64(merge_keys, -1,
              "Number of distinct keys to use for MergeRandom and "
              "ReadRandomMergeRandom. "
              "If negative, there will be FLAGS_num keys.");
+DEFINE_int32(
+    sub_block_estimation_mode, 0,
+    "SizeApproximationOptions::sub_block_estimation_mode for "
+    "approximatesizerandom (0=kNone, 1=kBlockCacheOnly, 2=kReadDataBlocks).");
+DEFINE_int64(
+    approximate_size_max_range_keys, 0,
+    "If > 0, cap random range width in approximatesizerandom to at most this "
+    "many key IDs.");
+
 DEFINE_int32(num_column_families, 1, "Number of Column Families to use.");
 
 DEFINE_int32(
@@ -1576,6 +1585,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
                   .min_tombstones_for_range_conversion,
               "Setting for CF option min_tombstones_for_range_conversion.");
+
+DEFINE_uint32(range_tombstone_conversion_cache_invalidation_threshold,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .range_tombstone_conversion_cache_invalidation_threshold,
+              "Setting for CF option "
+              "range_tombstone_conversion_cache_invalidation_threshold.");
 
 DEFINE_bool(verify_compression, false,
             "See BlockBasedTableOptions::verify_compression");
@@ -6570,6 +6585,8 @@ class Benchmark {
         FLAGS_memtable_op_scan_flush_trigger;
     options.min_tombstones_for_range_conversion =
         FLAGS_min_tombstones_for_range_conversion;
+    options.range_tombstone_conversion_cache_invalidation_threshold =
+        FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
     options.compaction_options_universal.reduce_file_locking =
         FLAGS_universal_reduce_file_locking;
   }
@@ -9324,20 +9341,41 @@ class Benchmark {
       ranges.emplace_back(lkeys.back(), rkeys.back());
       sizes.push_back(0);
     }
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            FLAGS_sub_block_estimation_mode);
     auto duration = thread->shared->MakeDuration(FLAGS_duration, reads_);
     while (!duration.Done(1)) {
       DB* db = SelectDB(thread);
       for (size_t i = 0; i < batch_size; ++i) {
         int64_t lkey = GetRandomKey(&thread->rand);
-        int64_t rkey = GetRandomKey(&thread->rand);
-        if (lkey > rkey) {
-          std::swap(lkey, rkey);
+        int64_t rkey;
+        if (FLAGS_approximate_size_max_range_keys > 0) {
+          const int64_t max_delta =
+              std::min(FLAGS_approximate_size_max_range_keys,
+                       std::max<int64_t>(1, FLAGS_num - lkey));
+          rkey = lkey +
+                 static_cast<int64_t>(
+                     thread->rand.Uniform(static_cast<uint64_t>(max_delta))) +
+                 1;
+        } else {
+          rkey = GetRandomKey(&thread->rand);
+          if (lkey > rkey) {
+            std::swap(lkey, rkey);
+          }
         }
         GenerateKeyFromInt(lkey, FLAGS_num, &lkeys[i]);
         GenerateKeyFromInt(rkey, FLAGS_num, &rkeys[i]);
       }
-      db->GetApproximateSizes(
-          ranges.data(), static_cast<int>(entries_per_batch_), sizes.data());
+      Status s = db->GetApproximateSizes(
+          sao, db->DefaultColumnFamily(), ranges.data(),
+          static_cast<int>(entries_per_batch_), sizes.data());
+      if (!s.ok()) {
+        thread->shared->SetFatal(s, "GetApproximateSizes");
+        return;
+      }
       num_sizes += entries_per_batch_;
       for (int64_t size : sizes) {
         size_sum += size;
@@ -12214,6 +12252,13 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     fprintf(stderr,
             "`-bgwriter_num` must be less than or equal to `-num` when "
             "`-use_existing_keys` is set\n");
+    db_bench_exit(1);
+  }
+  if (FLAGS_sub_block_estimation_mode < 0 ||
+      FLAGS_sub_block_estimation_mode > 2) {
+    fprintf(stderr,
+            "Invalid -sub_block_estimation_mode=%d (expected 0, 1, or 2)\n",
+            FLAGS_sub_block_estimation_mode);
     db_bench_exit(1);
   }
 

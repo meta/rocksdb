@@ -9,14 +9,18 @@
 
 #include "db/log_reader.h"
 
+#include <cassert>
 #include <cstdio>
+#include <cstring>
 
 #include "file/sequence_file_reader.h"
 #include "port/lang.h"
 #include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
 #include "test_util/sync_point.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/crc32c.h"
+#include "util/udt_util.h"
 
 namespace ROCKSDB_NAMESPACE::log {
 

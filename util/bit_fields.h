@@ -6,6 +6,9 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "rocksdb/rocksdb_namespace.h"

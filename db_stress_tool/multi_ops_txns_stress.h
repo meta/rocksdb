@@ -8,6 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #ifdef GFLAGS
+#include <sstream>
+
 #include "db_stress_tool/db_stress_common.h"
 #include "util/atomic.h"
 

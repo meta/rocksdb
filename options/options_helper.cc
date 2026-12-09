@@ -7,26 +7,32 @@
 #include <atomic>
 #include <cassert>
 #include <cctype>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <set>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "options/cf_options.h"
 #include "options/db_options.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
-#include "rocksdb/filter_policy.h"
-#include "rocksdb/flush_block_policy.h"
+#include "rocksdb/customizable.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/rate_limiter.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
+#include "util/coding.h"
+#include "util/compression.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -432,6 +438,8 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.memtable_avg_op_scan_flush_trigger;
   cf_opts->min_tombstones_for_range_conversion =
       moptions.min_tombstones_for_range_conversion;
+  cf_opts->range_tombstone_conversion_cache_invalidation_threshold =
+      moptions.range_tombstone_conversion_cache_invalidation_threshold;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,

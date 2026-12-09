@@ -5,12 +5,14 @@
 
 #include "memory/jemalloc_nodump_allocator.h"
 
+#include <cstddef>
+#include <memory>
 #include <string>
-#include <thread>
+#include <unordered_map>
 
 #include "port/likely.h"
-#include "port/port.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"

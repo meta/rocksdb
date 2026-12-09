@@ -1186,8 +1186,8 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
   JobContext purge_files_job_context(0);
   {
     InstrumentedMutexLock lock_guard(&mutex_);
-    // Currently, secondary instance does not own the database files, thus it
-    // is unnecessary for the secondary to force full scan.
+    // Closes the files the primary deleted. A non-owner never scans the
+    // directories (see FindObsoleteFiles()).
     FindObsoleteFiles(&purge_files_job_context, /*force=*/false);
   }
   if (purge_files_job_context.HaveSomethingToDelete()) {

@@ -1563,6 +1563,12 @@ Status SubcompactionProgressPerLevel::DecodeOutputFiles(
 
   assert(output_files.size() == 0);
 
+  // Every file entry is length-prefixed, so it takes at least one byte of
+  // `input`. A larger count is corrupt and must not size the allocation.
+  if (new_file_count > input->size()) {
+    return Status::Corruption("SubcompactionProgressPerLevel",
+                              "output file count exceeds remaining input");
+  }
   output_files.reserve(new_file_count);
 
   for (uint32_t i = 0; i < new_file_count; ++i) {

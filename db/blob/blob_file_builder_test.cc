@@ -6,7 +6,7 @@
 #include "db/blob/blob_file_builder.h"
 
 #include <cassert>
-#include <cinttypes>
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,11 +21,13 @@
 #include "options/cf_options.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/compression.h"
-#include "utilities/fault_injection_env.h"
 
 namespace ROCKSDB_NAMESPACE {
 

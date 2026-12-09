@@ -64,14 +64,14 @@ class Iterator : public IteratorBase {
 
   // Property "rocksdb.iterator.is-key-pinned":
   //   If returning "1", this means that the Slice returned by key() is valid
-  //   as long as the iterator is not deleted.
+  //   until the iterator is deleted or refreshed (see Refresh()).
   //   It is guaranteed to always return "1" if
   //      - Iterator created with ReadOptions::pin_data = true
   //      - DB tables were created with
   //        BlockBasedTableOptions::use_delta_encoding = false.
   // Property "rocksdb.iterator.is-value-pinned":
   //   If returning "1", this means that the Slice returned by value() is valid
-  //   as long as the iterator is not deleted.
+  //   until the iterator is deleted or refreshed (see Refresh()).
   //   It is guaranteed to always return "1" if
   //      - Iterator created with ReadOptions::pin_data = true
   //      - The value is found in a `kTypeValue` record
@@ -110,8 +110,9 @@ class Iterator : public IteratorBase {
   // Prepare should typically be followed by Seeks to the start keys in the
   // order they're specified in scan_opts. If the user does a Seek to some
   // other target key, the iterator should disregard the scan_opts from that
-  // point onwards and behave like a normal iterator. Its the user's
-  // responsibility to again call Prepare().
+  // point onwards and behave like a normal iterator. To prepare again, create
+  // a new iterator; an iterator from DB::NewIterator() rejects a second
+  // Prepare().
   //
   // For an iterator from DB::NewIterator(), Prepare() discards any current
   // position, and Valid() returns false until the iterator is positioned
@@ -119,6 +120,11 @@ class Iterator : public IteratorBase {
   //
   // If Prepare() is called, it overrides the iterate_upper_bound in
   // ReadOptions
+  //
+  // A refresh that rebuilds the iterator discards the scan_opts, after which
+  // the iterator behaves like a normal iterator. A refresh rebuilds, for
+  // example, after a flush or compaction, and an automatic refresh
+  // (ReadOptions::auto_refresh_iterator_with_snapshot) always rebuilds.
   virtual void Prepare(const MultiScanArgs& /*scan_opts*/) {}
 };
 

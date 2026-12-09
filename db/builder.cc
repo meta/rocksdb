@@ -10,13 +10,23 @@
 #include "db/builder.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
 #include <deque>
+#include <map>
+#include <optional>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_counting_iterator.h"
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_garbage_meter.h"
 #include "db/column_family.h"
+#include "db/compaction/compaction_iteration_stats.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/dbformat.h"
 #include "db/event_helpers.h"
@@ -32,13 +42,21 @@
 #include "file/writable_file_writer.h"
 #include "monitoring/iostats_context_imp.h"
 #include "monitoring/thread_status_util.h"
+#include "options/cf_options.h"
 #include "options/options_helper.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
-#include "rocksdb/iterator.h"
+#include "rocksdb/iostats_context.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_reader_caller.h"
+#include "rocksdb/thread_status.h"
 #include "seqno_to_time_mapping.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/format.h"
@@ -200,8 +218,8 @@ Status BuildTable(
         EventHelpers::LogAndNotifyTableFileCreationFinished(
             event_logger, ioptions.listeners, dbname,
             tboptions.column_family_name, fname, job_id, meta->fd,
-            kInvalidBlobFileNumber, tp, tboptions.reason, s, file_checksum,
-            file_checksum_func_name);
+            kInvalidBlobFileNumber, meta->temperature, tp, tboptions.reason, s,
+            file_checksum, file_checksum_func_name);
         return s;
       }
 
@@ -368,7 +386,8 @@ Status BuildTable(
             meta->compensated_range_deletion_size += versions->ApproximateSize(
                 approx_opts, tboptions.read_options, version, kv.first.Encode(),
                 tombstone_end.Encode(), 0 /* start_level */, -1 /* end_level */,
-                TableReaderCaller::kFlush);
+                TableReaderCaller::kFlush, /*blob_accounting=*/nullptr,
+                /*out_status=*/nullptr);
           }
           last_tombstone_start_user_key = range_del_it->start_key();
         }
@@ -608,8 +627,8 @@ Status BuildTable(
   // Output to event logger and fire events.
   EventHelpers::LogAndNotifyTableFileCreationFinished(
       event_logger, ioptions.listeners, dbname, tboptions.column_family_name,
-      fname, job_id, meta->fd, meta->oldest_blob_file_number, tp,
-      tboptions.reason, status_for_listener, file_checksum,
+      fname, job_id, meta->fd, meta->oldest_blob_file_number, meta->temperature,
+      tp, tboptions.reason, status_for_listener, file_checksum,
       file_checksum_func_name);
 
   return s;

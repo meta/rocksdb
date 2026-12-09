@@ -10,12 +10,17 @@
 #include "file/readahead_raf.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <utility>
 
 #include "file/read_write_util.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/slice.h"
 #include "util/aligned_buffer.h"
-#include "util/rate_limiter_impl.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {

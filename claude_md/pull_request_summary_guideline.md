@@ -49,6 +49,13 @@ convinced, or to avoid being misled? If they would not miss it, cut it.
   work look worse than it was. Say where the problem shows up for users (the
   workload or scenario that hit it), and link the earlier changes that shaped
   the behavior.
+- **Fixing a plain mistake** (code that never matched its contract or intent):
+  state the symptom and who it reaches, then the cause in a sentence or two.
+  It is an oversight, not a mystery; do not build suspense. Let the scope
+  follow from the cause or the testing gap instead of listing affected and
+  unaffected cases, unless the consequences are severe (data loss,
+  corruption, stuck operations) or the scope is surprising. If the fix
+  restores the documented contract, say so.
 - **Adding something new:** keep the motivation and the description of its
   capabilities and characteristics simple, even when the implementation is
   complex. Describe what it offers and what it costs, not how each part works.
@@ -72,14 +79,18 @@ convinced, or to avoid being misled? If they would not miss it, cut it.
 ## Narrative order
 
 For a change to existing behavior, tell the story in this order, not
-necessarily with all of these nor with these exact headings:
+necessarily with all of these nor with these exact headings. If the problem
+can be understood without background, open with it: what goes wrong, for
+whom, since which release, and what is not affected. Put background first
+only when the problem depends on it, and keep it short.
 
-1. **Background** that a typical RocksDB user or developer may not know or
-   readily recall, chosen so that it leads to the problem.
-2. **The problem**: the tension, gap, or failure that the background reveals.
-3. **Current behavior** in detail: the conditions that activate it (options,
-   call ordering, storage mode, concurrency, file format, platform, workload)
-   and important cases that are not affected.
+1. **Background**, when needed, that a typical RocksDB user or developer may
+   not know or readily recall, chosen so that it leads to the problem.
+2. **The problem**: the tension, gap, or failure, and who it affects.
+3. **Current behavior**, in as much detail as readers need to understand it
+   and judge whether they are affected: the conditions that activate it
+   (options, call ordering, storage mode, concurrency, file format, platform,
+   workload) and important cases that are not affected.
 4. **New behavior**: the new contract and its externally visible effect,
    before implementation mechanics.
 5. **How and why**: the essential implementation choices, why they are
@@ -90,8 +101,8 @@ necessarily with all of these nor with these exact headings:
    especially where it is not obvious why a file is involved.
 
 A new feature whose essence makes its motivation obvious may lead with what is
-new. A focused fix often reads best as a few paragraphs in the same order:
-problem and root cause, trigger and unaffected cases, fix, evidence.
+new. A focused fix often reads best as a few short paragraphs: the problem
+and who it affects, the cause, the fix, and the evidence.
 
 Use headings once a summary grows beyond about three paragraphs. If the first
 section needs a heading, call it `Background`, not "Why the change is
@@ -168,6 +179,12 @@ rather than "creation time".
 
 - Make clear whether each statement describes the state before or after the
   change. A paragraph break between the two often helps.
+- Open each paragraph with its point. A first sentence that is true by
+  definition, or that only sets up a "However", wastes the reader's attention.
+- Give the change its own paragraph; do not tack it onto the end of the
+  paragraph explaining the cause.
+- State conclusions ("nothing inside RocksDB reads these levels") rather than
+  every check behind them, unless a surprising claim needs the evidence.
 - Do not use a bare "this" as a pronoun; write "this change" or "this option".
 - The summary must stand on its own without the title, and must explain the
   title's headline claim.
@@ -206,11 +223,22 @@ Make the test plan evidence, in proportion to risk.
 
 ## Formatting for both GitHub and Phabricator
 
-The same text renders differently in the two tools. Surround tables with
-blank lines, and check them after GitHub converts the commit message into a
-pull request description. A paragraph indented to continue a list item after
-its nested list renders as part of that item on GitHub but not on
-Phabricator, so avoid relying on it.
+Tables particularly have different rules and rendering in the two tools.
+* Surround tables with blank lines, and check them after GitHub converts
+the commit message into a pull request description.
+* Do not indent tables, even as part of list items, as this completely breaks
+  phabricator rendering.
+* Each row cannot be interrupted by line breaks.
+* The delineator line of `|---|` must be included under the first row for
+  rendering on GitHub. As a result, the first row must be treated as a header
+  row.
+
+Avoid a paragraph indented to continue a list item after a nested list.
+This does not render as expected on Phabricator, so avoid it.
+
+Refer to a related change by both its Phabricator diff number and its GitHub
+pull request number, as in `D123456789/#12345`, so readers in either tool can
+find it. When only one of the two is known, use that one.
 
 Both tools render a collapsible section, which suits long supporting material
 such as in-depth explanations, thorough benchmark reports, detailed
@@ -223,17 +251,17 @@ anything.
 
 ## Reference summaries
 
-- [PR #15583](https://github.com/meta/rocksdb/pull/15583), a large change:
-  background on why SST files need three different times leads to the
+- D129668538/[#15583](https://github.com/meta/rocksdb/pull/15583), a large
+  change: background on why SST files need three different times leads to the
   problem; previous behavior is listed case by case; headings separate new
   behavior, implementation, and compatibility; limitations are recorded.
   The summary is long because the PR is a collection of interlinked changes
   that affect quite a few features and behaviors in subtle ways.
-- [PR #10408](https://github.com/meta/rocksdb/pull/10408), a refactor:
+- D38172617/[#10408](https://github.com/meta/rocksdb/pull/10408), a refactor:
   problem, solution, details. It defines precise terms to replace an
   ambiguous one; a short test plan fits a change with no functional effect.
-- [PR #14732](https://github.com/meta/rocksdb/pull/14732), a focused bug fix:
-  previous behavior and its consequence, why the input is invalid, the scope
-  of the fix, and a regression test covering every entry point.
+- D104753911/[#14732](https://github.com/meta/rocksdb/pull/14732), a focused
+  bug fix: previous behavior and its consequence, why the input is invalid,
+  the scope of the fix, and a regression test covering every entry point.
 
 Use these as models for reasoning and proportion, not as templates to copy.

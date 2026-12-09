@@ -4,11 +4,13 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #include "table/block_based/data_block_hash_index.h"
 
+#include <cassert>
 #include <string>
 #include <vector>
 
 #include "rocksdb/slice.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/hash.h"
 
 namespace ROCKSDB_NAMESPACE {

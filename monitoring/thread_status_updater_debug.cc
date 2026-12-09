@@ -4,9 +4,13 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 #include "db/column_family.h"
 #include "monitoring/thread_status_updater.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {

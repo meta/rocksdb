@@ -5,12 +5,31 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "db/dbformat.h"
 #include "options/db_options.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/blob_file_partition_strategy.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/types.h"
+#include "rocksdb/universal_compaction.h"
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -206,7 +225,9 @@ struct MutableCFOptions {
         memtable_avg_op_scan_flush_trigger(
             options.memtable_avg_op_scan_flush_trigger),
         min_tombstones_for_range_conversion(
-            options.min_tombstones_for_range_conversion) {
+            options.min_tombstones_for_range_conversion),
+        range_tombstone_conversion_cache_invalidation_threshold(
+            options.range_tombstone_conversion_cache_invalidation_threshold) {
     RefreshDerivedOptions(options.num_levels, options.compaction_style);
   }
 
@@ -270,7 +291,8 @@ struct MutableCFOptions {
         uncache_aggressiveness(0),
         memtable_op_scan_flush_trigger(0),
         memtable_avg_op_scan_flush_trigger(0),
-        min_tombstones_for_range_conversion(0) {}
+        min_tombstones_for_range_conversion(0),
+        range_tombstone_conversion_cache_invalidation_threshold(0) {}
 
   explicit MutableCFOptions(const Options& options);
 
@@ -386,6 +408,7 @@ struct MutableCFOptions {
   uint32_t memtable_op_scan_flush_trigger;
   uint32_t memtable_avg_op_scan_flush_trigger;
   uint32_t min_tombstones_for_range_conversion;
+  uint32_t range_tombstone_conversion_cache_invalidation_threshold;
 
   // Derived options
   // Per-level target file size.

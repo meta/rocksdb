@@ -251,6 +251,10 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::unordered_map<uint32_t, std::string> do_not_open_column_families_;
   VersionEditParams version_edit_params_;
   bool no_error_if_files_missing_;
+  // Set by ManifestTailer when it starts reading another MANIFEST file, and
+  // cleared by the first record in that file with a last sequence number.
+  // That record is not required to be at least the previous file's.
+  bool last_sequence_from_previous_manifest_ = false;
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
@@ -452,6 +456,11 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   void PrepareToReadNewManifest() {
     initialized_ = false;
     ResetReadState();
+    // The new file restates the last sequence number in its first record that
+    // has one. Until that record, version_edit_params_ keeps the previous
+    // file's number, so that a read that stops before it still has a last
+    // sequence number for CheckIterationResult().
+    last_sequence_from_previous_manifest_ = true;
     cfs_awaiting_from_previous_manifest_ = cfs_awaiting_file_list_;
     cfs_not_yet_in_manifest_.clear();
     for (const auto& builder : builders_) {

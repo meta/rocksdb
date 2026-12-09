@@ -5,9 +5,8 @@
 
 #include "cache/cache_entry_roles.h"
 
+#include <cstddef>
 #include <mutex>
-
-#include "port/lang.h"
 
 namespace ROCKSDB_NAMESPACE {
 

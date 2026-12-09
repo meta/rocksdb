@@ -302,6 +302,20 @@ class TableCache {
                            const InternalKeyComparator& internal_comparator,
                            const MutableCFOptions& mutable_cf_options);
 
+  // Like ApproximateSize(), with sub-block refinement for small ranges when
+  // supported by the table reader. Returns true and writes `*out_size` when
+  // handled; returns false when FindTable fails or the table reader does not
+  // support sub-block refinement (so the caller can fall back to the kNone
+  // per-file estimate).
+  bool ApproximateSizeSubBlock(const ReadOptions& read_options,
+                               const Slice& start, const Slice& end,
+                               const FileMetaData& file_meta,
+                               TableReaderCaller caller,
+                               const InternalKeyComparator& internal_comparator,
+                               const MutableCFOptions& mutable_cf_options,
+                               bool block_cache_only, bool end_past_file,
+                               uint64_t* out_size, Status* out_status);
+
   CacheInterface& get_cache() { return cache_; }
 
   const FileOptions& file_options() const { return file_options_; }

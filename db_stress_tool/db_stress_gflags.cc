@@ -9,6 +9,7 @@
 
 #include "rocksdb/cache.h"
 #include "rocksdb/options.h"
+#include "rocksdb/universal_compaction.h"
 #include "rocksdb/utilities/backup_engine.h"
 #ifdef GFLAGS
 #include "db_stress_tool/db_stress_common.h"
@@ -118,8 +119,8 @@ DEFINE_int32(lock_wal_one_in, 1000000,
 
 DEFINE_bool(test_cf_consistency, false,
             "If set, runs the stress test dedicated to verifying writes to "
-            "multiple column families are consistent. Setting this implies "
-            "`atomic_flush=true` is set true if `disable_wal=false`.\n");
+            "multiple column families are consistent. Setting this together "
+            "with `disable_wal=true` implies `atomic_flush=true`.\n");
 
 DEFINE_bool(test_multi_ops_txns, false,
             "If set, runs stress test dedicated to verifying multi-ops "
@@ -325,6 +326,10 @@ DEFINE_int32(block_size,
              static_cast<int32_t>(
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().block_size),
              "Number of bytes in a block.");
+
+DEFINE_uint64(metadata_block_size,
+              ROCKSDB_NAMESPACE::BlockBasedTableOptions().metadata_block_size,
+              "Block size for partitioned metadata (index and filter blocks).");
 
 DEFINE_int32(format_version,
              static_cast<int32_t>(
@@ -799,9 +804,7 @@ DEFINE_string(table_factory_uri, "",
               "TableFactory::CreateFromString(), such as one registered with "
               "ObjectLibrary. Replaces the block-based table factory, so the "
               "block-based table flags, the shared block cache and the filter "
-              "policy do not apply to it. A non-block-based factory requires "
-              "--compaction_ttl=0 and --periodic_compaction_seconds=0. Empty "
-              "means none.");
+              "policy do not apply to it. Empty means none.");
 
 DEFINE_bool(structured_key_value, false,
             "Generate schema-like keys and versioned row values instead of "
@@ -1997,6 +2000,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               ROCKSDB_NAMESPACE::ColumnFamilyOptions()
                   .min_tombstones_for_range_conversion,
               "Sets CF option min_tombstones_for_range_conversion.");
+
+DEFINE_uint32(
+    range_tombstone_conversion_cache_invalidation_threshold,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions()
+        .range_tombstone_conversion_cache_invalidation_threshold,
+    "Sets CF option range_tombstone_conversion_cache_invalidation_threshold.");
 
 DEFINE_bool(
     universal_reduce_file_locking,

@@ -7,18 +7,26 @@
 
 #include <cassert>
 #include <memory>
+#include <new>
+#include <utility>
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
+#include "db/read_callback.h"
 #include "db/wide/wide_columns_helper.h"
+#include "db/write_batch_internal.h"
 #include "memory/arena.h"
+#include "port/likely.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
+#include "table/multiget_context.h"
+#include "util/autovector.h"
 #include "util/cast_util.h"
-#include "util/string_util.h"
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -5,6 +5,9 @@
 //
 #include "db/logs_with_prep_tracker.h"
 
+#include <cassert>
+#include <utility>
+
 #include "port/likely.h"
 
 namespace ROCKSDB_NAMESPACE {

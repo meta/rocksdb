@@ -4,6 +4,7 @@
 //  (found in the LICENSE.Apache file in the root directory).
 //
 
+#include <string>
 #ifdef GFLAGS
 #include "tools/trace_analyzer_tool.h"
 

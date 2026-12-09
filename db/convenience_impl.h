@@ -4,8 +4,15 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+
+#include <string>
+
 #include "rocksdb/db.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 Status VerifySstFileChecksumInternal(const Options& options,

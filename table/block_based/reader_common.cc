@@ -8,10 +8,14 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/reader_common.h"
 
+#include <cassert>
+
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
+#include "rocksdb/perf_context.h"
 #include "rocksdb/table.h"
 #include "table/format.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/crc32c.h"
 #include "util/string_util.h"
 

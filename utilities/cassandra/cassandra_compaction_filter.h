@@ -4,9 +4,11 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <cstdint>
 #include <string>
 
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "utilities/cassandra/cassandra_options.h"
 

@@ -7,24 +7,28 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 #include <limits>
-#include <queue>
 #include <string>
+#include <utility>
 
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/memtable.h"
 #include "db/range_tombstone_fragmenter.h"
 #include "db/version_set.h"
+#include "db/wal_edit.h"
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
 #include "memory/arena.h"
 #include "monitoring/thread_status_util.h"
+#include "options/db_options.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
-#include "rocksdb/iterator.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/thread_status.h"
 #include "table/merging_iterator.h"
 #include "test_util/sync_point.h"
-#include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -330,7 +334,7 @@ void MemTableListVersion::AddIterators(
       std::unique_ptr<TruncatedRangeDelIterator> mem_tombstone_iter;
       std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
           m->NewRangeTombstoneIterator(options, range_del_read_seq,
-                                       true /* immutale_memtable */));
+                                       true /* immutable_memtable */));
       if (range_del_iter != nullptr && !range_del_iter->empty()) {
         mem_tombstone_iter = std::make_unique<TruncatedRangeDelIterator>(
             std::move(range_del_iter), &m->GetInternalKeyComparator(),

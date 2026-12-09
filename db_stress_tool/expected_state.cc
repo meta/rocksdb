@@ -6,6 +6,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #ifdef GFLAGS
 
 #include "db/wide/wide_column_serialization.h"
@@ -13,6 +16,7 @@
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "db_stress_tool/expected_state.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record_result.h"
 
@@ -881,10 +885,13 @@ Status FileExpectedStateManager::Restore(DB* db) {
                                           nullptr /* dbg */);
   }
   if (s.ok()) {
-    latest_.reset(new FileExpectedState(latest_file_path,
-                                        persisted_seqno_file_path, max_key_,
-                                        num_column_families_));
-    s = latest_->Open(false /* create */);
+    std::unique_ptr<ExpectedState> new_latest(
+        new FileExpectedState(latest_file_path, persisted_seqno_file_path,
+                              max_key_, num_column_families_));
+    s = new_latest->Open(false /* create */);
+    if (s.ok()) {
+      latest_ = std::move(new_latest);
+    }
   }
 
   // Delete old state/trace files. We must delete the state file first.

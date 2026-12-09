@@ -10,12 +10,17 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <functional>
+#include <memory>
 #include <utility>
 
 #include "port/malloc.h"
 #include "port/port.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 namespace ROCKSDB_NAMESPACE {
 

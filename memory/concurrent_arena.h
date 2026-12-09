@@ -9,13 +9,17 @@
 
 #pragma once
 #include <atomic>
+#include <cassert>
+#include <cstddef>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 #include "memory/allocator.h"
 #include "memory/arena.h"
 #include "port/lang.h"
 #include "port/likely.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/core_local.h"
 #include "util/mutexlock.h"
 #include "util/thread_local.h"

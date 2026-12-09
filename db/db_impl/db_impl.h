@@ -896,6 +896,11 @@ class DBImpl : public DB
       std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level)
       override;
 
+  Status GetPropertiesOfTables(
+      const ReadOptions& read_options,
+      const std::vector<uint64_t>& file_numbers,
+      std::vector<std::shared_ptr<const TableProperties>>* props) override;
+
   // ---- End of implementations of the DB interface ----
   SystemClock* GetSystemClock() const;
 
@@ -1132,6 +1137,9 @@ class DBImpl : public DB
   // memtable range tombstone iterator used by the underlying merging iterator.
   // This range tombstone iterator can be refreshed later by db_iter.
   // @param read_options Must outlive the returned iterator.
+  // @param super_version Referenced by the caller. The returned iterator,
+  // also an error iterator, takes over that reference and releases it when it
+  // is destroyed.
   // @param sequence The snapshot sequence captured when the DB iterator was
   // created. Child iterators must use this instead of dereferencing
   // read_options.snapshot, which may be released before lazy initialization.
@@ -1203,6 +1211,8 @@ class DBImpl : public DB
   // If force == false and the last call was less than
   // db_options_.delete_obsolete_files_period_micros microseconds ago,
   // it will not fill up the job_context
+  // The directories are never listed if no_full_scan is true or this instance
+  // does not own its files.
   void FindObsoleteFiles(JobContext* job_context, bool force,
                          bool no_full_scan = false);
 
@@ -1495,6 +1505,9 @@ class DBImpl : public DB
 
   size_t TEST_GetWBMFlushableMemUsage();
   bool TEST_IsWBMFlushInitiatorFlushable() const;
+  FlushInitiator* TEST_GetWBMFlushInitiator() const {
+    return wbm_flush_initiator_.get();
+  }
 
   // Force current memtable contents to be flushed.
   Status TEST_FlushMemTable(bool wait = true, bool allow_write_stall = false,
@@ -1613,8 +1626,8 @@ class DBImpl : public DB
   const autovector<uint64_t>& TEST_GetFilesToQuarantine() const;
   size_t TEST_EstimateInMemoryStatsHistorySize() const;
 
-  uint64_t TEST_GetCurrentLogNumber() const {
-    InstrumentedMutexLock l(mutex());
+  uint64_t TEST_GetCurrentLogNumber() {
+    InstrumentedMutexLock l(&wal_write_mutex_);
     assert(!logs_.empty());
     return logs_.back().number;
   }
@@ -1985,6 +1998,10 @@ class DBImpl : public DB
                                    const Status& st,
                                    const CompactionJobStats& job_stats,
                                    int job_id);
+  void NotifyOnCompactFilesCompleted(ColumnFamilyData* cfd, Compaction* c,
+                                     const Status& st,
+                                     const CompactionJobStats& job_stats,
+                                     int job_id);
   // Fires the OnCompactionPreCommit listener callback. Mirrors
   // NotifyOnCompactionCompleted but is invoked before ReleaseCompactionFiles()
   // (i.e. while input files still have being_compacted == true). Idempotent:
@@ -1997,6 +2014,9 @@ class DBImpl : public DB
   void NotifyOnDBShutdownBegin();
   void NotifyOnMemTableSealed(ColumnFamilyData* cfd,
                               const MemTableInfo& mem_table_info);
+
+  void NotifyOnColumnFamilyImported(ColumnFamilyData* cfd,
+                                    ImportColumnFamilyJob& import_job);
 
   void NotifyOnExternalFileIngested(
       ColumnFamilyData* cfd, const ExternalSstFileIngestionJob& ingestion_job);
@@ -2330,8 +2350,12 @@ class DBImpl : public DB
 
   void InvokeWalFilterIfNeededOnColumnFamilyToWalNumberMap();
 
-  // Return true to proceed with current WAL record whose content is stored in
-  // `batch`. Return false to skip current WAL record.
+  // Applies the WAL filter, if any, to the record in `batch`, which the
+  // filter may replace. `status` must be OK on entry. Returns true to apply
+  // the record, with `status` still OK. Returns false to skip it; `status`
+  // then holds any error. Sets `stop_replay` when no further records should
+  // be replayed. With `paranoid_checks == false`, `kCorruptedRecord` and an
+  // unknown option are treated like `kContinueProcessing`.
   bool InvokeWalFilterIfNeededOnWalRecord(uint64_t wal_number,
                                           const std::string& wal_fname,
                                           log::Reader::Reporter& reporter,
@@ -2693,6 +2717,15 @@ class DBImpl : public DB
 
   // Delete any unneeded files and stale in-memory entries.
   void DeleteObsoleteFiles();
+
+  // Deletes the file of a replacement WAL that SwitchMemtableImpl() created
+  // but could not start (see UnpublishedWAL). The file holds no data. While
+  // file deletions are disabled and track_and_verify_wals is off, the file
+  // stays on disk, and a later full-scan purge deletes or archives it as an
+  // obsolete WAL. Otherwise the file is deleted at once. Requires mutex_ not
+  // held.
+  void DeleteOrKeepUnstartedWAL(uint64_t wal_number);
+
   // Delete obsolete files and log status and information of file deletion
   void DeleteObsoleteFileImpl(int job_id, const std::string& fname,
                               const std::string& path_to_sync, FileType type,
@@ -2743,7 +2776,7 @@ class DBImpl : public DB
   // Sets bg error if there is an error writing to WAL.
   IOStatus SyncClosedWals(const WriteOptions& write_options,
                           JobContext* job_context, VersionEdit* synced_wals,
-                          bool error_recovery_in_prog);
+                          bool retry_failed_wals);
 
   // Flush the in-memory write buffer to storage.  Switches to a new
   // log-file/memtable and writes a new descriptor iff successful. Then
@@ -2795,6 +2828,8 @@ class DBImpl : public DB
 
   void SetupLogFileProcessing(uint64_t wal_number);
 
+  // On success, `reader` is set to read the WAL. If the WAL file cannot be
+  // opened, returns that error and leaves `reader` unset.
   Status InitializeLogReader(uint64_t wal_number, bool is_retry,
                              std::string& fname,
 
@@ -2969,13 +3004,23 @@ class DBImpl : public DB
 
   // REQUIRES: mutex locked and write queues drained up to the recovery flush
   // fence that is about to switch memtables.
-  void MaybeSyncLastSequenceWithAllocatedForRecovery(FlushReason flush_reason);
+  void MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(
+      FlushReason flush_reason);
 
   // Like the memtable-switch fence, but does not wait for a write queue whose
   // leader is in a write stall: that leader has not allocated sequence numbers
   // yet, and it can be waiting for this recovery.
   // REQUIRES: mutex locked, two_write_queues
-  void SyncLastSequenceWithAllocatedAtRecoveryStart();
+  void SyncLastAndPublishedSequenceWithAllocatedAtRecoveryStart();
+
+  // For file ingestion and import, which take sequence numbers relative to
+  // LastSequence(). Where writes allocate sequence numbers before their WAL
+  // write (two write queues, unordered_write), LastSequence() can be behind
+  // LastAllocatedSequence(): after a write that failed after allocating, and
+  // with WritePrepared or WriteUnprepared after a commit, which the second
+  // write queue writes.
+  // REQUIRES: mutex locked, all write queues entered
+  void MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles();
 
   Status RetryFlushesForErrorRecovery(FlushReason flush_reason, bool wait);
 
@@ -3138,11 +3183,31 @@ class DBImpl : public DB
                                      log::Writer* log_writer,
                                      SequenceNumber sequence);
 
+  // The state of the current WAL after a WAL I/O error, as far as the caller
+  // knows. With manual_wal_flush, WALIOStatusCheck() marks a failure that may
+  // have lost records of the current WAL (see
+  // ErrorHandler::MarkManualWALWriteFailed()).
+  // - kMayHaveLostRecords: a buffer write of the current WAL failed, which
+  //   drops the buffer, or a sync of the current WAL failed, which leaves its
+  //   unsynced records in an unknown state. Callers also use it when they do
+  //   not know which WAL failed.
+  // - kHealthy: the current WAL lost no records. Either the sync or close of
+  //   a WAL that a memtable switch already closed failed (that switch wrote
+  //   the buffer of the closed WAL), or the WAL directory fsync failed after
+  //   the WAL files were written and synced. The failure does not set the
+  //   mark, so FlushWAL() keeps writing and syncing the current WAL.
+  enum class CurrentWALState { kMayHaveLostRecords, kHealthy };
+
+  // Sets *current_wal_state to the state of the current WAL when the write
+  // fails. With need_wal_sync, it syncs every WAL in logs_, closed WALs
+  // first, so a failed sync can be on a closed WAL. Then, with
+  // need_wal_dir_sync, it fsyncs the WAL directory.
   IOStatus WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                            log::Writer* log_writer, uint64_t* wal_used,
                            bool need_wal_sync, bool need_wal_dir_sync,
                            SequenceNumber sequence, size_t seq_inc,
-                           WalFileNumberSize& wal_file_number_size);
+                           WalFileNumberSize& wal_file_number_size,
+                           CurrentWALState* current_wal_state);
 
   IOStatus ConcurrentWriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                      uint64_t* wal_used,
@@ -3158,9 +3223,20 @@ class DBImpl : public DB
 
   // Used by WriteImpl to update bg_error_ when IO error happens, e.g., write
   // WAL, sync WAL fails, if paranoid check is enabled.
-  void WALIOStatusCheck(const IOStatus& status, uint64_t failed_wal_number = 0,
+  void WALIOStatusCheck(const IOStatus& status,
+                        CurrentWALState current_wal_state,
+                        uint64_t failed_wal_number = 0,
                         SequenceNumber failed_wal_sequence = 0,
                         SequenceNumber failed_wal_sequence_start = 0);
+
+  // Whether WALIOStatusCheck() records a WAL I/O error as a background error.
+  // If it does not (paranoid_checks is off, or the status is Busy or
+  // Incomplete), it resets the WAL writer and keeps using the WAL.
+  bool WALErrorBecomesBGError(const IOStatus& io_status) const {
+    return (immutable_db_options_.paranoid_checks && !io_status.ok() &&
+            !io_status.IsBusy() && !io_status.IsIncomplete()) ||
+           io_status.IsIOFenced();
+  }
 
   // Extends the inclusive WAL-number cutoff that must not receive more I/O.
   // This is lock-free because a WAL error can race with public SyncWAL().
@@ -3168,6 +3244,32 @@ class DBImpl : public DB
 
   // Used by WriteImpl to update bg_error_ in case of memtable insert error.
   void HandleMemTableInsertFailure(const Status& nonok_memtable_insert_status);
+
+  // Used by WriteImpl, PipelinedWriteImpl and SyncWALAndApplyToManifest()
+  // instead of ApplyWALToManifest() after a sync write group wrote its record
+  // to the WAL. Commits the synced WAL sizes in `synced_wals` to the MANIFEST.
+  // If that fails, the group skips the memtable insert, but its record stays
+  // in the WAL file `wal_number` with the sequence numbers `first_sequence` to
+  // `last_sequence`. Then this sets a background error, so that writes stop
+  // and recovery retires that WAL, and hides the record from
+  // GetUpdatesSince(). Caller must hold mutex_.
+  Status ApplyWALToManifestAfterWALWrite(const ReadOptions& read_options,
+                                         const WriteOptions& write_options,
+                                         VersionEdit* synced_wals,
+                                         uint64_t wal_number,
+                                         SequenceNumber first_sequence,
+                                         SequenceNumber last_sequence);
+
+  // Shared by SyncWAL() and the sync write path of WriteImpl() with
+  // two_write_queues. Syncs all WALs, including the current one, and commits
+  // their synced sizes to the MANIFEST. `written_wal_number` is 0 for
+  // SyncWAL(). For a write, it is the WAL file that holds the write group's
+  // record, with the sequence numbers `first_sequence` to `last_sequence`. A
+  // failed MANIFEST commit then goes through ApplyWALToManifestAfterWALWrite(),
+  // the same as the group's first MANIFEST commit.
+  Status SyncWALAndApplyToManifest(uint64_t written_wal_number,
+                                   SequenceNumber first_sequence,
+                                   SequenceNumber last_sequence);
 
   Status CompactFilesImpl(const CompactionOptions& compact_options,
                           ColumnFamilyData* cfd, Version* version,
@@ -3189,6 +3291,13 @@ class DBImpl : public DB
   // Commits the trivial move by calling LogAndApply on the prepared edit.
   // Returns: Status of the manifest write
   Status CommitTrivialMove(Compaction& c, bool& compaction_released);
+
+  // Sets the background error for a compaction that failed with `status` and
+  // IO status `io_s` (OK if the failure is not an IO error). While
+  // versions_->io_status() is not OK, an IO error is reported as a MANIFEST
+  // write error.
+  // REQUIRES: mutex held
+  void SetCompactionBGError(const Status& status, const IOStatus& io_s);
 
   // REQUIRES: mutex unlocked
   void TrackOrUntrackFiles(const std::vector<std::string>& existing_data_files,
@@ -3410,7 +3519,7 @@ class DBImpl : public DB
   IOStatus SyncWalImpl(bool include_current_wal,
                        const WriteOptions& write_options,
                        JobContext* job_context, VersionEdit* synced_wals,
-                       bool error_recovery_in_prog);
+                       bool retry_failed_wals);
 
   // helper function to call after some of the logs_ were synced
   void MarkLogsSynced(uint64_t up_to, bool synced_dir, VersionEdit* edit);
@@ -3464,7 +3573,22 @@ class DBImpl : public DB
   // `versions` (an autovector<Version*>) and deletes it.
   static void ReleasePinnedVersions(void* db, void* versions);
 
-  Status MaybeWriteWalMarkersToManifestOnClose();
+  // Called by CloseHelper(). Does nothing unless optimize_manifest_for_recovery
+  // is set and the DB was opened read-write. Writes a per-CF LogNumber edit for
+  // each CF with no unflushed data, plus the global WAL markers when every CF
+  // is empty and 2PC is off, so that the next open has no WAL marker to update
+  // in the MANIFEST. `precreated_wal_number` is the number of the unused WAL
+  // file that async WAL precreation left on disk, or 0 if there is none. The
+  // next open counts that empty file as a WAL, so the markers must count it
+  // too.
+  //
+  // Limit: when every CF has unflushed data at close, this writes nothing. The
+  // next open with avoid_flush_during_recovery, and with the WAL files in a DB
+  // path, can then still write one NextFileNumber edit, because files created
+  // after the last MANIFEST write (such as the WAL that the previous open
+  // created, or a precreated WAL) have numbers above the NextFileNumber in the
+  // MANIFEST.
+  Status MaybeWriteWalMarkersToManifestOnClose(uint64_t precreated_wal_number);
 
   Status CloseHelper();
 
@@ -4095,24 +4219,37 @@ class DBImpl : public DB
   // State is protected with db mutex.
   std::list<uint64_t> pending_outputs_;
 
-  // While a flush or compaction might still report its output files to
-  // listeners (OnFlushCompleted(), OnCompactionCompleted()), its
-  // pending_outputs_ number is also kept here. The purge does not delete
-  // obsolete SST files reported by VersionSet that are numbered at or above the
-  // smallest entry, so it does not delete a reported file before the callbacks
-  // return. EventListener documents this as best effort ("File lifetime" in
-  // listener.h). A compaction registers just before installing its outputs,
-  // because it can run for a long time (e.g. a remote compaction waiting in
-  // CompactionService::Wait()). A flush registers when it starts, because
-  // flushes are short and a flush can install its outputs over several
-  // MANIFEST writes. Nothing is registered when no listeners are configured.
+  // While a flush, compaction or column family import might still report its
+  // output files to listeners (OnFlushCompleted(), OnCompactionCompleted(),
+  // OnCompactFilesCompleted(), OnColumnFamilyImported()), its pending_outputs_
+  // number is also kept here. While an ingestion might still report its files
+  // (OnExternalFileIngested()), the smallest first reserved file number of its
+  // committed handles is kept here. The purge does not delete obsolete SST
+  // files reported by VersionSet that are numbered at or above the smallest
+  // entry, and a full-scan purge also keeps SST files that it finds in the DB
+  // directories at or above it, so neither deletes a reported file before the
+  // callbacks return. EventListener documents this as best effort ("File
+  // lifetime" in listener.h). A compaction registers just before installing
+  // its outputs, because it can run for a long time (e.g. a remote compaction
+  // waiting in CompactionService::Wait()). A flush registers when it starts,
+  // because flushes are short and a flush can install its outputs over several
+  // MANIFEST writes. CompactFiles() registers just before installing its
+  // outputs. An ingestion or import registers just before installing its
+  // files, and purges after releasing its entry. A flush, compaction or import
+  // holds a pending_outputs_ entry at or below its entry here until its
+  // callbacks return, but a prepared ingestion holds none, so only ingestions
+  // move the full-scan cutoff. Nothing is
+  // registered when no listeners are configured.
   //
   // This is a deliberate compromise with diminishing returns in mind: the
   // number is only a lower bound, so this also keeps unrelated obsolete SST
-  // files created after the job started, for as long as the flush or the
-  // completion callbacks run. Tracking exact output file numbers would avoid
-  // that, but needs them passed out of MemTableList and CompactionJob at each
-  // install site, only to delete some files a little sooner.
+  // files created after the job started (for an ingestion, after it reserved
+  // its file numbers), for as long as the flush or the completion callbacks
+  // run. Tracking exact output file numbers would avoid that, but needs them
+  // passed out of MemTableList and CompactionJob at each install site, only to
+  // delete some files a little sooner. An ingestion knows its exact reserved
+  // file numbers (pending_ingestion_outputs_), but uses the same lower bound
+  // to keep a single mechanism for all jobs.
   //
   // A multiset because compactions register out of number order.
   // State is protected with db mutex.

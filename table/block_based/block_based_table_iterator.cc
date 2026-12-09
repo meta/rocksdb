@@ -180,6 +180,18 @@ void BlockBasedTableIterator::SeekImpl(const Slice* target,
     // as that will be done later when the data block is actually read.
     ResetDataIter();
   } else {
+    // When we cannot defer reading the block (e.g., target > first_internal_key
+    // or allow_unprepared_value_ is false), skip loading the block if its first
+    // key is already at or beyond iterate_upper_bound.
+    if (!v.first_internal_key.empty() &&
+        read_options_.iterate_upper_bound != nullptr &&
+        user_comparator_.CompareWithoutTimestamp(
+            *read_options_.iterate_upper_bound, /*a_has_ts=*/false,
+            ExtractUserKey(v.first_internal_key), /*b_has_ts=*/true) <= 0) {
+      is_out_of_bound_ = true;
+      ResetDataIter();
+      return;
+    }
     // Need to use the data block.
     if (!same_block) {
       if (read_options_.async_io && async_prefetch && !multi_scan_read_set_) {
@@ -265,11 +277,11 @@ void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
   //  (the keys in the index block would be [4, 8, 12])
   // and the user calls SeekForPrev(7), we need to go to the second block,
   // just like if they call Seek(7).
-  // The only case where the block is difference is when they seek to a position
-  // in the boundary. For example, if they SeekForPrev(5), we should go to the
-  // first block, rather than the second. However, we don't have the information
-  // to distinguish the two unless we read the second block. In this case, we'll
-  // end up with reading two blocks.
+  // The only case where the block differs is when they seek to a position
+  // in the gap between blocks. For example, if they SeekForPrev(5), we should
+  // go to the first block rather than the second. When index_has_first_key is
+  // set, we detect target < first_internal_key directly without loading the
+  // second block; otherwise we read it and step backward.
   if (IsReverseMultiScan()) {
     index_iter_->SeekForPrev(target);
   } else {
@@ -300,9 +312,26 @@ void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
     }
   }
 
-  InitDataBlock();
+  if (IsCurIndexBlockBeforeLowerBound()) {
+    ResetDataIter();
+    return;
+  }
 
-  block_iter_.SeekForPrev(target);
+  // If the landed block's first key is already > target, no key in this block
+  // can satisfy SeekForPrev(target). Skip loading it and step backward.
+  bool skip_landed_block = false;
+  if (table_->get_rep()->index_has_first_key && !IsReverseMultiScan()) {
+    IndexValue v = index_iter_->value();
+    skip_landed_block = !v.first_internal_key.empty() &&
+                        icomp_.Compare(target, v.first_internal_key) < 0;
+  }
+
+  if (skip_landed_block) {
+    ResetDataIter();
+  } else {
+    InitDataBlock();
+    block_iter_.SeekForPrev(target);
+  }
 
   FindKeyBackward();
   CheckDataBlockWithinUpperBound();
@@ -325,7 +354,7 @@ void BlockBasedTableIterator::SeekToLast() {
   index_iter_->SeekToLast();
   is_index_at_curr_block_ = true;
 
-  if (!index_iter_->Valid()) {
+  if (!index_iter_->Valid() || IsCurIndexBlockBeforeLowerBound()) {
     ResetDataIter();
     return;
   }
@@ -392,7 +421,8 @@ void BlockBasedTableIterator::Prev() {
     is_at_first_key_from_index_ = false;
 
     index_iter_->Prev();
-    if (!index_iter_->Valid()) {
+    if (!index_iter_->Valid() || IsCurIndexBlockBeforeLowerBound()) {
+      ResetDataIter();
       return;
     }
 
@@ -764,6 +794,15 @@ void BlockBasedTableIterator::FindBlockForward() {
   } while (!block_iter_.Valid());
 }
 
+bool BlockBasedTableIterator::IsCurIndexBlockBeforeLowerBound() const {
+  if (read_options_.iterate_lower_bound == nullptr || !index_iter_->Valid()) {
+    return false;
+  }
+  return user_comparator_.CompareWithoutTimestamp(
+             *read_options_.iterate_lower_bound, /*a_has_ts=*/false,
+             index_iter_->user_key(), /*b_has_ts=*/true) > 0;
+}
+
 void BlockBasedTableIterator::FindKeyBackward() {
   while (!block_iter_.Valid()) {
     if (!block_iter_.status().ok()) {
@@ -774,15 +813,15 @@ void BlockBasedTableIterator::FindKeyBackward() {
     index_iter_->Prev();
 
     if (index_iter_->Valid()) {
+      if (IsCurIndexBlockBeforeLowerBound()) {
+        return;
+      }
       InitDataBlock();
       block_iter_.SeekToLast();
     } else {
       return;
     }
   }
-
-  // We could have check lower bound here too, but we opt not to do it for
-  // code simplicity.
 }
 
 void BlockBasedTableIterator::CheckOutOfBound() {

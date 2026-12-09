@@ -167,29 +167,10 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
   }
 
   ImmutableDBOptions immutable_db_options(result);
-  if (!immutable_db_options.IsWalDirSameAsDBPath()) {
-    // Either the WAL dir and db_paths[0]/db_name are not the same, or we
-    // cannot tell for sure. In either case, assume they're different and
-    // explicitly cleanup the trash log files (bypass DeleteScheduler)
-    // Do this first so even if we end up calling
-    // DeleteScheduler::CleanupDirectory on the same dir later, it will be
-    // safe
-    std::vector<std::string> filenames;
-    IOOptions io_opts;
-    io_opts.do_not_recurse = true;
-    const auto& wal_dir = immutable_db_options.GetWalDir();
-    Status s = immutable_db_options.fs->GetChildren(
-        wal_dir, io_opts, &filenames, /*IODebugContext*=*/nullptr);
-    s.PermitUncheckedError();  //**TODO: What to do on error?
-    for (std::string& filename : filenames) {
-      if (filename.find(".log.trash", filename.length() -
-                                          std::string(".log.trash").length()) !=
-          std::string::npos) {
-        std::string trash_file = wal_dir;
-        trash_file.append("/").append(filename);
-        result.env->DeleteFile(trash_file).PermitUncheckedError();
-      }
-    }
+  if (!read_only && !immutable_db_options.IsWalDirSameAsDBPath()) {
+    DeleteScheduler::CleanupWALDirectory(result.env,
+                                         immutable_db_options.GetWalDir())
+        .PermitUncheckedError();
   }
 
   // Create a default SstFileManager for purposes of tracking compaction size
@@ -1191,7 +1172,8 @@ bool DBImpl::InvokeWalFilterIfNeededOnWalRecord(uint64_t wal_number,
           wal_filter.Name());
       MaybeIgnoreError(&status);
       if (!status.ok()) {
-        // Ignore the error with current record processing.
+        // Skip current record and stop replay. The error fails the recovery.
+        process_current_record = false;
         stop_replay = true;
       }
       break;
@@ -1415,18 +1397,17 @@ Status DBImpl::ProcessLogFile(
       wal_number, is_retry, fname, *stop_replay_for_corruption, min_wal_number,
       predecessor_wal_info, &old_log_record, &status, &reporter, reader);
 
-  // FIXME(hx235): Consolidate `!init_status.ok()` and `reader == nullptr` cases
   if (!init_status.ok()) {
+    assert(reader == nullptr);
+    // `reader` was not created so nothing could have updated `status`
     assert(status.ok());
     status.PermitUncheckedError();
+    // With `paranoid_checks == false`, a WAL that cannot be opened is skipped
+    // and recovery continues with the next WAL
+    MaybeIgnoreError(&init_status);
     return init_status;
-  } else if (reader == nullptr) {
-    // TODO(hx235): remove this case since it's confusing
-    assert(status.ok());
-    // Fail initializing log reader for one log file with an ok status.
-    // Try next one.
-    return status;
   }
+  assert(reader != nullptr);
 
   TEST_SYNC_POINT_CALLBACK("DBImpl::RecoverLogFiles:BeforeReadWal",
                            /*cb_arg=*/nullptr);
@@ -1516,7 +1497,6 @@ Status DBImpl::InitializeLogReader(
     status = fs_->NewSequentialFile(
         fname, fs_->OptimizeForLogRead(file_options_), &file, nullptr);
     if (!status.ok()) {
-      MaybeIgnoreError(&status);
       return status;
     }
     file_reader.reset(new SequentialFileReader(
@@ -1612,11 +1592,10 @@ Status DBImpl::ProcessLogRecord(
                                           *batch_to_use)) {
     assert(process_status.ok());
     return process_status;
-  } else {
-    // FIXME(hx235): Handle the potential non-okay `status` when
-    // `InvokeWalFilterIfNeededOnWalRecord()` returns true
-    status->PermitUncheckedError();
   }
+  // The read loop stops on a non-OK `status`, and the WAL filter returns true
+  // only with an OK `status`.
+  assert(status->ok());
 
   assert(process_status.ok());
   process_status = InsertLogRecordToMemtable(
@@ -1625,8 +1604,6 @@ Status DBImpl::ProcessLogRecord(
   // We are treating this as a failure while reading since we read valid
   // blocks that do not form coherent data
   if (!process_status.ok()) {
-    // FIXME(hx235): `reporter->Corruption()` will override the non-ok status
-    // set in `InvokeWalFilterIfNeededOnWalRecord` through passing `*status`
     reporter->Corruption(record.size(), process_status);
     process_status = Status::OK();
     return process_status;
@@ -2841,7 +2818,10 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
       // In non-WritePrepared case also the new log after recovery could be
       // empty, and thus missing the consecutive seq hint to distinguish
       // middle-log corruption to corrupted-log-remained-after-recovery. This
-      // case also will be addressed by a dummy write.
+      // case also will be addressed by a dummy write. GetUpdatesSince() also
+      // relies on this write: it gives the new WAL a real start sequence, so
+      // WalManager::RetainProbableWalFiles() can skip the WALs that recovery
+      // did not replay.
       if (recovered_seq != kMaxSequenceNumber) {
         WriteBatch empty_batch;
         WriteBatchInternal::SetSequence(&empty_batch, recovered_seq);

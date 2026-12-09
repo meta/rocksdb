@@ -1848,10 +1848,11 @@ class DB {
     //  "rocksdb.min-obsolete-sst-number-to-keep" - return a lower bound on
     //      the file numbers of SST files that in-progress operations might
     //      still be writing. RocksDB does not delete unrecognized SST files in
-    //      the DB directories at or above this number. This number does not
-    //      delay deleting SST files that became obsolete after being part of
-    //      the DB. The max value of `uint64_t` will be returned if no such
-    //      operation is in progress.
+    //      the DB directories at or above this number. It might also keep such
+    //      files below this number for a while, e.g. while event listener
+    //      callbacks run. This number does not delay deleting SST files that
+    //      became obsolete after being part of the DB. The max value of
+    //      `uint64_t` will be returned if no such operation is in progress.
     static const std::string kMinObsoleteSstNumberToKeep;
 
     //  "rocksdb.total-sst-files-size" - returns total size (bytes) of all SST
@@ -1916,8 +1917,11 @@ class DB {
     //      not open, files listed at open with `open_files_async`, and, with
     //      `verify_sst_unique_id_in_manifest` = false, a table file of the
     //      right size that fails to open.
-    //      After a missing blob file is deleted, the value can stay 1 while a
-    //      table file still references a blob file with a lower number.
+    //      A blob file that the newest state no longer keeps does not count.
+    //      After a repair with `best_efforts_blob_db_repair`, such a missing
+    //      blob file can still count until the primary starts a new MANIFEST,
+    //      if no table file links it and it still holds live values (for
+    //      example after DeleteFilesInRange()).
     static const std::string kSecondaryHasMissingFiles;
 
     //  "rocksdb.estimate-oldest-key-time" - returns an estimation of
@@ -2221,6 +2225,8 @@ class DB {
   // compacts them to the specified level. A small difference compared to
   // CompactRange() is that CompactFiles() performs the compaction job
   // using the CURRENT thread, so is not considered a "background" job.
+  // It reports the compaction to EventListener::OnCompactFilesCompleted(),
+  // not OnCompactionCompleted().
   //
   // @see GetDataBaseMetaData
   // @see GetColumnFamilyMetaData
@@ -2885,6 +2891,34 @@ class DB {
       ColumnFamilyHandle* column_family,
       std::vector<std::unique_ptr<TablePropertiesCollection>>*
           props_by_level) = 0;
+
+  // Gets the table properties of the given SST files, reading only those
+  // files. File numbers are unique across column families, so the files can be
+  // in any column families. On success, (*props)[i] holds the properties of the
+  // file numbered file_numbers[i], or nullptr if that file is not in the
+  // current LSM tree of a column family that this DB instance opened and has
+  // not dropped: for example, a compaction removed it after the caller learned
+  // its number, or it is the output of a flush or compaction that has not been
+  // installed yet. Returns the first error, after which *props is unspecified,
+  // so one unreadable file fails the whole call (for example, on a secondary
+  // instance, a file that the primary deleted).
+  //
+  // read_options.read_tier must be kReadAllTier and read_options.io_activity
+  // kUnknown; other values return an error. With a bounded table cache
+  // (max_open_files != -1), the properties of a file that is not in the table
+  // cache are read from the file directly, without applying
+  // read_options.rate_limiter_priority.
+  //
+  // Unlike GetPropertiesOfAllTables(), this lets a caller bound the work and
+  // memory of each call by passing file numbers in batches. Each call also
+  // has a fixed cost that grows with the number of column families, mostly
+  // while holding the DB mutex.
+  virtual Status GetPropertiesOfTables(
+      const ReadOptions& /*read_options*/,
+      const std::vector<uint64_t>& /*file_numbers*/,
+      std::vector<std::shared_ptr<const TableProperties>>* /*props*/) {
+    return Status::NotSupported("GetPropertiesOfTables() is not implemented.");
+  }
 
   virtual Status SuggestCompactRange(ColumnFamilyHandle* /*column_family*/,
                                      const Slice* /*begin*/,

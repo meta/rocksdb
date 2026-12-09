@@ -18,17 +18,21 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <new>
 #include <numeric>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 #include "cache/cache_key.h"
 #include "cache/secondary_cache_adapter.h"
 #include "logging/logging.h"
+#include "port/lang.h"
 #include "port/likely.h"
 #include "rocksdb/env.h"
 #include "util/autovector.h"
+#include "util/fastrange.h"
 #include "util/hash.h"
 #include "util/math.h"
 #include "util/random.h"

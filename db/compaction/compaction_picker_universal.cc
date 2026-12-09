@@ -9,20 +9,40 @@
 
 #include "db/compaction/compaction_picker_universal.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cinttypes>
+#include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <map>
+#include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/snapshot_checker.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
 #include "file/filename.h"
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
+#include "options/db_options.h"
+#include "port/port.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/options.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/universal_compaction.h"
 #include "test_util/sync_point.h"
-#include "util/random.h"
-#include "util/string_util.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {

@@ -7,11 +7,20 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "cache/cache_reservation_manager.h"
 #include "memory/memory_allocator_impl.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/secondary_cache.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"

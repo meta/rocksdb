@@ -15,26 +15,47 @@
 #include "util/io_dispatcher_imp.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "file/random_access_file_reader.h"
+#include "memory/memory_allocator_impl.h"
 #include "monitoring/perf_context_imp.h"
 #include "monitoring/statistics_impl.h"
-#include "port/port.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/io_dispatcher.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table.h"
+#include "table/block_based/block.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/block_type.h"
 #include "table/block_based/cachable_entry.h"
 #include "table/block_based/reader_common.h"
+#include "table/block_based/uncompression_dict_reader.h"
 #include "table/format.h"
 #include "test_util/sync_point.h"
 #include "util/aligned_buffer.h"
+#include "util/cast_util.h"
+#include "util/compression.h"
 #include "util/io_prefetch_scheduler.h"
 #include "util/parallel_async_io_materializer.h"
 
@@ -62,15 +83,14 @@ static bool BlockIndicesAreSortedByOffset(
 // Helper function to create and pin a block from a buffer
 // Used by both ReadSet::PollAndProcessAsyncIO and IODispatcherImpl::Impl
 static Status CreateAndPinBlockFromBuffer(
-    const std::shared_ptr<IOJob>& job, const BlockHandle& block,
-    uint64_t buffer_start_offset, const Slice& buffer_data,
-    const SharedCleanablePtr& read_buffer_cleanup,
+    const std::shared_ptr<IOJob>& job, const ReadOptions& read_options,
+    const BlockHandle& block, uint64_t buffer_start_offset,
+    const Slice& buffer_data, const SharedCleanablePtr& read_buffer_cleanup,
     bool read_buffer_requires_cleanup,
     CachableEntry<Block>& pinned_block_entry) {
   auto* rep = job->table->get_rep();
   const bool use_data_block_cache = ShouldUseDataBlockCacheForIterator(
-      rep->table_options, job->job_options.read_options,
-      rep->ioptions.allow_mmap_reads);
+      rep->table_options, read_options, rep->ioptions.allow_mmap_reads);
 
   // Get decompressor
   UnownedPtr<Decompressor> decompressor = rep->decompressor.get();
@@ -78,7 +98,7 @@ static Status CreateAndPinBlockFromBuffer(
 
   if (rep->uncompression_dict_reader) {
     Status s = rep->uncompression_dict_reader->GetOrReadUncompressionDictionary(
-        nullptr, job->job_options.read_options, nullptr, nullptr, &cached_dict);
+        nullptr, read_options, nullptr, nullptr, &cached_dict);
     if (!s.ok()) {
       return s;
     }
@@ -111,7 +131,7 @@ static Status CreateAndPinBlockFromBuffer(
   // repeated here. Without it bit rot reaches the caller as valid keys, and on
   // the cache branch below it also enters the shared block cache, where
   // readers that never used MultiScan pick it up on a hit and never re-verify.
-  if (job->job_options.read_options.verify_checksums) {
+  if (read_options.verify_checksums) {
     Status checksum_status = VerifyBlockChecksum(
         rep->footer, block_data, block.size(), rep->file->file_name(),
         block.offset(), BlockType::kData);
@@ -133,7 +153,7 @@ static Status CreateAndPinBlockFromBuffer(
 #endif
 
     return job->table->CreateAndPinBlockInCache<Block_kData>(
-        job->job_options.read_options, block, decompressor, &tmp_contents,
+        read_options, block, decompressor, &tmp_contents,
         &pinned_block_entry.As<Block_kData>());
   }
 
@@ -141,7 +161,7 @@ static Status CreateAndPinBlockFromBuffer(
   const CompressionType compression_type =
       BlockBasedTable::GetBlockCompressionType(block_data, block.size());
   ReadScopedBlockBufferProviderRef block_buffer_provider =
-      GetReadScopedBlockBufferProvider(job->job_options.read_options,
+      GetReadScopedBlockBufferProvider(read_options,
                                        rep->ioptions.allow_mmap_reads);
   Status s;
   if (compression_type == kNoCompression) {
@@ -244,6 +264,9 @@ struct AsyncIOState {
   AlignedBuffer direct_io_buffer;
   void* io_handle = nullptr;
   IOHandleDeleter del_fn;
+  // Per-request heap copy retained through completion and handle cleanup. Cost
+  // payloads stay local to this read; copies share the application source byte.
+  std::shared_ptr<IODebugContext> debug_context;
   uint64_t offset;
   // Captures ReadScopedIOConfig::read_buffer_requires_cleanup until async I/O
   // completion processing can attach the read buffer cleanup to BlockContents.
@@ -260,8 +283,9 @@ struct AsyncIOState {
 // Materializes the blocks of one completed async read across the READ pool.
 // Each range writes only its own pinned_blocks entries.
 static void MaterializeAsyncIOBlocksInParallel(
-    const std::shared_ptr<IOJob>& job, const AsyncIOState& async_state,
-    const Slice& buffer_data, const SharedCleanablePtr& read_buffer_cleanup,
+    const std::shared_ptr<IOJob>& job, const ReadOptions& read_options,
+    const AsyncIOState& async_state, const Slice& buffer_data,
+    const SharedCleanablePtr& read_buffer_cleanup,
     std::vector<CachableEntry<Block>>& pinned_blocks,
     std::vector<size_t>* failed_block_indices) {
   const size_t num_blocks = async_state.block_indices.size();
@@ -274,9 +298,9 @@ static void MaterializeAsyncIOBlocksInParallel(
               "ParallelAsyncIOMaterializer::MaterializeBlock", &i);
           const size_t idx = async_state.block_indices[i];
           Status s = CreateAndPinBlockFromBuffer(
-              job, async_state.blocks[i], async_state.offset, buffer_data,
-              read_buffer_cleanup, async_state.read_buffer_requires_cleanup,
-              pinned_blocks[idx]);
+              job, read_options, async_state.blocks[i], async_state.offset,
+              buffer_data, read_buffer_cleanup,
+              async_state.read_buffer_requires_cleanup, pinned_blocks[idx]);
           if (!s.ok()) {
             pinned_blocks[idx].Reset();
             failed[i] = 1;
@@ -560,6 +584,7 @@ bool ReadSet::IsBlockAvailable(size_t block_index) const {
 // Poll and process async IO for a specific block
 Status ReadSet::PollAndProcessAsyncIO(std::shared_ptr<AsyncIOState> async_state,
                                       bool* poll_stalled) {
+  const ReadOptions read_options = GetReadOptions();
   auto* rep = job_->table->get_rep();
 
   // Poll for IO completion using FileSystem Poll API
@@ -609,16 +634,16 @@ Status ReadSet::PollAndProcessAsyncIO(std::shared_ptr<AsyncIOState> async_state,
   if (job_->job_options.use_parallel_async_io_block_decompression &&
       async_state->block_indices.size() > 1 &&
       ParallelAsyncIOMaterializer::CanParallelize(rep->ioptions.env)) {
-    MaterializeAsyncIOBlocksInParallel(job_, *async_state, buffer_data,
-                                       read_buffer_cleanup, pinned_blocks_,
-                                       &failed_block_indices);
+    MaterializeAsyncIOBlocksInParallel(job_, read_options, *async_state,
+                                       buffer_data, read_buffer_cleanup,
+                                       pinned_blocks_, &failed_block_indices);
   } else {
     for (size_t i = 0; i < async_state->block_indices.size(); ++i) {
       const size_t idx = async_state->block_indices[i];
       const auto& block_handle = async_state->blocks[i];
 
       Status s = CreateAndPinBlockFromBuffer(
-          job_, block_handle, async_state->offset, buffer_data,
+          job_, read_options, block_handle, async_state->offset, buffer_data,
           read_buffer_cleanup, async_state->read_buffer_requires_cleanup,
           pinned_blocks_[idx]);
       if (!s.ok()) {
@@ -643,23 +668,31 @@ Status ReadSet::PollAndProcessAsyncIO(std::shared_ptr<AsyncIOState> async_state,
   return Status::OK();
 }
 
+ReadOptions ReadSet::GetReadOptions() const {
+  ReadOptions options = job_->job_options.read_options;
+  options.io_debug_context = read_source_debug_context_.get();
+  if (read_source_debug_context_) {
+    options.request_id = read_source_debug_context_->request_id;
+  }
+  return options;
+}
+
 // Perform synchronous read for a specific block
 // This performs a direct synchronous read from disk when the block is not in
 // cache
 Status ReadSet::SyncRead(size_t block_index) {
+  const ReadOptions read_options = GetReadOptions();
   const auto& block_handle = job_->block_handles[block_index];
   auto* rep = job_->table->get_rep();
   const bool use_data_block_cache = ShouldUseDataBlockCacheForIterator(
-      rep->table_options, job_->job_options.read_options,
-      rep->ioptions.allow_mmap_reads);
+      rep->table_options, read_options, rep->ioptions.allow_mmap_reads);
 
   // Get dictionary-aware decompressor if available
   UnownedPtr<Decompressor> decompressor = rep->decompressor.get();
   CachableEntry<DecompressorDict> cached_dict;
   if (rep->uncompression_dict_reader) {
     Status s = rep->uncompression_dict_reader->GetOrReadUncompressionDictionary(
-        nullptr, job_->job_options.read_options, nullptr, nullptr,
-        &cached_dict);
+        nullptr, read_options, nullptr, nullptr, &cached_dict);
     if (!s.ok()) {
       return s;
     }
@@ -669,8 +702,8 @@ Status ReadSet::SyncRead(size_t block_index) {
   }
 
   return job_->table->RetrieveBlock<Block_kData>(
-      /*prefetch_buffer=*/nullptr, job_->job_options.read_options, block_handle,
-      decompressor, &pinned_blocks_[block_index].As<Block_kData>(),
+      /*prefetch_buffer=*/nullptr, read_options, block_handle, decompressor,
+      &pinned_blocks_[block_index].As<Block_kData>(),
       /*get_context=*/nullptr, /*lookup_context=*/nullptr,
       /*for_compaction=*/false, use_data_block_cache,
       /*async_read=*/false, use_data_block_cache);
@@ -884,6 +917,20 @@ Status IODispatcherImpl::Impl::SubmitJob(const std::shared_ptr<IOJob>& job,
   rs->num_cache_hits_ =
       job->block_handles.size() - block_indices_to_read.size();
 
+  const ReadOptions& read_options = job->job_options.read_options;
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    IODebugContext diagnostics;
+    diagnostics.read_source_state =
+        read_options.io_debug_context->read_source_state;
+    if (read_options.request_id != nullptr) {
+      diagnostics.SetRequestId(read_options.request_id);
+    }
+    // The copy constructor owns request_id's string, unlike SetRequestId.
+    rs->read_source_debug_context_ =
+        std::make_shared<IODebugContext>(diagnostics);
+  }
+
   if (block_indices_to_read.empty()) {
     *read_set = std::move(rs);
     return Status::OK();
@@ -985,8 +1032,14 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
   // Get file and IO options
   auto* rep = job->table->get_rep();
   IOOptions io_opts;
+  std::optional<IODebugContext> dbg;
+  const ReadOptions read_options = read_set->GetReadOptions();
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    dbg.emplace();
+  }
   Status s =
-      rep->file->PrepareIOOptions(job->job_options.read_options, io_opts);
+      rep->file->PrepareIOOptions(read_options, io_opts, dbg ? &*dbg : nullptr);
   if (!s.ok()) {
     *out_status = s;
     return fallback_block_indices;
@@ -1000,6 +1053,10 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
   // Submit async read requests and store them in the ReadSet
   for (size_t i = 0; i < read_reqs.size(); ++i) {
     auto async_state = std::make_shared<AsyncIOState>();
+    if (dbg) {
+      // Each read needs its own filesystem diagnostics and IO handle lifetime.
+      async_state->debug_context = std::make_shared<IODebugContext>(*dbg);
+    }
 
     async_state->offset = read_reqs[i].offset;
     async_state->read_buffer_requires_cleanup =
@@ -1071,7 +1128,7 @@ std::vector<size_t> IODispatcherImpl::Impl::ExecuteAsyncIO(
         read_scoped_io.use_read_scoped_direct_io
             ? nullptr
             : (direct_io ? &async_state->aligned_buf : nullptr),
-        /*dbg=*/nullptr, direct_io_context_arg);
+        async_state->debug_context.get(), direct_io_context_arg);
 
     if (s.IsNotSupported()) {
       // Async IO may be compiled in but unavailable at runtime. Fall back to
@@ -1124,8 +1181,14 @@ Status IODispatcherImpl::Impl::ExecuteSyncIO(
   // Get file and IO options
   auto* rep = job->table->get_rep();
   IOOptions io_opts;
-  if (Status s =
-          rep->file->PrepareIOOptions(job->job_options.read_options, io_opts);
+  std::optional<IODebugContext> dbg;
+  const ReadOptions read_options = read_set->GetReadOptions();
+  if (read_options.io_debug_context != nullptr &&
+      read_options.io_debug_context->read_source_state != nullptr) {
+    dbg.emplace();
+  }
+  if (Status s = rep->file->PrepareIOOptions(read_options, io_opts,
+                                             dbg ? &*dbg : nullptr);
       !s.ok()) {
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
     permit_unchecked_read_req_statuses();
@@ -1196,7 +1259,7 @@ Status IODispatcherImpl::Impl::ExecuteSyncIO(
   // Execute MultiRead
   if (Status s =
           rep->file->MultiRead(io_opts, read_reqs.data(), read_reqs.size(),
-                               &direct_io_context, /*dbg=*/nullptr);
+                               &direct_io_context, dbg ? &*dbg : nullptr);
       !s.ok()) {
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
     permit_unchecked_read_req_statuses();
@@ -1230,7 +1293,7 @@ Status IODispatcherImpl::Impl::ExecuteSyncIO(
       const auto& block_handle = job->block_handles[block_idx];
 
       Status create_status = CreateAndPinBlockFromBuffer(
-          job, block_handle, read_req.offset, read_req.result,
+          job, read_options, block_handle, read_req.offset, read_req.result,
           i < read_req_cleanups.size() ? read_req_cleanups[i]
                                        : SharedCleanablePtr(),
           read_scoped_io.read_buffer_requires_cleanup,

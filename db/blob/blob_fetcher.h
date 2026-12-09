@@ -5,10 +5,13 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <utility>
 
 #include "db/blob/blob_constants.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {

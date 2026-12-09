@@ -5,7 +5,12 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include "rocksdb/iterator_base.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/wide_columns.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -5,6 +5,9 @@
 
 #include "logging/log_buffer.h"
 
+#include <cstdio>
+#include <new>
+
 #include "port/port.h"
 #include "port/sys_time.h"
 

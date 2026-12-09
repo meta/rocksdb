@@ -6,6 +6,7 @@
 #pragma once
 
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 

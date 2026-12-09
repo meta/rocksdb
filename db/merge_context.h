@@ -5,11 +5,14 @@
 //
 #pragma once
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "rocksdb/db.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 
 namespace ROCKSDB_NAMESPACE {

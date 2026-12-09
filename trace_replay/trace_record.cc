@@ -5,10 +5,10 @@
 
 #include "rocksdb/trace_record.h"
 
+#include <cassert>
 #include <utility>
 
 #include "rocksdb/db.h"
-#include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/status.h"
 #include "rocksdb/trace_record_result.h"

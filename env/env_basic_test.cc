@@ -5,6 +5,8 @@
 // Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +16,9 @@
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
 #include "rocksdb/env_encryption.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "test_util/testharness.h"
 
 namespace ROCKSDB_NAMESPACE {

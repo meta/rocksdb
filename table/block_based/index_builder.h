@@ -9,18 +9,31 @@
 
 #pragma once
 
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
 #include <list>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "db/dbformat.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_builder.h"
+#include "table/block_based/block_type.h"
 #include "table/block_based/flush_block_policy_impl.h"
 #include "table/format.h"
 #include "util/atomic.h"
+#include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
 // The interface for building index.

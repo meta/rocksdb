@@ -6,9 +6,14 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
+#include <memory>
 
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 

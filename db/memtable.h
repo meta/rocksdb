@@ -8,30 +8,56 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "db/dbformat.h"
 #include "db/kv_checksum.h"
+#include "db/lookup_key.h"
+#include "db/merge_context.h"
 #include "db/merge_helper.h"
 #include "db/range_tombstone_fragmenter.h"
 #include "db/read_callback.h"
 #include "db/seqno_to_time_mapping.h"
 #include "db/version_edit.h"
 #include "memory/allocator.h"
+#include "memory/arena.h"
 #include "memory/concurrent_arena.h"
 #include "monitoring/instrumented_mutex.h"
+#include "monitoring/perf_context_imp.h"
 #include "options/cf_options.h"
 #include "port/port.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/merge_operator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
+#include "rocksdb/write_buffer_manager.h"
+#include "table/internal_iterator.h"
 #include "table/multiget_context.h"
 #include "util/atomic.h"
 #include "util/cast_util.h"
+#include "util/core_local.h"
 #include "util/dynamic_bloom.h"
 #include "util/hash.h"
 #include "util/hash_containers.h"
@@ -175,16 +201,14 @@ class ReadOnlyMemTable {
   // Returns an iterator that yields the range tombstones of the memtable.
   // The caller must ensure that the underlying MemTable remains live
   // while the returned iterator is live.
-  // @param immutable_memtable Whether this memtable is an immutable memtable.
-  // This information is not stored in memtable itself, so it needs to be
-  // specified by the caller. This flag is used internally to decide whether a
-  // cached fragmented range tombstone list can be returned. This cached version
-  // is constructed when a memtable becomes immutable. Setting the flag to false
-  // will always yield correct result, but may incur performance penalty as it
-  // always creates a new fragmented range tombstone list.
+  // @param immutable_memtable Whether the caller is reading this memtable from
+  // the immutable memtable list. If true, use the complete fragmented range
+  // tombstone list built for the memtable switch.
+  // @param refresh_if_lagging Refresh the active memtable's cache if any
+  // conversion has skipped invalidation in this memtable's lifetime.
   virtual FragmentedRangeTombstoneIterator* NewRangeTombstoneIterator(
       const ReadOptions& read_options, SequenceNumber read_seq,
-      bool immutable_memtable) = 0;
+      bool immutable_memtable, bool refresh_if_lagging = false) = 0;
 
   // Returns an iterator that yields the range tombstones of the memtable and
   // logically strips the user-defined timestamp of each key (including start
@@ -333,10 +357,11 @@ class ReadOnlyMemTable {
   //
   // Adding a range tombstone may fail if
   // - memtable switches to immutable state
-  // - a range tombstone with the same key+seq already exists (duplicate insert)
-  // - the per-memtable ingest seqno barrier already exceeds `seq` (an
+  // - an existing range tombstone has the same start and sequence, or a bounded
+  //   lookup finds a visible tombstone covering the candidate
+  // - the per-memtable ingest seqno barrier is at or above `seq` (an
   //   ingestion has committed an L0 file at a seq that this converted
-  //   tombstone would shadow) or an ingestion is in progress.
+  //   tombstone would shadow or equal) or an ingestion is in progress.
   // - `version_number`, the number of the Version the converting iterator
   //   reads, is below the per-memtable ingest version barrier (the iterator
   //   cannot see a file ingested while this memtable was active).
@@ -687,7 +712,7 @@ class MemTable final : public ReadOnlyMemTable {
 
   FragmentedRangeTombstoneIterator* NewRangeTombstoneIterator(
       const ReadOptions& read_options, SequenceNumber read_seq,
-      bool immutable_memtable) override;
+      bool immutable_memtable, bool refresh_if_lagging = false) override;
 
   FragmentedRangeTombstoneIterator* NewTimestampStrippingRangeTombstoneIterator(
       const ReadOptions& read_options, SequenceNumber read_seq,
@@ -710,7 +735,11 @@ class MemTable final : public ReadOnlyMemTable {
              const Slice& value, const ProtectionInfoKVOS64* kv_prot_info,
              bool allow_concurrent = false,
              MemTablePostProcessInfo* post_process_info = nullptr,
-             void** hint = nullptr);
+             void** hint = nullptr) {
+    return Add(seq, type, key, value, kv_prot_info, allow_concurrent,
+               post_process_info, true /* invalidate_range_tombstone_cache */,
+               hint);
+  }
 
   using ReadOnlyMemTable::Get;
   bool Get(const LookupKey& key, std::string* value,
@@ -726,8 +755,9 @@ class MemTable final : public ReadOnlyMemTable {
                 ReadCallback* callback, bool immutable_memtable,
                 const BlobFetcher* blob_fetcher = nullptr) override;
 
-  // If `key` exists in current memtable with type value_type and the existing
-  // value is at least as large as the new value, updates it in-place. Otherwise
+  // If `key` exists in current memtable with type value_type, the existing
+  // value is at least as large as the new value, and no range tombstone in
+  // this memtable deletes the existing value, updates it in-place. Otherwise
   // adds the new value to the memtable out-of-place.
   //
   // Returns `Status::TryAgain` if the `seq`, `key` combination already exists
@@ -739,13 +769,15 @@ class MemTable final : public ReadOnlyMemTable {
   Status Update(SequenceNumber seq, ValueType value_type, const Slice& key,
                 const Slice& value, const ProtectionInfoKVOS64* kv_prot_info);
 
-  // If `key` exists in current memtable with type `kTypeValue` and the existing
-  // value is at least as large as the new value, updates it in-place. Otherwise
-  // if `key` exists in current memtable with type `kTypeValue`, adds the new
-  // value to the memtable out-of-place.
+  // If the newest entry of `key` in this memtable is a value (`kTypeValue`) and
+  // no range tombstone in this memtable deletes it, this function passes that
+  // value to `inplace_callback`. The callback's result decides what happens:
+  // the value is updated in place (UPDATED_INPLACE), the new value is added
+  // out-of-place (UPDATED), or nothing changes (UPDATE_FAILED).
   //
-  // Returns `Status::NotFound` if `key` does not exist in current memtable or
-  // the latest version of `key` does not have `kTypeValue`.
+  // Returns `Status::NotFound` if `key` does not exist in current memtable, the
+  // latest version of `key` does not have `kTypeValue`, or a range tombstone in
+  // this memtable deletes it.
   //
   // Returns `Status::TryAgain` if the `seq`, `key` combination already exists
   // in the memtable and `MemTableRepFactory::CanHandleDuplicatedKey()` is true.
@@ -807,6 +839,12 @@ class MemTable final : public ReadOnlyMemTable {
         new_write_buffer_size < write_buffer_size_.LoadRelaxed()) {
       write_buffer_size_.StoreRelaxed(new_write_buffer_size);
     }
+  }
+
+  void SetRangeTombstoneConversionCacheInvalidationThreshold(
+      uint32_t threshold) {
+    range_tombstone_conversion_cache_invalidation_threshold_.StoreRelaxed(
+        threshold);
   }
 
   bool IsEmpty() const override { return first_seqno_ == 0; }
@@ -907,7 +945,7 @@ class MemTable final : public ReadOnlyMemTable {
 
   // Monotonically raises ingest_seqno_barrier_ to `y` (no-op if `y` is not
   // greater than the current value). The conversion's barrier check
-  // (`seq < ingest_seqno_barrier_.LoadRelaxed()`) refuses converted
+  // (`seq <= ingest_seqno_barrier_.LoadRelaxed()`) refuses converted
   // range tombstones that would shadow a just-installed L0 file.
   //
   // REQUIRES: DB mutex held by the caller. The DB mutex serializes all
@@ -940,6 +978,11 @@ class MemTable final : public ReadOnlyMemTable {
   Status ValidateKey(const char* key, bool allow_data_in_errors);
 
  private:
+  Status Add(SequenceNumber seq, ValueType type, const Slice& key,
+             const Slice& value, const ProtectionInfoKVOS64* kv_prot_info,
+             bool allow_concurrent, MemTablePostProcessInfo* post_process_info,
+             bool invalidate_range_tombstone_cache, void** hint);
+
   enum FlushStateEnum { FLUSH_NOT_REQUESTED, FLUSH_REQUESTED, FLUSH_SCHEDULED };
 
   friend class MemTableIterator;
@@ -1023,6 +1066,10 @@ class MemTable final : public ReadOnlyMemTable {
   // unlimited.
   uint32_t memtable_max_range_deletions_ = 0;
 
+  // Range deletion count at which conversions stop invalidating the cache.
+  RelaxedAtomic<uint32_t>
+      range_tombstone_conversion_cache_invalidation_threshold_;
+
   // Size in bytes for the user-defined timestamps.
   size_t ts_sz_;
 
@@ -1034,6 +1081,16 @@ class MemTable final : public ReadOnlyMemTable {
 
   // Updates flush_state_ using ShouldFlushNow()
   void UpdateFlushState();
+
+  // Returns whether a range tombstone in this memtable, visible at `read_seq`,
+  // deletes the entry of `user_key` with sequence number `entry_seq`, which is
+  // in this memtable. Range tombstones elsewhere need no check: those in older
+  // memtables and in flushed or compacted SST files are older than every entry
+  // in this memtable, and ingestion, whose files can hold newer ones, first
+  // flushes the memtables that the ingested files overlap.
+  bool IsDeletedByRangeTombstone(const Slice& user_key,
+                                 SequenceNumber entry_seq,
+                                 SequenceNumber read_seq);
 
   void UpdateOldestKeyTime();
 
@@ -1054,7 +1111,10 @@ class MemTable final : public ReadOnlyMemTable {
   // for range tombstones.
   FragmentedRangeTombstoneIterator* NewRangeTombstoneIteratorInternal(
       const ReadOptions& read_options, SequenceNumber read_seq,
-      bool immutable_memtable);
+      bool immutable_memtable, bool refresh_if_lagging);
+
+  std::shared_ptr<FragmentedRangeTombstoneListCache>
+  InvalidateRangeTombstoneCache();
 
   // The fragmented range tombstones of this memtable.
   // This is constructed when this memtable becomes immutable
@@ -1068,10 +1128,16 @@ class MemTable final : public ReadOnlyMemTable {
   std::unique_ptr<FragmentedRangeTombstoneList>
       timestamp_stripping_fragmented_range_tombstone_list_;
 
-  // makes sure there is a single range tombstone writer to invalidate cache
+  // Serializes publishing a cache generation to all per-core slots.
   std::mutex range_del_mutex_;
   CoreLocalArray<std::shared_ptr<FragmentedRangeTombstoneListCache>>
       cached_range_tombstone_;
+  // Stays set after the first conversion that skips cache invalidation.
+  // Point tombstones still hide the deleted keys when reads use a stale cache.
+  // Overlap checks need the full converted ranges, including the gaps between
+  // point tombstones. We accept repeated rebuilds because overlap checks are
+  // infrequent in scan-heavy workloads.
+  Atomic<bool> range_tombstone_cache_may_lag_{false};
   void UpdateEntryChecksum(const ProtectionInfoKVOS64* kv_prot_info,
                            const Slice& key, const Slice& value, ValueType type,
                            SequenceNumber s, char* checksum_ptr);

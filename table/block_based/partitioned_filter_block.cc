@@ -5,18 +5,30 @@
 
 #include "table/block_based/partitioned_filter_block.h"
 
+#include <algorithm>
+#include <cassert>
 #include <utility>
 
-#include "block_cache.h"
-#include "block_type.h"
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
-#include "port/malloc.h"
-#include "port/port.h"
+#include "monitoring/perf_step_timer.h"
+#include "options/cf_options.h"
+#include "port/likely.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_reader_caller.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/block_type.h"
+#include "table/block_based/partitioned_index_reader.h"
+#include "table/multiget_context.h"
+#include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -357,7 +369,52 @@ Status PartitionedFilterBlockBuilder::Finish(
 PartitionedFilterBlockReader::PartitionedFilterBlockReader(
     const BlockBasedTable* t,
     CachableEntry<Block_kFilterPartitionIndex>&& filter_block)
-    : FilterBlockReaderCommon(t, std::move(filter_block)) {}
+    : FilterBlockReaderCommon(t, std::move(filter_block)) {
+  InitTopFilterEntries();
+}
+
+void PartitionedFilterBlockReader::InitTopFilterEntries() {
+  const auto& fb = pinned_filter_block();
+  if (internal_comparator()->user_comparator()->timestamp_size() != 0 ||
+      fb.IsEmpty() || fb.GetValue() == nullptr || fb.GetValue()->size() == 0) {
+    return;
+  }
+  IndexBlockIter iter;
+  NewFilterPartitionIndexIterator(fb, &iter);
+  top_filter_keys_.reserve(fb.GetValue()->size());
+  for (iter.SeekToFirst(); iter.Valid(); iter.Next()) {
+    TopFilterEntry entry;
+    if (UNLIKELY(!AppendTopPartitionKey(&top_filter_keys_, iter.key(),
+                                        &entry.key_offset, &entry.key_size))) {
+      top_filter_entries_.clear();
+      top_filter_keys_.clear();
+      top_filter_entries_.shrink_to_fit();
+      top_filter_keys_.shrink_to_fit();
+      return;
+    }
+    entry.payload.handle = iter.value().handle;
+    top_filter_entries_.push_back(entry);
+  }
+  if (!iter.status().ok()) {
+    top_filter_entries_.clear();
+    top_filter_keys_.clear();
+  }
+  top_filter_entries_.shrink_to_fit();
+  top_filter_keys_.shrink_to_fit();
+}
+
+size_t PartitionedFilterBlockReader::FindTopFilterEntry(
+    const Slice& ikey) const {
+  if (top_filter_entries_.size() == 1) {
+    return 0;
+  }
+  const size_t idx = FindTopPartitionEntry(
+      top_filter_entries_, top_filter_keys_, *internal_comparator(),
+      index_key_includes_seq(), ikey);
+  return UNLIKELY(idx >= top_filter_entries_.size())
+             ? top_filter_entries_.size() - 1
+             : idx;
+}
 
 std::unique_ptr<FilterBlockReader> PartitionedFilterBlockReader::Create(
     const BlockBasedTable* table, const ReadOptions& ro,
@@ -503,6 +560,28 @@ bool PartitionedFilterBlockReader::MayMatch(
     const Slice& slice, const Slice* const_ikey_ptr, GetContext* get_context,
     BlockCacheLookupContext* lookup_context, const ReadOptions& read_options,
     FilterFunction filter_function) const {
+  if (!top_filter_entries_.empty() && const_ikey_ptr != nullptr) {
+    const TopFilterEntry& chosen =
+        top_filter_entries_[FindTopFilterEntry(*const_ikey_ptr)];
+    if (chosen.is_pinned) {
+      return FullFilterBlockReader::MayMatch(chosen.payload.pinned.reader,
+                                             slice);
+    }
+    if (UNLIKELY(chosen.payload.handle.size() == 0)) {
+      return false;
+    }
+    CachableEntry<ParsedFullFilterBlock> filter_partition_block;
+    Status s = GetFilterPartitionBlock(
+        nullptr /* prefetch_buffer */, chosen.payload.handle, get_context,
+        lookup_context, read_options, &filter_partition_block);
+    if (UNLIKELY(!s.ok())) {
+      IGNORE_STATUS_IF_ERROR(s);
+      return true;
+    }
+    return FullFilterBlockReader::MayMatch(
+        filter_partition_block.GetValue()->filter_bits_reader(), slice);
+  }
+
   CachableEntry<Block_kFilterPartitionIndex> filter_block;
   Status s = GetOrReadFilterBlock(get_context, lookup_context, &filter_block,
                                   read_options);
@@ -539,6 +618,50 @@ void PartitionedFilterBlockReader::MayMatch(
     MultiGetRange* range, const SliceTransform* prefix_extractor,
     BlockCacheLookupContext* lookup_context, const ReadOptions& read_options,
     FilterManyFunction filter_function) const {
+  if (!top_filter_entries_.empty()) {
+    MultiGetRange::Iterator start_iter_same_idx = range->begin();
+    size_t prev_idx = std::numeric_limits<size_t>::max();
+    auto flush_subrange = [&](size_t idx, MultiGetRange::Iterator end_it) {
+      const TopFilterEntry& entry = top_filter_entries_[idx];
+      MultiGetRange subrange(*range, start_iter_same_idx, end_it);
+      if (entry.is_pinned) {
+        CachableEntry<ParsedFullFilterBlock> unowned;
+        unowned.SetUnownedValue(entry.payload.pinned.block);
+        FullFilterBlockReader fp(table(), std::move(unowned));
+        (fp.*filter_function)(&subrange, prefix_extractor, lookup_context,
+                              read_options);
+      } else {
+        MayMatchPartition(&subrange, prefix_extractor, entry.payload.handle,
+                          lookup_context, read_options, filter_function);
+      }
+      range->AddSkipsFrom(subrange);
+    };
+    for (MultiGetRange::Iterator iter = start_iter_same_idx;
+         iter != range->end(); ++iter) {
+      const size_t cur_idx = FindTopFilterEntry(iter->ikey);
+      const TopFilterEntry& cur_entry = top_filter_entries_[cur_idx];
+      if (prev_idx != std::numeric_limits<size_t>::max() &&
+          cur_idx != prev_idx) {
+        flush_subrange(prev_idx, iter);
+        start_iter_same_idx = iter;
+      }
+      if (UNLIKELY(!cur_entry.is_pinned &&
+                   cur_entry.payload.handle.size() == 0)) {
+        if (prefix_extractor == nullptr ||
+            prefix_extractor->InDomain(iter->ukey_without_ts)) {
+          range->SkipKey(iter);
+        }
+        prev_idx = std::numeric_limits<size_t>::max();
+      } else {
+        prev_idx = cur_idx;
+      }
+    }
+    if (prev_idx != std::numeric_limits<size_t>::max()) {
+      flush_subrange(prev_idx, range->end());
+    }
+    return;
+  }
+
   CachableEntry<Block_kFilterPartitionIndex> filter_block;
   Status s = GetOrReadFilterBlock(range->begin()->get_context, lookup_context,
                                   &filter_block, read_options);
@@ -618,6 +741,8 @@ size_t PartitionedFilterBlockReader::ApproximateMemoryUsage() const {
 #else
   usage += sizeof(*this);
 #endif  // ROCKSDB_MALLOC_USABLE_SIZE
+  usage += top_filter_entries_.capacity() * sizeof(TopFilterEntry);
+  usage += top_filter_keys_.capacity();
   return usage;
   // TODO(myabandeh): better estimation for filter_map_ size
 }
@@ -689,7 +814,8 @@ Status PartitionedFilterBlockReader::CacheDependencies(
     }
   }
   // After prefetch, read the partitions one by one
-  for (biter.SeekToFirst(); biter.Valid(); biter.Next()) {
+  size_t top_entry_idx = 0;
+  for (biter.SeekToFirst(); biter.Valid(); biter.Next(), ++top_entry_idx) {
     handle = biter.value().handle;
 
     CachableEntry<ParsedFullFilterBlock> block;
@@ -709,7 +835,19 @@ Status PartitionedFilterBlockReader::CacheDependencies(
     if (block.GetValue() != nullptr) {
       if (block.IsCached()) {
         if (pin) {
+          ParsedFullFilterBlock* pfb = block.GetValue();
+          FilterBitsReader* fbr = pfb->filter_bits_reader();
           filter_map_[handle.offset()] = std::move(block);
+          // Pin only partitions that have a FilterBitsReader. An empty
+          // (size-0) partition has none, so it stays unpinned and keeps its
+          // `handle.size() == 0` early-out in MayMatch() and MultiGet.
+          if (fbr != nullptr && top_entry_idx < top_filter_entries_.size() &&
+              !top_filter_entries_[top_entry_idx].is_pinned &&
+              top_filter_entries_[top_entry_idx].payload.handle.offset() ==
+                  handle.offset()) {
+            top_filter_entries_[top_entry_idx].payload.pinned = {pfb, fbr};
+            top_filter_entries_[top_entry_idx].is_pinned = true;
+          }
         }
       }
     }

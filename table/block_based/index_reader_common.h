@@ -8,8 +8,24 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+
+#include "db/dbformat.h"
+#include "file/file_prefetch_buffer.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "table/block_based/block.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/cachable_entry.h"
 #include "table/block_based/reader_common.h"
+#include "table/format.h"
+#include "table/get_context.h"
+#include "trace_replay/block_cache_tracer.h"
 
 namespace ROCKSDB_NAMESPACE {
 // Encapsulates common functionality for the various index reader
@@ -86,6 +102,9 @@ class BlockBasedTable::IndexReaderCommon : public BlockBasedTable::IndexReader {
                              CachableEntry<Block>* index_block,
                              const ReadOptions& read_options) const;
 
+  const CachableEntry<Block>& pinned_index_block() const {
+    return index_block_;
+  }
   size_t ApproximateIndexBlockMemoryUsage() const {
     assert(!index_block_.GetOwnValue() || index_block_.GetValue() != nullptr);
     return index_block_.GetOwnValue()

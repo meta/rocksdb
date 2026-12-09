@@ -953,6 +953,93 @@ class FlushedDBRecorder : public EventListener {
   std::map<DB*, std::set<std::string>> cf_flushes_;
   size_t manual_flushes_ = 0;
 };
+
+// Under kFlushLargestAcrossDBs, the background coordinator hands off to the
+// largest DB first, unless the ranking refresh left that DB out.
+// SetBufferSize() marks every DB's memory accounting stale, and the refresh
+// leaves out a DB whose accounting it can't update because another thread
+// holds that DB's mutex. This class records the first handoff, whether the
+// refresh left the largest DB out before it, and whether the largest DB got a
+// handoff and rejected one.
+//
+// The largest DB need not flush when the refresh left it out, or when it
+// rejected its handoff because another thread held its DB mutex: the next
+// DB's flush may relieve the memory pressure. Nothing in these tests holds a
+// DB mutex at those moments, so both need outside contention. After an
+// accepted handoff the largest DB flushes, and on a loaded host its handoff
+// can outlive its 20 ms lease, so the coordinator also hands off to the next
+// DB.
+class FirstHandoffChecker {
+ public:
+  explicit FirstHandoffChecker(DBImpl* largest)
+      : largest_(largest->TEST_GetWBMFlushInitiator()) {}
+
+  // Call after any setup refresh, before the memory pressure that triggers
+  // the first handoff.
+  void Start() {
+    SyncPoint::GetInstance()->SetCallBack(
+        "WriteBufferManager::Refresh:SkippedStaleCandidate", [this](void* arg) {
+          if (arg == largest_) {
+            largest_skipped_.store(true);
+          }
+        });
+    // BeforeExecute and AfterSchedule bracket each handoff on its executor
+    // thread.
+    SyncPoint::GetInstance()->SetCallBack(
+        "WriteBufferManager::FlushHandoffExecutor:BeforeExecute",
+        [this](void* arg) {
+          executing_ = static_cast<FlushInitiator*>(arg);
+          FlushInitiator* none = nullptr;
+          if (first_handoff_.compare_exchange_strong(none, executing_)) {
+            largest_skipped_before_first_handoff_.store(
+                largest_skipped_.load());
+          }
+          if (executing_ == largest_) {
+            largest_handed_off_.store(true);
+          }
+        });
+    // A rejection is recorded before the handoff stops counting as
+    // outstanding, unlike an acceptance, whose flush can finish first.
+    SyncPoint::GetInstance()->SetCallBack(
+        "WriteBufferManager::ProcessFlushHandoffRequest:AfterSchedule",
+        [this](void* arg) {
+          if (executing_ == largest_ && !*static_cast<bool*>(arg)) {
+            largest_rejected_.store(true);
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+  }
+
+  void Stop() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // Whether the first handoff went to the largest DB, or the refresh before
+  // it left the largest DB out.
+  bool FirstHandoffInOrder() const {
+    return first_handoff_.load() == largest_ ||
+           largest_skipped_before_first_handoff_.load();
+  }
+
+  // Whether the largest DB got a handoff and rejected none, so it must flush.
+  // Final once TEST_WaitForFlushHandoffCompletion() returns.
+  bool LargestMustFlush() const {
+    return largest_handed_off_.load() && !largest_rejected_.load();
+  }
+
+  // Whether a ranking refresh left the largest DB out since the last call.
+  bool TakeLargestSkipped() { return largest_skipped_.exchange(false); }
+
+ private:
+  static inline thread_local FlushInitiator* executing_ = nullptr;
+  FlushInitiator* const largest_;
+  std::atomic<FlushInitiator*> first_handoff_{nullptr};
+  std::atomic<bool> largest_skipped_{false};
+  std::atomic<bool> largest_skipped_before_first_handoff_{false};
+  std::atomic<bool> largest_handed_off_{false};
+  std::atomic<bool> largest_rejected_{false};
+};
 }  // anonymous namespace
 
 // Soft WBM pressure must flush the largest DB sharing the WBM.
@@ -984,24 +1071,48 @@ TEST_P(DBWriteBufferManagerTest, FlushLargestAcrossDBsPolicy) {
   // Ignore any flush that may have happened during open/setup.
   recorder->Reset();
 
+  DBImpl* const other_dbimpl = static_cast_with_check<DBImpl>(other_db.get());
+  FirstHandoffChecker checker(other_dbimpl);
+  checker.Start();
   options.write_buffer_manager->SetBufferSize(768 << 10);
 
-  recorder->WaitForFlush(other_db.get());
-  ASSERT_OK(static_cast_with_check<DBImpl>(other_db.get())
-                ->TEST_WaitForBackgroundWork());
-  EXPECT_FALSE(recorder->HasFlushed(db_.get()));
+  options.write_buffer_manager->TEST_WaitForFlushHandoffCompletion();
+  EXPECT_TRUE(checker.FirstHandoffInOrder());
+  if (checker.LargestMustFlush()) {
+    recorder->WaitForFlush(other_db.get());
+  }
+  ASSERT_OK(other_dbimpl->TEST_WaitForBackgroundWork());
   EXPECT_EQ(0, recorder->ManualFlushes());
 
   // The replacement memtable must make this DB eligible again after the
   // previous completion published has_flushable_cf=false.
   options.write_buffer_manager->SetBufferSize(10 << 20);
+  // A flush handed to db_ above must finish before the reset, or the check
+  // below would count it. The coordinator completes a refresh only after the
+  // handoff it may still be submitting counts as outstanding.
+  options.write_buffer_manager->TEST_WaitForFlushInitiatorRefresh();
+  options.write_buffer_manager->TEST_WaitForFlushHandoffCompletion();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   recorder->Reset();
   ASSERT_OK(other_db->Put(WriteOptions(), Key(2), DummyString(500 << 10)));
-  options.write_buffer_manager->TEST_RefreshFlushInitiatorCandidate();
-  ASSERT_TRUE(
-      options.write_buffer_manager->TEST_ScheduleFlushOnLargestDB(nullptr));
+  // The ranking refresh and ScheduleFlush() only TryLock() a DB's mutex.
+  // Retry while another thread holds other_db's, for up to several minutes.
+  const uint64_t deadline = env_->NowMicros() + uint64_t{5} * 60 * 1000 * 1000;
+  checker.TakeLargestSkipped();
+  bool scheduled = false;
+  while (!scheduled && env_->NowMicros() < deadline) {
+    options.write_buffer_manager->TEST_RefreshFlushInitiatorCandidate();
+    scheduled =
+        !checker.TakeLargestSkipped() &&
+        options.write_buffer_manager->TEST_ScheduleFlushOnLargestDB(nullptr);
+    if (!scheduled) {
+      std::this_thread::yield();
+    }
+  }
+  ASSERT_TRUE(scheduled);
   recorder->WaitForFlush(other_db.get());
   EXPECT_FALSE(recorder->HasFlushed(db_.get()));
+  checker.Stop();
 
   ASSERT_OK(other_db->Close());
   other_db.reset();
@@ -1169,10 +1280,16 @@ TEST_F(DBWriteBufferManagerTest,
       WriteBufferFlushPolicy::kFlushLargestAcrossDBs);
   options.write_buffer_manager->TEST_RefreshFlushInitiatorCandidate();
   recorder->Reset();
+  FirstHandoffChecker checker(static_cast_with_check<DBImpl>(other_db.get()));
+  checker.Start();
   options.write_buffer_manager->SetBufferSize(768 << 10);
 
-  recorder->WaitForFlush(other_db.get());
-  EXPECT_FALSE(recorder->HasFlushed(db_.get()));
+  options.write_buffer_manager->TEST_WaitForFlushHandoffCompletion();
+  EXPECT_TRUE(checker.FirstHandoffInOrder());
+  if (checker.LargestMustFlush()) {
+    recorder->WaitForFlush(other_db.get());
+  }
+  checker.Stop();
 
   ASSERT_OK(other_db->Close());
   other_db.reset();

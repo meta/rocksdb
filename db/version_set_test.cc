@@ -1519,6 +1519,48 @@ class VersionSetTest : public VersionSetTestBase, public testing::Test {
   VersionSetTest() : VersionSetTestBase("version_set_test") {}
 };
 
+// A secondary's ReactiveVersionSet must never write a MANIFEST record. The
+// column family add path calls LogAndApplyImpl() directly, past the
+// LogAndApply() override, so ReactiveVersionSet overrides the add path too. A
+// column family add on a ReactiveVersionSet returns NotSupported, adds no
+// column family and leaves CURRENT unchanged.
+TEST_F(VersionSetTest, ReactiveVersionSetRejectsColumnFamilyAdd) {
+  NewDB();
+  std::unique_ptr<log::FragmentBufferedReader> manifest_reader;
+  std::unique_ptr<log::Reader::Reporter> manifest_reporter;
+  std::unique_ptr<Status> manifest_reader_status;
+  ASSERT_OK(reactive_versions_->Recover(column_families_, &manifest_reader,
+                                        &manifest_reporter,
+                                        &manifest_reader_status));
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
+
+  VersionEdit new_cf;
+  new_cf.AddColumnFamily("new_cf");
+  new_cf.SetColumnFamily(
+      reactive_versions_->GetColumnFamilySet()->GetNextColumnFamilyID());
+  new_cf.SetLogNumber(0);
+  new_cf.SetComparatorName(cf_options_.comparator->Name());
+  // VersionEdit::EncodeTo() asserts that an edit with a comparator name also
+  // sets this field.
+  new_cf.SetPersistUserDefinedTimestamps(true);
+  // The override is private in ReactiveVersionSet, so the test calls it
+  // through the VersionSet interface, as DBImpl does.
+  VersionSet* versions = reactive_versions_.get();
+  mutex_.Lock();
+  Status s = versions->LogAndApplyColumnFamilyAddWithSanitizedOptions(
+      read_options_, write_options_, &new_cf, &mutex_,
+      /*dir_contains_current_file=*/nullptr, cf_options_);
+  mutex_.Unlock();
+
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(nullptr, reactive_versions_->GetColumnFamilySet()->GetColumnFamily(
+                         "new_cf"));
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  ASSERT_EQ(current_before, current_after);
+}
+
 TEST_F(VersionSetTest, SameColumnFamilyGroupCommit) {
   NewDB();
   const int kGroupSize = 5;
@@ -1723,6 +1765,101 @@ TEST_F(VersionSetTest, FailedBatchSignalsWriterFromAnotherCaller) {
     next.SetDBId("next_db_id");
     return LogAndApplyToDefaultCF(next);
   }));
+}
+
+// An edit marked with MarkNoGroupCommit() commits in a batch of its own. The
+// test holds a first writer in its MANIFEST write and queues three more
+// writers behind it: one that fails while its batch is assembled (it deletes
+// a file that is not in the LSM tree), then a marked empty edit, then a
+// normal edit. Without the mark, the three would form one batch, and all
+// three would get the Corruption of the failing writer. The test checks that
+// only the failing writer fails, and that the marked edit and the normal edit
+// write the MANIFEST in two separate batches.
+TEST_F(VersionSetTest, NoGroupCommitEditCommitsAlone) {
+  NewDB();
+
+  std::promise<void> first_manifest_write_started;
+  std::future<void> first_manifest_write_started_future =
+      first_manifest_write_started.get_future();
+  std::promise<void> release_first_manifest_write;
+  std::future<void> release_first_manifest_write_future =
+      release_first_manifest_write.get_future();
+  // writer_queued[i] is set when the writer with index i is queued. Index 0
+  // is the first writer, and 1, 2, 3 are the writers queued behind it.
+  std::promise<void> writer_queued[4];
+  std::future<void> writer_queued_future[4];
+  for (int i = 0; i < 4; ++i) {
+    writer_queued_future[i] = writer_queued[i].get_future();
+  }
+  std::atomic<int> queued_writers{0};
+  std::atomic<int> manifest_writes{0};
+  std::atomic<bool> block_first_manifest_write{true};
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        const int index = queued_writers.fetch_add(1);
+        if (index < 4) {
+          writer_queued[index].set_value();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        manifest_writes.fetch_add(1);
+        if (block_first_manifest_write.exchange(false)) {
+          first_manifest_write_started.set_value();
+          release_first_manifest_write_future.wait();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status leader_status;
+  Status failing_status;
+  Status marked_status;
+  Status normal_status;
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit leader_edit;
+    leader_edit.SetDBId("leader_db_id");
+    port::Thread leader(
+        [&] { leader_status = LogAndApplyToDefaultCF(leader_edit); });
+    first_manifest_write_started_future.wait();
+
+    // Each writer is queued before the next one starts, so the queue order
+    // is fixed.
+    VersionEdit failing_edit;
+    failing_edit.DeleteFile(/*level=*/1, /*file_number=*/12345);
+    port::Thread failing(
+        [&] { failing_status = LogAndApplyToDefaultCF(failing_edit); });
+    writer_queued_future[1].wait();
+    VersionEdit marked_edit;
+    marked_edit.MarkNoGroupCommit();
+    port::Thread marked(
+        [&] { marked_status = LogAndApplyToDefaultCF(marked_edit); });
+    writer_queued_future[2].wait();
+    VersionEdit normal_edit;
+    normal_edit.SetDBId("normal_db_id");
+    port::Thread normal(
+        [&] { normal_status = LogAndApplyToDefaultCF(normal_edit); });
+    writer_queued_future[3].wait();
+
+    release_first_manifest_write.set_value();
+    leader.join();
+    failing.join();
+    marked.join();
+    normal.join();
+    return Status::OK();
+  }));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(leader_status);
+  EXPECT_EQ(Status::Code::kCorruption, failing_status.code());
+  EXPECT_OK(marked_status);
+  EXPECT_OK(normal_status);
+  // The first writer, the marked edit, and the normal edit each wrote the
+  // MANIFEST in their own batch. The failing batch wrote nothing.
+  EXPECT_EQ(3, manifest_writes.load());
 }
 
 TEST_F(VersionSetTest, FailedVersionBuildReleasesTheBatch) {
@@ -1934,6 +2071,67 @@ TEST_F(VersionSetTest, NewManifestListsColumnFamilyFilesInRecordSettingLog) {
   }
   ASSERT_TRUE(snapshot_ended);
   ASSERT_EQ(live_files, listed_files);
+}
+
+// A new MANIFEST file must record the largest column family ID ever used, so
+// that a reopen does not give the ID of a dropped column family to a new one.
+// Here an atomic group writes to two column families, and the first of them
+// (the one with the largest ID) is dropped before the write. In a DB, this
+// happens while the write waits in the MANIFEST write queue. The write leaves
+// out the edit of the dropped column family and starts a new MANIFEST file.
+TEST_F(VersionSetTest, NewManifestKeepsMaxColumnFamilyOfDroppedFirstWriter) {
+  NewDB();
+
+  ColumnFamilySet* cf_set = versions_->GetColumnFamilySet();
+  ColumnFamilyData* dropped_cfd = cf_set->GetColumnFamily(kColumnFamilyName3);
+  ColumnFamilyData* live_cfd = cf_set->GetColumnFamily(kColumnFamilyName1);
+  ASSERT_NE(nullptr, dropped_cfd);
+  ASSERT_NE(nullptr, live_cfd);
+  const uint32_t max_cf_id = dropped_cfd->GetID();
+  ASSERT_EQ(max_cf_id, cf_set->GetMaxColumnFamily());
+  ASSERT_LT(live_cfd->GetID(), max_cf_id);
+
+  // A queued writer holds a reference to its column family, which keeps the
+  // ColumnFamilyData alive after the drop.
+  dropped_cfd->Ref();
+  VersionEdit drop_edit;
+  drop_edit.DropColumnFamily();
+  drop_edit.SetColumnFamily(max_cf_id);
+  mutex_.Lock();
+  Status s = versions_->LogAndApply(dropped_cfd, read_options_, write_options_,
+                                    &drop_edit, &mutex_,
+                                    /*dir_contains_current_file=*/nullptr);
+  mutex_.Unlock();
+  ASSERT_OK(s);
+  ASSERT_TRUE(dropped_cfd->IsDropped());
+
+  VersionEdit dropped_cf_edit;
+  dropped_cf_edit.SetColumnFamily(max_cf_id);
+  dropped_cf_edit.MarkAtomicGroup(/*remaining_entries=*/1);
+  VersionEdit live_cf_edit;
+  live_cf_edit.SetColumnFamily(live_cfd->GetID());
+  live_cf_edit.MarkAtomicGroup(/*remaining_entries=*/0);
+  const autovector<ColumnFamilyData*> cfds = {dropped_cfd, live_cfd};
+  const autovector<autovector<VersionEdit*>> edit_lists = {{&dropped_cf_edit},
+                                                           {&live_cf_edit}};
+  const uint64_t old_manifest_file_number = versions_->manifest_file_number();
+  mutex_.Lock();
+  s = versions_->LogAndApply(cfds, read_options_, write_options_, edit_lists,
+                             &mutex_, /*dir_contains_current_file=*/nullptr,
+                             /*new_descriptor_log=*/true);
+  mutex_.Unlock();
+  ASSERT_OK(s);
+  ASSERT_GT(versions_->manifest_file_number(), old_manifest_file_number);
+  dropped_cfd->UnrefAndTryDelete();
+
+  // Recovery reads only the new MANIFEST file, which does not list the dropped
+  // column family. So remove that column family from the list that ReopenDB()
+  // opens.
+  ASSERT_EQ(kColumnFamilyName3, column_families_.back().name);
+  column_families_.pop_back();
+  CloseDB();
+  ReopenDB();
+  ASSERT_EQ(max_cf_id, versions_->GetColumnFamilySet()->GetMaxColumnFamily());
 }
 
 TEST_F(VersionSetTest, AddLiveBlobFiles) {

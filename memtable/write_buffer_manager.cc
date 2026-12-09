@@ -11,21 +11,24 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#include "cache/cache_entry_roles.h"
 #include "cache/cache_reservation_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "memtable/flush_initiator.h"
 #include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
 #include "util/atomic.h"
-#include "util/coding.h"
 #include "util/mutexlock.h"
 #include "util/threadpool_imp.h"
 
@@ -240,6 +243,8 @@ struct WriteBufferManager::FlushInitiatorRegistry {
           candidate->Unpin();
           if (!refreshed || !candidate->flushable_mem_accurate.load(
                                 std::memory_order_acquire)) {
+            TEST_SYNC_POINT_CALLBACK(
+                "WriteBufferManager::Refresh:SkippedStaleCandidate", initiator);
             continue;
           }
         }
@@ -469,13 +474,12 @@ struct WriteBufferManager::FlushInitiatorRegistry {
       RequestRefresh();
       TEST_SYNC_POINT_CALLBACK(
           "WriteBufferManager::FlushHandoffExecutor:BeforeExecute", initiator);
-      const bool accepted =
-          owner->flush_policy() ==
-              WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
-          initiator->ScheduleFlush();
+      bool accepted = owner->flush_policy() ==
+                          WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
+                      initiator->ScheduleFlush();
       TEST_SYNC_POINT_CALLBACK(
           "WriteBufferManager::ProcessFlushHandoffRequest:AfterSchedule",
-          nullptr);
+          &accepted);
       if (!accepted) {
         owner->FinishFlushHandoff(initiator, false);
       }

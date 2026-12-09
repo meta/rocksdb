@@ -10,9 +10,14 @@
 #include "db/compaction/compaction_job.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cinttypes>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <exception>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -23,10 +28,12 @@
 #include "db/blob/blob_counting_iterator.h"
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_builder.h"
+#include "db/blob/blob_file_meta.h"
 #include "db/blob/missing_blob_repair_iterator.h"
 #include "db/builder.h"
 #include "db/compaction/clipping_iterator.h"
 #include "db/compaction/compaction_state.h"
+#include "db/compaction/subcompaction_state.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/error_handler.h"
@@ -34,34 +41,46 @@
 #include "db/history_trimming_iterator.h"
 #include "db/log_writer.h"
 #include "db/merge_helper.h"
+#include "db/output_validator.h"
 #include "db/range_del_aggregator.h"
+#include "db/table_cache.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
+#include "db/write_controller.h"
 #include "file/file_util.h"
 #include "file/filename.h"
+#include "file/random_access_file_reader.h"
 #include "file/read_write_util.h"
 #include "file/sst_file_manager_impl.h"
 #include "file/writable_file_writer.h"
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
 #include "monitoring/iostats_context_imp.h"
+#include "monitoring/statistics_impl.h"
 #include "monitoring/thread_status_util.h"
-#include "options/configurable_helper.h"
 #include "options/options_helper.h"
-#include "port/port.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/iostats_context.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
 #include "rocksdb/options.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
 #include "rocksdb/table.h"
-#include "rocksdb/utilities/options_type.h"
+#include "rocksdb/table_reader_caller.h"
+#include "rocksdb/thread_status.h"
 #include "table/format.h"
 #include "table/merging_iterator.h"
 #include "table/meta_blocks.h"
 #include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/compression.h"
 #include "util/defer.h"
 #include "util/hash_containers.h"
 #include "util/stop_watch.h"
@@ -123,6 +142,12 @@ class SubcompactionCompletion {
   std::condition_variable cv_;
   size_t remaining_ = 0;
 };
+
+bool HasSubcompactionProgressToResume(const SubcompactionProgress& progress) {
+  return progress.output_level_progress.GetNumProcessedOutputRecords() > 0 ||
+         progress.proximal_output_level_progress
+                 .GetNumProcessedOutputRecords() > 0;
+}
 
 }  // namespace
 
@@ -1351,9 +1376,13 @@ Status CompactionJob::Install(bool* compaction_released) {
 
   if (status.ok()) {
     status = InstallCompactionResults(compaction_released);
-  }
-  if (!versions_->io_status().ok()) {
-    io_status_ = versions_->io_status();
+    // A failed commit reports its own error. versions_->io_status() keeps
+    // the first MANIFEST write error until a new MANIFEST is written, so it
+    // can be from an older, unrelated call. If the compaction failed before
+    // its commit, it keeps its own error.
+    if (!status.ok() && !versions_->io_status().ok()) {
+      io_status_ = status_to_io_status(Status(status));
+    }
   }
 
   VersionStorageInfo::LevelSummaryStorage tmp{};
@@ -2222,15 +2251,17 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
 
   assert(input_iter);
 
-  Status status =
-      MaybeResumeSubcompactionProgressOnInputIterator(sub_compact, input_iter);
-
-  if (status.IsNotFound()) {
+  if (HasSubcompactionProgressToResume(
+          sub_compact->GetSubcompactionProgressRef())) {
+    Status resume_status = MaybeResumeSubcompactionProgressOnInputIterator(
+        sub_compact, input_iter);
+    if (!resume_status.ok()) {
+      sub_compact->status = resume_status;
+      NotifyOnSubcompactionCompleted(sub_compact);
+      return;
+    }
+  } else {
     input_iter->SeekToFirst();
-  } else if (!status.ok()) {
-    sub_compact->status = status;
-    NotifyOnSubcompactionCompleted(sub_compact);
-    return;
   }
 
   MergeHelper merge(
@@ -2266,9 +2297,9 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
       CreateFileHandlers(sub_compact, boundaries, blob_file_builder.get(),
                          iterators.blob_counter.get());
 
-  status = ProcessKeyValue(sub_compact, cfd, c_iter.get(), open_file_func,
-                           close_file_func, defer_blob_output_preparation,
-                           prev_cpu_micros);
+  Status status = ProcessKeyValue(
+      sub_compact, cfd, c_iter.get(), open_file_func, close_file_func,
+      defer_blob_output_preparation, prev_cpu_micros);
 
   status = FinalizeProcessKeyValueStatus(cfd, input_iter, c_iter.get(), status);
 
@@ -2364,6 +2395,7 @@ Status CompactionJob::FinishCompactionOutputFile(
   FileMetaData* meta = outputs.GetMetaData();
   uint64_t output_number = meta->fd.GetNumber();
   assert(output_number != 0);
+  const Temperature output_temperature = meta->temperature;
 
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
   std::string file_checksum = kUnknownFileChecksum;
@@ -2514,7 +2546,7 @@ Status CompactionJob::FinishCompactionOutputFile(
   }
   EventHelpers::LogAndNotifyTableFileCreationFinished(
       event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(), fname,
-      job_id_, output_fd, oldest_blob_file_number, tp,
+      job_id_, output_fd, oldest_blob_file_number, output_temperature, tp,
       TableFileCreationReason::kCompaction, status_for_listener, file_checksum,
       file_checksum_func_name);
 
@@ -2935,7 +2967,7 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
     LogFlush(db_options_.info_log);
     EventHelpers::LogAndNotifyTableFileCreationFinished(
         event_logger_, cfd->ioptions().listeners, dbname_, cfd->GetName(),
-        fname, job_id_, FileDescriptor(), kInvalidBlobFileNumber,
+        fname, job_id_, FileDescriptor(), kInvalidBlobFileNumber, temperature,
         TableProperties(), TableFileCreationReason::kCompaction, s,
         kUnknownFileChecksum, kUnknownFileChecksumFuncName);
     return s;
@@ -3534,6 +3566,8 @@ Status CompactionJob::RestoreBlobCompactionProgress(
 }
 
 // Attempt to resume compaction from a previously persisted compaction progress.
+// REQUIRES: HasSubcompactionProgressToResume() for the subcompaction's
+// progress.
 //
 // RETURNS:
 // - Status::OK():
@@ -3544,30 +3578,37 @@ Status CompactionJob::RestoreBlobCompactionProgress(
 // processed for record count verification
 // * SST and blob file-number generation advanced to prevent conflicts with
 // existing outputs
-// - Status::NotFound(): No valid progress to resume from
-// - Status::Incomplete(): Blob state cannot be resumed safely
 // - Status::Corruption(): Resume key is invalid, beyond input range, or output
 // restoration failed
+// - The input iterator's error status after seeking to the resume key (for
+// example, an IOError reading an input file), returned unchanged
 Status CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator(
     SubcompactionState* sub_compact, InternalIterator* input_iter) {
   const ReadOptions read_options(Env::IOActivity::kCompaction);
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
   SubcompactionProgress& subcompaction_progress =
       sub_compact->GetSubcompactionProgressRef();
-
-  if (subcompaction_progress.output_level_progress
-              .GetNumProcessedOutputRecords() == 0 &&
-      subcompaction_progress.proximal_output_level_progress
-              .GetNumProcessedOutputRecords() == 0) {
-    return Status::NotFound("No subcompaction progress to resume");
-  }
+  assert(HasSubcompactionProgressToResume(subcompaction_progress));
 
   ROCKS_LOG_INFO(db_options_.info_log, "[%s] [JOB %d] Resuming compaction : %s",
                  cfd->GetName().c_str(), job_id_,
                  subcompaction_progress.ToString().c_str());
 
+  TEST_SYNC_POINT(
+      "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
+      "BeforeSeek");
   input_iter->Seek(subcompaction_progress.next_internal_key_to_compact);
 
+  // An iterator that hit an error is also invalid, so check the status first,
+  // and return the error as a compaction that starts fresh would.
+  if (!input_iter->status().ok()) {
+    ROCKS_LOG_ERROR(db_options_.info_log,
+                    "[%s] [JOB %d] Iterator has error after seeking to "
+                    "the key to resume: %s",
+                    cfd->GetName().c_str(), job_id_,
+                    input_iter->status().ToString().c_str());
+    return input_iter->status();
+  }
   if (!input_iter->Valid()) {
     ROCKS_LOG_ERROR(db_options_.info_log,
                     "[%s] [JOB %d] Iterator is invalid after "
@@ -3576,15 +3617,6 @@ Status CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator(
                     cfd->GetName().c_str(), job_id_);
     return Status::Corruption(
         "The key to resume is beyond the input data range");
-  } else if (!input_iter->status().ok()) {
-    ROCKS_LOG_ERROR(db_options_.info_log,
-                    "[%s] [JOB %d] Iterator has error after seeking to "
-                    "the key to resume: %s",
-                    cfd->GetName().c_str(), job_id_,
-                    input_iter->status().ToString().c_str());
-    return Status::Corruption(
-        "Iterator has error status after seeking to the key: " +
-        input_iter->status().ToString());
   }
 
   sub_compact->compaction_job_stats.has_accurate_num_input_records =

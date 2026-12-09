@@ -9,7 +9,12 @@
 
 #include "util/file_checksum_helper.h"
 
+#include <mutex>
+#include <vector>
+
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/customizable_util.h"
+#include "rocksdb/utilities/object_registry.h"
 
 namespace ROCKSDB_NAMESPACE {
 

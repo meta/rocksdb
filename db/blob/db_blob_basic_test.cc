@@ -6,16 +6,26 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cache/compressed_secondary_cache.h"
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
@@ -23,23 +33,49 @@
 #include "db/column_family.h"
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
+#include "db/dbformat.h"
+#include "db/version_set.h"
+#include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
-#include "file/random_access_file_reader.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/lazy_wide_columns.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/sst_file_writer.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/trace_reader_writer.h"
-#include "rocksdb/trace_record.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/options_util.h"
-#include "rocksdb/utilities/replayer.h"
+#include "rocksdb/wide_columns.h"
+#include "rocksdb/write_batch.h"
+#include "table/multiget_context.h"
 #include "test_util/sync_point.h"
-#include "util/compression.h"
+#include "test_util/testharness.h"
+#include "test_util/testutil.h"
+#include "trace_replay/io_tracer.h"
 #include "util/defer.h"
-#include "util/file_checksum_helper.h"
+#include "util/random.h"
 #include "util/thread_guard.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -1643,6 +1679,59 @@ TEST_F(DBBlobBasicTest, BestEffortsRecoveryMissingNewestBlobFile) {
   std::string value;
   ASSERT_OK(db_->Get(ReadOptions(), "a", &value));
   ASSERT_EQ("value" + std::to_string(kNumTableFiles - 2), value);
+}
+
+TEST_F(DBBlobBasicTest,
+       BestEffortsRecoveryAcceptsObsoleteBlobFileInAtomicGroup) {
+  // With two column families, atomic flush writes atomic groups. Best-efforts
+  // recovery then installs only a point (the state after one MANIFEST edit)
+  // whose files are all present. A blob file that the primary deleted as
+  // obsolete is not part of any later point, so it must not stop recovery at
+  // an older point.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.create_if_missing = true;
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  const std::vector<std::string> cf_names{kDefaultColumnFamilyName, "pikachu"};
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put(1, "a", "va1"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions(), handles_));
+  ASSERT_OK(Put("z", "vz"));
+  ASSERT_OK(Put(1, "z", "vz1"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions(), handles_));
+  const uint64_t garbage_blob = GetBlobFileNumbers().back();
+  ASSERT_OK(Delete("z"));
+  ASSERT_OK(Put(1, "b", "vb1"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions(), handles_));
+  // The compaction reads only the SSTs of "z" in the default column family.
+  // It drops the value and the tombstone, so no SST links the blob file of
+  // "z" and all its values count as garbage. The primary deletes that file.
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  const Slice begin("y");
+  const Slice end("zz");
+  ASSERT_OK(db_->CompactRange(compact, handles_[0], &begin, &end));
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, garbage_blob)).code(),
+            Status::kNotFound);
+  ASSERT_OK(Put("late", "vl"));
+  ASSERT_OK(Put(1, "late", "vl1"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions(), handles_));
+  Close();
+
+  options.best_efforts_recovery = true;
+  ReopenWithColumnFamilies(cf_names, options);
+  ASSERT_EQ(Get("a"), "va");
+  ASSERT_EQ(Get("z"), "NOT_FOUND");
+  ASSERT_EQ(Get("late"), "vl");
+  ASSERT_EQ(Get(1, "z"), "vz1");
+  ASSERT_EQ(Get(1, "late"), "vl1");
 }
 
 TEST_F(DBBlobBasicTest, BestEffortsBlobDbRepairRecordsMissingBlobFile) {

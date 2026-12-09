@@ -9,12 +9,21 @@
 
 #include "db/log_writer.h"
 
+#include <algorithm>
+#include <cassert>
 #include <cstdint>
+#include <sstream>
+#include <utility>
+#include <vector>
 
 #include "file/writable_file_writer.h"
+#include "monitoring/thread_status_util.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/io_status.h"
-#include "util/coding.h"
+#include "rocksdb/thread_status.h"
+#include "test_util/sync_point.h"
+#include "util/coding_lean.h"
 #include "util/crc32c.h"
 #include "util/udt_util.h"
 

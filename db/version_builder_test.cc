@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -703,6 +704,45 @@ TEST_F(VersionBuilderTest, ApplyFileDeletionAndAddition) {
   ASSERT_EQ(new_vstorage.GetFileLocation(file_number).GetLevel(), level);
 
   UnrefFilesInVersion(&new_vstorage);
+}
+
+// A level reaches the builder from a decoded MANIFEST record or from caller-
+// supplied import metadata, and indexes the builder's per-level state directly.
+TEST_F(VersionBuilderTest, ApplyRejectsNegativeLevel) {
+  UpdateVersionStorageInfo();
+
+  EnvOptions env_options;
+  constexpr TableCache* table_cache = nullptr;
+  constexpr VersionSet* version_set = nullptr;
+  constexpr uint64_t file_number = 2345;
+
+  {
+    VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                           version_set);
+    VersionEdit edit;
+    edit.AddFile(std::numeric_limits<int>::min(), file_number, /*path_id=*/0,
+                 /*file_size=*/100, GetInternalKey("bar"),
+                 GetInternalKey("foo"), /*smallest_seqno=*/100,
+                 /*largest_seqno=*/1000, /*marked_for_compaction=*/false,
+                 Temperature::kUnknown, kInvalidBlobFileNumber,
+                 kUnknownOldestAncestorTime, kUnknownFileCreationTime,
+                 kUnknownEpochNumber, kUnknownFileChecksum,
+                 kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
+                 /* user_defined_timestamps_persisted */ true);
+    const Status s = builder.Apply(&edit);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
+
+  {
+    // -1 is also the "not in the LSM tree" level, so for a file the builder has
+    // never seen it slips past the level-mismatch check.
+    VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                           version_set);
+    VersionEdit edit;
+    edit.DeleteFile(-1, file_number);
+    const Status s = builder.Apply(&edit);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
 }
 
 TEST_F(VersionBuilderTest, ApplyFileAdditionAlreadyInBase) {

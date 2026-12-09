@@ -7,56 +7,92 @@
 #include "rocksdb/utilities/ldb_cmd.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cctype>
+#include <chrono>
+#include <cinttypes>
+#include <climits>
+#include <compare>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <exception>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unordered_set>
+#include <version>
 
 #include "db/blob/blob_index.h"
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/log_reader.h"
 #include "db/manifest_ops.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/version_util.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
 #include "db/write_batch_internal.h"
+#include "db/write_controller.h"
 #include "db_stress_tool/db_stress_compression_manager.h"
+#include "file/file_util.h"
 #include "file/filename.h"
+#include "file/sequence_file_reader.h"
+#include "monitoring/histogram.h"
+#include "options/db_options.h"
 #include "options/options_parser.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/experimental.h"
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/metadata.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/sst_file_writer.h"
+#include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/backup_engine.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/options_util.h"
+#include "rocksdb/version.h"
+#include "rocksdb/wal_iterator.h"
 #include "rocksdb/write_batch.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/sst_file_dumper.h"
+#include "test_util/sync_point.h"
 #include "tools/ldb_cmd_impl.h"
 #include "util/cast_util.h"
-#include "util/coding.h"
+#include "util/compression.h"
 #include "util/defer.h"
 #include "util/file_checksum_helper.h"
+#include "util/hash_containers.h"
 #include "util/simple_mixed_compressor.h"
 #include "util/stderr_logger.h"
 #include "util/string_util.h"
+#include "util/udt_util.h"
 #include "util/write_batch_util.h"
 #include "utilities/blob_db/blob_dump_tool.h"
 #include "utilities/merge_operators.h"
@@ -238,6 +274,20 @@ void LDBCommand::ParseSingleParam(const std::string& param,
   const std::string OPTION_PREFIX = "--";
 
   if (param[0] == '-' && param[1] == '-') {
+    // The scan switches validate their exact value, so keep everything after
+    // the first '=' verbatim, even when it is empty or contains '='. The
+    // generic split below reads `--reverse=` as the bare flag and
+    // `--reverse=true=` as `--reverse=true`.
+    const size_t eq_pos = param.find('=');
+    if (eq_pos != std::string::npos) {
+      const std::string key =
+          param.substr(OPTION_PREFIX.size(), eq_pos - OPTION_PREFIX.size());
+      if (key == ScanCommand::ARG_SEEK_FOR_PREV ||
+          key == ScanCommand::ARG_REVERSE) {
+        parsed_params.option_map[key] = param.substr(eq_pos + 1);
+        return;
+      }
+    }
     std::vector<std::string> splits = StringSplit(param, '=');
     // --option_name=option_value
     if (splits.size() == 2) {
@@ -3847,6 +3897,9 @@ void BatchPutCommand::OverrideBaseOptions() {
 
 // ----------------------------------------------------------------------------
 
+const std::string ScanCommand::ARG_SEEK_FOR_PREV = "seek_for_prev";
+const std::string ScanCommand::ARG_REVERSE = "reverse";
+
 ScanCommand::ScanCommand(const std::vector<std::string>& /*params*/,
                          const std::map<std::string, std::string>& options,
                          const std::vector<std::string>& flags)
@@ -3855,7 +3908,8 @@ ScanCommand::ScanCommand(const std::vector<std::string>& /*params*/,
           BuildCmdLineOptions({ARG_TTL, ARG_NO_VALUE, ARG_HEX, ARG_KEY_HEX,
                                ARG_TO, ARG_VALUE_HEX, ARG_FROM, ARG_TIMESTAMP,
                                ARG_MAX_KEYS, ARG_TTL_START, ARG_TTL_END,
-                               ARG_READ_TIMESTAMP, ARG_GET_WRITE_UNIX_TIME})),
+                               ARG_READ_TIMESTAMP, ARG_GET_WRITE_UNIX_TIME,
+                               ARG_SEEK_FOR_PREV, ARG_REVERSE})),
       start_key_specified_(false),
       end_key_specified_(false),
       max_keys_scanned_(-1),
@@ -3900,6 +3954,58 @@ ScanCommand::ScanCommand(const std::vector<std::string>& /*params*/,
     }
   }
   get_write_unix_time_ = IsFlagPresent(flags_, ARG_GET_WRITE_UNIX_TIME);
+  seek_for_prev_ = ParseSwitch(ARG_SEEK_FOR_PREV);
+  reverse_ = ParseSwitch(ARG_REVERSE);
+  if (seek_for_prev_ && !start_key_specified_) {
+    exec_state_ = LDBCommandExecuteResult::Failed("--" + ARG_SEEK_FOR_PREV +
+                                                  " requires --" + ARG_FROM);
+  }
+  if (reverse_ && end_key_specified_) {
+    exec_state_ = LDBCommandExecuteResult::Failed(
+        "--" + ARG_TO + " cannot be combined with --" + ARG_REVERSE);
+  }
+}
+
+bool ScanCommand::ParseSwitch(const std::string& name) {
+  const bool bare = IsFlagPresent(flags_, name);
+  std::map<std::string, std::string>::const_iterator itr =
+      option_map_.find(name);
+  if (itr == option_map_.end()) {
+    return bare;
+  }
+  if (bare) {
+    exec_state_ = LDBCommandExecuteResult::Failed(
+        "--" + name + " cannot be given both bare and with a value");
+    return false;
+  }
+  if (itr->second == "true") {
+    return true;
+  }
+  if (itr->second == "false") {
+    return false;
+  }
+  exec_state_ = LDBCommandExecuteResult::Failed(
+      "--" + name + " takes no value or =true|false, got: '" + itr->second +
+      "'");
+  return false;
+}
+
+Status ScanCommand::CheckIterationModeSupported(ColumnFamilyHandle* cfh) {
+  if (!seek_for_prev_ && !reverse_) {
+    return Status::OK();
+  }
+  const std::shared_ptr<TableFactory> table_factory =
+      db_->GetOptions(cfh).table_factory;
+  // PlainTable iterators support neither SeekForPrev() nor Prev().
+  // CuckooTable iterators do not support SeekForPrev(), and DBIter rejects
+  // backward iteration over them because their values cannot be pinned.
+  if (table_factory->IsInstanceOf(TableFactory::kPlainTableName()) ||
+      table_factory->IsInstanceOf(TableFactory::kCuckooTableName())) {
+    return Status::NotSupported(
+        "--" + (seek_for_prev_ ? ARG_SEEK_FOR_PREV : ARG_REVERSE) +
+        " with table factory " + table_factory->Name());
+  }
+  return Status::OK();
 }
 
 void ScanCommand::Help(std::string& ret) {
@@ -3914,7 +4020,17 @@ void ScanCommand::Help(std::string& ret) {
   ret.append(" [--" + ARG_NO_VALUE + "]");
   ret.append(" [--" + ARG_READ_TIMESTAMP + "=<uint64_ts>] ");
   ret.append(" [--" + ARG_GET_WRITE_UNIX_TIME + "]");
+  ret.append(" [--" + ARG_SEEK_FOR_PREV + "]");
+  ret.append(" [--" + ARG_REVERSE + "]");
   ret.append("\n");
+  ret.append("    --" + ARG_SEEK_FOR_PREV + " : position at --" + ARG_FROM +
+             " with SeekForPrev() instead of Seek()\n");
+  ret.append("    --" + ARG_REVERSE +
+             " : step with Prev() instead of Next(); ");
+  ret.append("without --" + ARG_FROM + ", start at the last key. ");
+  ret.append("Cannot be combined with --" + ARG_TO + "\n");
+  ret.append("    --" + ARG_SEEK_FOR_PREV + " and --" + ARG_REVERSE +
+             " are not supported with PlainTable or CuckooTable\n");
 }
 
 void ScanCommand::DoCommand() {
@@ -3930,6 +4046,9 @@ void ScanCommand::DoCommand() {
   size_t ts_sz = ucmp->timestamp_size();
   Slice read_timestamp;
   Status st = MaybePopulateReadTimestamp(cfh, scan_read_opts, &read_timestamp);
+  if (st.ok()) {
+    st = CheckIterationModeSupported(cfh);
+  }
   if (!st.ok()) {
     std::stringstream oss;
     oss << "Scan failed: " << st.ToString();
@@ -3938,8 +4057,12 @@ void ScanCommand::DoCommand() {
   }
   scan_read_opts.total_order_seek = true;
   Iterator* it = db_->NewIterator(scan_read_opts, cfh);
-  if (start_key_specified_) {
+  if (start_key_specified_ && seek_for_prev_) {
+    it->SeekForPrev(start_key_);
+  } else if (start_key_specified_) {
     it->Seek(start_key_);
+  } else if (reverse_) {
+    it->SeekToLast();
   } else {
     it->SeekToFirst();
   }
@@ -3963,7 +4086,7 @@ void ScanCommand::DoCommand() {
   }
   for (;
        it->Valid() && (!end_key_specified_ || it->key().ToString() < end_key_);
-       it->Next()) {
+       reverse_ ? it->Prev() : it->Next()) {
     if (is_db_ttl_) {
       TtlIterator* it_ttl = static_cast_with_check<TtlIterator>(it);
       int rawtime = it_ttl->ttl_timestamp();
@@ -3975,26 +4098,26 @@ void ScanCommand::DoCommand() {
       }
     }
 
+    std::string str;
     if (no_value_) {
-      std::string key_str = it->key().ToString();
+      str = it->key().ToString();
       if (is_key_hex_) {
-        key_str = StringToHex(key_str);
+        str = StringToHex(str);
       } else if (ldb_options_.key_formatter) {
-        key_str = ldb_options_.key_formatter->Format(key_str);
+        str = ldb_options_.key_formatter->Format(str);
       }
-      fprintf(stdout, "%s\n", key_str.c_str());
     } else {
-      std::string str =
-          is_db_ttl_
-              ? PrintKeyValue(it->key().ToString(),
-                              ts_sz == 0 ? "" : it->timestamp().ToString(),
-                              it->value().ToString(), is_key_hex_,
-                              is_value_hex_, ucmp)
-              : PrintKeyValueOrWideColumns(
-                    it->key(), ts_sz == 0 ? "" : it->timestamp(), it->value(),
-                    it->columns(), is_key_hex_, is_value_hex_, ucmp);
-      fprintf(stdout, "%s\n", str.c_str());
+      str = is_db_ttl_
+                ? PrintKeyValue(it->key().ToString(),
+                                ts_sz == 0 ? "" : it->timestamp().ToString(),
+                                it->value().ToString(), is_key_hex_,
+                                is_value_hex_, ucmp)
+                : PrintKeyValueOrWideColumns(
+                      it->key(), ts_sz == 0 ? "" : it->timestamp(), it->value(),
+                      it->columns(), is_key_hex_, is_value_hex_, ucmp);
     }
+    TEST_SYNC_POINT_CALLBACK("ScanCommand::DoCommand:BeforePrint", &str);
+    fprintf(stdout, "%s\n", str.c_str());
 
     if (get_write_unix_time_) {
       std::string write_unix_time;

@@ -7,8 +7,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -27,6 +30,8 @@
 #include "file/filename.h"
 #include "file/sequence_file_reader.h"
 #include "port/stack_trace.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
@@ -620,6 +625,250 @@ TEST_F(DBSecondaryTest, InternalCompactionMultiLevels) {
   //  cfh, input1, &result));
 }
 
+// The parameter is whether the secondary opens after the primary deleted the
+// newer blob file (open path) instead of before it (catch-up path).
+class DBSecondaryObsoleteMissingBlobFileTest
+    : public DBSecondaryTestBase,
+      public testing::WithParamInterface<bool> {
+ public:
+  DBSecondaryObsoleteMissingBlobFileTest()
+      : DBSecondaryTestBase("db_secondary_obsolete_missing_blob_file_test") {}
+};
+
+TEST_P(DBSecondaryObsoleteMissingBlobFileTest, AcceptsUnlinkedGarbageBlobFile) {
+  // An SST keeps linking an older blob file, while a newer blob file loses its
+  // only linked SST and all its values become garbage. The primary deletes the
+  // newer file as obsolete. The secondary reads a MANIFEST that has the newer
+  // file's addition. It must still accept the newest point, because the
+  // Version would not keep that file anyway.
+  const bool open_secondary_after_delete = GetParam();
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "value-a"));
+  ASSERT_OK(Flush());
+  const uint64_t live_blob = GetBlobFileNumbers().back();
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  if (!open_secondary_after_delete) {
+    // No catch-up runs between the newer file's addition and its deletion,
+    // so the catch-up below applies the addition when the file is gone.
+    OpenSecondary(secondary_options);
+  }
+
+  ASSERT_OK(Put("z", "value-z"));
+  ASSERT_OK(Flush());
+  const uint64_t garbage_blob = GetBlobFileNumbers().back();
+  ASSERT_GT(garbage_blob, live_blob);
+  ASSERT_OK(Delete("z"));
+  ASSERT_OK(Flush());
+  // The compaction reads only the two SSTs of "z". It drops the value and the
+  // tombstone, so every value of the newer blob file counts as garbage and no
+  // SST links it. The primary deletes the two SSTs of "z" too. The secondary
+  // finds them missing when it applies their additions, and the compaction's
+  // MANIFEST edit removes them again.
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  const Slice begin("y");
+  const Slice end("zz");
+  ASSERT_OK(db_->CompactRange(compact, &begin, &end));
+  // CompactRange() can return before the compaction thread purges the
+  // obsolete files, so wait for the purge too.
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, garbage_blob)).code(),
+            Status::kNotFound);
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, live_blob)));
+  ASSERT_OK(Put("late", "value-late"));
+  ASSERT_OK(Flush());
+
+  if (open_secondary_after_delete) {
+    OpenSecondary(secondary_options);
+  } else {
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  }
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "late", &value));
+  ASSERT_EQ(value, "value-late");
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "a", &value));
+  ASSERT_EQ(value, "value-a");
+  ASSERT_EQ(db_secondary_->Get(ReadOptions(), "z", &value).code(),
+            Status::kNotFound);
+}
+
+INSTANTIATE_TEST_CASE_P(DBSecondaryObsoleteMissingBlobFileTest,
+                        DBSecondaryObsoleteMissingBlobFileTest,
+                        ::testing::Bool());
+
+TEST_F(DBSecondaryTest, CatchUpAfterPrimaryDeletesOnlyBlobFile) {
+  // The only blob value is overwritten by an inline value, and a compaction
+  // drops the blob value. Then no SST references any blob file, and the
+  // primary deletes the blob file as obsolete before the secondary catches
+  // up. The Version keeps no blob file, so catch-up must accept the newest
+  // point.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  ASSERT_OK(Put("a", "blob-value"));
+  ASSERT_OK(Flush());
+  const uint64_t blob_file = GetBlobFileNumbers().back();
+  ASSERT_OK(dbfull()->SetOptions({{"min_blob_size", "1000"}}));
+  ASSERT_OK(Put("a", "inline-value"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_TRUE(GetBlobFileNumbers().empty());
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, blob_file)).code(),
+            Status::kNotFound);
+  ASSERT_OK(Put("late", "value-late"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("a", "inline-value");
+  VerifySecondaryValue("late", "value-late");
+}
+
+TEST_F(DBSecondaryTest, CatchUpAfterDeleteFilesInRangeDropsLiveBlobFile) {
+  // DeleteFilesInRange() drops the only SST, which links the only blob file.
+  // The blob file still holds live values, because deleting an SST adds no
+  // garbage. No SST references any blob file, so the primary deletes the blob
+  // file as obsolete before the secondary catches up. The Version keeps no
+  // blob file, so catch-up must accept the newest point even though the
+  // missing blob file is not all garbage.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  ASSERT_OK(Put("a", "blob-value"));
+  ASSERT_OK(Flush());
+  const uint64_t blob_file = GetBlobFileNumbers().back();
+  // DeleteFilesInRange() skips L0 files.
+  MoveFilesToLevel(1);
+  const Slice begin("a");
+  const Slice end("b");
+  ASSERT_OK(
+      DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(), &begin, &end));
+  WaitForCompactOptions wait_options;
+  wait_options.wait_for_purge = true;
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_TRUE(GetBlobFileNumbers().empty());
+  ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, blob_file)).code(),
+            Status::kNotFound);
+  // Store "late" inline, so that no SST references a blob file. A newer
+  // linked blob file would make the missing blob file obsolete by number.
+  ASSERT_OK(dbfull()->SetOptions({{"min_blob_size", "1000"}}));
+  ASSERT_OK(Put("late", "value-late"));
+  ASSERT_OK(Flush());
+  ASSERT_TRUE(GetBlobFileNumbers().empty());
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(0U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("late", "value-late");
+  std::string value;
+  ASSERT_EQ(db_secondary_->Get(ReadOptions(), "a", &value).code(),
+            Status::kNotFound);
+}
+
+TEST_F(DBSecondaryTest, MissingUnlinkedBlobFileWithLiveValuesStaysMissing) {
+  // A compaction merges two SSTs into one that links only the older blob file
+  // but also keeps live values in the newer blob file. No SST links the newer
+  // file, but the Version keeps it. When it is missing, the newest point is
+  // incomplete.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "value-a"));
+  ASSERT_OK(Flush());
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  ASSERT_OK(Put("b", "value-b"));
+  ASSERT_OK(Flush());
+  const uint64_t newer_blob = GetBlobFileNumbers().back();
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  ASSERT_EQ(GetBlobFileNumbers().size(), 2U);
+  const std::string blob_path = BlobFileName(dbname_, newer_blob);
+  Close();
+  const std::string aside_path = MoveFileAside(blob_path);
+  Defer restore_file(
+      [&] { EXPECT_OK(env_->RenameFile(aside_path, blob_path)); });
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(1U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+  VerifySecondaryValue("a", "value-a");
+}
+
+TEST_F(DBSecondaryTest, OpenAfterBlobRepairReportsMissingReferencedBlobFile) {
+  // A compaction merges two SSTs into one whose oldest blob file is the older
+  // blob file. The SST also keeps live values in the newer blob file, which
+  // no SST links. Best-efforts BlobDB repair then records the older blob file
+  // as dropped and keeps the SST, so the SST's oldest blob file has no
+  // metadata. When the newer blob file is missing for a secondary, the
+  // secondary must report the newest point as incomplete.
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "value-a"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "value-b"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  const std::vector<uint64_t> blob_files = GetBlobFileNumbers();
+  ASSERT_EQ(blob_files.size(), 2U);
+  Close();
+  ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, blob_files.front())));
+  Options repair_options = options;
+  repair_options.best_efforts_blob_db_repair = true;
+  Reopen(repair_options);
+  ASSERT_EQ(GetBlobFileNumbers(), std::vector<uint64_t>{blob_files.back()});
+  ASSERT_EQ(Get("a"), "NOT_FOUND");
+  ASSERT_EQ(Get("b"), "value-b");
+  Close();
+
+  const std::string blob_path = BlobFileName(dbname_, blob_files.back());
+  const std::string aside_path = MoveFileAside(blob_path);
+  Defer restore_file(
+      [&] { EXPECT_OK(env_->RenameFile(aside_path, blob_path)); });
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  ASSERT_EQ(1U, GetSecondaryHasMissingFiles(db_secondary_.get()));
+}
+
 TEST_F(DBSecondaryTest, GetMergeOperands) {
   Options options;
   options.merge_operator = MergeOperators::CreateStringAppendOperator();
@@ -1009,6 +1258,183 @@ TEST_F(DBSecondaryTest, OpenAsSecondary) {
 
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   verify_db_func("new_foo_value", "new_bar_value");
+}
+
+// A secondary shares the primary's DB folder, which only the primary may write.
+// A column family create on a secondary must not write a MANIFEST or CURRENT
+// there, because the primary would then reopen from that MANIFEST and lose its
+// later writes. A create or drop must not write an OPTIONS file there either.
+// So every column family change on a secondary must return NotSupported and
+// leave the primary's folder as it was.
+TEST_F(DBSecondaryTest, ColumnFamilyChangesNotSupported) {
+  // With track_options_file_number_in_manifest, a create or drop writes an
+  // OPTIONS file before its MANIFEST record, so both values are checked.
+  for (bool track_options_file : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track_options_file));
+    CloseSecondary();
+    Options options = CurrentOptions();
+    options.env = env_;
+    options.track_options_file_number_in_manifest = track_options_file;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+    ASSERT_OK(Put("foo", "v1"));
+    ASSERT_OK(Flush());
+
+    Options secondary_options = options;
+    secondary_options.max_open_files = -1;
+    OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+    ASSERT_EQ(2, handles_secondary_.size());
+    ColumnFamilyHandle* secondary_pikachu = handles_secondary_[1];
+
+    const auto read_primary_folder = [&](std::vector<std::string>* children,
+                                         std::string* current) {
+      ASSERT_OK(env_->GetChildren(dbname_, children));
+      std::sort(children->begin(), children->end());
+      ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), current));
+    };
+    std::vector<std::string> children_before;
+    std::string current_before;
+    read_primary_folder(&children_before, &current_before);
+
+    ExportImportFilesMetaData import_metadata;
+    import_metadata.db_comparator_name = options.comparator->Name();
+    const std::vector<const ExportImportFilesMetaData*> import_metadatas{
+        &import_metadata};
+    DBImplSecondary* secondary = db_secondary_full();
+    // A call that wrongly creates a column family returns a handle. The test
+    // destroys it, so the test fails at the asserts below and the DB still
+    // closes cleanly.
+    const auto expect_no_handle = [&](ColumnFamilyHandle* handle) {
+      EXPECT_EQ(nullptr, handle);
+      if (handle != nullptr) {
+        EXPECT_OK(secondary->DestroyColumnFamilyHandle(handle));
+      }
+    };
+    const std::vector<std::pair<std::string, std::function<Status()>>> calls = {
+        {"CreateColumnFamily",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamily(options, "new_cf", &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamily with ReadOptions",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamily(
+               ReadOptions(), WriteOptions(), options, "new_cf", &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamilies by names",
+         [&]() {
+           std::vector<ColumnFamilyHandle*> handles;
+           Status s =
+               secondary->CreateColumnFamilies(options, {"new_cf"}, &handles);
+           EXPECT_TRUE(handles.empty());
+           for (ColumnFamilyHandle* handle : handles) {
+             expect_no_handle(handle);
+           }
+           return s;
+         }},
+        {"CreateColumnFamilies by descriptors",
+         [&]() {
+           std::vector<ColumnFamilyHandle*> handles;
+           Status s = secondary->CreateColumnFamilies(
+               {ColumnFamilyDescriptor("new_cf", options)}, &handles);
+           EXPECT_TRUE(handles.empty());
+           for (ColumnFamilyHandle* handle : handles) {
+             expect_no_handle(handle);
+           }
+           return s;
+         }},
+        {"CreateColumnFamilyWithImport",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamilyWithImport(
+               options, "new_cf", ImportColumnFamilyOptions(), import_metadata,
+               &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"CreateColumnFamilyWithImport of several exports",
+         [&]() {
+           ColumnFamilyHandle* handle = nullptr;
+           Status s = secondary->CreateColumnFamilyWithImport(
+               options, "new_cf", ImportColumnFamilyOptions(), import_metadatas,
+               &handle);
+           expect_no_handle(handle);
+           return s;
+         }},
+        {"DropColumnFamily",
+         [&]() { return secondary->DropColumnFamily(secondary_pikachu); }},
+        {"DropColumnFamilies",
+         [&]() { return secondary->DropColumnFamilies({secondary_pikachu}); }},
+    };
+    for (const auto& [name, call] : calls) {
+      SCOPED_TRACE(name);
+      Status s = call();
+      ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+      std::vector<std::string> children_after;
+      std::string current_after;
+      read_primary_folder(&children_after, &current_after);
+      ASSERT_EQ(children_before, children_after);
+      ASSERT_EQ(current_before, current_after);
+    }
+
+    // The primary's later writes survive its reopen, and the secondary still
+    // follows the primary.
+    ASSERT_OK(Put("foo", "v2"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    VerifySecondaryValue("foo", "v2");
+    CloseSecondary();
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+    ASSERT_EQ("v2", Get("foo"));
+  }
+}
+
+// ClipColumnFamily() first flushes the memtable and waits for that flush. A
+// secondary never schedules a flush, so ClipColumnFamily() must return
+// NotSupported before that step. The secondary's memtable holds data replayed
+// from the primary's WAL, so a call that reaches the flush would wait forever.
+// If the call reaches the flush, the sync point callback below cancels the
+// secondary's background work. This ends the wait, so the test fails instead of
+// hanging.
+TEST_F(DBSecondaryTest, ClipColumnFamilyNotSupported) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+  // "b" is only in the primary's WAL, so the secondary replays it into its
+  // memtable.
+  ASSERT_OK(Put("b", "v2"));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("b", "v2");
+
+  std::atomic<int> flush_waits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushMemTable:BeforeWaitForBgFlush", [&](void* /*arg*/) {
+        ++flush_waits;
+        CancelAllBackgroundWork(db_secondary_.get(), /*wait=*/false);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Status s = db_secondary_->ClipColumnFamily(
+      db_secondary_->DefaultColumnFamily(), "a", "c");
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(0, flush_waits.load());
+  VerifySecondaryValue("a", "v1");
+  VerifySecondaryValue("b", "v2");
 }
 
 TEST_F(DBSecondaryTest, WaitForCompactAfterSnapshotRelease) {
@@ -2566,6 +2992,153 @@ TEST_F(DBSecondaryTest, CatchUpKeepsUnflushedWalData) {
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   VerifySecondaryValue(handles_secondary_[0], "foo", "v1");
   VerifySecondaryValue(handles_secondary_[1], "bar", "v1");
+}
+
+namespace {
+// Leaves out LOG itself (number 0), which is not an old info log.
+std::set<std::string> ListFilesOfType(Env* env, const std::string& dir,
+                                      FileType want) {
+  std::vector<std::string> files;
+  EXPECT_OK(env->GetChildren(dir, &files));
+  std::set<std::string> matching;
+  for (const std::string& file : files) {
+    uint64_t number = 0;
+    FileType type;
+    if (ParseFileName(file, &number, "LOG", &type) && type == want &&
+        number != 0) {
+      matching.insert(file);
+    }
+  }
+  return matching;
+}
+}  // namespace
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryInfoLogs) {
+  Options options;
+  options.env = env_;
+  // Each open renames the primary's LOG to LOG.old.<timestamp>.
+  for (int i = 0; i < 3; ++i) {
+    Reopen(options);
+  }
+  const std::set<std::string> before =
+      ListFilesOfType(env_, dbname_, kInfoLogFile);
+  ASSERT_EQ(3, before.size());
+
+  // A zero period would make every catch-up scan the directories.
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.keep_log_file_num = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(before, ListFilesOfType(env_, dbname_, kInfoLogFile));
+}
+
+TEST_F(DBSecondaryTest, DeleteFilesInRangeKeepsPrimaryInfoLogs) {
+  Options options;
+  options.env = env_;
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  // DeleteFilesInRange() only drops files below L0.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  for (int i = 0; i < 3; ++i) {
+    Reopen(options);
+  }
+  const std::set<std::string> before =
+      ListFilesOfType(env_, dbname_, kInfoLogFile);
+  ASSERT_EQ(3, before.size());
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.keep_log_file_num = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  const Status s = DeleteFilesInRange(db_secondary_.get(),
+                                      db_secondary_->DefaultColumnFamily(),
+                                      nullptr, nullptr);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code());
+  ASSERT_EQ(before, ListFilesOfType(env_, dbname_, kInfoLogFile));
+}
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryWals) {
+  Options options;
+  options.env = env_;
+  options.WAL_ttl_seconds = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  // Keeps the WAL that the flush makes obsolete in the primary's directory.
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+  const std::string archive = ArchivalDirectory(dbname_);
+  const std::set<std::string> wals = ListFilesOfType(env_, dbname_, kWalFile);
+  ASSERT_EQ(2, wals.size());
+  const std::set<std::string> archived =
+      ListFilesOfType(env_, archive, kWalFile);
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.WAL_ttl_seconds = 1;
+  secondary_options.delete_obsolete_files_period_micros = 0;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(wals, ListFilesOfType(env_, dbname_, kWalFile));
+  ASSERT_EQ(archived, ListFilesOfType(env_, archive, kWalFile));
+  ASSERT_OK(db_->EnableFileDeletions());
+}
+
+TEST_F(DBSecondaryTest, CatchUpKeepsPrimaryArchivedWals) {
+  Options options;
+  options.env = env_;
+  options.WAL_ttl_seconds = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(Flush());
+  // The flush job archives the WAL it made obsolete after Flush() returns.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  const std::string archive = ArchivalDirectory(dbname_);
+  const std::set<std::string> archived =
+      ListFilesOfType(env_, archive, kWalFile);
+  ASSERT_FALSE(archived.empty());
+
+  Options secondary_options;
+  secondary_options.env = env_;
+  secondary_options.WAL_ttl_seconds = 1;
+  OpenSecondary(secondary_options);
+  // Only a catch-up that releases obsolete SSTs reaches PurgeObsoleteFiles().
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  // Ages the archived WALs past the secondary's WAL_ttl_seconds.
+  env_->SetMockSleep();
+  env_->MockSleepForSeconds(2);
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(archived, ListFilesOfType(env_, archive, kWalFile));
+}
+
+TEST_F(DBSecondaryTest, OpenKeepsPrimaryTrashFiles) {
+  Options options;
+  options.env = env_;
+  // The cleanup at open covers cf_paths that are set, not the default.
+  options.cf_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+  options.wal_dir = alternative_wal_dir_;
+  Reopen(options);
+  const std::string trash = dbname_ + "/000999.sst.trash";
+  const std::string wal_trash = options.wal_dir + "/000999.log.trash";
+  ASSERT_OK(WriteStringToFile(env_, "", trash, /*should_sync=*/false));
+  ASSERT_OK(WriteStringToFile(env_, "", wal_trash, /*should_sync=*/false));
+
+  Options secondary_options = options;
+  OpenSecondary(secondary_options);
+  ASSERT_OK(env_->FileExists(trash));
+  ASSERT_OK(env_->FileExists(wal_trash));
+  CloseSecondary();
+
+  Close();
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_OK(env_->FileExists(trash));
+  ASSERT_OK(env_->FileExists(wal_trash));
 }
 
 TEST_F(DBSecondaryTest, NewIteratorsConsistentViewDuringCatchUp) {
@@ -4198,6 +4771,74 @@ TEST_F(DBSecondaryTest, CatchUpRejectsManifestOfAnotherDb) {
     ASSERT_EQ(old_live_file_numbers, live_file_numbers());
     ASSERT_EQ(old_last_sequence, db_secondary_->GetLatestSequenceNumber());
   }
+}
+
+// A DB restored from an older copy keeps its DB ID, and the MANIFEST that it
+// writes at open has a lower last sequence number than the MANIFEST that the
+// secondary read. Catch-up switches to it and reads the restored data, and the
+// last sequence number of the secondary does not go down.
+TEST_F(DBSecondaryTest, CatchUpSwitchesToManifestWithLowerLastSequence) {
+  Options options;
+  options.env = env_;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("restored", "v1"));
+  ASSERT_OK(Flush());
+  const std::string copy_dir = dbname_ + "_older_copy";
+  ASSERT_OK(DestroyDir(env_, copy_dir));
+  {
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    ASSERT_OK(checkpoint->CreateCheckpoint(copy_dir));
+  }
+  ASSERT_OK(Put("lost1", "v2"));
+  ASSERT_OK(Put("lost2", "v3"));
+  ASSERT_OK(Flush());
+  std::string db_id;
+  ASSERT_OK(db_->GetDbIdentity(db_id));
+  const uint64_t old_manifest_number = dbfull()->TEST_Current_Manifest_FileNo();
+
+  OpenSecondary(options);
+  VerifySecondaryValue("lost1", "v2");
+  const SequenceNumber old_last_sequence =
+      db_secondary_->GetLatestSequenceNumber();
+
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  ASSERT_OK(env_->CreateDirIfMissing(dbname_));
+  std::vector<std::string> children;
+  ASSERT_OK(env_->GetChildren(copy_dir, &children));
+  for (const std::string& child : children) {
+    if (child != "." && child != "..") {
+      std::string from = copy_dir;
+      from.append("/").append(child);
+      std::string to = dbname_;
+      to.append("/").append(child);
+      ASSERT_OK(env_->RenameFile(from, to));
+    }
+  }
+  ASSERT_OK(env_->DeleteDir(copy_dir));
+  // Catch-up reads a new MANIFEST only when CURRENT names another file. The
+  // copy has the old MANIFEST under its number, and the restored DB numbers new
+  // files from the copy's next file number, which is higher. So the MANIFEST
+  // that it writes at open has a new number.
+  Reopen(options);
+  ASSERT_NE(old_manifest_number, dbfull()->TEST_Current_Manifest_FileNo());
+  std::string restored_db_id;
+  ASSERT_OK(db_->GetDbIdentity(restored_db_id));
+  ASSERT_EQ(db_id, restored_db_id);
+  ASSERT_LT(db_->GetLatestSequenceNumber(), old_last_sequence);
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue("restored", "v1");
+  // The later keys were flushed before the secondary opened, so they were in
+  // files that the restored MANIFEST does not list.
+  std::string value;
+  ASSERT_EQ(Status::Code::kNotFound,
+            db_secondary_->Get(ReadOptions(), "lost1", &value).code());
+  ASSERT_EQ(old_last_sequence, db_secondary_->GetLatestSequenceNumber());
 }
 
 TEST_F(DBSecondaryTest, DISABLED_SwitchWAL) {

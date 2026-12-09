@@ -7,11 +7,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
 #include <cassert>
+#include <cstddef>
 
 #include "memory/allocator.h"
-#include "memory/arena.h"
 #include "memtable/flush_initiator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/write_buffer_manager.h"
 
 namespace ROCKSDB_NAMESPACE {

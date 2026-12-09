@@ -8,12 +8,11 @@
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <string>
+#include <utility>
 
-#include "port/port.h"
 #include "port/stack_trace.h"
-#include "rocksdb/iostats_context.h"
-#include "rocksdb/perf_context.h"
-#include "test_util/testharness.h"
+#include "rocksdb/slice.h"
 #include "test_util/testutil.h"
 
 namespace ROCKSDB_NAMESPACE {

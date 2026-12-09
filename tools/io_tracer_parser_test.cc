@@ -12,6 +12,7 @@ int main() {
 }
 #else
 
+#include <memory>
 #include <string>
 #include <vector>
 

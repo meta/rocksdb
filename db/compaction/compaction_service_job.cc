@@ -10,19 +10,85 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <set>
+#include <sstream>
+#include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "db/blob/blob_constants.h"
+#include "db/blob/blob_file_addition.h"
+#include "db/blob/blob_file_completion_callback.h"
+#include "db/blob/blob_file_garbage.h"
+#include "db/blob/blob_file_meta.h"
+#include "db/blob/blob_garbage_meter.h"
 #include "db/blob/blob_log_format.h"
+#include "db/builder.h"
+#include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/compaction/compaction_iterator.h"
 #include "db/compaction/compaction_job.h"
+#include "db/compaction/compaction_outputs.h"
 #include "db/compaction/compaction_state.h"
+#include "db/compaction/subcompaction_state.h"
+#include "db/dbformat.h"
+#include "db/error_handler.h"
+#include "db/internal_stats.h"
+#include "db/job_context.h"
+#include "db/log_writer.h"
+#include "db/output_validator.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
+#include "env/file_system_tracer.h"
 #include "file/file_util.h"
+#include "file/filename.h"
+#include "file/sst_file_manager_impl.h"
+#include "logging/event_logger.h"
+#include "logging/log_buffer.h"
 #include "logging/logging.h"
+#include "monitoring/instrumented_mutex.h"
 #include "monitoring/iostats_context_imp.h"
+#include "monitoring/statistics_impl.h"
 #include "monitoring/thread_status_util.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
 #include "options/options_helper.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/configurable.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iostats_context.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/thread_status.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/options_type.h"
+#include "test_util/sync_point.h"
+#include "trace_replay/io_tracer.h"
+#include "util/coding_lean.h"
 #include "util/defer.h"
 #include "util/mutexlock.h"
 
@@ -1017,6 +1083,9 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     meta.temperature = file.file_temperature;
     meta.tail_size =
         FileMetaData::CalculateTailSize(file_size, file.table_properties);
+    meta.user_defined_timestamps_persisted = static_cast<bool>(
+        file.table_properties.user_defined_timestamps_persisted);
+    ExtractTimestampFromTableProperties(file.table_properties, &meta);
     auto cfd = compaction->column_family_data();
     CompactionOutputs* compaction_outputs =
         sub_compact->Outputs(file.is_proximal_level_output);

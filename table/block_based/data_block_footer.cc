@@ -9,7 +9,10 @@
 
 #include "table/block_based/data_block_footer.h"
 
+#include <cassert>
+
 #include "util/coding.h"
+#include "util/coding_lean.h"
 
 namespace ROCKSDB_NAMESPACE {
 

@@ -5,14 +5,22 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <string>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "db/wide/wide_column_serialization.h"
 #include "db/write_batch_internal.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/write_batch.h"

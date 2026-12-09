@@ -7,10 +7,13 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
 #include <memory>
 #include <utility>
 
+#include "cache/cache_helpers.h"
 #include "cache/cache_key.h"
 #include "cache/typed_cache.h"
 #include "db/blob/blob_contents.h"
@@ -18,13 +21,24 @@
 #include "db/blob/blob_file_completion_callback.h"
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
+#include "db/blob/blob_read_request.h"
 #include "db/version_set.h"
+#include "file/file_prefetch_buffer.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
+#include "trace_replay/io_tracer.h"
 #include "util/aligned_buffer.h"
 #include "util/compression.h"
 #include "util/defer.h"

@@ -6,10 +6,16 @@
 #include "tools/simulated_hybrid_file_system.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 
+#include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/rate_limiter.h"
+#include "rocksdb/slice.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {

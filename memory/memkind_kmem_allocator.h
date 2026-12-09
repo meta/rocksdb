@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <string>
+
 #include "rocksdb/memory_allocator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "utilities/memory_allocators.h"
 
 namespace ROCKSDB_NAMESPACE {

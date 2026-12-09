@@ -7,8 +7,12 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <memory>
 
 #include "rocksdb/memory_allocator.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 
 namespace ROCKSDB_NAMESPACE {
 

@@ -5,13 +5,21 @@
 
 #include "db/blob/blob_counting_iterator.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "db/blob/blob_garbage_meter.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
 #include "db/dbformat.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/compression_type.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/vector_iterator.h"

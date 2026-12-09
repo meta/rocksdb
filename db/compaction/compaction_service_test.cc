@@ -6,10 +6,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <functional>
 #include <future>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -21,29 +28,86 @@
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
+#include "db/blob/blob_file_addition.h"
+#include "db/blob/blob_file_garbage.h"
+#include "db/blob/blob_file_meta.h"
+#include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_sequential_reader.h"
+#include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/compaction/compaction_job.h"
 #include "db/compaction/compaction_outputs.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "db/dbformat.h"
+#include "db/error_handler.h"
+#include "db/periodic_task_scheduler.h"
+#include "db/version_set.h"
 #include "env/composite_env_wrapper.h"
 #include "file/file_util.h"
 #include "file/filename.h"
 #include "file/random_access_file_reader.h"
 #include "file/sst_file_manager_impl.h"
+#include "monitoring/instrumented_mutex.h"
+#include "options/cf_options.h"
+#include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/concurrent_task_limiter.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/merge_operator.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/sst_file_manager.h"
+#include "rocksdb/sst_file_writer.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_util.h"
+#include "rocksdb/version.h"
+#include "rocksdb/wide_columns.h"
 #include "table/block_based/block_based_table_factory.h"
+#include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/merge_filter_test_util.h"
 #include "test_util/mock_time_env.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "test_util/testutil.h"
 #include "util/cast_util.h"
+#include "util/coding_lean.h"
 #include "util/defer.h"
+#include "util/mutexlock.h"
+#include "util/random.h"
+#include "util/string_util.h"
+#include "util/threadpool_imp.h"
+#include "utilities/merge_operators.h"
 #include "utilities/merge_operators/string_append/stringappend.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -1700,6 +1764,53 @@ TEST_F(CompactionServiceTest, BasicCompactions) {
   SyncPoint::GetInstance()->DisableProcessing();
 }
 
+TEST_F(CompactionServiceTest, RemoteOutputsReportSizeAndTemperature) {
+  class OutputInfoListener : public EventListener {
+   public:
+    void OnCompactionCompleted(DB* /*db*/,
+                               const CompactionJobInfo& ci) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      outputs_.insert(outputs_.end(), ci.output_file_infos.begin(),
+                      ci.output_file_infos.end());
+    }
+    std::mutex mutex_;
+    std::vector<CompactionFileInfo> outputs_;
+  };
+  auto listener = std::make_shared<OutputInfoListener>();
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.default_write_temperature = Temperature::kWarm;
+  options.listeners.push_back(listener);
+  ReopenWithCompactionService(&options);
+  // The primary reports the temperature that the worker wrote the file with
+  GetCompactionService()->SetWorkerOptionOverride("default_write_temperature",
+                                                  "kCold");
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(Put(Key(1), "value" + std::to_string(i)));
+    ASSERT_OK(Put(Key(2), "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+  }
+  const int compactions_before = GetCompactionService()->GetCompactionNum();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GT(GetCompactionService()->GetCompactionNum(), compactions_before);
+
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  std::lock_guard<std::mutex> lock(listener->mutex_);
+  ASSERT_EQ(listener->outputs_.size(), 1U);
+  const CompactionFileInfo& output = listener->outputs_[0];
+  ASSERT_EQ(output.temperature, Temperature::kCold);
+  auto it = std::find_if(live_files.begin(), live_files.end(),
+                         [&](const LiveFileMetaData& f) {
+                           return f.file_number == output.file_number;
+                         });
+  ASSERT_NE(it, live_files.end());
+  ASSERT_EQ(output.level, it->level);
+  ASSERT_EQ(output.file_size, it->size);
+  ASSERT_EQ(output.temperature, it->temperature);
+}
+
 TEST_F(CompactionServiceTest, SuccessfulWaitWithFailedResultInstallsNoOutput) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
@@ -1734,6 +1845,109 @@ TEST_F(CompactionServiceTest, SuccessfulWaitWithFailedResultInstallsNoOutput) {
   EXPECT_EQ(NumTableFilesAtLevel(0), 1);
   EXPECT_EQ(NumTableFilesAtLevel(1), 0);
   EXPECT_EQ(Get("key"), "value");
+}
+
+class CompactionServiceUdtTest : public CompactionServiceTest {
+ protected:
+  static constexpr int kNumKeys = 10;
+
+  void OpenWithUdt(bool persist_user_defined_timestamps) {
+    options_ = CurrentOptions();
+    options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    options_.persist_user_defined_timestamps = persist_user_defined_timestamps;
+    options_.allow_concurrent_memtable_write = false;
+    options_.disable_auto_compactions = true;
+    ReopenWithCompactionService(&options_);
+  }
+
+  void WriteTwoVersionsAndCompactRemotely() {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(1),
+                         "old_value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(3),
+                         "new_value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    auto my_cs = GetCompactionService();
+    ASSERT_EQ(1, my_cs->GetCompactionNum());
+    ASSERT_EQ(CompactionServiceJobStatus::kSuccess,
+              my_cs->GetFinalCompactionServiceJobStatus());
+    ASSERT_EQ("0,1", FilesPerLevel(0));
+  }
+
+  const FileMetaData* RemoteOutputFile() {
+    ColumnFamilyData* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(
+                                db_->DefaultColumnFamily())
+                                ->cfd();
+    return cfd->current()->storage_info()->LevelFiles(1)[0];
+  }
+
+  void VerifyValues(uint64_t read_ts, const std::string& value_prefix) {
+    const std::string encoded_read_ts = Ts(read_ts);
+    Slice read_ts_slice = encoded_read_ts;
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    for (int i = 0; i < kNumKeys; i++) {
+      std::string value;
+      ASSERT_OK(db_->Get(ro, Key(i), &value));
+      ASSERT_EQ(value_prefix + std::to_string(i), value);
+    }
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      count++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(kNumKeys, count);
+  }
+
+  void VerifyTimestampRange() {
+    const FileMetaData* output = RemoteOutputFile();
+    ASSERT_TRUE(output->user_defined_timestamps_persisted);
+    ASSERT_EQ(Ts(1), output->min_timestamp);
+    ASSERT_EQ(Ts(3), output->max_timestamp);
+  }
+
+  void ReopenAllColumnFamilies() {
+    ASSERT_OK(TryReopenWithColumnFamilies(
+        {kDefaultColumnFamilyName, "cf_1", "cf_2", "cf_3"}, options_));
+  }
+
+  static std::string Ts(uint64_t ts) {
+    std::string encoded;
+    PutFixed64(&encoded, ts);
+    return encoded;
+  }
+
+  Options options_;
+};
+
+TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/false);
+  ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_FALSE(RemoteOutputFile()->user_defined_timestamps_persisted);
+  ASSERT_NO_FATAL_FAILURE(ReopenAllColumnFamilies());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+}
+
+TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true);
+  ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
+
+  ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+  ASSERT_NO_FATAL_FAILURE(ReopenAllColumnFamilies());
+  ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
 }
 
 namespace {
@@ -8949,10 +9163,10 @@ TEST_F(CompactionServiceTest, RemoteEventListener) {
 }
 
 namespace {
-// Runs each remote compaction in two attempts. The first attempt stops after
-// it saves progress. The second attempt resumes after the saved output files
-// are deleted, so the resume fails and the primary compacts locally.
-class FailedResumeCompactionService : public MyTestCompactionService {
+// Runs each remote compaction in two attempts. The first attempt puts each key
+// in its own output file and stops after it saves progress. Subclasses run the
+// second attempt, which resumes from that progress, in ResumeAttempt().
+class CancelThenResumeCompactionService : public MyTestCompactionService {
  public:
   using MyTestCompactionService::MyTestCompactionService;
 
@@ -8993,6 +9207,38 @@ class FailedResumeCompactionService : public MyTestCompactionService {
     SyncPoint::GetInstance()->ClearAllCallBacks();
     EXPECT_TRUE(s.IsManualCompactionPaused()) << s.ToString();
 
+    return ResumeAttempt(scheduled_job_id, compaction_input, options_override,
+                         result);
+  }
+
+ protected:
+  virtual CompactionServiceJobStatus ResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) = 0;
+
+  Status RunResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) {
+    OpenAndCompactOptions open_options;
+    open_options.allow_resumption = true;
+    return DB::OpenAndCompact(open_options, db_path_, scheduled_job_id,
+                              compaction_input, result, options_override);
+  }
+};
+
+// The second attempt resumes after the saved output files are deleted, so the
+// resume fails and the primary compacts locally.
+class FailedResumeCompactionService : public CancelThenResumeCompactionService {
+ public:
+  using CancelThenResumeCompactionService::CancelThenResumeCompactionService;
+
+ protected:
+  CompactionServiceJobStatus ResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) override {
     Env* env = options_override.env;
     const std::string output_dir = GetOutputPath(scheduled_job_id);
     std::vector<std::string> children;
@@ -9005,12 +9251,117 @@ class FailedResumeCompactionService : public MyTestCompactionService {
       }
     }
 
-    canceled.store(false);
-    s = DB::OpenAndCompact(open_options, db_path_, scheduled_job_id,
-                           compaction_input, result, options_override);
+    Status s = RunResumeAttempt(scheduled_job_id, compaction_input,
+                                options_override, result);
     EXPECT_TRUE(s.IsCorruption()) << s.ToString();
     return CompactionServiceJobStatus::kUseLocal;
   }
+};
+
+// Fails the next read of a table file, once, after FailNextRead().
+class FailNextTableReadFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailNextTableReadFileSystem(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+
+  static const char* kClassName() { return "FailNextTableReadFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  // The next table file read returns `make_error()` instead of reading.
+  void FailNextRead(std::function<IOStatus()> make_error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    make_next_read_error_ = std::move(make_error);
+  }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& file_opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    IOStatus s = target()->NewRandomAccessFile(fname, file_opts, result, dbg);
+    if (s.ok() && EndsWith(fname, ".sst")) {
+      result->reset(new TableFile(std::move(*result), this));
+    }
+    return s;
+  }
+
+ private:
+  class TableFile : public FSRandomAccessFileOwnerWrapper {
+   public:
+    TableFile(std::unique_ptr<FSRandomAccessFile>&& file,
+              FailNextTableReadFileSystem* fs)
+        : FSRandomAccessFileOwnerWrapper(std::move(file)), fs_(fs) {}
+
+    IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                  Slice* result, char* scratch,
+                  IODebugContext* dbg) const override {
+      std::function<IOStatus()> make_error = fs_->TakeNextReadError();
+      if (make_error) {
+        return make_error();
+      }
+      return target()->Read(offset, n, options, result, scratch, dbg);
+    }
+
+   private:
+    FailNextTableReadFileSystem* const fs_;
+  };
+
+  std::function<IOStatus()> TakeNextReadError() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(make_next_read_error_, nullptr);
+  }
+
+  std::mutex mutex_;
+  std::function<IOStatus()> make_next_read_error_;
+};
+
+// The second attempt fails the first input file read of the seek to the saved
+// resume key, once, with the status that `make_seek_error` returns. The
+// primary then compacts locally.
+class ResumeSeekErrorCompactionService
+    : public CancelThenResumeCompactionService {
+ public:
+  ResumeSeekErrorCompactionService(
+      std::string db_path, Options& options,
+      std::shared_ptr<Statistics>& statistics,
+      std::shared_ptr<FailNextTableReadFileSystem> fs,
+      std::function<IOStatus()> make_seek_error)
+      : CancelThenResumeCompactionService(
+            std::move(db_path), options, statistics,
+            std::vector<std::shared_ptr<EventListener>>{},
+            std::vector<std::shared_ptr<TablePropertiesCollectorFactory>>{}),
+        fs_(std::move(fs)),
+        make_seek_error_(std::move(make_seek_error)) {}
+
+  Status GetResumeStatus() {
+    InstrumentedMutexLock l(&mutex_);
+    return resume_status_;
+  }
+
+ protected:
+  CompactionServiceJobStatus ResumeAttempt(
+      const std::string& scheduled_job_id, const std::string& compaction_input,
+      const CompactionServiceOptionsOverride& options_override,
+      std::string* result) override {
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
+        "BeforeSeek",
+        [this](void*) { fs_->FailNextRead(make_seek_error_); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status s = RunResumeAttempt(scheduled_job_id, compaction_input,
+                                options_override, result);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    {
+      InstrumentedMutexLock l(&mutex_);
+      resume_status_ = s;
+    }
+    return CompactionServiceJobStatus::kUseLocal;
+  }
+
+ private:
+  std::shared_ptr<FailNextTableReadFileSystem> fs_;
+  std::function<IOStatus()> make_seek_error_;
+  Status resume_status_;
 };
 }  // namespace
 
@@ -9062,6 +9413,60 @@ TEST_F(CompactionServiceTest, FailedResumeReportsSubcompactionCompleted) {
   ASSERT_GT(listener->corruption_count, 0);
   for (int key = 0; key < 4; ++key) {
     ASSERT_EQ(Get(Key(key)), "value1");
+  }
+}
+
+TEST_F(CompactionServiceTest, ResumeReportsInputReadError) {
+  const std::function<IOStatus()> make_retryable_io_error = [] {
+    IOStatus s = IOStatus::IOError("injected read error");
+    s.SetRetryable(true);
+    return s;
+  };
+  // A NotFound must fail the resumed attempt too. Taken as "no progress to
+  // resume", it would start the attempt over from the first key and overwrite
+  // the restored output files.
+  const std::function<IOStatus()> make_not_found = [] {
+    return IOStatus::NotFound("injected missing data");
+  };
+
+  auto fs =
+      std::make_shared<FailNextTableReadFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(NewCompositeEnv(fs));
+  // The DB uses env, so close it before env goes out of scope, also when an
+  // assertion fails.
+  Defer close_db([this]() { Close(); });
+
+  for (const std::function<IOStatus()>& make_seek_error :
+       {make_retryable_io_error, make_not_found}) {
+    const IOStatus expected = make_seek_error();
+    SCOPED_TRACE(expected.ToString());
+
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.env = env.get();
+    std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+    auto cs = std::make_shared<ResumeSeekErrorCompactionService>(
+        dbname_, options, statistics, fs, make_seek_error);
+    options.compaction_service = cs;
+    DestroyAndReopen(options);
+
+    for (int i = 0; i < 2; ++i) {
+      for (int key = 0; key < 4; ++key) {
+        ASSERT_OK(Put(Key(key), "value" + std::to_string(i)));
+      }
+      ASSERT_OK(Flush());
+    }
+
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+
+    // The resumed attempt returns the seek's read error unchanged.
+    IOStatus resume_status = status_to_io_status(cs->GetResumeStatus());
+    ASSERT_EQ(resume_status.ToString(), expected.ToString());
+    ASSERT_EQ(resume_status.code(), expected.code());
+    ASSERT_EQ(resume_status.GetRetryable(), expected.GetRetryable());
+    for (int key = 0; key < 4; ++key) {
+      ASSERT_EQ(Get(Key(key)), "value1");
+    }
   }
 }
 
@@ -11078,6 +11483,149 @@ TEST_F(SessionTmpDirTest, CompactionUsesSessionTmpDir) {
   for (int i = 0; i < 20; i++) {
     ASSERT_EQ(Get(Key(i)), (i % 2 ? "value" : "value_new") + std::to_string(i));
   }
+}
+
+namespace {
+// Writes an SST file at `path` for the standalone range deletion tests below.
+// The file holds `puts` and, when `range_tombstone.first` is not empty, one
+// range tombstone.
+std::string WriteStandaloneRangeDelTestFile(
+    const Options& options, const std::string& path,
+    const std::vector<std::pair<std::string, std::string>>& puts,
+    const std::pair<std::string, std::string>& range_tombstone) {
+  SstFileWriter writer(EnvOptions(), options);
+  EXPECT_OK(writer.Open(path));
+  for (const auto& kv : puts) {
+    EXPECT_OK(writer.Put(kv.first, kv.second));
+  }
+  if (!range_tombstone.first.empty()) {
+    EXPECT_OK(
+        writer.DeleteRange(range_tombstone.first, range_tombstone.second));
+  }
+  EXPECT_OK(writer.Finish());
+  return path;
+}
+
+// Ingests the layout that the standalone range deletion tests below share. L6
+// holds old values for "a", "d" and "z". L5 holds ["a", "b"] and ["c", "z"],
+// and the second file has the range tombstone ["d", "e"), which hides "d0" in
+// L6.
+Status IngestStandaloneRangeDelTestLayout(DB* db, const Options& options,
+                                          const std::string& dir) {
+  Status s =
+      db->IngestExternalFile({WriteStandaloneRangeDelTestFile(
+                                 options, dir + "l6.sst",
+                                 {{"a", "a0"}, {"d", "d0"}, {"z", "z0"}}, {})},
+                             IngestExternalFileOptions());
+  if (!s.ok()) {
+    return s;
+  }
+  return db->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dir + "l5_0.sst",
+                                       {{"a", "a1"}, {"b", "b1"}}, {}),
+       WriteStandaloneRangeDelTestFile(options, dir + "l5_1.sst",
+                                       {{"c", "c1"}, {"z", "z1"}}, {"d", "e"})},
+      IngestExternalFileOptions());
+}
+}  // namespace
+
+// A remote worker rebuilds a universal compaction with the earliest snapshot,
+// so it also leaves out input files that a standalone range deletion fully
+// covers. The deletion ["a", "d") leaves out the L5 file ["a", "b"] on the
+// worker. The tombstone ["d", "e") of the kept file must still hide "d0" in L6.
+TEST_F(CompactionServiceTest, StandaloneRangeDeletionKeepsTombstoneOfNextFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(IngestStandaloneRangeDelTestLayout(db_.get(), options, dbname_));
+  ASSERT_EQ(2, NumTableFilesAtLevel(5));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+
+  // The compaction writes into L5. Its input files are the range deletion file
+  // and the two L5 files. The worker leaves out ["a", "b"], so its input
+  // iterator reads 2 files.
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto my_cs = GetCompactionService();
+  const uint64_t comp_num = my_cs->GetCompactionNum();
+  Status s = db_->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dbname_ + "rangedel.sst", {},
+                                       {"a", "d"})},
+      IngestExternalFileOptions());
+  if (s.ok()) {
+    s = db_->WaitForCompact(WaitForCompactOptions());
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(2, num_input_files);
+  ASSERT_GE(my_cs->GetCompactionNum(), comp_num + 1);
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.is_remote_compaction);
+  ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
+}
+
+// The same layout as the test above, but the worker also reads the L6 file and
+// writes into L6, the last level. "d0" is then an input of the same compaction,
+// and the tombstone of the kept file must keep it out of the output.
+TEST_F(CompactionServiceTest,
+       StandaloneRangeDeletionKeepsTombstoneOverLowerInputLevel) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+  ASSERT_OK(IngestStandaloneRangeDelTestLayout(db_.get(), options, dbname_));
+  ASSERT_OK(db_->IngestExternalFile(
+      {WriteStandaloneRangeDelTestFile(options, dbname_ + "rangedel.sst", {},
+                                       {"a", "d"})},
+      IngestExternalFileOptions()));
+  ASSERT_EQ(1, NumTableFilesAtLevel(4));
+  ASSERT_EQ(2, NumTableFilesAtLevel(5));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  ASSERT_EQ("NOT_FOUND", Get("d"));
+
+  // Compact all 4 files into L6. The worker leaves out ["a", "b"], so its input
+  // iterator reads 3 files.
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  std::vector<std::string> input_files;
+  for (const auto& level : meta.levels) {
+    for (const auto& file : level.files) {
+      input_files.push_back(file.name);
+    }
+  }
+  ASSERT_EQ(4, input_files.size());
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db_->CompactFiles(CompactionOptions(), input_files, 6);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(3, num_input_files);
+  CompactionServiceResult result;
+  GetCompactionService()->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.is_remote_compaction);
+  ASSERT_EQ(0, NumTableFilesAtLevel(4));
+  ASSERT_EQ(0, NumTableFilesAtLevel(5));
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+  EXPECT_EQ("NOT_FOUND", Get("a"));
+  EXPECT_EQ("NOT_FOUND", Get("c"));
+  EXPECT_EQ("NOT_FOUND", Get("d"));
+  EXPECT_EQ("z1", Get("z"));
 }
 
 // A bottommost file written before preserve_internal_time_seconds was enabled

@@ -7,8 +7,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/coding.h"

@@ -176,6 +176,15 @@ class DBIter final : public Iterator {
     RecordTick(statistics_, NO_ITERATOR_DELETED);
     ResetInternalKeysSkippedCounter();
     local_stats_.BumpGlobalStatistics(statistics_);
+    // Release pinned blob values before the internal iterator. Its cleanup can
+    // release the last reference to the SuperVersion and, with it, free the
+    // column family, whose options can hold the last reference to the blob
+    // cache those values pin. Only lazily resolved entity columns pin blob
+    // values in value_columns_state_.
+    ResetBlobData();
+    if (UNLIKELY(value_columns_state_->HasLazyEntityColumns())) {
+      ResetValueAndColumns();
+    }
     iter_.DeleteIter(arena_mode_);
     ThreadStatusUtil::SetThreadOperation(cur_op_type);
   }

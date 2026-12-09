@@ -307,6 +307,19 @@ Status DeleteScheduler::CleanupDirectory(Env* env, SstFileManagerImpl* sfm,
   return s;
 }
 
+Status DeleteScheduler::CleanupWALDirectory(Env* env, const std::string& path) {
+  IOOptions io_opts;
+  io_opts.do_not_recurse = true;
+  std::vector<std::string> files;
+  Status s = env->GetFileSystem()->GetChildren(path, io_opts, &files, nullptr);
+  for (const auto& file : files) {
+    if (Slice(file).ends_with(".log.trash")) {
+      s.UpdateIfOk(env->DeleteFile(path + "/" + file));
+    }
+  }
+  return s;
+}
+
 Status DeleteScheduler::MarkAsTrash(const std::string& file_path,
                                     bool accounted, std::string* trash_file) {
   // Sanity check of the path

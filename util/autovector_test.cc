@@ -5,7 +5,7 @@
 
 #include "util/autovector.h"
 
-#include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <utility>

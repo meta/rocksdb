@@ -6,16 +6,27 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "db/dbformat.h"
 #include "db/seqno_to_time_mapping.h"
+#include "port/likely.h"
+#include "rocksdb/advanced_iterator.h"
 #include "rocksdb/index_factory.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_type.h"
 #include "table/block_based/index_builder.h"
+#include "table/format.h"
+#include "table/internal_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
 

@@ -5,22 +5,30 @@
 
 #include "db/merge_helper.h"
 
+#include <cstddef>
+#include <limits>
+#include <memory>
 #include <string>
+#include <variant>
 
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/prefetch_buffer_collection.h"
 #include "db/compaction/compaction_iteration_stats.h"
 #include "db/dbformat.h"
+#include "db/seqno_to_time_mapping.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
+#include "file/file_prefetch_buffer.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
 #include "monitoring/statistics_impl.h"
 #include "port/likely.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/perf_context.h"
 #include "rocksdb/system_clock.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"

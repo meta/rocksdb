@@ -588,6 +588,21 @@ TEST_F(DBBasicTestWithTimestamp, GetApproximateSizes) {
       db_->GetApproximateSizes(size_approx_options, default_cf, &r, 1, &size));
   ASSERT_EQ(size, 0);
 
+  // Flush to SST and verify sub-block estimation works with user-defined
+  // timestamps.
+  ASSERT_OK(Flush());
+  start = Key(50);
+  end = Key(52);
+  r = Range(start, end);
+  SizeApproximationOptions sub_block_opts;
+  sub_block_opts.include_files = true;
+  sub_block_opts.sub_block_estimation_mode =
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+  uint64_t sub_block_size = 0;
+  ASSERT_OK(db_->GetApproximateSizes(sub_block_opts, default_cf, &r, 1,
+                                     &sub_block_size));
+  ASSERT_GT(sub_block_size, 0U);
+
   Close();
 }
 

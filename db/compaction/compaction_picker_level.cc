@@ -9,13 +9,28 @@
 
 #include "db/compaction/compaction_picker_level.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "db/compaction/compaction.h"
 #include "db/version_edit.h"
+#include "db/version_set.h"
 #include "logging/log_buffer.h"
+#include "options/db_options.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/options.h"
 #include "test_util/sync_point.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -476,6 +491,20 @@ void LevelCompactionBuilder::SetupOtherFilesWithRoundRobinExpansion() {
     if (start_lvl_curr_bytes_to_compact > start_lvl_max_bytes_to_compact) {
       return;
     }
+    // ExpandInputsToCleanCut() may have pulled in files after `f`, when `f`
+    // starts a chain of files whose boundaries share user keys. Continue after
+    // the last selected file, so that no file is added twice. A file added
+    // twice would end the input list with an earlier file, which shortens the
+    // key range that ExpandInputsToCleanCut() computes and can give a set that
+    // splits a user key.
+    while (i + 1 < level_files.size() &&
+           level_files[i] != start_level_inputs_.files.back()) {
+      ++i;
+    }
+    // ExpandInputsToCleanCut() refills the list in level order and keeps `f`,
+    // so the last selected file is at or after `f`, and the search above always
+    // finds it.
+    assert(level_files[i] == start_level_inputs_.files.back());
   }
 }
 

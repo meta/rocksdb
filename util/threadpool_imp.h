@@ -16,6 +16,8 @@
 #include <string>
 
 #include "rocksdb/env.h"
+#include "rocksdb/port_defs.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/threadpool.h"
 
 namespace ROCKSDB_NAMESPACE {

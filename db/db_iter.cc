@@ -1891,8 +1891,14 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   auto earliest_seq = active_mem_->GetEarliestSequenceNumber();
   // Skip if the iterator's snapshot predates the memtable. Otherwise entries
   // added with seqno between sequence_ and earliest_seq will be unintentionally
-  // covered.
-  if (sequence_ < earliest_seq) {
+  // covered. Skip also if sequence_ equals earliest_seq. earliest_seq is a
+  // bound, not a sequence number that only this memtable uses. For example, a
+  // memtable created by a flush or a memtable switch starts with the DB's last
+  // sequence number, so an older memtable or an SST file can hold an entry
+  // with that number. A converted range tombstone must have a larger sequence
+  // number than every entry of an older sorted run (see
+  // MemTable::AddLogicallyRedundantRangeTombstone()).
+  if (sequence_ <= earliest_seq) {
     RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
     return;
   }
@@ -1906,26 +1912,6 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
       insert_seq >= read_callback_->min_uncommitted()) {
     RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
     return;
-  }
-
-  // Check if the memtable already has a range tombstone covering [start, end).
-  {
-    ReadOptions ro;
-    // Assumption is that this should be relatively cheap as other read requests
-    // should be building the cached core fragmented list.
-    std::unique_ptr<FragmentedRangeTombstoneIterator> range_iter(
-        active_mem_->NewRangeTombstoneIterator(ro, sequence_,
-                                               false /* immutable_memtable */));
-    if (range_iter) {
-      range_iter->Seek(range_tomb_first_key_.GetUserKey());
-      if (range_iter->Valid() &&
-          user_comparator_.Compare(range_iter->start_key(),
-                                   range_tomb_first_key_.GetUserKey()) <= 0 &&
-          user_comparator_.Compare(range_iter->end_key(), end_key) >= 0) {
-        RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
-        return;
-      }
-    }
   }
 
   assert(ingest_sst_lock_ != nullptr);

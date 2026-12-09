@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 #include "db_stress_tool/db_stress_stat.h"
 #include "db_stress_tool/expected_state.h"
@@ -455,7 +456,10 @@ class SharedState {
 
   bool HasHistory() { return expected_state_manager_->HasHistory(); }
 
-  Status Restore(DB* db) { return expected_state_manager_->Restore(db); }
+  Status Restore(DB* db) {
+    MutexLock l(&persist_seqno_mu_);
+    return expected_state_manager_->Restore(db);
+  }
 
   // Requires external locking covering all keys in `cf`.
   void ClearColumnFamily(int cf) {
@@ -671,6 +675,12 @@ class SharedState {
   port::Mutex mu_;
   port::CondVar cv_;
   Env* env_;
+  // Held by `SetPersistedSeqno()`, `GetPersistedSeqno()` and `Restore()`,
+  // which replaces the latest expected state while the DB is open. Other code
+  // that reads the expected state from a DB background thread (e.g. a
+  // listener callback) before `FinishInitDb()` returns must also hold it, or
+  // start reading only after `Restore()` returns, as the compaction filter
+  // does.
   port::Mutex persist_seqno_mu_;
   const uint32_t seed_;
   const int64_t max_key_;

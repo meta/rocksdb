@@ -6,11 +6,19 @@
 #include "cache/secondary_cache_adapter.h"
 
 #include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <utility>
+#include <vector>
 
 #include "cache/tiered_secondary_cache.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/statistics_impl.h"
+#include "rocksdb/perf_context.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 

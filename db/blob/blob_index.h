@@ -4,11 +4,16 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
+#include <cassert>
+#include <cstdint>
 #include <sstream>
 #include <string>
 
 #include "db/blob/blob_constants.h"
 #include "rocksdb/compression_type.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "util/coding.h"
 #include "util/compression.h"
 #include "util/string_util.h"

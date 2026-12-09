@@ -18,24 +18,34 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "db_stress_tool/db_stress_compression_manager.h"
 #include "db_stress_tool/db_stress_listener.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/universal_compaction.h"
+#include "rocksdb/utilities/backup_engine.h"
+#include "rocksdb/write_batch.h"
 #include "util/compression.h"
 #ifdef GFLAGS
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_compaction_filter.h"
 #include "db_stress_tool/db_stress_compaction_service.h"
-#include "db_stress_tool/db_stress_driver.h"
 #include "db_stress_tool/db_stress_filters.h"
+#include "db_stress_tool/db_stress_stat.h"
 #include "db_stress_tool/db_stress_table_properties_collector.h"
 #include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "file/file_util.h"
+#include "file/filename.h"
 #include "options/options_parser.h"
 #include "port/port.h"
 #include "rocksdb/cache.h"
@@ -2900,7 +2910,7 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_get_properties_of_all_tables_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kTableProperties);
-        Status status = TestGetPropertiesOfAllTables();
+        Status status = TestGetPropertiesOfAllTables(thread);
         ProcessStatus(shared, "TestGetPropertiesOfAllTables", status);
       }
 
@@ -4793,6 +4803,9 @@ Status StressTest::TestApproximateSize(
     sao.include_memtables = thread->rand.OneIn(2);
     sao.include_blob_files = thread->rand.OneIn(2);
     sao.allow_expensive_query = thread->rand.OneIn(2);
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            thread->rand.Uniform(3));
     if (sao.include_memtables || sao.include_blob_files) {
       sao.include_files = thread->rand.OneIn(2);
     }
@@ -5128,9 +5141,37 @@ void StressTest::TestGetProperty(ThreadState* thread) const {
   }
 }
 
-Status StressTest::TestGetPropertiesOfAllTables() const {
+Status StressTest::TestGetPropertiesOfAllTables(ThreadState* thread) const {
   TablePropertiesCollection props;
-  return db_->GetPropertiesOfAllTables(&props);
+  Status s = db_->GetPropertiesOfAllTables(&props);
+  if (!s.ok()) {
+    return s;
+  }
+  // GetPropertiesOfTables() must agree on a random subset of the files. It
+  // gives nullptr for a file that a compaction removed in between.
+  std::vector<uint64_t> file_numbers;
+  std::vector<const TableProperties*> expected;
+  for (const auto& [path, tp] : props) {
+    if (thread->rand.OneIn(2)) {
+      file_numbers.push_back(TableFileNameToNumber(path));
+      expected.push_back(tp.get());
+    }
+  }
+  std::vector<std::shared_ptr<const TableProperties>> subset;
+  s = db_->GetPropertiesOfTables(ReadOptions(), file_numbers, &subset);
+  if (!s.ok()) {
+    return s;
+  }
+  for (size_t i = 0; i < file_numbers.size(); ++i) {
+    if (subset[i] != nullptr &&
+        subset[i]->ToString() != expected[i]->ToString()) {
+      VerificationAbort(thread->shared,
+                        "GetPropertiesOfTables() and "
+                        "GetPropertiesOfAllTables() disagree on file " +
+                            std::to_string(file_numbers[i]));
+    }
+  }
+  return s;
 }
 
 void StressTest::TestCompactFiles(ThreadState* thread,
@@ -6005,16 +6046,6 @@ void StressTest::Open(SharedState* shared, bool reopen) {
       exit(1);
     }
     assert(options_.table_factory != nullptr);
-    if (!options_.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName()) &&
-        (FLAGS_compaction_ttl != 0 || FLAGS_periodic_compaction_seconds != 0)) {
-      fprintf(stderr,
-              "A non-block-based table_factory_uri requires "
-              "--compaction_ttl=0 and --periodic_compaction_seconds=0\n");
-      // Open() runs during single-threaded startup, before worker threads.
-      // NOLINTNEXTLINE(concurrency-mt-unsafe)
-      exit(1);
-    }
   }
   if (FLAGS_prefix_size == 0 && FLAGS_rep_factory == kHashSkipList) {
     fprintf(stderr,
@@ -7022,6 +7053,7 @@ void InitializeOptionsFromFlags(
       static_cast<PinningTier>(FLAGS_unpartitioned_pinning);
   block_based_options.checksum = checksum_type_e;
   block_based_options.block_size = FLAGS_block_size;
+  block_based_options.metadata_block_size = FLAGS_metadata_block_size;
   block_based_options.cache_usage_options.options_overrides.insert(
       {CacheEntryRole::kCompressionDictionaryBuildingBuffer,
        {/*.charged = */ FLAGS_charge_compression_dictionary_building_buffer
@@ -7490,6 +7522,8 @@ void InitializeOptionsFromFlags(
   options.memtable_op_scan_flush_trigger = FLAGS_memtable_op_scan_flush_trigger;
   options.min_tombstones_for_range_conversion =
       FLAGS_min_tombstones_for_range_conversion;
+  options.range_tombstone_conversion_cache_invalidation_threshold =
+      FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
   options.compaction_options_universal.reduce_file_locking =
       FLAGS_universal_reduce_file_locking;
 }

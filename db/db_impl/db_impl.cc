@@ -366,7 +366,7 @@ Status DBImpl::Resume() {
   return s;
 }
 
-void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
+void DBImpl::SyncLastAndPublishedSequenceWithAllocatedAtRecoveryStart() {
   mutex_.AssertHeld();
   assert(two_write_queues_);
   for (;;) {
@@ -393,7 +393,7 @@ void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
           nonmem_write_thread_.GetBegunCountOfOutstandingStall() ==
               nonmem_stall));
     if (no_writer_in_flight) {
-      versions_->SyncLastSequenceWithAllocated();
+      versions_->SyncLastAndPublishedSequenceWithAllocated();
     }
     if (nonmem_entered) {
       nonmem_write_thread_.ExitUnbatched(&nonmem_w);
@@ -404,6 +404,13 @@ void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
     if (no_writer_in_flight) {
       return;
     }
+  }
+}
+
+void DBImpl::MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles() {
+  mutex_.AssertHeld();
+  if (two_write_queues_ || immutable_db_options_.unordered_write) {
+    versions_->SyncLastAndPublishedSequenceWithAllocated();
   }
 }
 
@@ -474,7 +481,7 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
   // memtable-switch fence, after FlushAllColumnFamilies() has dropped and
   // re-acquired the DB mutex.
   if (two_write_queues_) {
-    SyncLastSequenceWithAllocatedAtRecoveryStart();
+    SyncLastAndPublishedSequenceWithAllocatedAtRecoveryStart();
   }
 
   TEST_SYNC_POINT("DBImpl::ResumeImpl:AfterSyncSeq");
@@ -548,6 +555,8 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
       // whether there are flush jobs with non-empty data to flush, triggering
       // appends to MANIFEST.
       VersionEdit edit;
+      // Commit alone, so the status is only the status of this write.
+      edit.MarkNoGroupCommit();
       auto cfh =
           static_cast_with_check<ColumnFamilyHandleImpl>(default_cf_handle_);
       assert(cfh);
@@ -555,11 +564,9 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
       s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                  &mutex_, directories_.GetDbDir());
       if (!s.ok()) {
-        io_s = versions_->io_status();
-        if (!io_s.ok()) {
-          error_handler_.SetBGError(io_s,
-                                    BackgroundErrorReason::kManifestWrite);
-        }
+        // versions_->io_status() keeps the first MANIFEST write error, which
+        // can be older than this write. Report the error of this write.
+        error_handler_.SetBGError(s, BackgroundErrorReason::kManifestWrite);
       }
     }
   }
@@ -1024,7 +1031,8 @@ void DBImpl::UnregisterBlobDirectWriteColumnFamily() {
   assert(false);
 }
 
-Status DBImpl::MaybeWriteWalMarkersToManifestOnClose() {
+Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
+    uint64_t precreated_wal_number) {
   mutex_.AssertHeld();
   if (!mutable_db_options_.optimize_manifest_for_recovery ||
       !opened_successfully_ || read_only_ || versions_ == nullptr ||
@@ -1035,7 +1043,19 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose() {
   TEST_SYNC_POINT("DBImpl::CloseHelper:WriteWalMarkersOnCloseEntered");
   const ReadOptions read_options(Env::IOActivity::kUnknown);
   const WriteOptions write_options(Env::IOActivity::kUnknown);
-  uint64_t max_wal_number = logs_.back().number;
+  // At the next open, recovery takes the largest WAL file number it finds on
+  // disk and sets each CF's LogNumber to that number plus 1. The unused
+  // precreated WAL file is on disk but not in logs_, so count it here too.
+  // Otherwise the marker is too small and the next open writes a MANIFEST
+  // edit. The precreated file has no records, so moving past it loses no data.
+  // The precreated WAL number is taken after the newest live WAL got its
+  // number. A memtable switch waits for a scheduled precreation and takes its
+  // WAL, and takes a new number only when precreation was not scheduled or
+  // failed. So the precreated WAL has a larger number than every WAL in logs_.
+  assert(precreated_wal_number == 0 ||
+         precreated_wal_number > logs_.back().number);
+  uint64_t max_wal_number =
+      std::max(logs_.back().number, precreated_wal_number);
   TEST_SYNC_POINT_CALLBACK("DBImpl::CloseHelper:CapturedMaxWal",
                            &max_wal_number);
   const uint64_t new_log_num = max_wal_number + 1;
@@ -1160,6 +1180,7 @@ Status DBImpl::CloseHelper() {
   bg_cv_.SignalAll();
   error_handler_.CancelErrorRecoveryForShutDown();
   while (!error_handler_.ReadyForShutdown()) {
+    TEST_SYNC_POINT("DBImpl::CloseHelper:WaitForRecovery");
     bg_cv_.Wait();
   }
   mutex_.Unlock();
@@ -1220,6 +1241,10 @@ Status DBImpl::CloseHelper() {
   // tolerates it and marks its file number used if observed.
   UnpublishedWAL unused_async_wal = std::move(async_wal_precreate_wal_);
   async_wal_precreate_state_ = AsyncWALPrecreateState::kNotScheduled;
+  // A writer exists only when the precreated file was created. Remember its
+  // number for the close-time WAL markers below.
+  const uint64_t precreated_wal_number =
+      unused_async_wal.writer ? unused_async_wal.log_number : 0;
   if (unused_async_wal.writer) {
     mutex_.Unlock();
     unused_async_wal.Reset();
@@ -1302,7 +1327,8 @@ Status DBImpl::CloseHelper() {
   // recovery work on the next open. This matters most when some CFs have no
   // unflushed writes and/or the newest WAL is empty, since recovery would
   // otherwise append marker-only MANIFEST edits on reopen.
-  Status manifest_s = MaybeWriteWalMarkersToManifestOnClose();
+  Status manifest_s =
+      MaybeWriteWalMarkersToManifestOnClose(precreated_wal_number);
   if (!manifest_s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
                    "optimize_manifest_for_recovery close-time write failed: %s",
@@ -2093,11 +2119,6 @@ Status DBImpl::SetOptions(
           cfd, read_options, write_options, &dummy_edit, &mutex_,
           directories_.GetDbDir(), false /*new_descriptor_log=*/,
           nullptr /*new_opts*/, {} /*manifest_wcb*/, pre_cb);
-      if (!versions_->io_status().ok()) {
-        assert(!s.ok());
-        error_handler_.SetBGError(versions_->io_status(),
-                                  BackgroundErrorReason::kManifestWrite);
-      }
       if (!s.ok()) {
         if (!new_options_copy.empty()) {
           // The options that this call already changed are not in the OPTIONS
@@ -2526,19 +2547,92 @@ Status DBImpl::FlushWAL(const FlushWALOptions& options) {
 
 Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
   if (manual_wal_flush_) {
-    IOStatus io_s;
-    {
+    // Do not write the buffer when ErrorHandler::
+    // GetErrorBlockingManualWALFlush() says so. The check reads the atomic
+    // IsDBStopped() first, so it takes the DB mutex only while the DB is
+    // stopped. DB::Open() calls FlushWAL() with the DB mutex held, but no
+    // background error stops the DB then. The DB mutex must be taken before
+    // wal_write_mutex_, so the check runs again after wal_write_mutex_ is
+    // taken: a recovery memtable switch can reset a failed WAL writer and move
+    // to a new WAL between the first check and the buffer write.
+    // wal_write_mutex_ stays held from the second check through the buffer
+    // write, and is released before WALIOStatusCheck(), which takes the DB
+    // mutex.
+    std::optional<InstrumentedMutexLock> wl;
+    bool checked_while_stopped = false;
+    while (true) {
+      if (error_handler_.IsDBStopped()) {
+        InstrumentedMutexLock l(&mutex_);
+        Status block_s = error_handler_.GetErrorBlockingManualWALFlush();
+        if (!block_s.ok()) {
+          return block_s;
+        }
+        checked_while_stopped = true;
+      }
+      // This sync point also runs inside DB::Open(), with the DB mutex held.
+      // So a test callback here must not take the DB mutex.
+      TEST_SYNC_POINT("DBImpl::FlushWAL:AfterStopCheck");
       // We need to lock wal_write_mutex_ since logs_ might change concurrently
-      InstrumentedMutexLock wl(&wal_write_mutex_);
-      log::Writer* cur_log_writer = logs_.back().writer;
-      io_s = cur_log_writer->WriteBuffer(write_options);
+      wl.emplace(&wal_write_mutex_);
+      if (error_handler_.IsDBStopped() &&
+          (!checked_while_stopped || error_handler_.ManualWALWriteFailed())) {
+        // The DB stopped, or a WAL write failed, after the check above.
+        checked_while_stopped = false;
+        wl.reset();
+        continue;
+      }
+      break;
+    }
+    // wal_write_mutex_ is held here. Inside DB::Open(), the DB mutex is held
+    // too. So a test callback must take neither.
+    TEST_SYNC_POINT("DBImpl::FlushWAL:BeforeWriteBuffer");
+    log::Writer* cur_log_writer = logs_.back().writer;
+    // Another call can fail on this writer and set the WAL-failure mark
+    // before it records its error. For example, another FlushWAL() call
+    // (call A) fails its buffer write and sets the mark at once, under
+    // wal_write_mutex_. It records the error only later, in
+    // WALIOStatusCheck(), which takes the DB mutex. Every call that sets the
+    // mark records its own error as a background error (see
+    // ErrorHandler::MarkManualWALWriteFailed()).
+    // When the mark is set and this writer has an error, the write below
+    // fails with "Seen error. Skip writing buffer.", an IOError, and does no
+    // I/O. With manual_wal_flush, that IOError would be recorded as a fatal
+    // error, whatever the error of call A was. So this call returns the
+    // error but does not record it, and leaves the recording to call A. For
+    // example, a retryable TimedOut of call A stays a hard error, and the
+    // recovery can keep the dropped records.
+    // The DB can be stopped here, because call A can record its error after
+    // the checks above. The checks let this call through with the DB stopped
+    // only when the mark was clear, so the mark still comes from a call that
+    // records its own error. An OnBackgroundError() listener can lower that
+    // error so that the DB does not stop. Then the mark stays until
+    // ClearBGError(), and the writer error stays until a memtable switch
+    // during a recovery resets the writer. While both stay, this call returns
+    // an error without recording it.
+    const bool leave_error_to_other_call =
+        error_handler_.ManualWALWriteFailed() &&
+        cur_log_writer->file()->seen_error();
+    IOStatus io_s = cur_log_writer->WriteBuffer(write_options);
+    if (!io_s.ok() && !leave_error_to_other_call &&
+        WALErrorBecomesBGError(io_s)) {
+      // Mark the failure before WALIOStatusCheck() records it. See
+      // ErrorHandler::MarkManualWALWriteFailed().
+      error_handler_.MarkManualWALWriteFailed();
+    }
+    wl.reset();
+    if (!io_s.ok() && leave_error_to_other_call) {
+      ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                      "WAL flush error %s, left for the call that failed first",
+                      io_s.ToString().c_str());
+      return static_cast<Status>(io_s);
     }
     if (!io_s.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log, "WAL flush error %s",
                       io_s.ToString().c_str());
+      TEST_SYNC_POINT("DBImpl::FlushWAL:BeforeWALIOStatusCheck");
       // In case there is a fs error we should set it globally to prevent the
       // future writes
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, CurrentWALState::kMayHaveLostRecords);
       // whether sync or not, we should abort the rest of function upon error
       return static_cast<Status>(io_s);
     }
@@ -2575,18 +2669,31 @@ Status DBImpl::GetOpenWalSizes(std::map<uint64_t, uint64_t>& number_to_size) {
 }
 
 Status DBImpl::SyncWAL() {
+  return SyncWALAndApplyToManifest(/*written_wal_number=*/0,
+                                   /*first_sequence=*/0, /*last_sequence=*/0);
+}
+
+Status DBImpl::SyncWALAndApplyToManifest(uint64_t written_wal_number,
+                                         SequenceNumber first_sequence,
+                                         SequenceNumber last_sequence) {
   TEST_SYNC_POINT("DBImpl::SyncWAL:Begin");
   WriteOptions write_options;
   VersionEdit synced_wals;
   Status s = SyncWalImpl(/*include_current_wal=*/true, write_options,
                          /*job_context=*/nullptr, &synced_wals,
-                         /*error_recovery_in_prog=*/false);
+                         /*retry_failed_wals=*/false);
 
   if (s.ok() && synced_wals.IsWalAddition()) {
     InstrumentedMutexLock l(&mutex_);
     // TODO: plumb Env::IOActivity, Env::IOPriority
     const ReadOptions read_options;
-    s = ApplyWALToManifest(read_options, write_options, &synced_wals);
+    if (written_wal_number == 0) {
+      s = ApplyWALToManifest(read_options, write_options, &synced_wals);
+    } else {
+      s = ApplyWALToManifestAfterWALWrite(read_options, write_options,
+                                          &synced_wals, written_wal_number,
+                                          first_sequence, last_sequence);
+    }
   }
 
   if (s.ok() && wal_recovery_cutoff_.load(std::memory_order_acquire) != 0) {
@@ -2604,7 +2711,7 @@ Status DBImpl::SyncWAL() {
 IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                              const WriteOptions& write_options,
                              JobContext* job_context, VersionEdit* synced_wals,
-                             bool error_recovery_in_prog) {
+                             bool retry_failed_wals) {
   autovector<log::Writer*, 1> wals_to_sync;
   bool need_wal_dir_sync;
   // Number of a WAL that was active at the start of call and maybe is by
@@ -2681,7 +2788,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                        "[JOB %d] Syncing log #%" PRIu64, job_context->job_id,
                        log->get_log_number());
       }
-      if (error_recovery_in_prog) {
+      if (retry_failed_wals) {
         log->file()->reset_seen_error();
       }
       if (log->get_log_number() >= maybe_active_number) {
@@ -2710,7 +2817,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
       if (log->get_log_number() < maybe_active_number &&
           (immutable_db_options_.recycle_log_file_num > 0 ||
            !immutable_db_options_.background_close_inactive_wals)) {
-        if (error_recovery_in_prog) {
+        if (retry_failed_wals) {
           log->file()->reset_seen_error();
         }
         io_s = log->file()->Close(opts);
@@ -2735,7 +2842,12 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
     // paranoid checks disabled, WALIOStatusCheck() instead preserves the
     // legacy behavior of resetting the writer so a later operation can retry.
     if (!failed_with_previous_error || !immutable_db_options_.paranoid_checks) {
-      WALIOStatusCheck(io_s, failed_wal_number);
+      WALIOStatusCheck(
+          io_s,
+          failed_wal_number != 0 && failed_wal_number < maybe_active_number
+              ? CurrentWALState::kHealthy
+              : CurrentWALState::kMayHaveLostRecords,
+          failed_wal_number);
     }
   }
   if (io_s.ok() && need_wal_dir_sync) {
@@ -3369,17 +3481,16 @@ InternalIterator* DBImpl::NewInternalIterator(
     if (internal_iter == nullptr) {
       internal_iter = NewEmptyInternalIterator<Slice>(arena);
     }
-    SuperVersionHandle* cleanup = new SuperVersionHandle(
-        this, &mutex_, super_version,
-        read_options.background_purge_on_iterator_cleanup ||
-            immutable_db_options_.avoid_unnecessary_blocking_io);
-    internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
-
-    return internal_iter;
   } else {
-    CleanupSuperVersion(super_version);
+    internal_iter = NewErrorInternalIterator<Slice>(s, arena);
   }
-  return NewErrorInternalIterator<Slice>(s, arena);
+  // The returned iterator owns the SuperVersion reference, also on error.
+  SuperVersionHandle* cleanup = new SuperVersionHandle(
+      this, &mutex_, super_version,
+      read_options.background_purge_on_iterator_cleanup ||
+          immutable_db_options_.avoid_unnecessary_blocking_io);
+  internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
+  return internal_iter;
 }
 
 void DBImpl::CleanupIteratorSuperVersion(SuperVersion* super_version,
@@ -4343,18 +4454,30 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       if (i > 0) {
         sv_cleanup_func();
       }
+      if (acquire_mutex) {
+        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
+        // The DB mutex keeps every column family on its current SuperVersion
+        // until this try has referenced them all, so this try never needs a
+        // retry. The last try of a read without a snapshot takes the mutex for
+        // that reason. A kPersistedTier read takes it on its first try, which
+        // is then its only try, so that it sees one view of all column
+        // families.
+        //
+        // Take the mutex before reading the sequence number. Then no flush
+        // can install a SuperVersion between the two steps and drop a version
+        // that this sequence number needs. A sequence number read before the
+        // mutex has no such guarantee: a write and a flush between the two
+        // steps can replace the only version at or below it. The read then
+        // misses the key, or returns a value that was overwritten or deleted
+        // before the read started.
+        mutex_.Lock();
+      }
       if (read_options.snapshot == nullptr) {
         *snapshot = GetLastPublishedSequence();
       } else {
         *snapshot =
             static_cast_with_check<const SnapshotImpl>(read_options.snapshot)
                 ->number_;
-      }
-      if (acquire_mutex) {
-        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
-        // We're close to max number of retries. For the last retry,
-        // acquire the lock so we're sure to succeed
-        mutex_.Lock();
       }
       for (auto cf_iter = cf_list->begin(); cf_iter != cf_list->end();
            ++cf_iter) {
@@ -4386,8 +4509,8 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         if (read_options.snapshot != nullptr || acquire_mutex) {
           // If user passed a snapshot, then we don't care if a memtable is
           // sealed or compaction happens because the snapshot would ensure
-          // that older key versions are kept around. If this is the last
-          // retry, then we have the lock so nothing bad can happen
+          // that older key versions are kept around. If this try holds the
+          // mutex, no SuperVersion can change, so nothing bad can happen.
           continue;
         }
         // We could get the earliest sequence number for the whole list of
@@ -5702,6 +5825,11 @@ bool DBImpl::KeyMayExist(const ReadOptions& read_options,
   get_impl_options.value_found = value_found;
   get_impl_options.timestamp = timestamp;
   auto s = GetImpl(roptions, key, get_impl_options);
+  if (s.IsIncomplete() && value_found != nullptr) {
+    // The read needed I/O, for example to read the blob base value of a merge
+    // from a memtable, so it has no value to return.
+    *value_found = false;
+  }
   if (value_found && *value_found && value) {
     value->assign(pinnable_val.data(), pinnable_val.size());
   }
@@ -6501,6 +6629,77 @@ Status DBImpl::GetPropertiesOfTablesByLevel(
   return s;
 }
 
+Status DBImpl::GetPropertiesOfTables(
+    const ReadOptions& read_options, const std::vector<uint64_t>& file_numbers,
+    std::vector<std::shared_ptr<const TableProperties>>* props) {
+  assert(props);
+  if (read_options.read_tier != kReadAllTier) {
+    return Status::NotSupported(
+        "GetPropertiesOfTables() only supports ReadOptions::read_tier = "
+        "kReadAllTier");
+  }
+  if (read_options.io_activity != Env::IOActivity::kUnknown) {
+    return Status::InvalidArgument(
+        "Can only call GetPropertiesOfTables() with ReadOptions::io_activity "
+        "= Env::IOActivity::kUnknown");
+  }
+  // TODO: consider not pinning and searching every column family for each
+  // file, as a DB can have ~1000 of them, e.g. with a DB-wide index from file
+  // number to column family.
+  std::vector<std::pair<ColumnFamilyData*, Version*>> pinned;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    for (auto* cfd : *versions_->GetColumnFamilySet()) {
+      // Skip column families that are dropped or not fully created yet. Also
+      // reference the column family, which must outlive its pinned Version
+      // even if the column family is dropped during the call.
+      if (!cfd->IsDropped() && cfd->initialized()) {
+        cfd->Ref();
+        Version* const version = cfd->current();
+        version->Ref();
+        pinned.emplace_back(cfd, version);
+      }
+    }
+  }
+  TEST_SYNC_POINT("DBImpl::GetPropertiesOfTables:Pinned");
+
+  props->assign(file_numbers.size(), nullptr);
+  Status s;
+  for (size_t i = 0; i < file_numbers.size() && s.ok(); ++i) {
+    for (const auto& [cfd, version] : pinned) {
+      const VersionStorageInfo* const vstorage = version->storage_info();
+      const VersionStorageInfo::FileLocation location =
+          vstorage->GetFileLocation(file_numbers[i]);
+      if (location.IsValid()) {
+        const int level = location.GetLevel();
+        s = version->GetTableProperties(
+            read_options, &(*props)[i],
+            vstorage->LevelFiles(level)[location.GetPosition()], level,
+            /*allow_table_open=*/true);
+        break;
+      }
+    }
+  }
+
+  mutex_.Lock();
+  // Purge only if releasing a pin might have left obsolete files, as a purge
+  // looks at every column family.
+  bool may_free_files = false;
+  for (const auto& [cfd, version] : pinned) {
+    may_free_files |= version != cfd->current() || cfd->IsDropped();
+    version->Unref();
+    cfd->UnrefAndTryDelete();
+  }
+  if (may_free_files) {
+    UnlockAndPurgeObsoleteFiles(
+        /*sv_to_free=*/nullptr,
+        immutable_db_options_.avoid_unnecessary_blocking_io);
+  } else {
+    mutex_.Unlock();
+  }
+  return s;
+}
+
 const std::string& DBImpl::GetName() const { return dbname_; }
 
 Env* DBImpl::GetEnv() const { return env_; }
@@ -6844,6 +7043,14 @@ Status DBImpl::GetApproximateSizes(const SizeApproximationOptions& options,
       !options.include_blob_files) {
     return Status::InvalidArgument("Invalid options");
   }
+  if (options.sub_block_estimation_mode !=
+          SizeApproximationOptions::SubBlockEstimationMode::kNone &&
+      options.sub_block_estimation_mode !=
+          SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly &&
+      options.sub_block_estimation_mode !=
+          SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks) {
+    return Status::InvalidArgument("Invalid sub_block_estimation_mode");
+  }
 
   const Comparator* const ucmp = column_family->GetComparator();
   assert(ucmp);
@@ -6981,11 +7188,16 @@ Status DBImpl::GetApproximateSizes(const SizeApproximationOptions& options,
                                    options.allow_expensive_query &&
                                    live_blob_bytes > 0;
     if (options.include_files || options.include_blob_files) {
+      Status approx_s;
       sst_size_in_range = versions_->ApproximateSize(
           options, read_options, v, k1.Encode(), k2.Encode(),
           /*start_level=*/0,
           /*end_level=*/-1, TableReaderCaller::kUserApproximateSize,
-          use_blob_metadata ? &blob_accounting : nullptr);
+          use_blob_metadata ? &blob_accounting : nullptr, &approx_s);
+      if (!approx_s.ok()) {
+        ReturnAndCleanupSuperVersion(cfd, sv);
+        return approx_s;
+      }
     }
     const uint64_t referenced_blob_bytes_in_range =
         blob_accounting.referenced_blob_bytes;
@@ -7942,16 +8154,15 @@ Status DBImpl::DeleteObsoleteOptionsFiles(bool schedule_only) {
     }
   }
 
-  // Keep the latest two snapshots for legacy fallback. The snapshot named by
-  // the committed MANIFEST number is retained separately below and can
-  // increase the total number of retained OPTIONS files beyond two.
+  // Keep the two highest-numbered OPTIONS files for legacy fallback. The
+  // current OPTIONS file (VersionSet::options_file_number()) is retained
+  // separately below, in both modes, and can increase the total number of
+  // retained OPTIONS files beyond two. PurgeObsoleteFiles() uses the same rule.
   const size_t kNumOptionsFilesKept = 2;
   uint64_t protected_file_number = 0;
   {
     InstrumentedMutexLock l(&mutex_);
-    if (versions_->has_committed_options_file_number()) {
-      protected_file_number = versions_->options_file_number();
-    }
+    protected_file_number = versions_->options_file_number();
   }
   if (options_filenames.size() > kNumOptionsFilesKept) {
     if (schedule_only) {
@@ -8625,6 +8836,35 @@ Status DBImpl::CommitFileIngestionHandles(
   for (size_t i = 0; i != num_jobs; ++i) {
     sv_ctxs.emplace_back(true /* create_superversion */);
   }
+  // Keeps the ingested files until OnExternalFileIngested() returns (see
+  // listener_pending_outputs_). Empty when no listeners are configured.
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output;
+  // Set on success if the commit replaced files (atomic_replace_range)
+  bool purge_replaced_files = false;
+  // On every return path, after the callbacks: release the entry, and then
+  // delete the obsolete files that it kept, as flushes and compactions do
+  // after releasing theirs. Purging only after the release lets the purge
+  // delete replaced files numbered at or above the entry.
+  // Do not read `status` here: a return may have moved from it.
+  const Defer release_listener_pending_output_and_purge([&]() {
+    if (!listener_pending_output.has_value() && !purge_replaced_files) {
+      return;
+    }
+    mutex_.Lock();
+    bool purge = purge_replaced_files;
+    if (listener_pending_output.has_value()) {
+      // Releasing an entry that is not the smallest frees no files
+      purge |= *listener_pending_output == listener_pending_outputs_.begin();
+      ReleaseListenerPendingOutput(listener_pending_output);
+    }
+    if (purge) {
+      UnlockAndPurgeObsoleteFiles(
+          /*sv_to_free=*/nullptr,
+          immutable_db_options_.avoid_unnecessary_blocking_io);
+    } else {
+      mutex_.Unlock();
+    }
+  });
   TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeJobsRun:0");
   TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeJobsRun:1");
   TEST_SYNC_POINT("DBImpl::AddFile:Start");
@@ -8660,6 +8900,7 @@ Status DBImpl::CommitFileIngestionHandles(
     // memtable flush.
     // So wait here to ensure there is no pending write to memtable.
     WaitForPendingWrites();
+    MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles();
 
     num_running_ingest_file_ += static_cast<int>(num_jobs);
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter");
@@ -8751,7 +8992,7 @@ Status DBImpl::CommitFileIngestionHandles(
     // converter can be reading or about to read the barrier while we
     // update it. After we explicitly release the ReadLocks before exact
     // snapshot maintenance, the next conversion observes the new barrier and
-    // refuses any insert with insert_seq < assigned.
+    // refuses any insert at or below `assigned`.
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         auto* cfd = job->GetColumnFamilyData();
@@ -8798,6 +9039,18 @@ Status DBImpl::CommitFileIngestionHandles(
           }
         }
       };
+      if (!immutable_db_options_.listeners.empty()) {
+        // Ingested files can only become obsolete once installed. Registering
+        // before LogAndApply() also covers another thread committing this
+        // manifest batch.
+        uint64_t min_first_file_number = std::numeric_limits<uint64_t>::max();
+        for (auto* h : hs) {
+          min_first_file_number =
+              std::min(min_first_file_number, h->first_file_number_);
+        }
+        listener_pending_output =
+            CaptureListenerPendingOutput(min_first_file_number);
+      }
       assert(snapshots_blocked);
       TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeLogAndApply");
       // LogAndApply releases mutex_ while writing the MANIFEST. GetSnapshot()
@@ -8947,6 +9200,14 @@ Status DBImpl::CommitFileIngestionHandles(
         stats_, INGEST_EXTERNAL_FILE_RUN_TIME,
         immutable_db_options_.clock->NowMicros() - run_start_micros);
   }
+  // Also delete the files that atomic_replace_range replaced, as
+  // CompactFiles() and DeleteFilesInRanges() delete the files they make
+  // obsolete. Otherwise they would stay until an unrelated purge.
+  purge_replaced_files =
+      std::any_of(ingestion_jobs.begin(), ingestion_jobs.end(),
+                  [](ExternalSstFileIngestionJob* job) {
+                    return !job->edit()->GetDeletedFiles().empty();
+                  });
   return status;
 }
 
@@ -9013,6 +9274,9 @@ Status DBImpl::CreateColumnFamilyWithImport(
   dummy_edit.MarkForegroundOperation();
   uint64_t next_file_number = 0;
   std::unique_ptr<std::list<uint64_t>::iterator> pending_output_elem;
+  // Keeps the imported files until OnColumnFamilyImported() returns, even if
+  // they become obsolete (see listener_pending_outputs_)
+  std::optional<std::multiset<uint64_t>::iterator> listener_pending_output;
   {
     // Lock db mutex
     InstrumentedMutexLock l(&mutex_);
@@ -9046,6 +9310,7 @@ Status DBImpl::CreateColumnFamilyWithImport(
     status = import_job.Prepare(next_file_number, sv);
     CleanupSuperVersion(sv);
   }
+  TEST_SYNC_POINT("DBImpl::CreateColumnFamilyWithImport:BeforeInstall");
 
   if (status.ok()) {
     SuperVersionContext sv_context(true /*create_superversion*/);
@@ -9060,10 +9325,14 @@ Status DBImpl::CreateColumnFamilyWithImport(
       if (two_write_queues_) {
         nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
       }
+      MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles();
 
       num_running_ingest_file_++;
       assert(!cfd->IsDropped());
       mutex_.AssertHeld();
+      // Imported files can only become obsolete once installed
+      listener_pending_output =
+          CaptureListenerPendingOutput(**pending_output_elem);
       status = import_job.Run();
 
       // Install job edit [Mutex will be unlocked here]
@@ -9093,9 +9362,19 @@ Status DBImpl::CreateColumnFamilyWithImport(
     sv_context.Clean();
   }
 
-  {
-    InstrumentedMutexLock l(&mutex_);
-    ReleaseFileNumberFromPendingOutputs(pending_output_elem);
+  if (status.ok()) {
+    NotifyOnColumnFamilyImported(cfd, import_job);
+  }
+  mutex_.Lock();
+  ReleaseFileNumberFromPendingOutputs(pending_output_elem);
+  if (listener_pending_output.has_value()) {
+    ReleaseListenerPendingOutput(listener_pending_output);
+    // Delete the obsolete files that the listener entry kept
+    UnlockAndPurgeObsoleteFiles(
+        /*sv_to_free=*/nullptr,
+        immutable_db_options_.avoid_unnecessary_blocking_io);
+  } else {
+    mutex_.Unlock();
   }
 
   import_job.Cleanup(status);
@@ -9396,11 +9675,46 @@ Status DBImpl::VerifyFullFileChecksum(const std::string& file_checksum_expected,
   return s;
 }
 
+void DBImpl::NotifyOnColumnFamilyImported(ColumnFamilyData* cfd,
+                                          ImportColumnFamilyJob& import_job) {
+  if (immutable_db_options_.listeners.empty()) {
+    return;
+  }
+  UnorderedMap<uint64_t, IngestedFileInfo*> imported_files;
+  for (std::vector<IngestedFileInfo>& files : import_job.files_to_import()) {
+    for (IngestedFileInfo& f : files) {
+      imported_files.emplace(f.fd.GetNumber(), &f);
+    }
+  }
+  ColumnFamilyImportInfo info;
+  info.cf_name = cfd->GetName();
+  info.cf_id = cfd->GetID();
+  for (const auto& [level, meta] : import_job.edit()->GetNewFiles()) {
+    ImportedTableFileInfo& file = info.files.emplace_back();
+    file.file_number = meta.fd.GetNumber();
+    file.level = level;
+    file.file_size = meta.fd.GetFileSize();
+    file.temperature = meta.temperature;
+    const UnorderedMap<uint64_t, IngestedFileInfo*>::iterator it =
+        imported_files.find(file.file_number);
+    assert(it != imported_files.end());
+    if (it != imported_files.end()) {
+      file.file_path = it->second->internal_file_path;
+      // Nothing reads the job's copy after Run()
+      file.table_properties = std::move(it->second->table_properties);
+    }
+  }
+  for (const auto& listener : immutable_db_options_.listeners) {
+    listener->OnColumnFamilyImported(this, info);
+  }
+}
+
 void DBImpl::NotifyOnExternalFileIngested(
     ColumnFamilyData* cfd, const ExternalSstFileIngestionJob& ingestion_job) {
   if (immutable_db_options_.listeners.empty()) {
     return;
   }
+  TEST_SYNC_POINT("DBImpl::NotifyOnExternalFileIngested");
 
   for (const IngestedFileInfo& f : ingestion_job.files_to_ingest()) {
     ExternalFileIngestionInfo info;
@@ -9409,6 +9723,9 @@ void DBImpl::NotifyOnExternalFileIngested(
     info.internal_file_path = f.internal_file_path;
     info.global_seqno = f.assigned_seqno;
     info.table_properties = f.table_properties;
+    info.file_size = f.fd.GetFileSize();
+    info.level = f.picked_level;
+    info.temperature = f.file_temperature;
     for (const auto& listener : immutable_db_options_.listeners) {
       listener->OnExternalFileIngested(this, info);
     }

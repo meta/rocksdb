@@ -6,8 +6,13 @@
 
 #include "util/udt_util.h"
 
+#include <optional>
+
 #include "db/dbformat.h"
+#include "db/wide/wide_column_serialization.h"
+#include "db/write_batch_internal.h"
 #include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
 #include "util/coding.h"
 #include "util/write_batch_util.h"
 

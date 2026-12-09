@@ -9,27 +9,31 @@
 
 #include "rocksdb/env.h"
 
+#include <array>
+#include <chrono>
+#include <cstdio>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #include "env/composite_env_wrapper.h"
 #include "env/emulated_clock.h"
 #include "env/mock_env.h"
 #include "env/unique_id_gen.h"
 #include "logging/env_logger.h"
-#include "memory/arena.h"
 #include "options/db_options.h"
 #include "port/port.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "test_util/sync_point.h"
-#include "util/autovector.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {

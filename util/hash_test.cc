@@ -9,12 +9,15 @@
 
 #include "util/hash.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 #include "test_util/testharness.h"
-#include "util/coding.h"
 #include "util/coding_lean.h"
 #include "util/hash128.h"
 #include "util/math.h"

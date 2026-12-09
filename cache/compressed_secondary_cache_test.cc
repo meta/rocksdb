@@ -6,18 +6,25 @@
 #include "cache/compressed_secondary_cache.h"
 
 #include <array>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <tuple>
 
+#include "cache/cache_key.h"
 #include "cache/secondary_cache_adapter.h"
 #include "memory/jemalloc_nodump_allocator.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/statistics.h"
 #include "test_util/secondary_cache_test_util.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/cast_util.h"
+#include "util/compression.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 

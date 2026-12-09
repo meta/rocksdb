@@ -10,7 +10,10 @@
 
 #include "db/compaction/subcompaction_state.h"
 
-#include "rocksdb/sst_partitioner.h"
+#include <unordered_map>
+
+#include "db/table_cache.h"
+#include "rocksdb/comparator.h"
 
 namespace ROCKSDB_NAMESPACE {
 void SubcompactionState::AggregateCompactionOutputStats(

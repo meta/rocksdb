@@ -439,6 +439,13 @@ architectures.
     happens, so only a regression waits out the timeout. It is much better to
     penalize a regressor with a slow result than to disrupt the workflow of the
     innocent.
+* The gtest unit-test targets, such as `db_flush_test`, are only supported
+    in debug builds, so do not add redundant `#ifndef NDEBUG` guards around
+    sync points or other debug-only hooks in them. Keep guards that
+    deliberately test behavior that differs by build mode. Code that is also
+    built with `NDEBUG`, such as `test_util/`, `db_stress_tool/` and
+    `tools/db_sanity_test.cc` (a tool that `make release` builds despite its
+    name), still needs to guard its debug-only references.
 * Cap unit test execution with 60 seconds timeout.
 * To build and run unit tests locally, prefer these helper scripts:
     * `build_tools/rocksptest.sh <test_binary> [more_binaries...] [args...]`
@@ -530,6 +537,8 @@ architectures.
     tried to build elaborate release notes with implementation details and
     elsewhere-documented nuance. That wastes time. Fight the bias that
     "my change" is important so must be worthy of release note mention.
+* Avoid past participle for actual past behaviors: "Version X could lose data"
+    is better than "Version X could have lost data"
 * If more than single markdown line, consider how their formatting will be
     integrated into HISTORY.md.
 

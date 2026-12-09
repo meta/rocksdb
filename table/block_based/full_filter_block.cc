@@ -6,14 +6,17 @@
 #include "table/block_based/full_filter_block.h"
 
 #include <array>
+#include <cassert>
+#include <utility>
 
-#include "block_type.h"
 #include "monitoring/perf_context_imp.h"
-#include "port/malloc.h"
-#include "port/port.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/perf_context.h"
 #include "table/block_based/block_based_table_reader.h"
-#include "util/coding.h"
+#include "table/get_context.h"
+#include "table/multiget_context.h"
+#include "test_util/sync_point.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -136,6 +139,20 @@ bool FullFilterBlockReader::PrefixMayMatch(
   return MayMatch(prefix, get_context, lookup_context, read_options);
 }
 
+bool FullFilterBlockReader::MayMatch(FilterBitsReader* filter_bits_reader,
+                                     const Slice& entry) {
+  if (filter_bits_reader) {
+    if (filter_bits_reader->MayMatch(entry)) {
+      PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
+      return true;
+    } else {
+      PERF_COUNTER_ADD(bloom_sst_miss_count, 1);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool FullFilterBlockReader::MayMatch(const Slice& entry,
                                      GetContext* get_context,
                                      BlockCacheLookupContext* lookup_context,
@@ -151,19 +168,7 @@ bool FullFilterBlockReader::MayMatch(const Slice& entry,
 
   assert(filter_block.GetValue());
 
-  FilterBitsReader* const filter_bits_reader =
-      filter_block.GetValue()->filter_bits_reader();
-
-  if (filter_bits_reader) {
-    if (filter_bits_reader->MayMatch(entry)) {
-      PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
-      return true;
-    } else {
-      PERF_COUNTER_ADD(bloom_sst_miss_count, 1);
-      return false;
-    }
-  }
-  return true;
+  return MayMatch(filter_block.GetValue()->filter_bits_reader(), entry);
 }
 
 void FullFilterBlockReader::KeysMayMatch(

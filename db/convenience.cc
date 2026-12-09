@@ -6,8 +6,20 @@
 
 #include "rocksdb/convenience.h"
 
+#include <cstdint>
+#include <utility>
+
 #include "db/convenience_impl.h"
 #include "db/db_impl/db_impl.h"
+#include "db/dbformat.h"
+#include "file/random_access_file_reader.h"
+#include "options/cf_options.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/table_reader_caller.h"
+#include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {

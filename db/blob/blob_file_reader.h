@@ -6,18 +6,23 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
 #include <memory>
 
 #include "db/blob/blob_read_request.h"
 #include "file/random_access_file_reader.h"
 #include "rocksdb/advanced_compression.h"
 #include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "trace_replay/io_tracer.h"
+#include "util/aligned_buffer.h"
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class Status;
 struct ImmutableOptions;
 struct FileOptions;
 class HistogramImpl;

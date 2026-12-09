@@ -215,6 +215,45 @@ bool DBImpl::IsFileDeletionsEnabled() const {
   return 0 == disable_delete_obsolete_files_;
 }
 
+void DBImpl::DeleteOrKeepUnstartedWAL(uint64_t wal_number) {
+  {
+    InstrumentedMutexLock l(&mutex_);
+    // With track_and_verify_wals, the file is never kept. After a crash, the
+    // open would replay a file that stayed between two published WALs, and the
+    // next WAL names the earlier one as its predecessor, so the predecessor
+    // check would fail or drop later writes.
+    if (!IsFileDeletionsEnabled() &&
+        !immutable_db_options_.track_and_verify_wals) {
+      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                     "Keeping unstarted WAL #%" PRIu64
+                     " because file deletions are disabled",
+                     wal_number);
+      return;
+    }
+    // Count the delete as a pending purge. GetSortedWalFilesImpl() disables
+    // deletions and then waits for pending purges before it lists the WAL
+    // files, so a listing through it cannot see the file while it is being
+    // deleted.
+    ++pending_purge_obsolete_files_;
+  }
+  TEST_SYNC_POINT("DBImpl::DeleteOrKeepUnstartedWAL:BeforeDelete");
+  const std::string fname =
+      LogFileName(immutable_db_options_.GetWalDir(), wal_number);
+  Status delete_s = env_->DeleteFile(fname);
+  if (!delete_s.ok() && !delete_s.IsNotFound()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Failed to delete unstarted WAL #%" PRIu64 ": %s",
+                   wal_number, delete_s.ToString().c_str());
+  }
+  delete_s.PermitUncheckedError();
+  InstrumentedMutexLock l(&mutex_);
+  --pending_purge_obsolete_files_;
+  assert(pending_purge_obsolete_files_ >= 0);
+  if (pending_purge_obsolete_files_ == 0) {
+    bg_cv_.SignalAll();
+  }
+}
+
 // * Returns the list of live files in 'sst_live' and 'blob_live'.
 // If it's doing full scan:
 // * Returns the list of all files in the filesystem in
@@ -235,8 +274,8 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
 
   bool doing_the_full_scan = false;
 
-  // logic for figuring out if we're doing the full scan
-  if (no_full_scan) {
+  // A secondary has no files to delete in the primary's directories.
+  if (no_full_scan || !OwnTablesAndLogs()) {
     doing_the_full_scan = false;
   } else if (force ||
              mutable_db_options_.delete_obsolete_files_period_micros == 0) {
@@ -260,10 +299,7 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   job_context->min_pending_output = MinObsoleteSstNumberToKeep();
   job_context->files_to_quarantine = error_handler_.GetFilesToQuarantine();
   job_context->min_options_file_number = MinOptionsFileNumberToKeep();
-  job_context->manifest_options_file_number =
-      versions_->has_committed_options_file_number()
-          ? versions_->options_file_number()
-          : 0;
+  job_context->current_options_file_number = versions_->options_file_number();
   job_context->min_blob_file_number_to_keep =
       versions_->current_next_file_number();
   for (auto* cfd : *versions_->GetColumnFamilySet()) {
@@ -282,6 +318,7 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   const uint64_t min_listener_pending_output =
       listener_pending_outputs_.empty() ? std::numeric_limits<uint64_t>::max()
                                         : *listener_pending_outputs_.begin();
+  job_context->min_listener_pending_output = min_listener_pending_output;
   versions_->GetObsoleteFiles(
       &job_context->sst_delete_files, &job_context->blob_delete_files,
       &job_context->manifest_delete_files, job_context->min_pending_output,
@@ -714,9 +751,13 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       case kTableFile:
         // A file found only by the directory scan and numbered at or above
         // min_pending_output may be an unfinished output of a running job
-        // (see DontDeletePendingOutputs).
+        // (see DontDeletePendingOutputs). One at or above
+        // min_listener_pending_output may be reported to listeners, or held
+        // back in VersionSet for a later purge, which would delete it again
+        // (see listener_pending_outputs_).
         keep = (sst_live_set.find(number) != sst_live_set.end()) ||
-               (number >= state.min_pending_output &&
+               (number >= std::min(state.min_pending_output,
+                                   state.min_listener_pending_output) &&
                 known_obsolete_sst_set.find(number) ==
                     known_obsolete_sst_set.end());
         if (!keep) {
@@ -769,8 +810,12 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
         }
         break;
       case kOptionsFile:
+        // An OPTIONS write that fails after the rename leaves a higher-numbered
+        // OPTIONS file on disk, but the current OPTIONS file stays the older
+        // one. So the two highest numbers alone do not always include the
+        // current file.
         keep = (number >= optsfile_num2) ||
-               (number == state.manifest_options_file_number);
+               (number == state.current_options_file_number);
         break;
       case kCompactionProgressFile:
         // Keep compaction progress files - they are managed
@@ -807,18 +852,18 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       fname.append(to_delete);
     }
 
+    // A non-owner, e.g. a secondary, leaves deleting, archiving and trimming
+    // these files to their owner, e.g. the primary.
+    if (!own_files) {
+      continue;
+    }
+
     if (type == kWalFile && (immutable_db_options_.WAL_ttl_seconds > 0 ||
                              immutable_db_options_.WAL_size_limit_MB > 0)) {
       wal_manager_.ArchiveWALFile(fname, number);
       continue;
     }
 
-    // If I do not own these files, e.g. secondary instance with max_open_files
-    // = -1, then no need to delete or schedule delete these files since they
-    // will be removed by their owner, e.g. the primary instance.
-    if (!own_files) {
-      continue;
-    }
     if (schedule_only) {
       InstrumentedMutexLock guard_lock(&mutex_);
       SchedulePendingPurge(fname, dir_to_sync, type, number, state.job_id);
@@ -843,7 +888,7 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
 
   // Delete old info log files.
   size_t old_info_log_file_count = old_info_log_files.size();
-  if (old_info_log_file_count != 0 &&
+  if (own_files && old_info_log_file_count != 0 &&
       old_info_log_file_count >= immutable_db_options_.keep_log_file_num) {
     std::sort(old_info_log_files.begin(), old_info_log_files.end());
     size_t end =
@@ -875,7 +920,9 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       }
     }
   }
-  wal_manager_.PurgeObsoleteWALFiles();
+  if (own_files) {
+    wal_manager_.PurgeObsoleteWALFiles();
+  }
   LogFlush(immutable_db_options_.info_log);
   TEST_SYNC_POINT("DBImpl::PurgeObsoleteFiles:BeforePendingPurgeFinished");
   InstrumentedMutexLock l(&mutex_);

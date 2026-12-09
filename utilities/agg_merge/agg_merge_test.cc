@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "db/db_test_util.h"
+#include "rocksdb/db.h"
 #include "rocksdb/options.h"
 #include "test_util/testharness.h"
 #include "utilities/agg_merge/agg_merge_impl.h"

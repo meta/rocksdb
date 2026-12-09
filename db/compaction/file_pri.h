@@ -6,8 +6,10 @@
 
 #pragma once
 #include <algorithm>
+#include <cstdint>
 
 #include "db/version_edit.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 // We boost files that are closer to TTL limit. This boosting could be

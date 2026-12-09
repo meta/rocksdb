@@ -71,6 +71,7 @@ class IODispatcher;
 
 struct Options;
 struct DbPath;
+struct IODebugContext;
 
 using FileTypeSet = SmallEnumSet<FileType, FileType::kBlobFile>;
 using CompactionStyleSet =
@@ -2700,11 +2701,11 @@ struct ReadOptions {
   // InvalidArgument.
   bool prefix_same_as_start = false;
 
-  // Keep the blocks loaded by the iterator pinned in memory as long as the
-  // iterator is not deleted, If used when reading from tables created with
-  // BlockBasedTableOptions::use_delta_encoding = false,
-  // Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed to
-  // return 1.
+  // Keep the blocks loaded by the iterator pinned in memory until the iterator
+  // is deleted or refreshed (see Iterator::Refresh()). If used when reading
+  // from tables created with BlockBasedTableOptions::use_delta_encoding =
+  // false, Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed
+  // to return 1.
   bool pin_data = false;
 
   // For iterators, RocksDB does auto-readahead on noticing more than two
@@ -2806,6 +2807,11 @@ struct ReadOptions {
   //         information from being dropped during iteration. Auto-refresh might
   //         be disabled for this combination in the future.
   //
+  // NOTE 3: An automatic refresh, which Seek(), SeekForPrev(), Next() and
+  //         Prev() can do, releases the keys and values that the iterator
+  //         reported as pinned (see pin_data and Iterator::Refresh()). Copy
+  //         any that are needed longer.
+  //
   // Default: false
   bool auto_refresh_iterator_with_snapshot = false;
 
@@ -2896,6 +2902,14 @@ struct ReadOptions {
   // request_id may not be unique to each RocksDB api call - it could refer to
   // an application level request that results in multiple RocksDB api calls
   const std::string* request_id = nullptr;
+
+  // Optional. Collect ReadSource information for this read (see
+  // rocksdb/read_source.h). RocksDB uses only this context's read_source_state;
+  // other fields are neither read nor filled in. The caller owns the context:
+  // keep it alive and do not change read_source_state until the read call
+  // returns or the iterator is destroyed, including IO cleanup. Copying
+  // ReadOptions copies only the pointer.
+  IODebugContext* io_debug_context = nullptr;
 
   // *** END per-request settings for internal team use only ***
 
@@ -3553,6 +3567,65 @@ struct ImportColumnFamilyOptions {
 
 // Options used with DB::GetApproximateSizes()
 struct SizeApproximationOptions {
+  // Controls sub-block size estimation for small ranges in block-based SST
+  // files. By default (kNone), SST size estimation uses only index-block
+  // boundaries, so a range contained within a single data block reports 0
+  // bytes and a range straddling one data-block boundary can report a full
+  // data block. Non-block-based SST formats fall back to the kNone estimate.
+  // Range-tombstone-only SSTs (`data_size == 0`) intentionally differ from
+  // kNone: non-empty overlapping ranges return the full file size (avoiding
+  // kNone's non-monotonic half-file drop at file boundaries), and empty ranges
+  // (`start == end`) return 0.
+  //
+  // When enabled, each overlapping block-based SST file independently refines
+  // its estimate when `start` and `end` map (by index separators) to the same
+  // data block, the last data block with `end` past the file or last index key,
+  // or two adjacent data blocks (Cases 1-3 in
+  // BlockBasedTable::ApproximateSizeSubBlock()). Files where one or more full
+  // data blocks lie between the start and end blocks (or starting at or before
+  // the second-to-last block with `end` past the file) keep the index-block
+  // estimate without reading data blocks (Case 4). Because the index-block
+  // estimate omits the partial head of the end block, moving `start` earlier
+  // across the 2-to-3-block boundary within one file can decrease that file's
+  // estimate by up to one end data block (e.g. when compression makes the
+  // newly entered start block smaller on disk than the omitted head of the end
+  // block).
+  //
+  // Cost bound: each SST reads at most two boundary data blocks. Every
+  // overlapping L0 file can need this; in each non-empty lower level only the
+  // first and last overlapping files can, because intermediate files lie fully
+  // inside the range. One range therefore performs at most
+  // `2 * (overlapping L0 files + 2 * non-empty lower levels)` data-block
+  // lookups. An SST where one or more full data blocks lie between the bounds
+  // reads none.
+  //
+  // Both non-kNone modes consult the block cache (recording normal block-cache
+  // hit/miss statistics) and set `fill_cache = false` for data-block reads so
+  // estimation does not insert the data blocks it reads into the block cache
+  // (a temporary placeholder entry may still be charged while a block is
+  // inspected). A single non-cache-miss data-block read or corruption error
+  // (in either kBlockCacheOnly or kReadDataBlocks) fails the entire
+  // GetApproximateSizes() call and leaves `sizes` unspecified. If
+  // `files_size_error_margin > 0` and its shortcut condition holds, the error-
+  // margin shortcut takes precedence over `sub_block_estimation_mode`.
+  enum class SubBlockEstimationMode : uint8_t {
+    // Use index-block boundaries only (no data-block access).
+    kNone = 0,
+    // Refine eligible per-SST ranges by seeking within boundary data blocks
+    // already in the block cache. Never performs storage I/O for data blocks
+    // (index-block reads or table opens may still do I/O, as with kNone);
+    // falls back to the index-block estimate on a data-block cache miss.
+    // Non-cache-miss data-block errors (e.g. a corrupted cached block) fail
+    // the call and leave `sizes` unspecified.
+    kBlockCacheOnly = 1,
+    // Like kBlockCacheOnly, but may read and decompress boundary data blocks
+    // from storage on a block-cache miss (with fill_cache = false, so repeated
+    // calls on cold ranges re-read those blocks). A single non-OK data-block
+    // read or corruption error fails the entire GetApproximateSizes() call, and
+    // `sizes` is unspecified on error.
+    kReadDataBlocks = 2,
+  };
+
   // Defines whether the returned size should include the recently written
   // data in the memtables. If set to false, at least one of include_files or
   // include_blob_files must be true.
@@ -3596,6 +3669,9 @@ struct SizeApproximationOptions {
   // key versions can be counted more than once. Blob references still in
   // memtables and blobs embedded in SSTs are excluded. Default: false.
   bool allow_expensive_query = false;
+  // Sub-block size estimation mode for small SST ranges.
+  SubBlockEstimationMode sub_block_estimation_mode =
+      SubBlockEstimationMode::kNone;
 };
 
 struct CompactionServiceOptionsOverride {

@@ -263,6 +263,11 @@ _INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 
 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
+    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
+    # Runs with disable_wal=1 get atomic flush from finalize_and_sanitize(),
+    # except some best-efforts recovery runs; this draw adds it to runs with
+    # the WAL enabled.
+    "atomic_flush": lambda: random.choice([0, 0, 0, 1]),
     "backup_max_size": 100 * 1024 * 1024,
     # Consider larger number when backups considered more stable
     "backup_one_in": lambda: random.choice([1000, 100000]),
@@ -329,12 +334,10 @@ default_params = {
     "merge_before_filter_change_one_in": lambda: random.choice([0, 1, 10, 100]),
     "merge_before_filter_remove_deleted": lambda: random.randint(0, 1),
     "enable_compaction_on_deletion_trigger": lambda: random.choice([0, 0, 0, 1]),
-    # inplace_update_support has to be the same across invocations, hence no
-    # lambda: a run without it can leave state in the DB, such as range
-    # tombstones in a WAL that a later run recovers into its memtable, that
-    # in-place updates of a later run would read incorrectly. See
-    # resolve_inplace_update_support() and finalize_and_sanitize() for how
-    # incompatible features are kept off for the whole series.
+    # inplace_update_support is chosen once per crash test series, hence no
+    # lambda; resolve_inplace_update_support() and finalize_and_sanitize() keep
+    # the features incompatible with it off for the whole series. Switching it
+    # between runs of a series has not been tested.
     "inplace_update_support": random.choice([0] * 9 + [1]),
     "flush_one_in": lambda: random.choice([1000, 1000000]),
     "manual_wal_flush_one_in": lambda: random.choice([0, 1000]),
@@ -372,6 +375,7 @@ default_params = {
     "max_key": random.choice([100000, 25000000]),
     "max_sequential_skip_in_iterations": lambda: random.choice([1, 2, 8, 16]),
     "max_write_buffer_number": 3,
+    "metadata_block_size": lambda: random.choice([128, 512, 4096]),
     "mmap_read": lambda: random.choice([0, 0, 1]),
     # Setting `nooverwritepercent > 0` is only possible because we do not vary
     # the random seed, so the same keys are chosen by every run for disallowing
@@ -666,6 +670,9 @@ default_params = {
     "memtable_op_scan_flush_trigger": lambda: random.choice([0, 10, 100, 1000]),
     "memtable_avg_op_scan_flush_trigger": lambda: random.choice([0, 2, 20, 200]),
     "min_tombstones_for_range_conversion": lambda: random.choice([0, 2, 2, 4, 16]),
+    "range_tombstone_conversion_cache_invalidation_threshold": lambda: random.choice(
+        [0, 1, 16, 100, 1024]
+    ),
     "ingest_wbwi_one_in": lambda: random.choice([0, 0, 100, 500]),
     "universal_reduce_file_locking": lambda: random.randint(0, 1),
     "compression_manager": lambda: random.choice(
@@ -1016,10 +1023,32 @@ def apply_liveness_remote_defaults(params, args):
         params["periodic_compaction_seconds"] = lambda: random.choice([0, 1800])
     if getattr(args, "daily_offpeak_time_utc", None) is None:
         params["daily_offpeak_time_utc"] = ""
+    # Run one DB, so that its flushes never wait behind another DB's.
+    #
+    # Background: wbm_flush_policy=2 (kFlushLargestAcrossDBs) makes db_stress
+    # run two DBs on one Env. DB::Open() sizes the Env's flush thread pool to
+    # the largest per-DB flush limit, not the sum, so with one flush slot per
+    # DB the two DBs share one flush thread and their flush jobs take turns.
+    # db_stress operations that flush and wait, such as get_live_files, wait
+    # for their own DB's flush. They also wait to switch memtables while one
+    # more immutable memtable or L0 file would slow down or stop writes, so
+    # they can first wait for earlier flushes and compactions. On a remote DB,
+    # flushes are slow, and memtables keep growing while their flush waits for
+    # the other DB's. In one observed run, one DB's 10-column-family flush took
+    # about 500 seconds, the other DB's next flush waited behind it for more
+    # than 7 minutes, and all of that other DB's threads waited in
+    # get_live_files until the liveness watchdog aborted the test.
+    if getattr(args, "wbm_flush_policy", None) is None:
+        params["wbm_flush_policy"] = lambda: random.choice(
+            [
+                policy
+                for policy in _WBM_FLUSH_POLICIES
+                if policy != _WBM_FLUSH_LARGEST_ACROSS_DBS
+            ]
+        )
 
 
 simple_default_params = {
-    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     "column_families": 1,
     # TODO: re-enable once internal task T124324915 is fixed.
     # "experimental_mempurge_threshold": lambda: 10.0*random.random(),
@@ -1055,8 +1084,6 @@ full_external_table_params = {
     "target_file_size_base": 1024 * 1024,
     "target_file_size_multiplier": 1,
     "write_buffer_size": 1024 * 1024,
-    # RocksDB permits TTL only for factories identifying as block-based.
-    "compaction_ttl": 0,
     # Exercise range deletions while keeping the workload at 100%.
     "delpercent": 4,
     "delrangepercent": 1,
@@ -1069,8 +1096,6 @@ full_external_table_params = {
     # WAL-disabled WBWI state can be lost on a crash before the ingested
     # memtable is flushed, which the expected-state recovery cannot reconstruct.
     "ingest_wbwi_one_in": 0,
-    # RocksDB permits periodic compaction only for block-based factories.
-    "periodic_compaction_seconds": 0,
     # Full external tables do not persist sequence-number-to-time mappings.
     "preclude_last_level_data_seconds": 0,
     "preserve_internal_time_seconds": 0,
@@ -1092,6 +1117,9 @@ full_external_table_params = {
 }
 
 cf_consistency_params = {
+    # With the WAL enabled, cover both cross-CF consistency from WAL replay
+    # alone and from atomic flush on top of the WAL.
+    "atomic_flush": lambda: random.randint(0, 1),
     "disable_wal": lambda: random.randint(0, 1),
     "reopen": 0,
     "test_cf_consistency": 1,
@@ -1356,9 +1384,6 @@ ts_params = {
     # TrieIndexFactory requires plain BytewiseComparator, but timestamps use
     # BytewiseComparator.u64ts.
     "use_trie_index": 0,
-    # when test_best_efforts_recovery == true, disable_wal becomes 0.
-    # TODO: Re-enable this once we fix WAL + Remote Compaction in Stress Test
-    "remote_compaction_worker_threads": 0,
 }
 
 tiered_params = {
@@ -1472,18 +1497,15 @@ _INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS = (
     "check_multiget_consistency",
     "check_multiget_entity_consistency",
     "compact_range_one_in",
-    "delrangepercent",
     "disable_wal",
     "iterpercent",
     "lazy_entity_read_one_in",
     "manual_wal_flush_one_in",
     "memtable_verify_per_key_checksum_on_seek",
-    "min_tombstones_for_range_conversion",
     "prefixpercent",
     "remote_compaction_worker_threads",
     "sync_fault_injection",
     "test_batches_snapshots",
-    "test_ingest_standalone_range_deletion_one_in",
     "unordered_write",
 )
 
@@ -1538,12 +1560,6 @@ def finalize_and_sanitize(src_params):
                 "inplace_update_support=1 is incompatible with "
                 + ", ".join(profile_conflicts)
             )
-        # A range tombstone in the memtable hides a value later updated in
-        # place under an older sequence number. Besides DeleteRange,
-        # iterators insert such tombstones when converting point tombstones.
-        dest_params["delpercent"] += dest_params["delrangepercent"]
-        dest_params["delrangepercent"] = 0
-        dest_params["min_tombstones_for_range_conversion"] = 0
         # Iterators and seek-time key checksum verification can see an entry
         # while it is being updated in place.
         dest_params["readpercent"] += dest_params["prefixpercent"]
@@ -1636,7 +1652,7 @@ def finalize_and_sanitize(src_params):
         # Unsupported here:
         #   * WAL replay / best-efforts recovery
         #   * broad dynamic blob option changes and blob GC
-        #   * merge / transaction variants and parallel write queue modes
+        #   * transaction variants and parallel write queue modes
         #   * secondary / backup / checkpoint / ingest style APIs that reason
         #     about active files directly
         dest_params["enable_blob_files"] = 1
@@ -1660,8 +1676,6 @@ def finalize_and_sanitize(src_params):
         dest_params["blob_garbage_collection_force_threshold"] = 1.0
         dest_params["blob_compaction_readahead_size"] = 0
         dest_params["blob_file_starting_level"] = 0
-        dest_params["use_merge"] = 0
-        dest_params["use_full_merge_v1"] = 0
         dest_params["use_timed_put_one_in"] = 0
         # Wide-column PutEntity/GetEntity/MultiGetEntity are now compatible
         # with this profile. AttributeGroup exercises a different path that
@@ -1718,6 +1732,10 @@ def finalize_and_sanitize(src_params):
 
     if dest_params.get("memtablerep") == "sorted_hash":
         dest_params["user_timestamp_size"] = 0
+    # The hash skip list memtable does not support concurrent inserts. The
+    # skip list, vector and sorted hash memtables do.
+    if dest_params.get("memtablerep") == "prefix_hash":
+        dest_params["allow_concurrent_memtable_write"] = 0
 
     # only skip list memtable representation supports paranoid memory checks
     if dest_params.get("memtablerep") != "skip_list":
@@ -1850,10 +1868,12 @@ def finalize_and_sanitize(src_params):
         else:
             dest_params["unordered_write"] = 0
     if dest_params.get("disable_wal", 0) == 1:
+        # Without the WAL, RocksDB guarantees that a crash recovers a prefix of
+        # the writes across column families only with atomic flush.
+        dest_params["atomic_flush"] = 1
         # WAL-disabled stress runs do not support in-process reopen. Blob
         # direct write v1 relies on this path so crash testing stays within its
         # SST/blob-manifest recovery envelope rather than WAL replay.
-        dest_params["atomic_flush"] = 1
         dest_params["sync"] = 0
         dest_params["write_fault_one_in"] = 0
         dest_params["reopen"] = 0
@@ -1865,7 +1885,8 @@ def finalize_and_sanitize(src_params):
         dest_params["periodic_compaction_seconds"] = 0
     if dest_params.get("compaction_style", 0) == 2:
         # Disable compaction TTL in FIFO compaction, because right
-        # now assertion failures are triggered.
+        # now assertion failures are triggered. FIFO would also delete files
+        # older than the TTL, which the expected state cannot track.
         dest_params["compaction_ttl"] = 0
         dest_params["periodic_compaction_seconds"] = 0
         # FIFO compaction is not supported with open_files_async
@@ -2409,15 +2430,37 @@ def gen_cmd_params(args, unknown_params=None):
         params.update(random.choice(blob_profiles))
 
     if "compaction_style" not in params:
-        # Default to leveled compaction. Tiered storage picks leveled or
-        # universal at random, fixed for all runs of the series.
-        params["compaction_style"] = (
-            0 if not args.test_tiered_storage else random.choice([0, 1])
-        )
+        # Fixed for the series, so that each run reopens the DB with the
+        # compaction style that wrote it. (Whitebox check modes 1 and 2 switch
+        # to universal and FIFO on a fresh DB.)
+        if args.test_tiered_storage:
+            params["compaction_style"] = random.choice([0, 1])
+        elif (
+            args.test_type == "liveness"
+            or args.cf_lifecycle
+            or args.test_full_external_table
+        ):
+            # These profiles do not kill and verify (liveness), do not verify
+            # data (CF lifecycle), or fix their own table setup.
+            params["compaction_style"] = 0
+        else:
+            # 70% leveled, 25% universal, 5% FIFO. finalize_and_sanitize()
+            # keeps FIFO from dropping files, which the expected state cannot
+            # track.
+            params["compaction_style"] = random.choice([0] * 14 + [1] * 5 + [2])
 
     for k, v in vars(args).items():
         if v is not None:
             params[k] = v
+
+    if (
+        params["compaction_style"] == 1
+        and not args.test_tiered_storage
+        and random.randint(0, 1) == 1
+    ):
+        # Single-level universal has a lot of special logic. num_levels must
+        # not shrink between runs of a series.
+        params["num_levels"] = 1
 
     # Reserve a small fraction of ordinary crash-test invocations for the
     # file-scoped WAL recovery state machine. Do this after merging command
@@ -3474,6 +3517,8 @@ def main():
 
     for k, v in all_params.items():
         parser.add_argument("--" + k, type=type(v() if callable(v) else v))
+    # Parsed so that sanitization sees an explicit compaction style.
+    parser.add_argument("--compaction_style", type=int, choices=[0, 1, 2])
     # unknown_args are passed directly to db_stress
 
     args, unknown_args = parser.parse_known_args(remain_args)

@@ -9,41 +9,106 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <functional>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include "compaction/compaction_picker_universal.h"
+#include "db/blob/blob_file_meta.h"
 #include "db/blob/blob_index.h"
+#include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/compaction/compaction_picker.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
+#include "db/error_handler.h"
+#include "db/internal_stats.h"
 #include "db/periodic_compaction_phaser.h"
+#include "db/periodic_task_scheduler.h"
 #include "db/table_cache.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
+#include "db/write_batch_internal.h"
+#include "db/write_controller.h"
+#include "env/composite_env_wrapper.h"
 #include "env/mock_env.h"
+#include "file/file_util.h"
 #include "file/filename.h"
+#include "gtest/gtest.h"
+#include "monitoring/instrumented_mutex.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/concurrent_task_limiter.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/data_structure.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/experimental.h"
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/iostats_context.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/memtablerep.h"
+#include "rocksdb/merge_operator.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/snapshot.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
+#include "rocksdb/universal_compaction.h"
+#include "rocksdb/utilities/table_properties_collectors.h"
+#include "rocksdb/write_batch.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/sync_point.h"
+#include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/concurrent_task_limiter_impl.h"
+#include "util/cast_util.h"
+#include "util/coding.h"
+#include "util/compression.h"
 #include "util/fastrange.h"
-#include "util/hash.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
 #include "utilities/fault_injection_env.h"
@@ -5887,6 +5952,46 @@ TEST_F(DBCompactionTest, LevelTtlCompactionOutputCuttingIteractingWithOther) {
   // for Key(2).
   // file 3: Key(3)
   ASSERT_EQ("0,0,2,0,0,0,1", FilesPerLevel());
+}
+
+TEST_F(DBCompactionTest, LevelTtlCompactionNonBlockBasedTable) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.table_factory.reset(NewPlainTableFactory());
+  options.prefix_extractor.reset(NewNoopTransform());
+  options.allow_mmap_reads = IsMemoryMappedAccessSupported();
+  // So that only TTL picks a file below.
+  options.level_compaction_dynamic_level_bytes = false;
+  options.num_levels = 3;
+  options.ttl = 24 * 60 * 60;  // 1 day
+  env_->SetMockSleep();
+  DestroyAndReopen(options);
+
+  int ttl_compactions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr && c->compaction_reason() == CompactionReason::kTtl) {
+          ttl_compactions++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Leveled TTL doesn't pick files in the last non-empty level, so put one
+  // file in L2 and one in L1.
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  ASSERT_OK(Put("foo", "bar"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  ASSERT_EQ("0,1,1", FilesPerLevel());
+  env_->MockSleepForSeconds(options.ttl + 100);
+  ASSERT_OK(Put("foo", "bar2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_GE(ttl_compactions, 1);
+  ASSERT_EQ("bar2", Get("foo"));
 }
 
 TEST_F(DBCompactionTest, LevelTtlCascadingCompactions) {
@@ -13964,6 +14069,29 @@ TEST_F(DBCompactionTest, ReadTriggeredCompaction) {
   }
 }
 
+namespace {
+// Runs a manual L0->L1 compaction for the round-robin tests below and starts a
+// new output file before entry `n` when `cut_before(n)` returns true. Entries
+// count from 0, in the order that the compaction writes them. With the right
+// data, the cuts make adjacent L1 files share boundary user keys.
+void CompactL0WithOutputCuts(DBImpl* db,
+                             const std::function<bool(int)>& cut_before) {
+  std::atomic<int> entry_count{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
+        auto* p = static_cast<std::pair<bool*, const Slice>*>(arg);
+        if (cut_before(entry_count.fetch_add(1))) {
+          *(p->first) = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = db->TEST_CompactRange(0, nullptr, nullptr);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+}
+}  // namespace
+
 // Regression test for a bug in SetupOtherFilesWithRoundRobinExpansion where
 // duplicate files are added to the compaction input, corrupting
 // ExpandInputsToCleanCut and violating the clean-cut invariant. The bug
@@ -13998,19 +14126,7 @@ TEST_F(DBCompactionTest, RoundRobinCleanCutWithSharedBoundary) {
   // user keys is needed so that ExpandInputsToCleanCut expands the picked
   // file to multiple files, and the duplicate in the round-robin loop causes
   // GetRange to return a truncated range that drops files from the set.
-  std::atomic<int> key_count{0};
-  SyncPoint::GetInstance()->SetCallBack(
-      "CompactionOutputs::ShouldStopBefore::manual_decision", [&](void* arg) {
-        auto* p = static_cast<std::pair<bool*, const Slice>*>(arg);
-        int n = key_count.fetch_add(1);
-        if (n > 0 && n % 3 == 0) {
-          *(p->first) = true;
-        }
-      });
-  SyncPoint::GetInstance()->EnableProcessing();
-  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
+  CompactL0WithOutputCuts(dbfull(), [](int n) { return n > 0 && n % 3 == 0; });
 
   ColumnFamilyMetaData cf_meta;
   db_->GetColumnFamilyMetaData(&cf_meta);
@@ -14026,6 +14142,89 @@ TEST_F(DBCompactionTest, RoundRobinCleanCutWithSharedBoundary) {
   for (int k = 0; k < 3; k++) {
     ASSERT_EQ(Get("key" + std::to_string(k)), "v4");
   }
+}
+
+// Same invariant as RoundRobinCleanCutWithSharedBoundary, but the shared
+// boundary chain starts at the first file that the round-robin loop adds. The
+// first file of the pick, [a], comes from PickFileToCompact(). So it is
+// ExpandInputsToCleanCut() inside the loop that pulls in the rest of the chain,
+// and the loop must not then add those files again.
+TEST_F(DBCompactionTest, RoundRobinCleanCutWhenLoopExpandsChain) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.compaction_pri = kRoundRobin;
+  options.level_compaction_dynamic_level_bytes = false;
+  options.max_bytes_for_level_base = 100;
+  options.disable_auto_compactions = true;
+  // A non-empty compression_per_level keeps the round-robin pick from being
+  // extended as a trivial move, so it goes through the expansion loop.
+  options.compression_per_level.assign(options.num_levels, kNoCompression);
+  DestroyAndReopen(options);
+
+  const std::vector<std::string> chain_keys = {"c", "d", "e", "f"};
+  for (const auto& k : chain_keys) {
+    ASSERT_OK(Put(k, "v1"));
+  }
+  // Two overlapping L0 files, so L0->L1 is a real compaction, not a move.
+  ASSERT_OK(Flush());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put("a", "new"));
+  ASSERT_OK(Put("b", "v"));
+  for (const auto& k : chain_keys) {
+    ASSERT_OK(Put(k, "v2"));
+  }
+  ASSERT_OK(Put("g", "v"));
+  // The loop must go on after the chain is pulled in, so a file must follow
+  // the chain. Any file of at least max_bytes_for_level_base (100 bytes) keeps
+  // the size limit from stopping the loop at the chain.
+  ASSERT_OK(Put("z", std::string(10000, 'z')));
+  ASSERT_OK(Flush());
+
+  // Compaction input order is a, b, c@v2, c@v1, d@v2, d@v1, e@v2, e@v1, f@v2,
+  // f@v1, g, z. Cutting before entries 1, 3, 5, 7, 9 and 11 gives the L1 files
+  // [a] [b c] [c d] [d e] [e f] [f g] [z]: the first file stands alone and the
+  // next five are chained by shared user keys.
+  const std::set<int> cut_before = {1, 3, 5, 7, 9, 11};
+  CompactL0WithOutputCuts(dbfull(),
+                          [&](int n) { return cut_before.count(n) > 0; });
+  db_->ReleaseSnapshot(snapshot);
+
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  std::vector<std::pair<std::string, std::string>> l1_ranges;
+  for (const auto& file : cf_meta.levels[1].files) {
+    l1_ranges.emplace_back(file.smallestkey, file.largestkey);
+  }
+  const std::vector<std::pair<std::string, std::string>> expected_l1_ranges = {
+      {"a", "a"}, {"b", "c"}, {"c", "d"}, {"d", "e"},
+      {"e", "f"}, {"f", "g"}, {"z", "z"}};
+  ASSERT_EQ(l1_ranges, expected_l1_ranges);
+
+  // Records the number of L1 input files of the first size-triggered pick from
+  // L1. That pick must hold [a], the five chain files and [z], which shows that
+  // the loop ran past the chain.
+  size_t first_l1_pick_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr && first_l1_pick_files == 0 && c->start_level() == 1 &&
+            c->compaction_reason() == CompactionReason::kLevelMaxLevelSize) {
+          first_l1_pick_files = c->num_input_files(0);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(dbfull()->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(first_l1_pick_files, 7U);
+
+  ASSERT_EQ(Get("a"), "new");
+  ASSERT_EQ(Get("b"), "v");
+  for (const auto& k : chain_keys) {
+    ASSERT_EQ(Get(k), "v2");
+  }
+  ASSERT_EQ(Get("g"), "v");
 }
 
 // Regression test:

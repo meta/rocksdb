@@ -7,11 +7,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
+#include <string>
+
 #include "db/dbformat.h"
 #include "db_stress_tool/db_stress_listener.h"
 #include "db_stress_tool/db_stress_shared_state.h"
-#include "db_stress_tool/expected_state.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 #ifdef GFLAGS
 #include <algorithm>
 #include <cinttypes>
@@ -25,6 +28,7 @@
 
 #include "db/wide/wide_columns_helper.h"
 #include "db_stress_tool/db_stress_common.h"
+#include "db_stress_tool/db_stress_stat.h"
 #include "monitoring/thread_status_util.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "utilities/fault_injection_fs.h"
@@ -276,10 +280,12 @@ class NonBatchedOpsStressTest : public StressTest {
         method = VerificationMethod::kGet;
       }
       if (method == VerificationMethod::kGetMergeOperands &&
-          (!FLAGS_use_merge || FLAGS_enable_blob_files)) {
+          (!FLAGS_use_merge ||
+           (FLAGS_enable_blob_files && !FLAGS_enable_blob_direct_write))) {
         // GetMergeOperands only makes sense when merge operands are being
-        // generated, and stacked BlobDB does not support exposing raw merge
-        // operands for blob-indexed values.
+        // generated. Blob direct write runs use it to check the raw operands
+        // of blob base values. Other blob runs keep their earlier exclusion,
+        // which this test does not revisit.
         method = VerificationMethod::kGet;
       }
 
@@ -785,6 +791,25 @@ class NonBatchedOpsStressTest : public StressTest {
               cf, new_name.c_str());
         }
         thread->shared->LockColumnFamily(cf);
+        // Sometimes keep an iterator across the drop and the destruction of
+        // the column family's handle, then seek, refresh and destroy it.
+        // Iterators must keep working after both.
+        std::string read_ts_str;
+        Slice read_ts;
+        ReadOptions dropped_cf_read_opts;
+        std::unique_ptr<Iterator> dropped_cf_iter;
+        if (thread->rand.OneIn(2)) {
+          if (FLAGS_user_timestamp_size > 0) {
+            read_ts_str = GetReadTimestamp();
+            read_ts = read_ts_str;
+            dropped_cf_read_opts.timestamp = &read_ts;
+          }
+          dropped_cf_iter.reset(
+              db_->NewIterator(dropped_cf_read_opts, column_families_[cf]));
+          if (thread->rand.OneIn(2)) {
+            dropped_cf_iter->SeekToFirst();
+          }
+        }
         Status s = db_->DropColumnFamily(column_families_[cf]);
         if (!s.ok()) {
           fprintf(stderr, "dropping column family error: %s\n",
@@ -792,6 +817,21 @@ class NonBatchedOpsStressTest : public StressTest {
           thread->shared->SafeTerminate();
         }
         delete column_families_[cf];
+        if (dropped_cf_iter != nullptr) {
+          // Only memory safety is checked here. The status can be an injected
+          // error, or NotSupported where the iterator cannot refresh.
+          dropped_cf_iter->SeekToFirst();
+          Status iter_s = dropped_cf_iter->Refresh();
+          if (iter_s.ok()) {
+            dropped_cf_iter->SeekToFirst();
+            iter_s = dropped_cf_iter->status();
+          }
+          if (!iter_s.ok()) {
+            fprintf(stdout, "[CF %d] iterator after drop: %s\n", cf,
+                    iter_s.ToString().c_str());
+          }
+          dropped_cf_iter.reset();
+        }
         if (FLAGS_test_cf_lifecycle) {
           column_families_[cf] = nullptr;
           thread->shared->ClearColumnFamily(cf);
@@ -2257,6 +2297,14 @@ class NonBatchedOpsStressTest : public StressTest {
     const uint32_t value_base = pending_expected_value.GetFinalValueBase();
     const size_t sz = GenerateValue(value_base, value, sizeof(value));
     const Slice v(value, sz);
+    // With blob direct write, about half of the writes use Put() instead of
+    // Merge(), so merge operands also land on large values that direct write
+    // stores in blob files. The merge operator of this test keeps only the
+    // newest operand, so a Put() and a Merge() of the same value give the same
+    // result. The choice is made once, so a retried write repeats it.
+    const bool use_merge =
+        FLAGS_use_merge &&
+        !(FLAGS_enable_blob_direct_write && thread->rand.OneIn(2));
 
     uint64_t wait_for_recover_start_time = 0;
     do {
@@ -2291,7 +2339,7 @@ class NonBatchedOpsStressTest : public StressTest {
         if (s.ok()) {
           s = db_->Write(write_opts, &wb);
         }
-      } else if (FLAGS_use_merge) {
+      } else if (use_merge) {
         if (!FLAGS_use_txn) {
           if (FLAGS_user_timestamp_size == 0) {
             if (FLAGS_ingest_wbwi_one_in &&

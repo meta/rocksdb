@@ -8,7 +8,12 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/index_reader_common.h"
 
-#include "block_cache.h"
+#include <memory>
+
+#include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
+#include "rocksdb/perf_context.h"
+#include "table/block_based/block_cache.h"
 
 namespace ROCKSDB_NAMESPACE {
 Status BlockBasedTable::IndexReaderCommon::ReadIndexBlock(

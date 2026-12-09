@@ -246,14 +246,16 @@ struct JobContext {
   // Used for remote compaction. To prevent OPTIONS files from getting
   // purged by PurgeObsoleteFiles() of the primary host
   uint64_t min_options_file_number = 0;
-  // Exact OPTIONS file committed by the current MANIFEST. Unlike
-  // min_options_file_number, this protects one authoritative file even when
-  // higher-numbered uncommitted OPTIONS files exist.
-  uint64_t manifest_options_file_number = 0;
+  // The current OPTIONS file (VersionSet::options_file_number()).
+  // PurgeObsoleteFiles() always keeps it, even when higher-numbered OPTIONS
+  // files exist.
+  uint64_t current_options_file_number = 0;
   uint64_t log_number = 0;
   uint64_t prev_log_number = 0;
 
   uint64_t min_pending_output = 0;
+  // The smallest DBImpl::listener_pending_outputs_ entry
+  uint64_t min_listener_pending_output = std::numeric_limits<uint64_t>::max();
   uint64_t prev_wals_total_size = 0;
   size_t num_alive_wal_files = 0;
   uint64_t size_log_to_delete = 0;

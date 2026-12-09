@@ -8,14 +8,36 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <type_traits>
+#include <utility>
 
 #include "cache/typed_cache.h"
+#include "memory/memory_allocator_impl.h"
+#include "options/cf_options.h"
 #include "port/lang.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_type.h"
 #include "table/block_based/parsed_full_filter_block.h"
 #include "table/format.h"
+#include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
 

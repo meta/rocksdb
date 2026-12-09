@@ -9,14 +9,19 @@
 
 #include "rocksdb/options.h"
 
+#include <cassert>
 #include <cinttypes>
 #include <limits>
+#include <map>
 #include <memory>
+#include <sstream>
 
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
 #include "options/db_options.h"
 #include "options/options_helper.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/comparator.h"
@@ -24,13 +29,12 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/merge_operator.h"
-#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_file_manager.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
-#include "rocksdb/wal_filter.h"
+#include "rocksdb/universal_compaction.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "util/compression.h"
 
@@ -122,6 +126,8 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
           options.memtable_avg_op_scan_flush_trigger),
       min_tombstones_for_range_conversion(
           options.min_tombstones_for_range_conversion),
+      range_tombstone_conversion_cache_invalidation_threshold(
+          options.range_tombstone_conversion_cache_invalidation_threshold),
       memtable_batch_lookup_optimization(
           options.memtable_batch_lookup_optimization) {
   assert(memtable_factory.get() != nullptr);
@@ -307,6 +313,11 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log,
                    "     Options.min_tombstones_for_range_conversion: %" PRIu32,
                    min_tombstones_for_range_conversion);
+  ROCKS_LOG_HEADER(
+      log,
+      "      Options.range_tombstone_conversion_cache_invalidation_threshold: "
+      "%" PRIu32,
+      range_tombstone_conversion_cache_invalidation_threshold);
   ROCKS_LOG_HEADER(log,
                    "                   Options.max_compaction_bytes: %" PRIu64,
                    max_compaction_bytes);

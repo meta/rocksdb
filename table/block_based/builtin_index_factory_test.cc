@@ -6,6 +6,7 @@
 #include "table/block_based/builtin_index_factory.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,6 +19,7 @@
 #include "rocksdb/index_factory.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/types.h"
 #include "rocksdb/user_defined_index.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
@@ -26,6 +28,8 @@
 #include "table/block_based/index_builder.h"
 #include "test_util/testharness.h"
 #include "util/cast_util.h"
+#include "util/coding.h"
+#include "util/coding_lean.h"
 
 namespace ROCKSDB_NAMESPACE {
 

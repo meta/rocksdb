@@ -1442,6 +1442,19 @@ class LevelIterator final : public InternalIterator {
                *read_options_.iterate_upper_bound, /*b_has_ts=*/false) >= 0;
   }
 
+  bool KeyReachedLowerBound(const Slice& internal_key) {
+    return read_options_.iterate_lower_bound != nullptr &&
+           user_comparator_.CompareWithoutTimestamp(
+               ExtractUserKey(internal_key), /*a_has_ts=*/true,
+               *read_options_.iterate_lower_bound, /*b_has_ts=*/false) < 0;
+  }
+
+  void ResetToEmpty() {
+    SetFileIterator(nullptr);
+    ClearRangeTombstoneIter();
+    CheckMayBeOutOfLowerBound();
+  }
+
   template <bool IsSeek>
   void SampleRead() {
     bool sampled =
@@ -1728,13 +1741,15 @@ void LevelIterator::SeekForPrev(const Slice& target) {
   // Seek beyond this level's smallest key
   if (new_file_index == 0 &&
       icomparator_.Compare(target, file_smallest_key(0)) < 0) {
-    SetFileIterator(nullptr);
-    ClearRangeTombstoneIter();
-    CheckMayBeOutOfLowerBound();
+    ResetToEmpty();
     return;
   }
   if (new_file_index >= flevel_->num_files) {
     new_file_index = flevel_->num_files - 1;
+  }
+  if (KeyReachedLowerBound(file_largest_key(new_file_index))) {
+    ResetToEmpty();
+    return;
   }
 
   InitFileIterator(new_file_index, /*seek_target=*/nullptr);
@@ -1777,6 +1792,10 @@ void LevelIterator::SeekToFirst() {
 void LevelIterator::SeekToLast() {
   prefix_exhausted_ = false;
   ClearSentinel();
+  if (KeyReachedLowerBound(file_largest_key(flevel_->num_files - 1))) {
+    ResetToEmpty();
+    return;
+  }
   InitFileIterator(flevel_->num_files - 1, /*seek_target=*/nullptr);
   if (file_iter_.iter() != nullptr) {
     file_iter_.SeekToLast();
@@ -1918,9 +1937,11 @@ void LevelIterator::SkipEmptyFileBackward() {
   while (!to_return_sentinel_ &&
          (file_iter_.iter() == nullptr ||
           (!file_iter_.Valid() && file_iter_.status().ok()))) {
-    // Move to previous file
-    if (file_index_ == 0) {
-      // Already the first file
+    // Move to previous file unless already at file 0 or the previous file's
+    // largest key (which bounds both point keys and range tombstones in that
+    // file) is strictly below iterate_lower_bound.
+    if (file_index_ == 0 ||
+        KeyReachedLowerBound(file_largest_key(file_index_ - 1))) {
       SetFileIterator(nullptr);
       ClearRangeTombstoneIter();
       return;
@@ -4130,9 +4151,12 @@ void VersionStorageInfo::ComputeFilesMarkedForPeriodicCompaction(
     for (auto f : files_[level]) {
       if (!f->being_compacted) {
         // Compute a file's modification time in the following order:
-        // 1. Use file_creation_time table property if it is > 0.
-        // 2. Use oldest_ancestor_time table property if it is > 0.
-        // 3. Use file's mtime metadata if the above two table properties are 0.
+        // 1. Use file_creation_time if it is known (> 0).
+        // 2. Use oldest_ancestor_time if it is known (> 0).
+        // 3. Use file's mtime metadata if neither is known.
+        // The first two come from the MANIFEST, or else from the table
+        // properties of a pinned table reader, which only block-based tables
+        // write.
         // Don't consider the file at all if the modification time cannot be
         // correctly determined based on the above conditions.
         uint64_t file_modification_time = f->TryGetFileCreationTime();
@@ -6311,11 +6335,20 @@ Status VersionSet::ProcessManifestWrites(
         // no grouping when skipping manifest write
         break;
       }
+      if (last_writer->edit_list.front()->IsNoGroupCommit()) {
+        // An edit marked with MarkNoGroupCommit() commits alone. It is the
+        // only edit of its LogAndApply() call (LogAndApply() asserts this),
+        // so no writer of that call is left queued.
+        assert(last_writer->edit_list.size() == 1);
+        assert(last_writer->edit_list.front()->NumEntries() == 0);
+        break;
+      }
       const auto* next = (*it)->edit_list.front();
       if (next->IsColumnFamilyManipulation() ||
-          next->IsNoManifestWriteDummy()) {
+          next->IsNoManifestWriteDummy() || next->IsNoGroupCommit()) {
         // no group commits for column family add or drop
         // nor for dummy skipping manifest write
+        // nor for an edit marked with MarkNoGroupCommit()
         break;
       }
     }
@@ -6427,9 +6460,11 @@ Status VersionSet::ProcessManifestWrites(
     batch_edits.back()->SetNextFile(next_file_number_.load());
 
     // if we are writing out new snapshot make sure to persist max column
-    // family.
+    // family. Set it on the first edit that the batch writes. The first
+    // writer's edits are not written if its column family was dropped while
+    // it waited.
     if (column_family_set_->GetMaxColumnFamily() > 0) {
-      first_writer.edit_list.front()->SetMaxColumnFamily(
+      batch_edits.front()->SetMaxColumnFamily(
           column_family_set_->GetMaxColumnFamily());
     }
     for (const auto* cfd : *column_family_set_) {
@@ -6634,14 +6669,23 @@ Status VersionSet::ProcessManifestWrites(
   }
 
   if (!io_s.ok()) {
+    // The failed edits may already be in the MANIFEST that CURRENT names (a
+    // record synced before the error, or CURRENT renamed before a failed
+    // directory sync), so quarantine their files on every failure. io_status_
+    // keeps the first error.
     if (io_status_.ok()) {
       io_status_ = io_s;
-      if (error_handler_) {
-        error_handler_->AddFilesToQuarantine(
-            files_to_quarantine_if_commit_fail);
-      }
     }
-  } else if (!io_status_.ok()) {
+    if (error_handler_) {
+      error_handler_->AddFilesToQuarantine(files_to_quarantine_if_commit_fail);
+    }
+  } else if (!io_status_.ok() && s.ok() && new_descriptor_log) {
+    // A batch that skips the MANIFEST write never starts a new MANIFEST.
+    assert(!skip_manifest_write);
+    // Only a new MANIFEST that CURRENT names replaces the one that may hold
+    // failed edits. Any failure resets descriptor_log_, so the next batch that
+    // writes the MANIFEST starts a new one. An OK io_s is not enough: batches
+    // that skip the MANIFEST write or fail before it also have one.
     io_status_ = io_s;
     if (error_handler_) {
       error_handler_->ClearFilesToQuarantine();
@@ -6913,6 +6957,7 @@ Status VersionSet::LogAndApplyImpl(
       for (const auto& edit : edit_list) {
         assert(!edit->IsColumnFamilyManipulation());
         assert(!edit->IsNoManifestWriteDummy());
+        assert(!edit->IsNoGroupCommit());
       }
     }
 #endif /* ! NDEBUG */
@@ -8520,7 +8565,8 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
                                      Version* v, const Slice& start,
                                      const Slice& end, int start_level,
                                      int end_level, TableReaderCaller caller,
-                                     BlobSizeAccounting* blob_accounting) {
+                                     BlobSizeAccounting* blob_accounting,
+                                     Status* out_status) {
   const auto& icmp = v->cfd_->internal_comparator();
 
   if (blob_accounting != nullptr) {
@@ -8590,8 +8636,14 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
   // searching the intersecting files that is required only for a more precise
   // calculation of the total size.
 
-  autovector<FdWithKeyRange*, 32> first_files;
-  autovector<FdWithKeyRange*, 16> last_files;
+  struct IntersectingFile {
+    const FdWithKeyRange* file;
+    // kNone uses this to call the cheaper ApproximateOffsetOf(end) on a
+    // level's distinct last file. Sub-block mode ignores it because refinement
+    // needs both bounds.
+    bool is_last_file;
+  };
+  autovector<IntersectingFile, 48> intersecting_files;
 
   // scan all the levels
   for (int level = start_level; level < end_level; ++level) {
@@ -8603,10 +8655,12 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
 
     if (level == 0) {
       // level 0 files are not in sorted order, we need to iterate through
-      // the list to compute the total bytes that require scanning,
-      // so handle the case explicitly (similarly to first_files case)
+      // the list to compute the total bytes that require scanning, so handle
+      // the case explicitly (the same as the first intersecting file of other
+      // levels)
       for (size_t i = 0; i < files_brief.num_files; i++) {
-        first_files.push_back(&files_brief.files[i]);
+        intersecting_files.push_back(
+            {&files_brief.files[i], /*is_last_file=*/false});
       }
       continue;
     }
@@ -8645,10 +8699,12 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
 
     // save the first and the last files (which may be the same file), so we
     // can scan them later.
-    first_files.push_back(&files_brief.files[idx_start]);
+    intersecting_files.push_back(
+        {&files_brief.files[idx_start], /*is_last_file=*/false});
     if (idx_start != idx_end) {
       // we need to estimate size for both files, only if they are different
-      last_files.push_back(&files_brief.files[idx_end]);
+      intersecting_files.push_back(
+          {&files_brief.files[idx_end], /*is_last_file=*/true});
     }
   }
 
@@ -8674,11 +8730,8 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
       intersecting_unknown_sst_bytes += file_size;
     }
   };
-  for (const auto* file_ptr : first_files) {
-    account_intersecting_file(*file_ptr);
-  }
-  for (const auto* file_ptr : last_files) {
-    account_intersecting_file(*file_ptr);
+  for (const IntersectingFile& entry : intersecting_files) {
+    account_intersecting_file(*entry.file);
   }
   TEST_SYNC_POINT_CALLBACK(
       "VersionSet::ApproximateSize:IntersectingReferencedBlobBytes",
@@ -8699,24 +8752,35 @@ uint64_t VersionSet::ApproximateSize(const SizeApproximationOptions& options,
           intersecting_referenced_blob_bytes / 2;
       blob_accounting->unknown_sst_bytes += intersecting_unknown_sst_bytes / 2;
     }
-  } else {
-    // Estimate for all the first files (might also be last files), at each
-    // level
-    for (const auto file_ptr : first_files) {
+  } else if (options.sub_block_estimation_mode ==
+             SizeApproximationOptions::SubBlockEstimationMode::kNone) {
+    for (const IntersectingFile& entry : intersecting_files) {
+      // For a level's distinct last file, ApproximateOffsetOf is more
+      // efficient than ApproximateSize.
       const uint64_t file_size =
-          ApproximateSize(read_options, v, *file_ptr, start, end, caller);
+          entry.is_last_file
+              ? ApproximateOffsetOf(read_options, v, *entry.file, end, caller)
+              : ApproximateSize(read_options, v, *entry.file, start, end,
+                                caller);
       total_full_size += file_size;
-      account_file(*file_ptr, file_size);
+      account_file(*entry.file, file_size);
     }
-
-    // Estimate for all the last files, at each level
-    for (const auto file_ptr : last_files) {
-      // We could use ApproximateSize here, but calling ApproximateOffsetOf
-      // directly is just more efficient.
+  } else {
+    const bool block_cache_only =
+        options.sub_block_estimation_mode ==
+        SizeApproximationOptions::SubBlockEstimationMode::kBlockCacheOnly;
+    // Each intersecting file decides independently whether its overlap needs
+    // sub-block refinement so widening [start, end) cannot disable refinement
+    // on another file and shrink the total estimate.
+    for (const IntersectingFile& entry : intersecting_files) {
       const uint64_t file_size =
-          ApproximateOffsetOf(read_options, v, *file_ptr, end, caller);
+          ApproximateSizeSubBlock(read_options, v, *entry.file, start, end,
+                                  caller, block_cache_only, out_status);
+      if (out_status != nullptr && !out_status->ok()) {
+        return 0;
+      }
       total_full_size += file_size;
-      account_file(*file_ptr, file_size);
+      account_file(*entry.file, file_size);
     }
   }
 
@@ -8788,6 +8852,42 @@ uint64_t VersionSet::ApproximateSize(const ReadOptions& read_options,
   const MutableCFOptions& cf_opts = v->GetMutableCFOptions();
   return table_cache->ApproximateSize(read_options, start, end,
                                       *f.file_metadata, caller, icmp, cf_opts);
+}
+
+uint64_t VersionSet::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, Version* v, const FdWithKeyRange& f,
+    const Slice& start, const Slice& end, TableReaderCaller caller,
+    bool block_cache_only, Status* out_status) {
+  assert(v);
+  const InternalKeyComparator& icmp = v->cfd_->internal_comparator();
+  assert(icmp.Compare(start, end) <= 0);
+
+  if (icmp.Compare(f.largest_key, start) <= 0 ||
+      icmp.Compare(f.smallest_key, end) > 0) {
+    return 0;
+  }
+
+  if (icmp.Compare(f.smallest_key, start) >= 0 &&
+      icmp.Compare(f.largest_key, end) <= 0) {
+    return f.fd.GetFileSize();
+  }
+
+  const bool end_past_file = icmp.Compare(f.largest_key, end) < 0;
+  TableCache* table_cache = v->cfd_->table_cache();
+  if (table_cache == nullptr) {
+    return 0;
+  }
+  const MutableCFOptions& cf_opts = v->GetMutableCFOptions();
+  uint64_t result = 0;
+  if (table_cache->ApproximateSizeSubBlock(
+          read_options, start, end, *f.file_metadata, caller, icmp, cf_opts,
+          block_cache_only, end_past_file, &result, out_status)) {
+    return result;
+  }
+  // Table format does not support sub-block refinement (e.g. PlainTable,
+  // CuckooTable) or table open / index read failed; fall back to the kNone
+  // per-file estimate.
+  return ApproximateSize(read_options, v, f, start, end, caller);
 }
 
 void VersionSet::RemoveLiveFiles(

@@ -10,23 +10,29 @@
 #include "table/block_fetcher.h"
 
 #include <cassert>
-#include <cinttypes>
+#include <cstring>
+#include <functional>
 #include <string>
+#include <utility>
 
 #include "logging/logging.h"
 #include "memory/memory_allocator_impl.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
+#include "monitoring/statistics_impl.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/env.h"
-#include "table/block_based/block.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/persistent_cache.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_type.h"
 #include "table/block_based/reader_common.h"
 #include "table/format.h"
 #include "table/persistent_cache_helper.h"
 #include "util/aligned_buffer.h"
-#include "util/compression.h"
-#include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -114,7 +120,7 @@ inline bool BlockFetcher::TryGetFromPrefetchBuffer() {
     if (io_s.ok()) {
       bool read_from_prefetch_buffer = prefetch_buffer_->TryReadFromCache(
           opts, file_, handle_.offset(), block_size_with_trailer_, &slice_,
-          &io_s, for_compaction_);
+          &io_s, for_compaction_, &dbg);
       if (read_from_prefetch_buffer) {
         ProcessTrailerIfPresent();
         if (io_status_.ok()) {
@@ -332,7 +338,8 @@ IOStatus BlockFetcher::ReadAsyncBlockContents() {
         return io_s;
       }
       io_s = status_to_io_status(prefetch_buffer_->PrefetchAsync(
-          opts, file_, handle_.offset(), block_size_with_trailer_, &slice_));
+          opts, file_, handle_.offset(), block_size_with_trailer_, &slice_,
+          &dbg));
       if (io_s.IsTryAgain()) {
         return io_s;
       }

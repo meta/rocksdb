@@ -5,10 +5,16 @@
 
 #include "trace_replay/trace_record_handler.h"
 
+#include <cassert>
 #include <limits>
 #include <memory>
+#include <string>
+#include <utility>
 
+#include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/trace_record_result.h"
 #include "rocksdb/write_batch.h"
 

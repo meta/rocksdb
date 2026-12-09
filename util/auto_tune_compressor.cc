@@ -6,10 +6,13 @@
 
 #include "util/auto_tune_compressor.h"
 
+#include <algorithm>
+#include <cassert>
+
 #include "options/options_helper.h"
 #include "rocksdb/advanced_compression.h"
+#include "rocksdb/env.h"
 #include "test_util/sync_point.h"
-#include "util/random.h"
 #include "util/stop_watch.h"
 namespace ROCKSDB_NAMESPACE {
 const std::vector<std::vector<int>> CostAwareCompressor::kCompressionLevels{
