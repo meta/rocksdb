@@ -575,11 +575,34 @@ class MyTestCompactionService : public CompactionService {
 
   void OnInstallation(const std::string& /*scheduled_job_id*/,
                       CompactionServiceJobStatus status) override {
+    EXPECT_TRUE(in_on_installation_with_status_)
+        << "RocksDB must notify through OnInstallationWithStatus()";
     installation_callback_count_.fetch_add(1);
     if (status == CompactionServiceJobStatus::kUseLocal) {
       use_local_installation_callback_count_.fetch_add(1);
     }
     final_updated_status_ = status;
+  }
+
+  void OnInstallationWithStatus(const std::string& scheduled_job_id,
+                                CompactionServiceJobStatus status,
+                                const Status& install_status) override {
+    EXPECT_EQ(status == CompactionServiceJobStatus::kSuccess,
+              install_status.ok())
+        << install_status.ToString();
+    {
+      InstrumentedMutexLock l(&mutex_);
+      last_install_status_ = install_status.ToString();
+    }
+    in_on_installation_with_status_ = true;
+    CompactionService::OnInstallationWithStatus(scheduled_job_id, status,
+                                                install_status);
+    in_on_installation_with_status_ = false;
+  }
+
+  std::string GetLastInstallStatus() {
+    InstrumentedMutexLock l(&mutex_);
+    return last_install_status_;
   }
 
   int GetCompactionNum() { return compaction_num_.load(); }
@@ -727,6 +750,8 @@ class MyTestCompactionService : public CompactionService {
   std::atomic_int use_local_installation_callback_count_{0};
   std::atomic<CompactionServiceJobStatus> final_updated_status_{
       CompactionServiceJobStatus::kUseLocal};
+  std::string last_install_status_;
+  static inline thread_local bool in_on_installation_with_status_ = false;
   uint32_t max_secondary_open_retries_ =
       OpenAndCompactOptions().max_secondary_open_retries;
 
@@ -3470,6 +3495,10 @@ TEST_F(CompactionServiceTest, RemoteBlobImportSpaceLimitFallsBackLocally) {
   EXPECT_EQ(GetCompactionService()->GetFinalCompactionServiceJobStatus(),
             CompactionServiceJobStatus::kUseLocal);
   EXPECT_EQ(GetCompactionService()->GetUseLocalInstallationCount(), 1);
+  EXPECT_NE(std::string::npos,
+            GetCompactionService()->GetLastInstallStatus().find(
+                "Result incomplete: "))
+      << GetCompactionService()->GetLastInstallStatus();
   EXPECT_EQ(GetPrimaryStatistics()->getTickerCount(
                 REMOTE_COMPACT_BLOB_RESULT_DECLINED_COUNT),
             1);
@@ -5234,6 +5263,41 @@ TEST_F(CompactionServiceTest, WorkerRejectsUnknownColumnFamily) {
   ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
 }
 
+TEST_F(CompactionServiceTest, InstallFailurePassesStatusToService) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+
+  GenerateTestData();
+
+  auto my_cs = GetCompactionService();
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::ProcessKeyValueCompactionWithCompactionService:"
+      "AfterSstFileRename",
+      [&](void* arg) {
+        *static_cast<Status*>(arg) =
+            Status::IOError("injected sst rename failure");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::string start_str = Key(15);
+  std::string end_str = Key(45);
+  Slice start(start_str);
+  Slice end(end_str);
+  const Status s = db_->CompactRange(CompactRangeOptions(), &start, &end);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(Status::kIOError, s.code()) << s.ToString();
+  ASSERT_EQ(1, my_cs->GetOnInstallationCount());
+  ASSERT_EQ(CompactionServiceJobStatus::kFailure,
+            my_cs->GetFinalCompactionServiceJobStatus());
+  ASSERT_NE(std::string::npos,
+            my_cs->GetLastInstallStatus().find("injected sst rename failure"))
+      << my_cs->GetLastInstallStatus();
+}
+
 TEST_F(CompactionServiceTest, InvalidResultIsDeclinedRecoverably) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
@@ -5260,6 +5324,9 @@ TEST_F(CompactionServiceTest, InvalidResultIsDeclinedRecoverably) {
   ASSERT_EQ(CompactionServiceJobStatus::kUseLocal,
             my_cs->GetFinalCompactionServiceJobStatus());
   ASSERT_EQ(my_cs->GetUseLocalInstallationCount(), 1);
+  ASSERT_NE(std::string::npos,
+            my_cs->GetLastInstallStatus().find("Not implemented: "))
+      << my_cs->GetLastInstallStatus();
   ASSERT_OK(Put("post-fallback", "writable"));
 }
 
