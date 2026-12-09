@@ -232,6 +232,11 @@ class DBIter final : public Iterator {
       return status_;
     }
   }
+  // The status of the internal iterator only, without the errors that DBIter
+  // sets itself (for example, a seek that does not match a prepared scan).
+  Status InternalIteratorStatus() const {
+    return iter_.iter() != nullptr ? iter_.status() : Status::OK();
+  }
   Slice timestamp() const override {
     assert(valid_);
     assert(timestamp_size_ > 0);
