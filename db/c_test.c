@@ -3496,6 +3496,80 @@ int main(int argc, char** argv) {
       rocksdb_pinnable_multi_get_destroy(multi_get);
     }
 
+    {
+      // The same key has different values in the two column families.
+      rocksdb_put_cf(db, woptions, handles[0], "box", 3, "default", 7, &err);
+      CheckNoError(err);
+
+      const struct {
+        rocksdb_column_family_handle_t* cf;
+        rocksdb_slice_t key;
+        const char* value;
+        const char* error;
+      } cases[] = {
+          {handles[0], {"box", 3}, "default", NULL},
+          {handles[1], {"box", 3}, "c", NULL},
+          {handles[1], {"box", 3}, "c", NULL},
+          {handles[1], {"empty", 5}, "", NULL},
+          {handles[1], {"merge-error", 11}, NULL, "Merge operator failed"},
+          {handles[1], {"missing", 7}, NULL, NULL},
+      };
+      const size_t unsorted_order[] = {4, 1, 5, 0, 3, 2};
+      enum { num_keys = sizeof(cases) / sizeof(cases[0]) };
+      for (int sorted = 0; sorted <= 1; ++sorted) {
+        const rocksdb_column_family_handle_t* cfs[num_keys];
+        const char* key_data[num_keys];
+        size_t key_sizes[num_keys];
+        rocksdb_slice_t key_slices[num_keys];
+        rocksdb_pinnableslice_t* values[num_keys];
+        char* errors[num_keys];
+        for (size_t j = 0; j < num_keys; ++j) {
+          const size_t index = sorted ? j : unsorted_order[j];
+          cfs[j] = cases[index].cf;
+          key_slices[j] = cases[index].key;
+          key_data[j] = key_slices[j].data;
+          key_sizes[j] = key_slices[j].size;
+        }
+
+        if (sorted) {
+          rocksdb_batched_multi_get_multi_cf_slice(
+              db, roptions, cfs, num_keys, key_slices, values, errors, true);
+        } else {
+          rocksdb_batched_multi_get_multi_cf(db, roptions, cfs, num_keys,
+                                             key_data, key_sizes, values,
+                                             errors, false);
+        }
+
+        for (size_t j = 0; j < num_keys; ++j) {
+          const size_t index = sorted ? j : unsorted_order[j];
+          if (cases[index].error != NULL) {
+            CheckCondition(errors[j] != NULL);
+            CheckCondition(strstr(errors[j], cases[index].error) != NULL);
+            rocksdb_free(errors[j]);
+          } else {
+            CheckNoError(errors[j]);
+          }
+          if (cases[index].value != NULL) {
+            size_t value_size;
+            CheckCondition(values[j] != NULL);
+            const char* value =
+                rocksdb_pinnableslice_value(values[j], &value_size);
+            CheckEqual(cases[index].value, value, value_size);
+            rocksdb_pinnableslice_destroy(values[j]);
+          } else {
+            CheckCondition(values[j] == NULL);
+          }
+        }
+      }
+
+      rocksdb_batched_multi_get_multi_cf(db, roptions, NULL, 0, NULL, NULL,
+                                         NULL, NULL, false);
+      rocksdb_batched_multi_get_multi_cf_slice(db, roptions, NULL, 0, NULL,
+                                               NULL, NULL, true);
+      rocksdb_delete_cf(db, woptions, handles[0], "box", 3, &err);
+      CheckNoError(err);
+    }
+
     rocksdb_delete_cf(db, woptions, handles[1], "empty", 5, &err);
     CheckNoError(err);
     rocksdb_delete_cf(db, woptions, handles[1], "merge-error", 11, &err);

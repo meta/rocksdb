@@ -34,6 +34,7 @@ CMakeFiles/
 build/
 
 ldb
+db_split_merge
 manifest_dump
 sst_dump
 blob_dump
