@@ -2717,6 +2717,15 @@ class DBImpl : public DB
 
   // Delete any unneeded files and stale in-memory entries.
   void DeleteObsoleteFiles();
+
+  // Deletes the file of a replacement WAL that SwitchMemtableImpl() created
+  // but could not start (see UnpublishedWAL). The file holds no data. While
+  // file deletions are disabled and track_and_verify_wals is off, the file
+  // stays on disk, and a later full-scan purge deletes or archives it as an
+  // obsolete WAL. Otherwise the file is deleted at once. Requires mutex_ not
+  // held.
+  void DeleteOrKeepUnstartedWAL(uint64_t wal_number);
+
   // Delete obsolete files and log status and information of file deletion
   void DeleteObsoleteFileImpl(int job_id, const std::string& fname,
                               const std::string& path_to_sync, FileType type,
