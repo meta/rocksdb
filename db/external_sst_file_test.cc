@@ -4341,7 +4341,7 @@ TEST_P(ExternalSSTFileTest,
 //   and no snapshot exists, so both files get sequence number 0 and the latest
 //   sequence number does not move. The ingestion runs after the read has
 //   referenced and checked default, and before it references "other". Without
-//   the check of DBImpl::ingestion_install_epoch_, the read keeps the old
+//   the check of DBImpl::ingestion_state_counter_, the read keeps the old
 //   SuperVersion of default and gets the new one of "other".
 // - Mixed sequence numbers. The default file holds a new key and gets
 //   sequence number 0. The "other" file holds "a", which overlaps the SST

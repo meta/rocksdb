@@ -4473,7 +4473,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         mutex_.Lock();
         // An ingestion that is being installed may already have installed the
         // SuperVersions of some of its column families and not the others
-        // (see ingestion_install_epoch_). The DB mutex does not keep the read
+        // (see ingestion_state_counter_). The DB mutex does not keep the read
         // from seeing such a mix, so the read waits until the ingestion has
         // installed them all.
         //
@@ -4488,23 +4488,23 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         // wait there. The wait does not check ReadOptions::deadline; a batched
         // MultiGet() checks it only later, before each batch of keys.
         if (read_options.snapshot == nullptr &&
-            ingestion_install_epoch_.load(std::memory_order_acquire) % 2 != 0) {
+            ingestion_state_counter_.load(std::memory_order_acquire) % 2 != 0) {
           TEST_SYNC_POINT("DBImpl::MultiCFSnapshot:WaitForIngestion");
-          while (ingestion_install_epoch_.load(std::memory_order_acquire) % 2 !=
+          while (ingestion_state_counter_.load(std::memory_order_acquire) % 2 !=
                  0) {
             bg_cv_.Wait();
           }
         }
       }
-      // See ingestion_install_epoch_. A try without the DB mutex and without a
+      // See ingestion_state_counter_. A try without the DB mutex and without a
       // snapshot loads it before it reads the sequence number and again after
       // its last reference, and retries if an ingestion was being installed or
       // was installed in between.
       const bool check_ingestion =
           !acquire_mutex && read_options.snapshot == nullptr;
-      const uint64_t ingestion_epoch_before =
+      const uint64_t ingestion_state_before =
           check_ingestion
-              ? ingestion_install_epoch_.load(std::memory_order_acquire)
+              ? ingestion_state_counter_.load(std::memory_order_acquire)
               : 0;
       if (read_options.snapshot == nullptr) {
         *snapshot = GetLastPublishedSequence();
@@ -4572,7 +4572,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // install its own column family's new SuperVersion before the ingestion
       // installs the others.
       //
-      // Why the second load is enough: ingestion_install_epoch_ becomes odd
+      // Why the second load is enough: ingestion_state_counter_ becomes odd
       // under the DB mutex before any SuperVersion with the ingested files is
       // installed. A reference returns a SuperVersion with the ingested files
       // only in two ways. Either it takes the DB mutex itself, after the
@@ -4583,10 +4583,10 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // sees the even value after the ingestion, the ingestion had installed
       // every SuperVersion and published its sequence numbers before it.
       if (!retry && s.ok() && check_ingestion) {
-        const uint64_t ingestion_epoch_after =
-            ingestion_install_epoch_.load(std::memory_order_acquire);
-        if (ingestion_epoch_before % 2 != 0 ||
-            ingestion_epoch_after != ingestion_epoch_before) {
+        const uint64_t ingestion_state_after =
+            ingestion_state_counter_.load(std::memory_order_acquire);
+        if (ingestion_state_before % 2 != 0 ||
+            ingestion_state_after != ingestion_state_before) {
           retry = true;
         }
       }
@@ -8958,7 +8958,7 @@ Status DBImpl::CommitFileIngestionHandles(
     bool at_least_one_cf_need_flush = false;
     std::vector<bool> need_flush(num_jobs, false);
     // Set by the MANIFEST write callback below. While it is true,
-    // ingestion_install_epoch_ is odd.
+    // ingestion_state_counter_ is odd.
     bool installing = false;
     for (size_t i = 0; i != num_jobs; ++i) {
       auto* cfd = ingestion_jobs[i]->GetColumnFamilyData();
@@ -9082,8 +9082,8 @@ Status DBImpl::CommitFileIngestionHandles(
       }
       // The callback runs under mutex after every Version is installed,
       // including when another thread commits this manifest batch. It also
-      // makes ingestion_install_epoch_ odd, before any thread can install a
-      // SuperVersion with the ingested files (see ingestion_install_epoch_).
+      // makes ingestion_state_counter_ odd, before any thread can install a
+      // SuperVersion with the ingested files (see ingestion_state_counter_).
       std::vector<std::function<void(const Status&)>> manifest_wcbs(num_jobs);
       manifest_wcbs.back() = [this, &hs, &installing](const Status& s) {
         mutex_.AssertHeld();
@@ -9091,10 +9091,10 @@ Status DBImpl::CommitFileIngestionHandles(
           for (auto* h : hs) {
             pending_ingestion_outputs_.erase(h->first_file_number_);
           }
-          assert(ingestion_install_epoch_.load(std::memory_order_relaxed) % 2 ==
+          assert(ingestion_state_counter_.load(std::memory_order_relaxed) % 2 ==
                  0);
           installing = true;
-          ingestion_install_epoch_.fetch_add(1, std::memory_order_acq_rel);
+          ingestion_state_counter_.fetch_add(1, std::memory_order_acq_rel);
         }
       };
       if (!immutable_db_options_.listeners.empty()) {
@@ -9181,7 +9181,7 @@ Status DBImpl::CommitFileIngestionHandles(
     // signal below, in the same critical section. They check the value under
     // the DB mutex before they wait, so the signal is not lost.
     if (installing) {
-      ingestion_install_epoch_.fetch_add(1, std::memory_order_release);
+      ingestion_state_counter_.fetch_add(1, std::memory_order_release);
     }
     if (snapshots_blocked) {
       snapshots_.UnblockNew();
