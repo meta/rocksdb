@@ -366,7 +366,7 @@ Status DBImpl::Resume() {
   return s;
 }
 
-void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
+void DBImpl::SyncLastAndPublishedSequenceWithAllocatedAtRecoveryStart() {
   mutex_.AssertHeld();
   assert(two_write_queues_);
   for (;;) {
@@ -393,7 +393,7 @@ void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
           nonmem_write_thread_.GetBegunCountOfOutstandingStall() ==
               nonmem_stall));
     if (no_writer_in_flight) {
-      versions_->SyncLastSequenceWithAllocated();
+      versions_->SyncLastAndPublishedSequenceWithAllocated();
     }
     if (nonmem_entered) {
       nonmem_write_thread_.ExitUnbatched(&nonmem_w);
@@ -404,6 +404,13 @@ void DBImpl::SyncLastSequenceWithAllocatedAtRecoveryStart() {
     if (no_writer_in_flight) {
       return;
     }
+  }
+}
+
+void DBImpl::MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles() {
+  mutex_.AssertHeld();
+  if (two_write_queues_ || immutable_db_options_.unordered_write) {
+    versions_->SyncLastAndPublishedSequenceWithAllocated();
   }
 }
 
@@ -474,7 +481,7 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
   // memtable-switch fence, after FlushAllColumnFamilies() has dropped and
   // re-acquired the DB mutex.
   if (two_write_queues_) {
-    SyncLastSequenceWithAllocatedAtRecoveryStart();
+    SyncLastAndPublishedSequenceWithAllocatedAtRecoveryStart();
   }
 
   TEST_SYNC_POINT("DBImpl::ResumeImpl:AfterSyncSeq");
@@ -8874,6 +8881,7 @@ Status DBImpl::CommitFileIngestionHandles(
     // memtable flush.
     // So wait here to ensure there is no pending write to memtable.
     WaitForPendingWrites();
+    MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles();
 
     num_running_ingest_file_ += static_cast<int>(num_jobs);
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter");
@@ -9298,6 +9306,7 @@ Status DBImpl::CreateColumnFamilyWithImport(
       if (two_write_queues_) {
         nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
       }
+      MaybeSyncLastAndPublishedSequenceWithAllocatedForExternalFiles();
 
       num_running_ingest_file_++;
       assert(!cfd->IsDropped());

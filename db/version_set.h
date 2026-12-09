@@ -1741,26 +1741,35 @@ class VersionSet {
     return last_allocated_sequence_.fetch_add(s, std::memory_order_seq_cst);
   }
 
-  // Sync last_sequence_ with last_allocated_sequence_. This should be called
-  // during error recovery to ensure that any sequence numbers that were
-  // allocated (written to WAL) but not yet published are accounted for when
-  // creating new memtables/WALs. This prevents the "sequence number going
-  // backwards" corruption on subsequent recovery.
+  // Raise last_published_sequence_ and then last_sequence_ to
+  // last_allocated_sequence_.
   //
-  // This is necessary because with two_write_queues=true, writes allocate
-  // sequence numbers via FetchAddLastAllocatedSequence() before the write
-  // is complete, but only publish via SetLastSequence() after success.
-  // If an error occurs and recovery creates new memtables, SwitchMemtable
-  // uses LastSequence() which may be lower than already-allocated sequences.
+  // With two write queues or unordered_write, a write allocates its sequence
+  // numbers with FetchAddLastAllocatedSequence() before its WAL write. Some
+  // writes then leave sequence numbers counted only in
+  // last_allocated_sequence_, possibly already in the WAL: a write that fails
+  // after allocating, and with two write queues a WAL-only write on the second
+  // queue (such as a WritePrepared commit). A new memtable or WAL, or an
+  // ingested file, that takes its sequence numbers from last_sequence_ would
+  // reuse them ("sequence number going backwards" on a later recovery).
   //
-  // REQUIRED: DB mutex is held, and callers have reached a recovery fence
-  // where no concurrent writer can advance last_allocated_sequence_ before
-  // the memtable/WAL state that consumes last_sequence_ is created.
-  void SyncLastSequenceWithAllocated() {
-    uint64_t alloc_seq =
+  // last_published_sequence_ is raised first: a reader that loads
+  // last_sequence_ with acquire and then last_published_sequence_, and sees the
+  // new last_sequence_, also sees the new last_published_sequence_, because the
+  // release store of last_sequence_ comes after it.
+  //
+  // REQUIRED: DB mutex is held, and the caller has stopped all write queues
+  // (or found them stalled before allocation), so that no writer can allocate
+  // or publish a sequence number before whatever takes sequence numbers from
+  // last_sequence_ is created. Otherwise this could publish a sequence number
+  // before the write that owns it is ready to be read.
+  void SyncLastAndPublishedSequenceWithAllocated() {
+    const uint64_t alloc_seq =
         last_allocated_sequence_.load(std::memory_order_seq_cst);
-    uint64_t last_seq = last_sequence_.load(std::memory_order_acquire);
-    if (alloc_seq > last_seq) {
+    if (alloc_seq > last_published_sequence_.load(std::memory_order_acquire)) {
+      last_published_sequence_.store(alloc_seq, std::memory_order_release);
+    }
+    if (alloc_seq > last_sequence_.load(std::memory_order_acquire)) {
       last_sequence_.store(alloc_seq, std::memory_order_release);
     }
   }
@@ -2192,8 +2201,11 @@ class VersionSet {
   // The last allocated sequence that is also published to the readers. This is
   // applicable only when last_seq_same_as_publish_seq_ is not set. Otherwise
   // last_sequence_ also indicates the last published seq.
-  // We have last_sequence <= last_published_sequence_ <=
-  // last_allocated_sequence_
+  // We have last_published_sequence_ <= last_allocated_sequence_. It can be
+  // below or above last_sequence_: a write on the main write queue (such as a
+  // WritePrepared prepare) moves last_sequence_ but not
+  // last_published_sequence_, and a commit published by the second write queue
+  // moves last_published_sequence_ but not last_sequence_.
   std::atomic<uint64_t> last_published_sequence_;
   uint64_t prev_log_number_;  // 0 or backing store for memtable being compacted
 
