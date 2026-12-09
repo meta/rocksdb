@@ -770,6 +770,31 @@ TEST_F(DBBlobBasicTest, IterateBlobsFromCachePinning) {
   }
 }
 
+TEST_F(DBBlobBasicTest, IterateMergeWithBlobBase) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.blob_cache = NewLRUCache(1 << 20);
+  options.merge_operator = MergeOperators::CreateMaxOperator();
+  Reopen(options);
+
+  ASSERT_OK(Put("key", "z"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("key", "a"));
+
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  iter->SeekToFirst();
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_GT(options.blob_cache->GetPinnedUsage(), 0);
+  ASSERT_EQ(iter->value(), "z");
+
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(options.blob_cache->GetPinnedUsage(), 0);
+}
+
 TEST_F(DBBlobBasicTest, IterateBlobsAllowUnpreparedValue) {
   Options options = GetDefaultOptions();
   options.enable_blob_files = true;
