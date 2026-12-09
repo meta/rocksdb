@@ -7982,6 +7982,15 @@ Status DBImpl::PersistOptionsFile(
   TEST_SYNC_POINT_CALLBACK("DBImpl::WriteOptionsFile:PersistOptions",
                            const_cast<DBOptions*>(&db_options));
 
+  // Keeps PurgeObsoleteFiles() from deleting the temp file until it is
+  // renamed or removed below.
+  std::unique_ptr<std::list<uint64_t>::iterator> pending_outputs_inserted_elem;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    pending_outputs_inserted_elem.reset(new std::list<uint64_t>::iterator(
+        CaptureCurrentFileNumberInPendingOutputs()));
+  }
+
   const std::string file_name =
       TempOptionsFileName(GetName(), versions_->NewFileNumber());
   *options_file_number = versions_->NewFileNumber();
@@ -7999,6 +8008,10 @@ Status DBImpl::PersistOptionsFile(
                      "Unable to delete temp options file %s",
                      file_name.c_str());
     }
+  }
+  {
+    InstrumentedMutexLock l(&mutex_);
+    ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
   }
   if (!s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
