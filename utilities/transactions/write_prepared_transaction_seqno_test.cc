@@ -964,9 +964,13 @@ TEST_P(WritePreparedTransactionSeqnoFailedSyncTest,
       versions.LastAllocatedSequence();
   ASSERT_GT(allocated_before_first, versions.LastSequence());
   ASSERT_OK(db_->IngestExternalFile({sst_file1}, IngestExternalFileOptions()));
-  ASSERT_EQ(versions.LastAllocatedSequence(), allocated_before_first);
-  ASSERT_EQ(versions.LastPublishedSequence(), allocated_before_first);
-  ASSERT_EQ(versions.LastSequence(), allocated_before_first);
+  // The ingestion marks one new sequence number as committed for its one file
+  // before it knows that the file needs none. It uses that sequence number up,
+  // so that a later prepared transaction never gets a sequence number that the
+  // commit cache already lists as committed.
+  ASSERT_EQ(versions.LastAllocatedSequence(), allocated_before_first + 1);
+  ASSERT_EQ(versions.LastPublishedSequence(), allocated_before_first + 1);
+  ASSERT_EQ(versions.LastSequence(), allocated_before_first + 1);
   ASSERT_NO_FATAL_FAILURE(CheckSnapshotMinUncommitted());
 
   // With a live snapshot, the file gets a global sequence number.

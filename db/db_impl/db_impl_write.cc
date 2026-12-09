@@ -227,6 +227,13 @@ void DBImpl::SetRecoverableStatePreReleaseCallback(
   recoverable_state_pre_release_callback_.reset(callback);
 }
 
+void DBImpl::SetIngestionPreReleaseCallback(
+    PreReleaseCallback* callback,
+    std::function<bool(SequenceNumber first, size_t count)> can_mark) {
+  ingestion_pre_release_callback_.reset(callback);
+  ingestion_can_mark_ = std::move(can_mark);
+}
+
 Status DBImpl::Write(const WriteOptions& write_options, WriteBatch* my_batch) {
   Status s;
   if (write_options.protection_bytes_per_key > 0) {

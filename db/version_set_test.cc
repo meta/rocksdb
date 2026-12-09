@@ -2366,6 +2366,45 @@ TEST_F(VersionSetTest, NonWalEditsAppliedToVersion) {
   ASSERT_NE(versions[0], nullptr);
 }
 
+// An edit marked with MarkSequenceOnly() only records a last sequence number.
+// It writes the MANIFEST without building a new Version, and a reopen
+// recovers the recorded last sequence number.
+TEST_F(VersionSetTest, SequenceOnlyEditNotAppliedToVersion) {
+  NewDB();
+
+  const SequenceNumber recorded = versions_->LastSequence() + 10;
+  ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+  Version* const current_before = cfd->current();
+  autovector<Version*> versions;
+  // Clears the callback also when the test stops early, because it refers to
+  // the local vector.
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:NewVersion",
+      [&](void* arg) { versions.push_back(static_cast<Version*>(arg)); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  VersionEdit edit;
+  edit.SetLastSequence(recorded);
+  edit.MarkSequenceOnly();
+  edit.MarkNoGroupCommit();
+  ASSERT_OK(LogAndApplyToDefaultCF(edit));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(versions.size(), 1);
+  EXPECT_EQ(versions[0], nullptr);
+  EXPECT_EQ(current_before, cfd->current());
+
+  CloseDB();
+  ReopenDB();
+  EXPECT_EQ(recorded, versions_->LastSequence());
+}
+
 TEST_F(VersionSetTest, WalAddition) {
   NewDB();
 

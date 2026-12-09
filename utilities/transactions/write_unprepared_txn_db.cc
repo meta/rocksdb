@@ -266,6 +266,7 @@ Status WriteUnpreparedTxnDB::Initialize(
   };
   db_impl_->SetRecoverableStatePreReleaseCallback(
       new CommitSubBatchPreReleaseCallback(this));
+  SetUpIngestionPreReleaseCallback();
 
   // PessimisticTransactionDB::Initialize
   for (auto cf_ptr : handles) {
