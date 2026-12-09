@@ -254,7 +254,7 @@ def regen_comment_lines(mode: str) -> list[str]:
 
 
 def section_comment_lines(
-    sections: list[str], header_out: Path, source_out: Path
+    sections: list[str], header_out: Path, source_out: Path, json_out: Path
 ) -> list[str]:
     lines = [
         "// To regenerate this file:",
@@ -277,6 +277,10 @@ def section_comment_lines(
         rel_source = source_out.relative_to(ROOT)
     except ValueError:
         rel_source = source_out
+    try:
+        rel_json = json_out.relative_to(ROOT)
+    except ValueError:
+        rel_json = json_out
     lines.append("//     --header-out")
     lines.append(f"//     {rel_header}")
     lines.append("//     --source-out")
@@ -308,6 +312,7 @@ def main() -> int:
     parser.add_argument("--spec", required=True, type=Path)
     parser.add_argument("--header-out", required=True, type=Path)
     parser.add_argument("--source-out", required=True, type=Path)
+    parser.add_argument("--json-out", required=True, type=Path)
     parser.add_argument(
         "--section",
         action="append",
@@ -333,7 +338,7 @@ def main() -> int:
     comment = regen_comment_lines("header")
     if args.section:
         comment = section_comment_lines(
-            args.section, args.header_out, args.source_out
+            args.section, args.header_out, args.source_out, args.json_out
         )
     header = render_sections(spec, "header", cmd_comment=comment)
     source = render_sections(spec, "source", cmd_comment=comment)

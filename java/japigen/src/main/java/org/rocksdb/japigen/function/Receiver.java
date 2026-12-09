@@ -58,7 +58,12 @@ public class Receiver extends AnalysedFunction {
         cFunction.receiver_type(), canonicalType, cFunction);
   }
 
-  public void formatReceiver(StringBuilder sb) {
+  /**
+   *
+   * @param sb
+   * @param receiverName supplied by the class - sometimes method and class differ
+   */
+  public void formatReceiver(StringBuilder sb, String receiverName) {
     throw new UnsupportedOperationException(
         String.format("Expected a subclass of %s with formatReceiver() supported", getClass()));
   }
@@ -69,14 +74,14 @@ public class Receiver extends AnalysedFunction {
     }
 
     @Override
-    public void formatReceiver(StringBuilder sb) {
+    public void formatReceiver(StringBuilder sb, String receiverName) {
       sb.append("// GETTER\n");
-      sb.append(String.format("""
+      sb.append(String.format(
+          """
         public %s %s() {
         return %s(%s);
         }
-        """, javaTypeOf(cFunction.return_type()), methodName, cFunction.name(),
-          cFunction.receiver_name()));
+        """, javaTypeOf(cFunction.return_type()), methodName, cFunction.name(), receiverName));
     }
   }
 
@@ -92,7 +97,7 @@ public class Receiver extends AnalysedFunction {
     }
 
     @Override
-    public void formatReceiver(StringBuilder sb) {
+    public void formatReceiver(StringBuilder sb, String receiverName) {
       sb.append("// STRING GETTER\n");
       sb.append(String.format("// TODO STRING_GET() %s\n", cFunction));
       sb.append(String.format("""
@@ -104,7 +109,7 @@ public class Receiver extends AnalysedFunction {
         }
         return FFMSegment.ofStringOfSize(stringSegment, sizeSegment);
         }
-        """, methodName, cFunction.name(), cFunction.receiver_name()));
+        """, methodName, cFunction.name(), receiverName));
     }
   }
 
@@ -114,7 +119,7 @@ public class Receiver extends AnalysedFunction {
     }
 
     @Override
-    public void formatReceiver(StringBuilder sb) {
+    public void formatReceiver(StringBuilder sb, String receiverName) {
       // There are only 2? of these.
       // Emit a comment, but do not emit a method.
       sb.append("// STATUS GETTER is not currently implemented\n");
@@ -128,15 +133,42 @@ public class Receiver extends AnalysedFunction {
     }
 
     @Override
-    public void formatReceiver(StringBuilder sb) {
+    public void formatReceiver(StringBuilder sb, String receiverName) {
       sb.append("// SETTER\n");
-      sb.append(
-          String.format("""
+      sb.append(String.format("""
         public void %s(%s %s) {
         %s(%s,%s);
         }
-        """, methodName, javaTypeOf(cFunction.value_type()), cFunction.value_name(),
-              cFunction.name(), cFunction.receiver_name(), cFunction.value_name()));
+        """, methodName, javaTypeOf(cFunction.value_type()),
+          cFunction.value_name(), cFunction.name(), receiverName, cFunction.value_name()));
+    }
+  }
+
+  /*
+  "CFunction[comment=null, kind=status_method, name=rocksdb_transaction_put, receiver_type=null,
+  receiver_name=null, return_type=null, value_type=null, value_name=null, value_expr=null,
+  field=null, expr=null, len_type=null, len_name=null, call_expr=txn->rep->Put,
+  params=[{kind=scalar, c_type=rocksdb_transaction_t*, name=txn}, {kind=slice, name=key,
+  len_name=klen}, {kind=slice, name=val, len_name=vlen}], method_args=[Slice(key, klen), Slice(val,
+  vlen)]]"
+   */
+  static class StatusMethod extends AnalysedFunction {
+    StatusMethod(String source, CFunction cFunction) {
+      super(source, cFunction);
+    }
+  }
+
+  /*
+  "CFunction[comment=null, kind=status_method, name=rocksdb_transaction_put, receiver_type=null,
+  receiver_name=null, return_type=null, value_type=null, value_name=null, value_expr=null,
+  field=null, expr=null, len_type=null, len_name=null, call_expr=txn->rep->Put,
+  params=[{kind=scalar, c_type=rocksdb_transaction_t*, name=txn}, {kind=slice, name=key,
+  len_name=klen}, {kind=slice, name=val, len_name=vlen}], method_args=[Slice(key, klen), Slice(val,
+  vlen)]]"
+   */
+  static class VoidMethod extends AnalysedFunction {
+    VoidMethod(String source, CFunction cFunction) {
+      super(source, cFunction);
     }
   }
 }

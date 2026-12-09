@@ -4051,6 +4051,23 @@
         "expr": "opt->rep.files_size_error_margin"
       },
       {
+        "kind": "field_setter",
+        "name": "rocksdb_size_approximation_options_set_allow_expensive_query",
+        "receiver_type": "rocksdb_size_approximation_options_t*",
+        "receiver_name": "opt",
+        "value_type": "unsigned char",
+        "value_name": "v",
+        "field": "opt->rep.allow_expensive_query"
+      },
+      {
+        "kind": "field_getter",
+        "name": "rocksdb_size_approximation_options_get_allow_expensive_query",
+        "receiver_type": "rocksdb_size_approximation_options_t*",
+        "receiver_name": "opt",
+        "return_type": "unsigned char",
+        "expr": "opt->rep.allow_expensive_query"
+      },
+      {
         "comment": "LiveFilesStorageInfoOptions"
       },
       {

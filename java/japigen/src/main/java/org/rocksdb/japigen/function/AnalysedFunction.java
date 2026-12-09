@@ -17,6 +17,8 @@ public class AnalysedFunction {
       case "string_field_getter" -> new Receiver.StringGetter(source, cFunction);
       case "status_getter" -> new Receiver.StatusGetter(source, cFunction);
       case "field_setter" -> new Receiver.Setter(source, cFunction);
+      case "status_method" -> new Receiver.StatusMethod(source, cFunction);
+      case "void_method" -> new Receiver.VoidMethod(source, cFunction);
       case null -> new Empty(source, cFunction);
       default -> new Receiver(source, cFunction);
     };

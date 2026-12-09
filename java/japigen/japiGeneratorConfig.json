@@ -16,6 +16,7 @@
     "RocksdbCompactionFileInfo",
     "RocksdbSubcompactionjobinfo",
     "RocksdbTableProperties",
-    "RocksdbExternalfileingestioninfo"
+    "RocksdbExternalfileingestioninfo",
+    "RocksdbWritestallinfo"
   ]
 }

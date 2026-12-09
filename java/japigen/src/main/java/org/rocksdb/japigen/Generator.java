@@ -29,8 +29,9 @@ public class Generator {
     for (AnalysedFunction function : functions.all()) {
       classes.addFunction(function);
     }
+    System.err.printf("%d orphan functions\n", classes.orphans().size());
 
-    for (AnalysedClass analysedClass : classes.all()) {
+    for (AnalysedClass analysedClass : classes.analysedClasses()) {
       boolean createConstructor = !config.noConstructor().contains(analysedClass.canonicalType);
       StringBuilder sb = new StringBuilder();
       sb.append(String.format("// %s\n", config.banner()));
@@ -52,7 +53,7 @@ public class Generator {
         System.err.printf("JSON file %s is not a regular file%n", json.getName());
         continue;
       }
-      System.err.printf("%s processed JSON %s\n", getClass().getName(), json);
+      System.err.printf("%s process JSON %s\n", getClass().getName(), json);
       List<CFunction> functions = objectMapper.readValue(json, new TypeReference<>() {});
       for (var function : functions) {
         allFunctions.analyse(json.getName(), function);

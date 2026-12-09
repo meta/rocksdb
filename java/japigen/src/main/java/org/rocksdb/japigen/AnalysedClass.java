@@ -83,7 +83,7 @@ public class AnalysedClass {
           jextractAPIClass, cAPIFunctionPrefix, "_destroy", receiverName.get()));
     }
     for (Receiver receiver : receivers) {
-      receiver.formatReceiver(sb);
+      receiver.formatReceiver(sb, receiverName.get());
     }
     sb.append("}\n");
   }

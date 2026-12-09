@@ -24,7 +24,11 @@ public class AllClasses {
     }
   }
 
-  public List<AnalysedClass> all() {
+  public List<AnalysedClass> analysedClasses() {
     return new ArrayList<>(analysedClasses.values());
+  }
+
+  public List<AnalysedFunction> orphans() {
+    return new ArrayList<>(orphans);
   }
 }

@@ -333,6 +333,23 @@ It could be enough to allocate small segments in the [global arena](https://docs
 another solution would be to implement a `SmallSlicedArena` helper to use as the `SegmentAllocator` in a lot
 of these instances.
 
+### JavaDoc
+
+The `C` API is almost entirely documentation-free, at the API.
+Java APIs traditionally come with JavaDoc for all the methods (and sometimes the classes).
+We can extract what documentation exists within the `C++` API using `clang`. For instance,
+the following processes `options.h` for comments and filters the output to the `WriteOptions`
+section:
+```
+clang++ -std=c++20 -extract-api -fparse-all-comments --product-name=JavaHeaderDocs -I. -I./include -x c++-header -Xclang -ast-dump=json -Xclang -ast-dump-filter=WriteOptions include/rocksdb/options.h > dbwriteoptions.json
+```
+The Python generates segments by (in `auto_simple_bindings/py`):
+```
+['clang++', '-std=c++20', '-Wno-pragma-once-outside-header', '-I.', '-I./include', '-x', 'c++', '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter=ReadOptions', '-fsyntax-only', 'include/rocksdb/options.h']
+```
+* ReadOptions, DBOptions, AdvancedColumnFamilyOptions, ColumnFamiltyOptions, WriteOptions,FlushOptions,
+FlushWALOptions,
+
 ### Code Generation Tools
 
 We have wondered whether code generation tools have a further role to play.
