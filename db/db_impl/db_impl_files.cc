@@ -299,10 +299,7 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   job_context->min_pending_output = MinObsoleteSstNumberToKeep();
   job_context->files_to_quarantine = error_handler_.GetFilesToQuarantine();
   job_context->min_options_file_number = MinOptionsFileNumberToKeep();
-  job_context->manifest_options_file_number =
-      versions_->has_committed_options_file_number()
-          ? versions_->options_file_number()
-          : 0;
+  job_context->current_options_file_number = versions_->options_file_number();
   job_context->min_blob_file_number_to_keep =
       versions_->current_next_file_number();
   for (auto* cfd : *versions_->GetColumnFamilySet()) {
@@ -813,8 +810,12 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
         }
         break;
       case kOptionsFile:
+        // An OPTIONS write that fails after the rename leaves a higher-numbered
+        // OPTIONS file on disk, but the current OPTIONS file stays the older
+        // one. So the two highest numbers alone do not always include the
+        // current file.
         keep = (number >= optsfile_num2) ||
-               (number == state.manifest_options_file_number);
+               (number == state.current_options_file_number);
         break;
       case kCompactionProgressFile:
         // Keep compaction progress files - they are managed

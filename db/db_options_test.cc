@@ -28,6 +28,7 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/stats_history.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/options_util.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/sync_point.h"
@@ -2298,6 +2299,128 @@ TEST_F(DBOptionsTest, ReadIoExecutorThreadsNotSavedInOptionsFile) {
   ASSERT_OK(LoadLatestOptions(config_options, dbname_, &loaded, &cf_descs));
   ASSERT_EQ(loaded.read_io_executor_threads,
             DBOptions().read_io_executor_threads);
+}
+
+// An OPTIONS write that fails after the rename (here, in the directory open
+// that follows it) leaves the new OPTIONS file on disk, but the current
+// OPTIONS file (VersionSet::options_file_number()) does not change. The test
+// makes three such failures. Two failures put the current file below the two
+// highest OPTIONS numbers. The third failure also puts one failed file below
+// them, so the test checks that the purge still deletes it. A full-scan purge
+// must keep the current file, so that GetLiveFilesStorageInfo() and a
+// checkpoint can read it. Both values of track_options_file_number_in_manifest
+// are checked.
+TEST_F(DBOptionsTest, PurgeKeepsCurrentOptionsFileAfterFailedWrites) {
+  class FailNewDirectoryFS : public FileSystemWrapper {
+   public:
+    explicit FailNewDirectoryFS(const std::shared_ptr<FileSystem>& target)
+        : FileSystemWrapper(target) {}
+    static const char* kClassName() { return "FailNewDirectoryFS"; }
+    const char* Name() const override { return kClassName(); }
+    IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                          std::unique_ptr<FSDirectory>* result,
+                          IODebugContext* dbg) override {
+      if (fail_next.exchange(false)) {
+        return IOStatus::IOError("injected directory open error");
+      }
+      return target()->NewDirectory(name, io_opts, result, dbg);
+    }
+    std::atomic<bool> fail_next{false};
+  };
+
+  // Create fs and env once, before the loop. DBTestBase keeps a copy of the
+  // last options, and DestroyAndReopen() in the second pass destroys the DB
+  // with that copy. So the env of the first pass must still be alive then.
+  auto fs = std::make_shared<FailNewDirectoryFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  for (const bool track : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track));
+    // Close the DB before env is destroyed, also when an assertion fails.
+    Defer close_db([this]() { Close(); });
+    Options options = CurrentOptions();
+    options.env = env.get();
+    options.track_options_file_number_in_manifest = track;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Flush());
+
+    auto options_files_on_disk = [&]() {
+      std::vector<std::string> children;
+      EXPECT_OK(env_->GetChildren(dbname_, &children));
+      std::vector<uint64_t> numbers;
+      for (const auto& child : children) {
+        uint64_t number = 0;
+        FileType type;
+        if (ParseFileName(child, &number, &type) && type == kOptionsFile) {
+          numbers.push_back(number);
+        }
+      }
+      std::sort(numbers.begin(), numbers.end());
+      return numbers;
+    };
+    // Returns the OPTIONS file that GetLiveFilesStorageInfo() reports.
+    auto live_options_file = [&](std::string* name) {
+      std::vector<LiveFileStorageInfo> live_files;
+      Status s = db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(),
+                                              &live_files);
+      for (const auto& info : live_files) {
+        if (info.file_type == kOptionsFile) {
+          *name = info.relative_filename;
+        }
+      }
+      return s;
+    };
+    std::string current_name;
+    ASSERT_OK(live_options_file(&current_name));
+    uint64_t current = 0;
+    FileType type;
+    ASSERT_TRUE(ParseFileName(current_name, &current, &type));
+    ASSERT_EQ(type, kOptionsFile);
+
+    // Fail the directory open in RenameTempFileToOptionsFile(), which runs
+    // after the rename.
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::WriteOptionsFile:1",
+                                          [&](void*) { fs->fail_next = true; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_EQ(
+          db_->SetOptions({{"max_write_buffer_number", std::to_string(5 + i)}})
+              .code(),
+          Status::Code::kIOError);
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    // The three failed writes are the three highest OPTIONS files on disk.
+    // Read the list now, before the purge below. GetLiveFilesStorageInfo()
+    // cannot be used to list the files, because it also ends with a full-scan
+    // purge.
+    const std::vector<uint64_t> before_purge = options_files_on_disk();
+    ASSERT_GE(before_purge.size(), 4U);
+    const size_t n = before_purge.size();
+    ASSERT_GT(before_purge[n - 3], current);
+
+    // EnableFileDeletions() runs a full-scan purge. It keeps the two highest
+    // OPTIONS files and the current one, and deletes the others, including the
+    // lowest failed write.
+    ASSERT_OK(db_->DisableFileDeletions());
+    ASSERT_OK(db_->EnableFileDeletions());
+    ASSERT_EQ(options_files_on_disk(),
+              (std::vector<uint64_t>{current, before_purge[n - 2],
+                                     before_purge[n - 1]}));
+
+    // GetLiveFilesStorageInfo() still reports the same current OPTIONS file.
+    std::string name;
+    ASSERT_OK(live_options_file(&name));
+    ASSERT_EQ(name, current_name);
+
+    Checkpoint* checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+    const std::string checkpoint_dir = dbname_ + "_checkpoint";
+    ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+    ASSERT_OK(DestroyDB(checkpoint_dir, options));
+  }
 }
 
 // Confirms the default value and serialization/parse round-trip of the new
