@@ -6531,6 +6531,51 @@ TEST_P(DBMultiScanIteratorTest, BasicTest) {
   iter.reset();
 }
 
+TEST_P(DBMultiScanIteratorTest, BlobValuesWithAllowUnpreparedValue) {
+  auto options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  DestroyAndReopen(options);
+
+  const std::vector<std::string> keys = {"key1", "key2", "key3"};
+  const std::vector<std::string> values = {"value1", "value2", "value3"};
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_OK(Put(keys[i], values[i]));
+  }
+  ASSERT_OK(Flush());
+
+  uint64_t num_blob_files = 0;
+  ASSERT_TRUE(dbfull()->GetIntProperty(DB::Properties::kNumBlobFiles,
+                                       &num_blob_files));
+  ASSERT_GT(num_blob_files, 0);
+
+  for (const bool allow_unprepared_value : {false, true}) {
+    ReadOptions read_options;
+    read_options.fill_cache = GetParam();
+    read_options.allow_unprepared_value = allow_unprepared_value;
+    MultiScanArgs scan_options(BytewiseComparator());
+    scan_options.insert("key1", "key4");
+    ColumnFamilyHandle* cfh = dbfull()->DefaultColumnFamily();
+    std::unique_ptr<MultiScan> iter =
+        dbfull()->NewMultiScan(read_options, cfh, scan_options);
+    std::vector<std::pair<std::string, std::string>> actual;
+    try {
+      for (auto scan : *iter) {
+        for (auto kv : scan) {
+          actual.emplace_back(kv.first.ToString(), kv.second.ToString());
+        }
+      }
+    } catch (const MultiScanException& ex) {
+      FAIL() << "MultiScan failed: " << ex.what();
+    }
+    std::vector<std::pair<std::string, std::string>> expected;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      expected.emplace_back(keys[i], values[i]);
+    }
+    ASSERT_EQ(actual, expected);
+  }
+}
+
 TEST_P(DBMultiScanIteratorTest, MixedBoundsTest) {
   auto options = CurrentOptions();
   DestroyAndReopen(options);
