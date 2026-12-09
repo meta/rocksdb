@@ -1584,6 +1584,23 @@ class VersionSet {
   // of each column family's current Version.
   void LogDroppedBlobFiles() const;
 
+  // Returns true if the current thread does work for a MANIFEST commit, that
+  // is, a LogAndApply() call of any VersionSet in the process. The flag is
+  // thread-local. LogAndApply() sets it for the whole call. Later
+  // LogAndApply() calls on the same VersionSet wait in its MANIFEST queue
+  // until this call is done.
+  // So code that runs on a thread with the flag set, including user callbacks,
+  // must not block until a later MANIFEST commit of the same VersionSet
+  // finishes, or the threads deadlock.
+  static bool InManifestCommit() { return in_manifest_commit_; }
+
+  // Sets the flag of InManifestCommit() for the current thread. A helper
+  // thread that does part of the work of a MANIFEST commit copies the flag of
+  // the thread that started it.
+  static void SetInManifestCommit(bool in_manifest_commit) {
+    in_manifest_commit_ = in_manifest_commit;
+  }
+
   // Reads a manifest file and returns a list of column families in
   // column_families.
   static Status ListColumnFamilies(std::vector<std::string>* column_families,
@@ -2316,6 +2333,8 @@ class VersionSet {
   Status LogAndApplyHelper(ColumnFamilyData* cfd, VersionBuilder* b,
                            VersionEdit* edit, SequenceNumber* max_last_sequence,
                            InstrumentedMutex* mu);
+
+  static thread_local bool in_manifest_commit_;
 
   const bool unchanging_;
   bool closed_;
