@@ -357,7 +357,13 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
   const bool memtable_iter_sees_new_writes =
       cfd_->ioptions().memtable_factory->IsTailingIteratorSupported();
   while (true) {
-    if (sv_number_ != cur_sv_number || !memtable_iter_sees_new_writes) {
+    // An internal iterator in error is rebuilt, also when the SuperVersion did
+    // not change. The in-place path below keeps the internal iterator, so it
+    // would keep the error, for example the error of a failed rebuild. An
+    // error that DBIter sets itself, such as a seek that does not match a
+    // prepared scan, takes the in-place path, which keeps the prepared scan.
+    if (sv_number_ != cur_sv_number || !memtable_iter_sees_new_writes ||
+        !db_iter_->InternalIteratorStatus().ok()) {
       return DoRefresh(snapshot, cur_sv_number);
     } else {
       // Refresh in place. This reads only sv_, which this iterator pins, and

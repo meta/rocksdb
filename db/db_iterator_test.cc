@@ -2366,6 +2366,52 @@ TEST_F(DBIteratorBaseTest, RefreshReturnsInternalIteratorError) {
   }
 }
 
+// A refresh after a failed rebuild rebuilds the iterator again, also when the
+// SuperVersion did not change. The default skip-list memtable lets a refresh
+// with the same SuperVersion keep the iterator in place, which would keep the
+// error of the failed rebuild.
+TEST_F(DBIteratorBaseTest, RefreshAfterFailedRebuildRecovers) {
+  ASSERT_OK(Put("foo", "v"));
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;");
+  ASSERT_OK(iter->status());
+
+  // A flush installs a new SuperVersion, so the next refresh rebuilds.
+  ASSERT_OK(Flush());
+  // Each rebuild builds a new internal iterator, which runs this callback.
+  bool inject = true;
+  int rebuilds = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::NewInternalIterator:StatusCallback", [&](void* arg) {
+        ++rebuilds;
+        if (inject) {
+          *static_cast<Status*>(arg) = Status::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(iter->Refresh().code(), Status::kIOError);
+  ASSERT_EQ(iter->status().code(), Status::kIOError);
+  ASSERT_EQ(rebuilds, 1);
+
+  // The SuperVersion is the same as at the failed rebuild, and the refresh
+  // rebuilds the iterator again.
+  inject = false;
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(rebuilds, 2);
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;");
+
+  // A later refresh with the same SuperVersion stays in place, with no
+  // rebuild, and sees a new write.
+  ASSERT_OK(Put("goo", "w"));
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(rebuilds, 2);
+  ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;goo->w;");
+  ASSERT_OK(iter->status());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 // A refresh that keeps the SuperVersion keeps the iterator in place, and with
 // it the scan options of an earlier Prepare(). That includes a column family
 // that was dropped and whose last handle was destroyed, which has no installed
@@ -2408,6 +2454,13 @@ TEST_P(DBIteratorTest, RefreshWithSameSuperVersionKeepsPreparedScan) {
 
     // The prepared scan still checks the bound of its next range.
     upper_bound = "e";
+    iter->Seek("c");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(iter->status().code(), Status::kInvalidArgument);
+    // That error comes from DBIter, not from the internal iterator, so a
+    // refresh with the same SuperVersion stays in place and keeps the
+    // prepared scan, which still rejects the wrong bound.
+    ASSERT_OK(iter->Refresh());
     iter->Seek("c");
     ASSERT_FALSE(iter->Valid());
     ASSERT_EQ(iter->status().code(), Status::kInvalidArgument);
