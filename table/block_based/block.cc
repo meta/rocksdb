@@ -968,8 +968,19 @@ bool BlockIter<TValue>::BinarySeekRestartPointIndex(const Slice& target,
   //   key.
   int64_t left = -1;
   int64_t right = num_restarts_ - 1;
+  // Prefetch while the remaining range spans more than four cache lines (the
+  // next candidates are a quarter of the range away from `mid`). The range is
+  // counted in restart points, converted from bytes using the block's average
+  // bytes per restart interval. The floor of 2 is the bounds guard: it keeps
+  // both candidates inside (`left`, `right`], excluding the `-1` sentinel.
+  static constexpr uint64_t kMinPrefetchRangeBytes = 4 * CACHE_LINE_SIZE;
+  static constexpr int64_t kMinPrefetchRangeRestartsFloor = 2;
+  const int64_t min_prefetch_range_restarts = std::max<int64_t>(
+      kMinPrefetchRangeRestartsFloor,
+      static_cast<int64_t>(kMinPrefetchRangeBytes * num_restarts_ /
+                           std::max<uint32_t>(GetKeysEndOffset(), 1)));
 
-  while (left != right) {
+  while (left < right) {
     // The `mid` is computed by rounding up so it lands in (`left`, `right`].
     int64_t mid = left + (right - left + 1) / 2;
     assert(left < mid && mid <= right);
@@ -977,6 +988,20 @@ bool BlockIter<TValue>::BinarySeekRestartPointIndex(const Slice& target,
     Slice mid_key;
     if (!GetRestartKey<DecodeKeyFunc>(static_cast<uint32_t>(mid), &mid_key)) {
       return false;
+    }
+
+    // Prefetch the restart key at the next `mid` for both comparison outcomes
+    // (`cmp < 0` and `cmp > 0` below), so its likely cache miss overlaps with
+    // the comparison.
+    if (right - left > min_prefetch_range_restarts) {
+      const uint32_t next_mid_if_less =
+          static_cast<uint32_t>(mid + (right - mid + 1) / 2);
+      const uint32_t next_mid_if_greater =
+          static_cast<uint32_t>(left + (mid - left) / 2);
+      PREFETCH(data_ + GetRestartPoint(next_mid_if_less), /*rw=*/0,
+               /*locality=*/3);
+      PREFETCH(data_ + GetRestartPoint(next_mid_if_greater), /*rw=*/0,
+               /*locality=*/3);
     }
 
     if (has_common_prefix()) {
