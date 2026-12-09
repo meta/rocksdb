@@ -1876,26 +1876,28 @@ class CompactionServiceUdtTest : public CompactionServiceTest {
  protected:
   static constexpr int kNumKeys = 10;
 
-  void OpenWithUdt(bool persist_user_defined_timestamps) {
+  void OpenWithUdt(bool persist_user_defined_timestamps,
+                   CompactionStyle compaction_style) {
     options_ = CurrentOptions();
     options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
     options_.persist_user_defined_timestamps = persist_user_defined_timestamps;
+    options_.compaction_style = compaction_style;
     options_.allow_concurrent_memtable_write = false;
     options_.disable_auto_compactions = true;
     ReopenWithCompactionService(&options_);
   }
 
+  void WriteValuesAndFlush(uint64_t ts, const std::string& value_prefix) {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(ts),
+                         value_prefix + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+  }
+
   void WriteTwoVersionsAndCompactRemotely() {
-    for (int i = 0; i < kNumKeys; i++) {
-      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(1),
-                         "old_value" + std::to_string(i)));
-    }
-    ASSERT_OK(Flush());
-    for (int i = 0; i < kNumKeys; i++) {
-      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(3),
-                         "new_value" + std::to_string(i)));
-    }
-    ASSERT_OK(Flush());
+    ASSERT_NO_FATAL_FAILURE(WriteValuesAndFlush(1, "old_value"));
+    ASSERT_NO_FATAL_FAILURE(WriteValuesAndFlush(3, "new_value"));
 
     ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
     auto my_cs = GetCompactionService();
@@ -1931,6 +1933,17 @@ class CompactionServiceUdtTest : public CompactionServiceTest {
     ASSERT_EQ(kNumKeys, count);
   }
 
+  void VerifyNotFound(uint64_t read_ts) {
+    const std::string encoded_read_ts = Ts(read_ts);
+    Slice read_ts_slice = encoded_read_ts;
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    for (int i = 0; i < kNumKeys; i++) {
+      std::string value;
+      ASSERT_EQ(Status::kNotFound, db_->Get(ro, Key(i), &value).code());
+    }
+  }
+
   void VerifyTimestampRange() {
     const FileMetaData* output = RemoteOutputFile();
     ASSERT_TRUE(output->user_defined_timestamps_persisted);
@@ -1953,7 +1966,7 @@ class CompactionServiceUdtTest : public CompactionServiceTest {
 };
 
 TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
-  OpenWithUdt(/*persist_user_defined_timestamps=*/false);
+  OpenWithUdt(/*persist_user_defined_timestamps=*/false, kCompactionStyleLevel);
   ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
 
   ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
@@ -1963,7 +1976,7 @@ TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
 }
 
 TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
-  OpenWithUdt(/*persist_user_defined_timestamps=*/true);
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true, kCompactionStyleLevel);
   ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
 
   ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
@@ -1973,6 +1986,49 @@ TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
   ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
   ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
   ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+}
+
+// The primary never leaves out input files of a universal compaction for a
+// column family with user-defined timestamps, so the worker must not either.
+// The older versions under the standalone range deletion stay readable at a
+// timestamp below the deletion's.
+TEST_F(CompactionServiceUdtTest,
+       UniversalKeepsHistoryUnderStandaloneRangeDeletion) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true,
+              kCompactionStyleUniversal);
+  ASSERT_NO_FATAL_FAILURE(WriteValuesAndFlush(1, "old_value"));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  // A memtable that holds only one range deletion flushes to a standalone
+  // range deletion file, which covers the whole last-level file.
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(0),
+                             Key(kNumKeys), Ts(3)));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel(0));
+
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  auto* my_cs = GetCompactionService();
+  // Both CompactRange() calls ran on the remote worker.
+  ASSERT_EQ(2, my_cs->GetCompactionNum());
+  ASSERT_EQ(CompactionServiceJobStatus::kSuccess,
+            my_cs->GetFinalCompactionServiceJobStatus());
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.has_accurate_num_input_records);
+  // The worker read the range deletion file and the L6 file. With whole-file
+  // filtering it would read only 1.
+  ASSERT_EQ(2, num_input_files);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyNotFound(5));
 }
 
 namespace {
