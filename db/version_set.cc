@@ -6292,10 +6292,6 @@ Status VersionSet::ProcessManifestWrites(
               "VersionSet::ProcessManifestWrites:NewVersion", version);
         }
         const WalEditToFill* wal_edit_to_fill = last_writer->wal_edit_to_fill;
-        if (wal_edit_to_fill != nullptr) {
-          MaybeAdvanceLogNumberOfFlushedCf(
-              last_writer->cfd, last_writer->edit_list, batch_log_numbers);
-        }
         const Comparator* ucmp = last_writer->cfd->user_comparator();
         assert(ucmp);
         std::optional<size_t> edit_ts_sz = ucmp->timestamp_size();
@@ -7107,26 +7103,6 @@ bool HasNoUnflushedData(ColumnFamilyData* cfd, uint64_t log_number) {
 }
 }  // namespace
 
-void VersionSet::MaybeAdvanceLogNumberOfFlushedCf(
-    ColumnFamilyData* cfd, const autovector<VersionEdit*>& edit_list,
-    const BatchLogNumbers& batch_log_numbers) const {
-  if (cur_wal_number_ == 0) {
-    return;
-  }
-  uint64_t log_number = LogNumberAfterBatch(*cfd, batch_log_numbers);
-  VersionEdit* last_edit_with_log_number = nullptr;
-  for (VersionEdit* e : edit_list) {
-    if (e->HasLogNumber()) {
-      last_edit_with_log_number = e;
-      log_number = std::max(log_number, e->GetLogNumber());
-    }
-  }
-  if (last_edit_with_log_number != nullptr && log_number < cur_wal_number_ &&
-      HasNoUnflushedData(cfd, log_number)) {
-    last_edit_with_log_number->SetLogNumber(cur_wal_number_);
-  }
-}
-
 uint64_t VersionSet::ComputeMinLogNumberToKeep(
     const BatchLogNumbers& batch_log_numbers,
     LogsWithPrepTracker* prep_tracker) const {
@@ -7151,6 +7127,11 @@ uint64_t VersionSet::ComputeMinLogNumberToKeep(
       continue;
     }
     const uint64_t log_number = LogNumberAfterBatch(*cfd, batch_log_numbers);
+    // Not persisted as the column family's log number: point-in-time recovery
+    // treats a column family log number past the WAL where replay stopped as
+    // an inconsistency, so a persisted log number must not pass a WAL that
+    // might not be synced. min_log_number_to_keep can, because recovery does
+    // not read the WALs below it.
     const uint64_t log_number_to_keep =
         cur_wal_number_ != 0 && HasNoUnflushedData(cfd, log_number)
             ? std::max(log_number, cur_wal_number_)

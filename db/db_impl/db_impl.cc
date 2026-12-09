@@ -5724,8 +5724,21 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
       WaitForPendingWrites();
-      s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
-                                 &mutex_, directories_.GetDbDir());
+      // Once the drop is applied, min_log_number_to_keep can reach the current
+      // WAL without the flush that would have synced the WAL directory (see
+      // SyncClosedWals()), and older WALs can be purged. Make the current
+      // WAL's directory entry durable first, or recovery can find no WAL,
+      // which track_and_verify_wals reports as corruption. The current WAL
+      // cannot change while this thread holds the write thread.
+      mutex_.Unlock();
+      s = directories_.GetWalDir()->FsyncWithDirOptions(
+          IOOptions(), nullptr,
+          DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+      mutex_.Lock();
+      if (s.ok()) {
+        s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
+                                   &mutex_, directories_.GetDbDir());
+      }
       write_thread_.ExitUnbatched(&w);
       if (s.ok() &&
           immutable_db_options_.track_options_file_number_in_manifest) {

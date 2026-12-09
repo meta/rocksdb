@@ -1544,12 +1544,12 @@ class VersionSet {
 
   // Commits flush results, like LogAndApply(). edit_lists[i] holds the flush
   // edits of cfds[i], and the last edit of edit_lists.back() is `wal_edit`, an
-  // otherwise empty edit. These edits are completed in the MANIFEST write that
-  // includes them, after every earlier MANIFEST write has been applied:
-  // * Each of `cfds` left with no unflushed data gets the current WAL (see
-  //   SetCurrentWalNumber()) as its log number.
-  // * `wal_edit` gets the resulting min_log_number_to_keep and, with
-  //   track_and_verify_wals_in_manifest, the deletion of older WALs.
+  // otherwise empty edit. `wal_edit` is completed in the MANIFEST write that
+  // includes it, after every earlier MANIFEST write has been applied, with the
+  // resulting min_log_number_to_keep and, with
+  // track_and_verify_wals_in_manifest, the deletion of older WALs. A column
+  // family with no unflushed data counts as needing no WAL older than the
+  // current one (see SetCurrentWalNumber()), whatever its log number.
   // `prep_tracker` is required with allow_2pc.
   // REQUIRES: *mu is held on entry.
   Status LogAndApplyFlushResults(
@@ -2351,13 +2351,6 @@ class VersionSet {
   // The log number of `cfd` after the edits in `batch_log_numbers`.
   static uint64_t LogNumberAfterBatch(const ColumnFamilyData& cfd,
                                       const BatchLogNumbers& batch_log_numbers);
-  // If the flush edits in `edit_list` leave `cfd` with no unflushed data,
-  // advances the last log number among them to the current WAL.
-  // REQUIRES: DB mutex held, and `batch_log_numbers` does not include the
-  // edits in `edit_list`.
-  void MaybeAdvanceLogNumberOfFlushedCf(
-      ColumnFamilyData* cfd, const autovector<VersionEdit*>& edit_list,
-      const BatchLogNumbers& batch_log_numbers) const;
   // The min_log_number_to_keep for recovery after the edits in
   // `batch_log_numbers`. `prep_tracker` is required with allow_2pc.
   // REQUIRES: DB mutex held.

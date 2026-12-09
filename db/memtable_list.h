@@ -482,11 +482,12 @@ class MemTableList {
   uint64_t PrecomputeMinLogContainingPrepSection(uint64_t log_number) const;
 
   // Returns whether a memtable in the list is not flushed as of column family
-  // log number `log_number`: its flush has not completed, or the edit that
-  // commits it sets a larger log number. A memtable holds data only from WALs
-  // older than its GetNextLogNumber(), which the edit that commits it sets as
-  // the log number. That alone does not suffice, because a memtable sealed
-  // while the WAL is empty gets the same GetNextLogNumber() as the one before.
+  // log number `log_number`: its flush has not completed, or its
+  // GetNextLogNumber() is larger. A memtable holds data only from WALs older
+  // than its GetNextLogNumber(), which the edit that commits it sets as the
+  // log number. Memtables commit oldest first, so one that counts as flushed
+  // before its own commit was sealed while the WAL was empty, with the same
+  // GetNextLogNumber() as the one before, and holds no data from any WAL.
   // REQUIRES: db mutex held.
   bool HasUnflushedData(uint64_t log_number) const;
 
