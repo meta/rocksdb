@@ -4003,7 +4003,7 @@ class DBImpl : public DB
   // (i.e. whenever a flush is done, even if it didn't make any progress)
   // * whenever there is an error in background purge, flush or compaction
   // * whenever num_running_ingest_file_ goes to 0.
-  // * whenever ingestion_install_epoch_ becomes even.
+  // * whenever ingestion_state_counter_ becomes even.
   // * whenever pending_purge_obsolete_files_ goes to 0.
   // * whenever disable_delete_obsolete_files_ goes to 0.
   // * whenever SetOptions successfully updates options.
@@ -4452,12 +4452,11 @@ class DBImpl : public DB
   // that have not been committed or destroyed yet.
   std::atomic<uint32_t> num_outstanding_prepared_ingestions_{0};
 
-  // Counts the starts and ends of ingestion installs. It is not a
-  // SequenceNumber, and not a published read state or a version of
-  // SuperVersions. It goes up by 1 when a successful ingestion commit starts to
-  // install its files (the value becomes odd), and by 1 again when that install
-  // is done (the value becomes even). Preparing an ingestion, and a commit that
-  // fails or is rejected, do not change it.
+  // Counts the start and the end of each successful ingestion install, so it is
+  // odd while an install is in progress. It goes up by 1 when a successful
+  // ingestion commit starts to install its files, and by 1 again when that
+  // install is done. Preparing an ingestion, and a commit that fails or is
+  // rejected, do not change it.
   //
   // A multi column family read without a snapshot (MultiCFSnapshot()) uses it
   // to tell whether an ingestion may have changed what the read sees. The
@@ -4472,7 +4471,7 @@ class DBImpl : public DB
   // the ingestion that holds the write thread changes it, so at most one
   // ingestion is installed at a time. MultiCFSnapshot() explains why a read
   // needs it and how it uses it.
-  std::atomic<uint64_t> ingestion_install_epoch_{0};
+  std::atomic<uint64_t> ingestion_state_counter_{0};
 
   WalManager wal_manager_;
 
