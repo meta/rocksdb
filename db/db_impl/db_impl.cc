@@ -4866,6 +4866,10 @@ void DBImpl::MultiGetWithCallbackImpl(
       &cf_sv_pairs,
       /* extra_sv_ref */ false, &consistent_seqnum, &sv_from_thread_local);
   if (!s.ok()) {
+    // No key was read, so every key gets the error.
+    for (KeyContext* key : *sorted_keys) {
+      *key->s = s;
+    }
     return;
   }
 #ifndef NDEBUG

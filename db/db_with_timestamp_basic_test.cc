@@ -11,6 +11,7 @@
 #include "port/stack_trace.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/utilities/debug.h"
+#include "rocksdb/utilities/write_batch_with_index.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
 #include "test_util/sync_point.h"
@@ -4227,6 +4228,71 @@ TEST_F(DBBasicTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {
     for (const auto& status : statuses) {
       ASSERT_TRUE(status.IsInvalidArgument());
     }
+  }
+
+  // MultiGetEntity() with multiple column families
+  {
+    Slice keys[] = {"foo", "foo"};
+    PinnableWideColumns results[2];
+    Status statuses[2];
+    db_->MultiGetEntity(read_opts, /*num_keys=*/2, &column_families[0],
+                        &keys[0], &results[0], &statuses[0],
+                        /*sorted_input=*/false);
+    for (const auto& status : statuses) {
+      EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    }
+  }
+
+  // MultiGetEntity() with one column family
+  {
+    Slice keys[] = {"foo"};
+    PinnableWideColumns results[1];
+    Status statuses[1];
+    db_->MultiGetEntity(read_opts, db_->DefaultColumnFamily(), /*num_keys=*/1,
+                        &keys[0], &results[0], &statuses[0],
+                        /*sorted_input=*/false);
+    EXPECT_TRUE(statuses[0].IsInvalidArgument()) << statuses[0].ToString();
+  }
+
+  // WriteBatchWithIndex::MultiGetFromBatchAndDB() and
+  // MultiGetEntityFromBatchAndDB(), with one key that the batch resolves and
+  // two keys that must be read from the DB. Only the two DB keys get the error;
+  // the batch key keeps its value.
+  for (bool entity : {false, true}) {
+    SCOPED_TRACE(entity ? "MultiGetEntityFromBatchAndDB"
+                        : "MultiGetFromBatchAndDB");
+    WriteBatchWithIndex batch(options.comparator, /*reserved_bytes=*/0,
+                              /*overwrite_key=*/true);
+    // WriteBatchWithIndex::Put() with a timestamp is not implemented; the batch
+    // index lookup uses the user key without a timestamp.
+    ASSERT_OK(batch.Put(db_->DefaultColumnFamily(), "bar", "batch_val"));
+    Slice keys[] = {"bar", "foo", "zoo"};
+    Status statuses[3];
+    std::string bar_value;
+    if (entity) {
+      PinnableWideColumns results[3];
+      batch.MultiGetEntityFromBatchAndDB(
+          db_.get(), read_opts, db_->DefaultColumnFamily(), /*num_keys=*/3,
+          &keys[0], &results[0], &statuses[0], /*sorted_input=*/false);
+      if (statuses[0].ok()) {
+        bar_value = results[0].columns().empty()
+                        ? std::string()
+                        : results[0].columns()[0].value().ToString();
+      }
+    } else {
+      PinnableSlice values[3];
+      batch.MultiGetFromBatchAndDB(db_.get(), read_opts,
+                                   db_->DefaultColumnFamily(), /*num_keys=*/3,
+                                   &keys[0], &values[0], &statuses[0],
+                                   /*sorted_input=*/false);
+      if (statuses[0].ok()) {
+        bar_value = values[0].ToString();
+      }
+    }
+    EXPECT_OK(statuses[0]);
+    EXPECT_EQ("batch_val", bar_value);
+    EXPECT_TRUE(statuses[1].IsInvalidArgument()) << statuses[1].ToString();
+    EXPECT_TRUE(statuses[2].IsInvalidArgument()) << statuses[2].ToString();
   }
 
   // NewIterator()
