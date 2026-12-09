@@ -765,6 +765,7 @@ def _dump_record(struct_name: str, header: Path) -> dict:
         _CLANG_BINARY,
         "-std=c++20",
         "-Wno-pragma-once-outside-header",
+        "-fparse-all-comments",
         "-I.",
         "-I./include",
         "-x",
