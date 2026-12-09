@@ -1725,15 +1725,9 @@ bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
     return false;
   }
 
-  valid_ = true;
-
-  if (!MergeWithPlainBaseValue(blob_state_->reader.GetBlobValue(), user_key)) {
-    return false;
-  }
-
-  blob_state_.Reset();
-
-  return true;
+  // The merge result can alias the fetched value. Keep it until the iterator
+  // moves.
+  return MergeWithPlainBaseValue(blob_state_->reader.GetBlobValue(), user_key);
 }
 
 bool DBIter::MergeWithWideColumnBaseValue(const Slice& entity,
