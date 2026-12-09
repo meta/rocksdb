@@ -2003,10 +2003,16 @@ Status DBImplSecondary::CompactWithoutInstallation(
   std::unique_ptr<Compaction> c;
   assert(cfd->compaction_picker());
   std::optional<SequenceNumber> earliest_snapshot = std::nullopt;
-  // Standalone Range Deletion Optimization is only supported in Universal
-  // Compactions - https://github.com/meta/rocksdb/pull/13078
+  // An earliest snapshot turns on whole-file filtering (the standalone range
+  // deletion optimization, https://github.com/meta/rocksdb/pull/13078): the
+  // Compaction leaves out input files that a standalone range tombstone fully
+  // covers. It is only supported in universal compaction, and not with
+  // user-defined timestamps, because it compares file boundaries without
+  // timestamps. The primary never uses it with timestamps (see
+  // UniversalCompactionBuilder), so the worker must not either.
   if (cfd->GetLatestCFOptions().compaction_style ==
-      CompactionStyle::kCompactionStyleUniversal) {
+          CompactionStyle::kCompactionStyleUniversal &&
+      cfd->user_comparator()->timestamp_size() == 0) {
     earliest_snapshot = !job_context.snapshot_seqs.empty()
                             ? job_context.snapshot_seqs.front()
                             : kMaxSequenceNumber;
