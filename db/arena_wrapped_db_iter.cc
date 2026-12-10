@@ -318,6 +318,29 @@ Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
   // it.
   SuperVersion* sv = GetReferencedSuperVersionForRefresh();
   assert(sv->version_number >= sv_number);
+  TEST_SYNC_POINT("ArenaWrappedDBIter::DoRefresh:AfterRefSV");
+  // Read the sequence number after referencing the SuperVersion (see
+  // DBImpl::SuperVersionMissesIngestion()). Without a snapshot, it is read
+  // here. With a snapshot, it is read after the timestamp check below, which
+  // must run before the snapshot is read.
+  SequenceNumber read_seq = 0;
+  if (snapshot == nullptr) {
+    read_seq = GetSeqNum(db_impl_, snapshot);
+    // See DBImpl::SuperVersionMissesIngestion(). The sequence number is read
+    // again after the new reference, so that it is read after the reference,
+    // like the first one. The in-place path of Refresh() needs no such loop.
+    // An iterator can convert a run over a delete in an ingested file only
+    // after the ingestion installs its SuperVersion: a conversion takes the
+    // column family's ingestion lock (ColumnFamilyData::ingest_sst_lock_), and
+    // the ingestion holds that lock until after the install. So when the
+    // in-place path reloads the memtable range tombstones and gets such a
+    // conversion, its next check of the SuperVersion number sees the new number
+    // and rebuilds through this function.
+    while (DBImpl::SuperVersionMissesIngestion(*cfd_, *sv)) {
+      sv = db_impl_->ReplaceSuperVersionMissingIngestion(cfd_, sv);
+      read_seq = GetSeqNum(db_impl_, snapshot);
+    }
+  }
   // A read with ReadOptions::timestamp must not read history that sv has
   // already collapsed. This is the same check as in DBImpl::NewIterator(), and
   // it runs before the snapshot is read, in the same order. After a rejected
@@ -336,9 +359,9 @@ Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
       return s;
     }
   }
-  // Read the sequence number right after choosing the SuperVersion, as
-  // DBImpl::NewIteratorImpl() does: see the comment there.
-  const SequenceNumber read_seq = GetSeqNum(db_impl_, snapshot);
+  if (snapshot != nullptr) {
+    read_seq = GetSeqNum(db_impl_, snapshot);
+  }
   // Nothing above changes the iterator. From DestroyDBIterAndArena() on, an
   // error leaves the iterator in error. So a check that can reject sv must go
   // above this point, where returning (after releasing sv) leaves the
