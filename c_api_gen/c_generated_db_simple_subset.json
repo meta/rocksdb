@@ -22,733 +22,787 @@
         "comment": "DB data operations"
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_put",
-        "call_expr": "db->rep->Put",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "val",
-            "len_name": "vallen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)",
-          "Slice(val, vallen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_put",
+          "call_expr": "db->rep->Put",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "val",
+              "len_name": "vallen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)",
+            "Slice(val, vallen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_put_cf",
-        "call_expr": "db->rep->Put",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "val",
-            "len_name": "vallen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)",
-          "Slice(val, vallen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_put_cf",
+          "call_expr": "db->rep->Put",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "val",
+              "len_name": "vallen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)",
+            "Slice(val, vallen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_delete",
-        "call_expr": "db->rep->Delete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_delete",
+          "call_expr": "db->rep->Delete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_delete_cf",
-        "call_expr": "db->rep->Delete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_delete_cf",
+          "call_expr": "db->rep->Delete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_merge",
-        "call_expr": "db->rep->Merge",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "val",
-            "len_name": "vallen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)",
-          "Slice(val, vallen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_merge",
+          "call_expr": "db->rep->Merge",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "val",
+              "len_name": "vallen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)",
+            "Slice(val, vallen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_merge_cf",
-        "call_expr": "db->rep->Merge",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "val",
-            "len_name": "vallen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)",
-          "Slice(val, vallen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_merge_cf",
+          "call_expr": "db->rep->Merge",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "val",
+              "len_name": "vallen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)",
+            "Slice(val, vallen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_write",
-        "call_expr": "db->rep->Write",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_writebatch_t*",
-            "name": "batch"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "&batch->rep"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_write",
+          "call_expr": "db->rep->Write",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_writebatch_t*",
+              "name": "batch"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "&batch->rep"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_put_with_ts",
-        "call_expr": "db->rep->Put",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "ts",
-            "len_name": "tslen"
-          },
-          {
-            "kind": "slice",
-            "name": "val",
-            "len_name": "vallen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)",
-          "Slice(ts, tslen)",
-          "Slice(val, vallen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_put_with_ts",
+          "call_expr": "db->rep->Put",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "ts",
+              "len_name": "tslen"
+            },
+            {
+              "kind": "slice",
+              "name": "val",
+              "len_name": "vallen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)",
+            "Slice(ts, tslen)",
+            "Slice(val, vallen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_put_cf_with_ts",
-        "call_expr": "db->rep->Put",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "ts",
-            "len_name": "tslen"
-          },
-          {
-            "kind": "slice",
-            "name": "val",
-            "len_name": "vallen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)",
-          "Slice(ts, tslen)",
-          "Slice(val, vallen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_put_cf_with_ts",
+          "call_expr": "db->rep->Put",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "ts",
+              "len_name": "tslen"
+            },
+            {
+              "kind": "slice",
+              "name": "val",
+              "len_name": "vallen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)",
+            "Slice(ts, tslen)",
+            "Slice(val, vallen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_delete_with_ts",
-        "call_expr": "db->rep->Delete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "ts",
-            "len_name": "tslen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)",
-          "Slice(ts, tslen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_delete_with_ts",
+          "call_expr": "db->rep->Delete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "ts",
+              "len_name": "tslen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)",
+            "Slice(ts, tslen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_delete_cf_with_ts",
-        "call_expr": "db->rep->Delete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "ts",
-            "len_name": "tslen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)",
-          "Slice(ts, tslen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_delete_cf_with_ts",
+          "call_expr": "db->rep->Delete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "ts",
+              "len_name": "tslen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)",
+            "Slice(ts, tslen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_singledelete",
-        "call_expr": "db->rep->SingleDelete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_singledelete",
+          "call_expr": "db->rep->SingleDelete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_singledelete_cf",
-        "call_expr": "db->rep->SingleDelete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_singledelete_cf",
+          "call_expr": "db->rep->SingleDelete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_singledelete_with_ts",
-        "call_expr": "db->rep->SingleDelete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "ts",
-            "len_name": "tslen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "Slice(key, keylen)",
-          "Slice(ts, tslen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_singledelete_with_ts",
+          "call_expr": "db->rep->SingleDelete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "ts",
+              "len_name": "tslen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "Slice(key, keylen)",
+            "Slice(ts, tslen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_singledelete_cf_with_ts",
-        "call_expr": "db->rep->SingleDelete",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "key",
-            "len_name": "keylen"
-          },
-          {
-            "kind": "slice",
-            "name": "ts",
-            "len_name": "tslen"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(key, keylen)",
-          "Slice(ts, tslen)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_singledelete_cf_with_ts",
+          "call_expr": "db->rep->SingleDelete",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "key",
+              "len_name": "keylen"
+            },
+            {
+              "kind": "slice",
+              "name": "ts",
+              "len_name": "tslen"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(key, keylen)",
+            "Slice(ts, tslen)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_delete_range_cf",
-        "call_expr": "db->rep->DeleteRange",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_writeoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          },
-          {
-            "kind": "slice",
-            "name": "start_key",
-            "len_name": "start_key_len"
-          },
-          {
-            "kind": "slice",
-            "name": "end_key",
-            "len_name": "end_key_len"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep",
-          "Slice(start_key, start_key_len)",
-          "Slice(end_key, end_key_len)"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_delete_range_cf",
+          "call_expr": "db->rep->DeleteRange",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_writeoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            },
+            {
+              "kind": "slice",
+              "name": "start_key",
+              "len_name": "start_key_len"
+            },
+            {
+              "kind": "slice",
+              "name": "end_key",
+              "len_name": "end_key_len"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep",
+            "Slice(start_key, start_key_len)",
+            "Slice(end_key, end_key_len)"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_flush",
-        "call_expr": "db->rep->Flush",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_flushoptions_t*",
-            "name": "options"
-          }
-        ],
-        "method_args": [
-          "options->rep"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_flush",
+          "call_expr": "db->rep->Flush",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_flushoptions_t*",
+              "name": "options"
+            }
+          ],
+          "method_args": [
+            "options->rep"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_flush_cf",
-        "call_expr": "db->rep->Flush",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_flushoptions_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_column_family_handle_t*",
-            "name": "column_family"
-          }
-        ],
-        "method_args": [
-          "options->rep",
-          "column_family->rep"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_flush_cf",
+          "call_expr": "db->rep->Flush",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_flushoptions_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_column_family_handle_t*",
+              "name": "column_family"
+            }
+          ],
+          "method_args": [
+            "options->rep",
+            "column_family->rep"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_flush_wal",
-        "call_expr": "db->rep->FlushWAL",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "unsigned char",
-            "name": "sync"
-          }
-        ],
-        "method_args": [
-          "sync"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_flush_wal",
+          "call_expr": "db->rep->FlushWAL",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "unsigned char",
+              "name": "sync"
+            }
+          ],
+          "method_args": [
+            "sync"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_pause_background_work",
-        "call_expr": "db->rep->PauseBackgroundWork",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          }
-        ],
-        "method_args": []
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_pause_background_work",
+          "call_expr": "db->rep->PauseBackgroundWork",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            }
+          ],
+          "method_args": []
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_continue_background_work",
-        "call_expr": "db->rep->ContinueBackgroundWork",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          }
-        ],
-        "method_args": []
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_continue_background_work",
+          "call_expr": "db->rep->ContinueBackgroundWork",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            }
+          ],
+          "method_args": []
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_disable_file_deletions",
-        "call_expr": "db->rep->DisableFileDeletions",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          }
-        ],
-        "method_args": []
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_disable_file_deletions",
+          "call_expr": "db->rep->DisableFileDeletions",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            }
+          ],
+          "method_args": []
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_enable_file_deletions",
-        "call_expr": "db->rep->EnableFileDeletions",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          }
-        ],
-        "method_args": []
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_enable_file_deletions",
+          "call_expr": "db->rep->EnableFileDeletions",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            }
+          ],
+          "method_args": []
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_verify_checksum",
-        "call_expr": "db->rep->VerifyChecksum",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          }
-        ],
-        "method_args": []
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_verify_checksum",
+          "call_expr": "db->rep->VerifyChecksum",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            }
+          ],
+          "method_args": []
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_verify_file_checksums",
-        "call_expr": "db->rep->VerifyFileChecksums",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "rocksdb_t*",
-            "name": "db"
-          }
-        ],
-        "method_args": [
-          "ReadOptions()"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_verify_file_checksums",
+          "call_expr": "db->rep->VerifyFileChecksums",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "rocksdb_t*",
+              "name": "db"
+            }
+          ],
+          "method_args": [
+            "ReadOptions()"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_destroy_db",
-        "call_expr": "DestroyDB",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_options_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const char*",
-            "name": "name"
-          }
-        ],
-        "method_args": [
-          "name",
-          "options->rep"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_destroy_db",
+          "call_expr": "DestroyDB",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_options_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const char*",
+              "name": "name"
+            }
+          ],
+          "method_args": [
+            "name",
+            "options->rep"
+          ]
+        }
       },
       {
-        "kind": "status_method",
-        "name": "rocksdb_repair_db",
-        "call_expr": "RepairDB",
-        "params": [
-          {
-            "kind": "scalar",
-            "c_type": "const rocksdb_options_t*",
-            "name": "options"
-          },
-          {
-            "kind": "scalar",
-            "c_type": "const char*",
-            "name": "name"
-          }
-        ],
-        "method_args": [
-          "name",
-          "options->rep"
-        ]
+        "fn": {
+          "kind": "status_method",
+          "name": "rocksdb_repair_db",
+          "call_expr": "RepairDB",
+          "params": [
+            {
+              "kind": "scalar",
+              "c_type": "const rocksdb_options_t*",
+              "name": "options"
+            },
+            {
+              "kind": "scalar",
+              "c_type": "const char*",
+              "name": "name"
+            }
+          ],
+          "method_args": [
+            "name",
+            "options->rep"
+          ]
+        }
       }
     ]

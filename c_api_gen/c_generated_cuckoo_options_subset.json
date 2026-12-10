@@ -22,12 +22,14 @@
         "comment": "CuckooOptions simple"
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_cuckoo_options_set_hash_ratio",
-        "receiver_type": "rocksdb_cuckoo_table_options_t*",
-        "receiver_name": "options",
-        "value_type": "double",
-        "value_name": "v",
-        "field": "options->rep.hash_table_ratio"
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_cuckoo_options_set_hash_ratio",
+          "receiver_type": "rocksdb_cuckoo_table_options_t*",
+          "receiver_name": "options",
+          "value_type": "double",
+          "value_name": "v",
+          "field": "options->rep.hash_table_ratio"
+        }
       }
     ]

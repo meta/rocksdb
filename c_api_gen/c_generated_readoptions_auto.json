@@ -32,999 +32,1091 @@
         }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_deadline",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "uint64_t",
-        "value_name": "microseconds",
-        "field": "opt->rep.deadline",
-        "value_expr": "std::chrono::microseconds(microseconds)",
-        "comments": [
-          [
-            " Deadline for completing an API call (Get/MultiGet/Seek/Next for now)",
-            " in microseconds.",
-            " It should be set to microseconds since epoch, i.e, gettimeofday or",
-            " equivalent plus allowed duration in microseconds. The best way is to use",
-            " env->NowMicros() + some timeout.",
-            " This is best efforts. The call may exceed the deadline if there is IO",
-            " involved and the file system doesn't support deadlines, or due to",
-            " checking for deadline periodically rather than for every key if",
-            " processing a batch"
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_deadline",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "uint64_t",
+          "value_name": "microseconds",
+          "field": "opt->rep.deadline",
+          "value_expr": "std::chrono::microseconds(microseconds)",
+          "comments": [
+            [
+              " Deadline for completing an API call (Get/MultiGet/Seek/Next for now)",
+              " in microseconds.",
+              " It should be set to microseconds since epoch, i.e, gettimeofday or",
+              " equivalent plus allowed duration in microseconds. The best way is to use",
+              " env->NowMicros() + some timeout.",
+              " This is best efforts. The call may exceed the deadline if there is IO",
+              " involved and the file system doesn't support deadlines, or due to",
+              " checking for deadline periodically rather than for every key if",
+              " processing a batch"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_deadline",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "uint64_t",
-        "expr": "opt->rep.deadline.count()",
-        "comments": [
-          [
-            " Deadline for completing an API call (Get/MultiGet/Seek/Next for now)",
-            " in microseconds.",
-            " It should be set to microseconds since epoch, i.e, gettimeofday or",
-            " equivalent plus allowed duration in microseconds. The best way is to use",
-            " env->NowMicros() + some timeout.",
-            " This is best efforts. The call may exceed the deadline if there is IO",
-            " involved and the file system doesn't support deadlines, or due to",
-            " checking for deadline periodically rather than for every key if",
-            " processing a batch"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_deadline",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "uint64_t",
+          "expr": "opt->rep.deadline.count()",
+          "comments": [
+            [
+              " Deadline for completing an API call (Get/MultiGet/Seek/Next for now)",
+              " in microseconds.",
+              " It should be set to microseconds since epoch, i.e, gettimeofday or",
+              " equivalent plus allowed duration in microseconds. The best way is to use",
+              " env->NowMicros() + some timeout.",
+              " This is best efforts. The call may exceed the deadline if there is IO",
+              " involved and the file system doesn't support deadlines, or due to",
+              " checking for deadline periodically rather than for every key if",
+              " processing a batch"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_io_timeout",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "uint64_t",
-        "value_name": "microseconds",
-        "field": "opt->rep.io_timeout",
-        "value_expr": "std::chrono::microseconds(microseconds)",
-        "comments": [
-          [
-            " A timeout in microseconds to be passed to the underlying FileSystem for",
-            " reads. As opposed to deadline, this determines the timeout for each",
-            " individual file read request. If a MultiGet/Get/Seek/Next etc call",
-            " results in multiple reads, each read can last up to io_timeout us."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_io_timeout",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "uint64_t",
+          "value_name": "microseconds",
+          "field": "opt->rep.io_timeout",
+          "value_expr": "std::chrono::microseconds(microseconds)",
+          "comments": [
+            [
+              " A timeout in microseconds to be passed to the underlying FileSystem for",
+              " reads. As opposed to deadline, this determines the timeout for each",
+              " individual file read request. If a MultiGet/Get/Seek/Next etc call",
+              " results in multiple reads, each read can last up to io_timeout us."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_io_timeout",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "uint64_t",
-        "expr": "opt->rep.io_timeout.count()",
-        "comments": [
-          [
-            " A timeout in microseconds to be passed to the underlying FileSystem for",
-            " reads. As opposed to deadline, this determines the timeout for each",
-            " individual file read request. If a MultiGet/Get/Seek/Next etc call",
-            " results in multiple reads, each read can last up to io_timeout us."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_io_timeout",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "uint64_t",
+          "expr": "opt->rep.io_timeout.count()",
+          "comments": [
+            [
+              " A timeout in microseconds to be passed to the underlying FileSystem for",
+              " reads. As opposed to deadline, this determines the timeout for each",
+              " individual file read request. If a MultiGet/Get/Seek/Next etc call",
+              " results in multiple reads, each read can last up to io_timeout us."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_read_tier",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "int",
-        "value_name": "v",
-        "field": "opt->rep.read_tier",
-        "value_expr": "static_cast<decltype(opt->rep.read_tier)>(v)",
-        "comments": [
-          [
-            " Specify if this read request should process data that ALREADY",
-            " resides on a particular cache. If the required data is not",
-            " found at the specified cache, then Status::Incomplete is returned."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_read_tier",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "int",
+          "value_name": "v",
+          "field": "opt->rep.read_tier",
+          "value_expr": "static_cast<decltype(opt->rep.read_tier)>(v)",
+          "comments": [
+            [
+              " Specify if this read request should process data that ALREADY",
+              " resides on a particular cache. If the required data is not",
+              " found at the specified cache, then Status::Incomplete is returned."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_read_tier",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "int",
-        "expr": "static_cast<int>(opt->rep.read_tier)",
-        "comments": [
-          [
-            " Specify if this read request should process data that ALREADY",
-            " resides on a particular cache. If the required data is not",
-            " found at the specified cache, then Status::Incomplete is returned."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_read_tier",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "int",
+          "expr": "static_cast<int>(opt->rep.read_tier)",
+          "comments": [
+            [
+              " Specify if this read request should process data that ALREADY",
+              " resides on a particular cache. If the required data is not",
+              " found at the specified cache, then Status::Incomplete is returned."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_rate_limiter_priority",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "int",
-        "value_name": "v",
-        "field": "opt->rep.rate_limiter_priority",
-        "value_expr": "static_cast<decltype(opt->rep.rate_limiter_priority)>(v)",
-        "comments": [
-          [
-            " For file reads associated with this option, charge the internal rate",
-            " limiter (see `DBOptions::rate_limiter`) at the specified priority. The",
-            " special value `Env::IO_TOTAL` disables charging the rate limiter."
-          ],
-          [
-            " The rate limiting is bypassed no matter this option's value for file reads",
-            " on plain tables (these can exist when `ColumnFamilyOptions::table_factory`",
-            " is a `PlainTableFactory`) and cuckoo tables (these can exist when",
-            " `ColumnFamilyOptions::table_factory` is a `CuckooTableFactory`)."
-          ],
-          [
-            " The bytes charged to rate limiter may not exactly match the file read bytes",
-            " since there are some seemingly insignificant reads, like for file",
-            " headers/footers, that we currently do not charge to rate limiter."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_rate_limiter_priority",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "int",
+          "value_name": "v",
+          "field": "opt->rep.rate_limiter_priority",
+          "value_expr": "static_cast<decltype(opt->rep.rate_limiter_priority)>(v)",
+          "comments": [
+            [
+              " For file reads associated with this option, charge the internal rate",
+              " limiter (see `DBOptions::rate_limiter`) at the specified priority. The",
+              " special value `Env::IO_TOTAL` disables charging the rate limiter."
+            ],
+            [
+              " The rate limiting is bypassed no matter this option's value for file reads",
+              " on plain tables (these can exist when `ColumnFamilyOptions::table_factory`",
+              " is a `PlainTableFactory`) and cuckoo tables (these can exist when",
+              " `ColumnFamilyOptions::table_factory` is a `CuckooTableFactory`)."
+            ],
+            [
+              " The bytes charged to rate limiter may not exactly match the file read bytes",
+              " since there are some seemingly insignificant reads, like for file",
+              " headers/footers, that we currently do not charge to rate limiter."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_rate_limiter_priority",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "int",
-        "expr": "static_cast<int>(opt->rep.rate_limiter_priority)",
-        "comments": [
-          [
-            " For file reads associated with this option, charge the internal rate",
-            " limiter (see `DBOptions::rate_limiter`) at the specified priority. The",
-            " special value `Env::IO_TOTAL` disables charging the rate limiter."
-          ],
-          [
-            " The rate limiting is bypassed no matter this option's value for file reads",
-            " on plain tables (these can exist when `ColumnFamilyOptions::table_factory`",
-            " is a `PlainTableFactory`) and cuckoo tables (these can exist when",
-            " `ColumnFamilyOptions::table_factory` is a `CuckooTableFactory`)."
-          ],
-          [
-            " The bytes charged to rate limiter may not exactly match the file read bytes",
-            " since there are some seemingly insignificant reads, like for file",
-            " headers/footers, that we currently do not charge to rate limiter."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_rate_limiter_priority",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "int",
+          "expr": "static_cast<int>(opt->rep.rate_limiter_priority)",
+          "comments": [
+            [
+              " For file reads associated with this option, charge the internal rate",
+              " limiter (see `DBOptions::rate_limiter`) at the specified priority. The",
+              " special value `Env::IO_TOTAL` disables charging the rate limiter."
+            ],
+            [
+              " The rate limiting is bypassed no matter this option's value for file reads",
+              " on plain tables (these can exist when `ColumnFamilyOptions::table_factory`",
+              " is a `PlainTableFactory`) and cuckoo tables (these can exist when",
+              " `ColumnFamilyOptions::table_factory` is a `CuckooTableFactory`)."
+            ],
+            [
+              " The bytes charged to rate limiter may not exactly match the file read bytes",
+              " since there are some seemingly insignificant reads, like for file",
+              " headers/footers, that we currently do not charge to rate limiter."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_value_size_soft_limit",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "uint64_t",
-        "value_name": "v",
-        "field": "opt->rep.value_size_soft_limit",
-        "comments": [
-          [
-            " Soft limit on the cumulative value size read by a single MultiGet, to bound",
-            " how much it buffers. It always makes progress: at least one key is read",
-            " even if its value alone exceeds the limit. Once the returned size exceeds",
-            " the limit, subsequent keys get status Aborted (so a caller can retry them,",
-            " and cannot loop forever on a single value that by itself exceeds the",
-            " limit)."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_value_size_soft_limit",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "uint64_t",
+          "value_name": "v",
+          "field": "opt->rep.value_size_soft_limit",
+          "comments": [
+            [
+              " Soft limit on the cumulative value size read by a single MultiGet, to bound",
+              " how much it buffers. It always makes progress: at least one key is read",
+              " even if its value alone exceeds the limit. Once the returned size exceeds",
+              " the limit, subsequent keys get status Aborted (so a caller can retry them,",
+              " and cannot loop forever on a single value that by itself exceeds the",
+              " limit)."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_value_size_soft_limit",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "uint64_t",
-        "expr": "opt->rep.value_size_soft_limit",
-        "comments": [
-          [
-            " Soft limit on the cumulative value size read by a single MultiGet, to bound",
-            " how much it buffers. It always makes progress: at least one key is read",
-            " even if its value alone exceeds the limit. Once the returned size exceeds",
-            " the limit, subsequent keys get status Aborted (so a caller can retry them,",
-            " and cannot loop forever on a single value that by itself exceeds the",
-            " limit)."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_value_size_soft_limit",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "uint64_t",
+          "expr": "opt->rep.value_size_soft_limit",
+          "comments": [
+            [
+              " Soft limit on the cumulative value size read by a single MultiGet, to bound",
+              " how much it buffers. It always makes progress: at least one key is read",
+              " even if its value alone exceeds the limit. Once the returned size exceeds",
+              " the limit, subsequent keys get status Aborted (so a caller can retry them,",
+              " and cannot loop forever on a single value that by itself exceeds the",
+              " limit)."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_verify_checksums",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.verify_checksums",
-        "comments": [
-          [
-            " If true, all data read from underlying storage will be",
-            " verified against corresponding checksums."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_verify_checksums",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.verify_checksums",
+          "comments": [
+            [
+              " If true, all data read from underlying storage will be",
+              " verified against corresponding checksums."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_verify_checksums",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.verify_checksums",
-        "comments": [
-          [
-            " If true, all data read from underlying storage will be",
-            " verified against corresponding checksums."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_verify_checksums",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.verify_checksums",
+          "comments": [
+            [
+              " If true, all data read from underlying storage will be",
+              " verified against corresponding checksums."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_fill_cache",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.fill_cache",
-        "comments": [
-          [
-            " Should the \"data block\"/\"index block\" read for this iteration be placed in",
-            " block cache?",
-            " Callers may wish to set this field to false for bulk scans.",
-            " This would help not to the change eviction order of existing items in the",
-            " block cache."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_fill_cache",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.fill_cache",
+          "comments": [
+            [
+              " Should the \"data block\"/\"index block\" read for this iteration be placed in",
+              " block cache?",
+              " Callers may wish to set this field to false for bulk scans.",
+              " This would help not to the change eviction order of existing items in the",
+              " block cache."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_fill_cache",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.fill_cache",
-        "comments": [
-          [
-            " Should the \"data block\"/\"index block\" read for this iteration be placed in",
-            " block cache?",
-            " Callers may wish to set this field to false for bulk scans.",
-            " This would help not to the change eviction order of existing items in the",
-            " block cache."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_fill_cache",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.fill_cache",
+          "comments": [
+            [
+              " Should the \"data block\"/\"index block\" read for this iteration be placed in",
+              " block cache?",
+              " Callers may wish to set this field to false for bulk scans.",
+              " This would help not to the change eviction order of existing items in the",
+              " block cache."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_ignore_range_deletions",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.ignore_range_deletions",
-        "comments": [
-          [
-            " DEPRECATED: This option might be removed in a future release.",
-            " There should be no noticeable performance difference whether this option",
-            " is turned on or off when a DB does not use DeleteRange()."
-          ],
-          [
-            " If true, range tombstones handling will be skipped in key lookup paths.",
-            " For DB instances that don't use DeleteRange() calls, this setting can",
-            " be used to optimize the read performance.",
-            " Note that, if this assumption (of no previous DeleteRange() calls) is",
-            " broken, stale keys could be served in read paths."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_ignore_range_deletions",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.ignore_range_deletions",
+          "comments": [
+            [
+              " DEPRECATED: This option might be removed in a future release.",
+              " There should be no noticeable performance difference whether this option",
+              " is turned on or off when a DB does not use DeleteRange()."
+            ],
+            [
+              " If true, range tombstones handling will be skipped in key lookup paths.",
+              " For DB instances that don't use DeleteRange() calls, this setting can",
+              " be used to optimize the read performance.",
+              " Note that, if this assumption (of no previous DeleteRange() calls) is",
+              " broken, stale keys could be served in read paths."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_ignore_range_deletions",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.ignore_range_deletions",
-        "comments": [
-          [
-            " DEPRECATED: This option might be removed in a future release.",
-            " There should be no noticeable performance difference whether this option",
-            " is turned on or off when a DB does not use DeleteRange()."
-          ],
-          [
-            " If true, range tombstones handling will be skipped in key lookup paths.",
-            " For DB instances that don't use DeleteRange() calls, this setting can",
-            " be used to optimize the read performance.",
-            " Note that, if this assumption (of no previous DeleteRange() calls) is",
-            " broken, stale keys could be served in read paths."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_ignore_range_deletions",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.ignore_range_deletions",
+          "comments": [
+            [
+              " DEPRECATED: This option might be removed in a future release.",
+              " There should be no noticeable performance difference whether this option",
+              " is turned on or off when a DB does not use DeleteRange()."
+            ],
+            [
+              " If true, range tombstones handling will be skipped in key lookup paths.",
+              " For DB instances that don't use DeleteRange() calls, this setting can",
+              " be used to optimize the read performance.",
+              " Note that, if this assumption (of no previous DeleteRange() calls) is",
+              " broken, stale keys could be served in read paths."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_async_io",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.async_io",
-        "comments": [
-          [
-            " If async_io is enabled, RocksDB will prefetch some of data asynchronously.",
-            " RocksDB apply it if reads are sequential and its internal automatic",
-            " prefetching."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_async_io",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.async_io",
+          "comments": [
+            [
+              " If async_io is enabled, RocksDB will prefetch some of data asynchronously.",
+              " RocksDB apply it if reads are sequential and its internal automatic",
+              " prefetching."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_async_io",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.async_io",
-        "comments": [
-          [
-            " If async_io is enabled, RocksDB will prefetch some of data asynchronously.",
-            " RocksDB apply it if reads are sequential and its internal automatic",
-            " prefetching."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_async_io",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.async_io",
+          "comments": [
+            [
+              " If async_io is enabled, RocksDB will prefetch some of data asynchronously.",
+              " RocksDB apply it if reads are sequential and its internal automatic",
+              " prefetching."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_optimize_multiget_for_io",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.optimize_multiget_for_io",
-        "comments": [
-          [
-            " Experimental"
-          ],
-          [
-            " If async_io is set, then this flag controls whether we read SST files",
-            " in multiple levels asynchronously. Enabling this flag can help reduce",
-            " MultiGet latency by maximizing the number of SST files read in",
-            " parallel if the keys in the MultiGet batch are in different levels. It",
-            " comes at the expense of slightly higher CPU overhead."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_optimize_multiget_for_io",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.optimize_multiget_for_io",
+          "comments": [
+            [
+              " Experimental"
+            ],
+            [
+              " If async_io is set, then this flag controls whether we read SST files",
+              " in multiple levels asynchronously. Enabling this flag can help reduce",
+              " MultiGet latency by maximizing the number of SST files read in",
+              " parallel if the keys in the MultiGet batch are in different levels. It",
+              " comes at the expense of slightly higher CPU overhead."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_optimize_multiget_for_io",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.optimize_multiget_for_io",
-        "comments": [
-          [
-            " Experimental"
-          ],
-          [
-            " If async_io is set, then this flag controls whether we read SST files",
-            " in multiple levels asynchronously. Enabling this flag can help reduce",
-            " MultiGet latency by maximizing the number of SST files read in",
-            " parallel if the keys in the MultiGet batch are in different levels. It",
-            " comes at the expense of slightly higher CPU overhead."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_optimize_multiget_for_io",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.optimize_multiget_for_io",
+          "comments": [
+            [
+              " Experimental"
+            ],
+            [
+              " If async_io is set, then this flag controls whether we read SST files",
+              " in multiple levels asynchronously. Enabling this flag can help reduce",
+              " MultiGet latency by maximizing the number of SST files read in",
+              " parallel if the keys in the MultiGet batch are in different levels. It",
+              " comes at the expense of slightly higher CPU overhead."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_readahead_size",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "size_t",
-        "value_name": "v",
-        "field": "opt->rep.readahead_size",
-        "comments": [
-          [
-            " RocksDB does auto-readahead for iterators on noticing more than two reads",
-            " for a table file. The readahead starts at 8KB and doubles on every",
-            " additional read up to 256KB.",
-            " This option can help if most of the range scans are large, and if it is",
-            " determined that a larger readahead than that enabled by auto-readahead is",
-            " needed.",
-            " Using a large readahead size (> 2MB) can typically improve the performance",
-            " of forward iteration on spinning disks."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_readahead_size",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "size_t",
+          "value_name": "v",
+          "field": "opt->rep.readahead_size",
+          "comments": [
+            [
+              " RocksDB does auto-readahead for iterators on noticing more than two reads",
+              " for a table file. The readahead starts at 8KB and doubles on every",
+              " additional read up to 256KB.",
+              " This option can help if most of the range scans are large, and if it is",
+              " determined that a larger readahead than that enabled by auto-readahead is",
+              " needed.",
+              " Using a large readahead size (> 2MB) can typically improve the performance",
+              " of forward iteration on spinning disks."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_readahead_size",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "size_t",
-        "expr": "opt->rep.readahead_size",
-        "comments": [
-          [
-            " RocksDB does auto-readahead for iterators on noticing more than two reads",
-            " for a table file. The readahead starts at 8KB and doubles on every",
-            " additional read up to 256KB.",
-            " This option can help if most of the range scans are large, and if it is",
-            " determined that a larger readahead than that enabled by auto-readahead is",
-            " needed.",
-            " Using a large readahead size (> 2MB) can typically improve the performance",
-            " of forward iteration on spinning disks."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_readahead_size",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "size_t",
+          "expr": "opt->rep.readahead_size",
+          "comments": [
+            [
+              " RocksDB does auto-readahead for iterators on noticing more than two reads",
+              " for a table file. The readahead starts at 8KB and doubles on every",
+              " additional read up to 256KB.",
+              " This option can help if most of the range scans are large, and if it is",
+              " determined that a larger readahead than that enabled by auto-readahead is",
+              " needed.",
+              " Using a large readahead size (> 2MB) can typically improve the performance",
+              " of forward iteration on spinning disks."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_max_skippable_internal_keys",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "uint64_t",
-        "value_name": "v",
-        "field": "opt->rep.max_skippable_internal_keys",
-        "comments": [
-          [
-            " A threshold for the number of keys that can be skipped before failing an",
-            " iterator seek as incomplete. The default value of 0 should be used to",
-            " never fail a request as incomplete, even on skipping too many keys."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_max_skippable_internal_keys",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "uint64_t",
+          "value_name": "v",
+          "field": "opt->rep.max_skippable_internal_keys",
+          "comments": [
+            [
+              " A threshold for the number of keys that can be skipped before failing an",
+              " iterator seek as incomplete. The default value of 0 should be used to",
+              " never fail a request as incomplete, even on skipping too many keys."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_max_skippable_internal_keys",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "uint64_t",
-        "expr": "opt->rep.max_skippable_internal_keys",
-        "comments": [
-          [
-            " A threshold for the number of keys that can be skipped before failing an",
-            " iterator seek as incomplete. The default value of 0 should be used to",
-            " never fail a request as incomplete, even on skipping too many keys."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_max_skippable_internal_keys",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "uint64_t",
+          "expr": "opt->rep.max_skippable_internal_keys",
+          "comments": [
+            [
+              " A threshold for the number of keys that can be skipped before failing an",
+              " iterator seek as incomplete. The default value of 0 should be used to",
+              " never fail a request as incomplete, even on skipping too many keys."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_tailing",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.tailing",
-        "comments": [
-          [
-            " Specify to create a tailing iterator -- a special iterator that has a",
-            " view of the complete database (i.e. it can also be used to read newly",
-            " added data) and is optimized for sequential reads. It will return records",
-            " that were inserted into the database after the creation of the iterator."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_tailing",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.tailing",
+          "comments": [
+            [
+              " Specify to create a tailing iterator -- a special iterator that has a",
+              " view of the complete database (i.e. it can also be used to read newly",
+              " added data) and is optimized for sequential reads. It will return records",
+              " that were inserted into the database after the creation of the iterator."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_tailing",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.tailing",
-        "comments": [
-          [
-            " Specify to create a tailing iterator -- a special iterator that has a",
-            " view of the complete database (i.e. it can also be used to read newly",
-            " added data) and is optimized for sequential reads. It will return records",
-            " that were inserted into the database after the creation of the iterator."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_tailing",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.tailing",
+          "comments": [
+            [
+              " Specify to create a tailing iterator -- a special iterator that has a",
+              " view of the complete database (i.e. it can also be used to read newly",
+              " added data) and is optimized for sequential reads. It will return records",
+              " that were inserted into the database after the creation of the iterator."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_total_order_seek",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.total_order_seek",
-        "comments": [
-          [
-            " For iterators: turns off the implicit prefix seek that iterators with",
-            " default ReadOptions use when a prefix_extractor is set, so they return",
-            " keys in total order. prefix_same_as_start and auto_prefix_mode are",
-            " explicit requests and take precedence: with prefix_same_as_start (even",
-            " with total_order_seek=true) the iterator uses prefix seek and returns only",
-            " keys with the seek key's prefix, when the seek key is in the prefix",
-            " extractor's domain; with auto_prefix_mode, results are as in total",
-            " order. DBOptions::prefix_seek_opt_in_only forces this option on.",
-            " Also forces a total order index seek regardless of index format (e.g.",
-            " hash index). Some table formats (e.g. plain table) may not support this.",
-            " If true when calling Get(), we also skip prefix bloom when reading from",
-            " block based table, which only affects Get() performance."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_total_order_seek",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.total_order_seek",
+          "comments": [
+            [
+              " For iterators: turns off the implicit prefix seek that iterators with",
+              " default ReadOptions use when a prefix_extractor is set, so they return",
+              " keys in total order. prefix_same_as_start and auto_prefix_mode are",
+              " explicit requests and take precedence: with prefix_same_as_start (even",
+              " with total_order_seek=true) the iterator uses prefix seek and returns only",
+              " keys with the seek key's prefix, when the seek key is in the prefix",
+              " extractor's domain; with auto_prefix_mode, results are as in total",
+              " order. DBOptions::prefix_seek_opt_in_only forces this option on.",
+              " Also forces a total order index seek regardless of index format (e.g.",
+              " hash index). Some table formats (e.g. plain table) may not support this.",
+              " If true when calling Get(), we also skip prefix bloom when reading from",
+              " block based table, which only affects Get() performance."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_total_order_seek",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.total_order_seek",
-        "comments": [
-          [
-            " For iterators: turns off the implicit prefix seek that iterators with",
-            " default ReadOptions use when a prefix_extractor is set, so they return",
-            " keys in total order. prefix_same_as_start and auto_prefix_mode are",
-            " explicit requests and take precedence: with prefix_same_as_start (even",
-            " with total_order_seek=true) the iterator uses prefix seek and returns only",
-            " keys with the seek key's prefix, when the seek key is in the prefix",
-            " extractor's domain; with auto_prefix_mode, results are as in total",
-            " order. DBOptions::prefix_seek_opt_in_only forces this option on.",
-            " Also forces a total order index seek regardless of index format (e.g.",
-            " hash index). Some table formats (e.g. plain table) may not support this.",
-            " If true when calling Get(), we also skip prefix bloom when reading from",
-            " block based table, which only affects Get() performance."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_total_order_seek",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.total_order_seek",
+          "comments": [
+            [
+              " For iterators: turns off the implicit prefix seek that iterators with",
+              " default ReadOptions use when a prefix_extractor is set, so they return",
+              " keys in total order. prefix_same_as_start and auto_prefix_mode are",
+              " explicit requests and take precedence: with prefix_same_as_start (even",
+              " with total_order_seek=true) the iterator uses prefix seek and returns only",
+              " keys with the seek key's prefix, when the seek key is in the prefix",
+              " extractor's domain; with auto_prefix_mode, results are as in total",
+              " order. DBOptions::prefix_seek_opt_in_only forces this option on.",
+              " Also forces a total order index seek regardless of index format (e.g.",
+              " hash index). Some table formats (e.g. plain table) may not support this.",
+              " If true when calling Get(), we also skip prefix bloom when reading from",
+              " block based table, which only affects Get() performance."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_auto_prefix_mode",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.auto_prefix_mode",
-        "comments": [
-          [
-            " When true, by default use total_order_seek = true, and RocksDB can",
-            " selectively enable prefix seek mode if won't generate a different result",
-            " from total_order_seek, based on seek key, and iterator upper bound.",
-            " prefix_same_as_start takes precedence over auto_prefix_mode.",
-            " BUG: Using Comparator::IsSameLengthImmediateSuccessor and",
-            " SliceTransform::FullLengthEnabled to enable prefix mode in cases where",
-            " prefix of upper bound differs from prefix of seek key has a flaw.",
-            " If present in the DB, \"short keys\" (shorter than \"full length\" prefix)",
-            " can be omitted from auto_prefix_mode iteration when they would be present",
-            " in total_order_seek iteration, regardless of whether the short keys are",
-            " \"in domain\" of the prefix extractor. This is not an issue if no short",
-            " keys are added to DB or are not expected to be returned by such",
-            " iterators. (We are also assuming the new condition on",
-            " IsSameLengthImmediateSuccessor is satisfied; see its BUG section).",
-            " A bug example is in DBTest2::AutoPrefixMode1, search for \"BUG\"."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_auto_prefix_mode",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.auto_prefix_mode",
+          "comments": [
+            [
+              " When true, by default use total_order_seek = true, and RocksDB can",
+              " selectively enable prefix seek mode if won't generate a different result",
+              " from total_order_seek, based on seek key, and iterator upper bound.",
+              " prefix_same_as_start takes precedence over auto_prefix_mode.",
+              " BUG: Using Comparator::IsSameLengthImmediateSuccessor and",
+              " SliceTransform::FullLengthEnabled to enable prefix mode in cases where",
+              " prefix of upper bound differs from prefix of seek key has a flaw.",
+              " If present in the DB, \"short keys\" (shorter than \"full length\" prefix)",
+              " can be omitted from auto_prefix_mode iteration when they would be present",
+              " in total_order_seek iteration, regardless of whether the short keys are",
+              " \"in domain\" of the prefix extractor. This is not an issue if no short",
+              " keys are added to DB or are not expected to be returned by such",
+              " iterators. (We are also assuming the new condition on",
+              " IsSameLengthImmediateSuccessor is satisfied; see its BUG section).",
+              " A bug example is in DBTest2::AutoPrefixMode1, search for \"BUG\"."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_auto_prefix_mode",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.auto_prefix_mode",
-        "comments": [
-          [
-            " When true, by default use total_order_seek = true, and RocksDB can",
-            " selectively enable prefix seek mode if won't generate a different result",
-            " from total_order_seek, based on seek key, and iterator upper bound.",
-            " prefix_same_as_start takes precedence over auto_prefix_mode.",
-            " BUG: Using Comparator::IsSameLengthImmediateSuccessor and",
-            " SliceTransform::FullLengthEnabled to enable prefix mode in cases where",
-            " prefix of upper bound differs from prefix of seek key has a flaw.",
-            " If present in the DB, \"short keys\" (shorter than \"full length\" prefix)",
-            " can be omitted from auto_prefix_mode iteration when they would be present",
-            " in total_order_seek iteration, regardless of whether the short keys are",
-            " \"in domain\" of the prefix extractor. This is not an issue if no short",
-            " keys are added to DB or are not expected to be returned by such",
-            " iterators. (We are also assuming the new condition on",
-            " IsSameLengthImmediateSuccessor is satisfied; see its BUG section).",
-            " A bug example is in DBTest2::AutoPrefixMode1, search for \"BUG\"."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_auto_prefix_mode",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.auto_prefix_mode",
+          "comments": [
+            [
+              " When true, by default use total_order_seek = true, and RocksDB can",
+              " selectively enable prefix seek mode if won't generate a different result",
+              " from total_order_seek, based on seek key, and iterator upper bound.",
+              " prefix_same_as_start takes precedence over auto_prefix_mode.",
+              " BUG: Using Comparator::IsSameLengthImmediateSuccessor and",
+              " SliceTransform::FullLengthEnabled to enable prefix mode in cases where",
+              " prefix of upper bound differs from prefix of seek key has a flaw.",
+              " If present in the DB, \"short keys\" (shorter than \"full length\" prefix)",
+              " can be omitted from auto_prefix_mode iteration when they would be present",
+              " in total_order_seek iteration, regardless of whether the short keys are",
+              " \"in domain\" of the prefix extractor. This is not an issue if no short",
+              " keys are added to DB or are not expected to be returned by such",
+              " iterators. (We are also assuming the new condition on",
+              " IsSameLengthImmediateSuccessor is satisfied; see its BUG section).",
+              " A bug example is in DBTest2::AutoPrefixMode1, search for \"BUG\"."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_prefix_same_as_start",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.prefix_same_as_start",
-        "comments": [
-          [
-            " Enforce that the iterator only iterates over the same prefix as the seek.",
-            " This makes the iterator bounds dependent on the column family's current",
-            " prefix_extractor, which is mutable. When SST files have been built with",
-            " the same prefix extractor, prefix filtering optimizations will be used",
-            " for both Seek and SeekForPrev."
-          ],
-          [
-            " SeekToFirst() and SeekToLast() have no seek key to take the prefix from",
-            " (with a bound, the prefix comes from the bound), and neither does a Seek()",
-            " or SeekForPrev() target outside the prefix extractor's domain. Such scans",
-            " are not well supported with prefix seek: they can skip keys, for example",
-            " when range tombstones cross prefix boundaries. Use total order iteration",
-            " or auto_prefix_mode, instead of prefix_same_as_start, for such scans. With",
-            " DBOptions::prefix_seek_opt_in_only, SeekToFirst() and SeekToLast() leave",
-            " the iterator !Valid() with status NotSupported, and Seek() and",
-            " SeekForPrev() with an out-of-domain target leave it !Valid() with status",
-            " InvalidArgument."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_prefix_same_as_start",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.prefix_same_as_start",
+          "comments": [
+            [
+              " Enforce that the iterator only iterates over the same prefix as the seek.",
+              " This makes the iterator bounds dependent on the column family's current",
+              " prefix_extractor, which is mutable. When SST files have been built with",
+              " the same prefix extractor, prefix filtering optimizations will be used",
+              " for both Seek and SeekForPrev."
+            ],
+            [
+              " SeekToFirst() and SeekToLast() have no seek key to take the prefix from",
+              " (with a bound, the prefix comes from the bound), and neither does a Seek()",
+              " or SeekForPrev() target outside the prefix extractor's domain. Such scans",
+              " are not well supported with prefix seek: they can skip keys, for example",
+              " when range tombstones cross prefix boundaries. Use total order iteration",
+              " or auto_prefix_mode, instead of prefix_same_as_start, for such scans. With",
+              " DBOptions::prefix_seek_opt_in_only, SeekToFirst() and SeekToLast() leave",
+              " the iterator !Valid() with status NotSupported, and Seek() and",
+              " SeekForPrev() with an out-of-domain target leave it !Valid() with status",
+              " InvalidArgument."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_prefix_same_as_start",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.prefix_same_as_start",
-        "comments": [
-          [
-            " Enforce that the iterator only iterates over the same prefix as the seek.",
-            " This makes the iterator bounds dependent on the column family's current",
-            " prefix_extractor, which is mutable. When SST files have been built with",
-            " the same prefix extractor, prefix filtering optimizations will be used",
-            " for both Seek and SeekForPrev."
-          ],
-          [
-            " SeekToFirst() and SeekToLast() have no seek key to take the prefix from",
-            " (with a bound, the prefix comes from the bound), and neither does a Seek()",
-            " or SeekForPrev() target outside the prefix extractor's domain. Such scans",
-            " are not well supported with prefix seek: they can skip keys, for example",
-            " when range tombstones cross prefix boundaries. Use total order iteration",
-            " or auto_prefix_mode, instead of prefix_same_as_start, for such scans. With",
-            " DBOptions::prefix_seek_opt_in_only, SeekToFirst() and SeekToLast() leave",
-            " the iterator !Valid() with status NotSupported, and Seek() and",
-            " SeekForPrev() with an out-of-domain target leave it !Valid() with status",
-            " InvalidArgument."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_prefix_same_as_start",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.prefix_same_as_start",
+          "comments": [
+            [
+              " Enforce that the iterator only iterates over the same prefix as the seek.",
+              " This makes the iterator bounds dependent on the column family's current",
+              " prefix_extractor, which is mutable. When SST files have been built with",
+              " the same prefix extractor, prefix filtering optimizations will be used",
+              " for both Seek and SeekForPrev."
+            ],
+            [
+              " SeekToFirst() and SeekToLast() have no seek key to take the prefix from",
+              " (with a bound, the prefix comes from the bound), and neither does a Seek()",
+              " or SeekForPrev() target outside the prefix extractor's domain. Such scans",
+              " are not well supported with prefix seek: they can skip keys, for example",
+              " when range tombstones cross prefix boundaries. Use total order iteration",
+              " or auto_prefix_mode, instead of prefix_same_as_start, for such scans. With",
+              " DBOptions::prefix_seek_opt_in_only, SeekToFirst() and SeekToLast() leave",
+              " the iterator !Valid() with status NotSupported, and Seek() and",
+              " SeekForPrev() with an out-of-domain target leave it !Valid() with status",
+              " InvalidArgument."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_pin_data",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.pin_data",
-        "comments": [
-          [
-            " Keep the blocks loaded by the iterator pinned in memory as long as the",
-            " iterator is not deleted, If used when reading from tables created with",
-            " BlockBasedTableOptions::use_delta_encoding = false,",
-            " Iterator's property \"rocksdb.iterator.is-key-pinned\" is guaranteed to",
-            " return 1."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_pin_data",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.pin_data",
+          "comments": [
+            [
+              " Keep the blocks loaded by the iterator pinned in memory as long as the",
+              " iterator is not deleted, If used when reading from tables created with",
+              " BlockBasedTableOptions::use_delta_encoding = false,",
+              " Iterator's property \"rocksdb.iterator.is-key-pinned\" is guaranteed to",
+              " return 1."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_pin_data",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.pin_data",
-        "comments": [
-          [
-            " Keep the blocks loaded by the iterator pinned in memory as long as the",
-            " iterator is not deleted, If used when reading from tables created with",
-            " BlockBasedTableOptions::use_delta_encoding = false,",
-            " Iterator's property \"rocksdb.iterator.is-key-pinned\" is guaranteed to",
-            " return 1."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_pin_data",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.pin_data",
+          "comments": [
+            [
+              " Keep the blocks loaded by the iterator pinned in memory as long as the",
+              " iterator is not deleted, If used when reading from tables created with",
+              " BlockBasedTableOptions::use_delta_encoding = false,",
+              " Iterator's property \"rocksdb.iterator.is-key-pinned\" is guaranteed to",
+              " return 1."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_adaptive_readahead",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.adaptive_readahead",
-        "comments": [
-          [
-            " For iterators, RocksDB does auto-readahead on noticing more than two",
-            " sequential reads for a table file if user doesn't provide readahead_size.",
-            " The readahead starts at 8KB and doubles on every additional read upto",
-            " max_auto_readahead_size only when reads are sequential. However at each",
-            " level, if iterator moves over next file, readahead_size starts again from",
-            " 8KB."
-          ],
-          [
-            " By enabling this option, RocksDB will do some enhancements for",
-            " prefetching the data."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_adaptive_readahead",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.adaptive_readahead",
+          "comments": [
+            [
+              " For iterators, RocksDB does auto-readahead on noticing more than two",
+              " sequential reads for a table file if user doesn't provide readahead_size.",
+              " The readahead starts at 8KB and doubles on every additional read upto",
+              " max_auto_readahead_size only when reads are sequential. However at each",
+              " level, if iterator moves over next file, readahead_size starts again from",
+              " 8KB."
+            ],
+            [
+              " By enabling this option, RocksDB will do some enhancements for",
+              " prefetching the data."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_adaptive_readahead",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.adaptive_readahead",
-        "comments": [
-          [
-            " For iterators, RocksDB does auto-readahead on noticing more than two",
-            " sequential reads for a table file if user doesn't provide readahead_size.",
-            " The readahead starts at 8KB and doubles on every additional read upto",
-            " max_auto_readahead_size only when reads are sequential. However at each",
-            " level, if iterator moves over next file, readahead_size starts again from",
-            " 8KB."
-          ],
-          [
-            " By enabling this option, RocksDB will do some enhancements for",
-            " prefetching the data."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_adaptive_readahead",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.adaptive_readahead",
+          "comments": [
+            [
+              " For iterators, RocksDB does auto-readahead on noticing more than two",
+              " sequential reads for a table file if user doesn't provide readahead_size.",
+              " The readahead starts at 8KB and doubles on every additional read upto",
+              " max_auto_readahead_size only when reads are sequential. However at each",
+              " level, if iterator moves over next file, readahead_size starts again from",
+              " 8KB."
+            ],
+            [
+              " By enabling this option, RocksDB will do some enhancements for",
+              " prefetching the data."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_background_purge_on_iterator_cleanup",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.background_purge_on_iterator_cleanup",
-        "comments": [
-          [
-            " If true, when PurgeObsoleteFile is called in CleanupIteratorState, we",
-            " schedule a background job in the flush job queue and delete obsolete files",
-            " in background."
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_background_purge_on_iterator_cleanup",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.background_purge_on_iterator_cleanup",
+          "comments": [
+            [
+              " If true, when PurgeObsoleteFile is called in CleanupIteratorState, we",
+              " schedule a background job in the flush job queue and delete obsolete files",
+              " in background."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_background_purge_on_iterator_cleanup",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.background_purge_on_iterator_cleanup",
-        "comments": [
-          [
-            " If true, when PurgeObsoleteFile is called in CleanupIteratorState, we",
-            " schedule a background job in the flush job queue and delete obsolete files",
-            " in background."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_background_purge_on_iterator_cleanup",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.background_purge_on_iterator_cleanup",
+          "comments": [
+            [
+              " If true, when PurgeObsoleteFile is called in CleanupIteratorState, we",
+              " schedule a background job in the flush job queue and delete obsolete files",
+              " in background."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_auto_readahead_size",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.auto_readahead_size",
-        "comments": [
-          [
-            " If auto_readahead_size is set to true, it will auto tune the readahead_size",
-            " during scans internally based on block cache data when block cache is",
-            " enabled, iteration upper bound when `iterate_upper_bound != nullptr` and",
-            " prefix when `prefix_same_as_start == true`"
-          ],
-          [
-            " Besides enabling block cache, it",
-            " also requires `iterate_upper_bound != nullptr` or  `prefix_same_as_start ==",
-            " true` for this option to take effect"
-          ],
-          [
-            " To be specific, it does the following:",
-            " (1) When `iterate_upper_bound`",
-            " is specified, trim the readahead so the readahead does not exceed iteration",
-            " upper bound",
-            " (2) When `prefix_same_as_start` is set to true, trim the",
-            " readahead so data blocks containing keys that are not in the same prefix as",
-            " the seek key in `Seek()` are not prefetched",
-            "  - Limition: `Seek(key)` instead of `SeekToFirst()` needs to be called in",
-            "  order for this trimming to take effect"
-          ],
-          [
-            " NOTE: - Used for forward Scans only.",
-            "       - If there is a backward scans, this option will be",
-            "          disabled internally and won't be enabled again if the forward scan",
-            "          is issued again."
-          ],
-          [
-            " Default: true"
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_auto_readahead_size",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.auto_readahead_size",
+          "comments": [
+            [
+              " If auto_readahead_size is set to true, it will auto tune the readahead_size",
+              " during scans internally based on block cache data when block cache is",
+              " enabled, iteration upper bound when `iterate_upper_bound != nullptr` and",
+              " prefix when `prefix_same_as_start == true`"
+            ],
+            [
+              " Besides enabling block cache, it",
+              " also requires `iterate_upper_bound != nullptr` or  `prefix_same_as_start ==",
+              " true` for this option to take effect"
+            ],
+            [
+              " To be specific, it does the following:",
+              " (1) When `iterate_upper_bound`",
+              " is specified, trim the readahead so the readahead does not exceed iteration",
+              " upper bound",
+              " (2) When `prefix_same_as_start` is set to true, trim the",
+              " readahead so data blocks containing keys that are not in the same prefix as",
+              " the seek key in `Seek()` are not prefetched",
+              "  - Limition: `Seek(key)` instead of `SeekToFirst()` needs to be called in",
+              "  order for this trimming to take effect"
+            ],
+            [
+              " NOTE: - Used for forward Scans only.",
+              "       - If there is a backward scans, this option will be",
+              "          disabled internally and won't be enabled again if the forward scan",
+              "          is issued again."
+            ],
+            [
+              " Default: true"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_auto_readahead_size",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.auto_readahead_size",
-        "comments": [
-          [
-            " If auto_readahead_size is set to true, it will auto tune the readahead_size",
-            " during scans internally based on block cache data when block cache is",
-            " enabled, iteration upper bound when `iterate_upper_bound != nullptr` and",
-            " prefix when `prefix_same_as_start == true`"
-          ],
-          [
-            " Besides enabling block cache, it",
-            " also requires `iterate_upper_bound != nullptr` or  `prefix_same_as_start ==",
-            " true` for this option to take effect"
-          ],
-          [
-            " To be specific, it does the following:",
-            " (1) When `iterate_upper_bound`",
-            " is specified, trim the readahead so the readahead does not exceed iteration",
-            " upper bound",
-            " (2) When `prefix_same_as_start` is set to true, trim the",
-            " readahead so data blocks containing keys that are not in the same prefix as",
-            " the seek key in `Seek()` are not prefetched",
-            "  - Limition: `Seek(key)` instead of `SeekToFirst()` needs to be called in",
-            "  order for this trimming to take effect"
-          ],
-          [
-            " NOTE: - Used for forward Scans only.",
-            "       - If there is a backward scans, this option will be",
-            "          disabled internally and won't be enabled again if the forward scan",
-            "          is issued again."
-          ],
-          [
-            " Default: true"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_auto_readahead_size",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.auto_readahead_size",
+          "comments": [
+            [
+              " If auto_readahead_size is set to true, it will auto tune the readahead_size",
+              " during scans internally based on block cache data when block cache is",
+              " enabled, iteration upper bound when `iterate_upper_bound != nullptr` and",
+              " prefix when `prefix_same_as_start == true`"
+            ],
+            [
+              " Besides enabling block cache, it",
+              " also requires `iterate_upper_bound != nullptr` or  `prefix_same_as_start ==",
+              " true` for this option to take effect"
+            ],
+            [
+              " To be specific, it does the following:",
+              " (1) When `iterate_upper_bound`",
+              " is specified, trim the readahead so the readahead does not exceed iteration",
+              " upper bound",
+              " (2) When `prefix_same_as_start` is set to true, trim the",
+              " readahead so data blocks containing keys that are not in the same prefix as",
+              " the seek key in `Seek()` are not prefetched",
+              "  - Limition: `Seek(key)` instead of `SeekToFirst()` needs to be called in",
+              "  order for this trimming to take effect"
+            ],
+            [
+              " NOTE: - Used for forward Scans only.",
+              "       - If there is a backward scans, this option will be",
+              "          disabled internally and won't be enabled again if the forward scan",
+              "          is issued again."
+            ],
+            [
+              " Default: true"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_allow_unprepared_value",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.allow_unprepared_value",
-        "comments": [
-          [
-            " When set, the iterator may defer loading and/or preparing the value when",
-            " moving to a different entry (i.e. during SeekToFirst/SeekToLast/Seek/",
-            " SeekForPrev/Next/Prev operations). This can be used to save on I/O and/or",
-            " CPU when the values associated with certain keys may not be used by the",
-            " application. See also IteratorBase::PrepareValue()."
-          ],
-          [
-            " Note: this option currently only applies to 1) large values stored in blob",
-            " files using BlobDB and 2) multi-column-family iterators (CoalescingIterator",
-            " and AttributeGroupIterator). Otherwise, it has no effect."
-          ],
-          [
-            " Default: false"
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_allow_unprepared_value",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.allow_unprepared_value",
+          "comments": [
+            [
+              " When set, the iterator may defer loading and/or preparing the value when",
+              " moving to a different entry (i.e. during SeekToFirst/SeekToLast/Seek/",
+              " SeekForPrev/Next/Prev operations). This can be used to save on I/O and/or",
+              " CPU when the values associated with certain keys may not be used by the",
+              " application. See also IteratorBase::PrepareValue()."
+            ],
+            [
+              " Note: this option currently only applies to 1) large values stored in blob",
+              " files using BlobDB and 2) multi-column-family iterators (CoalescingIterator",
+              " and AttributeGroupIterator). Otherwise, it has no effect."
+            ],
+            [
+              " Default: false"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_allow_unprepared_value",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.allow_unprepared_value",
-        "comments": [
-          [
-            " When set, the iterator may defer loading and/or preparing the value when",
-            " moving to a different entry (i.e. during SeekToFirst/SeekToLast/Seek/",
-            " SeekForPrev/Next/Prev operations). This can be used to save on I/O and/or",
-            " CPU when the values associated with certain keys may not be used by the",
-            " application. See also IteratorBase::PrepareValue()."
-          ],
-          [
-            " Note: this option currently only applies to 1) large values stored in blob",
-            " files using BlobDB and 2) multi-column-family iterators (CoalescingIterator",
-            " and AttributeGroupIterator). Otherwise, it has no effect."
-          ],
-          [
-            " Default: false"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_allow_unprepared_value",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.allow_unprepared_value",
+          "comments": [
+            [
+              " When set, the iterator may defer loading and/or preparing the value when",
+              " moving to a different entry (i.e. during SeekToFirst/SeekToLast/Seek/",
+              " SeekForPrev/Next/Prev operations). This can be used to save on I/O and/or",
+              " CPU when the values associated with certain keys may not be used by the",
+              " application. See also IteratorBase::PrepareValue()."
+            ],
+            [
+              " Note: this option currently only applies to 1) large values stored in blob",
+              " files using BlobDB and 2) multi-column-family iterators (CoalescingIterator",
+              " and AttributeGroupIterator). Otherwise, it has no effect."
+            ],
+            [
+              " Default: false"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_auto_refresh_iterator_with_snapshot",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "unsigned char",
-        "value_name": "v",
-        "field": "opt->rep.auto_refresh_iterator_with_snapshot",
-        "comments": [
-          [
-            " EXPERIMENTAL"
-          ],
-          [
-            " Long-running iterators are holding onto memory and storage resources long",
-            " after they are obsolete. This setting (when enabled) will fix that problem",
-            " for as long as iterator periodically makes some progress and its supplied",
-            " `read_options` was configured with non-nullptr `snapshot` value.",
-            " The feature is engineered so that the performance impact should be",
-            " negligible. We expect the default value to be true some time in the future."
-          ],
-          [
-            " NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or",
-            "         WRITE_UNPREPARED policies (currently incompatible)."
-          ],
-          [
-            " NOTE 2: True is not recommended if using user-defined timestamp with",
-            "         persist_user_defined_timestamps=false and non-nullptr",
-            "         ReadOptions::timestamp or ReadOptions::iter_start_ts, because",
-            "         auto-refreshing iterator will not prevent user timestamp",
-            "         information from being dropped during iteration. Auto-refresh might",
-            "         be disabled for this combination in the future."
-          ],
-          [
-            " Default: false"
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_auto_refresh_iterator_with_snapshot",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "unsigned char",
+          "value_name": "v",
+          "field": "opt->rep.auto_refresh_iterator_with_snapshot",
+          "comments": [
+            [
+              " EXPERIMENTAL"
+            ],
+            [
+              " Long-running iterators are holding onto memory and storage resources long",
+              " after they are obsolete. This setting (when enabled) will fix that problem",
+              " for as long as iterator periodically makes some progress and its supplied",
+              " `read_options` was configured with non-nullptr `snapshot` value.",
+              " The feature is engineered so that the performance impact should be",
+              " negligible. We expect the default value to be true some time in the future."
+            ],
+            [
+              " NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or",
+              "         WRITE_UNPREPARED policies (currently incompatible)."
+            ],
+            [
+              " NOTE 2: True is not recommended if using user-defined timestamp with",
+              "         persist_user_defined_timestamps=false and non-nullptr",
+              "         ReadOptions::timestamp or ReadOptions::iter_start_ts, because",
+              "         auto-refreshing iterator will not prevent user timestamp",
+              "         information from being dropped during iteration. Auto-refresh might",
+              "         be disabled for this combination in the future."
+            ],
+            [
+              " Default: false"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_auto_refresh_iterator_with_snapshot",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "unsigned char",
-        "expr": "opt->rep.auto_refresh_iterator_with_snapshot",
-        "comments": [
-          [
-            " EXPERIMENTAL"
-          ],
-          [
-            " Long-running iterators are holding onto memory and storage resources long",
-            " after they are obsolete. This setting (when enabled) will fix that problem",
-            " for as long as iterator periodically makes some progress and its supplied",
-            " `read_options` was configured with non-nullptr `snapshot` value.",
-            " The feature is engineered so that the performance impact should be",
-            " negligible. We expect the default value to be true some time in the future."
-          ],
-          [
-            " NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or",
-            "         WRITE_UNPREPARED policies (currently incompatible)."
-          ],
-          [
-            " NOTE 2: True is not recommended if using user-defined timestamp with",
-            "         persist_user_defined_timestamps=false and non-nullptr",
-            "         ReadOptions::timestamp or ReadOptions::iter_start_ts, because",
-            "         auto-refreshing iterator will not prevent user timestamp",
-            "         information from being dropped during iteration. Auto-refresh might",
-            "         be disabled for this combination in the future."
-          ],
-          [
-            " Default: false"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_auto_refresh_iterator_with_snapshot",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "unsigned char",
+          "expr": "opt->rep.auto_refresh_iterator_with_snapshot",
+          "comments": [
+            [
+              " EXPERIMENTAL"
+            ],
+            [
+              " Long-running iterators are holding onto memory and storage resources long",
+              " after they are obsolete. This setting (when enabled) will fix that problem",
+              " for as long as iterator periodically makes some progress and its supplied",
+              " `read_options` was configured with non-nullptr `snapshot` value.",
+              " The feature is engineered so that the performance impact should be",
+              " negligible. We expect the default value to be true some time in the future."
+            ],
+            [
+              " NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or",
+              "         WRITE_UNPREPARED policies (currently incompatible)."
+            ],
+            [
+              " NOTE 2: True is not recommended if using user-defined timestamp with",
+              "         persist_user_defined_timestamps=false and non-nullptr",
+              "         ReadOptions::timestamp or ReadOptions::iter_start_ts, because",
+              "         auto-refreshing iterator will not prevent user timestamp",
+              "         information from being dropped during iteration. Auto-refresh might",
+              "         be disabled for this combination in the future."
+            ],
+            [
+              " Default: false"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_setter",
-        "name": "rocksdb_readoptions_set_io_activity",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "value_type": "int",
-        "value_name": "v",
-        "field": "opt->rep.io_activity",
-        "value_expr": "static_cast<decltype(opt->rep.io_activity)>(v)",
-        "comments": [
-          [
-            " EXPERIMENTAL"
+        "fn": {
+          "kind": "field_setter",
+          "name": "rocksdb_readoptions_set_io_activity",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "value_type": "int",
+          "value_name": "v",
+          "field": "opt->rep.io_activity",
+          "value_expr": "static_cast<decltype(opt->rep.io_activity)>(v)",
+          "comments": [
+            [
+              " EXPERIMENTAL"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_readoptions_get_io_activity",
-        "receiver_type": "rocksdb_readoptions_t*",
-        "receiver_name": "opt",
-        "return_type": "int",
-        "expr": "static_cast<int>(opt->rep.io_activity)",
-        "comments": [
-          [
-            " EXPERIMENTAL"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_readoptions_get_io_activity",
+          "receiver_type": "rocksdb_readoptions_t*",
+          "receiver_name": "opt",
+          "return_type": "int",
+          "expr": "static_cast<int>(opt->rep.io_activity)",
+          "comments": [
+            [
+              " EXPERIMENTAL"
+            ]
           ]
-        ]
+        }
       }
     ]

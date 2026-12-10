@@ -23,658 +23,750 @@
         "comment": "FlushJobInfo"
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_cf_id",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "info->rep.cf_id",
-        "comments": [
-          [
-            " the id of the column family"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_cf_id",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "info->rep.cf_id",
+          "comments": [
+            [
+              " the id of the column family"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_flushjobinfo_cf_name",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.cf_name",
-        "comments": [
-          [
-            " the name of the column family"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_flushjobinfo_cf_name",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.cf_name",
+          "comments": [
+            [
+              " the name of the column family"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_flushjobinfo_file_path",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.file_path",
-        "comments": [
-          [
-            " the path to the newly created file"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_flushjobinfo_file_path",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.file_path",
+          "comments": [
+            [
+              " the path to the newly created file"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_file_number",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.file_number",
-        "comments": [
-          [
-            " the file number of the newly created file"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_file_number",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.file_number",
+          "comments": [
+            [
+              " the file number of the newly created file"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_oldest_blob_file_number",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.oldest_blob_file_number",
-        "comments": [
-          [
-            " the oldest blob file referenced by the newly created file"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_oldest_blob_file_number",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.oldest_blob_file_number",
+          "comments": [
+            [
+              " the oldest blob file referenced by the newly created file"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_thread_id",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.thread_id",
-        "comments": [
-          [
-            " the id of the thread that completed this flush job."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_thread_id",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.thread_id",
+          "comments": [
+            [
+              " the id of the thread that completed this flush job."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_job_id",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.job_id",
-        "comments": [
-          [
-            " the job id, which is unique in the same thread."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_job_id",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.job_id",
+          "comments": [
+            [
+              " the job id, which is unique in the same thread."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_triggered_writes_slowdown",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "unsigned char",
-        "expr": "info->rep.triggered_writes_slowdown",
-        "comments": [
-          [
-            " If true, then rocksdb is currently slowing-down all writes to prevent",
-            " creating too many Level 0 files as compaction seems not able to",
-            " catch up the write request speed.  This indicates that there are",
-            " too many files in Level 0."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_triggered_writes_slowdown",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "unsigned char",
+          "expr": "info->rep.triggered_writes_slowdown",
+          "comments": [
+            [
+              " If true, then rocksdb is currently slowing-down all writes to prevent",
+              " creating too many Level 0 files as compaction seems not able to",
+              " catch up the write request speed.  This indicates that there are",
+              " too many files in Level 0."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_triggered_writes_stop",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "unsigned char",
-        "expr": "info->rep.triggered_writes_stop",
-        "comments": [
-          [
-            " If true, then rocksdb is currently blocking any writes to prevent",
-            " creating more L0 files.  This indicates that there are too many",
-            " files in level 0.  Compactions should try to compact L0 files down",
-            " to lower levels as soon as possible."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_triggered_writes_stop",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "unsigned char",
+          "expr": "info->rep.triggered_writes_stop",
+          "comments": [
+            [
+              " If true, then rocksdb is currently blocking any writes to prevent",
+              " creating more L0 files.  This indicates that there are too many",
+              " files in level 0.  Compactions should try to compact L0 files down",
+              " to lower levels as soon as possible."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_smallest_seqno",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.smallest_seqno",
-        "comments": [
-          [
-            " The smallest sequence number in the newly created file"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_smallest_seqno",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.smallest_seqno",
+          "comments": [
+            [
+              " The smallest sequence number in the newly created file"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_largest_seqno",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.largest_seqno",
-        "comments": [
-          [
-            " The largest sequence number in the newly created file"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_largest_seqno",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.largest_seqno",
+          "comments": [
+            [
+              " The largest sequence number in the newly created file"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_flush_reason",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.flush_reason)",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_flush_reason",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.flush_reason)",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_flushjobinfo_blob_compression_type",
-        "receiver_type": "const rocksdb_flushjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.blob_compression_type)",
-        "comments": [
-          [
-            " Compression algorithm used for blob output files"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_flushjobinfo_blob_compression_type",
+          "receiver_type": "const rocksdb_flushjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.blob_compression_type)",
+          "comments": [
+            [
+              " Compression algorithm used for blob output files"
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "CompactionJobInfo"
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_cf_id",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "info->rep.cf_id",
-        "comments": [
-          [
-            " the id of the column family where the compaction happened."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_cf_id",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "info->rep.cf_id",
+          "comments": [
+            [
+              " the id of the column family where the compaction happened."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_compactionjobinfo_cf_name",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.cf_name",
-        "comments": [
-          [
-            " the name of the column family where the compaction happened."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_compactionjobinfo_cf_name",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.cf_name",
+          "comments": [
+            [
+              " the name of the column family where the compaction happened."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "status_getter",
-        "name": "rocksdb_compactionjobinfo_status",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "expr": "info->rep.status",
-        "comments": [
-          [
-            " the status indicating whether the compaction was successful or not."
+        "fn": {
+          "kind": "status_getter",
+          "name": "rocksdb_compactionjobinfo_status",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "expr": "info->rep.status",
+          "comments": [
+            [
+              " the status indicating whether the compaction was successful or not."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_thread_id",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.thread_id",
-        "comments": [
-          [
-            " the id of the thread that completed this compaction job."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_thread_id",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.thread_id",
+          "comments": [
+            [
+              " the id of the thread that completed this compaction job."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_job_id",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.job_id",
-        "comments": [
-          [
-            " the job id, which is unique in the same thread."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_job_id",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.job_id",
+          "comments": [
+            [
+              " the job id, which is unique in the same thread."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_separate_remote_compaction_pool_selected",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "unsigned char",
-        "expr": "info->rep.separate_remote_compaction_pool_selected",
-        "comments": [
-          [
-            " The execution pool selected for this job, independent of later DB option",
-            " updates."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_separate_remote_compaction_pool_selected",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "unsigned char",
+          "expr": "info->rep.separate_remote_compaction_pool_selected",
+          "comments": [
+            [
+              " The execution pool selected for this job, independent of later DB option",
+              " updates."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_num_l0_files",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.num_l0_files",
-        "comments": [
-          [
-            " the number of L0 files in the CF right before and after the compaction"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_num_l0_files",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.num_l0_files",
+          "comments": [
+            [
+              " the number of L0 files in the CF right before and after the compaction"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_base_input_level",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.base_input_level",
-        "comments": [
-          [
-            " the smallest input level of the compaction."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_base_input_level",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.base_input_level",
+          "comments": [
+            [
+              " the smallest input level of the compaction."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_output_level",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.output_level",
-        "comments": [
-          [
-            " the output level of the compaction."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_output_level",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.output_level",
+          "comments": [
+            [
+              " the output level of the compaction."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_compaction_reason",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.compaction_reason)",
-        "comments": [
-          [
-            " Reason to run the compaction"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_compaction_reason",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.compaction_reason)",
+          "comments": [
+            [
+              " Reason to run the compaction"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_compression",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.compression)",
-        "comments": [
-          [
-            " Compression algorithm used for output files"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_compression",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.compression)",
+          "comments": [
+            [
+              " Compression algorithm used for output files"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_blob_compression_type",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.blob_compression_type)",
-        "comments": [
-          [
-            " Compression algorithm used for blob output files."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_blob_compression_type",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.blob_compression_type)",
+          "comments": [
+            [
+              " Compression algorithm used for blob output files."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_aborted",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "unsigned char",
-        "expr": "info->rep.aborted",
-        "comments": [
-          [
-            " Whether this compaction was aborted via AbortAllCompactions() or",
-            " AbortCompactions()."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_aborted",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "unsigned char",
+          "expr": "info->rep.aborted",
+          "comments": [
+            [
+              " Whether this compaction was aborted via AbortAllCompactions() or",
+              " AbortCompactions()."
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "SubcompactionJobInfo"
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_cf_id",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "info->rep.cf_id",
-        "comments": [
-          [
-            " the id of the column family where the compaction happened."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_cf_id",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "info->rep.cf_id",
+          "comments": [
+            [
+              " the id of the column family where the compaction happened."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_subcompactionjobinfo_cf_name",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.cf_name",
-        "comments": [
-          [
-            " the name of the column family where the compaction happened."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_subcompactionjobinfo_cf_name",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.cf_name",
+          "comments": [
+            [
+              " the name of the column family where the compaction happened."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "status_getter",
-        "name": "rocksdb_subcompactionjobinfo_status",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "expr": "info->rep.status",
-        "comments": [
-          [
-            " the status indicating whether the compaction was successful or not."
+        "fn": {
+          "kind": "status_getter",
+          "name": "rocksdb_subcompactionjobinfo_status",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "expr": "info->rep.status",
+          "comments": [
+            [
+              " the status indicating whether the compaction was successful or not."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_thread_id",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.thread_id",
-        "comments": [
-          [
-            " the id of the thread that completed this compaction job."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_thread_id",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.thread_id",
+          "comments": [
+            [
+              " the id of the thread that completed this compaction job."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_job_id",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.job_id",
-        "comments": [
-          [
-            " the job id, which is unique in the same thread."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_job_id",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.job_id",
+          "comments": [
+            [
+              " the job id, which is unique in the same thread."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_separate_remote_compaction_pool_selected",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "unsigned char",
-        "expr": "info->rep.separate_remote_compaction_pool_selected",
-        "comments": [
-          [
-            " The execution pool selected for the parent job."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_separate_remote_compaction_pool_selected",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "unsigned char",
+          "expr": "info->rep.separate_remote_compaction_pool_selected",
+          "comments": [
+            [
+              " The execution pool selected for the parent job."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_subcompaction_job_id",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.subcompaction_job_id",
-        "comments": [
-          [
-            " sub-compaction job id, which is only unique within the same compaction, so",
-            " use both 'job_id' and 'subcompaction_job_id' to identify a subcompaction",
-            " within an instance.",
-            " For non subcompaction job, it's set to -1."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_subcompaction_job_id",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.subcompaction_job_id",
+          "comments": [
+            [
+              " sub-compaction job id, which is only unique within the same compaction, so",
+              " use both 'job_id' and 'subcompaction_job_id' to identify a subcompaction",
+              " within an instance.",
+              " For non subcompaction job, it's set to -1."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_base_input_level",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.base_input_level",
-        "comments": [
-          [
-            " the smallest input level of the compaction."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_base_input_level",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.base_input_level",
+          "comments": [
+            [
+              " the smallest input level of the compaction."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_output_level",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.output_level",
-        "comments": [
-          [
-            " the output level of the compaction."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_output_level",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.output_level",
+          "comments": [
+            [
+              " the output level of the compaction."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_compaction_reason",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.compaction_reason)",
-        "comments": [
-          [
-            " Reason to run the compaction"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_compaction_reason",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.compaction_reason)",
+          "comments": [
+            [
+              " Reason to run the compaction"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_compression",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.compression)",
-        "comments": [
-          [
-            " Compression algorithm used for output files"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_compression",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.compression)",
+          "comments": [
+            [
+              " Compression algorithm used for output files"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_subcompactionjobinfo_blob_compression_type",
-        "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint32_t",
-        "expr": "static_cast<uint32_t>(info->rep.blob_compression_type)",
-        "comments": [
-          [
-            " Compression algorithm used for blob output files."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_subcompactionjobinfo_blob_compression_type",
+          "receiver_type": "const rocksdb_subcompactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint32_t",
+          "expr": "static_cast<uint32_t>(info->rep.blob_compression_type)",
+          "comments": [
+            [
+              " Compression algorithm used for blob output files."
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "ExternalFileIngestionInfo"
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_externalfileingestioninfo_cf_name",
-        "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.cf_name",
-        "comments": [
-          [
-            " the name of the column family"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_externalfileingestioninfo_cf_name",
+          "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.cf_name",
+          "comments": [
+            [
+              " the name of the column family"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_externalfileingestioninfo_external_file_path",
-        "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.external_file_path",
-        "comments": [
-          [
-            " Path of the file outside the DB"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_externalfileingestioninfo_external_file_path",
+          "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.external_file_path",
+          "comments": [
+            [
+              " Path of the file outside the DB"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_externalfileingestioninfo_internal_file_path",
-        "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.internal_file_path",
-        "comments": [
-          [
-            " Path of the file inside the DB"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_externalfileingestioninfo_internal_file_path",
+          "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.internal_file_path",
+          "comments": [
+            [
+              " Path of the file inside the DB"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_externalfileingestioninfo_global_seqno",
-        "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.global_seqno",
-        "comments": [
-          [
-            " The global sequence number assigned to keys in this file"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_externalfileingestioninfo_global_seqno",
+          "receiver_type": "const rocksdb_externalfileingestioninfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.global_seqno",
+          "comments": [
+            [
+              " The global sequence number assigned to keys in this file"
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "MemTableInfo"
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_memtableinfo_cf_name",
-        "receiver_type": "const rocksdb_memtableinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.cf_name",
-        "comments": [
-          [
-            " the name of the column family to which memtable belongs"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_memtableinfo_cf_name",
+          "receiver_type": "const rocksdb_memtableinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.cf_name",
+          "comments": [
+            [
+              " the name of the column family to which memtable belongs"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_memtableinfo_first_seqno",
-        "receiver_type": "const rocksdb_memtableinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.first_seqno",
-        "comments": [
-          [
-            " Sequence number of the first element that was inserted",
-            " into the memtable."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_memtableinfo_first_seqno",
+          "receiver_type": "const rocksdb_memtableinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.first_seqno",
+          "comments": [
+            [
+              " Sequence number of the first element that was inserted",
+              " into the memtable."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_memtableinfo_earliest_seqno",
-        "receiver_type": "const rocksdb_memtableinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.earliest_seqno",
-        "comments": [
-          [
-            " Sequence number that is guaranteed to be smaller than or equal",
-            " to the sequence number of any key that could be inserted into this",
-            " memtable. It can then be assumed that any write with a larger(or equal)",
-            " sequence number will be present in this memtable or a later memtable."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_memtableinfo_earliest_seqno",
+          "receiver_type": "const rocksdb_memtableinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.earliest_seqno",
+          "comments": [
+            [
+              " Sequence number that is guaranteed to be smaller than or equal",
+              " to the sequence number of any key that could be inserted into this",
+              " memtable. It can then be assumed that any write with a larger(or equal)",
+              " sequence number will be present in this memtable or a later memtable."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_memtableinfo_num_entries",
-        "receiver_type": "const rocksdb_memtableinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.num_entries",
-        "comments": [
-          [
-            " Total number of entries in memtable"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_memtableinfo_num_entries",
+          "receiver_type": "const rocksdb_memtableinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.num_entries",
+          "comments": [
+            [
+              " Total number of entries in memtable"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_memtableinfo_num_deletes",
-        "receiver_type": "const rocksdb_memtableinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.num_deletes",
-        "comments": [
-          [
-            " Total number of deletes in memtable"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_memtableinfo_num_deletes",
+          "receiver_type": "const rocksdb_memtableinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.num_deletes",
+          "comments": [
+            [
+              " Total number of deletes in memtable"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_memtableinfo_newest_udt",
-        "receiver_type": "const rocksdb_memtableinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.newest_udt",
-        "comments": [
-          [
-            " The newest user-defined timestamps in the memtable. Note this field is",
-            " only populated when `persist_user_defined_timestamps` is false."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_memtableinfo_newest_udt",
+          "receiver_type": "const rocksdb_memtableinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.newest_udt",
+          "comments": [
+            [
+              " The newest user-defined timestamps in the memtable. Note this field is",
+              " only populated when `persist_user_defined_timestamps` is false."
+            ]
           ]
-        ]
+        }
       }
     ]

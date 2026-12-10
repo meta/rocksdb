@@ -22,108 +22,134 @@
         "comment": "JobInfo metadata simple"
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_input_files_count",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "size_t",
-        "expr": "info->rep.input_files.size()"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_input_files_count",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "size_t",
+          "expr": "info->rep.input_files.size()"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_output_files_count",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "size_t",
-        "expr": "info->rep.output_files.size()"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_output_files_count",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "size_t",
+          "expr": "info->rep.output_files.size()"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_elapsed_micros",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.stats.elapsed_micros"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_elapsed_micros",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.stats.elapsed_micros"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_num_corrupt_keys",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.stats.num_corrupt_keys"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_num_corrupt_keys",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.stats.num_corrupt_keys"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_input_records",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.stats.num_input_records"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_input_records",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.stats.num_input_records"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_output_records",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.stats.num_output_records"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_output_records",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.stats.num_output_records"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_total_input_bytes",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.stats.total_input_bytes"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_total_input_bytes",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.stats.total_input_bytes"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_total_output_bytes",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.stats.total_output_bytes"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_total_output_bytes",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.stats.total_output_bytes"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_num_input_files",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "size_t",
-        "expr": "info->rep.stats.num_input_files"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_num_input_files",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "size_t",
+          "expr": "info->rep.stats.num_input_files"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compactionjobinfo_num_input_files_at_output_level",
-        "receiver_type": "const rocksdb_compactionjobinfo_t*",
-        "receiver_name": "info",
-        "return_type": "size_t",
-        "expr": "info->rep.stats.num_input_files_at_output_level"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compactionjobinfo_num_input_files_at_output_level",
+          "receiver_type": "const rocksdb_compactionjobinfo_t*",
+          "receiver_name": "info",
+          "return_type": "size_t",
+          "expr": "info->rep.stats.num_input_files_at_output_level"
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_writestallinfo_cf_name",
-        "receiver_type": "const rocksdb_writestallinfo_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.cf_name"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_writestallinfo_cf_name",
+          "receiver_type": "const rocksdb_writestallinfo_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.cf_name"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_writestallinfo_cur",
-        "receiver_type": "const rocksdb_writestallinfo_t*",
-        "receiver_name": "info",
-        "return_type": "const rocksdb_writestallcondition_t*",
-        "expr": "reinterpret_cast<const rocksdb_writestallcondition_t*>(&info->rep.condition.cur)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_writestallinfo_cur",
+          "receiver_type": "const rocksdb_writestallinfo_t*",
+          "receiver_name": "info",
+          "return_type": "const rocksdb_writestallcondition_t*",
+          "expr": "reinterpret_cast<const rocksdb_writestallcondition_t*>(&info->rep.condition.cur)"
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_writestallinfo_prev",
-        "receiver_type": "const rocksdb_writestallinfo_t*",
-        "receiver_name": "info",
-        "return_type": "const rocksdb_writestallcondition_t*",
-        "expr": "reinterpret_cast<const rocksdb_writestallcondition_t*>(&info->rep.condition.prev)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_writestallinfo_prev",
+          "receiver_type": "const rocksdb_writestallinfo_t*",
+          "receiver_name": "info",
+          "return_type": "const rocksdb_writestallcondition_t*",
+          "expr": "reinterpret_cast<const rocksdb_writestallcondition_t*>(&info->rep.condition.prev)"
+        }
       }
     ]

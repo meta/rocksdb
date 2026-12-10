@@ -35,1344 +35,1536 @@
         }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_orig_file_number",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.orig_file_number",
-        "comments": [
-          [
-            " the file number at creation time, or 0 for unknown. When known,",
-            " combining with db_session_id must uniquely identify an SST file."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_orig_file_number",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.orig_file_number",
+          "comments": [
+            [
+              " the file number at creation time, or 0 for unknown. When known,",
+              " combining with db_session_id must uniquely identify an SST file."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_data_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.data_size",
-        "comments": [
-          [
-            " the total size of all data blocks."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_data_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.data_size",
+          "comments": [
+            [
+              " the total size of all data blocks."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_uncompressed_data_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.uncompressed_data_size",
-        "comments": [
-          [
-            " the total uncompressed size of all data blocks (since RocksDB 10.7)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_uncompressed_data_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.uncompressed_data_size",
+          "comments": [
+            [
+              " the total uncompressed size of all data blocks (since RocksDB 10.7)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_index_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.index_size",
-        "comments": [
-          [
-            " the size of index block."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_index_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.index_size",
+          "comments": [
+            [
+              " the size of index block."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_index_partitions",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.index_partitions",
-        "comments": [
-          [
-            " Total number of index partitions if kTwoLevelIndexSearch is used"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_index_partitions",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.index_partitions",
+          "comments": [
+            [
+              " Total number of index partitions if kTwoLevelIndexSearch is used"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_top_level_index_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.top_level_index_size",
-        "comments": [
-          [
-            " Size of the top-level index if kTwoLevelIndexSearch is used"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_top_level_index_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.top_level_index_size",
+          "comments": [
+            [
+              " Size of the top-level index if kTwoLevelIndexSearch is used"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_index_key_is_user_key",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.index_key_is_user_key",
-        "comments": [
-          [
-            " Whether the index key is user key. Otherwise it includes 8 byte of sequence",
-            " number added by internal key format."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_index_key_is_user_key",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.index_key_is_user_key",
+          "comments": [
+            [
+              " Whether the index key is user key. Otherwise it includes 8 byte of sequence",
+              " number added by internal key format."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_index_value_is_delta_encoded",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.index_value_is_delta_encoded",
-        "comments": [
-          [
-            " Whether delta encoding is used to encode the index values."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_index_value_is_delta_encoded",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.index_value_is_delta_encoded",
+          "comments": [
+            [
+              " Whether delta encoding is used to encode the index values."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_udi_is_primary_index",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.udi_is_primary_index",
-        "comments": [
-          [
-            " Whether the UDI is the primary index for reads. The standard index is",
-            " fully populated alongside the UDI except in kCustomOnly mode, where it is",
-            " a minimal stub."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_udi_is_primary_index",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.udi_is_primary_index",
+          "comments": [
+            [
+              " Whether the UDI is the primary index for reads. The standard index is",
+              " fully populated alongside the UDI except in kCustomOnly mode, where it is",
+              " a minimal stub."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_standard_index_is_stub",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.standard_index_is_stub",
-        "comments": [
-          [
-            " Whether the standard index is only a footer-satisfying stub and cannot",
-            " serve reads. This is set for kCustomOnly SSTs."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_standard_index_is_stub",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.standard_index_is_stub",
+          "comments": [
+            [
+              " Whether the standard index is only a footer-satisfying stub and cannot",
+              " serve reads. This is set for kCustomOnly SSTs."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_filter_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.filter_size",
-        "comments": [
-          [
-            " the size of filter block."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_filter_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.filter_size",
+          "comments": [
+            [
+              " the size of filter block."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_raw_key_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.raw_key_size",
-        "comments": [
-          [
-            " total raw (uncompressed, undelineated) key size"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_raw_key_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.raw_key_size",
+          "comments": [
+            [
+              " total raw (uncompressed, undelineated) key size"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_raw_value_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.raw_value_size",
-        "comments": [
-          [
-            " total raw (uncompressed, undelineated) value size"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_raw_value_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.raw_value_size",
+          "comments": [
+            [
+              " total raw (uncompressed, undelineated) value size"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_data_blocks",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_data_blocks",
-        "comments": [
-          [
-            " the number of blocks in this table"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_data_blocks",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_data_blocks",
+          "comments": [
+            [
+              " the number of blocks in this table"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_data_blocks_compression_rejected",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_data_blocks_compression_rejected",
-        "comments": [
-          [
-            " Number of data blocks stored uncompressed because compression was",
-            " attempted but the compressed output exceeded the ratio limit set by",
-            " CompressionOptions::max_compressed_bytes_per_kb."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_data_blocks_compression_rejected",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_data_blocks_compression_rejected",
+          "comments": [
+            [
+              " Number of data blocks stored uncompressed because compression was",
+              " attempted but the compressed output exceeded the ratio limit set by",
+              " CompressionOptions::max_compressed_bytes_per_kb."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_data_blocks_compression_bypassed",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_data_blocks_compression_bypassed",
-        "comments": [
-          [
-            " Number of data blocks stored uncompressed because compression was",
-            " never attempted (e.g., kNoCompression, no compressor available)."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_data_blocks_compression_bypassed",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_data_blocks_compression_bypassed",
+          "comments": [
+            [
+              " Number of data blocks stored uncompressed because compression was",
+              " never attempted (e.g., kNoCompression, no compressor available)."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_uniform_blocks",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_uniform_blocks",
-        "comments": [
-          [
-            " the number of uniform blocks in this table"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_uniform_blocks",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_uniform_blocks",
+          "comments": [
+            [
+              " the number of uniform blocks in this table"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_entries",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_entries",
-        "comments": [
-          [
-            " the number of entries in this table"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_entries",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_entries",
+          "comments": [
+            [
+              " the number of entries in this table"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_filter_entries",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_filter_entries",
-        "comments": [
-          [
-            " the number of unique entries (keys or prefixes) added to filters"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_filter_entries",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_filter_entries",
+          "comments": [
+            [
+              " the number of unique entries (keys or prefixes) added to filters"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_deletions",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_deletions",
-        "comments": [
-          [
-            " the number of deletions in the table"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_deletions",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_deletions",
+          "comments": [
+            [
+              " the number of deletions in the table"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_merge_operands",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_merge_operands",
-        "comments": [
-          [
-            " the number of merge operands in the table"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_merge_operands",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_merge_operands",
+          "comments": [
+            [
+              " the number of merge operands in the table"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_num_range_deletions",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.num_range_deletions",
-        "comments": [
-          [
-            " the number of range deletions in this table"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_num_range_deletions",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.num_range_deletions",
+          "comments": [
+            [
+              " the number of range deletions in this table"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_format_version",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.format_version",
-        "comments": [
-          [
-            " format version, reserved for backward compatibility"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_format_version",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.format_version",
+          "comments": [
+            [
+              " format version, reserved for backward compatibility"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_fixed_key_len",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.fixed_key_len",
-        "comments": [
-          [
-            " If 0, key is variable length. Otherwise number of bytes for each key."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_fixed_key_len",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.fixed_key_len",
+          "comments": [
+            [
+              " If 0, key is variable length. Otherwise number of bytes for each key."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_column_family_id",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.column_family_id",
-        "comments": [
-          [
-            " ID of column family for this SST file, corresponding to the CF identified",
-            " by column_family_name."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_column_family_id",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.column_family_id",
+          "comments": [
+            [
+              " ID of column family for this SST file, corresponding to the CF identified",
+              " by column_family_name."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_oldest_ancestor_time",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.oldest_ancestor_time",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_oldest_ancestor_time",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.oldest_ancestor_time",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_creation_time",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.creation_time",
-        "comments": [
-          [
-            " DEPRECATED: old name for oldest_ancestor_time. Will be removed in a",
-            " future release."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_creation_time",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.creation_time",
+          "comments": [
+            [
+              " DEPRECATED: old name for oldest_ancestor_time. Will be removed in a",
+              " future release."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_oldest_key_time",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.oldest_key_time",
-        "comments": [
-          [
-            " Timestamp of the earliest key. 0 means unknown."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_oldest_key_time",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.oldest_key_time",
+          "comments": [
+            [
+              " Timestamp of the earliest key. 0 means unknown."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_newest_key_time",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.newest_key_time",
-        "comments": [
-          [
-            " Timestamp of the newest key. 0 means unknown."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_newest_key_time",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.newest_key_time",
+          "comments": [
+            [
+              " Timestamp of the newest key. 0 means unknown."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_file_creation_time",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.file_creation_time",
-        "comments": [
-          [
-            " When the SST file was built (for block-based tables, when the builder",
-            " finished, which is no earlier than when any entry was added to it). 0",
-            " means unknown."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_file_creation_time",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.file_creation_time",
+          "comments": [
+            [
+              " When the SST file was built (for block-based tables, when the builder",
+              " finished, which is no earlier than when any entry was added to it). 0",
+              " means unknown."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_slow_compression_estimated_data_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.slow_compression_estimated_data_size",
-        "comments": [
-          [
-            " Estimated size of data blocks if compressed using a relatively slower",
-            " compression algorithm (see `ColumnFamilyOptions::sample_for_compression`).",
-            " 0 means unknown."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_slow_compression_estimated_data_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.slow_compression_estimated_data_size",
+          "comments": [
+            [
+              " Estimated size of data blocks if compressed using a relatively slower",
+              " compression algorithm (see `ColumnFamilyOptions::sample_for_compression`).",
+              " 0 means unknown."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_fast_compression_estimated_data_size",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.fast_compression_estimated_data_size",
-        "comments": [
-          [
-            " Estimated size of data blocks if compressed using a relatively faster",
-            " compression algorithm (see `ColumnFamilyOptions::sample_for_compression`).",
-            " 0 means unknown."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_fast_compression_estimated_data_size",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.fast_compression_estimated_data_size",
+          "comments": [
+            [
+              " Estimated size of data blocks if compressed using a relatively faster",
+              " compression algorithm (see `ColumnFamilyOptions::sample_for_compression`).",
+              " 0 means unknown."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_tail_start_offset",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.tail_start_offset",
-        "comments": [
-          [
-            " Offset where the \"tail\" part of SST file starts",
-            " \"Tail\" refers to all blocks after data blocks till the end of the SST file"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_tail_start_offset",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.tail_start_offset",
+          "comments": [
+            [
+              " Offset where the \"tail\" part of SST file starts",
+              " \"Tail\" refers to all blocks after data blocks till the end of the SST file"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_user_defined_timestamps_persisted",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.user_defined_timestamps_persisted",
-        "comments": [
-          [
-            " Value of the `AdvancedColumnFamilyOptions.persist_user_defined_timestamps`",
-            " when the file is created. Default to be true, only when this flag is false,",
-            " it's explicitly written to meta properties block."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_user_defined_timestamps_persisted",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.user_defined_timestamps_persisted",
+          "comments": [
+            [
+              " Value of the `AdvancedColumnFamilyOptions.persist_user_defined_timestamps`",
+              " when the file is created. Default to be true, only when this flag is false,",
+              " it's explicitly written to meta properties block."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_key_largest_seqno",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.key_largest_seqno",
-        "comments": [
-          [
-            " The largest sequence number of keys in this file.",
-            " UINT64_MAX means unknown.",
-            " Only written to properties block if known (should be known unless the",
-            " table is empty)."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_key_largest_seqno",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.key_largest_seqno",
+          "comments": [
+            [
+              " The largest sequence number of keys in this file.",
+              " UINT64_MAX means unknown.",
+              " Only written to properties block if known (should be known unless the",
+              " table is empty)."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_key_smallest_seqno",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.key_smallest_seqno",
-        "comments": [
-          [
-            " The smallest sequence number of keys in this file.",
-            " UINT64_MAX means unknown.",
-            " Only written to properties block if known (should be known unless the",
-            " table is empty)."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_key_smallest_seqno",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.key_smallest_seqno",
+          "comments": [
+            [
+              " The smallest sequence number of keys in this file.",
+              " UINT64_MAX means unknown.",
+              " Only written to properties block if known (should be known unless the",
+              " table is empty)."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_data_block_restart_interval",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.data_block_restart_interval",
-        "comments": [
-          [
-            " Block restart intervals used when building this SST file.",
-            " 0 means unknown (for backwards compatibility with older SST files)."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_data_block_restart_interval",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.data_block_restart_interval",
+          "comments": [
+            [
+              " Block restart intervals used when building this SST file.",
+              " 0 means unknown (for backwards compatibility with older SST files)."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_index_block_restart_interval",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.index_block_restart_interval",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_index_block_restart_interval",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.index_block_restart_interval",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_separate_key_value_in_data_block",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.separate_key_value_in_data_block",
-        "comments": [
-          [
-            " Whether the SST file uses separated key/value storage in data blocks (0 =",
-            " false). The block footer stores the real source of truth of whether the",
-            " block has separated key values, but this table property is useful for",
-            " debugging/validation purposes. Consider removing this if we ever decide to",
-            " mix separation strategies for a sst."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_separate_key_value_in_data_block",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.separate_key_value_in_data_block",
+          "comments": [
+            [
+              " Whether the SST file uses separated key/value storage in data blocks (0 =",
+              " false). The block footer stores the real source of truth of whether the",
+              " block has separated key values, but this table property is useful for",
+              " debugging/validation purposes. Consider removing this if we ever decide to",
+              " mix separation strategies for a sst."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_table_properties_lsm_info_at_creation",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "return_type": "uint64_t",
-        "expr": "props->rep.lsm_info_at_creation",
-        "comments": [
-          [
-            " Packed, informational LSM metadata about how/where this file was created",
-            " (level and bottommost), for debugging and analysis (e.g. tiering,",
-            " write-amp). Decode/encode with LsmInfoAtCreation, e.g.",
-            " LsmInfoAtCreation::DecodeFrom(lsm_info_at_creation). A value of 0 means",
-            " \"unknown\" (nothing recorded, e.g. older files); it is only written to the",
-            " properties block when not \"unknown\". Distinguishes \"unknown\" from \"not",
-            " applicable\" (files with no LSM position, e.g. SstFileWriter). See",
-            " LsmInfoAtCreation."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_table_properties_lsm_info_at_creation",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "return_type": "uint64_t",
+          "expr": "props->rep.lsm_info_at_creation",
+          "comments": [
+            [
+              " Packed, informational LSM metadata about how/where this file was created",
+              " (level and bottommost), for debugging and analysis (e.g. tiering,",
+              " write-amp). Decode/encode with LsmInfoAtCreation, e.g.",
+              " LsmInfoAtCreation::DecodeFrom(lsm_info_at_creation). A value of 0 means",
+              " \"unknown\" (nothing recorded, e.g. older files); it is only written to the",
+              " properties block when not \"unknown\". Distinguishes \"unknown\" from \"not",
+              " applicable\" (files with no LSM position, e.g. SstFileWriter). See",
+              " LsmInfoAtCreation."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_db_id",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.db_id",
-        "comments": [
-          [
-            " DB identity",
-            " db_id is an identifier generated the first time the DB is created",
-            " If DB identity is unset or unassigned, `db_id` will be an empty string."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_db_id",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.db_id",
+          "comments": [
+            [
+              " DB identity",
+              " db_id is an identifier generated the first time the DB is created",
+              " If DB identity is unset or unassigned, `db_id` will be an empty string."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_db_session_id",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.db_session_id",
-        "comments": [
-          [
-            " DB session identity",
-            " db_session_id is an identifier that gets reset every time the DB is opened",
-            " If DB session identity is unset or unassigned, `db_session_id` will be an",
-            " empty string."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_db_session_id",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.db_session_id",
+          "comments": [
+            [
+              " DB session identity",
+              " db_session_id is an identifier that gets reset every time the DB is opened",
+              " If DB session identity is unset or unassigned, `db_session_id` will be an",
+              " empty string."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_db_host_id",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.db_host_id",
-        "comments": [
-          [
-            " Location of the machine hosting the DB instance",
-            " db_host_id identifies the location of the host in some form",
-            " (hostname by default, but can also be any string of the user's choosing).",
-            " It can potentially change whenever the DB is opened"
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_db_host_id",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.db_host_id",
+          "comments": [
+            [
+              " Location of the machine hosting the DB instance",
+              " db_host_id identifies the location of the host in some form",
+              " (hostname by default, but can also be any string of the user's choosing).",
+              " It can potentially change whenever the DB is opened"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_column_family_name",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.column_family_name",
-        "comments": [
-          [
-            " Name of the column family with which this SST file is associated.",
-            " If column family is unknown, `column_family_name` will be an empty string."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_column_family_name",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.column_family_name",
+          "comments": [
+            [
+              " Name of the column family with which this SST file is associated.",
+              " If column family is unknown, `column_family_name` will be an empty string."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_filter_policy_name",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.filter_policy_name",
-        "comments": [
-          [
-            " The name of the filter policy used in this table.",
-            " If no filter policy is used, `filter_policy_name` will be an empty string."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_filter_policy_name",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.filter_policy_name",
+          "comments": [
+            [
+              " The name of the filter policy used in this table.",
+              " If no filter policy is used, `filter_policy_name` will be an empty string."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_comparator_name",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.comparator_name",
-        "comments": [
-          [
-            " The name of the comparator used in this table."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_comparator_name",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.comparator_name",
+          "comments": [
+            [
+              " The name of the comparator used in this table."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_merge_operator_name",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.merge_operator_name",
-        "comments": [
-          [
-            " The name of the merge operator used in this table.",
-            " If no merge operator is used, `merge_operator_name` will be \"nullptr\"."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_merge_operator_name",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.merge_operator_name",
+          "comments": [
+            [
+              " The name of the merge operator used in this table.",
+              " If no merge operator is used, `merge_operator_name` will be \"nullptr\"."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_prefix_extractor_name",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.prefix_extractor_name",
-        "comments": [
-          [
-            " The name of the prefix extractor used in this table",
-            " If no prefix extractor is used, `prefix_extractor_name` will be \"nullptr\"."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_prefix_extractor_name",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.prefix_extractor_name",
+          "comments": [
+            [
+              " The name of the prefix extractor used in this table",
+              " If no prefix extractor is used, `prefix_extractor_name` will be \"nullptr\"."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_property_collectors_names",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.property_collectors_names",
-        "comments": [
-          [
-            " The names of the property collectors factories used in this table",
-            " separated by commas",
-            " {collector_name[1]},{collector_name[2]},{collector_name[3]} .."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_property_collectors_names",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.property_collectors_names",
+          "comments": [
+            [
+              " The names of the property collectors factories used in this table",
+              " separated by commas",
+              " {collector_name[1]},{collector_name[2]},{collector_name[3]} .."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_compression_name",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.compression_name",
-        "comments": [
-          [
-            " Identifies the compression algorithm or schema used in the file.",
-            " Specifically:",
-            " * For format_version ",
-            "<",
-            " 7, it is one of several names for built-in",
-            " compression types. Because of how some previous versions of RocksDB",
-            " behave, this must be set to \"ZSTD\" if any blocks are compressed",
-            " with zstd and must NOT be set to \"NoCompression\" if any blocks are",
-            " compressed.",
-            " * For format_version >= 7, the format is",
-            "   ",
-            "<compatibility",
-            "_name>;",
-            "<hex",
-            "-coded compression types>;",
-            "<future",
-            " use>",
-            " where ",
-            "<compatibility",
-            "_name> is the CompatibilityName() of the",
-            " CompressionManager used for the file, or empty if compression was",
-            " disabled; ",
-            "<hex",
-            "-coded compression types> represents a sorted set of",
-            " CompressionType values used in the file other than kNoCompression, each",
-            " as 2-digit hex, e.g. 04 for LZ$, 07 for ZSTD, etc."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_compression_name",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.compression_name",
+          "comments": [
+            [
+              " Identifies the compression algorithm or schema used in the file.",
+              " Specifically:",
+              " * For format_version ",
+              "<",
+              " 7, it is one of several names for built-in",
+              " compression types. Because of how some previous versions of RocksDB",
+              " behave, this must be set to \"ZSTD\" if any blocks are compressed",
+              " with zstd and must NOT be set to \"NoCompression\" if any blocks are",
+              " compressed.",
+              " * For format_version >= 7, the format is",
+              "   ",
+              "<compatibility",
+              "_name>;",
+              "<hex",
+              "-coded compression types>;",
+              "<future",
+              " use>",
+              " where ",
+              "<compatibility",
+              "_name> is the CompatibilityName() of the",
+              " CompressionManager used for the file, or empty if compression was",
+              " disabled; ",
+              "<hex",
+              "-coded compression types> represents a sorted set of",
+              " CompressionType values used in the file other than kNoCompression, each",
+              " as 2-digit hex, e.g. 04 for LZ$, 07 for ZSTD, etc."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_compression_options",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.compression_options",
-        "comments": [
-          [
-            " Compression options used to compress the SST files."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_compression_options",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.compression_options",
+          "comments": [
+            [
+              " Compression options used to compress the SST files."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_table_properties_seqno_to_time_mapping",
-        "receiver_type": "const rocksdb_table_properties_t*",
-        "receiver_name": "props",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "props->rep.seqno_to_time_mapping",
-        "comments": [
-          [
-            " Sequence number to time mapping, delta encoded."
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_table_properties_seqno_to_time_mapping",
+          "receiver_type": "const rocksdb_table_properties_t*",
+          "receiver_name": "props",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "props->rep.seqno_to_time_mapping",
+          "comments": [
+            [
+              " Sequence number to time mapping, delta encoded."
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "CompactionJobStats"
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_elapsed_micros",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.elapsed_micros",
-        "comments": [
-          [
-            " the elapsed time of this compaction in microseconds."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_elapsed_micros",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.elapsed_micros",
+          "comments": [
+            [
+              " the elapsed time of this compaction in microseconds."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_cpu_micros",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.cpu_micros",
-        "comments": [
-          [
-            " the elapsed CPU time of this compaction in microseconds."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_cpu_micros",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.cpu_micros",
+          "comments": [
+            [
+              " the elapsed CPU time of this compaction in microseconds."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_has_accurate_num_input_records",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "unsigned char",
-        "expr": "stats->rep.has_accurate_num_input_records",
-        "comments": [
-          [
-            " True if `num_input_records` is accurate across all subcompactions.",
-            " See CompactionIterator::must_count_input_entries for some implementation",
-            " details why `num_input_records` may not be accurate."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_has_accurate_num_input_records",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "unsigned char",
+          "expr": "stats->rep.has_accurate_num_input_records",
+          "comments": [
+            [
+              " True if `num_input_records` is accurate across all subcompactions.",
+              " See CompactionIterator::must_count_input_entries for some implementation",
+              " details why `num_input_records` may not be accurate."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_input_records",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_input_records",
-        "comments": [
-          [
-            " the number of compaction input records."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_input_records",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_input_records",
+          "comments": [
+            [
+              " the number of compaction input records."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_blobs_read",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_blobs_read",
-        "comments": [
-          [
-            " the number of blobs read from blob files"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_blobs_read",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_blobs_read",
+          "comments": [
+            [
+              " the number of blobs read from blob files"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_input_files",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_input_files",
-        "comments": [
-          [
-            " the number of compaction input files (table files)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_input_files",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_input_files",
+          "comments": [
+            [
+              " the number of compaction input files (table files)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_input_files_trivially_moved",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_input_files_trivially_moved",
-        "comments": [
-          [
-            " The number of input files that get trivially moved."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_input_files_trivially_moved",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_input_files_trivially_moved",
+          "comments": [
+            [
+              " The number of input files that get trivially moved."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_input_files_at_output_level",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_input_files_at_output_level",
-        "comments": [
-          [
-            " the number of compaction input files at the output level (table files)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_input_files_at_output_level",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_input_files_at_output_level",
+          "comments": [
+            [
+              " the number of compaction input files at the output level (table files)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_filtered_input_files",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_filtered_input_files",
-        "comments": [
-          [
-            " the number of compaction input files that are filtered out by compaction",
-            " optimizations"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_filtered_input_files",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_filtered_input_files",
+          "comments": [
+            [
+              " the number of compaction input files that are filtered out by compaction",
+              " optimizations"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_filtered_input_files_at_output_level",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_filtered_input_files_at_output_level",
-        "comments": [
-          [
-            " the number of compaction input files at the output level that are filtered",
-            " out by compaction optimizations"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_filtered_input_files_at_output_level",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_filtered_input_files_at_output_level",
+          "comments": [
+            [
+              " the number of compaction input files at the output level that are filtered",
+              " out by compaction optimizations"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_output_records",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_output_records",
-        "comments": [
-          [
-            " the number of compaction output records."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_output_records",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_output_records",
+          "comments": [
+            [
+              " the number of compaction output records."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_output_files",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_output_files",
-        "comments": [
-          [
-            " the number of compaction output files (table files)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_output_files",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_output_files",
+          "comments": [
+            [
+              " the number of compaction output files (table files)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_output_files_blob",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "size_t",
-        "expr": "stats->rep.num_output_files_blob",
-        "comments": [
-          [
-            " the number of compaction output files (blob files)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_output_files_blob",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "size_t",
+          "expr": "stats->rep.num_output_files_blob",
+          "comments": [
+            [
+              " the number of compaction output files (blob files)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_is_full_compaction",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "unsigned char",
-        "expr": "stats->rep.is_full_compaction",
-        "comments": [
-          [
-            " true if the compaction is a full compaction (all live SST files input)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_is_full_compaction",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "unsigned char",
+          "expr": "stats->rep.is_full_compaction",
+          "comments": [
+            [
+              " true if the compaction is a full compaction (all live SST files input)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_is_manual_compaction",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "unsigned char",
-        "expr": "stats->rep.is_manual_compaction",
-        "comments": [
-          [
-            " true if the compaction is a manual compaction"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_is_manual_compaction",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "unsigned char",
+          "expr": "stats->rep.is_manual_compaction",
+          "comments": [
+            [
+              " true if the compaction is a manual compaction"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_is_remote_compaction",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "unsigned char",
-        "expr": "stats->rep.is_remote_compaction",
-        "comments": [
-          [
-            " true if the compaction ran in a remote worker"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_is_remote_compaction",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "unsigned char",
+          "expr": "stats->rep.is_remote_compaction",
+          "comments": [
+            [
+              " true if the compaction ran in a remote worker"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_input_bytes",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_input_bytes",
-        "comments": [
-          [
-            " the total size of table files in the compaction input"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_input_bytes",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_input_bytes",
+          "comments": [
+            [
+              " the total size of table files in the compaction input"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_blob_bytes_read",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_blob_bytes_read",
-        "comments": [
-          [
-            " the total size of blobs read from blob files"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_blob_bytes_read",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_blob_bytes_read",
+          "comments": [
+            [
+              " the total size of blobs read from blob files"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_output_bytes",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_output_bytes",
-        "comments": [
-          [
-            " the total size of table files in the compaction output"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_output_bytes",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_output_bytes",
+          "comments": [
+            [
+              " the total size of table files in the compaction output"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_output_bytes_blob",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_output_bytes_blob",
-        "comments": [
-          [
-            " the total size of blob files in the compaction output"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_output_bytes_blob",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_output_bytes_blob",
+          "comments": [
+            [
+              " the total size of blob files in the compaction output"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_skipped_input_bytes",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_skipped_input_bytes",
-        "comments": [
-          [
-            " the total size of table files for compaction input files that are skipped",
-            " because input files are filtered out by compaction optimizations."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_skipped_input_bytes",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_skipped_input_bytes",
+          "comments": [
+            [
+              " the total size of table files for compaction input files that are skipped",
+              " because input files are filtered out by compaction optimizations."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_records_replaced",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_records_replaced",
-        "comments": [
-          [
-            " number of records being replaced by newer record associated with same key.",
-            " this could be a new value or a deletion entry for that key so this field",
-            " sums up all updated and deleted keys"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_records_replaced",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_records_replaced",
+          "comments": [
+            [
+              " number of records being replaced by newer record associated with same key.",
+              " this could be a new value or a deletion entry for that key so this field",
+              " sums up all updated and deleted keys"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_input_raw_key_bytes",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_input_raw_key_bytes",
-        "comments": [
-          [
-            " the sum of the uncompressed input keys in bytes."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_input_raw_key_bytes",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_input_raw_key_bytes",
+          "comments": [
+            [
+              " the sum of the uncompressed input keys in bytes."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_total_input_raw_value_bytes",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.total_input_raw_value_bytes",
-        "comments": [
-          [
-            " the sum of the uncompressed input values in bytes."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_total_input_raw_value_bytes",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.total_input_raw_value_bytes",
+          "comments": [
+            [
+              " the sum of the uncompressed input values in bytes."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_input_deletion_records",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_input_deletion_records",
-        "comments": [
-          [
-            " the number of deletion entries before compaction. Deletion entries",
-            " can disappear after compaction because they expired"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_input_deletion_records",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_input_deletion_records",
+          "comments": [
+            [
+              " the number of deletion entries before compaction. Deletion entries",
+              " can disappear after compaction because they expired"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_expired_deletion_records",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_expired_deletion_records",
-        "comments": [
-          [
-            " number of deletion records that were found obsolete and discarded",
-            " because it is not possible to delete any more keys with this entry",
-            " (i.e. all possible deletions resulting from it have been completed)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_expired_deletion_records",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_expired_deletion_records",
+          "comments": [
+            [
+              " number of deletion records that were found obsolete and discarded",
+              " because it is not possible to delete any more keys with this entry",
+              " (i.e. all possible deletions resulting from it have been completed)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_corrupt_keys",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_corrupt_keys",
-        "comments": [
-          [
-            " number of corrupt keys (ParseInternalKey returned false when applied to",
-            " the key) encountered and written out."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_corrupt_keys",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_corrupt_keys",
+          "comments": [
+            [
+              " number of corrupt keys (ParseInternalKey returned false when applied to",
+              " the key) encountered and written out."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_file_write_nanos",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.file_write_nanos",
-        "comments": [
-          [
-            " Time spent on file's Append() call."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_file_write_nanos",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.file_write_nanos",
+          "comments": [
+            [
+              " Time spent on file's Append() call."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_file_range_sync_nanos",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.file_range_sync_nanos",
-        "comments": [
-          [
-            " Time spent on sync file range."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_file_range_sync_nanos",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.file_range_sync_nanos",
+          "comments": [
+            [
+              " Time spent on sync file range."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_file_fsync_nanos",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.file_fsync_nanos",
-        "comments": [
-          [
-            " Time spent on file fsync."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_file_fsync_nanos",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.file_fsync_nanos",
+          "comments": [
+            [
+              " Time spent on file fsync."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_file_prepare_write_nanos",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.file_prepare_write_nanos",
-        "comments": [
-          [
-            " Time spent on preparing file write (fallocate, etc)"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_file_prepare_write_nanos",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.file_prepare_write_nanos",
+          "comments": [
+            [
+              " Time spent on preparing file write (fallocate, etc)"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_compaction_job_stats_smallest_output_key_prefix",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "stats->rep.smallest_output_key_prefix",
-        "comments": null
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_compaction_job_stats_smallest_output_key_prefix",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "stats->rep.smallest_output_key_prefix",
+          "comments": null
+        }
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_compaction_job_stats_largest_output_key_prefix",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "stats->rep.largest_output_key_prefix",
-        "comments": null
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_compaction_job_stats_largest_output_key_prefix",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "stats->rep.largest_output_key_prefix",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_single_del_fallthru",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_single_del_fallthru",
-        "comments": [
-          [
-            " number of single-deletes which do not meet a put"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_single_del_fallthru",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_single_del_fallthru",
+          "comments": [
+            [
+              " number of single-deletes which do not meet a put"
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_job_stats_num_single_del_mismatch",
-        "receiver_type": "const rocksdb_compaction_job_stats_t*",
-        "receiver_name": "stats",
-        "return_type": "uint64_t",
-        "expr": "stats->rep.num_single_del_mismatch",
-        "comments": [
-          [
-            " number of single-deletes which meet something other than a put"
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_job_stats_num_single_del_mismatch",
+          "receiver_type": "const rocksdb_compaction_job_stats_t*",
+          "receiver_name": "stats",
+          "return_type": "uint64_t",
+          "expr": "stats->rep.num_single_del_mismatch",
+          "comments": [
+            [
+              " number of single-deletes which meet something other than a put"
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "CompactionFileInfo"
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_file_info_level",
-        "receiver_type": "const rocksdb_compaction_file_info_t*",
-        "receiver_name": "info",
-        "return_type": "int",
-        "expr": "info->rep.level",
-        "comments": [
-          [
-            " The level of the file."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_file_info_level",
+          "receiver_type": "const rocksdb_compaction_file_info_t*",
+          "receiver_name": "info",
+          "return_type": "int",
+          "expr": "info->rep.level",
+          "comments": [
+            [
+              " The level of the file."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_file_info_file_number",
-        "receiver_type": "const rocksdb_compaction_file_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.file_number",
-        "comments": [
-          [
-            " The file number of the file."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_file_info_file_number",
+          "receiver_type": "const rocksdb_compaction_file_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.file_number",
+          "comments": [
+            [
+              " The file number of the file."
+            ]
           ]
-        ]
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_compaction_file_info_oldest_blob_file_number",
-        "receiver_type": "const rocksdb_compaction_file_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.oldest_blob_file_number",
-        "comments": [
-          [
-            " The file number of the oldest blob file this SST file references."
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_compaction_file_info_oldest_blob_file_number",
+          "receiver_type": "const rocksdb_compaction_file_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.oldest_blob_file_number",
+          "comments": [
+            [
+              " The file number of the oldest blob file this SST file references."
+            ]
           ]
-        ]
-      },
-      {
+        }
+      } {
         "comment": "BlobFileAdditionInfo"
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_blob_file_addition_info_blob_file_path",
-        "receiver_type": "const rocksdb_blob_file_addition_info_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.blob_file_path",
-        "comments": null
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_blob_file_addition_info_blob_file_path",
+          "receiver_type": "const rocksdb_blob_file_addition_info_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.blob_file_path",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_blob_file_addition_info_blob_file_number",
-        "receiver_type": "const rocksdb_blob_file_addition_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.blob_file_number",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_blob_file_addition_info_blob_file_number",
+          "receiver_type": "const rocksdb_blob_file_addition_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.blob_file_number",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_blob_file_addition_info_total_blob_count",
-        "receiver_type": "const rocksdb_blob_file_addition_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.total_blob_count",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_blob_file_addition_info_total_blob_count",
+          "receiver_type": "const rocksdb_blob_file_addition_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.total_blob_count",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_blob_file_addition_info_total_blob_bytes",
-        "receiver_type": "const rocksdb_blob_file_addition_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.total_blob_bytes",
-        "comments": null
-      },
-      {
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_blob_file_addition_info_total_blob_bytes",
+          "receiver_type": "const rocksdb_blob_file_addition_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.total_blob_bytes",
+          "comments": null
+        }
+      } {
         "comment": "BlobFileGarbageInfo"
       },
       {
-        "kind": "string_field_getter",
-        "name": "rocksdb_blob_file_garbage_info_blob_file_path",
-        "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
-        "receiver_name": "info",
-        "len_type": "size_t*",
-        "len_name": "size",
-        "expr": "info->rep.blob_file_path",
-        "comments": null
+        "fn": {
+          "kind": "string_field_getter",
+          "name": "rocksdb_blob_file_garbage_info_blob_file_path",
+          "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
+          "receiver_name": "info",
+          "len_type": "size_t*",
+          "len_name": "size",
+          "expr": "info->rep.blob_file_path",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_blob_file_garbage_info_blob_file_number",
-        "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.blob_file_number",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_blob_file_garbage_info_blob_file_number",
+          "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.blob_file_number",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_blob_file_garbage_info_garbage_blob_count",
-        "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.garbage_blob_count",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_blob_file_garbage_info_garbage_blob_count",
+          "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.garbage_blob_count",
+          "comments": null
+        }
       },
       {
-        "kind": "field_getter",
-        "name": "rocksdb_blob_file_garbage_info_garbage_blob_bytes",
-        "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
-        "receiver_name": "info",
-        "return_type": "uint64_t",
-        "expr": "info->rep.garbage_blob_bytes",
-        "comments": null
+        "fn": {
+          "kind": "field_getter",
+          "name": "rocksdb_blob_file_garbage_info_garbage_blob_bytes",
+          "receiver_type": "const rocksdb_blob_file_garbage_info_t*",
+          "receiver_name": "info",
+          "return_type": "uint64_t",
+          "expr": "info->rep.garbage_blob_bytes",
+          "comments": null
+        }
       }
     ]

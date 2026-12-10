@@ -191,7 +191,7 @@ class JSONOutputRenderer:
     def render(self, fn: dict):
         if len(self.lines) > 0:
             self.lines.append(",")
-        self.lines.extend(render_json(fn))
+        self.lines.extend(render_json(dict([("fn", fn)])))
 
     def render_record(self, comments: dict[str,list[list[str]]]):
         empty = True
@@ -206,7 +206,7 @@ class JSONOutputRenderer:
             self.lines.extend(render_json(dict([("records", trimmed_comments)])))
 
     def comment(self, s: str):
-        self.render({ "comment" : s})
+        self.lines.extend(render_json(dict([("comment", s)])))
 
     def output(self):
         result = self.prefix.copy()
