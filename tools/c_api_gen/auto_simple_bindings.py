@@ -852,7 +852,7 @@ class Family:
     def field(self, f: FamilyField):
         self.fields.append(f)
 
-def discover_fields(family: FamilyConfig) -> Family:
+def discover_family(family: FamilyConfig) -> Family:
     # Include fields inherited from public base classes that are not themselves
     # managed families, so a family whose fields live in a shared base (e.g.
     # BackupEngineOptions : CheckpointOrBackupEngineOptions) still exposes them.
@@ -912,7 +912,7 @@ def discover_fields(family: FamilyConfig) -> Family:
                 )
 
     collect(family.struct_name)
-    return discovered_family.fields
+    return discovered_family
 
 def collect_function_names(root_file: Path, include_re: re.Pattern[str]) -> set[str]:
     names = set(FUNCTION_RE.findall(root_file.read_text()))
@@ -1270,7 +1270,10 @@ def auto_header_banner(output_group: OutputGroup) -> list[str]:
     return lines
 
 
-def render_group(output_group: OutputGroup, functions_by_family: dict[str, list[dict]], mode: str) -> str:
+def render_group(output_group: OutputGroup,
+                 functions_by_family: dict[str, list[dict]],
+                 records_by_family: dict[str, dict[str, list[list[str]]]],
+                 mode: str) -> str:
     lines: list[str] = []
     lines.extend(auto_header_banner(output_group))
     lines.extend(regen_comment_lines(output_group))
@@ -1278,6 +1281,7 @@ def render_group(output_group: OutputGroup, functions_by_family: dict[str, list[
     for family in output_group.families:
         section_name = family.section_name or family.struct_name
         renderer.comment(section_name)
+        renderer.render_record(records_by_family[family.struct_name])
         for fn in functions_by_family[family.struct_name]:
             renderer.render(fn)
     return "\n".join(renderer.output()).rstrip() + "\n"
@@ -1313,8 +1317,13 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
         source_generated: dict[str, list[dict]] = {
             family.struct_name: [] for family in output_group.families
         }
+        record_generated: dict[str, dict[list[list[str]]]] = {
+            family.struct_name: [] for family in output_group.families
+        }
         for family in output_group.families:
-            fields = discover_fields(family)
+            discovered = discover_family(family)
+            record_generated[family.struct_name] = discovered.struct_comments
+            fields = discovered.fields
             blocked_fields = blocklist.get(family.struct_name, {})
             discovered_field_names = {field_name for field_name, _, _ in fields}
             for blocked_field_name in sorted(blocked_fields):
@@ -1347,13 +1356,13 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
                         source_generated[family.struct_name].append(spec)
 
         outputs[output_group.header_out] = render_group(
-            output_group, header_generated, "header"
+            output_group, header_generated, record_generated, "header"
         )
         outputs[output_group.source_out] = render_group(
-            output_group, source_generated, "source"
+            output_group, source_generated, record_generated, "source"
         )
         outputs[output_group.json_out] = render_group(
-            output_group, source_generated, "json"
+            output_group, source_generated, record_generated, "json"
         )
 
     return outputs, errors

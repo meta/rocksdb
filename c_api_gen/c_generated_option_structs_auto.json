@@ -9351,6 +9351,14 @@
       },
       {
         "comment": "WriteOptions"
+      } {
+        "records": {
+          "WriteOptions": [
+            [
+              " Options that control write operations"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -9730,6 +9738,14 @@
       },
       {
         "comment": "FlushOptions"
+      } {
+        "records": {
+          "FlushOptions": [
+            [
+              " Options that control flush operations"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -9949,6 +9965,14 @@
       },
       {
         "comment": "EnvOptions"
+      } {
+        "records": {
+          "EnvOptions": [
+            [
+              " Options while opening a file to read/write"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -10301,6 +10325,14 @@
       },
       {
         "comment": "TraceOptions"
+      } {
+        "records": {
+          "TraceOptions": [
+            [
+              " TraceOptions is used for StartTrace"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -10489,6 +10521,14 @@
       },
       {
         "comment": "BlockCacheTraceOptions"
+      } {
+        "records": {
+          "BlockCacheTraceOptions": [
+            [
+              " Options for tracing block cache accesses"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -10521,6 +10561,14 @@
       },
       {
         "comment": "BlockCacheTraceWriterOptions"
+      } {
+        "records": {
+          "BlockCacheTraceWriterOptions": [
+            [
+              " Options for the built-in implementation of BlockCacheTraceWriter"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -10543,6 +10591,14 @@
       },
       {
         "comment": "CompactionOptions"
+      } {
+        "records": {
+          "CompactionOptions": [
+            [
+              " CompactionOptions are used in CompactFiles() call."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -10721,6 +10777,14 @@
       },
       {
         "comment": "CompactRangeOptions"
+      } {
+        "records": {
+          "CompactRangeOptions": [
+            [
+              " CompactRangeOptions is used by CompactRange() call."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -10868,6 +10932,58 @@
       },
       {
         "comment": "IngestExternalFileOptions"
+      } {
+        "records": {
+          "IngestExternalFileOptions": [
+            [
+              " IngestExternalFileOptions setting guide:"
+            ],
+            [
+              " The options in IngestExternalFileOptions interact in complex ways depending",
+              " on the source and overlap of SST files. Below is a summary of recommended",
+              " non-default settings for common use cases:"
+            ],
+            [
+              " 1. Ingesting only SST writer generated non-overlapping SSTs that are not",
+              " expected to overlap with existing data:",
+              "    - Optionally set fail_if_not_bottommost_level = true to enforce placement",
+              "    in the last level. This is better paird with SST partitioner to guarantee",
+              "    that there are no existing file with keys across the ingesting key range.",
+              "    - Set allow_blocking_flush to false: Not expecting to overlap with",
+              "    memtable and cause a flush.",
+              "    - If snapshot consistency is not expected, set snapshot_consistency to",
+              "    false and allow_global_seqno to false. allow_global_seqno = false will",
+              "    fail ingestion if any input file overlap with each other."
+            ],
+            [
+              " 2. Ingesting SST writer generated overlapping SSTs:",
+              "    - order files with older updates first, newer overwrites later.",
+              "    - Set allow_global_seqno = true since newer files need to be assigned",
+              "    larger sequence numbers."
+            ],
+            [
+              " 3. Ingesting DB generated SSTs: overlapping with target CF data is not",
+              " allowed. Input files are allowed to contain both DB generated files and SST",
+              " file writer generated files. They will all be treated as DB generated.",
+              "    - Set allow_db_generated_files = true.",
+              "    - Set snapshot_consistency = false: snapshot consistency requires",
+              " assigning higher sequence number to ingested files. DB generated files",
+              " don't support global seqno assignment yet.",
+              "    - Set allow_blocking_flush to false: Not expecting to overlap with",
+              "    memtable and cause a flush.",
+              "    - If the source live DB is running, set link_files = true instead of",
+              "    move_files.",
+              " 3a) SST files are non-overlapping and all keys have seqno 0: e.g., a",
+              " temporary RocksDB instance used to sort some data, and compacts all",
+              " data into the last level before ingestion.",
+              "    - Optionally set fail_if_not_bottommost_level = true to enforce placement",
+              "    in the last level.",
+              " 3b) SST files are overlapping, e.g. ingesting files from one CF to another.",
+              "    - Ensure older updates are ordered first and newer updates are ordered",
+              "    later. See more in option comment for allow_db_generated_files."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_getter",
@@ -11566,6 +11682,14 @@
       },
       {
         "comment": "ImportColumnFamilyOptions"
+      } {
+        "records": {
+          "ImportColumnFamilyOptions": [
+            [
+              " ImportColumnFamilyOptions is used by ImportColumnFamily()"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_getter",
@@ -11615,6 +11739,14 @@
       },
       {
         "comment": "SizeApproximationOptions"
+      } {
+        "records": {
+          "SizeApproximationOptions": [
+            [
+              " Options used with DB::GetApproximateSizes()"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -11917,6 +12049,14 @@
       },
       {
         "comment": "GetColumnFamilyMetaDataOptions"
+      } {
+        "records": {
+          "GetColumnFamilyMetaDataOptions": [
+            [
+              " Options for filtering column family metadata by key range."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -11977,6 +12117,42 @@
       },
       {
         "comment": "BlockBasedTableOptions"
+      } {
+        "records": {
+          "BlockBasedTableOptions": [
+            [
+              " Configures how SST files using the block-based table format (standard)",
+              " are written and read. With few exceptions, each option only affects either",
+              " (a) how new SST files are written, or (b) how SST files are read. If an",
+              " option seems to affect how the SST file is constructed, e.g. format_version,",
+              " that option *ONLY* has an effect at construction time. Contrast this with",
+              " options like the various `cache` and `pin` options, that only affect",
+              " in-memory and IO behavior at read time. In general, any version of RocksDB",
+              " able to read the full key-value and indexing data in the SST file will read",
+              " it as written regardless of current options for writing new files. See",
+              " filter_policy regarding filters."
+            ],
+            [
+              " Except as specifically noted, all options here are \"mutable\" using",
+              " SetOptions(), with the caveat that only new table builders and new table",
+              " readers will pick up new options. This is nearly immediate effect for",
+              " SST building, but in the worst case, options affecting reads only take",
+              " effect for new files. (Unless the DB is closed and re-opened, table readers",
+              " can live as long as the SST file itself.)"
+            ],
+            [
+              " Examples (DB* db):",
+              " db->SetOptions({{\"block_based_table_factory\",",
+              "                  \"{detect_filter_construct_corruption=true;}\"}});",
+              " db->SetOptions({{\"block_based_table_factory\",",
+              "                  \"{max_auto_readahead_size=0;block_size=8192;}\"}}));",
+              " db->SetOptions({{\"block_based_table_factory\",",
+              "                  \"{prepopulate_block_cache=kFlushOnly;}\"}}));",
+              " db->SetOptions({{\"block_based_table_factory\",",
+              "                  \"{filter_policy=ribbonfilter:10;}\"}});"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -14102,6 +14278,14 @@
       },
       {
         "comment": "BackupEngineOptions"
+      } {
+        "records": {
+          "CheckpointOrBackupEngineOptions": [
+            [
+              " Engine-level options shared by BackupEngine and CheckpointEngine."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -14694,6 +14878,14 @@
       },
       {
         "comment": "CreateBackupOptions"
+      } {
+        "records": {
+          "CreateCheckpointOrBackupOptions": [
+            [
+              " Per-operation options common to creating a checkpoint or a backup."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",
@@ -15917,6 +16109,14 @@
       },
       {
         "comment": "OptimisticTransactionOptions"
+      } {
+        "records": {
+          "OptimisticTransactionOptions": [
+            [
+              " Options to use when starting an Optimistic Transaction"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",

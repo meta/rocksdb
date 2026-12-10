@@ -21,6 +21,14 @@
     [
       {
         "comment": "ReadOptions"
+      } {
+        "records": {
+          "ReadOptions": [
+            [
+              " Options that control read operations"
+            ]
+          ]
+        }
       },
       {
         "kind": "field_setter",

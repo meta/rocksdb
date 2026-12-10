@@ -193,6 +193,16 @@ class JSONOutputRenderer:
             self.lines.append(",")
         self.lines.extend(render_json(fn))
 
+    def render_record(self, comments: dict[str,list[list[str]]]):
+        empty = True
+        trimmed_comments = dict([])
+        for k,v in comments.items():
+            if v:
+                trimmed_comments[k] = v
+                empty = False
+        if not empty:
+            self.lines.extend(render_json(dict([("records", trimmed_comments)])))
+
     def comment(self, s: str):
         self.render({ "comment" : s})
 
@@ -211,6 +221,9 @@ class CHeaderRenderer:
         self.lines.extend(render_decl(fn))
         self.lines.append("")
 
+    def render_record(self, comments: dict[str,list[list[str]]]):
+        pass
+
     def comment(self, s: str):
         self.lines.append(f"/* {s} */")
         self.lines.append("")            
@@ -225,6 +238,9 @@ class CSourceRenderer:
     def render(self, fn: dict):
         self.lines.extend(render_impl(fn))
         self.lines.append("")
+
+    def render_record(self, comments: dict[str,list[list[str]]]):
+        pass
 
     def comment(self, s: str):
         self.lines.append(f"/* {s} */")

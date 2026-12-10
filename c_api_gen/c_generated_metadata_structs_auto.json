@@ -23,6 +23,15 @@
     [
       {
         "comment": "TableProperties"
+      } {
+        "records": {
+          "TableProperties": [
+            [
+              " TableProperties contains a bunch of read-only properties of its associated",
+              " table."
+            ]
+          ]
+        }
       },
       {
         "kind": "field_getter",
@@ -374,7 +383,12 @@
         "receiver_name": "props",
         "return_type": "uint64_t",
         "expr": "props->rep.creation_time",
-        "comments": null
+        "comments": [
+          [
+            " DEPRECATED: old name for oldest_ancestor_time. Will be removed in a",
+            " future release."
+          ]
+        ]
       },
       {
         "kind": "field_getter",
