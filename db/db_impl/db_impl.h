@@ -587,6 +587,7 @@ class DBImpl : public DB
       std::vector<std::string>* const output_file_names = nullptr,
       CompactionJobInfo* compaction_job_info = nullptr) override;
 
+  Status PrepareForSstPrefixMappings();
   Status PauseBackgroundWork() override;
   Status ContinueBackgroundWork() override;
 
@@ -4467,6 +4468,8 @@ class DBImpl : public DB
   // at a later time after the transaction in the oldest
   // log is fully commited.
   bool unable_to_release_oldest_log_{false};
+  std::mutex prefix_mapping_quiesce_mutex_;
+  bool prefix_mapping_quiesced_ = false;
 
   // Number of running IngestExternalFile() or CreateColumnFamilyWithImport()
   // calls.

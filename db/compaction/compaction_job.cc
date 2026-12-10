@@ -3161,6 +3161,11 @@ bool CompactionJob::UpdateInternalStatsFromInputFiles(
     for (size_t i = 0; i < num_input_files; ++i) {
       const FileMetaData* file_meta = flevel->files[i].file_metadata;
       *bytes_read += file_meta->fd.GetFileSize();
+      // Table properties count the whole physical SST, not the bounded view.
+      if (file_meta->key_prefix_mapping &&
+          file_meta->key_prefix_mapping->bounded) {
+        job_stats_->has_accurate_num_input_records = false;
+      }
       uint64_t file_input_entries = file_meta->num_entries;
       uint64_t file_num_range_del = file_meta->num_range_deletions;
       if (file_input_entries == 0) {

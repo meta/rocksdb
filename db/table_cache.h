@@ -70,6 +70,7 @@ class TableCache {
              const std::string& db_session_id, bool fast_sst_open = false,
              std::string column_family_name = "");
   ~TableCache();
+  void SetColumnFamilyId(uint32_t id) { column_family_id_ = id; }
 
   // Sets the BlobSource used to route same-file ("embedded") blob reads of SSTs
   // opened through this cache via the blob value cache + BLOB_DB_* statistics.
@@ -272,6 +273,13 @@ class TableCache {
                             bool no_io, int level,
                             HistogramImpl* file_read_hist,
                             bool prefetch_index_and_filter_in_cache);
+  Status GetPhysicalTableProperties(
+      const FileOptions& toptions, const ReadOptions& read_options,
+      const InternalKeyComparator& internal_comparator,
+      const FileMetaData& file_meta,
+      std::shared_ptr<const TableProperties>* properties,
+      const MutableCFOptions& mutable_cf_options, bool no_io, int level,
+      HistogramImpl* file_read_hist, bool prefetch_index_and_filter_in_cache);
 
   Status ApproximateKeyAnchors(const ReadOptions& ro,
                                const InternalKeyComparator& internal_comparator,
@@ -393,6 +401,7 @@ class TableCache {
   std::shared_ptr<IOTracer> io_tracer_;
   std::string db_session_id_;
   std::string column_family_name_;
+  uint32_t column_family_id_ = ~uint32_t{0};
   // Owned by the same ColumnFamilyData; see SetBlobSource(). nullptr in non-DB
   // contexts (e.g. repair).
   BlobSource* blob_source_ = nullptr;

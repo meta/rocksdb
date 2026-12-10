@@ -969,6 +969,7 @@ set(SOURCES
         table/external_table.cc
         table/format.cc
         table/get_context.cc
+  table/key_prefix_mapping.cc
         table/iterator.cc
         table/merging_iterator.cc
         table/compaction_merging_iterator.cc

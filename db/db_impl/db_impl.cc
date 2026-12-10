@@ -85,6 +85,7 @@
 #include "options/options_helper.h"
 #include "options/options_parser.h"
 #include "rocksdb/lazy_wide_columns.h"
+#include "table/key_prefix_mapping.h"
 #ifdef ROCKSDB_JEMALLOC
 #include "port/jemalloc_helper.h"
 #endif
@@ -7550,7 +7551,7 @@ Status DBImpl::GetPreparedFileInfoForExternalSstIngestion(
     file_cfd->UnrefAndTryDelete();
   });
 
-  Status s = file_cfd->table_cache()->GetTableProperties(
+  Status s = file_cfd->table_cache()->GetPhysicalTableProperties(
       file_options_, read_options, file_cfd->internal_comparator(), *file_meta,
       &table_properties, file_version->GetMutableCFOptions(),
       /*no_io=*/false, file_level,
@@ -7565,7 +7566,31 @@ Status DBImpl::GetPreparedFileInfoForExternalSstIngestion(
   prepared_file_info->file_size = file_meta->fd.GetFileSize();
   prepared_file_info->smallest = file_meta->smallest;
   prepared_file_info->largest = file_meta->largest;
+  if (file_meta->key_prefix_mapping && file_meta->key_prefix_mapping->bounded) {
+    prepared_file_info->smallest.DecodeFrom(
+        file_meta->key_prefix_mapping->source_file_smallest);
+    prepared_file_info->largest.DecodeFrom(
+        file_meta->key_prefix_mapping->source_file_largest);
+  } else if (file_meta->key_prefix_mapping) {
+    std::string physical;
+    for (InternalKey* bound :
+         {&prepared_file_info->smallest, &prepared_file_info->largest}) {
+      s = MapSstPrefixKey(*file_meta->key_prefix_mapping, bound->Encode(),
+                          false, true, &physical);
+      if (!s.ok()) {
+        return s;
+      }
+      bound->DecodeFrom(physical);
+    }
+  }
   prepared_file_info->table_properties = *table_properties;
+  prepared_file_info->table_properties.user_collected_properties.erase(
+      "rocksdb.key.prefix.mapping.source");
+  prepared_file_info->table_properties.user_collected_properties.erase(
+      "rocksdb.key.prefix.mapping.target");
+  prepared_file_info->table_properties.user_collected_properties
+      ["rocksdb.prepared.no_external_blob_references"] =
+      file_meta->oldest_blob_file_number == 0 ? "1" : "0";
   prepared_file_info->table_properties.key_largest_seqno =
       file_meta->fd.largest_seqno;
   prepared_file_info->table_properties.key_smallest_seqno =
@@ -8690,12 +8715,39 @@ std::vector<SstFileMetaData> FileIngestionHandleImpl::GetPreparedFiles() const {
       meta.file_checksum_func_name = file.file_checksum_func_name;
       meta.smallestkey = file.smallest_internal_key.user_key().ToString();
       meta.largestkey = file.largest_internal_key.user_key().ToString();
+      if (file.key_prefix_mapping && file.key_prefix_mapping->bounded) {
+        meta.key_prefix_mapping = file.key_prefix_mapping;
+        meta.smallest = file.smallest_internal_key.Encode().ToString();
+        meta.largest = file.largest_internal_key.Encode().ToString();
+      }
       meta.num_entries = file.num_entries;
       meta.num_deletions = file.table_properties.num_deletions;
       files.push_back(std::move(meta));
     }
   }
   return files;
+}
+
+Status DBImpl::PrepareForSstPrefixMappings() {
+  std::lock_guard<std::mutex> guard(prefix_mapping_quiesce_mutex_);
+  if (prefix_mapping_quiesced_) {
+    return Status::OK();
+  }
+  versions_->MarkPrefixMappingHistory();
+  if (immutable_db_options_.compaction_service) {
+    // Drain previously scheduled old-worker jobs before the first required
+    // tag is appended to the live MANIFEST they might still be opening.
+    Status s = PauseBackgroundWork();
+    if (!s.ok()) {
+      return s;
+    }
+    s = ContinueBackgroundWork();
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  prefix_mapping_quiesced_ = true;
+  return Status::OK();
 }
 
 Status DBImpl::PrepareFileIngestion(
@@ -8735,6 +8787,20 @@ Status DBImpl::PrepareFileIngestion(
           "external_files[" + std::to_string(i) + "] is empty";
       return Status::InvalidArgument(err_msg);
     }
+    if (!args[i].key_prefix_mappings.empty()) {
+      if (args[i].key_prefix_mappings.size() != args[i].external_files.size()) {
+        return Status::InvalidArgument(
+            "key_prefix_mappings size must match external_files");
+      }
+      if (!args[i].options.allow_db_generated_files ||
+          !args[i].options.snapshot_consistency ||
+          args[i].options.ingest_behind ||
+          args[i].atomic_replace_range.has_value()) {
+        return Status::InvalidArgument(
+            "Prefix mappings require snapshot-consistent DB-generated file "
+            "ingestion");
+      }
+    }
     if (!args[i].file_infos.empty()) {
       if (args[i].file_infos.size() != args[i].external_files.size()) {
         return Status::InvalidArgument("file_infos[" + std::to_string(i) +
@@ -8747,9 +8813,27 @@ Status DBImpl::PrepareFileIngestion(
           "fill_cache should be the same across ingestion options.");
     }
   }
+  bool has_prefix_mappings = false;
   for (const auto& arg : args) {
     auto* cfd = static_cast<ColumnFamilyHandleImpl*>(arg.column_family)->cfd();
     const IngestExternalFileOptions& ingest_opts = arg.options;
+    for (const SstKeyPrefixMapping& mapping : arg.key_prefix_mappings) {
+      if (mapping.source_prefix.empty()) {
+        continue;
+      }
+      Status s = ValidateSstKeyPrefixMapping(mapping, cfd->user_comparator());
+      if (!s.ok()) {
+        return s;
+      }
+      const BlockBasedTableOptions* table_options =
+          cfd->GetLatestMutableCFOptions()
+              .table_factory->GetOptions<BlockBasedTableOptions>();
+      if (!table_options || table_options->user_defined_index_factory) {
+        return Status::NotSupported(
+            "Prefix mapping requires block-based SSTs without a custom index");
+      }
+      has_prefix_mappings = true;
+    }
     if (ingest_opts.ingest_behind) {
       auto ucmp = arg.column_family->GetComparator();
       assert(ucmp);
@@ -8796,6 +8880,12 @@ Status DBImpl::PrepareFileIngestion(
     }
   }
 
+  if (has_prefix_mappings) {
+    Status s = PrepareForSstPrefixMappings();
+    if (!s.ok()) {
+      return s;
+    }
+  }
   std::vector<std::unique_ptr<ExternalSstFileIngestionJob>> ingestion_jobs;
   ingestion_jobs.reserve(num_cfs);
   for (const auto& arg : args) {
@@ -8834,8 +8924,8 @@ Status DBImpl::PrepareFileIngestion(
     Status es = ingestion_jobs[i]->Prepare(
         args[i].external_files, args[i].files_checksums,
         args[i].files_checksum_func_names, args[i].file_infos,
-        args[i].atomic_replace_range, args[i].file_temperature,
-        start_file_number, super_version);
+        args[i].key_prefix_mappings, args[i].atomic_replace_range,
+        args[i].file_temperature, start_file_number, super_version);
     // capture first error only
     if (!es.ok() && status.ok()) {
       status = es;
@@ -8851,8 +8941,8 @@ Status DBImpl::PrepareFileIngestion(
     Status es = ingestion_jobs[0]->Prepare(
         args[0].external_files, args[0].files_checksums,
         args[0].files_checksum_func_names, args[0].file_infos,
-        args[0].atomic_replace_range, args[0].file_temperature,
-        next_file_number, super_version);
+        args[0].key_prefix_mappings, args[0].atomic_replace_range,
+        args[0].file_temperature, next_file_number, super_version);
     if (!es.ok()) {
       status = es;
     }
@@ -9383,6 +9473,17 @@ Status DBImpl::CreateColumnFamilyWithImport(
             "CreateColumnFamilyWithImport does not support files that "
             "reference blob files: " +
             file.name);
+      }
+      if (file.key_prefix_mapping) {
+        Status s = ValidateSstKeyPrefixMapping(*file.key_prefix_mapping,
+                                               options.comparator);
+        if (!s.ok()) {
+          return s;
+        }
+        s = PrepareForSstPrefixMappings();
+        if (!s.ok()) {
+          return s;
+        }
       }
       metadata_files[i].push_back((LiveFileMetaData*)&file);
     }

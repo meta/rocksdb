@@ -126,6 +126,8 @@ struct TableReaderOptions {
   // (SstFileReader, sst_dump, repair, external-file ingestion prevalidation,
   // etc.), in which case embedded reads fall back to a direct (uncached) read.
   BlobSource* blob_source = nullptr;
+  std::shared_ptr<const SstKeyPrefixMapping> key_prefix_mapping;
+  uint32_t mapped_column_family_id = 0;
 };
 
 struct TableBuilderOptions : public TablePropertiesCollectorFactory::Context {

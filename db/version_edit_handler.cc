@@ -221,6 +221,11 @@ Status VersionEditHandler::Initialize() {
 
 Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
                                             ColumnFamilyData** cfd) {
+  for (const auto& file : edit.GetNewFiles()) {
+    if (file.second.key_prefix_mapping) {
+      version_set_->MarkPrefixMappingHistory();
+    }
+  }
   Status s;
   if (edit.IsColumnFamilyAdd()) {
     s = OnColumnFamilyAdd(edit, cfd);

@@ -163,6 +163,8 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
       std::unique_ptr<RandomAccessFileReader>&& file, uint64_t file_size,
       uint8_t block_protection_bytes_per_key,
       std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
+      const std::shared_ptr<const SstKeyPrefixMapping>& key_prefix_mapping,
+      uint32_t mapped_column_family_id,
       std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
       std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
       const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr,
@@ -424,6 +426,8 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   void SetupForCompaction() override;
 
   std::shared_ptr<const TableProperties> GetTableProperties() const override;
+  std::shared_ptr<const TableProperties> GetPhysicalTableProperties()
+      const override;
 
   const SeqnoToTimeMapping& GetSeqnoToTimeMapping() const;
 
@@ -896,6 +900,10 @@ struct BlockBasedTable::Rep {
   Status status;
   std::unique_ptr<RandomAccessFileReader> file;
   OffsetableCacheKey base_cache_key;
+  CacheTier BlockCacheTier() const {
+    return key_prefix_mapping ? CacheTier::kVolatileTier
+                              : ioptions.lowest_used_cache_tier;
+  }
   PersistentCacheOptions persistent_cache_options;
 
   // Footer contains the fixed table information
@@ -923,6 +931,8 @@ struct BlockBasedTable::Rep {
   BlockHandle compression_dict_handle;
 
   std::shared_ptr<const TableProperties> table_properties;
+  std::shared_ptr<const SstKeyPrefixMapping> key_prefix_mapping;
+  std::shared_ptr<const TableProperties> logical_table_properties;
   SeqnoToTimeMapping seqno_to_time_mapping;
   BlockHandle index_handle;
   BlockBasedTableOptions::IndexType index_type;

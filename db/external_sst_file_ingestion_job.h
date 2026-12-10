@@ -189,6 +189,8 @@ struct IngestedFileInfo : public KeyRangeInfo {
   // input when move_files is enabled.
   bool generated_for_ingestion = false;
 
+  std::shared_ptr<const SstKeyPrefixMapping> key_prefix_mapping;
+
   SequenceNumber largest_seqno = kMaxSequenceNumber;
   SequenceNumber smallest_seqno = kMaxSequenceNumber;
 };
@@ -306,6 +308,7 @@ class ExternalSstFileIngestionJob {
                  const std::vector<std::string>& files_checksums,
                  const std::vector<std::string>& files_checksum_func_names,
                  const std::vector<const PreparedFileInfo*>& file_infos,
+                 const std::vector<SstKeyPrefixMapping>& key_prefix_mappings,
                  const std::optional<RangeOpt>& atomic_replace_range,
                  const Temperature& file_temperature, uint64_t next_file_number,
                  SuperVersion* sv);

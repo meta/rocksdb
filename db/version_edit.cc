@@ -14,6 +14,7 @@
 #include "db/wide/wide_column_serialization.h"
 #include "logging/event_logger.h"
 #include "rocksdb/slice.h"
+#include "table/key_prefix_mapping.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
@@ -210,6 +211,7 @@ void VersionEdit::AddExistingFile(int level, const FileMetaData& f,
           f.user_defined_timestamps_persisted, f.min_timestamp, f.max_timestamp,
           f.file_open_metadata);
   FileMetaData& added = new_files_.back().second;
+  added.key_prefix_mapping = f.key_prefix_mapping;
   added.db_ownership_start_time = f.db_ownership_start_time;
   added.data_file_provenance = f.data_file_provenance | provenance_flags_to_set;
 }
@@ -518,6 +520,21 @@ void VersionEdit::EncodeToNewFile4(const FileMetaData& f, int level,
   TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:NewFile4:CustomizeFields",
                            dst);
 
+  if (f.key_prefix_mapping) {
+    PutVarint32(dst, NewFileCustomTag::kKeyPrefixMapping);
+    std::string encoded;
+    const SstKeyPrefixMapping& mapping = *f.key_prefix_mapping;
+    PutVarint32(&encoded, mapping.bounded ? 2 : 1);
+    PutLengthPrefixedSlice(&encoded, mapping.source_prefix);
+    PutLengthPrefixedSlice(&encoded, mapping.target_prefix);
+    PutLengthPrefixedSlice(&encoded, mapping.source_limit);
+    PutLengthPrefixedSlice(&encoded, mapping.target_limit);
+    if (mapping.bounded) {
+      PutLengthPrefixedSlice(&encoded, mapping.source_file_smallest);
+      PutLengthPrefixedSlice(&encoded, mapping.source_file_largest);
+    }
+    PutLengthPrefixedSlice(dst, encoded);
+  }
   PutVarint32(dst, NewFileCustomTag::kTerminate);
 }
 static bool GetInternalKey(Slice* input, InternalKey* dst) {
@@ -660,6 +677,46 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input, int& max_level,
         case kMaxTimestamp:
           f.max_timestamp = field.ToString();
           break;
+        case kKeyPrefixMapping: {
+          uint32_t version;
+          Slice source, target, source_limit, target_limit;
+          if (f.key_prefix_mapping || !GetVarint32(&field, &version) ||
+              (version != 1 && version != 2) ||
+              !GetLengthPrefixedSlice(&field, &source) ||
+              !GetLengthPrefixedSlice(&field, &target) ||
+              !GetLengthPrefixedSlice(&field, &source_limit) ||
+              !GetLengthPrefixedSlice(&field, &target_limit)) {
+            return "invalid key prefix mapping";
+          }
+          SstKeyPrefixMapping mapping{source.ToString(), target.ToString(),
+                                      source_limit.ToString(),
+                                      target_limit.ToString()};
+          if (version == 2) {
+            InternalKey smallest, largest;
+            if (!GetInternalKey(&field, &smallest) ||
+                !GetInternalKey(&field, &largest) || !field.empty()) {
+              return "invalid bounded prefix mapping";
+            }
+            mapping.bounded = true;
+            mapping.source_file_smallest = smallest.Encode().ToString();
+            mapping.source_file_largest = largest.Encode().ToString();
+            Status s = MapSstFilePrefixBounds(mapping, BytewiseComparator(),
+                                              &smallest, &largest);
+            if (!s.ok() || smallest.Encode() != f.smallest.Encode() ||
+                largest.Encode() != f.largest.Encode()) {
+              return "invalid bounded prefix mapping bounds";
+            }
+          } else {
+            Status s =
+                ValidateSstKeyPrefixMapping(mapping, BytewiseComparator());
+            if (!s.ok() || !field.empty()) {
+              return "invalid key prefix mapping";
+            }
+          }
+          f.key_prefix_mapping =
+              std::make_shared<const SstKeyPrefixMapping>(std::move(mapping));
+          break;
+        }
         case kFileOpenMetadata:
           f.file_open_metadata = field.ToString();
           break;
@@ -1168,6 +1225,12 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append(f.smallest.DebugString(hex_key));
     r.append(" .. ");
     r.append(f.largest.DebugString(hex_key));
+    if (f.key_prefix_mapping) {
+      r.append(" prefix:");
+      r.append(Slice(f.key_prefix_mapping->source_prefix).ToString(true));
+      r.append(" -> ");
+      r.append(Slice(f.key_prefix_mapping->target_prefix).ToString(true));
+    }
     if (f.oldest_blob_file_number != kInvalidBlobFileNumber) {
       r.append(" blob_file:");
       AppendNumberTo(&r, f.oldest_blob_file_number);
@@ -1328,6 +1391,12 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
       jw << "FileSize" << f.fd.GetFileSize();
       jw << "SmallestIKey" << f.smallest.DebugString(hex_key);
       jw << "LargestIKey" << f.largest.DebugString(hex_key);
+      if (f.key_prefix_mapping) {
+        jw << "PhysicalPrefix"
+           << Slice(f.key_prefix_mapping->source_prefix).ToString(true);
+        jw << "LogicalPrefix"
+           << Slice(f.key_prefix_mapping->target_prefix).ToString(true);
+      }
       // Misspelled key kept for compatibility with tools parsing this output
       jw << "OldestAncesterTime" << f.oldest_ancestor_time;
       jw << "FileCreationTime" << f.file_creation_time;

@@ -1500,6 +1500,14 @@ DEFINE_string(backup_dir, "",
 DEFINE_string(restore_dir, "",
               "If not empty string, use the given dir for restore.");
 
+DEFINE_string(
+    ingest_external_file_source_db, "",
+    "Existing default-CF DB whose SSTs are reused by ingestexternalfile.");
+DEFINE_string(ingest_external_file_source_prefix_hex, "",
+              "Physical prefix in hexadecimal for DB-generated SST ingestion.");
+DEFINE_string(ingest_external_file_target_prefix_hex, "",
+              "Logical prefix in hexadecimal for DB-generated SST ingestion.");
+
 DEFINE_int32(ingest_external_file_batch_size, 10,
              "Number of SST files ingested per IngestExternalFile call (one "
              "batch) in the ingestexternalfile benchmark.");
@@ -11385,8 +11393,82 @@ class Benchmark {
   // NOTE: db_bench's reported micros/op includes file generation; use the
   // rocksdb.ingest.external.file.micros histogram (--statistics) for the
   // isolated per-call ingest latency.
+  void IngestMappedFiles(ThreadState* thread, DB* db) {
+    SstKeyPrefixMapping mapping;
+    if (!Slice(FLAGS_ingest_external_file_source_prefix_hex)
+             .DecodeHex(&mapping.source_prefix) ||
+        !Slice(FLAGS_ingest_external_file_target_prefix_hex)
+             .DecodeHex(&mapping.target_prefix)) {
+      fprintf(stderr, "Invalid hexadecimal ingestion prefixes\n");
+      db_bench_exit(1);
+    }
+    auto successor = [](std::string prefix) {
+      while (!prefix.empty() &&
+             static_cast<unsigned char>(prefix.back()) == 255) {
+        prefix.pop_back();
+      }
+      if (!prefix.empty()) {
+        prefix.back() =
+            static_cast<char>(static_cast<unsigned char>(prefix.back()) + 1);
+      }
+      return prefix;
+    };
+    mapping.source_limit = successor(mapping.source_prefix);
+    mapping.target_limit = successor(mapping.target_prefix);
+    mapping.bounded = true;
+    std::unique_ptr<DB> source;
+    Status s = DB::OpenForReadOnly(
+        open_options_, FLAGS_ingest_external_file_source_db, &source);
+    if (!s.ok()) {
+      fprintf(stderr, "Source DB open failed: %s\n", s.ToString().c_str());
+      db_bench_exit(1);
+    }
+    ColumnFamilyMetaData metadata;
+    source->GetColumnFamilyMetaData(&metadata);
+    IngestExternalFileArg arg;
+    arg.column_family = db->DefaultColumnFamily();
+    arg.options.allow_db_generated_files = true;
+    arg.options.link_files = true;
+    arg.options.file_opening_threads =
+        FLAGS_ingest_external_file_file_opening_threads;
+    arg.options.fill_cache = FLAGS_ingest_external_file_fill_cache;
+    arg.options.prefetch_lmax_index_and_filter_blocks =
+        FLAGS_ingest_external_file_prefetch_lmax_index_and_filter_blocks;
+    std::vector<std::shared_ptr<const PreparedFileInfo>> prepared;
+    for (auto level = metadata.levels.rbegin(); level != metadata.levels.rend();
+         ++level) {
+      for (auto file = level->files.rbegin(); file != level->files.rend();
+           ++file) {
+        const std::string path =
+            file->directory + "/" + file->relative_filename;
+        std::shared_ptr<const PreparedFileInfo> info;
+        s = source->GetPreparedFileInfoForExternalSstIngestion(path, &info);
+        if (!s.ok()) {
+          fprintf(stderr, "Source metadata failed: %s\n", s.ToString().c_str());
+          db_bench_exit(1);
+        }
+        arg.external_files.push_back(path);
+        arg.key_prefix_mappings.push_back(mapping);
+        arg.file_infos.push_back(info.get());
+        prepared.push_back(std::move(info));
+      }
+    }
+    s = db->IngestExternalFiles({arg});
+    if (!s.ok()) {
+      fprintf(stderr, "Mapped ingestion failed: %s\n", s.ToString().c_str());
+      db_bench_exit(1);
+    }
+    thread->stats.FinishedOps(&db_, db, 1, kWrite);
+    thread->stats.AddMessage(
+        "DB-generated SST prefix views; no SST regeneration");
+  }
+
   void IngestExternalFile(ThreadState* thread) {
     DB* db = SelectDB(thread);
+    if (!FLAGS_ingest_external_file_source_db.empty()) {
+      IngestMappedFiles(thread, db);
+      return;
+    }
 
     const int batch_size = std::max(1, FLAGS_ingest_external_file_batch_size);
     const int num_batches = std::max(1, FLAGS_ingest_external_file_num_batches);

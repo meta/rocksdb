@@ -16,6 +16,8 @@
 #include "file/file_util.h"
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
+#include "table/embedded_blob_sst.h"
+#include "table/key_prefix_mapping.h"
 #include "table/merging_iterator.h"
 #include "table/sst_file_writer_collectors.h"
 #include "table/table_builder.h"
@@ -100,6 +102,48 @@ Status ImportColumnFamilyJob::Prepare(uint64_t next_file_number,
         }
       }
 
+      if (file_metadata.key_prefix_mapping) {
+        const SstKeyPrefixMapping& mapping = *file_metadata.key_prefix_mapping;
+        if (!sv->mutable_cf_options.table_factory->IsInstanceOf(
+                TableFactory::kBlockBasedTableName())) {
+          return Status::NotSupported(
+              "Prefix mapping requires block-based SSTs");
+        }
+        if (file_to_import.table_properties.standard_index_is_stub != 0 ||
+            file_to_import.table_properties.user_collected_properties.count(
+                kEmbeddedBlobSstStatsPropertyName) != 0) {
+          return Status::NotSupported(
+              "Mapped SST cannot use a custom-only index or embedded blobs");
+        }
+        if (!mapping.bounded && !file_metadata.smallest.empty()) {
+          std::string physical;
+          for (InternalKey* bound : {&file_to_import.smallest_internal_key,
+                                     &file_to_import.largest_internal_key}) {
+            status = MapSstPrefixKey(mapping, bound->Encode(), false, true,
+                                     &physical);
+            if (!status.ok()) {
+              return status;
+            }
+            bound->DecodeFrom(physical);
+          }
+        }
+        status = MapSstFilePrefixBounds(mapping, cfd_->user_comparator(),
+                                        &file_to_import.smallest_internal_key,
+                                        &file_to_import.largest_internal_key);
+        if (!status.ok()) {
+          return status;
+        }
+        if (mapping.bounded &&
+            (!file_metadata.smallest.empty() ||
+             !file_metadata.largest.empty()) &&
+            (file_to_import.smallest_internal_key.Encode() !=
+                 Slice(file_metadata.smallest) ||
+             file_to_import.largest_internal_key.Encode() !=
+                 Slice(file_metadata.largest))) {
+          return Status::Corruption("Invalid bounded prefix mapping bounds");
+        }
+        file_to_import.key_prefix_mapping = file_metadata.key_prefix_mapping;
+      }
       files_to_import_per_cf.push_back(file_to_import);
       num_files++;
 
@@ -276,6 +320,7 @@ Status ImportColumnFamilyJob::Run() {
       meta.db_ownership_start_time = f.db_ownership_start_time;
       meta.data_file_provenance =
           DataFileProvenanceForOrigin(DataFileProvenance::Origin::kImport);
+      meta.key_prefix_mapping = f.key_prefix_mapping;
       VersionEdit dummy_version_edit;
       dummy_version_edit.AddFile(file_metadata.level, meta);
       s = dummy_version_builder.Apply(&dummy_version_edit);
@@ -415,7 +460,12 @@ Status ImportColumnFamilyJob::GetIngestedFileInfo(
   // we cannot simply recompute smallest and largest used to truncate range
   // tombstones from file content, and we expect smallest and largest populated
   // in file_meta.
-  if (file_meta.smallest.empty()) {
+  if (file_meta.key_prefix_mapping && file_meta.key_prefix_mapping->bounded) {
+    file_to_import->smallest_internal_key.DecodeFrom(
+        file_meta.key_prefix_mapping->source_file_smallest);
+    file_to_import->largest_internal_key.DecodeFrom(
+        file_meta.key_prefix_mapping->source_file_largest);
+  } else if (file_meta.smallest.empty()) {
     assert(file_meta.largest.empty());
     // TODO: plumb Env::IOActivity, Env::IOPriority
     ReadOptions ro;
