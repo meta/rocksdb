@@ -10266,10 +10266,10 @@ TEST_P(ReadPathRangeTombstoneTest, IngestedFileSurvivesOlderIterator) {
 
 // NewIterator() references the SuperVersion before it reads the sequence
 // number. An ingestion plus a write in between gives the iterator a sequence
-// number above the ingested files' while its SuperVersion lacks them. It must
-// not convert the deleted keys around those files into a range tombstone.
-TEST_P(ReadPathRangeTombstoneTest,
-       IngestedFileSurvivesIteratorWithOlderSuperVersion) {
+// number above the ingested files'. The iterator must then read with the
+// SuperVersion that has the files, so it sees them and does not convert the
+// deleted keys around them into a range tombstone.
+TEST_P(ReadPathRangeTombstoneTest, IteratorWithOlderSuperVersionSeesIngestion) {
   for (bool new_seqno : {false, true}) {
     SCOPED_TRACE(new_seqno ? "ingested with a new seqno"
                            : "ingested with seqno zero");
@@ -10324,7 +10324,7 @@ TEST_P(ReadPathRangeTombstoneTest,
     }
     ASSERT_TRUE(found);
 
-    // The iterator reads past the write of "z" but not the ingested file.
+    // The iterator reads past the write of "z" and sees the ingested file.
     attempted_insert_ranges_.clear();
     std::vector<std::string> seen;
     if (Forward()) {
@@ -10337,10 +10337,12 @@ TEST_P(ReadPathRangeTombstoneTest,
       }
     }
     ASSERT_OK(iter->status());
-    ASSERT_EQ(seen, std::vector<std::string>({"a", "e", "z"}));
+    ASSERT_EQ(seen, new_seqno
+                        ? std::vector<std::string>({"a", "b", "c", "e", "z"})
+                        : std::vector<std::string>({"a", "c", "e", "z"}));
     iter.reset();
-    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-    AssertRange(0, "b", "e");
+    // No two deleted keys are next to each other in that view.
+    ASSERT_EQ(attempted_insert_ranges_.size(), 0);
 
     EXPECT_EQ(Get("c"), "vc");
     EXPECT_EQ(Get("b"), new_seqno ? "vb2" : "NOT_FOUND");
@@ -10348,6 +10350,796 @@ TEST_P(ReadPathRangeTombstoneTest,
     Reopen(options);
     EXPECT_EQ(Get("c"), "vc");
   }
+}
+
+namespace {
+// Several tests below pause a single column family read after it references
+// its SuperVersion and before it reads its sequence number. Each test then
+// changes the DB in that window. SingleCFRead names the kind of read.
+enum class SingleCFRead {
+  kIterator,
+  kMultiGet,
+  kRefresh,
+  kGet,
+  kMultiGetEntity
+};
+
+// Returns the sync point where `read` has referenced its SuperVersion and has
+// not yet read its sequence number.
+const char* PauseAfterRefSV(SingleCFRead read) {
+  switch (read) {
+    case SingleCFRead::kIterator:
+      return "DBImpl::NewIterator:1";
+    case SingleCFRead::kMultiGet:
+    case SingleCFRead::kMultiGetEntity:
+      return "DBImpl::MultiCFSnapshot::SingleCFAfterRefSV";
+    case SingleCFRead::kRefresh:
+      return "ArenaWrappedDBIter::DoRefresh:AfterRefSV";
+    case SingleCFRead::kGet:
+      return "DBImpl::GetImpl:1";
+  }
+  return nullptr;
+}
+
+// Some tests need an atomic ingestion that is stopped in the middle. This
+// class runs one IngestExternalFiles() call on a background thread. The call
+// ingests `first_file` into `first_cf` and `second_file` into `second_cf`. It
+// pauses at the sync point "DBImpl::IngestExternalFiles:InstallSVForFirstCF:0".
+// At that point the call holds the DB mutex, has published its sequence
+// number, and has installed the new SuperVersion of `first_cf` only.
+// `second_cf` still has its old SuperVersion. The test reads in this pause and
+// then calls Finish(). The destructor finishes the ingestion too, so the
+// thread is joined even after a failed assertion.
+class PausedAtomicIngestion {
+ public:
+  PausedAtomicIngestion(DB* db, ColumnFamilyHandle* first_cf,
+                        const std::string& first_file,
+                        ColumnFamilyHandle* second_cf,
+                        const std::string& second_file)
+      : release_future_(release_.get_future().share()) {
+    SyncPoint::GetInstance()->SetCallBack(kPause, [this](void*) {
+      if (!once_.exchange(true)) {
+        paused_.set_value(true);
+        release_future_.wait_for(std::chrono::minutes(5));
+      }
+    });
+    ingester_ = port::Thread(
+        [this, db, first_cf, first_file, second_cf, second_file]() {
+          IngestExternalFileArg first_arg;
+          first_arg.column_family = first_cf;
+          first_arg.external_files = {first_file};
+          IngestExternalFileArg second_arg;
+          second_arg.column_family = second_cf;
+          second_arg.external_files = {second_file};
+          EXPECT_OK(db->IngestExternalFiles({first_arg, second_arg}));
+          // The call returned without a pause. Tell WaitForPause().
+          if (!once_.exchange(true)) {
+            paused_.set_value(false);
+          }
+        });
+  }
+
+  ~PausedAtomicIngestion() {
+    Finish();
+    SyncPoint::GetInstance()->ClearCallBack(kPause);
+  }
+
+  // Waits up to 5 minutes for the ingestion to pause. Returns false if it
+  // returned without a pause or did not pause in time.
+  bool WaitForPause() {
+    std::future<bool> paused_future = paused_.get_future();
+    return paused_future.wait_for(std::chrono::minutes(5)) ==
+               std::future_status::ready &&
+           paused_future.get();
+  }
+
+  // Lets the ingestion finish and waits for its thread. Calls after the first
+  // do nothing.
+  void Finish() {
+    if (!released_) {
+      released_ = true;
+      release_.set_value();
+    }
+    if (ingester_.joinable()) {
+      ingester_.join();
+    }
+  }
+
+ private:
+  static constexpr char kPause[] =
+      "DBImpl::IngestExternalFiles:InstallSVForFirstCF:0";
+  // `paused_` gets true when the ingestion pauses, or false if the ingestion
+  // returns without pausing. `once_` makes sure only one of them sets it.
+  std::atomic<bool> once_{false};
+  std::promise<bool> paused_;
+  std::promise<void> release_;
+  std::shared_future<void> release_future_;
+  bool released_ = false;
+  port::Thread ingester_;
+};
+}  // namespace
+
+// A read references its SuperVersion before it reads the sequence number. If
+// a file ingestion and one more write run in between, the read gets the
+// sequence number S of that write but a SuperVersion without the ingested
+// file. A newer iterator can then convert a run that the file's delete
+// completes, at S. Without a fix, the old read sees that range tombstone but
+// not the rest of the file: it sees the ingested delete of "b" but not the
+// ingested put of "ax". The read must see either the whole ingestion or none
+// of it.
+TEST_P(ReadPathRangeTombstoneTest, ReadDoesNotSeePartOfIngestion) {
+  using Read = SingleCFRead;
+  for (Read read : {Read::kIterator, Read::kMultiGet, Read::kRefresh}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    // An SST file holds "b". The memtable deletes "a" and "c" around it.
+    ASSERT_OK(Put("b", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Put("d", "vd"));
+    // The ingested file puts "ax" and deletes "b". No memtable key is in
+    // ["ax", "b"], so the ingestion does not flush the memtable. The file
+    // overlaps the SST file, so it gets a new sequence number.
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("ax", "new"));
+      ASSERT_OK(writer.Delete("b"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    std::unique_ptr<Iterator> refreshed;
+    if (read == Read::kRefresh) {
+      refreshed.reset(db_->NewIterator(ReadOptions()));
+      // An unrelated ingestion changes the SuperVersion, so Refresh() builds
+      // a new iterator tree.
+      const std::string other = dbname_ + "/other.sst";
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(other));
+      ASSERT_OK(writer.Put("z", "vz"));
+      ASSERT_OK(writer.Finish());
+      ASSERT_OK(db_->IngestExternalFile({other}, IngestExternalFileOptions()));
+    }
+
+    // Runs once, after the read references its SuperVersion and before it
+    // reads the sequence number: ingest the file, write once more, then let a
+    // new iterator convert the run "b", "c". The memtable refuses a conversion
+    // at the ingested sequence number, so the write raises the read sequence
+    // number above it; it deletes a key that does not exist. This runs on
+    // another thread, because MultiGet() holds this thread's thread-local
+    // SuperVersion slot.
+    const char* pause = PauseAfterRefSV(read);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread writer([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+        ASSERT_OK(Delete("zz"));
+        std::unique_ptr<Iterator> converter(db_->NewIterator(ReadOptions()));
+        if (Forward()) {
+          converter->Seek("b");
+          ASSERT_TRUE(converter->Valid());
+          ASSERT_EQ("d", converter->key().ToString());
+        } else {
+          converter->SeekForPrev("cc");
+          ASSERT_TRUE(converter->Valid());
+          ASSERT_EQ("ax", converter->key().ToString());
+        }
+        ASSERT_OK(converter->status());
+      });
+      writer.join();
+    });
+    attempted_insert_ranges_.clear();
+
+    std::vector<std::string> seen;
+    if (read == Read::kMultiGet) {
+      const Slice keys[] = {"ax", "b"};
+      PinnableSlice values[2];
+      Status statuses[2];
+      db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 2, keys, values,
+                    statuses);
+      for (int i = 0; i < 2; ++i) {
+        if (statuses[i].ok()) {
+          seen.push_back(keys[i].ToString());
+        } else {
+          ASSERT_TRUE(statuses[i].IsNotFound());
+        }
+      }
+    } else {
+      std::unique_ptr<Iterator> iter;
+      if (read == Read::kIterator) {
+        iter.reset(db_->NewIterator(ReadOptions()));
+      } else {
+        ASSERT_OK(refreshed->Refresh());
+        iter = std::move(refreshed);
+      }
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+    }
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    ASSERT_TRUE(paused);
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+
+    // The read sees the ingested put of "ax" with the ingested delete of "b".
+    std::vector<std::string> expected;
+    if (read == Read::kMultiGet) {
+      expected = {"ax"};
+    } else if (read == Read::kIterator) {
+      expected = {"ax", "d"};
+    } else {
+      expected = {"ax", "d", "z"};
+    }
+    ASSERT_EQ(expected, seen);
+  }
+}
+
+// The multi column family form of ReadDoesNotSeePartOfIngestion. A multi
+// column family read without a snapshot reads its sequence number first and
+// references its SuperVersions after that. One IngestExternalFiles() call
+// ingests into the column families "other" and default, and pauses after it
+// has published its sequence number S and installed the SuperVersion of
+// "other". A read in this pause gets S, then references the old SuperVersion
+// of default from its thread-local cache, which takes no DB mutex. Then the
+// ingestion finishes. The read must see that its SuperVersion of default
+// misses the ingestion and retry. Otherwise it sees the ingested put of "x" in
+// "other" but not the ingested file of default: it finds the old "b" and not
+// "ax". A conversion of the run "b", "c" cannot add to this, because the
+// memtable refuses a conversion at the ingested sequence number S.
+TEST_P(ReadPathRangeTombstoneTest, MultiCFReadDoesNotSeePartOfIngestion) {
+  enum class Read { kMultiGet, kNewIterators };
+  for (Read read : {Read::kMultiGet, Read::kNewIterators}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other"}, options);
+
+    // Each ingested file overlaps an SST file, so it gets a new sequence
+    // number. In default, an SST file holds "b", and the memtable deletes "a"
+    // and "c" around it. No memtable key is in ["ax", "b"], so the ingestion
+    // does not flush the memtable.
+    ASSERT_OK(Put(1, "x", "old"));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Put("b", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Put("d", "vd"));
+    // This Get() caches the current SuperVersion of default in this thread's
+    // thread-local slot, so the read below can reference it without the DB
+    // mutex, which the paused ingestion holds.
+    ASSERT_EQ("vd", Get("d"));
+    const std::string other_file = dbname_ + "/other.sst";
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(other_file));
+      ASSERT_OK(writer.Put("x", "new"));
+      ASSERT_OK(writer.Finish());
+    }
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("ax", "new"));
+      ASSERT_OK(writer.Delete("b"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    // The ingestion pauses after the SuperVersion of "other" is installed.
+    PausedAtomicIngestion ingestion(db_.get(), handles_[1], other_file,
+                                    handles_[0], file);
+    ASSERT_TRUE(ingestion.WaitForPause());
+
+    // Runs once, after the read references its first column family, which is
+    // default: finish the ingestion.
+    constexpr char kAfterRef[] = "DBImpl::MultiCFSnapshot::AfterRefSV";
+    bool released = false;
+    SyncPoint::GetInstance()->SetCallBack(kAfterRef, [&](void*) {
+      if (released) {
+        return;
+      }
+      released = true;
+      ingestion.Finish();
+    });
+
+    // `seen` lists the keys that the read finds, as "<column family>:<key>".
+    std::vector<std::string> seen;
+    if (read == Read::kMultiGet) {
+      // MultiGet() orders its column families by ID, so default comes first.
+      ColumnFamilyHandle* cfs[] = {handles_[0], handles_[0], handles_[1]};
+      const Slice keys[] = {"ax", "b", "x"};
+      PinnableSlice values[3];
+      Status statuses[3];
+      db_->MultiGet(ReadOptions(), 3, cfs, keys, values, statuses);
+      for (int i = 0; i < 3; ++i) {
+        if (statuses[i].ok()) {
+          seen.push_back(cfs[i]->GetName() + ":" + keys[i].ToString());
+        } else {
+          ASSERT_TRUE(statuses[i].IsNotFound());
+        }
+      }
+    } else {
+      std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+      std::vector<Iterator*> raw;
+      ASSERT_OK(db_->NewIterators(ReadOptions(), cfs, &raw));
+      std::vector<std::unique_ptr<Iterator>> iters(raw.begin(), raw.end());
+      for (size_t i = 0; i < iters.size(); ++i) {
+        for (iters[i]->SeekToFirst(); iters[i]->Valid(); iters[i]->Next()) {
+          seen.push_back(cfs[i]->GetName() + ":" + iters[i]->key().ToString());
+        }
+        ASSERT_OK(iters[i]->status());
+      }
+    }
+    SyncPoint::GetInstance()->ClearCallBack(kAfterRef);
+    ASSERT_TRUE(released);
+
+    // The read sees the ingested put of "ax" with the ingested delete of "b".
+    std::vector<std::string> expected;
+    if (read == Read::kMultiGet) {
+      expected = {"default:ax", "other:x"};
+    } else {
+      expected = {"default:ax", "default:d", "other:x"};
+    }
+    ASSERT_EQ(expected, seen);
+  }
+}
+
+// The in-place path of Iterator::Refresh() can still pair an old Version
+// with an ingested sequence number. One IngestExternalFiles() call ingests
+// into the column families "other" and default, and pauses after it has
+// published sequence number S and installed the first column family. The
+// "other" file overlaps an existing key, so it gets S. The default file
+// overlaps nothing, so it gets sequence number 0. An iterator of the default
+// column family refreshes in place during the pause: it keeps its tree,
+// without the ingested file, and reads at S. A conversion at S would hide
+// the ingested key "c". The memtable's version barrier refuses it, because
+// the iterator's Version predates the ingestion.
+TEST_P(ReadPathRangeTombstoneTest, RefreshDuringAtomicIngestionDoesNotConvert) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "x", "old"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put("0", "v0"));
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Delete("d"));
+  ASSERT_OK(Put("e", "ve"));
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+
+  const std::string other_file = dbname_ + "/other.sst";
+  const std::string file = dbname_ + "/ingest.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(other_file));
+    ASSERT_OK(writer.Put("x", "new"));
+    ASSERT_OK(writer.Finish());
+  }
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("c", "vc"));
+    ASSERT_OK(writer.Finish());
+  }
+  {
+    // The ingestion finishes when `ingestion` goes out of scope.
+    PausedAtomicIngestion ingestion(db_.get(), handles_[1], other_file,
+                                    db_->DefaultColumnFamily(), file);
+    ASSERT_TRUE(ingestion.WaitForPause());
+    // The ingestion holds the DB mutex here. The default column family still
+    // has its old SuperVersion, so the refresh keeps the iterator tree and
+    // reads the new sequence number without the mutex.
+    ASSERT_OK(iter->Refresh());
+  }
+
+  // The refreshed iterator does not see "c" and finds the run "b", "d".
+  attempted_insert_ranges_.clear();
+  if (Forward()) {
+    iter->Seek("a");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("e", iter->key().ToString());
+  } else {
+    iter->SeekForPrev("dd");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("0", iter->key().ToString());
+  }
+  ASSERT_OK(iter->status());
+  iter.reset();
+  ASSERT_EQ(1, attempted_insert_ranges_.size());
+  ASSERT_EQ("vc", Get("c"));
+  ASSERT_OK(Flush());
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ("vc", Get("c"));
+  ASSERT_EQ("new", Get(1, "x"));
+}
+
+// Tests of reads that replace a SuperVersion that misses a file ingestion
+// (see DBImpl::SuperVersionMissesIngestion()). The bug that they cover affects
+// every user, also without range tombstone conversion, and the tests do not
+// depend on the scan direction, so they use a plain fixture.
+class ReplacedSuperVersionTest : public DBIteratorBaseTest {
+ protected:
+  void SetUp() override { SyncPoint::GetInstance()->EnableProcessing(); }
+
+  void TearDown() override {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+};
+
+// A read that replaces its SuperVersion (see ReadDoesNotSeePartOfIngestion)
+// must read its sequence number again after it references the new
+// SuperVersion. In this test the memtable holds "k" = "v1". The read
+// references its SuperVersion, and an ingestion of an unrelated key runs. The
+// ingested file overlaps nothing, so it gets sequence number 0 and publishes
+// no new sequence number. The read still replaces its SuperVersion, because
+// the ingestion records its Version in this case too (see
+// DBImpl::SuperVersionMissesIngestion()). The read reads sequence number S,
+// the sequence number of "v1". Before the read references the new
+// SuperVersion, "k" = "v2" is written at a sequence number above S and
+// flushed. No snapshot needs "v1", so the flush keeps only "v2". A read at S
+// with the new SuperVersion would find no version of "k".
+TEST_F(ReplacedSuperVersionTest, ReplacedSuperVersionReadsNewSequence) {
+  using Read = SingleCFRead;
+  for (Read read :
+       {Read::kIterator, Read::kMultiGet, Read::kRefresh, Read::kGet}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    // Get() replaces its SuperVersion only in a column family with a merge
+    // operator (see DBImpl::GetImpl()). The test writes no merge operands.
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k", "v1"));
+    auto write_file = [&](const std::string& name, const std::string& key) {
+      const std::string file = dbname_ + "/" + name;
+      SstFileWriter writer(EnvOptions(), options);
+      EXPECT_OK(writer.Open(file));
+      EXPECT_OK(writer.Put(key, "v"));
+      EXPECT_OK(writer.Finish());
+      return file;
+    };
+    const std::string file = write_file("ingest.sst", "z");
+
+    std::unique_ptr<Iterator> refreshed;
+    if (read == Read::kRefresh) {
+      refreshed.reset(db_->NewIterator(ReadOptions()));
+      // An unrelated ingestion changes the SuperVersion, so Refresh() builds
+      // a new iterator tree.
+      ASSERT_OK(db_->IngestExternalFile({write_file("other.sst", "y")},
+                                        IngestExternalFileOptions()));
+    }
+
+    // The ingestion and the write run on another thread, because MultiGet()
+    // and Get() hold this thread's thread-local SuperVersion slot.
+    const char* pause = PauseAfterRefSV(read);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread ingester([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+      });
+      ingester.join();
+    });
+    bool replaced = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock", [&](void*) {
+          if (replaced) {
+            return;
+          }
+          replaced = true;
+          port::Thread writer([&]() {
+            ASSERT_OK(Put("k", "v2"));
+            ASSERT_OK(Flush());
+          });
+          writer.join();
+        });
+
+    std::vector<std::string> seen;
+    if (read == Read::kMultiGet) {
+      PinnableSlice value;
+      Status status;
+      const Slice key("k");
+      db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 1, &key, &value,
+                    &status);
+      ASSERT_OK(status);
+      seen.push_back("k=" + value.ToString());
+    } else if (read == Read::kGet) {
+      std::string value;
+      ASSERT_OK(db_->Get(ReadOptions(), "k", &value));
+      seen.push_back("k=" + value);
+    } else {
+      std::unique_ptr<Iterator> iter;
+      if (read == Read::kIterator) {
+        iter.reset(db_->NewIterator(ReadOptions()));
+      } else {
+        ASSERT_OK(refreshed->Refresh());
+        iter = std::move(refreshed);
+      }
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString() + "=" + iter->value().ToString());
+      }
+      ASSERT_OK(iter->status());
+    }
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+    ASSERT_TRUE(paused);
+    ASSERT_TRUE(replaced);
+
+    std::vector<std::string> expected;
+    if (read == Read::kMultiGet || read == Read::kGet) {
+      expected = {"k=v2"};
+    } else if (read == Read::kIterator) {
+      expected = {"k=v2", "z=v"};
+    } else {
+      expected = {"k=v2", "y=v", "z=v"};
+    }
+    ASSERT_EQ(expected, seen);
+  }
+}
+
+// The Get() form of the missed ingestion, with conversion off. A Get()
+// references its SuperVersion before it reads the sequence number. If a file
+// ingestion and a merge run in between, the Get() gets a sequence number that
+// sees the merge but a SuperVersion without the ingested file. Without a fix,
+// it applies the merge to the value from before the ingestion and returns
+// "old,x", a value that the DB never held. Before the ingestion "k" was
+// "old", and after it "new,x".
+TEST_F(ReplacedSuperVersionTest, GetDoesNotApplyLaterMergeToReplacedValue) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "old"));
+  ASSERT_OK(Flush());
+  // The ingested file overlaps the flushed SST file, so the ingestion assigns
+  // it a new sequence number.
+  const std::string file = dbname_ + "/ingest.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("k", "new"));
+    ASSERT_OK(writer.Finish());
+  }
+  // The ingestion and the merge run on another thread, because Get() holds
+  // this thread's thread-local SuperVersion slot.
+  const char* pause = PauseAfterRefSV(SingleCFRead::kGet);
+  bool paused = false;
+  SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+    if (paused) {
+      return;
+    }
+    paused = true;
+    port::Thread writer([&]() {
+      ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+      ASSERT_OK(db_->Merge(WriteOptions(), "k", "x"));
+    });
+    writer.join();
+  });
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), "k", &value));
+  SyncPoint::GetInstance()->ClearCallBack(pause);
+  ASSERT_TRUE(paused);
+  ASSERT_EQ("new,x", value);
+}
+
+// A Get() in a column family without a merge operator keeps the SuperVersion
+// that misses an ingestion (see DBImpl::GetImpl()). Such a Get() still returns
+// a state that the DB held. In this test an SST file holds "k" = "old", and
+// the Get() pauses after it references its SuperVersion. An ingestion of
+// "k" = "new" runs in the pause. In the first case nothing else is written,
+// so the Get() returns "old", the value from before the ingestion. In the
+// second case "k" = "later" is written after the ingestion, so the Get()
+// returns "later", the value after that write. The test also checks that the
+// Get() does not replace its SuperVersion: skipping the check keeps its cost
+// off column families without a merge operator.
+TEST_F(ReplacedSuperVersionTest, GetWithoutMergeOperatorKeepsSuperVersion) {
+  for (bool write_after_ingestion : {false, true}) {
+    SCOPED_TRACE("write_after_ingestion " +
+                 std::to_string(write_after_ingestion));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k", "old"));
+    ASSERT_OK(Flush());
+    // The ingested file overlaps the flushed SST file, so the ingestion
+    // assigns it a new sequence number.
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("k", "new"));
+      ASSERT_OK(writer.Finish());
+    }
+    // The ingestion and the write run on another thread, because Get() holds
+    // this thread's thread-local SuperVersion slot.
+    const char* pause = PauseAfterRefSV(SingleCFRead::kGet);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread writer([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+        if (write_after_ingestion) {
+          ASSERT_OK(Put("k", "later"));
+        }
+      });
+      writer.join();
+    });
+    int replacements = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock",
+        [&](void*) { ++replacements; });
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), "k", &value));
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+    ASSERT_TRUE(paused);
+    ASSERT_EQ(0, replacements);
+    ASSERT_EQ(write_after_ingestion ? "later" : "old", value);
+  }
+}
+
+// A read with a timestamp checks it against full_history_ts_low of its
+// SuperVersion. A read that replaces its SuperVersion (see
+// ReadDoesNotSeePartOfIngestion) checks the new SuperVersion too. In this
+// test the read at timestamp 10 references its SuperVersion, which passes
+// the check, and an unrelated ingestion runs. Before the read references the
+// new SuperVersion, full_history_ts_low rises to 20 and a flush installs a
+// SuperVersion with it. The read must fail as if it had started after that.
+TEST_F(ReplacedSuperVersionTest, ReplacedSuperVersionChecksReadTimestamp) {
+  using Read = SingleCFRead;
+  for (Read read : {Read::kIterator, Read::kMultiGet, Read::kRefresh,
+                    Read::kGet, Read::kMultiGetEntity}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    // Get() replaces its SuperVersion only in a column family with a merge
+    // operator (see DBImpl::GetImpl()). The test writes no merge operands.
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    DestroyAndReopen(options);
+    std::string ts_buf;
+    ASSERT_OK(db_->Put(WriteOptions(), "k", EncodeU64Ts(1, &ts_buf), "v"));
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("z", EncodeU64Ts(1, &ts_buf), "v"));
+      ASSERT_OK(writer.Finish());
+    }
+    std::string read_ts_buf;
+    const Slice read_ts = EncodeU64Ts(10, &read_ts_buf);
+    ReadOptions ro;
+    ro.timestamp = &read_ts;
+    std::unique_ptr<Iterator> refreshed;
+    if (read == Read::kRefresh) {
+      refreshed.reset(db_->NewIterator(ro));
+      // An unrelated write and flush change the SuperVersion, so Refresh()
+      // builds a new iterator tree.
+      ASSERT_OK(db_->Put(WriteOptions(), "y", EncodeU64Ts(1, &ts_buf), "v"));
+      ASSERT_OK(Flush());
+    }
+
+    // The ingestion, the write and the flush run on another thread, because
+    // MultiGet(), MultiGetEntity() and Get() hold this thread's thread-local
+    // SuperVersion slot.
+    const char* pause = PauseAfterRefSV(read);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread ingester([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+      });
+      ingester.join();
+    });
+    bool replaced = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock", [&](void*) {
+          if (replaced) {
+            return;
+          }
+          replaced = true;
+          port::Thread writer([&]() {
+            std::string buf;
+            ASSERT_OK(db_->IncreaseFullHistoryTsLow(
+                db_->DefaultColumnFamily(), EncodeU64Ts(20, &buf).ToString()));
+            ASSERT_OK(
+                db_->Put(WriteOptions(), "k", EncodeU64Ts(30, &buf), "v2"));
+            ASSERT_OK(Flush());
+          });
+          writer.join();
+        });
+
+    Status status;
+    if (read == Read::kMultiGet) {
+      PinnableSlice value;
+      const Slice key("k");
+      db_->MultiGet(ro, db_->DefaultColumnFamily(), 1, &key, &value, &status);
+    } else if (read == Read::kMultiGetEntity) {
+      PinnableWideColumns columns;
+      const Slice key("k");
+      db_->MultiGetEntity(ro, db_->DefaultColumnFamily(), 1, &key, &columns,
+                          &status);
+    } else if (read == Read::kGet) {
+      std::string value;
+      status = db_->Get(ro, "k", &value);
+    } else if (read == Read::kRefresh) {
+      status = refreshed->Refresh();
+    } else {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      iter->SeekToFirst();
+      status = iter->status();
+    }
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+    ASSERT_TRUE(paused);
+    ASSERT_TRUE(replaced);
+    ASSERT_TRUE(status.IsInvalidArgument()) << status.ToString();
+  }
+}
+
+// A read with a table_filter fails when conversion is on (see
+// ReadOptions::table_filter). A read that replaces its SuperVersion (see
+// ReadDoesNotSeePartOfIngestion) checks the new SuperVersion too. In this test
+// conversion is off when the iterator references its SuperVersion. Before it
+// reads the sequence number, SetOptions() turns conversion on and an unrelated
+// ingestion runs, so the iterator replaces its SuperVersion with one that has
+// conversion on. The iterator must fail as if it had started after that.
+TEST_F(ReplacedSuperVersionTest, ReplacedSuperVersionChecksTableFilter) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 0;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  const std::string file = dbname_ + "/ingest.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("z", "v"));
+    ASSERT_OK(writer.Finish());
+  }
+  bool paused = false;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::NewIterator:1", [&](void*) {
+    if (paused) {
+      return;
+    }
+    paused = true;
+    ASSERT_OK(db_->SetOptions({{"min_tombstones_for_range_conversion", "2"}}));
+    ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+  });
+  std::function<bool(const TableProperties&)> filter =
+      [](const TableProperties&) { return true; };
+  ReadOptions ro;
+  ro.table_filter = &filter;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+  SyncPoint::GetInstance()->ClearCallBack("DBImpl::NewIterator:1");
+  ASSERT_TRUE(paused);
+  ASSERT_TRUE(iter->status().IsInvalidArgument()) << iter->status().ToString();
 }
 
 // One IngestExternalFiles() call installs files in two column families. Each
