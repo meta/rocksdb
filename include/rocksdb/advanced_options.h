@@ -1460,6 +1460,12 @@ struct AdvancedColumnFamilyOptions {
   // * reads with ReadOptions::read_tier other than kReadAllTier
   // * DBs opened with DBOptions::unordered_write, because a write can be in
   //   the read snapshot before it is in the memtable
+  // * reads through the base DB (for example, TransactionDB::GetBaseDB() or
+  //   TransactionDB::NewMultiScan(), which reads through the base DB) of a
+  //   WritePrepared or WriteUnprepared TransactionDB, because such reads see
+  //   uncommitted transaction data as committed; iterators from
+  //   TransactionDB::NewIterator(), TransactionDB::NewIterators() and
+  //   Transaction::GetIterator() can still convert
   //
   // It is also disabled in column families with user-defined timestamps,
   // because a converted range tombstone can hide keys from reads at older
