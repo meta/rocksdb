@@ -124,7 +124,8 @@ class Iterator : public IteratorBase {
   // A refresh that rebuilds the iterator discards the scan_opts, after which
   // the iterator behaves like a normal iterator. A refresh rebuilds, for
   // example, after a flush or compaction, and an automatic refresh
-  // (ReadOptions::auto_refresh_iterator_with_snapshot) always rebuilds.
+  // (ReadOptions::auto_refresh_iterator_with_snapshot) always rebuilds, unless
+  // it fails the read timestamp check (see Refresh()).
   virtual void Prepare(const MultiScanArgs& /*scan_opts*/) {}
 };
 

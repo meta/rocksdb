@@ -240,10 +240,21 @@ class ArenaWrappedDBIter : public Iterator {
 
   // Rebuilds the iterator on the SuperVersion from
   // GetReferencedSuperVersionForRefresh(), holding a RefreshColumnFamilyRef
-  // while it runs. Returns the status of the new internal iterator, which
-  // Refresh() returns. On error, the old iterator is already destroyed, and
-  // status() reports the error.
-  Status DoRefresh(const Snapshot* snapshot, uint64_t sv_number);
+  // while it runs. A read with ReadOptions::timestamp must not read history
+  // that the new SuperVersion has already collapsed, so DoRefresh() first runs
+  // the same timestamp check as DBImpl::NewIterator(). If the check fails,
+  // DoRefresh() sets *read_ts_too_old (if read_ts_too_old is not nullptr),
+  // returns InvalidArgument and leaves the iterator unchanged. Otherwise it
+  // returns the status of the new internal iterator. An error then comes from
+  // the rebuild, after the old iterator is destroyed, and status() reports it.
+  Status DoRefresh(const Snapshot* snapshot, uint64_t sv_number,
+                   bool* read_ts_too_old);
+
+  // If DoRefresh() rejects the new SuperVersion for the read timestamp, the
+  // iterator keeps reading its old SuperVersion and stops refreshing
+  // automatically. If the rebuild fails, the iterator reports the error
+  // through status(). See the comment at the DoRefresh() call in the
+  // implementation.
   void MaybeAutoRefresh(bool is_seek, DBIter::Direction direction);
 
   DBIter* db_iter_ = nullptr;

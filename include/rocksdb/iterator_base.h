@@ -74,6 +74,16 @@ class IteratorBase : public Cleanable {
   // "rocksdb.iterator.is-value-pinned" properties and ReadOptions::pin_data).
   // With ReadOptions::auto_refresh_iterator_with_snapshot, Seek(),
   // SeekForPrev(), Next() and Prev() can refresh the iterator too.
+  // With ReadOptions::timestamp, Refresh() returns InvalidArgument under the
+  // same condition as DB::NewIterator(): the read timestamp is below
+  // full_history_ts_low as of the column family's latest memtable switch or
+  // change to its files or options. A raise by IncreaseFullHistoryTsLow() takes
+  // effect at the next such switch or change. The iterator then keeps its
+  // position and keeps reading the same DB state as before the call, so it
+  // also keeps holding the memtables and SST files of that state.
+  // full_history_ts_low never decreases, so every later Refresh() at the same
+  // read timestamp fails in the same way. Only destroying the iterator releases
+  // those resources.
   virtual Status Refresh() { return Refresh(nullptr); }
 
   // Similar to Refresh() but the iterator will be reading the latest DB state
