@@ -2813,12 +2813,24 @@ struct ReadOptions {
   // NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or
   //         WRITE_UNPREPARED policies (currently incompatible).
   //
-  // NOTE 2: True is not recommended if using user-defined timestamp with
-  //         persist_user_defined_timestamps=false and non-nullptr
-  //         ReadOptions::timestamp or ReadOptions::iter_start_ts, because
-  //         auto-refreshing iterator will not prevent user timestamp
-  //         information from being dropped during iteration. Auto-refresh might
-  //         be disabled for this combination in the future.
+  // NOTE 2: With user-defined timestamps and non-nullptr
+  //         ReadOptions::timestamp, an automatic refresh fails under the same
+  //         condition as DB::NewIterator(): the read timestamp is below
+  //         full_history_ts_low as of the column family's latest memtable
+  //         switch or change to its files or options. A raise by
+  //         IncreaseFullHistoryTsLow() takes effect at the next such switch
+  //         or change.
+  //         The iterator then keeps reading its old DB state, which is still
+  //         correct, and stops refreshing automatically, so it keeps holding
+  //         its old resources. With persist_user_defined_timestamps=false, a
+  //         flush raises full_history_ts_low above the timestamps it flushed,
+  //         so this usually happens at the first flush of a memtable with a
+  //         write newer than the read timestamp, without any action from the
+  //         application. The refresh does not check ReadOptions::iter_start_ts.
+  //         With persist_user_defined_timestamps=false and non-nullptr
+  //         ReadOptions::iter_start_ts, true is not recommended,
+  //         because auto refresh will not prevent user timestamp information
+  //         from being dropped during iteration.
   //
   // NOTE 3: An automatic refresh, which Seek(), SeekForPrev(), Next() and
   //         Prev() can do, releases the keys and values that the iterator
