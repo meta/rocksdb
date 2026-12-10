@@ -1009,6 +1009,13 @@ void MemTable::ConstructFragmentedRangeTombstones() {
 bool MemTable::AddLogicallyRedundantRangeTombstone(
     SequenceNumber seq, const Slice& start_key, const Slice& end_key,
     uint64_t version_number, port::RWMutex& ingest_sst_lock) {
+  // An empty range tombstone covers no key. The flush counts it as an input
+  // entry, but the range tombstone fragmenter drops it. If the flushed
+  // memtables hold nothing else, the flush writes no file and reads back 0
+  // entries, and with flush_verify_memtable_count (on by default) it fails
+  // with Corruption. The caller skips empty ranges.
+  assert(comparator_.comparator.user_comparator()->Compare(start_key, end_key) <
+         0);
   // Fast path: skip if already immutable.
   if (is_immutable_.LoadRelaxed()) {
     return false;

@@ -1444,10 +1444,12 @@ struct AdvancedColumnFamilyOptions {
   //
   // During forward or reverse iteration, when this many or more strictly
   // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
-  // encountered with no live keys between them, a range tombstone
-  // [first_tombstone_key, next_live_key) is inserted into the current mutable
-  // memtable (only if memtable is not empty). This is a logically redundant
-  // entry that does not change any data, but optimizes future iterators by
+  // encountered with no live keys between them, a range tombstone covering
+  // them is inserted into the current mutable memtable. If the scan doesn't
+  // reach a live key beyond the run (for example, a forward scan that stops at
+  // the end of the data or at iterate_upper_bound), the tombstone at that end
+  // of the run can stay a point tombstone. This is a logically redundant entry
+  // that does not change any data, but optimizes future iterators by
   // potentially skipping a large number of tombstone scans.
   //
   // This optimization is best-effort and is currently disabled for iterator
@@ -1480,7 +1482,11 @@ struct AdvancedColumnFamilyOptions {
   // this option is enabled, see more details in ReadOptions::table_filter
   // comments.
   //
-  // Set to 0 to disable.
+  // Set to 0 to disable. Otherwise the value must be at least 2: DB open and
+  // SetOptions() reject 1 with InvalidArgument. A run of one point tombstone
+  // gains nothing from a range tombstone, which replaces one entry with
+  // another, and such a run can end at its own key, which gives an empty
+  // range.
   //
   // Dynamically changeable through SetOptions() API
   uint32_t min_tombstones_for_range_conversion = 0;

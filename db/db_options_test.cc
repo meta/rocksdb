@@ -2588,6 +2588,33 @@ TEST_F(DBOptionsTest, OptimizeForCompactionTableReadUsesGlobalDirectReadsOnly) {
   }
 }
 
+// min_tombstones_for_range_conversion accepts 0 (off) and values of at least
+// 2. A value of 1 is rejected at DB open and by SetOptions(), because a run of
+// one point tombstone gains nothing from a conversion.
+TEST_F(DBOptionsTest, MinTombstonesForRangeConversionValidation) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.min_tombstones_for_range_conversion = 1;
+  Status s = TryReopen(options);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+
+  for (uint32_t threshold : {0u, 2u}) {
+    SCOPED_TRACE("open with threshold " + std::to_string(threshold));
+    options.min_tombstones_for_range_conversion = threshold;
+    ASSERT_OK(TryReopen(options));
+  }
+
+  s = dbfull()->SetOptions({{"min_tombstones_for_range_conversion", "1"}});
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_EQ(dbfull()->GetOptions().min_tombstones_for_range_conversion, 2u);
+  ASSERT_OK(
+      dbfull()->SetOptions({{"min_tombstones_for_range_conversion", "0"}}));
+  ASSERT_EQ(dbfull()->GetOptions().min_tombstones_for_range_conversion, 0u);
+  ASSERT_OK(
+      dbfull()->SetOptions({{"min_tombstones_for_range_conversion", "2"}}));
+  ASSERT_EQ(dbfull()->GetOptions().min_tombstones_for_range_conversion, 2u);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
