@@ -1124,13 +1124,23 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
 
   // When no other edit is written (for example, every CF has unflushed data),
   // the MANIFEST keeps the NextFileNumber of its last write. Files created
-  // after that write, such as the WAL that this DB opened, have larger
-  // numbers. At the next open, MaybeUpdateNextFileNumber() finds them in the
-  // DB paths and writes a NextFileNumber edit, even on a clean reopen. Write
-  // that edit here instead, so the next open has nothing to update.
-  // LogAndApply() stamps the final counter on the edit. The edit usually costs
-  // one small record and a MANIFEST sync. If the MANIFEST has reached its size
-  // limit, this write starts a new MANIFEST, as any write would.
+  // after that write, such as the WAL that this DB opened, have larger numbers.
+  // At the next open, MaybeUpdateNextFileNumber() finds them in the DB paths
+  // and writes a NextFileNumber edit, even on a clean reopen. Write that edit
+  // here instead, so the next open does not need it. LogAndApply() stamps the
+  // final counter on the edit. The edit usually costs one small record and a
+  // MANIFEST sync. If the MANIFEST has reached its size limit, this write
+  // starts a new MANIFEST, as any write would.
+  //
+  // With avoid_flush_during_recovery, the next open usually flushes nothing.
+  // Then it often writes nothing to the MANIFEST. Recovery still flushes in two
+  // cases: a memtable becomes full during WAL replay, or
+  // enforce_write_buffer_manager_during_recovery is set and the
+  // WriteBufferManager asks for a flush. The open then writes the flush edits
+  // to the MANIFEST and syncs it anyway. In these cases the edit here saves
+  // only the small NextFileNumber record at open. It costs one more MANIFEST
+  // append and sync at close. The edit is still written, because this DB cannot
+  // tell whether recovery will flush.
   //
   // The edit is skipped in these cases. The options of this DB stand in for
   // the options of the next open.
