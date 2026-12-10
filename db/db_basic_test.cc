@@ -708,6 +708,139 @@ TEST_F(DBBasicTest, AsyncWalPrecreateWithDirtyCFDoesNotGrowManifestOnReopen) {
   ASSERT_EQ("v1", Get(1, "k"));
 }
 
+// With optimize_manifest_for_recovery, a clean reopen should write nothing to
+// the MANIFEST. When every CF has unflushed data at close, close writes no WAL
+// marker, and the MANIFEST keeps the NextFileNumber of its last write. The WAL
+// that the previous open created has a larger number, so the next open would
+// write a NextFileNumber edit. Close writes that edit instead, as one record,
+// when a MANIFEST file is open for appending and the next open would not
+// write the MANIFEST anyway. The test runs a series of closes and reopens:
+// - with avoid_flush_during_recovery on (a clean reopen writes nothing else)
+//   and off (every reopen flushes and writes the MANIFEST, so close must not
+//   write the edit);
+// - with async WAL precreation off and on;
+// - with reuse_manifest_on_open on (a MANIFEST writer exists after the first
+//   write) and off (no writer after a reopen without MANIFEST writes);
+// - with a separate wal_dir, which the next open does not list, so close must
+//   not write the edit.
+TEST_F(DBBasicTest, OptimizeManifestForRecoveryCloseKeepsNextFileCurrent) {
+  std::atomic<int> records{0};
+  std::atomic<int> new_manifests{0};
+  std::atomic<int> open_next_file_edits{0};
+  auto* sp = ROCKSDB_NAMESPACE::SyncPoint::GetInstance();
+  sp->SetCallBack("VersionSet::ProcessManifestWrites:AddRecord",
+                  [&](void*) { records.fetch_add(1); });
+  sp->SetCallBack("VersionSet::ProcessManifestWrites:BeforeNewManifest",
+                  [&](void*) { new_manifests.fetch_add(1); });
+  sp->SetCallBack("DBImpl::MaybeUpdateNextFileNumber:EmitEdit",
+                  [&](void*) { open_next_file_edits.fetch_add(1); });
+  // With a separate wal_dir, DestroyAndReopen() and the test base destructor
+  // remove the WALs in alternative_wal_dir_.
+  for (bool separate_wal_dir : {false, true}) {
+    for (bool avoid_flush : {true, false}) {
+      for (bool precreate : {false, true}) {
+        for (bool reuse_manifest : {true, false}) {
+          if (separate_wal_dir && !(avoid_flush && reuse_manifest)) {
+            // A separate wal_dir runs only with avoid_flush_during_recovery
+            // and reuse_manifest_on_open on, where close would otherwise write
+            // the edit in every round after the first.
+            continue;
+          }
+          SCOPED_TRACE(
+              "separate_wal_dir=" + std::to_string(separate_wal_dir) +
+              " avoid_flush_during_recovery=" + std::to_string(avoid_flush) +
+              " async_wal_precreate=" + std::to_string(precreate) +
+              " reuse_manifest_on_open=" + std::to_string(reuse_manifest));
+          Options options = CurrentOptions();
+          options.create_if_missing = true;
+          options.optimize_manifest_for_recovery = true;
+          options.reuse_manifest_on_open = reuse_manifest;
+          options.avoid_flush_during_recovery = avoid_flush;
+          options.async_wal_precreate = precreate;
+          // WAL recycling turns off async WAL precreation.
+          options.recycle_log_file_num = 0;
+          // Without avoid_flush_during_recovery, each reopen flushes an L0
+          // file. A compaction of those files would add MANIFEST records at
+          // close.
+          options.disable_auto_compactions = true;
+          if (separate_wal_dir) {
+            options.wal_dir = alternative_wal_dir_;
+          }
+          DestroyAndReopen(options);
+          ASSERT_OK(Put("k", "v"));
+          ASSERT_OK(Flush());
+          // Left in the memtable and the WAL, so the CF is not empty at close.
+          ASSERT_OK(Put("k2", "v2"));
+          for (int round = 0; round < 4; ++round) {
+            SCOPED_TRACE("round=" + std::to_string(round));
+            if (!avoid_flush) {
+              // The reopen flushed the data, so write again to keep the CF
+              // not empty at close.
+              ASSERT_OK(Put("k3", std::to_string(round)));
+            }
+            sp->EnableProcessing();
+            records = 0;
+            new_manifests = 0;
+            Close();
+            const int close_records = records.load();
+            const int close_new_manifests = new_manifests.load();
+            records = 0;
+            open_next_file_edits = 0;
+            Reopen(options);
+            const int reopen_records = records.load();
+            sp->DisableProcessing();
+            // A close never starts a new MANIFEST here: the CF always has
+            // unflushed data, so the only close edit is the NextFileNumber
+            // edit, which needs an open MANIFEST file, and that MANIFEST is far
+            // below its size limit (max_manifest_file_size).
+            ASSERT_EQ(0, close_new_manifests);
+            if (separate_wal_dir) {
+              // The next open does not list the WALs in a separate wal_dir, so
+              // neither the close nor the reopen writes anything.
+              ASSERT_EQ(0, close_records);
+              ASSERT_EQ(0, reopen_records);
+              ASSERT_EQ(0, open_next_file_edits.load());
+            } else if (!avoid_flush) {
+              // Every reopen flushes and writes the MANIFEST, so the close
+              // writes nothing. With precreation off, the last flush already
+              // wrote a counter above the current WAL, so without the
+              // avoid_flush_during_recovery check only the precreation cases
+              // would write here.
+              ASSERT_EQ(0, close_records);
+              ASSERT_GT(reopen_records, 0);
+            } else if (reuse_manifest) {
+              // The flush's MANIFEST write came after the current WAL was
+              // created, so the first close has nothing to write. Each reopen
+              // writes nothing, so a later close follows an open whose WAL is
+              // newer than the MANIFEST's NextFileNumber, and it writes one
+              // record.
+              ASSERT_EQ(round > 0 ? 1 : 0, close_records);
+              ASSERT_EQ(0, reopen_records);
+              ASSERT_EQ(0, open_next_file_edits.load());
+            } else {
+              // The first close has nothing to write, as in the reuse case.
+              // Without reuse_manifest_on_open, a reopen that writes nothing
+              // leaves no MANIFEST file open, so the next close writes nothing
+              // and the reopen after it writes a new MANIFEST with the
+              // NextFileNumber edit. This happens in rounds 1 and 3. That
+              // reopen writes the MANIFEST after it creates its WAL.
+              // Precreation creates one more WAL after that write, so with
+              // precreation on, the close in round 2 writes one record and the
+              // reopen after it writes nothing.
+              ASSERT_EQ(precreate && round == 2 ? 1 : 0, close_records);
+              ASSERT_EQ(round % 2 == 1 ? 1 : 0, reopen_records);
+            }
+            ASSERT_EQ("v", Get("k"));
+            ASSERT_EQ("v2", Get("k2"));
+          }
+          Close();
+        }
+      }
+    }
+  }
+  sp->ClearAllCallBacks();
+}
+
 // Shared-option matrix: default-off and disable-before-close should both fall
 // back to recovery-time MANIFEST work, while enable-through-close should avoid
 // MANIFEST appends on a clean reopen.

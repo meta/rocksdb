@@ -1122,6 +1122,40 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
     }
   }
 
+  // When no other edit is written (for example, every CF has unflushed data),
+  // the MANIFEST keeps the NextFileNumber of its last write. Files created
+  // after that write, such as the WAL that this DB opened, have larger
+  // numbers. At the next open, MaybeUpdateNextFileNumber() finds them in the
+  // DB paths and writes a NextFileNumber edit, even on a clean reopen. Write
+  // that edit here instead, so the next open has nothing to update.
+  // LogAndApply() stamps the final counter on the edit. The edit usually costs
+  // one small record and a MANIFEST sync. If the MANIFEST has reached its size
+  // limit, this write starts a new MANIFEST, as any write would.
+  //
+  // The edit is skipped in these cases. The options of this DB stand in for
+  // the options of the next open.
+  // - No MANIFEST file is open for appending. LogAndApply() would then write a
+  //   whole new MANIFEST, so the next open does that work.
+  // - avoid_flush_during_recovery is off. The next open flushes the unflushed
+  //   data and writes the MANIFEST anyway.
+  // - Best-efforts recovery is on. It always writes the NextFileNumber edit at
+  //   open.
+  // - Neither the newest live WAL nor the unused precreated WAL has a number
+  //   above the NextFileNumber in the MANIFEST, so this edit would not save an
+  //   open-time edit. Other files, such as a WAL that a failed creation left
+  //   on disk, are not counted.
+  // - The WALs are in a wal_dir that the next open does not list.
+  if (!persist_global_edit && cfds.empty() &&
+      immutable_db_options_.avoid_flush_during_recovery &&
+      !immutable_db_options_.UsesBestEffortsRecoveryPath() &&
+      max_wal_number > versions_->committed_next_file_number() &&
+      versions_->has_manifest_writer() &&
+      CollectAllDBPaths().count(
+          NormalizePath(immutable_db_options_.GetWalDir())) > 0) {
+    global_edit.SetNextFile(versions_->current_next_file_number());
+    persist_global_edit = true;
+  }
+
   if (persist_global_edit) {
     ColumnFamilyData* default_cfd =
         versions_->GetColumnFamilySet()->GetDefault();
