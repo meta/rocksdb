@@ -937,6 +937,22 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
     TEST_SYNC_POINT(
         "StartRecoverFromRetryableBGIOError:AfterWaitingForOtherThread");
     db_mutex_->Lock();
+    if (end_recovery_) {
+      // A DB close called EndAutoRecovery() while the DB mutex was released
+      // above. It found no recovery thread to join, so a thread started now
+      // would still be joinable when the ErrorHandler is destroyed, and the
+      // process would abort. So end this recovery here, as the check above
+      // does. DBImpl::CloseHelper() waits on bg_cv_ until recovery_in_prog_
+      // is cleared, so wake it. Notify the listeners first: the notification
+      // releases the DB mutex, and the close must not go on while listener
+      // callbacks still run.
+      EventHelpers::NotifyOnErrorRecoveryEnd(db_options_.listeners, bg_error_,
+                                             Status::ShutdownInProgress(),
+                                             db_mutex_);
+      recovery_in_prog_ = false;
+      db_->bg_cv_.SignalAll();
+      return;
+    }
   }
 
   recovery_thread_.reset(
