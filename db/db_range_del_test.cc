@@ -10,6 +10,7 @@
 #include "db/version_set.h"
 #include "memory/arena.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
 #include "table/merging_iterator.h"
@@ -31,6 +32,54 @@ class DBRangeDelTest : public DBTestBase {
     str.resize(8);
     memcpy(str.data(), static_cast<void*>(&uint64_key), 8);
     return str;
+  }
+
+  // Exports the default column family, reopens a new empty DB through
+  // `reopen`, and imports the export with `options` into a new column family
+  // named "imported" with CreateColumnFamilyWithImport(). The new DB's last
+  // sequence number starts below the sequence numbers of the exported files.
+  // Sets `*cfh` to the handle of the new column family, which handles_ owns.
+  // Callers wrap the call in ASSERT_NO_FATAL_FAILURE().
+  void ExportAndImportDefault(const Options& options,
+                              const std::function<void()>& reopen,
+                              ColumnFamilyHandle** cfh) {
+    *cfh = nullptr;
+    const std::string export_dir = dbname_ + "_export";
+    ASSERT_OK(DestroyDir(env_, export_dir));
+    std::unique_ptr<ExportImportFilesMetaData> metadata;
+    {
+      Checkpoint* checkpoint = nullptr;
+      ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+      std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+      ExportImportFilesMetaData* raw_metadata = nullptr;
+      ASSERT_OK(checkpoint->ExportColumnFamily(db_->DefaultColumnFamily(),
+                                               export_dir, &raw_metadata));
+      metadata.reset(raw_metadata);
+    }
+    reopen();
+    if (HasFatalFailure()) {
+      return;
+    }
+    ASSERT_OK(db_->CreateColumnFamilyWithImport(
+        options, "imported", ImportColumnFamilyOptions(), *metadata, cfh));
+    handles_.push_back(*cfh);
+    ASSERT_OK(DestroyDir(env_, export_dir));
+  }
+
+  // Asserts that the smallest key of the last L1 file of `cfh` is
+  // (`user_key`, `seq`, kTypeRangeDeletion).
+  void AssertLastL1FileStartsAtRangeTombstone(ColumnFamilyHandle* cfh,
+                                              const std::string& user_key,
+                                              SequenceNumber seq) {
+    std::vector<std::vector<FileMetaData>> files;
+    dbfull()->TEST_GetFilesMetaData(cfh, &files);
+    ASSERT_FALSE(files[1].empty());
+    ParsedInternalKey smallest;
+    ASSERT_OK(ParseInternalKey(files[1].back().smallest.Encode(), &smallest,
+                               /*log_err_key=*/false));
+    ASSERT_EQ(user_key, smallest.user_key.ToString());
+    ASSERT_EQ(seq, smallest.sequence);
+    ASSERT_EQ(kTypeRangeDeletion, smallest.type);
   }
 };
 
@@ -4970,6 +5019,100 @@ TEST_F(DBRangeDelTest, NoConversionAtIngestedSequenceNumber) {
               TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
     ASSERT_EQ(expected, reverse_scan());
   }
+}
+
+// A converted range tombstone must get a larger sequence number than every
+// entry of an older sorted run (see the test
+// NoConversionAtFlushedPointTombstoneSequenceNumber above).
+// CreateColumnFamilyWithImport() creates the new column family with a memtable
+// whose earliest sequence number is the DB's last sequence number L, and the
+// import then raises the DB's last sequence number to the largest sequence
+// number S of the imported files. In this test, a DB with the
+// L1 file of NoConversionAtFlushedPointTombstoneSequenceNumber, whose smallest
+// key is (k33, S, kTypeRangeDeletion), is exported and imported into a new DB,
+// where L is below S. With no write after the import, a scan reads at S, which
+// is above the memtable's earliest sequence number. A conversion of the run
+// k33 to k35 at S would start at the same internal key as the imported L1 file,
+// and a later reverse scan would leave a stale range tombstone entry in
+// MergingIterator's heap. The test checks that the scan at S does not convert,
+// and that a scan after one more write does.
+TEST_F(DBRangeDelTest, NoConversionAtImportedSequenceNumber) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.disable_auto_compactions = true;
+  options.num_levels = 4;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+
+  // The same files as in NoConversionAtFlushedPointTombstoneSequenceNumber: L2
+  // holds k30, k34 and k40, and L1 holds the tombstones of k33, k34 and k35
+  // and the range tombstone that a scan converted at S.
+  ASSERT_OK(Put("k30", "v"));
+  ASSERT_OK(Put("k34", "v"));
+  ASSERT_OK(Put("k40", "v"));
+  CompactRangeOptions cro;
+  cro.change_level = true;
+  cro.target_level = 2;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(Delete("k35"));
+  ASSERT_OK(Delete("k34"));
+  ASSERT_OK(Delete("k33"));
+  const SequenceNumber seq = db_->GetLatestSequenceNumber();
+  {
+    const Slice upper("k35");
+    ReadOptions ro;
+    ro.iterate_upper_bound = &upper;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->Seek("k31");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  ASSERT_EQ(1,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_OK(Flush());
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(1, meta.levels[0].files.size());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(),
+                              {meta.levels[0].files[0].name}, 1));
+
+  // A new DB, whose last sequence number is below S.
+  ColumnFamilyHandle* cfh = nullptr;
+  ASSERT_NO_FATAL_FAILURE(ExportAndImportDefault(
+      options,
+      [&]() {
+        options.statistics = CreateDBStatistics();
+        DestroyAndReopen(options);
+        ASSERT_LT(db_->GetLatestSequenceNumber(), seq);
+      },
+      &cfh));
+  ASSERT_NO_FATAL_FAILURE(
+      AssertLastL1FileStartsAtRangeTombstone(cfh, "k33", seq));
+  ASSERT_EQ(seq, db_->GetLatestSequenceNumber());
+
+  const std::vector<std::string> expected = {"k40", "k30"};
+  auto reverse_scan = [&]() {
+    std::vector<std::string> keys;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cfh));
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      keys.push_back(iter->key().ToString());
+    }
+    EXPECT_OK(iter->status());
+    return keys;
+  };
+  ASSERT_EQ(expected, reverse_scan());
+  ASSERT_EQ(0,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(expected, reverse_scan());
+
+  // One more write raises the read sequence number above S, so the scan
+  // converts the run, and the next scan reads through the new range
+  // tombstone.
+  ASSERT_OK(db_->Delete(WriteOptions(), cfh, "k1"));
+  ASSERT_EQ(expected, reverse_scan());
+  ASSERT_EQ(1,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(expected, reverse_scan());
 }
 
 // Below L0, a level iterator whose file runs out of point keys returns the
