@@ -550,16 +550,20 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
   // Make sure the IO Status stored in version set is set to OK.
   if (s.ok()) {
     IOStatus io_s = versions_->io_status();
-    if (io_s.IsIOError()) {
-      // If resuming from IOError resulted from MANIFEST write, then assert
-      // that we must have already set the MANIFEST writer to nullptr during
-      // clean-up phase MANIFEST writing.
+    if (!io_s.ok()) {
+      // versions_->io_status() holds only MANIFEST or CURRENT write errors,
+      // whatever their code: an IOError, or for example a Corruption from a
+      // checksum check of the write. It can be older than the background
+      // error, and its code can differ. Every such failure resets the MANIFEST
+      // writer, so assert that it is gone.
       assert(!versions_->descriptor_log_);
       // Since we are trying to recover from MANIFEST write error, we need to
       // switch to a new MANIFEST anyway. The old MANIFEST can be corrupted.
       // Therefore, force writing a dummy version edit because we do not know
       // whether there are flush jobs with non-empty data to flush, triggering
-      // appends to MANIFEST.
+      // appends to MANIFEST. Only a new MANIFEST that CURRENT names clears
+      // io_status(); without it, the recovery flush below would fail on the
+      // old error.
       VersionEdit edit;
       // Commit alone, so the status is only the status of this write.
       edit.MarkNoGroupCommit();
