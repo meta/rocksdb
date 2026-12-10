@@ -1868,6 +1868,20 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   assert(PrefixCheck(end_key));
   assert(user_comparator_.Compare(range_tomb_first_key_.GetUserKey(),
                                   end_key) <= 0);
+  // A range whose start is not below its end covers nothing, so it is not
+  // inserted. Like a run below the threshold, it is not counted as a discarded
+  // conversion. A run can end at its own last key: a forward scan that reaches
+  // the end of the data, iterate_upper_bound or the end of the prefix
+  // (prefix_same_as_start), or a reverse scan from SeekForPrev(K) that lands
+  // on a point tombstone at K. A run of one point tombstone would then give an
+  // empty range. The threshold is at least 2 (1 is rejected when the option is
+  // set), and each point tombstone of a run has its own user key, so such a
+  // run keeps its start below its end. The check is a guard: an empty range
+  // would make a later flush fail (see AddLogicallyRedundantRangeTombstone()).
+  if (user_comparator_.Compare(range_tomb_first_key_.GetUserKey(), end_key) >=
+      0) {
+    return;
+  }
 
   auto earliest_seq = active_mem_->GetEarliestSequenceNumber();
   // Skip if the iterator's snapshot predates the memtable. Otherwise entries

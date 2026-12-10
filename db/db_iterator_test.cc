@@ -8772,6 +8772,62 @@ TEST_P(ReadPathRangeTombstoneTest, SingleDeleteOnlyRun) {
       1);
 }
 
+// A run can end at its own last point tombstone. In this test, "a" is live and
+// "b" and "c" are deleted, and the threshold is 2. Forward, the scan reaches
+// the end of the data after the tombstone at "c", so the run ends at "c".
+// Reverse, SeekForPrev("c") lands on the tombstone at "c", and the run ends at
+// the seek target "c". In both directions the scan inserts ["b", "c"), which
+// covers "b" and leaves the point tombstone at "c". In the first case, a flush
+// before the scan leaves the active memtable empty, and a write to another
+// column family raises the read sequence number above the memtable's earliest
+// sequence number, so the scan can convert. The range is then the memtable's
+// only entry, and the flush after the scan must still succeed.
+TEST_P(ReadPathRangeTombstoneTest, RunEndingAtItsLastKeyCoversTheOthers) {
+  for (bool flush_first : {true, false}) {
+    SCOPED_TRACE(flush_first ? "flush before the scan" : "no flush");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other"}, options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    if (flush_first) {
+      ASSERT_OK(Flush());
+      ASSERT_OK(Put(1, "x", "vx"));
+    }
+
+    attempted_insert_ranges_.clear();
+    {
+      auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ReadOptions()));
+      if (Forward()) {
+        iter->Seek("a");
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("a", iter->key());
+        iter->Next();
+      } else {
+        iter->SeekForPrev("c");
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("a", iter->key());
+        iter->Prev();
+      }
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    ASSERT_EQ(attempted_insert_ranges_.size(), 1u);
+    AssertRange(0, "b", "c");
+    ASSERT_EQ(
+        options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+        1);
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("d", "vd"));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+    ASSERT_EQ("NOT_FOUND", Get("c"));
+    ASSERT_EQ("va", Get("a"));
+  }
+}
+
 TEST_P(ReadPathRangeTombstoneTest, PrefixFilterDefaultReadOptions) {
   // total_order_seek=false (default) with prefix extractor. Even when the
   // visible scan contains a valid in-prefix tombstone run [ba, bc), read-path

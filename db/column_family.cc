@@ -1655,6 +1655,14 @@ Status ColumnFamilyData::ValidateOptions(
     }
   }
 
+  // A run of one point tombstone gains nothing from a conversion, and it can
+  // end at its own key, which gives an empty range (see
+  // min_tombstones_for_range_conversion in advanced_options.h).
+  if (cf_options.min_tombstones_for_range_conversion == 1) {
+    return Status::InvalidArgument(
+        "min_tombstones_for_range_conversion must be 0 (off) or at least 2");
+  }
+
   if (cf_options.read_triggered_compaction_threshold < 0.0 ||
       std::isnan(cf_options.read_triggered_compaction_threshold) ||
       std::isinf(cf_options.read_triggered_compaction_threshold)) {
