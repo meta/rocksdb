@@ -19,8 +19,10 @@ class DB;
 namespace live_tune {
 
 // Parses all of `text` as a finite number, the way RocksDB parses double
-// options.
-bool ToDouble(const std::string& text, double* value);
+// options. With `allow_bool_conversion`, "true" and "false" (how RocksDB
+// writes a bool option) also parse, as 1 and 0.
+bool ToDouble(const std::string& text, double* value,
+              bool allow_bool_conversion = false);
 
 // "a.b" -> {"a", "b"}; "a" -> {"a", ""}.
 std::pair<std::string, std::string> SplitNested(const std::string& name);

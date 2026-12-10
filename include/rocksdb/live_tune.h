@@ -131,7 +131,8 @@ struct LiveTuneIntent {
   // "default constraint metric" for default_constraints).
   std::vector<LiveTuneConstraint> constraints;
   // Option name -> {min, max}. A field of a nested option is named with a
-  // dot, e.g. block_based_table_factory.block_size. kLiveTuneAnyOption ("*")
+  // dot, e.g. block_based_table_factory.block_size. A bool option counts as
+  // 0 (false) or 1 (true), so {0, 1} allows both. kLiveTuneAnyOption ("*")
   // also allows every other mutable option, with no bounds (its own are
   // ignored): the mutable column family and DB options, each field of a
   // nested one (e.g. compaction_options_universal.size_ratio) and of the
