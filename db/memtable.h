@@ -946,15 +946,17 @@ class MemTable final : public ReadOnlyMemTable {
   // Monotonically raises ingest_seqno_barrier_ to `y` (no-op if `y` is not
   // greater than the current value). The conversion's barrier check
   // (`seq <= ingest_seqno_barrier_.LoadRelaxed()`) refuses a converted range
-  // tombstone at or below the largest sequence number of a just-installed
-  // ingested or imported file. Such a tombstone would break the rule that a
-  // range tombstone has a larger sequence number than every entry of an older
-  // sorted run.
+  // tombstone of one of two kinds. The first is one at or below the largest
+  // sequence number of a just-installed ingested or imported file, which would
+  // break the rule that a range tombstone has a larger sequence number than
+  // every entry of an older sorted run. The second is one at a sequence number
+  // that a reader can still use while it sees the files that an ingestion
+  // deleted.
   //
   // REQUIRES: DB mutex held by the caller. The DB mutex serializes all
   // callers, so the load-then-store pattern is race-free without needing
-  // a CAS loop. IngestExternalFiles() and CreateColumnFamilyWithImport()
-  // call this.
+  // a CAS loop. DBImpl::CommitFileIngestionHandles() and
+  // DBImpl::CreateColumnFamilyWithImport() call this.
   void BumpIngestSeqnoBarrier(SequenceNumber y);
 
   // Monotonically raises ingest_version_barrier_ to `version_number`, the
@@ -1029,8 +1031,14 @@ class MemTable final : public ReadOnlyMemTable {
   // if not set.
   std::atomic<SequenceNumber> earliest_seqno_;
 
-  // A converted range tombstone at or below this value is refused. See
-  // BumpIngestSeqnoBarrier() for who raises it and why, and
+  // A converted range tombstone with a sequence number at or below this value
+  // is refused. A file ingestion raises it to the largest sequence number that
+  // it assigns, and CreateColumnFamilyWithImport() to the largest sequence
+  // number of the imported files. An ingestion that deletes files
+  // (atomic_replace_range) raises it to at least
+  // DBImpl::LastReadableSequence(), so that the next conversion waits for the
+  // next write. See BumpIngestSeqnoBarrier(),
+  // DBImpl::CommitFileIngestionHandles() and
   // ColumnFamilyData::ingest_sst_lock_.
   RelaxedAtomic<SequenceNumber> ingest_seqno_barrier_{0};
 

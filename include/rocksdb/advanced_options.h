@@ -1485,6 +1485,10 @@ struct AdvancedColumnFamilyOptions {
   //     family OR the inserted range tombstone seqno would not be higher
   //     than the ingested file seqno OR the iterator's Version predates a
   //     file ingested while the active memtable was current.
+  //   * An IngestExternalFile(s) call with atomic_replace_range deleted files
+  //     while the active memtable was current, and the iterator's sequence
+  //     number is not above the DB's latest sequence number at the time of
+  //     that call.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter

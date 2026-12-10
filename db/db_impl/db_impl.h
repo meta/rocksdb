@@ -1018,6 +1018,13 @@ class DBImpl : public DB
     }
   }
 
+  // Returns the highest sequence number that a read without a snapshot, or a
+  // snapshot created now, can read at. With seq_per_batch and two_write_queues,
+  // either LastSequence() or GetLastPublishedSequence() can be the larger.
+  SequenceNumber LastReadableSequence() const {
+    return std::max(versions_->LastSequence(), GetLastPublishedSequence());
+  }
+
   // REQUIRES: joined the main write queue if two_write_queues is disabled, and
   // the second write queue otherwise.
   virtual void SetLastPublishedSequence(SequenceNumber seq);

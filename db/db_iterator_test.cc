@@ -10696,6 +10696,140 @@ TEST_P(ReadPathRangeTombstoneTest, MultiCFReadDoesNotSeePartOfIngestion) {
   }
 }
 
+// An ingestion with atomic_replace_range deletes the SST files inside the
+// range. With snapshot_consistency = false it skips the overlap check against
+// the existing SST files, so its file gets sequence number 0. A DB-generated
+// file (allow_db_generated_files) keeps its own sequence numbers, which in
+// this test are at or below the DB's last sequence number S. In both cases the
+// ingestion publishes no new sequence number. An iterator created before it
+// keeps the old view at S. A newer iterator reads at the same S with the new
+// view, so a conversion of a run that the ingested file completes would be
+// inserted at S, and the old iterator would see it over keys of the deleted
+// file. The ingestion raises the memtable's seqno barrier to S, which refuses
+// a conversion at S, so such a conversion waits for the next write.
+//
+// In this test an SST file holds "b", the memtable puts "0", deletes "a" and
+// puts "d", and the ingestion replaces ["b", "c") with a file that deletes
+// "bb" and puts "bz".
+TEST_P(ReadPathRangeTombstoneTest, ReplaceRangeIngestionWithoutSequenceNumber) {
+  for (bool db_generated : {false, true}) {
+    SCOPED_TRACE(db_generated ? "DB-generated file" : "SstFileWriter file");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    attempted_insert_ranges_.clear();
+
+    std::string file = dbname_ + "/replace.sst";
+    if (db_generated) {
+      // The source DB writes "bb" at sequence number 1 and "bz" at 2. The
+      // target DB below reaches sequence number 4, so the ingested file keeps
+      // sequence numbers below the read sequence number.
+      const std::string src_path = dbname_ + "_src";
+      ASSERT_OK(DestroyDB(src_path, options));
+      std::unique_ptr<DB> src;
+      ASSERT_OK(DB::Open(options, src_path, &src));
+      ASSERT_OK(src->Delete(WriteOptions(), "bb"));
+      ASSERT_OK(src->Put(WriteOptions(), "bz", "new"));
+      ASSERT_OK(src->Flush(FlushOptions()));
+      std::vector<LiveFileMetaData> src_files;
+      src->GetLiveFilesMetaData(&src_files);
+      ASSERT_EQ(1, src_files.size());
+      ASSERT_EQ(2, src_files[0].largest_seqno);
+      file = src_files[0].directory + "/" + src_files[0].relative_filename;
+      ASSERT_OK(src->Close());
+    } else {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Delete("bb"));
+      ASSERT_OK(writer.Put("bz", "new"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    ASSERT_OK(Put("b", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("0", "v0"));
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Put("d", "vd"));
+    const SequenceNumber seq = db_->GetLatestSequenceNumber();
+    ASSERT_EQ(4, seq);
+    // Do not position old_iter before the ingestion and the newer iterator's
+    // scan. An iterator reads the range tombstones of the active memtable
+    // when it is first positioned. If old_iter did that now, it would never
+    // see the range tombstone that the newer iterator could insert later, and
+    // the test would pass without the barrier.
+    std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.external_files = {file};
+    arg.options.snapshot_consistency = false;
+    arg.options.allow_db_generated_files = db_generated;
+    arg.atomic_replace_range = {{"b", "c"}};
+    ASSERT_OK(db_->IngestExternalFiles({arg}));
+    ASSERT_EQ(seq, db_->GetLatestSequenceNumber());
+
+    // The newer iterator sees the run "a", "bb" and tries to convert it. The
+    // barrier refuses the insert.
+    {
+      std::unique_ptr<Iterator> converter(db_->NewIterator(ReadOptions()));
+      if (Forward()) {
+        converter->Seek("a");
+        ASSERT_TRUE(converter->Valid());
+        ASSERT_EQ("bz", converter->key().ToString());
+      } else {
+        converter->SeekForPrev("by");
+        ASSERT_TRUE(converter->Valid());
+        ASSERT_EQ("0", converter->key().ToString());
+      }
+      ASSERT_OK(converter->status());
+    }
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+    // The old iterator still sees the whole old view.
+    std::vector<std::string> seen;
+    for (old_iter->SeekToFirst(); old_iter->Valid(); old_iter->Next()) {
+      seen.push_back(old_iter->key().ToString());
+    }
+    ASSERT_OK(old_iter->status());
+    const std::vector<std::string> expected = {"0", "b", "d"};
+    ASSERT_EQ(expected, seen);
+    seen.clear();
+    for (old_iter->SeekToLast(); old_iter->Valid(); old_iter->Prev()) {
+      seen.push_back(old_iter->key().ToString());
+    }
+    ASSERT_OK(old_iter->status());
+    const std::vector<std::string> expected_reverse = {"d", "b", "0"};
+    ASSERT_EQ(expected_reverse, seen);
+
+    // After the next write, a new iterator converts the run again, and the
+    // insert goes through: the old iterator above is now the only reader at
+    // S. SeekToFirst() reads every key from the start of the data, so it
+    // reads the run "a", "bb" after the live "0" even if a seek to "a" could
+    // skip it.
+    ASSERT_OK(Put("e", "ve"));
+    old_iter.reset();
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("0", iter->key().ToString());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("bz", iter->key().ToString());
+    ASSERT_OK(iter->status());
+    iter.reset();
+    ASSERT_EQ(2, attempted_insert_ranges_.size());
+    ASSERT_EQ(1, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ("NOT_FOUND", Get("bb"));
+    ASSERT_EQ("new", Get("bz"));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+  }
+}
+
 // The in-place path of Iterator::Refresh() can still pair an old Version
 // with an ingested sequence number. One IngestExternalFiles() call ingests
 // into the column families "other" and default, and pauses after it has

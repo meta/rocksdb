@@ -9214,19 +9214,33 @@ Status DBImpl::CommitFileIngestionHandles(
       }
     }
     // Now that Run() has assigned the actual seqno for each ingested file,
-    // bump each affected memtable's ingest_seqno_barrier_ to that exact
-    // value. We still hold the per-CF ingest_sst_lock as a ReadLock; any
-    // concurrent conversion's TryWriteLock on the same lock fails, so no
-    // converter can be reading or about to read the barrier while we
-    // update it. After we explicitly release the ReadLocks before exact
-    // snapshot maintenance, the next conversion observes the new barrier and
-    // refuses any insert at or below `assigned`.
+    // bump each affected memtable's ingest_seqno_barrier_ to at least that
+    // value (see the next paragraph for the larger value). We still hold the
+    // per-CF ingest_sst_lock as a ReadLock; any concurrent conversion's
+    // TryWriteLock on the same lock fails, so no converter can be reading or
+    // about to read the barrier while we update it. After we explicitly
+    // release the ReadLocks before exact snapshot maintenance, the next
+    // conversion observes the new barrier and refuses any insert at or below
+    // it.
+    //
+    // An ingestion that deletes files (atomic_replace_range) can publish no
+    // new sequence number: its files get sequence number 0, or keep their own
+    // sequence numbers if they are DB-generated (allow_db_generated_files),
+    // and those are at or below the last published sequence number. A newer
+    // reader then has the same read sequence number as the readers that still
+    // see the deleted files, so its conversion would be inserted at a sequence
+    // number that those readers see. So the barrier is also raised to at least
+    // LastReadableSequence(), the highest number that any reader can read at.
+    // Conversions into this memtable then wait for the next write.
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         auto* cfd = job->GetColumnFamilyData();
-        SequenceNumber assigned = job->MaxAssignedSequenceNumber();
-        if (assigned > 0) {
-          cfd->mem()->BumpIngestSeqnoBarrier(assigned);
+        SequenceNumber barrier = job->MaxAssignedSequenceNumber();
+        if (!job->edit()->GetDeletedFiles().empty()) {
+          barrier = std::max(barrier, LastReadableSequence());
+        }
+        if (barrier > 0) {
+          cfd->mem()->BumpIngestSeqnoBarrier(barrier);
         }
       }
     }
