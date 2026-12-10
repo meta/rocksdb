@@ -8,9 +8,11 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "util/crc32c.h"
 
+#include <atomic>
 #include <cstring>
 
 #include "gtest/gtest.h"
+#include "port/port.h"
 #include "test_util/testharness.h"
 #include "util/coding.h"
 #include "util/random.h"
@@ -170,6 +172,25 @@ TEST(CRC, Crc32cCombineBigSizeTest) {
   uint32_t crc1_2 = Extend(crc1, s2.data(), s2.size());
   uint32_t crc1_2_combine = Crc32cCombine(crc1, crc2, size_2);
   ASSERT_EQ(crc1_2, crc1_2_combine);
+}
+
+// Every DB::Open calls IsFastCrc32Supported() for its info log, while other
+// open DBs may be computing checksums. It must not write state that checksum
+// computation reads. A regression shows up as a data race under TSAN.
+TEST(CRC, IsFastCrc32SupportedWhileComputingChecksums) {
+  const std::string data(4096, 'x');
+  const uint32_t expected = Value(data.data(), data.size());
+  std::atomic<bool> stop{false};
+  port::Thread checksummer([&]() {
+    while (!stop.load(std::memory_order_relaxed)) {
+      EXPECT_EQ(expected, Value(data.data(), data.size()));
+    }
+  });
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_FALSE(IsFastCrc32Supported().empty());
+  }
+  stop.store(true, std::memory_order_relaxed);
+  checksummer.join();
 }
 
 }  // namespace ROCKSDB_NAMESPACE::crc32c

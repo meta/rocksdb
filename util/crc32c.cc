@@ -379,7 +379,9 @@ std::string IsFastCrc32Supported() {
   if (crc32c_runtime_check()) {
     has_fast_crc = true;
     arch = "Arm64";
-    pmull_runtime_flag = crc32c_pmull_runtime_check();
+    // Do not write pmull_runtime_flag here. Choose_Extend() sets it during
+    // static initialization, and other threads read it on every checksum, so
+    // writing it again on each DB::Open is a data race.
   } else {
     has_fast_crc = false;
     arch = "Arm64";
