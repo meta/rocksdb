@@ -1445,6 +1445,18 @@ class DBImpl : public DB
   // Not thread-safe.
   void SetRecoverableStatePreReleaseCallback(PreReleaseCallback* callback);
 
+  // Not thread-safe. Called once when a WritePrepared or WriteUnprepared
+  // TransactionDB opens. A file ingestion calls the callback for each new
+  // sequence number that it may give to its files, before the sequence number
+  // is published, so that the TransactionDB can treat it as committed. Before
+  // that, it calls `can_mark` with the first of these sequence numbers and
+  // their count, with both write queues held. If `can_mark` returns false, the
+  // ingestion does not call the callback, so it behaves as without a
+  // callback.
+  void SetIngestionPreReleaseCallback(
+      PreReleaseCallback* callback,
+      std::function<bool(SequenceNumber first, size_t count)> can_mark);
+
   InstrumentedMutex* mutex() const { return &mutex_; }
   const std::atomic<uint64_t>* GetMutexHoldLogThreshold() const {
     return &mutex_hold_log_threshold_us_;
@@ -4517,6 +4529,9 @@ class DBImpl : public DB
   // Callback for when the cached_recoverable_state_ is written to memtable
   // Only to be set during initialization
   std::unique_ptr<PreReleaseCallback> recoverable_state_pre_release_callback_;
+  // See SetIngestionPreReleaseCallback().
+  std::unique_ptr<PreReleaseCallback> ingestion_pre_release_callback_;
+  std::function<bool(SequenceNumber first, size_t count)> ingestion_can_mark_;
 
   // Scheduler to run DumpStats(), PersistStats(), and FlushInfoLog().
   // Currently, internally it has a global timer instance for running the tasks.

@@ -8922,6 +8922,9 @@ Status DBImpl::CommitFileIngestionHandles(
   // mutex so the lock-acquisition order is ingest_sst_lock -> DB mutex
   // throughout. Use readlock so we still allow concurrent ingestions.
   std::vector<std::unique_ptr<ReadLock>> ingest_read_locks;
+  // The last sequence number that the ingestion marked as committed, or 0.
+  // See the marking below.
+  SequenceNumber last_marked_seqno = 0;
   ingest_read_locks.reserve(num_jobs);
   for (auto* job : ingestion_jobs) {
     auto* cfd = job->GetColumnFamilyData();
@@ -9012,6 +9015,80 @@ Status DBImpl::CommitFileIngestionHandles(
         }
       }
     }
+    // Background: a WritePrepared or WriteUnprepared TransactionDB checks
+    // each sequence number that a read finds against its commit cache. While
+    // an older transaction is prepared, a sequence number above the prepare
+    // sequence number counts as committed only if the commit cache lists it.
+    // Without this block, the data of an ingested file would stay hidden
+    // until that transaction ends or the DB reopens.
+    //
+    // So mark each new sequence number that Run() may give to a file as
+    // committed before Run() publishes it:
+    // 1. Run() gives new sequence numbers from LastSequence() + 1 up. The sync
+    //    above raised LastSequence() to the last allocated sequence number.
+    //    Both write queues are held, so no write can take these numbers.
+    // 2. The marking runs after the flush above. The flush can write the
+    //    cached recoverable state of WritePrepared transactions, which takes
+    //    the next sequence number.
+    // 3. The callback can take mutex_, so it runs without mutex_. Run() and
+    //    everything after it run under mutex_ after the marking. A column
+    //    family dropped while mutex_ is released is caught by the check
+    //    below.
+    // 4. Before the write queues are released, the three sequence counters
+    //    move past every marked sequence number, also when the ingestion fails
+    //    or gives fewer new sequence numbers. A later prepared transaction
+    //    must never get a sequence number that the commit cache lists as
+    //    committed. The MANIFEST records the marked sequence numbers too, so
+    //    that a reopen never starts below them: the ingestion's own edits, or
+    //    an edit of their own when the ingestion fails (see the failure path
+    //    before the write queues are released).
+    // 5. The marking can evict commit cache entries. An eviction that moves
+    //    the max evicted sequence number up collects the live snapshots, but
+    //    leaves the exact oldest-snapshot scan to this ingestion, which runs
+    //    it after the per-column-family ingestion locks are released (see
+    //    the end of this function). That scan locks every snapshot shard, and
+    //    together with one lock per column family, it could hold more locks
+    //    than sanitizers can track.
+    // The jobs of a multi-column-family ingestion each start at
+    // LastSequence() + 1, so the largest count of one job covers them all.
+    // Files with allow_db_generated_files = true keep their own sequence
+    // numbers, which are not marked (see MaxNewSequenceNumbers()).
+    //
+    // The ingestion does not mark when ingestion_can_mark_ returns false, so it
+    // then behaves exactly as without this block. The TransactionDB returns
+    // false when a mark would move the max evicted sequence number to or past
+    // the last published one, for example when it would evict the entry of the
+    // last commit, or when the marks would evict each other. Snapshots created
+    // then would not be protected from the eviction.
+    size_t num_new = 0;
+    if (status.ok() && ingestion_pre_release_callback_) {
+      for (auto* job : ingestion_jobs) {
+        num_new = std::max(num_new, job->MaxNewSequenceNumbers());
+      }
+    }
+    const SequenceNumber base = versions_->LastSequence();
+    const bool mark = num_new > 0 && ingestion_can_mark_(base + 1, num_new);
+    if (num_new > 0 && !mark) {
+      TEST_SYNC_POINT("DBImpl::IngestExternalFile:SkipMarking");
+    }
+    if (mark) {
+      last_marked_seqno = base + num_new;
+      mutex_.Unlock();
+      for (size_t i = 0; i < num_new && status.ok(); ++i) {
+        status = ingestion_pre_release_callback_->Callback(
+            base + 1 + i, /*is_mem_disabled=*/false, /*log_number=*/0, i,
+            num_new);
+      }
+      TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterMarkNewSeqnos");
+      mutex_.Lock();
+      for (size_t i = 0; status.ok() && i != num_jobs; ++i) {
+        if (ingestion_jobs[i]->GetColumnFamilyData()->IsDropped()) {
+          status = Status::InvalidArgument(
+              "cannot ingest an external file into a dropped CF");
+        }
+      }
+    }
+
     // Run() may decide how to assign sequence numbers based on whether any
     // snapshot exists, and the last sequence number is published before the
     // new SuperVersion is installed. Snapshot creation does not normally take
@@ -9067,6 +9144,14 @@ Status DBImpl::CommitFileIngestionHandles(
         autovector<VersionEdit*> edit_list;
         auto* edit = job->edit();
         edit->MarkForegroundOperation();
+        // Record the marked sequence numbers in the MANIFEST, also those that
+        // no file got, so that a reopen never starts below them (see step 4
+        // of the comment before the marking).
+        if (last_marked_seqno > 0 &&
+            (!edit->HasLastSequence() ||
+             edit->GetLastSequence() < last_marked_seqno)) {
+          edit->SetLastSequence(last_marked_seqno);
+        }
         edit_list.push_back(edit);
         edit_lists.push_back(edit_list);
         ++num_entries;
@@ -9206,6 +9291,56 @@ Status DBImpl::CommitFileIngestionHandles(
       MaybeScheduleFlushOrCompaction();
     }
 
+    if (!status.ok() && last_marked_seqno != 0) {
+      // The ingestion failed after it marked sequence numbers. Record them
+      // with an edit of their own, as DBImpl::ResumeImpl() records the
+      // sequence numbers of a failed WAL write, so that a reopen never starts
+      // below them. The edit records LastSequence() if that is larger: when
+      // the commit fails, the code above still publishes the largest sequence
+      // number of the ingested files, and a DB-generated file keeps its own
+      // sequence numbers, which can be above the marked ones.
+      //
+      // This happens on every failure after the marking: before the commit,
+      // when the commit failed before any MANIFEST I/O, and when the MANIFEST
+      // write of the commit failed. In the last case the edit starts a new
+      // MANIFEST from the in-memory state, as error recovery does, and
+      // replaces CURRENT. The new MANIFEST holds only installed state, so it
+      // drops the failed commit and any other edit that was not installed. A
+      // background error that the commit set above (for an IOError) stays. If
+      // the new MANIFEST cannot be written, a reopen can still use the old
+      // one.
+      //
+      // The edit commits alone (MarkNoGroupCommit()) and changes no Version
+      // (MarkSequenceOnly()), so its status is only the status of its own
+      // MANIFEST write. If it fails, that status is set as the background
+      // error; ErrorHandler never replaces an error with a less severe one, so
+      // no error is masked. The ingestion still returns its own error.
+      VersionEdit seqno_edit;
+      seqno_edit.SetLastSequence(
+          std::max(last_marked_seqno, versions_->LastSequence()));
+      seqno_edit.MarkSequenceOnly();
+      seqno_edit.MarkNoGroupCommit();
+      const Status seqno_status = versions_->LogAndApplyToDefaultColumnFamily(
+          ReadOptions(), write_options, &seqno_edit, &mutex_,
+          directories_.GetDbDir());
+      // Report its own status, not versions_->io_status(), which can hold an
+      // older, unrelated error.
+      if (!seqno_status.ok()) {
+        error_handler_.SetBGError(seqno_status,
+                                  BackgroundErrorReason::kManifestWrite);
+      }
+    }
+    if (last_marked_seqno > versions_->LastSequence()) {
+      // Use up the marked sequence numbers that Run() did not give out (see
+      // step 4 above). Both write queues are still held, so no write is in
+      // flight and all three counters can move to the last marked one.
+      versions_->SetLastAllocatedSequence(
+          std::max(versions_->LastAllocatedSequence(), last_marked_seqno));
+      versions_->SetLastPublishedSequence(
+          std::max(versions_->LastPublishedSequence(), last_marked_seqno));
+      versions_->SetLastSequence(last_marked_seqno);
+    }
+
     // Resume writes to the DB
     if (two_write_queues_) {
       nonmem_write_thread_.ExitUnbatched(&nonmem_w);
@@ -9234,7 +9369,9 @@ Status DBImpl::CommitFileIngestionHandles(
   // arbitrary-size set of per-CF ingestion locks first so sanitizer lock
   // tracking and production lock hold times remain bounded.
   ingest_read_locks.clear();
-  if (status.ok()) {
+  // A failed ingestion also runs the scan when it marked sequence numbers,
+  // because an eviction of the marking may have left the scan to it.
+  if (status.ok() || last_marked_seqno != 0) {
     InstrumentedMutexLock l(&mutex_);
     uint64_t snapshot_release_count = 0;
     const SequenceNumber oldest_snapshot =

@@ -353,6 +353,29 @@ class ExternalSstFileIngestionJob {
     return files_to_ingest_;
   }
 
+  // Return the largest number of new sequence numbers that Run() can assign:
+  // one for each file to ingest, plus one for the range-deletion file of an
+  // atomic replace. Run() may assign fewer, for example 0 for a file that
+  // needs no global sequence number. The result is 0 when Run() cannot assign
+  // a new sequence number:
+  // - allow_db_generated_files = true: the files keep their own sequence
+  //   numbers.
+  // - ingest_behind = true: the files get sequence number 0.
+  // - allow_global_seqno = false: a file that needs a new sequence number
+  //   fails the ingestion.
+  // DBImpl::CommitFileIngestionHandles() uses this to mark the new sequence
+  // numbers as committed in a WritePrepared or WriteUnprepared TransactionDB
+  // before Run().
+  size_t MaxNewSequenceNumbers() const {
+    if (ingestion_options_.allow_db_generated_files ||
+        ingestion_options_.ingest_behind ||
+        !ingestion_options_.allow_global_seqno) {
+      return 0;
+    }
+    return files_to_ingest_.size() +
+           (atomic_replace_range_tombstone_.has_value() ? 1 : 0);
+  }
+
   // Return the maximum assigned sequence number for all files in this job.
   // When allow_db_generated_files = false, we may assign global sequence
   // numbers to ingested files. The global sequence numbers are sequence numbers

@@ -92,6 +92,7 @@ Status WritePreparedTxnDB::Initialize(
   };
   db_impl_->SetRecoverableStatePreReleaseCallback(
       new CommitSubBatchPreReleaseCallback(this));
+  SetUpIngestionPreReleaseCallback();
 
   auto s = PessimisticTransactionDB::Initialize(compaction_enabled_cf_indices,
                                                 handles);
@@ -600,8 +601,67 @@ void WritePreparedTxnDB::AddPrepared(uint64_t seq, bool locked) {
   TEST_SYNC_POINT("AddPrepared::end");
 }
 
+void WritePreparedTxnDB::SetUpIngestionPreReleaseCallback() {
+  // A file ingestion calls this for each new sequence number that it may give
+  // to its files, before the sequence number is published.
+  class IngestionPreReleaseCallback : public PreReleaseCallback {
+   public:
+    explicit IngestionPreReleaseCallback(WritePreparedTxnDB* db) : db_(db) {}
+    Status Callback(SequenceNumber seq,
+                    bool is_mem_disabled __attribute__((__unused__)), uint64_t,
+                    size_t /*index*/, size_t /*total*/) override {
+      assert(!is_mem_disabled);
+      db_->AddCommittedForIngestion(seq);
+      return Status::OK();
+    }
+
+   private:
+    WritePreparedTxnDB* db_;
+  };
+  db_impl_->SetIngestionPreReleaseCallback(
+      new IngestionPreReleaseCallback(this),
+      [this](SequenceNumber first, size_t count) {
+        return CanMarkForIngestion(first, count);
+      });
+}
+
+bool WritePreparedTxnDB::CanMarkForIngestion(SequenceNumber first,
+                                             size_t count) {
+  // With count at least the cache size, the marks would evict each other
+  // before they are published.
+  if (count >= COMMIT_CACHE_SIZE) {
+    return false;
+  }
+  // An eviction moves the max evicted sequence number to the evicted commit
+  // sequence number when that is not below the last published one (see
+  // AddCommittedImpl()). The caller holds both write queues, so no commit can
+  // change a slot until it has made its marks.
+  const SequenceNumber last_published = db_impl_->GetLastPublishedSequence();
+  for (size_t i = 0; i < count; ++i) {
+    CommitEntry64b entry_64b;
+    CommitEntry entry;
+    if (GetCommitEntry((first + i) % COMMIT_CACHE_SIZE, &entry_64b, &entry) &&
+        entry.commit_seq >= last_published) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void WritePreparedTxnDB::AddCommitted(uint64_t prepare_seq, uint64_t commit_seq,
                                       uint8_t loop_cnt) {
+  AddCommittedImpl(prepare_seq, commit_seq, loop_cnt,
+                   /*defer_snapshot_maintenance=*/false);
+}
+
+void WritePreparedTxnDB::AddCommittedForIngestion(uint64_t seq) {
+  AddCommittedImpl(seq, seq, /*loop_cnt=*/0,
+                   /*defer_snapshot_maintenance=*/true);
+}
+
+void WritePreparedTxnDB::AddCommittedImpl(uint64_t prepare_seq,
+                                          uint64_t commit_seq, uint8_t loop_cnt,
+                                          bool defer_snapshot_maintenance) {
   ROCKS_LOG_DETAILS(info_log_, "Txn %" PRIu64 " Committing with %" PRIu64,
                     prepare_seq, commit_seq);
   TEST_SYNC_POINT("WritePreparedTxnDB::AddCommitted:start");
@@ -639,7 +699,8 @@ void WritePreparedTxnDB::AddCommitted(uint64_t prepare_seq, uint64_t commit_seq,
                         " => %lu",
                         prepare_seq, evicted.prep_seq, evicted.commit_seq,
                         prev_max, max_evicted_seq);
-      AdvanceMaxEvictedSeq(prev_max, max_evicted_seq);
+      AdvanceMaxEvictedSeqImpl(prev_max, max_evicted_seq,
+                               defer_snapshot_maintenance);
     }
     if (UNLIKELY(!delayed_prepared_empty_.load(std::memory_order_acquire))) {
       WriteLock wl(&prepared_mutex_);
@@ -670,7 +731,8 @@ void WritePreparedTxnDB::AddCommitted(uint64_t prepare_seq, uint64_t commit_seq,
     if (loop_cnt > 100) {
       throw std::runtime_error("Infinite loop in AddCommitted!");
     }
-    AddCommitted(prepare_seq, commit_seq, ++loop_cnt);
+    AddCommittedImpl(prepare_seq, commit_seq, ++loop_cnt,
+                     defer_snapshot_maintenance);
     return;
   }
   TEST_SYNC_POINT("WritePreparedTxnDB::AddCommitted:end");
@@ -740,6 +802,13 @@ bool WritePreparedTxnDB::ExchangeCommitEntry(const uint64_t indexed_seq,
 
 void WritePreparedTxnDB::AdvanceMaxEvictedSeq(const SequenceNumber& prev_max,
                                               const SequenceNumber& new_max) {
+  AdvanceMaxEvictedSeqImpl(prev_max, new_max,
+                           /*defer_snapshot_maintenance=*/false);
+}
+
+void WritePreparedTxnDB::AdvanceMaxEvictedSeqImpl(
+    const SequenceNumber& prev_max, const SequenceNumber& new_max,
+    bool defer_snapshot_maintenance) {
   ROCKS_LOG_DETAILS(info_log_,
                     "AdvanceMaxEvictedSeq overhead %" PRIu64 " => %" PRIu64,
                     prev_max, new_max);
@@ -768,7 +837,9 @@ void WritePreparedTxnDB::AdvanceMaxEvictedSeq(const SequenceNumber& prev_max,
     // with a more recent version by a concurrent thread
     update_snapshots = true;
     // We only care about snapshots lower then max
-    snapshots = GetSnapshotListFromDB(new_max);
+    snapshots = defer_snapshot_maintenance
+                    ? GetSnapshotListFromDBForIngestion(new_max)
+                    : GetSnapshotListFromDB(new_max);
   }
   if (update_snapshots) {
     UpdateSnapshots(snapshots, new_snapshots_version);
@@ -897,6 +968,16 @@ const std::vector<SequenceNumber> WritePreparedTxnDB::GetSnapshotListFromDB(
   db_impl_->UpdateOldestSnapshotAndScheduleWork(oldest_snapshot,
                                                 snapshot_release_count,
                                                 /*installed_cfd=*/nullptr);
+  return snapshots;
+}
+
+std::vector<SequenceNumber>
+WritePreparedTxnDB::GetSnapshotListFromDBForIngestion(SequenceNumber max) {
+  // See GetSnapshotListFromDB() for why the DB mutex is held. GetAll() locks
+  // one snapshot shard at a time.
+  InstrumentedMutexLock dblock(db_impl_->mutex());
+  std::vector<SequenceNumber> snapshots;
+  db_impl_->snapshots().GetAll(&snapshots, nullptr, max);
   return snapshots;
 }
 

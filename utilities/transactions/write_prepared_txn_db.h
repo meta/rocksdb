@@ -413,6 +413,11 @@ class WritePreparedTxnDB : public WritePreparedTxnDBBase {
   // Note: must be called serially.
   void AddCommitted(uint64_t prepare_seq, uint64_t commit_seq,
                     uint8_t loop_cnt = 0);
+  // Same as AddCommitted(seq, seq), for a sequence number that a file
+  // ingestion marks as committed (see SetUpIngestionPreReleaseCallback()). An
+  // eviction skips the exact oldest-snapshot scan; see
+  // AdvanceMaxEvictedSeqImpl().
+  void AddCommittedForIngestion(uint64_t seq);
 
   struct CommitEntry {
     uint64_t prep_seq;
@@ -585,6 +590,7 @@ class WritePreparedTxnDB : public WritePreparedTxnDBBase {
   friend class WritePreparedTransactionTest_OldCommitMapGC_Test;
   friend class WritePreparedTransactionTest_Rollback_Test;
   friend class WritePreparedTransactionTest_SmallestUnCommittedSeq_Test;
+  friend class WritePreparedIngestionTest_IngestWhilePreparedThenReopen_Test;
   friend class WriteUnpreparedTxn;
   friend class WriteUnpreparedTxnDB;
   friend class WriteUnpreparedTransactionTest;
@@ -783,6 +789,39 @@ class WritePreparedTxnDB : public WritePreparedTxnDBBase {
 
   virtual const std::vector<SequenceNumber> GetSnapshotListFromDB(
       SequenceNumber max);
+
+  // AddCommitted() and AdvanceMaxEvictedSeq() with
+  // defer_snapshot_maintenance. With defer_snapshot_maintenance, the snapshot
+  // collection skips the exact oldest-snapshot scan and the compaction
+  // maintenance after it. Only AddCommittedForIngestion() sets it: a file
+  // ingestion holds one lock per column family while it marks its sequence
+  // numbers, and it runs that scan itself after it releases them (see
+  // DBImpl::CommitFileIngestionHandles()).
+  void AddCommittedImpl(uint64_t prepare_seq, uint64_t commit_seq,
+                        uint8_t loop_cnt, bool defer_snapshot_maintenance);
+  void AdvanceMaxEvictedSeqImpl(const SequenceNumber& prev_max,
+                                const SequenceNumber& new_max,
+                                bool defer_snapshot_maintenance);
+
+  // Same as GetSnapshotListFromDB(), without the exact oldest-snapshot scan
+  // and the compaction maintenance. See AdvanceMaxEvictedSeqImpl().
+  std::vector<SequenceNumber> GetSnapshotListFromDBForIngestion(
+      SequenceNumber max);
+
+  // Sets the DBImpl callback that a file ingestion calls to mark its new
+  // sequence numbers as committed (see
+  // DBImpl::SetIngestionPreReleaseCallback()).
+  void SetUpIngestionPreReleaseCallback();
+
+  // Returns whether a file ingestion can mark the `count` sequence numbers
+  // from `first` as committed without moving the max evicted sequence number
+  // to or past the last published one. It returns false when `count` is at
+  // least COMMIT_CACHE_SIZE, or when a mark would evict an entry whose commit
+  // sequence number is not below the last published one, for example the
+  // entry of the last commit. REQUIRES: the caller holds the DB mutex and
+  // both write queues, so no commit changes the commit cache. It takes no
+  // lock.
+  bool CanMarkForIngestion(SequenceNumber first, size_t count);
 
   // Will be called by the public ReleaseSnapshot method. Does the maintenance
   // internal to WritePreparedTxnDB

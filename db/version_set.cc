@@ -5773,7 +5773,8 @@ struct VersionSet::ManifestWriter {
 
   bool IsAllVersionIndependentEdits() const {
     for (const auto& e : edit_list) {
-      if (!e->IsWalManipulation() && !e->IsOptionsFileManipulation()) {
+      if (!e->IsWalManipulation() && !e->IsOptionsFileManipulation() &&
+          !e->IsSequenceOnly()) {
         return false;
       }
     }
@@ -6365,7 +6366,7 @@ Status VersionSet::ProcessManifestWrites(
           }
         }
         if (version == nullptr) {
-          // WAL and OPTIONS protocol manipulations do not change LSM Versions.
+          // WAL, OPTIONS and sequence-only edits do not change LSM Versions.
           if (!last_writer->IsAllVersionIndependentEdits()) {
             version = new Version(
                 last_writer->cfd, this, file_options_,
@@ -7112,10 +7113,10 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
     edit->SetLastSequence(*max_last_sequence);
   }
 
-  // WAL and OPTIONS protocol edits update DB-wide metadata without changing an
-  // LSM Version, so they do not need a VersionBuilder.
+  // WAL, OPTIONS and sequence-only edits update DB-wide metadata without
+  // changing an LSM Version, so they do not need a VersionBuilder.
   assert(builder || edit->IsWalManipulation() ||
-         edit->IsOptionsFileManipulation());
+         edit->IsOptionsFileManipulation() || edit->IsSequenceOnly());
   return builder ? builder->Apply(edit) : Status::OK();
 }
 

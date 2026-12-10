@@ -4779,7 +4779,9 @@ class WritePreparedIngestionTest : public WritePreparedTransactionTest {
     EXPECT_OK(DestroyDB(src_name_, src_options));
     Status s = DestroyDir(options.env, export_dir_);
     EXPECT_TRUE(s.ok() || s.IsNotFound()) << s.ToString();
-    for (const std::string& file : {ingest_file_, db_generated_file_}) {
+    for (const std::string& file :
+         {ingest_file_, db_generated_file_, ingest_file2_, ingest_file3_,
+          ingest_file4_}) {
       if (options.env->FileExists(file).ok()) {
         EXPECT_OK(options.env->DeleteFile(file));
       }
@@ -4933,6 +4935,9 @@ class WritePreparedIngestionTest : public WritePreparedTransactionTest {
   const std::string export_dir_ = dbname + "_export";
   const std::string ingest_file_ = dbname + "_ingest.sst";
   const std::string db_generated_file_ = dbname + "_db_generated.sst";
+  const std::string ingest_file2_ = dbname + "_ingest2.sst";
+  const std::string ingest_file3_ = dbname + "_ingest3.sst";
+  const std::string ingest_file4_ = dbname + "_ingest4.sst";
 };
 
 // Two commits leave the last allocated sequence 2 above LastSequence(). A file
@@ -5036,6 +5041,803 @@ TEST_P(WritePreparedIngestionTest, ImportBelowAllocatedSequence) {
   ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
   EXPECT_GT(NewestSequenceOf("z"), in_use_after);
   ASSERT_OK(db->DropColumnFamily(imported));
+}
+
+// A prepared transaction keeps the smallest uncommitted sequence number at
+// its prepare sequence number. Reads then look up every newer sequence number
+// in the commit cache. The ingestion marks its new sequence numbers as
+// committed, so the ingested data is visible at once.
+TEST_P(WritePreparedIngestionTest, IngestWhileOlderTransactionPrepared) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+  ManagedSnapshot before(db);
+
+  const std::string& file = ingest_file_;
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db->IngestExternalFile({file}, IngestExternalFileOptions()));
+
+  ManagedSnapshot after(db);
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+  EXPECT_EQ("new", GetAt(after.snapshot(), "m"));
+  EXPECT_EQ("old", GetAt(before.snapshot(), "m"));
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
+    it->Seek("m");
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ("m", it->key());
+    EXPECT_EQ("new", it->value());
+  }
+  // The prepared data stays invisible.
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "p"));
+
+  ASSERT_OK(txn->Commit());
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+  EXPECT_EQ("old", GetAt(before.snapshot(), "m"));
+  EXPECT_EQ("vp", GetAt(nullptr, "p"));
+}
+
+// The ingestion marks sequence numbers before Run() assigns them. When the
+// ingestion fails after that, the counters must still move past the marked
+// sequence numbers, so that a later prepared transaction does not reuse one
+// and look committed.
+TEST_P(WritePreparedIngestionTest, FailedIngestionBurnsMarkedSeqnos) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const SequenceNumber base =
+      std::max(GetVersionSet()->LastSequence(),
+               GetVersionSet()->LastAllocatedSequence());
+  const std::string& file = ingest_file_;
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  // The file overlaps the flushed file, so Run() cannot place it in the
+  // bottommost level and fails after the ingestion marked its sequence number.
+  IngestExternalFileOptions ingest_options;
+  ingest_options.fail_if_not_bottommost_level = true;
+  ASSERT_TRUE(db->IngestExternalFile({file}, ingest_options).IsTryAgain());
+  EXPECT_GE(GetVersionSet()->LastSequence(), base + 1);
+  EXPECT_GE(LastPublished(), base + 1);
+
+  // The prepare gets a sequence number above the marked one, and its data
+  // stays invisible until the commit.
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("m", "uncommitted"));
+  ASSERT_OK(txn->Prepare());
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+  ASSERT_OK(txn->Rollback());
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+}
+
+// An ingestion whose file gets sequence number 0 is visible as before. The
+// sequence number that it marked is still used up.
+TEST_P(WritePreparedIngestionTest, SeqnoZeroIngestionWhilePrepared) {
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+  const SequenceNumber base =
+      std::max(GetVersionSet()->LastSequence(),
+               GetVersionSet()->LastAllocatedSequence());
+  const std::string& file = ingest_file_;
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("z", "vz"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db->IngestExternalFile({file}, IngestExternalFileOptions()));
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(1, files.size());
+  EXPECT_EQ(0, files[0].largest_seqno);
+  EXPECT_EQ("vz", GetAt(nullptr, "z"));
+  EXPECT_EQ(base + 1, GetVersionSet()->LastSequence());
+  ASSERT_OK(txn->Rollback());
+}
+
+// The ingested data stays visible after a reopen that recovers a prepared
+// transaction, and that transaction's data becomes visible only when it
+// commits.
+TEST_P(WritePreparedIngestionTest, IngestWhilePreparedThenReopen) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+  const std::string& file = ingest_file_;
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db->IngestExternalFile({file}, IngestExternalFileOptions()));
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+  // Close the DB with the transaction still prepared, as a crash would.
+  WritePreparedTxnDB* wp_db = dynamic_cast<WritePreparedTxnDB*>(db);
+  ASSERT_NE(nullptr, wp_db);
+  ASSERT_OK(db->FlushWAL(true));
+  wp_db->TEST_Crash();
+  txn.reset();
+  ASSERT_OK(ReOpenNoDelete());
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+  Transaction* recovered = db->GetTransactionByName("prepared");
+  ASSERT_NE(nullptr, recovered);
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "p"));
+  ASSERT_OK(recovered->Commit());
+  delete recovered;
+  EXPECT_EQ("vp", GetAt(nullptr, "p"));
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+}
+
+// A snapshot and a read in the window after the marking and before the
+// publish see the old value, and the snapshot keeps seeing it.
+TEST_P(WritePreparedIngestionTest, ReadsWhileIngestionMarksSeqnos) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+  const Snapshot* window_snapshot = nullptr;
+  std::string window_read;
+  // Removes the callback, which points to locals, and releases the snapshot
+  // also when the test stops early.
+  Defer cleanup([&]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    if (window_snapshot != nullptr) {
+      db->ReleaseSnapshot(window_snapshot);
+    }
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFile:AfterMarkNewSeqnos", [&](void*) {
+        window_snapshot = db->GetSnapshot();
+        window_read = GetAt(nullptr, "m");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const std::string& file = ingest_file_;
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db->IngestExternalFile({file}, IngestExternalFileOptions()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_NE(nullptr, window_snapshot);
+  EXPECT_EQ("old", window_read);
+  if (window_snapshot != nullptr) {
+    EXPECT_EQ("old", GetAt(window_snapshot, "m"));
+  }
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+  ASSERT_OK(txn->Rollback());
+}
+
+// A commit with use_only_the_last_commit_time_batch_for_recovery = true caches
+// its commit-time batch as the recoverable state. The flush of the ingestion
+// writes that state and takes the next sequence number. The ingestion marks
+// its sequence numbers after the flush, so its data is still visible.
+TEST_P(WritePreparedIngestionTest, IngestFlushWritesRecoverableState) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  {
+    TransactionOptions txn_options;
+    txn_options.use_only_the_last_commit_time_batch_for_recovery = true;
+    std::unique_ptr<Transaction> committed(
+        db->BeginTransaction(WriteOptions(), txn_options));
+    ASSERT_OK(committed->SetName("committed"));
+    ASSERT_OK(committed->Put("x", "vx"));
+    ASSERT_OK(committed->GetCommitTimeWriteBatch()->Put("r", "vr"));
+    ASSERT_OK(committed->Prepare());
+    ASSERT_OK(committed->Commit());
+  }
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+
+  // The file overlaps "m" in the memtable, so the ingestion flushes first.
+  const std::string& file = ingest_file_;
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db->IngestExternalFile({file}, IngestExternalFileOptions()));
+  EXPECT_EQ("new", GetAt(nullptr, "m"));
+  EXPECT_EQ("vr", GetAt(nullptr, "r"));
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "p"));
+  ASSERT_OK(txn->Rollback());
+}
+
+// One IngestExternalFiles() call with two overlapping files for the default
+// column family, which get two new sequence numbers, and one file for a second
+// column family. All ingested data is visible while a transaction is prepared.
+TEST_P(WritePreparedIngestionTest, IngestSeveralFilesWhilePrepared) {
+  ColumnFamilyHandle* second = nullptr;
+  // Destroys the handle also when the test stops early, before the DB closes.
+  Defer destroy_second([&]() {
+    if (second != nullptr) {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(second));
+    }
+  });
+  ASSERT_OK(
+      db->CreateColumnFamily(ColumnFamilyOptions(options), "second", &second));
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  ASSERT_OK(db->Put(WriteOptions(), second, "s", "old"));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+
+  // The second file overlaps the first one, so it gets its own sequence
+  // number, and its value of "m" wins.
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("a", "va"));
+  ASSERT_OK(writer.Put("m", "new1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("m", "new2"));
+  ASSERT_OK(writer.Put("z", "vz"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file3_));
+  ASSERT_OK(writer.Put("s", "new"));
+  ASSERT_OK(writer.Finish());
+  IngestExternalFileArg first_arg;
+  first_arg.column_family = db->DefaultColumnFamily();
+  first_arg.external_files = {ingest_file_, ingest_file2_};
+  IngestExternalFileArg second_arg;
+  second_arg.column_family = second;
+  second_arg.external_files = {ingest_file3_};
+  EXPECT_OK(db->IngestExternalFiles({first_arg, second_arg}));
+
+  EXPECT_EQ("va", GetAt(nullptr, "a"));
+  EXPECT_EQ("new2", GetAt(nullptr, "m"));
+  EXPECT_EQ("vz", GetAt(nullptr, "z"));
+  std::string value;
+  EXPECT_OK(db->Get(ReadOptions(), second, "s", &value));
+  EXPECT_EQ("new", value);
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "p"));
+  EXPECT_OK(txn->Rollback());
+}
+
+// An atomic replace whose range partly overlaps an existing file adds a
+// range-deletion file below the new file, and both get new sequence numbers.
+// The range deletion and the new data are visible while a transaction is
+// prepared.
+TEST_P(WritePreparedIngestionTest, AtomicReplaceWhilePrepared) {
+  // An atomic replace with a range-deletion file needs universal compaction.
+  options.compaction_style = kCompactionStyleUniversal;
+  ASSERT_OK(ReOpen());
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("a", "old-a"));
+  ASSERT_OK(writer.Put("c", "old-c"));
+  ASSERT_OK(writer.Put("h", "old-h"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(
+      db->IngestExternalFile({ingest_file_}, IngestExternalFileOptions()));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("b", "new-b"));
+  ASSERT_OK(writer.Put("e", "new-e"));
+  ASSERT_OK(writer.Finish());
+  IngestExternalFileArg arg;
+  arg.column_family = db->DefaultColumnFamily();
+  arg.external_files = {ingest_file2_};
+  arg.options.snapshot_consistency = false;
+  arg.atomic_replace_range = {{"b", "f"}};
+  const SequenceNumber before = db->GetLatestSequenceNumber();
+  ASSERT_OK(db->IngestExternalFiles({arg}));
+  // One new sequence number for the file and one for the range deletion.
+  EXPECT_EQ(before + 2, db->GetLatestSequenceNumber());
+
+  EXPECT_EQ("old-a", GetAt(nullptr, "a"));
+  EXPECT_EQ("new-b", GetAt(nullptr, "b"));
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "c"));
+  EXPECT_EQ("new-e", GetAt(nullptr, "e"));
+  EXPECT_EQ("old-h", GetAt(nullptr, "h"));
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "p"));
+  ASSERT_OK(txn->Rollback());
+}
+
+// With a commit cache of 16 entries, the marking of an ingestion into many
+// column families evicts an entry and moves the max evicted sequence number.
+// The eviction must not run the exact oldest-snapshot scan, which locks all
+// snapshot shards, while the ingestion holds one lock per column family:
+// 60 column family locks, the 16 shard locks and the DB mutex are more locks
+// than ThreadSanitizer can track (64). Each column family gets two
+// overlapping files, so the ingestion marks two sequence numbers. With two
+// write queues, a write uses two sequence numbers, and one of the two marks
+// lands in a slot that a write used.
+TEST_P(WritePreparedIngestionTest, WideIngestionEvictsCommitCache) {
+  UpdateTransactionDBOptions(/*snapshot_cache_bits=*/7,
+                             /*commit_cache_bits=*/4);
+  ASSERT_OK(ReOpen());
+  constexpr int kNumColumnFamilies = 60;
+  std::vector<ColumnFamilyHandle*> handles;
+  // Destroys the handles also when the test stops early, before the DB closes.
+  Defer destroy_handles([&]() {
+    for (auto* handle : handles) {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(handle));
+    }
+  });
+  for (int i = 0; i < kNumColumnFamilies; ++i) {
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options),
+                                     "cf" + std::to_string(i), &handle));
+    handles.push_back(handle);
+  }
+  // More commits than the commit cache has entries, so the marking evicts an
+  // entry newer than the max evicted sequence number.
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "k" + std::to_string(i), "v"));
+  }
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("m", "new1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("m", "new2"));
+  ASSERT_OK(writer.Finish());
+  std::vector<IngestExternalFileArg> args(kNumColumnFamilies);
+  for (int i = 0; i < kNumColumnFamilies; ++i) {
+    args[i].column_family = handles[i];
+    args[i].external_files = {ingest_file_, ingest_file2_};
+  }
+  // Counts the moves of the max evicted sequence number.
+  std::atomic<int> max_evicted_moves{0};
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "AdvanceMaxEvictedSeq::update_max:pause",
+      [&](void*) { max_evicted_moves.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  EXPECT_OK(db->IngestExternalFiles(args));
+  SyncPoint::GetInstance()->DisableProcessing();
+  EXPECT_GE(max_evicted_moves.load(), 1);
+  for (auto* handle : handles) {
+    std::string value;
+    EXPECT_OK(db->Get(ReadOptions(), handle, "m", &value));
+    EXPECT_EQ("new2", value);
+  }
+  ASSERT_OK(txn->Rollback());
+}
+
+// An ingestion that may give as many new sequence numbers as the commit cache
+// has entries, or more, does not mark them, so it behaves as without the
+// marking: its files with sequence number 0 use up no sequence number.
+TEST_P(WritePreparedIngestionTest, IngestionAtCommitCacheSizeIsNotMarked) {
+  // A commit cache of 4 entries.
+  UpdateTransactionDBOptions(/*snapshot_cache_bits=*/7,
+                             /*commit_cache_bits=*/2);
+  ASSERT_OK(ReOpen());
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+  const std::vector<std::string> files = {ingest_file_, ingest_file2_,
+                                          ingest_file3_, ingest_file4_};
+  SstFileWriter writer(EnvOptions(), options);
+  for (size_t i = 0; i < files.size(); ++i) {
+    ASSERT_OK(writer.Open(files[i]));
+    ASSERT_OK(writer.Put("f" + std::to_string(i), "v"));
+    ASSERT_OK(writer.Finish());
+  }
+  const SequenceNumber last_sequence = GetVersionSet()->LastSequence();
+  ASSERT_OK(db->IngestExternalFile(files, IngestExternalFileOptions()));
+  EXPECT_EQ(last_sequence, GetVersionSet()->LastSequence());
+  EXPECT_EQ("v", GetAt(nullptr, "f3"));
+  ASSERT_OK(txn->Rollback());
+}
+
+// The latest sequence number never goes down across a clean close and reopen.
+// An ingestion of two files that get sequence number 0 uses up the two
+// sequence numbers that it marked, and its MANIFEST write records them.
+TEST_P(WritePreparedIngestionTest, SeqnoZeroIngestionKeepsSeqnoAfterReopen) {
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("x", "vx"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("y", "vy"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db->IngestExternalFile({ingest_file_, ingest_file2_},
+                                   IngestExternalFileOptions()));
+  const SequenceNumber before = db->GetLatestSequenceNumber();
+  ASSERT_OK(ReOpenNoDelete());
+  EXPECT_GE(db->GetLatestSequenceNumber(), before);
+  EXPECT_EQ("vx", GetAt(nullptr, "x"));
+  EXPECT_EQ("vy", GetAt(nullptr, "y"));
+}
+
+// The latest sequence number never goes down across a clean close and reopen,
+// also after an ingestion that failed after it marked its sequence numbers.
+TEST_P(WritePreparedIngestionTest, FailedIngestionKeepsSeqnoAfterReopen) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("m", "new1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("m", "new2"));
+  ASSERT_OK(writer.Finish());
+  // The files overlap the flushed file, so Run() cannot place them in the
+  // bottommost level and fails after the ingestion marked two sequence
+  // numbers.
+  IngestExternalFileOptions ingest_options;
+  ingest_options.fail_if_not_bottommost_level = true;
+  ASSERT_EQ(
+      Status::Code::kTryAgain,
+      db->IngestExternalFile({ingest_file_, ingest_file2_}, ingest_options)
+          .code());
+  const SequenceNumber marked = db->GetLatestSequenceNumber();
+  ASSERT_OK(ReOpenNoDelete());
+  EXPECT_GE(db->GetLatestSequenceNumber(), marked);
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("after_reopen"));
+  ASSERT_OK(txn->Put("p", "vp"));
+  ASSERT_OK(txn->Prepare());
+  // The prepare does not get one of the marked sequence numbers again.
+  EXPECT_GT(txn->GetId(), marked);
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "p"));
+  ASSERT_OK(txn->Commit());
+  EXPECT_EQ("vp", GetAt(nullptr, "p"));
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+}
+
+// A mark must not evict the commit cache entry of the last commit, whose
+// commit sequence number is the last published one: the max evicted sequence
+// number would reach it, and a timestamped snapshot created then would not be
+// protected. A transaction that prepared some writes before it committed
+// leaves such an entry in the slot of its prepare sequence number. With a
+// commit cache of 4 entries, the test tries different numbers of writes
+// between the prepare and the commit, so that for one of them the mark lands
+// in that slot. Then the ingestion does not mark: it returns OK, and its data
+// stays hidden while an older transaction is prepared, as without the
+// marking. Otherwise the data is visible, and a timestamped snapshot created
+// after the marking and before the publish reads the last commit's data.
+TEST_P(WritePreparedIngestionTest, IngestionSkipsMarkingOverLastCommit) {
+  UpdateTransactionDBOptions(/*snapshot_cache_bits=*/7,
+                             /*commit_cache_bits=*/2);
+  int skipped_total = 0;
+  for (int writes_between = 0; writes_between < 8; ++writes_between) {
+    SCOPED_TRACE("writes_between=" + std::to_string(writes_between));
+    ASSERT_OK(ReOpen());
+    ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+    std::unique_ptr<Transaction> older(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(older->SetName("older"));
+    ASSERT_OK(older->Put("p", "vp"));
+    ASSERT_OK(older->Prepare());
+    std::unique_ptr<Transaction> last(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(last->SetName("last"));
+    ASSERT_OK(last->Put("l", "vl"));
+    ASSERT_OK(last->Prepare());
+    for (int i = 0; i < writes_between; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), "w" + std::to_string(i), "v"));
+    }
+    ASSERT_OK(last->Commit());
+
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(ingest_file_));
+    ASSERT_OK(writer.Put("m", "new"));
+    ASSERT_OK(writer.Finish());
+    std::atomic<int> skipped{0};
+    std::shared_ptr<const Snapshot> window_snapshot;
+    Status window_status;
+    Defer release_snapshot([&]() {
+      window_snapshot.reset();
+      db->ReleaseTimestampedSnapshotsOlderThan(/*ts=*/2);
+    });
+    {
+      Defer cleanup([]() {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+      });
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::IngestExternalFile:SkipMarking",
+          [&](void*) { skipped.fetch_add(1); });
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::IngestExternalFile:AfterMarkNewSeqnos", [&](void*) {
+            std::tie(window_status, window_snapshot) =
+                db->CreateTimestampedSnapshot(/*ts=*/1);
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      EXPECT_OK(
+          db->IngestExternalFile({ingest_file_}, IngestExternalFileOptions()));
+    }
+    EXPECT_EQ(skipped.load() > 0 ? "old" : "new", GetAt(nullptr, "m"));
+    EXPECT_OK(window_status);
+    if (skipped.load() == 0) {
+      // The ingestion marked, so the callback created the snapshot. If the
+      // marking had moved the max evicted sequence number to the snapshot's
+      // sequence number, this read would fail its snapshot check.
+      EXPECT_NE(nullptr, window_snapshot);
+      if (window_snapshot != nullptr) {
+        EXPECT_EQ("vl", GetAt(window_snapshot.get(), "l"));
+      }
+    }
+    skipped_total += skipped.load();
+    ASSERT_OK(older->Rollback());
+    // The next round writes the input file again.
+    ASSERT_OK(options.env->DeleteFile(ingest_file_));
+  }
+  EXPECT_GT(skipped_total, 0);
+}
+
+// An ingestion that fails after it marked records the marked sequence numbers
+// also when the DB already has a background error, and keeps that error.
+TEST_P(WritePreparedIngestionTest, FailedIngestionKeepsBackgroundError) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("m", "new1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("m", "new2"));
+  ASSERT_OK(writer.Finish());
+  // A fatal background error appears while the ingestion marks.
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFile:AfterMarkNewSeqnos", [&](void*) {
+        GetDBImpl()->TEST_SetBGError(IOStatus::IOError("injected"),
+                                     BackgroundErrorReason::kFlush);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  IngestExternalFileOptions ingest_options;
+  ingest_options.fail_if_not_bottommost_level = true;
+  EXPECT_EQ(
+      Status::Code::kTryAgain,
+      db->IngestExternalFile({ingest_file_, ingest_file2_}, ingest_options)
+          .code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  const Status bg_error = GetDBImpl()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code());
+  EXPECT_EQ(Status::Severity::kFatalError, bg_error.severity());
+  const SequenceNumber before = db->GetLatestSequenceNumber();
+  ASSERT_OK(ReOpenNoDelete());
+  EXPECT_GE(db->GetLatestSequenceNumber(), before);
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+}
+
+// The ingestion's own commit can fail before any MANIFEST write, for example
+// on a consistency check of the new Version. The marked sequence numbers are
+// then recorded by an edit of their own, so a clean close and reopen does not
+// lower GetLatestSequenceNumber().
+TEST_P(WritePreparedIngestionTest, CommitFailureBeforeManifestKeepsSeqno) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("x", "vx"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("y", "vy"));
+  ASSERT_OK(writer.Finish());
+  // Fail the consistency check of the ingestion's commit once.
+  std::atomic<bool> armed{false};
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed.store(true); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn", [&](void* arg) {
+        if (armed.exchange(false)) {
+          *static_cast<Status*>(arg) = Status::Corruption("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  EXPECT_EQ(Status::Code::kCorruption,
+            db->IngestExternalFile({ingest_file_, ingest_file2_},
+                                   IngestExternalFileOptions())
+                .code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_FALSE(armed.load());
+  const SequenceNumber before = db->GetLatestSequenceNumber();
+  ASSERT_OK(ReOpenNoDelete());
+  EXPECT_GE(db->GetLatestSequenceNumber(), before);
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "x"));
+}
+
+// A mixed ingestion marks one sequence number for an ordinary file in the
+// default column family. It also ingests a DB-generated file into a second
+// column family, which keeps its own sequence numbers, here above the marked
+// one. The commit fails, but still publishes the largest sequence number of
+// the files. The extra edit records that published value, so a clean close and
+// reopen does not lower GetLatestSequenceNumber().
+TEST_P(WritePreparedIngestionTest, FailedMixedIngestionKeepsPublishedSeqno) {
+  ColumnFamilyHandle* second = nullptr;
+  std::vector<ColumnFamilyHandle*> handles;
+  // Destroys the handles also when the test stops early, before the DB closes.
+  Defer destroy_handles([&]() {
+    if (second != nullptr) {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(second));
+    }
+    for (auto* h : handles) {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(h));
+    }
+  });
+  ASSERT_OK(
+      db->CreateColumnFamily(ColumnFamilyOptions(options), "second", &second));
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  // The ordinary file overlaps the flushed file, so it gets a new sequence
+  // number, which the ingestion marks.
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  // The DB-generated file's largest sequence number is well above the one
+  // that the ingestion marks.
+  const SequenceNumber generated_last = db->GetLatestSequenceNumber() + 10;
+  ASSERT_NO_FATAL_FAILURE(MakeDbGeneratedFile(generated_last, /*export_dir=*/"",
+                                              /*metadata=*/nullptr,
+                                              db_generated_file_));
+
+  // Fail the consistency check of the ingestion's commit once. The check is
+  // armed right before the ingestion's own commit, so it fails that commit.
+  // Also count the markings, to show that the ingestion marked.
+  std::atomic<bool> armed{false};
+  std::atomic<int> markings{0};
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFile:AfterMarkNewSeqnos",
+      [&](void*) { markings.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed.store(true); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn", [&](void* arg) {
+        if (armed.exchange(false)) {
+          *static_cast<Status*>(arg) = Status::Corruption("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  IngestExternalFileArg ordinary_arg;
+  ordinary_arg.column_family = db->DefaultColumnFamily();
+  ordinary_arg.external_files = {ingest_file_};
+  IngestExternalFileArg generated_arg;
+  generated_arg.column_family = second;
+  generated_arg.external_files = {db_generated_file_};
+  generated_arg.options.allow_db_generated_files = true;
+  generated_arg.options.snapshot_consistency = false;
+  generated_arg.options.allow_blocking_flush = false;
+  EXPECT_EQ(Status::Code::kCorruption,
+            db->IngestExternalFiles({ordinary_arg, generated_arg}).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(1, markings.load());
+  EXPECT_FALSE(armed.load());
+
+  const SequenceNumber before = db->GetLatestSequenceNumber();
+  EXPECT_GE(before, generated_last);
+  std::vector<ColumnFamilyDescriptor> cfs = {
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"second", ColumnFamilyOptions(options)}};
+  ASSERT_OK(db->DestroyColumnFamilyHandle(second));
+  second = nullptr;
+  ASSERT_OK(ReOpenNoDelete(cfs, &handles));
+  EXPECT_GE(db->GetLatestSequenceNumber(), before);
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+}
+
+// When the extra edit that records the marked sequence numbers fails, its own
+// status becomes the background error.
+TEST_P(WritePreparedIngestionTest, FailedSeqnoEditSetsOwnBackgroundError) {
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("m", "new"));
+  ASSERT_OK(writer.Finish());
+  // Run() fails, so the next MANIFEST write is the extra edit. Fail its sync.
+  std::atomic<bool> armed{false};
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFile:AfterMarkNewSeqnos",
+      [&](void*) { armed.store(true); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (armed.exchange(false)) {
+          *static_cast<IOStatus*>(arg) =
+              IOStatus::IOError("injected seqno edit error");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  IngestExternalFileOptions ingest_options;
+  ingest_options.fail_if_not_bottommost_level = true;
+  EXPECT_EQ(Status::Code::kTryAgain,
+            db->IngestExternalFile({ingest_file_}, ingest_options).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_FALSE(armed.load());
+  const Status bg_error = GetDBImpl()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code());
+  EXPECT_NE(std::string::npos,
+            bg_error.ToString().find("injected seqno edit error"))
+      << bg_error.ToString();
+  EXPECT_EQ("old", GetAt(nullptr, "m"));
+}
+
+// When the MANIFEST write of the ingestion's commit fails, the commit sets a
+// MANIFEST write background error, and the extra edit starts a new MANIFEST
+// that records the marked sequence numbers, so a reopen does not start below
+// them.
+TEST_P(WritePreparedIngestionTest, CommitManifestFailureKeepsSeqno) {
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(ingest_file_));
+  ASSERT_OK(writer.Put("x", "vx"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(writer.Open(ingest_file2_));
+  ASSERT_OK(writer.Put("y", "vy"));
+  ASSERT_OK(writer.Finish());
+  std::atomic<bool> armed{false};
+  Defer cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed.store(true); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (armed.exchange(false)) {
+          *static_cast<IOStatus*>(arg) =
+              IOStatus::IOError("injected commit MANIFEST error");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  EXPECT_EQ(Status::Code::kIOError,
+            db->IngestExternalFile({ingest_file_, ingest_file2_},
+                                   IngestExternalFileOptions())
+                .code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_FALSE(armed.load());
+  // The background error is the error of the commit's MANIFEST write.
+  const Status bg_error = GetDBImpl()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code()) << bg_error.ToString();
+  EXPECT_NE(std::string::npos,
+            bg_error.ToString().find("injected commit MANIFEST error"))
+      << bg_error.ToString();
+  const SequenceNumber before = db->GetLatestSequenceNumber();
+  ASSERT_OK(ReOpenNoDelete());
+  EXPECT_GE(db->GetLatestSequenceNumber(), before);
+  EXPECT_EQ("va", GetAt(nullptr, "a"));
+  // The new MANIFEST does not hold the failed commit.
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "x"));
+  EXPECT_EQ("NotFound: ", GetAt(nullptr, "y"));
 }
 
 INSTANTIATE_TEST_CASE_P(

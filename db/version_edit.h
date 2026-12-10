@@ -1187,6 +1187,18 @@ class VersionEdit {
     return is_options_file_manipulation_;
   }
 
+  // Marks a live MANIFEST write that only records a last sequence number as
+  // DB-wide metadata that does not change an LSM Version. This is
+  // intentionally not encoded; recovery reads the last sequence number from
+  // the record as for any edit.
+  void MarkSequenceOnly() {
+    assert(NumEntries() == 0);
+    assert(!IsColumnFamilyManipulation());
+    assert(HasLastSequence());
+    is_sequence_only_ = true;
+  }
+  bool IsSequenceOnly() const { return is_sequence_only_; }
+
   // Recovery-time per-column-family edits only need to be written when they
   // advance the CF's log number or carry some other manifest state.
   bool ShouldEmitPerColumnFamilyRecoveryEdit(uint64_t current_log_number) const;
@@ -1297,6 +1309,7 @@ class VersionEdit {
 
   // Non-persisted marker for the live MANIFEST writer fast path.
   bool is_options_file_manipulation_ = false;
+  bool is_sequence_only_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
