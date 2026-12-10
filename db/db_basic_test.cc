@@ -224,6 +224,37 @@ struct RecoveryOptimizationCounters {
   }
 };
 
+void GetManifestFileSize(Env* env, const std::string& dbname,
+                         uint64_t* manifest_size) {
+  std::vector<std::string> files;
+  ASSERT_OK(env->GetChildren(dbname, &files));
+  for (const auto& f : files) {
+    uint64_t number = 0;
+    FileType type;
+    if (ParseFileName(f, &number, &type) && type == kDescriptorFile) {
+      std::string manifest_path = dbname;
+      manifest_path.append("/").append(f);
+      ASSERT_OK(env->GetFileSize(manifest_path, manifest_size));
+      return;
+    }
+  }
+  FAIL() << "No MANIFEST file in " << dbname;
+}
+
+void GetMaxWalFileNumber(Env* env, const std::string& wal_dir,
+                         uint64_t* max_wal_number) {
+  std::vector<std::string> files;
+  ASSERT_OK(env->GetChildren(wal_dir, &files));
+  *max_wal_number = 0;
+  for (const auto& f : files) {
+    uint64_t number = 0;
+    FileType type;
+    if (ParseFileName(f, &number, &type) && type == kWalFile) {
+      *max_wal_number = std::max(*max_wal_number, number);
+    }
+  }
+}
+
 }  // namespace
 
 // optimize_manifest_for_recovery=true: a clean reopen of a flushed DB must
@@ -636,6 +667,47 @@ TEST_F(DBBasicTest, AsyncWalPrecreateDoesNotRewriteManifestOnReopen) {
   }
 }
 
+// The case of AsyncWalPrecreateDoesNotRewriteManifestOnReopen that the
+// whitebox crash test hit: a CF still has unflushed data at close. The reopen
+// then replays that data instead of moving the global WAL markers, so only the
+// per-CF marker of the empty CF, which must count the precreated WAL that
+// Close() left on disk, keeps the reopen from appending to the MANIFEST.
+TEST_F(DBBasicTest, AsyncWalPrecreateWithDirtyCFDoesNotGrowManifestOnReopen) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.optimize_manifest_for_recovery = true;
+  options.reuse_manifest_on_open = true;
+  options.avoid_flush_during_recovery = true;
+  options.avoid_flush_during_shutdown = true;
+  options.write_dbid_to_manifest = false;
+  options.async_wal_precreate = true;
+  // WAL recycling turns off async WAL precreation.
+  options.recycle_log_file_num = 0;
+  CreateAndReopenWithCF({"dirty_cf"}, options);
+  ASSERT_OK(Put(0, "k", "v0"));
+  ASSERT_OK(Flush(0));
+  // Stays only in the WAL across the reopen, so only the default CF gets a
+  // close-time marker.
+  ASSERT_OK(Put(1, "k", "v1"));
+  const uint64_t newest_live_wal = dbfull()->TEST_LogfileNumber();
+  Close();
+
+  uint64_t max_wal_on_disk = 0;
+  ASSERT_NO_FATAL_FAILURE(GetMaxWalFileNumber(env_, dbname_, &max_wal_on_disk));
+  ASSERT_GT(max_wal_on_disk, newest_live_wal);
+
+  uint64_t manifest_size_before = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      GetManifestFileSize(env_, dbname_, &manifest_size_before));
+  ReopenWithColumnFamilies({"default", "dirty_cf"}, options);
+  uint64_t manifest_size_after = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      GetManifestFileSize(env_, dbname_, &manifest_size_after));
+  ASSERT_EQ(manifest_size_before, manifest_size_after);
+  ASSERT_EQ("v0", Get(0, "k"));
+  ASSERT_EQ("v1", Get(1, "k"));
+}
+
 // Shared-option matrix: default-off and disable-before-close should both fall
 // back to recovery-time MANIFEST work, while enable-through-close should avoid
 // MANIFEST appends on a clean reopen.
@@ -790,31 +862,17 @@ TEST_F(DBBasicTest, OptimizeManifestForRecoveryZeroGrowthOnCleanReopen) {
   ASSERT_OK(Flush());
   Close();
 
-  // Get MANIFEST size after close
-  std::vector<std::string> files;
-  ASSERT_OK(env_->GetChildren(dbname_, &files));
   uint64_t manifest_size_before = 0;
-  for (const auto& f : files) {
-    if (f.find("MANIFEST-") == 0) {
-      ASSERT_OK(env_->GetFileSize(dbname_ + "/" + f, &manifest_size_before));
-      break;
-    }
-  }
+  ASSERT_NO_FATAL_FAILURE(
+      GetManifestFileSize(env_, dbname_, &manifest_size_before));
   ASSERT_GT(manifest_size_before, 0u);
 
   // Reopen - should not grow MANIFEST at all
   Reopen(options);
 
-  // Get MANIFEST size after reopen
-  files.clear();
-  ASSERT_OK(env_->GetChildren(dbname_, &files));
   uint64_t manifest_size_after = 0;
-  for (const auto& f : files) {
-    if (f.find("MANIFEST-") == 0) {
-      ASSERT_OK(env_->GetFileSize(dbname_ + "/" + f, &manifest_size_after));
-      break;
-    }
-  }
+  ASSERT_NO_FATAL_FAILURE(
+      GetManifestFileSize(env_, dbname_, &manifest_size_after));
 
   ASSERT_EQ(manifest_size_before, manifest_size_after)
       << "MANIFEST grew by " << (manifest_size_after - manifest_size_before)
