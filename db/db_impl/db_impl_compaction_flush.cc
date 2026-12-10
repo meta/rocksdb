@@ -77,12 +77,15 @@ std::vector<uint64_t> MemTableIds(const autovector<ReadOnlyMemTable*>& mems) {
   return ids;
 }
 
-// The IO status of a commit (VersionSet::LogAndApply()) that failed with
-// `commit_status`: OK if the failure is not an IO error. Unlike
-// versions_->io_status(), it is never an older MANIFEST write error.
-IOStatus CommitIOStatus(const Status& commit_status) {
-  return commit_status.IsIOError() ? status_to_io_status(Status(commit_status))
-                                   : IOStatus::OK();
+// The IO status of a commit (VersionSet::LogAndApply()) of `edit` that failed
+// with `commit_status`. If the MANIFEST or CURRENT write of the commit failed,
+// it is the commit status, whatever its code: for example, a Corruption from a
+// checksum check of the MANIFEST write. Otherwise it is OK, because the
+// commit failed before any MANIFEST I/O. Unlike versions_->io_status(), it is
+// never an older MANIFEST write error.
+IOStatus CommitIOStatus(const Status& commit_status, const VersionEdit& edit) {
+  return edit.ManifestWriteFailed() ? status_to_io_status(Status(commit_status))
+                                    : IOStatus::OK();
 }
 
 }  // namespace
@@ -1940,7 +1943,7 @@ Status DBImpl::CompactFilesImpl(
       // DB::CompactFiles() can start after error recovery has waited for
       // running compactions, so a recovery attempt waiting for the mutex could
       // otherwise finish without the error.
-      SetCompactionBGError(status, CommitIOStatus(status));
+      SetCompactionBGError(status, CommitIOStatus(status, *c->edit()));
     }
     NotifyOnCompactFilesCompleted(cfd, c.get(), status, compaction_job_stats,
                                   job_context->job_id);
@@ -2063,7 +2066,7 @@ Status DBImpl::CompactFilesImpl(
                    job_context->job_id, status.ToString().c_str());
     if (compaction_ok) {
       // The commit failed.
-      SetCompactionBGError(status, CommitIOStatus(status));
+      SetCompactionBGError(status, CommitIOStatus(status, *c->edit()));
     } else {
       // The compaction failed before its commit, so it wrote nothing to the
       // MANIFEST.
@@ -5739,7 +5742,9 @@ Status DBImpl::BackgroundCompaction(
           c->ReleaseCompactionFiles(s);
           compaction_released = true;
         });
-    io_s = versions_->io_status();
+    // See CommitIOStatus(): versions_->io_status() can hold an older,
+    // unrelated MANIFEST write error.
+    io_s = CommitIOStatus(status, *c->edit());
     InstallSuperVersionAndScheduleWork(
         c->column_family_data(), job_context->superversion_contexts.data(),
         /*defer_snapshot_refresh=*/false);
@@ -5821,10 +5826,10 @@ Status DBImpl::BackgroundCompaction(
             c->ReleaseCompactionFiles(s);
             compaction_released = true;
           });
-    }
-
-    if (io_s.ok()) {
-      io_s = versions_->io_status();
+      // The copy succeeded, so io_s is OK here. See CommitIOStatus():
+      // versions_->io_status() can hold an older, unrelated MANIFEST write
+      // error.
+      io_s = CommitIOStatus(status, *c->edit());
     }
 
     InstallSuperVersionAndScheduleWork(
@@ -5889,7 +5894,9 @@ Status DBImpl::BackgroundCompaction(
     NotifyOnCompactionPreCommit(c->column_family_data(), c.get(), status,
                                 compaction_job_stats, job_context->job_id);
     status = CommitTrivialMove(*c.get(), compaction_released);
-    io_s = versions_->io_status();
+    // See CommitIOStatus(): versions_->io_status() can hold an older,
+    // unrelated MANIFEST write error.
+    io_s = CommitIOStatus(status, *c->edit());
     InstallSuperVersionAndScheduleWork(
         c->column_family_data(), job_context->superversion_contexts.data(),
         /*defer_snapshot_refresh=*/false);
