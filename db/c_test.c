@@ -5272,7 +5272,7 @@ int main(int argc, char** argv) {
     rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, 0.5);
     rocksdb_lru_cache_options_set_num_shard_bits(lru, 20);
     CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
-    rocksdb_lru_cache_options_set_num_shard_bits(lru, 19);
+    rocksdb_lru_cache_options_set_num_shard_bits(lru, 1);
     co = rocksdb_cache_create_lru_opts(lru);
     CheckCondition(co != NULL);
     rocksdb_cache_destroy(co);
@@ -5326,6 +5326,64 @@ int main(int argc, char** argv) {
     CheckCondition(
         rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
         rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_hyper_clock_cache_options_destroy(hcc);
+
+    // Each shard of the automatically sized table gets shard capacity / slot
+    // charge slots, rounded up unless that is below a millionth, where the
+    // slot charge is 0.6 * min_avg_entry_charge, plus 64 bytes when metadata
+    // is charged. Options that leave a shard no slots are rejected.
+    hcc = rocksdb_hyper_clock_cache_options_create(0, 0);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 1);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 0);
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_dont_charge);
+    // 1 / (0.6 * 2000000) rounds to no slots; 1 / (0.6 * 1000000) to one.
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 2000000);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 1000000);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1);
+    rocksdb_cache_destroy(co);
+    // At 0.6 * 1666613 the table has one slot, and the 64 bytes of metadata
+    // tip it to none.
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 1666613);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_full_charge);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    // Capacity is split across shards: 16 bytes in one shard has room for a
+    // slot at this charge, 1 byte in each of 16 shards does not.
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 16);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 20000000);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 4);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 1 << 20);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 20);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    if (sizeof(size_t) >= 8) {
+      // num_shard_bits -1 picks the shard count from capacity: 64 MiB gets two
+      // 32 MiB shards. 32 MiB / (0.6 * 8e13) rounds to no slots, while one
+      // 64 MiB shard would get a slot.
+      rocksdb_hyper_clock_cache_options_set_capacity(hcc, 64 << 20);
+      rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, -1);
+      rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(
+          hcc, (size_t)80000000000000ULL);
+      CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+      rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(
+          hcc, (size_t)40000000000000ULL);
+      co = rocksdb_cache_create_hyper_clock_opts(hcc);
+      CheckCondition(co != NULL);
+      rocksdb_cache_destroy(co);
+    }
     rocksdb_hyper_clock_cache_options_destroy(hcc);
   }
 

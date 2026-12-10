@@ -527,15 +527,11 @@ class HandleRenderTest(unittest.TestCase):
         with self.assertRaisesRegex(hb.GenError, "unknown parameters"):
             _render({"param_names": {"1": "x"}}, fn)
 
-    def test_overload_selection_and_base_names(self):
-        derived = _fn(
-            "DeleteRange", [("", "const Slice &"), ("", "const Slice &")], "Status"
-        )
-        base = _fn(
+    def test_overload_selection(self):
+        plain = _fn(
             "DeleteRange",
             [("begin", "const Slice &"), ("end", "const Slice &")],
             "Status",
-            owner="Base",
         )
         cf = _fn(
             "DeleteRange",
@@ -543,15 +539,15 @@ class HandleRenderTest(unittest.TestCase):
             "Status",
         )
         with self.assertRaisesRegex(hb.GenError, "overloaded"):
-            _render({}, derived, cf, base)
-        _, impl = _render(
-            {"overload": ["const Slice &", "const Slice &"]}, derived, cf, base
-        )
+            _render({}, plain, cf)
+        with self.assertRaisesRegex(hb.GenError, "matches none"):
+            _render({"overload": ["const Slice &"]}, plain, cf)
+        _, impl = _render({"overload": ["const Slice &", "const Slice &"]}, plain, cf)
         self.assertIn(
             "t->rep->DeleteRange(Slice(begin, begin_len), Slice(end, end_len))", impl
         )
         _, impl = _render(
-            {"overload": ["Ptr *", "const Slice &", "const Slice &"]}, derived, cf, base
+            {"overload": ["Ptr *", "const Slice &", "const Slice &"]}, plain, cf
         )
         self.assertIn("rocksdb_ptr_t* cf", impl)
         self.assertIn("t->rep->DeleteRange(cf->rep,", impl)
@@ -671,6 +667,19 @@ class HandleSchemaTest(unittest.TestCase):
             [self._handle(methods=[{"name": "rocksdb_thing_x", "method": "X"}])]
         )
         self.assertEqual([b.name for b in handles[0].bindings], ["rocksdb_thing_x"])
+
+    def test_pin_reason(self):
+        pinned = {"name": "rocksdb_a", "method": "A", "receiver_const": False}
+        self._load([self._handle(methods=[{**pinned, "reason": "shipped so"}])])
+        cases = [
+            {**pinned, "reason": ""},
+            {**pinned, "reason": ["shipped so"]},
+            {"name": "rocksdb_a", "method": "A", "reason": "no pin to explain"},
+        ]
+        for method in cases:
+            with self.subTest(method=method):
+                with self.assertRaisesRegex(hb.GenError, "reason"):
+                    self._load([self._handle(methods=[method])])
 
     def test_errors(self):
         cases = [
@@ -847,6 +856,50 @@ class CxxIndexTest(unittest.TestCase):
          public:
           void Take() &&;
         };
+        class Guarded {
+         public:
+          void Call(int a);
+          const int* Peek() const;
+         protected:
+          void Call(const char* s);
+          int* Peek();
+        };
+        // A public using-declaration makes Guarded's protected overloads
+        // public members of Exposer.
+        class Exposer : public Guarded {
+         public:
+          using Guarded::Call;
+          using Guarded::Peek;
+        };
+        class GuardedUser : public Guarded {};
+        // Lookup finds Left::Pick, but it is private in PrivateBase.
+        class PrivateBase : private Left {};
+        // Lookup ignores access, so Both is found in two bases.
+        class MixedBases : public Left, private Right {};
+        class TemplateHider : public Left {
+         public:
+          template <typename T>
+          void Pick(T t);
+        };
+        // Its Reexported(int) hides the one the using-declaration brings in.
+        class Overrider : public Base {
+         public:
+          using Base::Reexported;
+          void Reexported(int /*a*/);
+        };
+        struct Root {
+          void Shared(int a);
+        };
+        struct PathA : Root {};
+        struct PathB : Root {};
+        // Two Root subobjects, so a call of Shared() through TwoPaths is
+        // ambiguous.
+        struct TwoPaths : PathA, PathB {};
+        struct VirtualA : virtual Root {};
+        struct VirtualB : virtual Root {};
+        // One shared Root: C++ accepts the call, the generator does not model
+        // it.
+        struct VirtualPaths : VirtualA, VirtualB {};
         }  // namespace rocksdb
     """
 
@@ -902,10 +955,43 @@ class CxxIndexTest(unittest.TestCase):
         with self.assertRaisesRegex(hb.GenError, "ref-qualified"):
             self.index.methods("RefQualified", "Take")
 
+    def test_public_using_exposes_protected_base_overloads(self):
+        self.assertEqual(self._params("Exposer", "Call"), [["int"], ["const char *"]])
+        fns = self.index.methods("Exposer", "Peek")
+        self.assertEqual(
+            sorted((f.is_const, f.result) for f in fns),
+            [(False, "int *"), (True, "const int *")],
+        )
+        # Without the using-declaration only the public overloads are callable.
+        self.assertEqual(self._params("GuardedUser", "Call"), [["int"]])
+
+    def test_private_base_members_are_not_callable(self):
+        self.assertEqual(self._params("PrivateBase", "Pick"), [])
+
+    def test_private_base_counts_for_ambiguity(self):
+        with self.assertRaisesRegex(hb.GenError, "ambiguous"):
+            self.index.methods("MixedBases", "Both")
+
+    def test_member_template_hides_base_overloads(self):
+        self.assertEqual(self._params("TemplateHider", "Pick"), [])
+
+    def test_name_reached_through_two_paths_is_ambiguous(self):
+        with self.assertRaisesRegex(hb.GenError, "ambiguous"):
+            self.index.methods("TwoPaths", "Shared")
+        with self.assertRaisesRegex(hb.GenError, "ambiguous"):
+            self.index.methods("VirtualPaths", "Shared")
+
     def test_override_takes_base_parameter_names(self):
         fn = hb._select("x", self.index.methods("Hider", "Put"), {}, "Put", False)
         self.assertEqual(fn.owner, "Hider")
         self.assertEqual([p.name for p in fn.params], ["key", "value"])
+
+    def test_derived_overload_wins_over_using_declared_one(self):
+        fns = self.index.methods("Overrider", "Reexported")
+        self.assertEqual(
+            [(f.owner, [(p.name, p.type) for p in f.params]) for f in fns],
+            [("Overrider", [("a", "int")])],
+        )
 
     def test_nested_enum(self):
         self.assertTrue(self.index.is_enum("Holder::IndexMode"))

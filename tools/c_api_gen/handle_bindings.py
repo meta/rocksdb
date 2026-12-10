@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from generate_c_api import format_signature, write_if_changed
+from generate_c_api import format_signature, iter_json_docs, write_if_changed
 from validate_generated_equivalence import extract_function_decls, extract_function_defs
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +90,7 @@ METHOD_KEYS = {
     "param_handles",
     "param_names",
     "doc",
+    "reason",
 }
 
 # C types that a C++ parameter or result of the same spelling maps to as-is.
@@ -138,12 +139,6 @@ class GenError(Exception):
 def norm_type(t: str) -> str:
     t = t.replace("ROCKSDB_NAMESPACE::", "").replace("rocksdb::", "")
     return " ".join(t.split())
-
-
-def c_type_spelling(t: str) -> str:
-    """Canonical C spelling used for comparisons: `const char *` -> `const char*`."""
-    t = " ".join(t.replace("*", " * ").split())
-    return t.replace(" *", "*")
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +243,15 @@ def load_handles(path: Path) -> tuple[list[str], list[Handle]]:
             if unknown:
                 raise GenError(f"{entry.get('name')}: unknown keys {sorted(unknown)}")
             claim(entry["name"])
+            if "reason" in entry and (
+                not isinstance(entry["reason"], str)
+                or not entry["reason"].strip()
+                or not ({"receiver_const", "c_types"} & set(entry))
+            ):
+                raise GenError(
+                    f"{entry['name']}: reason must be a non-empty string "
+                    "explaining a receiver_const or c_types pin"
+                )
             handle.bindings.append(Binding(handle, entry))
         handles.append(handle)
     return data.get("headers", []), handles
@@ -274,24 +278,6 @@ class Function:
     is_const: bool
 
 
-def _iter_json_docs(text: str) -> Iterable[dict]:
-    decoder = json.JSONDecoder()
-    index = 0
-    while index < len(text):
-        while index < len(text) and text[index].isspace():
-            index += 1
-        if index >= len(text):
-            return
-        obj, index = decoder.raw_decode(text, index)
-        yield obj
-
-
-def _walk(node: dict, parents: tuple = ()) -> Iterable[tuple[dict, tuple]]:
-    yield node, parents
-    for child in node.get("inner", []) or []:
-        yield from _walk(child, parents + (node,))
-
-
 class CxxIndex:
     """Looks up C++ declarations in a translation unit of public headers."""
 
@@ -303,7 +289,7 @@ class CxxIndex:
         for header in headers:
             self._tu.write(f'#include "{header}"\n')
         self._tu.close()
-        self._dumps: dict[str, list[tuple[dict, tuple]]] = {}
+        self._dumps: dict[str, list[dict]] = {}
 
     def close(self) -> None:
         Path(self._tu.name).unlink(missing_ok=True)
@@ -314,7 +300,8 @@ class CxxIndex:
             for name, nodes in zip(todo, pool.map(self._dump, todo)):
                 self._dumps[name] = nodes
 
-    def _dump(self, name: str) -> list[tuple[dict, tuple]]:
+    def _dump(self, name: str) -> list[dict]:
+        """The declarations whose qualified name contains rocksdb::`name`."""
         cmd = [
             self.clang,
             "-std=c++20",
@@ -333,19 +320,18 @@ class CxxIndex:
             self._tu.name,
         ]
         proc = subprocess.run(cmd, check=True, text=True, capture_output=True)
-        return [item for doc in _iter_json_docs(proc.stdout) for item in _walk(doc)]
+        return list(iter_json_docs(proc.stdout))
 
-    def nodes(self, name: str) -> list[tuple[dict, tuple]]:
+    def nodes(self, name: str) -> list[dict]:
         if name not in self._dumps:
             self._dumps[name] = self._dump(name)
         return self._dumps[name]
 
     def _find(self, qualified: str, kinds: tuple[str, ...]) -> dict | None:
-        # Each declaration matching the dump filter is a separate top-level
-        # document, so only top-level nodes are candidates.
+        # Each declaration matching the dump filter is a separate document.
         last = qualified.split("::")[-1]
-        for node, parents in self.nodes(qualified):
-            if parents or node.get("kind") not in kinds or node.get("name") != last:
+        for node in self.nodes(qualified):
+            if node.get("kind") not in kinds or node.get("name") != last:
                 continue
             if node.get("kind") == "CXXRecordDecl" and not node.get(
                 "completeDefinition"
@@ -370,99 +356,110 @@ class CxxIndex:
     def methods(self, cls: str, name: str) -> list[Function]:
         """Public overloads of `name` that a call through `cls` can resolve to.
 
-        Follows C++ name lookup for the shapes the bindings use: a declaration
-        of `name` in a class hides every base-class overload, and a public
-        `using Base::name;` brings back Base's overloads only. Raises GenError
-        where the generator does not model the lookup: `name` found in more
-        than one base, or a ref-qualified overload.
+        Follows C++ member name lookup for the shapes the bindings use, then
+        keeps the overloads that are public in `cls`:
+
+        - a declaration of `name` in a class, of any access, hides every
+          base-class overload
+        - `using Base::name;` brings back Base's overloads only, with the
+          access of the using-declaration, so a public one also exposes
+          Base's protected overloads
+        - otherwise the lookup continues in the bases, whatever their access
+
+        Raises GenError where the generator does not model the lookup: `name`
+        found through more than one base (even one virtual base reached twice),
+        or a ref-qualified overload. Function templates hide like any other
+        declaration but are never returned.
         """
-        found: list[Function] = []
-        self._collect_methods(cls, name, found, set(), visible_only=True)
-        if any(not p.name for f in found for p in f.params):
+        _, found = self._lookup(cls, name)
+        # A derived declaration and a using-declared base overload with the
+        # same parameters and constness are one overload: the first, most
+        # derived one, whose default arguments a call uses.
+        visible: list[Function] = []
+        for f, public in found:
+            if public and all(_signature(g) != _signature(f) for g in visible):
+                visible.append(f)
+        if any(not p.name for f in visible for p in f.params):
             # An override often leaves parameters unnamed; name them after the
             # declaration it overrides, even where name lookup hides that one.
-            every: list[Function] = []
-            self._collect_methods(cls, name, every, set(), visible_only=False)
-            for f in found:
+            every = self._declarations(cls, name)
+            for f in visible:
                 fill_param_names(f, every)
-        return found
+        return visible
 
-    def _collect_methods(
-        self,
-        cls: str,
-        name: str,
-        out: list[Function],
-        seen: set[str],
-        visible_only: bool,
-    ) -> bool:
-        """Append what lookup of `name` in `cls` finds to `out`.
-
-        Returns whether the lookup found a declaration of `name` at all, even
-        one that is not public. With visible_only=False, collects every
-        declaration in `cls` and all of its bases instead.
-        """
-        if cls in seen:
-            return False
-        seen.add(cls)
+    def _members(self, cls: str, name: str) -> Iterable[tuple[dict, str]]:
+        """Declarations named `name` in `cls` itself, with their access."""
         node = self.record(cls)
         access = "private" if node.get("tagUsed") == "class" else "public"
-        declared = False
-        using_bases: list[str] = []
         for child in node.get("inner", []) or []:
             kind = child.get("kind")
             if kind == "AccessSpecDecl":
                 access = child.get("access", access)
+            elif child.get("isImplicit"):
                 continue
-            if child.get("isImplicit"):
-                continue
-            if kind == "UsingDecl" and child.get("name", "").split("::")[-1] == name:
-                declared = True
-                if access == "public":
-                    using_bases.append(child["name"].rsplit("::", 1)[0])
+            elif kind == "UsingDecl":
+                if child.get("name", "").split("::")[-1] == name:
+                    yield child, access
             elif (
                 kind in ("CXXMethodDecl", "FunctionTemplateDecl")
                 and child.get("name") == name
             ):
-                declared = True
-                if kind == "CXXMethodDecl" and (access == "public" or not visible_only):
-                    out.append(_function(cls, child))
-        if visible_only and declared:
-            # The declaration here hides every base overload; a public
-            # `using Base::name;` brings back Base's, and no other base's.
-            for spelled in using_bases:
-                self._collect_from_base(spelled, name, out, seen, True)
-            return True
-        found_in = []
-        for base in node.get("bases", []):
-            if base.get("access") == "public" or not visible_only:
-                base_name = self._collect_from_base(
-                    base["type"]["qualType"], name, out, seen, visible_only
-                )
-                if base_name:
-                    found_in.append(base_name)
-        if visible_only and len(found_in) > 1:
+                yield child, access
+
+    def _lookup(self, cls: str, name: str) -> tuple[bool, list[tuple[Function, bool]]]:
+        """Member name lookup of `name` in `cls`.
+
+        Returns whether any declaration was found (a function template counts,
+        since it hides base overloads too) and each overload found with
+        whether it is a public member of `cls`.
+        """
+        own: list[tuple[Function, bool]] = []
+        via_using: list[tuple[Function, bool]] = []
+        declared = False
+        for child, access in self._members(cls, name):
+            declared = True
+            public = access == "public"
+            if child["kind"] == "CXXMethodDecl":
+                own.append((_function(cls, child), public))
+            elif child["kind"] == "UsingDecl":
+                # Every overload it names takes the using-declaration's access.
+                base = _base_name(child["name"].rsplit("::", 1)[0])
+                via_using += [(f, public) for f, _ in self._lookup(base, name)[1]]
+        if declared:
+            # A derived declaration comes first so that it wins over a
+            # using-declared base overload with the same parameters.
+            return True, own + via_using
+        found_in: list[str] = []
+        found: list[tuple[Function, bool]] = []
+        for base in self.record(cls).get("bases", []):
+            base_name = _base_name(base["type"]["qualType"])
+            base_declared, base_found = self._lookup(base_name, name)
+            if base_declared:
+                found_in.append(base_name)
+                # Protected or private inheritance makes every member of the
+                # base non-public in cls.
+                public_base = base.get("access") == "public"
+                found += [(f, public and public_base) for f, public in base_found]
+        if len(found_in) > 1:
             raise GenError(
                 f"{name} is ambiguous in {cls}: found in bases {', '.join(found_in)}"
             )
-        return declared or bool(found_in)
+        return bool(found_in), found
 
-    def _collect_from_base(
-        self,
-        spelled: str,
-        name: str,
-        out: list[Function],
-        seen: set[str],
-        visible_only: bool,
-    ) -> str | None:
-        """Look `name` up in the base class spelled `spelled`.
+    def _declarations(self, cls: str, name: str) -> list[Function]:
+        """Every method named `name` in `cls` and its bases, hidden or not."""
+        out = [
+            _function(cls, child)
+            for child, _ in self._members(cls, name)
+            if child["kind"] == "CXXMethodDecl"
+        ]
+        for base in self.record(cls).get("bases", []):
+            out += self._declarations(_base_name(base["type"]["qualType"]), name)
+        return out
 
-        Returns the base's name if the lookup found `name` there, else None.
-        """
-        base_name = norm_type(spelled).split("<")[0]
-        self.prefetch([base_name])
-        if self._collect_methods(base_name, name, out, seen, visible_only):
-            return base_name
-        return None
+
+def _base_name(spelled: str) -> str:
+    return norm_type(spelled).split("<")[0]
 
 
 def fill_param_names(target: Function, donors: list[Function]) -> None:
@@ -656,36 +653,24 @@ def _select(
 ) -> Function:
     """Pick the overload the generated call resolves to.
 
+    `candidates` are the distinct overloads CxxIndex.methods() returns.
     `object_const` is whether the C++ object the call goes through is const,
     or None when that is still open: a by-value rep whose handle parameter
     takes its constness from the method unless `receiver_const` says.
     """
     if not candidates:
         raise GenError(f"{name}: no public C++ {label}")
-    # An override in a derived class repeats its base declaration. Keep the
-    # first (most derived) declaration of each parameter list and constness,
-    # since a call uses its default arguments, but take a parameter name from
-    # a base declaration when the override leaves it unnamed.
-    unique: list[Function] = []
-    for f in candidates:
-        key = ([p.type for p in f.params], f.is_const)
-        if all(([q.type for q in g.params], g.is_const) != key for g in unique):
-            unique.append(
-                Function(f.owner, f.name, list(f.params), f.result, f.is_const)
-            )
-    for f in unique:
-        fill_param_names(f, candidates)
     overload = entry.get("overload")
     if overload is not None:
         wanted = [norm_type(t) for t in overload]
-        matches = [f for f in unique if [p.type for p in f.params] == wanted]
+        matches = [f for f in candidates if [p.type for p in f.params] == wanted]
         if not matches:
             raise GenError(
                 f"{name}: overload {wanted} matches none of: "
-                + "; ".join(_signature(f) for f in unique)
+                + "; ".join(_signature(f) for f in candidates)
             )
     else:
-        matches = unique
+        matches = candidates
     if len(matches) == 2 and [p.type for p in matches[0].params] == [
         p.type for p in matches[1].params
     ]:
@@ -708,34 +693,30 @@ def _select(
     return matches[0]
 
 
-def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Rendered:
-    entry = binding.entry
-    name = entry["name"]
-    handle = binding.handle
-    kind, cls = handle.rep_kind()
-    # A const handle parameter makes the C++ object const only for a by-value
-    # rep; through a pointer, the pointee type decides.
-    if handle.rep_is_const():
-        object_const: bool | None = True
-    elif kind == "value":
-        object_const = entry.get("receiver_const")
-    else:
-        object_const = False
-    fn = _select(
-        name,
-        index.methods(cls, entry["method"]),
-        entry,
-        f"method {cls}::{entry['method']}",
-        object_const,
-    )
+def _object_const(handle: Handle, entry: dict) -> bool | None:
+    """Whether the C++ object a call goes through is const (None: not yet known).
 
+    A const handle parameter makes the object const only for a by-value rep;
+    through a pointer, the pointee type decides.
+    """
+    if handle.rep_is_const():
+        return True
+    if handle.rep_kind()[0] == "value":
+        return entry.get("receiver_const")
+    return False
+
+
+def _render_params(
+    name: str, entry: dict, fn: Function, mapper: TypeMapper, c_types: dict
+) -> tuple[list[CParam], list[str]]:
+    """C parameters and C++ arguments for the call, after the handle.
+
+    Consumes the parameter pins in `c_types`.
+    """
     # Entry keys name a C++ parameter by its name, or by its zero-based
     # position when the declaration leaves it unnamed.
     param_names = dict(entry.get("param_names", {}))
-    params = []
-    for i, p in enumerate(fn.params):
-        key = p.name or str(i)
-        params.append(Param(key, p.type, p.has_default))
+    params = [Param(p.name or str(i), p.type, p.has_default) for i, p in enumerate(fn.params)]
     renames = {p.name: param_names.pop(p.name) for p in params if p.name in param_names}
     if param_names:
         raise GenError(
@@ -752,15 +733,10 @@ def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Ren
             )
         if p.name in bind:
             raise GenError(f"{name}: bound parameter {p.name} is past arity {arity}")
-    c_types = dict(entry.get("c_types", {}))
     param_handles = entry.get("param_handles", {})
 
     c_params: list[CParam] = []
     args: list[str] = []
-    receiver_const = entry.get("receiver_const", fn.is_const)
-    c_params.append(
-        CParam(f"{'const ' if receiver_const else ''}{handle.c_type}*", handle.var)
-    )
     for p in params[:arity]:
         if p.name in bind:
             args.append(bind.pop(p.name))
@@ -790,22 +766,35 @@ def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Ren
         args.append(mapped.arg)
     if bind:
         raise GenError(f"{name}: bind names unknown parameters {sorted(bind)}")
+    return c_params, args
 
-    access = "." if kind == "value" else "->"
-    call = f"{handle.var}->rep{access}{fn.name}({', '.join(args)})"
 
+def _render_result(
+    name: str,
+    entry: dict,
+    fn: Function,
+    call: str,
+    mapper: TypeMapper,
+    pinned: str | None,
+) -> tuple[str, list[CParam], list[str]]:
+    """C return type, trailing C parameters (errptr, len) and body for `call`.
+
+    `pinned` is the `c_types` pin of the return type, if any.
+    """
     result_policy = entry.get("result")
-    body: list[str] = []
-    ret = "void"
     result = mapper.resolve_result(fn)
+    if pinned is not None and (
+        result_policy is not None
+        or result in STATUS_TYPES | STRING_RESULT_TYPES.keys() | {"void"}
+    ):
+        raise GenError(f"{name}: c_types cannot pin the return of {fn.result!r}")
     if result_policy == "discard" or result == "void":
         if result_policy == "discard" and result == "void":
             raise GenError(f"{name}: result: discard on a void C++ function")
-        body.append(f"{call};")
-    elif result in STATUS_TYPES:
-        c_params.append(CParam("char**", "errptr"))
-        body.append(f"SaveError(errptr, {call});")
-    elif result in STRING_RESULT_TYPES:
+        return "void", [], [f"{call};"]
+    if result in STATUS_TYPES:
+        return "void", [CParam("char**", "errptr")], [f"SaveError(errptr, {call});"]
+    if result in STRING_RESULT_TYPES:
         if result_policy not in ("borrow", "slice", "copy"):
             raise GenError(
                 f"{name}: string result {fn.result!r} needs `result: borrow`, "
@@ -814,54 +803,68 @@ def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Ren
         local_type = STRING_RESULT_TYPES[result]
         if result_policy != "copy" and local_type == "std::string":
             raise GenError(f"{name}: cannot borrow a std::string returned by value")
-        body.append(f"{local_type} s = {call};")
+        body = [f"{local_type} s = {call};"]
         if result_policy == "slice":
-            ret = "rocksdb_slice_t"
             body += [
                 "rocksdb_slice_t result;",
                 "result.data = s.data();",
                 "result.size = s.size();",
                 "return result;",
             ]
-        else:
-            c_params.append(CParam("size_t*", "len"))
-            body.append("*len = s.size();")
-            if result_policy == "borrow":
-                ret = "const char*"
-                body.append("return s.data();")
-            else:
-                ret = "char*"
-                body.append("return CopyString(s);")
-    elif result_policy is not None:
+            return "rocksdb_slice_t", [], body
+        body.append("*len = s.size();")
+        if result_policy == "borrow":
+            return "const char*", [CParam("size_t*", "len")], body + ["return s.data();"]
+        return "char*", [CParam("size_t*", "len")], body + ["return CopyString(s);"]
+    if result_policy is not None:
         raise GenError(
             f"{name}: result policy {result_policy!r} does not apply to {fn.result!r}"
         )
-    else:
-        c_ret, enum = mapper.scalar(fn.result, f"{name}(result)", fn.owner)
-        pinned = c_types.pop("return", None)
-        if pinned is not None and pinned != fn.result:
-            ret = pinned
-            body.append(f"return static_cast<{ret}>({call});")
-        elif pinned is not None:
-            ret = pinned
-            body.append(f"return {call};")
-        elif enum is not None:
-            # Widening an enum to its C integer is checked at compile time.
-            ret = c_ret
-            body.append(f"return ROCKSDB_NAMESPACE::lossless_cast<{ret}>({call});")
-        else:
-            ret = c_ret
-            body.append(f"return {call};")
+    c_ret, enum = mapper.scalar(fn.result, f"{name}(result)", fn.owner)
+    if pinned is not None and pinned != fn.result:
+        return pinned, [], [f"return static_cast<{pinned}>({call});"]
+    if pinned is not None:
+        return pinned, [], [f"return {call};"]
+    if enum is not None:
+        # Widening an enum to its C integer is checked at compile time.
+        return c_ret, [], [f"return ROCKSDB_NAMESPACE::lossless_cast<{c_ret}>({call});"]
+    return c_ret, [], [f"return {call};"]
+
+
+def render_binding(binding: Binding, index: CxxIndex, mapper: TypeMapper) -> Rendered:
+    """The C declaration and definition of one method binding."""
+    entry = binding.entry
+    name = entry["name"]
+    handle = binding.handle
+    kind, cls = handle.rep_kind()
+    fn = _select(
+        name,
+        index.methods(cls, entry["method"]),
+        entry,
+        f"method {cls}::{entry['method']}",
+        _object_const(handle, entry),
+    )
+    c_types = dict(entry.get("c_types", {}))
+    receiver_const = entry.get("receiver_const", fn.is_const)
+    c_params = [
+        CParam(f"{'const ' if receiver_const else ''}{handle.c_type}*", handle.var)
+    ]
+    params, args = _render_params(name, entry, fn, mapper, c_types)
+    c_params += params
+    access = "." if kind == "value" else "->"
+    call = f"{handle.var}->rep{access}{fn.name}({', '.join(args)})"
+    ret, trailing, body = _render_result(
+        name, entry, fn, call, mapper, c_types.pop("return", None)
+    )
+    c_params += trailing
     if c_types:
         raise GenError(f"{name}: c_types names unknown parameters {sorted(c_types)}")
 
-    param_texts = [f"{p.c_type} {p.name}" for p in c_params] or ["void"]
+    param_texts = [f"{p.c_type} {p.name}" for p in c_params]
     decl = _doc_lines(entry) + format_signature(
         f"extern ROCKSDB_LIBRARY_API {ret} {name}(", param_texts, ");"
     )
-    impl = format_signature(
-        f"{ret} {name}(", [t for t in param_texts if t != "void"], ") {"
-    )
+    impl = format_signature(f"{ret} {name}(", param_texts, ") {")
     impl += [f"  {line}" for line in body] + ["}"]
     return Rendered(name, decl, impl)
 

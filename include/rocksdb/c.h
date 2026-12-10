@@ -2457,6 +2457,8 @@ enum {
   rocksdb_table_file_creation_reason_sst_file_writer = 4
 };
 
+/* create_compaction_filter borrows context: it is valid only until the
+   callback returns, so read what the filter needs from it there. */
 extern ROCKSDB_LIBRARY_API rocksdb_compactionfilterfactory_t*
 rocksdb_compactionfilterfactory_create(
     void* state, void (*destructor)(void*),
@@ -2840,10 +2842,14 @@ rocksdb_hyper_clock_cache_options_set_memory_allocator(
 
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t* rocksdb_cache_create_hyper_clock(
     size_t capacity, size_t estimated_entry_charge);
-/* Returns NULL if the options are invalid: num_shard_bits must be below 20,
-   and when estimated_entry_charge is 0 (the automatically sized table),
-   min_avg_entry_charge must be positive unless the metadata charge policy is
-   rocksdb_cache_metadata_charge_policy_full_charge. */
+/* Returns NULL if the options are invalid. num_shard_bits must be below 20.
+   With estimated_entry_charge 0 (the automatically sized table), the table
+   of each shard must get at least one slot: capacity, split evenly across
+   the shards, must be positive and at least a millionth of the slot charge,
+   which is 0.6 * min_avg_entry_charge plus 64 bytes when metadata is charged
+   (rocksdb_cache_metadata_charge_policy_full_charge). So min_avg_entry_charge
+   can be 0 only when metadata is charged. With estimated_entry_charge > 0, a
+   capacity of 0 still aborts. */
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t*
 rocksdb_cache_create_hyper_clock_opts(
     const rocksdb_hyper_clock_cache_options_t*);
@@ -3739,6 +3745,10 @@ extern ROCKSDB_LIBRARY_API char* rocksdb_open_and_compact_with_options(
     const rocksdb_compaction_service_options_override_t* override_options,
     char** errptr);
 
+/* Handle methods and lifecycle functions generated from
+   tools/c_api_gen/handles.json. They are grouped by handle here rather than
+   in the topic sections above, where most of them were declared before they
+   were generated. */
 // BEGIN generated: c_generated_handles.h.inc
 // @generated
 // -----------------------------------------------------------------------------

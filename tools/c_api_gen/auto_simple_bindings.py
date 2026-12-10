@@ -27,12 +27,10 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
-from json import JSONDecoder
 from pathlib import Path
-from typing import Iterable
 
 import handle_bindings
-from generate_c_api import render_decl, render_impl, write_if_changed
+from generate_c_api import iter_json_docs, render_decl, render_impl, write_if_changed
 from validate_generated_equivalence import strip_comments
 
 
@@ -807,19 +805,6 @@ def load_blocklist(path: Path) -> tuple[dict[str, dict[str, BlocklistEntry]], li
             blocklist[family_name] = family_entries
 
     return blocklist, errors
-
-
-def iter_json_docs(text: str) -> Iterable[dict]:
-    decoder = JSONDecoder()
-    index = 0
-    length = len(text)
-    while index < length:
-        while index < length and text[index].isspace():
-            index += 1
-        if index >= length:
-            return
-        obj, index = decoder.raw_decode(text, index)
-        yield obj
 
 
 # clang++ used for AST dumping. Always supplied via --clang (from CLANG_CXX,

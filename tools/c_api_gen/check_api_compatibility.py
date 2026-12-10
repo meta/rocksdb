@@ -221,8 +221,10 @@ def main() -> int:
         sys.stderr.write(
             "\nIf a change is intentional and reviewed, record it in\n"
             f"{ALLOWLIST_PATH.relative_to(ROOT)} with a reason; otherwise restore "
-            "the original declaration (see tools/c_api_gen/abi_type_overrides.json "
-            "for pinning a generated C type).\n"
+            "the original declaration. To pin a generated C type, use\n"
+            "tools/c_api_gen/abi_type_overrides.json for a field accessor, or\n"
+            "c_types / receiver_const in tools/c_api_gen/handles.json for a handle\n"
+            "method.\n"
         )
     else:
         print(
