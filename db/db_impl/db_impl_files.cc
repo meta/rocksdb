@@ -794,14 +794,14 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
         // be recorded in pending_outputs_, which is inserted into "live".
         // Also, SetCurrentFile creates a temp file when writing out new
         // manifest, which is equal to state.pending_manifest_file_number. We
-        // should not delete that file
-        //
-        // TODO(yhchiang): carefully modify the third condition to safely
-        //                 remove the temp options files.
+        // should not delete that file. A temp OPTIONS file being written is
+        // numbered at or above min_pending_output (see PersistOptionsFile());
+        // a lower-numbered one is left over from a crash.
         keep = (sst_live_set.find(number) != sst_live_set.end()) ||
                (blob_live_set.find(number) != blob_live_set.end()) ||
                (number == state.pending_manifest_file_number) ||
-               (to_delete.find(kOptionsFileNamePrefix) != std::string::npos);
+               (to_delete.find(kOptionsFileNamePrefix) != std::string::npos &&
+                number >= state.min_pending_output);
         break;
       case kInfoLogFile:
         keep = true;

@@ -1880,6 +1880,22 @@ TEST_F(DBOptionsTest, FIFOTemperatureAgeThresholdValidation) {
                           "supported when num_levels = 1."));
 }
 
+namespace {
+size_t CountTempFiles(Env* env, const std::string& dbname) {
+  std::vector<std::string> filenames;
+  EXPECT_OK(env->GetChildren(dbname, &filenames));
+  size_t count = 0;
+  uint64_t number;
+  FileType type;
+  for (const std::string& filename : filenames) {
+    if (ParseFileName(filename, &number, &type) && type == kTempFile) {
+      ++count;
+    }
+  }
+  return count;
+}
+}  // namespace
+
 TEST_F(DBOptionsTest, TempOptionsFailTest) {
   std::shared_ptr<FaultInjectionTestFS> fs;
   std::unique_ptr<Env> env;
@@ -1900,17 +1916,49 @@ TEST_F(DBOptionsTest, TempOptionsFailTest) {
   ASSERT_NOK(TryReopen(options));
   SyncPoint::GetInstance()->DisableProcessing();
 
-  std::vector<std::string> filenames;
-  ASSERT_OK(env_->GetChildren(dbname_, &filenames));
-  uint64_t number;
-  FileType type;
-  bool found_temp_file = false;
-  for (size_t i = 0; i < filenames.size(); i++) {
-    if (ParseFileName(filenames[i], &number, &type) && type == kTempFile) {
-      found_temp_file = true;
-    }
+  ASSERT_EQ(0u, CountTempFiles(env_, dbname_));
+}
+
+TEST_F(DBOptionsTest, StaleTempOptionsFileDeletedOnOpen) {
+  Options options = CurrentOptions();
+  Reopen(options);
+  const uint64_t next_file_number =
+      dbfull()->GetVersionSet()->current_next_file_number();
+  Close();
+
+  // Leftovers of options writes that crashed before the rename. The second
+  // is numbered above the persisted next file number.
+  for (uint64_t number : {next_file_number - 1, next_file_number + 100}) {
+    ASSERT_OK(WriteStringToFile(env_, "" /*data*/,
+                                TempOptionsFileName(dbname_, number),
+                                /*should_sync=*/true));
   }
-  ASSERT_FALSE(found_temp_file);
+  ASSERT_EQ(2u, CountTempFiles(env_, dbname_));
+
+  Reopen(options);
+  ASSERT_EQ(0u, CountTempFiles(env_, dbname_));
+}
+
+TEST_F(DBOptionsTest, InFlightTempOptionsFileNotPurged) {
+  Options options = CurrentOptions();
+  Reopen(options);
+
+  int callback_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "PersistRocksDBOptions:written", [&](void* /*arg*/) {
+        ++callback_count;
+        // The temp file is written but not yet renamed.
+        ASSERT_EQ(1u, CountTempFiles(env_, dbname_));
+        dbfull()->TEST_DeleteObsoleteFiles();
+        ASSERT_EQ(1u, CountTempFiles(env_, dbname_));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(dbfull()->SetOptions({{"disable_auto_compactions", "true"}}));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(1, callback_count);
+  ASSERT_EQ(0u, CountTempFiles(env_, dbname_));
 }
 
 TEST_F(DBOptionsTest, SetOptionsNoManifestWrite) {
