@@ -3675,10 +3675,9 @@ class DBImpl : public DB
   // too.
   //
   // When this writes no marker (for example, every CF has unflushed data), it
-  // can still write a NextFileNumber edit, so that the next open with
-  // avoid_flush_during_recovery finds no file above the NextFileNumber in the
-  // MANIFEST and writes nothing. The function body says when that edit is
-  // skipped.
+  // can still write a NextFileNumber edit. The goal is to avoid a separate
+  // NextFileNumber edit at the next open. The function body says when the edit
+  // is skipped, and when the next open writes the MANIFEST anyway.
   Status MaybeWriteWalMarkersToManifestOnClose(uint64_t precreated_wal_number);
 
   Status CloseHelper();
