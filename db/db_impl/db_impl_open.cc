@@ -2869,8 +2869,11 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
   // After reaching the post-recovery seqno but before creating SuperVersions
   // ensure seqno to time mapping is pre-populated as needed.
+  // A MANIFEST write error of the reservation that a recovery can clear. It
+  // is reported after the last step of the open that can fail.
+  Status deferred_bg_error;
   if (s.ok() && recovery_ctx.is_new_db_ && preserve_info.IsEnabled()) {
-    impl->PrepopulateSeqnoToTimeMapping(preserve_info);
+    s = impl->PrepopulateSeqnoToTimeMapping(preserve_info, &deferred_bg_error);
   }
 
   if (s.ok()) {
@@ -3087,6 +3090,15 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
                      s.ok() ? "" : " after DB open failure",
                      obsolete_options_status.ToString().c_str());
     }
+  }
+  if (!deferred_bg_error.ok() && s.ok()) {
+    // The open can no longer fail, so a recovery that this error starts runs
+    // on an opened DB, and its recovery flush can be scheduled. If the open
+    // failed, the error is dropped with the instance.
+    TEST_SYNC_POINT("DBImpl::Open:BeforeReportDeferredBGError");
+    InstrumentedMutexLock l(&impl->mutex_);
+    impl->MaybeSetManifestCommitBGError(deferred_bg_error,
+                                        /*manifest_write_failed=*/true);
   }
   if (s.ok()) {
     // Register only after open succeeds and without holding the DB mutex.

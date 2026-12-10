@@ -860,6 +860,24 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         // error is checked. Otherwise go on: the error may be from an older
         // call that set no background error, and installing this flush writes
         // the new MANIFEST that clears it.
+        if (error_handler_.IsDBStopped()) {
+          // The DB is already stopped with its own background error. Do not
+          // report the saved MANIFEST error again below: it can be an older
+          // error that set no background error, and reporting it with a
+          // MANIFEST write reason can make the background error fatal, so
+          // that Resume() fails. The memtables of this flush are rolled back,
+          // and the recovery flush writes them.
+          skip_set_bg_error = true;
+          if (flush_for_recovery) {
+            // This is the recovery flush, and a MANIFEST write of another
+            // call failed while it ran. The recovery waits for this flush in
+            // WaitForFlushMemTables() until the memtables are flushed or the
+            // recovery has an error, so give it this error. The recovery then
+            // fails, and the background error stays as it is, so the
+            // recovery can run again.
+            error_handler_.SetRecoveryError(versions_->io_status());
+          }
+        }
         return std::make_pair(versions_->io_status(), false);
       } else if (shutting_down_.load(std::memory_order_acquire)) {
         return std::make_pair(Status::ShutdownInProgress(), false);
