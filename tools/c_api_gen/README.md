@@ -374,6 +374,10 @@ the handle's `methods` list in `handles.json` and regenerate:
 {"name": "rocksdb_writebatch_put", "method": "Put", "overload": ["const Slice &", "const Slice &"], "result": "discard"}
 ```
 
+`make check-format` runs clang-format on `handles.json` too, and it puts every
+key and array element on its own line. Run `make format` after editing the
+file.
+
 Only `name` and `method` are required. The optional keys are:
 
 - `overload`: the C++ parameter types, when the method is overloaded

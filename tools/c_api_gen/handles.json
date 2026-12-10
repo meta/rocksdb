@@ -49,39 +49,238 @@
       "struct": "generated",
       "var": "db",
       "methods": [
-        {"name": "rocksdb_drop_column_family", "method": "DropColumnFamily"},
-        {"name": "rocksdb_get_latest_sequence_number", "method": "GetLatestSequenceNumber", "receiver_const": false, "reason": "shipped with a non-const rocksdb_t*; GetLatestSequenceNumber() is const"},
-        {"name": "rocksdb_end_trace", "method": "EndTrace"},
-        {"name": "rocksdb_end_io_trace", "method": "EndIOTrace"},
-        {"name": "rocksdb_end_block_cache_trace", "method": "EndBlockCacheTrace"},
-        {"name": "rocksdb_try_catch_up_with_primary", "method": "TryCatchUpWithPrimary"},
-        {"name": "rocksdb_disable_manual_compaction", "method": "DisableManualCompaction"},
-        {"name": "rocksdb_enable_manual_compaction", "method": "EnableManualCompaction"},
-        {"name": "rocksdb_continue_background_work", "method": "ContinueBackgroundWork"},
-        {"name": "rocksdb_delete", "method": "Delete", "overload": ["const WriteOptions &", "const Slice &"]},
-        {"name": "rocksdb_delete_cf", "method": "Delete", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &"]},
-        {"name": "rocksdb_delete_cf_with_ts", "method": "Delete", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_delete_range_cf", "method": "DeleteRange", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_delete_with_ts", "method": "Delete", "overload": ["const WriteOptions &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_disable_file_deletions", "method": "DisableFileDeletions"},
-        {"name": "rocksdb_enable_file_deletions", "method": "EnableFileDeletions"},
-        {"name": "rocksdb_flush", "method": "Flush", "overload": ["const FlushOptions &"]},
-        {"name": "rocksdb_flush_cf", "method": "Flush", "overload": ["const FlushOptions &", "ColumnFamilyHandle *"]},
-        {"name": "rocksdb_flush_wal", "method": "FlushWAL", "overload": ["bool"], "param_names": {"0": "sync"}},
-        {"name": "rocksdb_merge", "method": "Merge", "overload": ["const WriteOptions &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_merge_cf", "method": "Merge", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_pause_background_work", "method": "PauseBackgroundWork"},
-        {"name": "rocksdb_put", "method": "Put", "overload": ["const WriteOptions &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_put_cf", "method": "Put", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_put_cf_with_ts", "method": "Put", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_put_with_ts", "method": "Put", "overload": ["const WriteOptions &", "const Slice &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_singledelete", "method": "SingleDelete", "overload": ["const WriteOptions &", "const Slice &"]},
-        {"name": "rocksdb_singledelete_cf", "method": "SingleDelete", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &"]},
-        {"name": "rocksdb_singledelete_cf_with_ts", "method": "SingleDelete", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_singledelete_with_ts", "method": "SingleDelete", "overload": ["const WriteOptions &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_verify_checksum", "method": "VerifyChecksum", "overload": []},
-        {"name": "rocksdb_verify_file_checksums", "method": "VerifyFileChecksums", "bind": {"0": "ReadOptions()"}},
-        {"name": "rocksdb_write", "method": "Write"}
+        {
+          "name": "rocksdb_drop_column_family",
+          "method": "DropColumnFamily"
+        },
+        {
+          "name": "rocksdb_get_latest_sequence_number",
+          "method": "GetLatestSequenceNumber",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_t*; GetLatestSequenceNumber() is const"
+        },
+        {
+          "name": "rocksdb_end_trace",
+          "method": "EndTrace"
+        },
+        {
+          "name": "rocksdb_end_io_trace",
+          "method": "EndIOTrace"
+        },
+        {
+          "name": "rocksdb_end_block_cache_trace",
+          "method": "EndBlockCacheTrace"
+        },
+        {
+          "name": "rocksdb_try_catch_up_with_primary",
+          "method": "TryCatchUpWithPrimary"
+        },
+        {
+          "name": "rocksdb_disable_manual_compaction",
+          "method": "DisableManualCompaction"
+        },
+        {
+          "name": "rocksdb_enable_manual_compaction",
+          "method": "EnableManualCompaction"
+        },
+        {
+          "name": "rocksdb_continue_background_work",
+          "method": "ContinueBackgroundWork"
+        },
+        {
+          "name": "rocksdb_delete",
+          "method": "Delete",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_delete_cf",
+          "method": "Delete",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_delete_cf_with_ts",
+          "method": "Delete",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_delete_range_cf",
+          "method": "DeleteRange",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_delete_with_ts",
+          "method": "Delete",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_disable_file_deletions",
+          "method": "DisableFileDeletions"
+        },
+        {
+          "name": "rocksdb_enable_file_deletions",
+          "method": "EnableFileDeletions"
+        },
+        {
+          "name": "rocksdb_flush",
+          "method": "Flush",
+          "overload": [
+            "const FlushOptions &"
+          ]
+        },
+        {
+          "name": "rocksdb_flush_cf",
+          "method": "Flush",
+          "overload": [
+            "const FlushOptions &",
+            "ColumnFamilyHandle *"
+          ]
+        },
+        {
+          "name": "rocksdb_flush_wal",
+          "method": "FlushWAL",
+          "overload": [
+            "bool"
+          ],
+          "param_names": {
+            "0": "sync"
+          }
+        },
+        {
+          "name": "rocksdb_merge",
+          "method": "Merge",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_merge_cf",
+          "method": "Merge",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_pause_background_work",
+          "method": "PauseBackgroundWork"
+        },
+        {
+          "name": "rocksdb_put",
+          "method": "Put",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_put_cf",
+          "method": "Put",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_put_cf_with_ts",
+          "method": "Put",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_put_with_ts",
+          "method": "Put",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_singledelete",
+          "method": "SingleDelete",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_singledelete_cf",
+          "method": "SingleDelete",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_singledelete_cf_with_ts",
+          "method": "SingleDelete",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_singledelete_with_ts",
+          "method": "SingleDelete",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_verify_checksum",
+          "method": "VerifyChecksum",
+          "overload": []
+        },
+        {
+          "name": "rocksdb_verify_file_checksums",
+          "method": "VerifyFileChecksums",
+          "bind": {
+            "0": "ReadOptions()"
+          }
+        },
+        {
+          "name": "rocksdb_write",
+          "method": "Write"
+        }
       ]
     },
     {
@@ -96,12 +295,56 @@
       "struct": "generated",
       "var": "be",
       "methods": [
-        {"name": "rocksdb_backup_engine_create_new_backup", "method": "CreateNewBackup", "overload": ["DB *", "bool", "std::function<void ()>"], "arity": 1},
-        {"name": "rocksdb_backup_engine_create_new_backup_flush", "method": "CreateNewBackup", "overload": ["DB *", "bool", "std::function<void ()>"], "arity": 2},
-        {"name": "rocksdb_backup_engine_purge_old_backups", "method": "PurgeOldBackups"},
-        {"name": "rocksdb_backup_engine_restore_db_from_latest_backup", "method": "RestoreDBFromLatestBackup", "overload": ["const std::string &", "const std::string &", "const RestoreOptions &"], "receiver_const": false, "reason": "shipped with a non-const rocksdb_backup_engine_t*; RestoreDBFromLatestBackup() is const"},
-        {"name": "rocksdb_backup_engine_stop_backup", "method": "StopBackup"},
-        {"name": "rocksdb_backup_engine_verify_backup", "method": "VerifyBackup", "overload": ["BackupID", "bool"], "arity": 1, "receiver_const": false, "reason": "shipped with a non-const rocksdb_backup_engine_t*; VerifyBackup() is const"}
+        {
+          "name": "rocksdb_backup_engine_create_new_backup",
+          "method": "CreateNewBackup",
+          "overload": [
+            "DB *",
+            "bool",
+            "std::function<void ()>"
+          ],
+          "arity": 1
+        },
+        {
+          "name": "rocksdb_backup_engine_create_new_backup_flush",
+          "method": "CreateNewBackup",
+          "overload": [
+            "DB *",
+            "bool",
+            "std::function<void ()>"
+          ],
+          "arity": 2
+        },
+        {
+          "name": "rocksdb_backup_engine_purge_old_backups",
+          "method": "PurgeOldBackups"
+        },
+        {
+          "name": "rocksdb_backup_engine_restore_db_from_latest_backup",
+          "method": "RestoreDBFromLatestBackup",
+          "overload": [
+            "const std::string &",
+            "const std::string &",
+            "const RestoreOptions &"
+          ],
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_backup_engine_t*; RestoreDBFromLatestBackup() is const"
+        },
+        {
+          "name": "rocksdb_backup_engine_stop_backup",
+          "method": "StopBackup"
+        },
+        {
+          "name": "rocksdb_backup_engine_verify_backup",
+          "method": "VerifyBackup",
+          "overload": [
+            "BackupID",
+            "bool"
+          ],
+          "arity": 1,
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_backup_engine_t*; VerifyBackup() is const"
+        }
       ]
     },
     {
@@ -147,21 +390,81 @@
         "owns_rep": true
       },
       "methods": [
-        {"name": "rocksdb_iter_valid", "method": "Valid"},
-        {"name": "rocksdb_iter_seek_to_first", "method": "SeekToFirst"},
-        {"name": "rocksdb_iter_seek_to_last", "method": "SeekToLast"},
-        {"name": "rocksdb_iter_seek", "method": "Seek"},
-        {"name": "rocksdb_iter_seek_for_prev", "method": "SeekForPrev"},
-        {"name": "rocksdb_iter_next", "method": "Next"},
-        {"name": "rocksdb_iter_prev", "method": "Prev"},
-        {"name": "rocksdb_iter_key", "method": "key", "result": "borrow"},
-        {"name": "rocksdb_iter_value", "method": "value", "result": "borrow"},
-        {"name": "rocksdb_iter_timestamp", "method": "timestamp", "result": "borrow"},
-        {"name": "rocksdb_iter_get_error", "method": "status"},
-        {"name": "rocksdb_iter_key_slice", "method": "key", "result": "slice", "doc": ["/* Slice iterator functions: Return rocksdb_slice_t directly for better", " * performance. These functions avoid the overhead of passing output parameters", " * and provide zero-copy access to key/value/timestamp data. faster than", " * traditional rocksdb_iter_key/value/timestamp functions. */"]},
-        {"name": "rocksdb_iter_value_slice", "method": "value", "result": "slice"},
-        {"name": "rocksdb_iter_timestamp_slice", "method": "timestamp", "result": "slice"},
-        {"name": "rocksdb_iter_refresh", "method": "Refresh", "overload": [], "receiver_const": true, "reason": "shipped with a const rocksdb_iterator_t*; Refresh() is not const, which the pointer rep allows"}
+        {
+          "name": "rocksdb_iter_valid",
+          "method": "Valid"
+        },
+        {
+          "name": "rocksdb_iter_seek_to_first",
+          "method": "SeekToFirst"
+        },
+        {
+          "name": "rocksdb_iter_seek_to_last",
+          "method": "SeekToLast"
+        },
+        {
+          "name": "rocksdb_iter_seek",
+          "method": "Seek"
+        },
+        {
+          "name": "rocksdb_iter_seek_for_prev",
+          "method": "SeekForPrev"
+        },
+        {
+          "name": "rocksdb_iter_next",
+          "method": "Next"
+        },
+        {
+          "name": "rocksdb_iter_prev",
+          "method": "Prev"
+        },
+        {
+          "name": "rocksdb_iter_key",
+          "method": "key",
+          "result": "borrow"
+        },
+        {
+          "name": "rocksdb_iter_value",
+          "method": "value",
+          "result": "borrow"
+        },
+        {
+          "name": "rocksdb_iter_timestamp",
+          "method": "timestamp",
+          "result": "borrow"
+        },
+        {
+          "name": "rocksdb_iter_get_error",
+          "method": "status"
+        },
+        {
+          "name": "rocksdb_iter_key_slice",
+          "method": "key",
+          "result": "slice",
+          "doc": [
+            "/* Slice iterator functions: Return rocksdb_slice_t directly for better",
+            " * performance. These functions avoid the overhead of passing output parameters",
+            " * and provide zero-copy access to key/value/timestamp data. faster than",
+            " * traditional rocksdb_iter_key/value/timestamp functions. */"
+          ]
+        },
+        {
+          "name": "rocksdb_iter_value_slice",
+          "method": "value",
+          "result": "slice"
+        },
+        {
+          "name": "rocksdb_iter_timestamp_slice",
+          "method": "timestamp",
+          "result": "slice"
+        },
+        {
+          "name": "rocksdb_iter_refresh",
+          "method": "Refresh",
+          "overload": [],
+          "receiver_const": true,
+          "reason": "shipped with a const rocksdb_iterator_t*; Refresh() is not const, which the pointer rep allows"
+        }
       ]
     },
     {
@@ -175,27 +478,171 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_writebatch_count", "method": "Count", "receiver_const": false, "c_types": {"return": "int"}, "reason": "shipped as int rocksdb_writebatch_count(rocksdb_writebatch_t*); Count() is const and returns uint32_t"},
-        {"name": "rocksdb_writebatch_put_cf_with_ts", "method": "Put", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_merge", "method": "Merge", "overload": ["const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_merge_cf", "method": "Merge", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_singledelete", "method": "SingleDelete", "overload": ["const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_delete_cf", "method": "Delete", "overload": ["ColumnFamilyHandle *", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_delete_cf_with_ts", "method": "Delete", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_singledelete_cf", "method": "SingleDelete", "overload": ["ColumnFamilyHandle *", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_singledelete_cf_with_ts", "method": "SingleDelete", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_delete_range", "method": "DeleteRange", "overload": ["const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_delete_range_cf", "method": "DeleteRange", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_clear", "method": "Clear"},
-        {"name": "rocksdb_writebatch_delete", "method": "Delete", "overload": ["const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_pop_save_point", "method": "PopSavePoint"},
-        {"name": "rocksdb_writebatch_put", "method": "Put", "overload": ["const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_put_cf", "method": "Put", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_put_log_data", "method": "PutLogData", "result": "discard"},
-        {"name": "rocksdb_writebatch_rollback_to_save_point", "method": "RollbackToSavePoint"},
-        {"name": "rocksdb_writebatch_set_save_point", "method": "SetSavePoint"},
-        {"name": "rocksdb_writebatch_verify_checksum", "method": "VerifyChecksum", "receiver_const": false, "reason": "shipped with a non-const rocksdb_writebatch_t*; VerifyChecksum() is const"},
-        {"name": "rocksdb_writebatch_data", "method": "Data", "result": "borrow", "receiver_const": false, "reason": "shipped with a non-const rocksdb_writebatch_t*; Data() is const"}
+        {
+          "name": "rocksdb_writebatch_count",
+          "method": "Count",
+          "receiver_const": false,
+          "c_types": {
+            "return": "int"
+          },
+          "reason": "shipped as int rocksdb_writebatch_count(rocksdb_writebatch_t*); Count() is const and returns uint32_t"
+        },
+        {
+          "name": "rocksdb_writebatch_put_cf_with_ts",
+          "method": "Put",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_merge",
+          "method": "Merge",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_merge_cf",
+          "method": "Merge",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_singledelete",
+          "method": "SingleDelete",
+          "overload": [
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_delete_cf",
+          "method": "Delete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_delete_cf_with_ts",
+          "method": "Delete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_singledelete_cf",
+          "method": "SingleDelete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_singledelete_cf_with_ts",
+          "method": "SingleDelete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_delete_range",
+          "method": "DeleteRange",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_delete_range_cf",
+          "method": "DeleteRange",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_clear",
+          "method": "Clear"
+        },
+        {
+          "name": "rocksdb_writebatch_delete",
+          "method": "Delete",
+          "overload": [
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_pop_save_point",
+          "method": "PopSavePoint"
+        },
+        {
+          "name": "rocksdb_writebatch_put",
+          "method": "Put",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_put_cf",
+          "method": "Put",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_put_log_data",
+          "method": "PutLogData",
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_rollback_to_save_point",
+          "method": "RollbackToSavePoint"
+        },
+        {
+          "name": "rocksdb_writebatch_set_save_point",
+          "method": "SetSavePoint"
+        },
+        {
+          "name": "rocksdb_writebatch_verify_checksum",
+          "method": "VerifyChecksum",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_writebatch_t*; VerifyChecksum() is const"
+        },
+        {
+          "name": "rocksdb_writebatch_data",
+          "method": "Data",
+          "result": "borrow",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_writebatch_t*; Data() is const"
+        }
       ]
     },
     {
@@ -208,20 +655,120 @@
         "owns_rep": true
       },
       "methods": [
-        {"name": "rocksdb_writebatch_wi_clear", "method": "Clear"},
-        {"name": "rocksdb_writebatch_wi_put", "method": "Put", "overload": ["const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_put_cf", "method": "Put", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_merge", "method": "Merge", "overload": ["const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_merge_cf", "method": "Merge", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_delete", "method": "Delete", "overload": ["const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_singledelete", "method": "SingleDelete", "overload": ["const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_delete_cf", "method": "Delete", "overload": ["ColumnFamilyHandle *", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_singledelete_cf", "method": "SingleDelete", "overload": ["ColumnFamilyHandle *", "const Slice &"], "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_delete_range", "method": "DeleteRange", "overload": ["const Slice &", "const Slice &"], "result": "discard", "doc": ["// DO NOT USE - rocksdb_writebatch_wi_delete_range is not yet supported"]},
-        {"name": "rocksdb_writebatch_wi_delete_range_cf", "method": "DeleteRange", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &"], "result": "discard", "doc": ["// DO NOT USE - rocksdb_writebatch_wi_delete_range_cf is not yet supported"]},
-        {"name": "rocksdb_writebatch_wi_put_log_data", "method": "PutLogData", "result": "discard"},
-        {"name": "rocksdb_writebatch_wi_set_save_point", "method": "SetSavePoint"},
-        {"name": "rocksdb_writebatch_wi_rollback_to_save_point", "method": "RollbackToSavePoint"}
+        {
+          "name": "rocksdb_writebatch_wi_clear",
+          "method": "Clear"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_put",
+          "method": "Put",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_put_cf",
+          "method": "Put",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_merge",
+          "method": "Merge",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_merge_cf",
+          "method": "Merge",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_delete",
+          "method": "Delete",
+          "overload": [
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_singledelete",
+          "method": "SingleDelete",
+          "overload": [
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_delete_cf",
+          "method": "Delete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_singledelete_cf",
+          "method": "SingleDelete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ],
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_delete_range",
+          "method": "DeleteRange",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard",
+          "doc": [
+            "// DO NOT USE - rocksdb_writebatch_wi_delete_range is not yet supported"
+          ]
+        },
+        {
+          "name": "rocksdb_writebatch_wi_delete_range_cf",
+          "method": "DeleteRange",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ],
+          "result": "discard",
+          "doc": [
+            "// DO NOT USE - rocksdb_writebatch_wi_delete_range_cf is not yet supported"
+          ]
+        },
+        {
+          "name": "rocksdb_writebatch_wi_put_log_data",
+          "method": "PutLogData",
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_set_save_point",
+          "method": "SetSavePoint"
+        },
+        {
+          "name": "rocksdb_writebatch_wi_rollback_to_save_point",
+          "method": "RollbackToSavePoint"
+        }
       ]
     },
     {
@@ -230,8 +777,14 @@
       "struct": "generated",
       "var": "props",
       "methods": [
-        {"name": "rocksdb_table_properties_has_key_largest_seqno", "method": "HasKeyLargestSeqno"},
-        {"name": "rocksdb_table_properties_has_key_smallest_seqno", "method": "HasKeySmallestSeqno"}
+        {
+          "name": "rocksdb_table_properties_has_key_largest_seqno",
+          "method": "HasKeyLargestSeqno"
+        },
+        {
+          "name": "rocksdb_table_properties_has_key_smallest_seqno",
+          "method": "HasKeySmallestSeqno"
+        }
       ]
     },
     {
@@ -264,7 +817,10 @@
       "struct": "generated",
       "var": "snapshot",
       "methods": [
-        {"name": "rocksdb_snapshot_get_sequence_number", "method": "GetSequenceNumber"}
+        {
+          "name": "rocksdb_snapshot_get_sequence_number",
+          "method": "GetSequenceNumber"
+        }
       ]
     },
     {
@@ -332,11 +888,31 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_options_increase_parallelism", "method": "IncreaseParallelism", "result": "discard"},
-        {"name": "rocksdb_options_optimize_for_point_lookup", "method": "OptimizeForPointLookup", "result": "discard"},
-        {"name": "rocksdb_options_optimize_level_style_compaction", "method": "OptimizeLevelStyleCompaction", "result": "discard"},
-        {"name": "rocksdb_options_optimize_universal_style_compaction", "method": "OptimizeUniversalStyleCompaction", "result": "discard"},
-        {"name": "rocksdb_options_prepare_for_bulk_load", "method": "PrepareForBulkLoad", "result": "discard"}
+        {
+          "name": "rocksdb_options_increase_parallelism",
+          "method": "IncreaseParallelism",
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_options_optimize_for_point_lookup",
+          "method": "OptimizeForPointLookup",
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_options_optimize_level_style_compaction",
+          "method": "OptimizeLevelStyleCompaction",
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_options_optimize_universal_style_compaction",
+          "method": "OptimizeUniversalStyleCompaction",
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_options_prepare_for_bulk_load",
+          "method": "PrepareForBulkLoad",
+          "result": "discard"
+        }
       ]
     },
     {
@@ -372,7 +948,12 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_block_based_options_get_index_mode", "method": "GetEffectiveIndexMode", "receiver_const": false, "reason": "shipped with a non-const rocksdb_block_based_table_options_t*; GetEffectiveIndexMode() is const"}
+        {
+          "name": "rocksdb_block_based_options_get_index_mode",
+          "method": "GetEffectiveIndexMode",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_block_based_table_options_t*; GetEffectiveIndexMode() is const"
+        }
       ]
     },
     {
@@ -437,9 +1018,22 @@
         "receiver_const": true
       },
       "methods": [
-        {"name": "rocksdb_wal_iter_next", "method": "Next"},
-        {"name": "rocksdb_wal_iter_valid", "method": "Valid", "receiver_const": true, "reason": "shipped with a const rocksdb_wal_iterator_t*; Valid() is not const, which the pointer rep allows"},
-        {"name": "rocksdb_wal_iter_status", "method": "status", "receiver_const": true, "reason": "shipped with a const rocksdb_wal_iterator_t*; status() is not const, which the pointer rep allows"}
+        {
+          "name": "rocksdb_wal_iter_next",
+          "method": "Next"
+        },
+        {
+          "name": "rocksdb_wal_iter_valid",
+          "method": "Valid",
+          "receiver_const": true,
+          "reason": "shipped with a const rocksdb_wal_iterator_t*; Valid() is not const, which the pointer rep allows"
+        },
+        {
+          "name": "rocksdb_wal_iter_status",
+          "method": "status",
+          "receiver_const": true,
+          "reason": "shipped with a const rocksdb_wal_iterator_t*; status() is not const, which the pointer rep allows"
+        }
       ]
     },
     {
@@ -550,13 +1144,35 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_cache_disown_data", "method": "DisownData"},
-        {"name": "rocksdb_cache_set_capacity", "method": "SetCapacity"},
-        {"name": "rocksdb_cache_get_capacity", "method": "GetCapacity"},
-        {"name": "rocksdb_cache_get_usage", "method": "GetUsage", "overload": []},
-        {"name": "rocksdb_cache_get_pinned_usage", "method": "GetPinnedUsage"},
-        {"name": "rocksdb_cache_get_table_address_count", "method": "GetTableAddressCount"},
-        {"name": "rocksdb_cache_get_occupancy_count", "method": "GetOccupancyCount"}
+        {
+          "name": "rocksdb_cache_disown_data",
+          "method": "DisownData"
+        },
+        {
+          "name": "rocksdb_cache_set_capacity",
+          "method": "SetCapacity"
+        },
+        {
+          "name": "rocksdb_cache_get_capacity",
+          "method": "GetCapacity"
+        },
+        {
+          "name": "rocksdb_cache_get_usage",
+          "method": "GetUsage",
+          "overload": []
+        },
+        {
+          "name": "rocksdb_cache_get_pinned_usage",
+          "method": "GetPinnedUsage"
+        },
+        {
+          "name": "rocksdb_cache_get_table_address_count",
+          "method": "GetTableAddressCount"
+        },
+        {
+          "name": "rocksdb_cache_get_occupancy_count",
+          "method": "GetOccupancyCount"
+        }
       ]
     },
     {
@@ -569,15 +1185,66 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_write_buffer_manager_enabled", "method": "enabled", "receiver_const": false, "c_types": {"return": "bool"}, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t* and a bool result; enabled() is const"},
-        {"name": "rocksdb_write_buffer_manager_cost_to_cache", "method": "cost_to_cache", "receiver_const": false, "c_types": {"return": "bool"}, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t* and a bool result; cost_to_cache() is const"},
-        {"name": "rocksdb_write_buffer_manager_memory_usage", "method": "memory_usage", "receiver_const": false, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; memory_usage() is const"},
-        {"name": "rocksdb_write_buffer_manager_mutable_memtable_memory_usage", "method": "mutable_memtable_memory_usage", "receiver_const": false, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; mutable_memtable_memory_usage() is const"},
-        {"name": "rocksdb_write_buffer_manager_dummy_entries_in_cache_usage", "method": "dummy_entries_in_cache_usage", "receiver_const": false, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; dummy_entries_in_cache_usage() is const"},
-        {"name": "rocksdb_write_buffer_manager_buffer_size", "method": "buffer_size", "receiver_const": false, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; buffer_size() is const"},
-        {"name": "rocksdb_write_buffer_manager_set_buffer_size", "method": "SetBufferSize"},
-        {"name": "rocksdb_write_buffer_manager_set_allow_stall", "method": "SetAllowStall", "c_types": {"new_allow_stall": "bool"}, "reason": "shipped with a bool parameter instead of unsigned char"},
-        {"name": "rocksdb_write_buffer_manager_flush_policy", "method": "flush_policy", "receiver_const": false, "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; flush_policy() is const"}
+        {
+          "name": "rocksdb_write_buffer_manager_enabled",
+          "method": "enabled",
+          "receiver_const": false,
+          "c_types": {
+            "return": "bool"
+          },
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t* and a bool result; enabled() is const"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_cost_to_cache",
+          "method": "cost_to_cache",
+          "receiver_const": false,
+          "c_types": {
+            "return": "bool"
+          },
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t* and a bool result; cost_to_cache() is const"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_memory_usage",
+          "method": "memory_usage",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; memory_usage() is const"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_mutable_memtable_memory_usage",
+          "method": "mutable_memtable_memory_usage",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; mutable_memtable_memory_usage() is const"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_dummy_entries_in_cache_usage",
+          "method": "dummy_entries_in_cache_usage",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; dummy_entries_in_cache_usage() is const"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_buffer_size",
+          "method": "buffer_size",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; buffer_size() is const"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_set_buffer_size",
+          "method": "SetBufferSize"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_set_allow_stall",
+          "method": "SetAllowStall",
+          "c_types": {
+            "new_allow_stall": "bool"
+          },
+          "reason": "shipped with a bool parameter instead of unsigned char"
+        },
+        {
+          "name": "rocksdb_write_buffer_manager_flush_policy",
+          "method": "flush_policy",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_write_buffer_manager_t*; flush_policy() is const"
+        }
       ]
     },
     {
@@ -590,16 +1257,54 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_sst_file_manager_set_max_allowed_space_usage", "method": "SetMaxAllowedSpaceUsage"},
-        {"name": "rocksdb_sst_file_manager_set_compaction_buffer_size", "method": "SetCompactionBufferSize"},
-        {"name": "rocksdb_sst_file_manager_is_max_allowed_space_reached", "method": "IsMaxAllowedSpaceReached", "c_types": {"return": "bool"}, "reason": "shipped with a bool result instead of unsigned char"},
-        {"name": "rocksdb_sst_file_manager_is_max_allowed_space_reached_including_compactions", "method": "IsMaxAllowedSpaceReachedIncludingCompactions", "c_types": {"return": "bool"}, "reason": "shipped with a bool result instead of unsigned char"},
-        {"name": "rocksdb_sst_file_manager_get_total_size", "method": "GetTotalSize"},
-        {"name": "rocksdb_sst_file_manager_get_delete_rate_bytes_per_second", "method": "GetDeleteRateBytesPerSecond"},
-        {"name": "rocksdb_sst_file_manager_set_delete_rate_bytes_per_second", "method": "SetDeleteRateBytesPerSecond"},
-        {"name": "rocksdb_sst_file_manager_get_max_trash_db_ratio", "method": "GetMaxTrashDBRatio"},
-        {"name": "rocksdb_sst_file_manager_set_max_trash_db_ratio", "method": "SetMaxTrashDBRatio"},
-        {"name": "rocksdb_sst_file_manager_get_total_trash_size", "method": "GetTotalTrashSize"}
+        {
+          "name": "rocksdb_sst_file_manager_set_max_allowed_space_usage",
+          "method": "SetMaxAllowedSpaceUsage"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_set_compaction_buffer_size",
+          "method": "SetCompactionBufferSize"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_is_max_allowed_space_reached",
+          "method": "IsMaxAllowedSpaceReached",
+          "c_types": {
+            "return": "bool"
+          },
+          "reason": "shipped with a bool result instead of unsigned char"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_is_max_allowed_space_reached_including_compactions",
+          "method": "IsMaxAllowedSpaceReachedIncludingCompactions",
+          "c_types": {
+            "return": "bool"
+          },
+          "reason": "shipped with a bool result instead of unsigned char"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_get_total_size",
+          "method": "GetTotalSize"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_get_delete_rate_bytes_per_second",
+          "method": "GetDeleteRateBytesPerSecond"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_set_delete_rate_bytes_per_second",
+          "method": "SetDeleteRateBytesPerSecond"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_get_max_trash_db_ratio",
+          "method": "GetMaxTrashDBRatio"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_set_max_trash_db_ratio",
+          "method": "SetMaxTrashDBRatio"
+        },
+        {
+          "name": "rocksdb_sst_file_manager_get_total_trash_size",
+          "method": "GetTotalTrashSize"
+        }
       ]
     },
     {
@@ -631,8 +1336,19 @@
       "struct": "manual",
       "var": "handle",
       "methods": [
-        {"name": "rocksdb_column_family_handle_get_id", "method": "GetID", "receiver_const": false, "reason": "shipped with a non-const rocksdb_column_family_handle_t*; GetID() is const"},
-        {"name": "rocksdb_column_family_handle_get_name", "method": "GetName", "result": "copy", "receiver_const": false, "reason": "shipped with a non-const rocksdb_column_family_handle_t*; GetName() is const"}
+        {
+          "name": "rocksdb_column_family_handle_get_id",
+          "method": "GetID",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_column_family_handle_t*; GetID() is const"
+        },
+        {
+          "name": "rocksdb_column_family_handle_get_name",
+          "method": "GetName",
+          "result": "copy",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_column_family_handle_t*; GetName() is const"
+        }
       ]
     },
     {
@@ -731,8 +1447,14 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_trace_reader_reset", "method": "Reset"},
-        {"name": "rocksdb_trace_reader_close", "method": "Close"}
+        {
+          "name": "rocksdb_trace_reader_reset",
+          "method": "Reset"
+        },
+        {
+          "name": "rocksdb_trace_reader_close",
+          "method": "Close"
+        }
       ]
     },
     {
@@ -756,8 +1478,14 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_replayer_prepare", "method": "Prepare"},
-        {"name": "rocksdb_replayer_get_header_timestamp", "method": "GetHeaderTimestamp"}
+        {
+          "name": "rocksdb_replayer_prepare",
+          "method": "Prepare"
+        },
+        {
+          "name": "rocksdb_replayer_get_header_timestamp",
+          "method": "GetHeaderTimestamp"
+        }
       ]
     },
     {
@@ -802,15 +1530,70 @@
         "owns_rep": true
       },
       "methods": [
-        {"name": "rocksdb_sstfilewriter_open", "method": "Open", "arity": 1},
-        {"name": "rocksdb_sstfilewriter_add", "method": "Put", "overload": ["const Slice &", "const Slice &"]},
-        {"name": "rocksdb_sstfilewriter_put", "method": "Put", "overload": ["const Slice &", "const Slice &"]},
-        {"name": "rocksdb_sstfilewriter_put_with_ts", "method": "Put", "overload": ["const Slice &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_sstfilewriter_merge", "method": "Merge"},
-        {"name": "rocksdb_sstfilewriter_delete", "method": "Delete", "overload": ["const Slice &"]},
-        {"name": "rocksdb_sstfilewriter_delete_with_ts", "method": "Delete", "overload": ["const Slice &", "const Slice &"]},
-        {"name": "rocksdb_sstfilewriter_delete_range", "method": "DeleteRange", "overload": ["const Slice &", "const Slice &"]},
-        {"name": "rocksdb_sstfilewriter_finish", "method": "Finish", "bind": {"file_info": "nullptr"}}
+        {
+          "name": "rocksdb_sstfilewriter_open",
+          "method": "Open",
+          "arity": 1
+        },
+        {
+          "name": "rocksdb_sstfilewriter_add",
+          "method": "Put",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_sstfilewriter_put",
+          "method": "Put",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_sstfilewriter_put_with_ts",
+          "method": "Put",
+          "overload": [
+            "const Slice &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_sstfilewriter_merge",
+          "method": "Merge"
+        },
+        {
+          "name": "rocksdb_sstfilewriter_delete",
+          "method": "Delete",
+          "overload": [
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_sstfilewriter_delete_with_ts",
+          "method": "Delete",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_sstfilewriter_delete_range",
+          "method": "DeleteRange",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_sstfilewriter_finish",
+          "method": "Finish",
+          "bind": {
+            "file_info": "nullptr"
+          }
+        }
       ]
     },
     {
@@ -833,7 +1616,10 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_perfcontext_reset", "method": "Reset"}
+        {
+          "name": "rocksdb_perfcontext_reset",
+          "method": "Reset"
+        }
       ]
     },
     {
@@ -863,16 +1649,91 @@
       "struct": "generated",
       "var": "txn_db",
       "methods": [
-        {"name": "rocksdb_transactiondb_delete", "method": "Delete", "overload": ["const WriteOptions &", "const Slice &"]},
-        {"name": "rocksdb_transactiondb_delete_cf", "method": "Delete", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &"]},
-        {"name": "rocksdb_transactiondb_flush", "method": "Flush", "overload": ["const FlushOptions &"]},
-        {"name": "rocksdb_transactiondb_flush_cf", "method": "Flush", "overload": ["const FlushOptions &", "ColumnFamilyHandle *"]},
-        {"name": "rocksdb_transactiondb_flush_wal", "method": "FlushWAL", "overload": ["bool"]},
-        {"name": "rocksdb_transactiondb_merge", "method": "Merge", "overload": ["const WriteOptions &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_transactiondb_merge_cf", "method": "Merge", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_transactiondb_put", "method": "Put", "overload": ["const WriteOptions &", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_transactiondb_put_cf", "method": "Put", "overload": ["const WriteOptions &", "ColumnFamilyHandle *", "const Slice &", "const Slice &"]},
-        {"name": "rocksdb_transactiondb_write", "method": "Write", "overload": ["const WriteOptions &", "WriteBatch *"]}
+        {
+          "name": "rocksdb_transactiondb_delete",
+          "method": "Delete",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_delete_cf",
+          "method": "Delete",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_flush",
+          "method": "Flush",
+          "overload": [
+            "const FlushOptions &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_flush_cf",
+          "method": "Flush",
+          "overload": [
+            "const FlushOptions &",
+            "ColumnFamilyHandle *"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_flush_wal",
+          "method": "FlushWAL",
+          "overload": [
+            "bool"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_merge",
+          "method": "Merge",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_merge_cf",
+          "method": "Merge",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_put",
+          "method": "Put",
+          "overload": [
+            "const WriteOptions &",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_put_cf",
+          "method": "Put",
+          "overload": [
+            "const WriteOptions &",
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transactiondb_write",
+          "method": "Write",
+          "overload": [
+            "const WriteOptions &",
+            "WriteBatch *"
+          ]
+        }
       ]
     },
     {
@@ -896,22 +1757,112 @@
         "owns_rep": true
       },
       "methods": [
-        {"name": "rocksdb_transaction_prepare", "method": "Prepare"},
-        {"name": "rocksdb_transaction_rebuild_from_writebatch", "method": "RebuildFromWriteBatch"},
-        {"name": "rocksdb_transaction_set_commit_timestamp", "method": "SetCommitTimestamp", "param_names": {"0": "commit_timestamp"}, "result": "discard"},
-        {"name": "rocksdb_transaction_set_read_timestamp_for_validation", "method": "SetReadTimestampForValidation", "param_names": {"0": "read_timestamp"}, "result": "discard"},
-        {"name": "rocksdb_transaction_commit", "method": "Commit"},
-        {"name": "rocksdb_transaction_delete", "method": "Delete", "overload": ["const Slice &"]},
-        {"name": "rocksdb_transaction_delete_cf", "method": "Delete", "overload": ["ColumnFamilyHandle *", "const Slice &", "const bool"], "arity": 2},
-        {"name": "rocksdb_transaction_merge", "method": "Merge", "overload": ["const Slice &", "const Slice &"]},
-        {"name": "rocksdb_transaction_merge_cf", "method": "Merge", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &", "const bool"], "arity": 3},
-        {"name": "rocksdb_transaction_put", "method": "Put", "overload": ["const Slice &", "const Slice &"]},
-        {"name": "rocksdb_transaction_put_cf", "method": "Put", "overload": ["ColumnFamilyHandle *", "const Slice &", "const Slice &", "const bool"], "arity": 3},
-        {"name": "rocksdb_transaction_put_log_data", "method": "PutLogData"},
-        {"name": "rocksdb_transaction_rollback", "method": "Rollback"},
-        {"name": "rocksdb_transaction_rollback_to_savepoint", "method": "RollbackToSavePoint"},
-        {"name": "rocksdb_transaction_set_savepoint", "method": "SetSavePoint"},
-        {"name": "rocksdb_transaction_get_name", "method": "GetName", "result": "copy", "receiver_const": false, "reason": "shipped with a non-const rocksdb_transaction_t*; GetName() is const"}
+        {
+          "name": "rocksdb_transaction_prepare",
+          "method": "Prepare"
+        },
+        {
+          "name": "rocksdb_transaction_rebuild_from_writebatch",
+          "method": "RebuildFromWriteBatch"
+        },
+        {
+          "name": "rocksdb_transaction_set_commit_timestamp",
+          "method": "SetCommitTimestamp",
+          "param_names": {
+            "0": "commit_timestamp"
+          },
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_transaction_set_read_timestamp_for_validation",
+          "method": "SetReadTimestampForValidation",
+          "param_names": {
+            "0": "read_timestamp"
+          },
+          "result": "discard"
+        },
+        {
+          "name": "rocksdb_transaction_commit",
+          "method": "Commit"
+        },
+        {
+          "name": "rocksdb_transaction_delete",
+          "method": "Delete",
+          "overload": [
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transaction_delete_cf",
+          "method": "Delete",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const bool"
+          ],
+          "arity": 2
+        },
+        {
+          "name": "rocksdb_transaction_merge",
+          "method": "Merge",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transaction_merge_cf",
+          "method": "Merge",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &",
+            "const bool"
+          ],
+          "arity": 3
+        },
+        {
+          "name": "rocksdb_transaction_put",
+          "method": "Put",
+          "overload": [
+            "const Slice &",
+            "const Slice &"
+          ]
+        },
+        {
+          "name": "rocksdb_transaction_put_cf",
+          "method": "Put",
+          "overload": [
+            "ColumnFamilyHandle *",
+            "const Slice &",
+            "const Slice &",
+            "const bool"
+          ],
+          "arity": 3
+        },
+        {
+          "name": "rocksdb_transaction_put_log_data",
+          "method": "PutLogData"
+        },
+        {
+          "name": "rocksdb_transaction_rollback",
+          "method": "Rollback"
+        },
+        {
+          "name": "rocksdb_transaction_rollback_to_savepoint",
+          "method": "RollbackToSavePoint"
+        },
+        {
+          "name": "rocksdb_transaction_set_savepoint",
+          "method": "SetSavePoint"
+        },
+        {
+          "name": "rocksdb_transaction_get_name",
+          "method": "GetName",
+          "result": "copy",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_transaction_t*; GetName() is const"
+        }
       ]
     },
     {
@@ -934,7 +1885,16 @@
         "owns_rep": true
       },
       "methods": [
-        {"name": "rocksdb_checkpoint_create", "method": "CreateCheckpoint", "overload": ["const std::string &", "uint64_t", "uint64_t *"], "arity": 2}
+        {
+          "name": "rocksdb_checkpoint_create",
+          "method": "CreateCheckpoint",
+          "overload": [
+            "const std::string &",
+            "uint64_t",
+            "uint64_t *"
+          ],
+          "arity": 2
+        }
       ]
     },
     {
@@ -943,7 +1903,10 @@
       "struct": "generated",
       "var": "otxn_db",
       "methods": [
-        {"name": "rocksdb_optimistictransactiondb_write", "method": "Write"}
+        {
+          "name": "rocksdb_optimistictransactiondb_write",
+          "method": "Write"
+        }
       ]
     },
     {
@@ -967,7 +1930,12 @@
         "owns_rep": false
       },
       "methods": [
-        {"name": "rocksdb_optimistictransactiondb_lock_buckets_approximate_memory_usage", "method": "ApproximateMemoryUsage", "receiver_const": false, "reason": "shipped with a non-const rocksdb_optimistictransactiondb_lock_buckets_t*; ApproximateMemoryUsage() is const"}
+        {
+          "name": "rocksdb_optimistictransactiondb_lock_buckets_approximate_memory_usage",
+          "method": "ApproximateMemoryUsage",
+          "receiver_const": false,
+          "reason": "shipped with a non-const rocksdb_optimistictransactiondb_lock_buckets_t*; ApproximateMemoryUsage() is const"
+        }
       ]
     },
     {
@@ -1109,20 +2077,96 @@
       "struct": "manual",
       "var": "env",
       "methods": [
-        {"name": "rocksdb_env_set_background_threads", "method": "SetBackgroundThreads", "arity": 1},
-        {"name": "rocksdb_env_get_background_threads", "method": "GetBackgroundThreads", "arity": 0},
-        {"name": "rocksdb_env_set_bottom_priority_background_threads", "method": "SetBackgroundThreads", "bind": {"pri": "Env::BOTTOM"}},
-        {"name": "rocksdb_env_get_bottom_priority_background_threads", "method": "GetBackgroundThreads", "bind": {"pri": "Env::BOTTOM"}},
-        {"name": "rocksdb_env_set_high_priority_background_threads", "method": "SetBackgroundThreads", "bind": {"pri": "Env::HIGH"}},
-        {"name": "rocksdb_env_get_high_priority_background_threads", "method": "GetBackgroundThreads", "bind": {"pri": "Env::HIGH"}},
-        {"name": "rocksdb_env_set_low_priority_background_threads", "method": "SetBackgroundThreads", "bind": {"pri": "Env::LOW"}},
-        {"name": "rocksdb_env_get_low_priority_background_threads", "method": "GetBackgroundThreads", "bind": {"pri": "Env::LOW"}},
-        {"name": "rocksdb_env_join_all_threads", "method": "WaitForJoin"},
-        {"name": "rocksdb_env_lower_thread_pool_io_priority", "method": "LowerThreadPoolIOPriority", "arity": 0},
-        {"name": "rocksdb_env_lower_high_priority_thread_pool_io_priority", "method": "LowerThreadPoolIOPriority", "bind": {"0": "Env::HIGH"}},
-        {"name": "rocksdb_env_lower_thread_pool_cpu_priority", "method": "LowerThreadPoolCPUPriority", "overload": ["Priority"], "arity": 0},
-        {"name": "rocksdb_env_lower_high_priority_thread_pool_cpu_priority", "method": "LowerThreadPoolCPUPriority", "overload": ["Priority"], "bind": {"0": "Env::HIGH"}},
-        {"name": "rocksdb_create_dir_if_missing", "method": "CreateDirIfMissing"}
+        {
+          "name": "rocksdb_env_set_background_threads",
+          "method": "SetBackgroundThreads",
+          "arity": 1
+        },
+        {
+          "name": "rocksdb_env_get_background_threads",
+          "method": "GetBackgroundThreads",
+          "arity": 0
+        },
+        {
+          "name": "rocksdb_env_set_bottom_priority_background_threads",
+          "method": "SetBackgroundThreads",
+          "bind": {
+            "pri": "Env::BOTTOM"
+          }
+        },
+        {
+          "name": "rocksdb_env_get_bottom_priority_background_threads",
+          "method": "GetBackgroundThreads",
+          "bind": {
+            "pri": "Env::BOTTOM"
+          }
+        },
+        {
+          "name": "rocksdb_env_set_high_priority_background_threads",
+          "method": "SetBackgroundThreads",
+          "bind": {
+            "pri": "Env::HIGH"
+          }
+        },
+        {
+          "name": "rocksdb_env_get_high_priority_background_threads",
+          "method": "GetBackgroundThreads",
+          "bind": {
+            "pri": "Env::HIGH"
+          }
+        },
+        {
+          "name": "rocksdb_env_set_low_priority_background_threads",
+          "method": "SetBackgroundThreads",
+          "bind": {
+            "pri": "Env::LOW"
+          }
+        },
+        {
+          "name": "rocksdb_env_get_low_priority_background_threads",
+          "method": "GetBackgroundThreads",
+          "bind": {
+            "pri": "Env::LOW"
+          }
+        },
+        {
+          "name": "rocksdb_env_join_all_threads",
+          "method": "WaitForJoin"
+        },
+        {
+          "name": "rocksdb_env_lower_thread_pool_io_priority",
+          "method": "LowerThreadPoolIOPriority",
+          "arity": 0
+        },
+        {
+          "name": "rocksdb_env_lower_high_priority_thread_pool_io_priority",
+          "method": "LowerThreadPoolIOPriority",
+          "bind": {
+            "0": "Env::HIGH"
+          }
+        },
+        {
+          "name": "rocksdb_env_lower_thread_pool_cpu_priority",
+          "method": "LowerThreadPoolCPUPriority",
+          "overload": [
+            "Priority"
+          ],
+          "arity": 0
+        },
+        {
+          "name": "rocksdb_env_lower_high_priority_thread_pool_cpu_priority",
+          "method": "LowerThreadPoolCPUPriority",
+          "overload": [
+            "Priority"
+          ],
+          "bind": {
+            "0": "Env::HIGH"
+          }
+        },
+        {
+          "name": "rocksdb_create_dir_if_missing",
+          "method": "CreateDirIfMissing"
+        }
       ]
     },
     {
