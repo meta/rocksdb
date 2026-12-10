@@ -796,7 +796,7 @@ def _dump_record(struct_name: str, header: Path) -> dict:
                     # Work through the "kind" of the sub, implement use of the comments.
                     # Remove each kind from the loop when we're done, then remove the loop.
                     if (
-                        sub.get("kind") in ("FieldDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXRecordDecl")
+                        sub.get("kind") in ("CXXMethodDecl", "CXXConstructorDecl", "CXXRecordDecl")
                     ):
                         for child in sub.get("inner", []):
                             if (
@@ -834,23 +834,45 @@ def _declaration_comments(node: dict) -> list[list[str]]:
                         paras.append(texts)
             return paras       
 
-def discover_fields(family: FamilyConfig) -> list[tuple[str, str, list[list[str]]]]:
+class FamilyField:
+    def __init__(self, name: str, type: str, comments: list[list[str]]):
+        self.name = name
+        self.type = type
+        self.comments = comments
+
+class Family:
+    def __init__(self, config: FamilyConfig):
+        self.config = config
+        self.struct_comments = dict([])
+        self.fields = []
+
+    def struct(self, name: str, comment: list[list[str]]):
+        self.struct_comments[name] = comment
+
+    def field(self, f: FamilyField):
+        self.fields.append(f)
+
+def discover_fields(family: FamilyConfig) -> Family:
     # Include fields inherited from public base classes that are not themselves
     # managed families, so a family whose fields live in a shared base (e.g.
     # BackupEngineOptions : CheckpointOrBackupEngineOptions) still exposes them.
     # Base fields precede own fields, matching C++ subobject layout. Managed
     # bases are skipped so each managed family owns exactly its own fields (e.g.
     # ColumnFamilyOptions does not absorb AdvancedColumnFamilyOptions).
-    fields: list[tuple[str, str, list[list[str]]]] = []
     seen_bases: set[str] = set()
+    discovered_family = Family(family)
 
     def collect(struct_name: str) -> None:
         node = _dump_record(struct_name, family.header)
+        record_comments = _declaration_comments(node)
+        
         for base_name in _public_base_names(node):
             if base_name in MANAGED_FAMILY_NAMES or base_name in seen_bases:
                 continue
             seen_bases.add(base_name)
             collect(base_name)
+
+        discovered_family.struct(struct_name, _declaration_comments(node))
         # Members of an anonymous union are accessed as direct members. Clang
         # emits the unnamed union record followed by an implicit unnamed
         # FieldDecl for it.
@@ -878,8 +900,8 @@ def discover_fields(family: FamilyConfig) -> list[tuple[str, str, list[list[str]
             else:
                 members = []
             for member in members:
-                comments = _declaration_comments(child)
-                fields.append(
+                comments = _declaration_comments(member)
+                discovered_family.field(
                     (
                         member["name"],
                         _normalize_qual_type(
@@ -890,8 +912,7 @@ def discover_fields(family: FamilyConfig) -> list[tuple[str, str, list[list[str]
                 )
 
     collect(family.struct_name)
-    return fields
-
+    return discovered_family.fields
 
 def collect_function_names(root_file: Path, include_re: re.Pattern[str]) -> set[str]:
     names = set(FUNCTION_RE.findall(root_file.read_text()))
