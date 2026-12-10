@@ -68,7 +68,12 @@ void AddOptionValues(const std::string& options_string,
 
 }  // namespace
 
-bool ToDouble(const std::string& text, double* value) {
+bool ToDouble(const std::string& text, double* value,
+              bool allow_bool_conversion) {
+  if (allow_bool_conversion && (text == "true" || text == "false")) {
+    *value = text == "true" ? 1 : 0;
+    return true;
+  }
   // strtod, like RocksDB's own parsing of double options (ParseDouble()), so
   // both read option values the same way in any process locale.
   if (text.empty()) {
