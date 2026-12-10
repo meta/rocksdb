@@ -21,7 +21,8 @@
     [
       {
         "comment": "ReadOptions"
-      } {
+      },
+      {
         "records": {
           "ReadOptions": [
             [

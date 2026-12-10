@@ -201,6 +201,8 @@ class JSONOutputRenderer:
                 trimmed_comments[k] = v
                 empty = False
         if not empty:
+            if len(self.lines) > 0:
+                        self.lines.append(",")
             self.lines.extend(render_json(dict([("records", trimmed_comments)])))
 
     def comment(self, s: str):

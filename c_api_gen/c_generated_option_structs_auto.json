@@ -9351,7 +9351,8 @@
       },
       {
         "comment": "WriteOptions"
-      } {
+      },
+      {
         "records": {
           "WriteOptions": [
             [
@@ -9738,7 +9739,8 @@
       },
       {
         "comment": "FlushOptions"
-      } {
+      },
+      {
         "records": {
           "FlushOptions": [
             [
@@ -9965,7 +9967,8 @@
       },
       {
         "comment": "EnvOptions"
-      } {
+      },
+      {
         "records": {
           "EnvOptions": [
             [
@@ -10325,7 +10328,8 @@
       },
       {
         "comment": "TraceOptions"
-      } {
+      },
+      {
         "records": {
           "TraceOptions": [
             [
@@ -10521,7 +10525,8 @@
       },
       {
         "comment": "BlockCacheTraceOptions"
-      } {
+      },
+      {
         "records": {
           "BlockCacheTraceOptions": [
             [
@@ -10561,7 +10566,8 @@
       },
       {
         "comment": "BlockCacheTraceWriterOptions"
-      } {
+      },
+      {
         "records": {
           "BlockCacheTraceWriterOptions": [
             [
@@ -10591,7 +10597,8 @@
       },
       {
         "comment": "CompactionOptions"
-      } {
+      },
+      {
         "records": {
           "CompactionOptions": [
             [
@@ -10777,7 +10784,8 @@
       },
       {
         "comment": "CompactRangeOptions"
-      } {
+      },
+      {
         "records": {
           "CompactRangeOptions": [
             [
@@ -10932,7 +10940,8 @@
       },
       {
         "comment": "IngestExternalFileOptions"
-      } {
+      },
+      {
         "records": {
           "IngestExternalFileOptions": [
             [
@@ -11682,7 +11691,8 @@
       },
       {
         "comment": "ImportColumnFamilyOptions"
-      } {
+      },
+      {
         "records": {
           "ImportColumnFamilyOptions": [
             [
@@ -11739,7 +11749,8 @@
       },
       {
         "comment": "SizeApproximationOptions"
-      } {
+      },
+      {
         "records": {
           "SizeApproximationOptions": [
             [
@@ -12049,7 +12060,8 @@
       },
       {
         "comment": "GetColumnFamilyMetaDataOptions"
-      } {
+      },
+      {
         "records": {
           "GetColumnFamilyMetaDataOptions": [
             [
@@ -12117,7 +12129,8 @@
       },
       {
         "comment": "BlockBasedTableOptions"
-      } {
+      },
+      {
         "records": {
           "BlockBasedTableOptions": [
             [
@@ -14278,7 +14291,8 @@
       },
       {
         "comment": "BackupEngineOptions"
-      } {
+      },
+      {
         "records": {
           "CheckpointOrBackupEngineOptions": [
             [
@@ -14878,7 +14892,8 @@
       },
       {
         "comment": "CreateBackupOptions"
-      } {
+      },
+      {
         "records": {
           "CreateCheckpointOrBackupOptions": [
             [
@@ -16109,7 +16124,8 @@
       },
       {
         "comment": "OptimisticTransactionOptions"
-      } {
+      },
+      {
         "records": {
           "OptimisticTransactionOptions": [
             [
