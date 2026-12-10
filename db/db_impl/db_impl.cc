@@ -9473,10 +9473,34 @@ Status DBImpl::CreateColumnFamilyWithImport(
       if (status.ok()) {
         auto* edit = import_job.edit();
         edit->MarkForegroundOperation();
+        // AddFile() tracks the largest sequence number of the imported files
+        // in the edit. Read it before LogAndApply(), which can replace it with
+        // the DB's last sequence number.
+        const SequenceNumber max_imported_seq =
+            edit->HasLastSequence() ? edit->GetLastSequence() : 0;
         status = versions_->LogAndApply(cfd, read_options, write_options, edit,
                                         &mutex_, directories_.GetDbDir());
         if (status.ok()) {
           InstallSuperVersionForConfigChange(cfd, &sv_context);
+          // The memtable of the new column family was created before the
+          // import, with the DB's last sequence number at that time as its
+          // earliest sequence number. ImportColumnFamilyJob::Run() can raise
+          // the DB's last sequence number to the largest sequence number of
+          // the imported files. A scan right after the import, with no write,
+          // then reads at the largest imported sequence number. That number is
+          // above the memtable's earliest sequence number, and an imported
+          // file holds entries at it. A range tombstone that read-path
+          // conversion (min_tombstones_for_range_conversion) inserts must have
+          // a larger sequence number than every entry of an older sorted run,
+          // so the memtable's ingest seqno barrier is raised to the largest
+          // imported sequence number, as IngestExternalFiles() does. No other
+          // thread has the handle of the new column family before this
+          // function returns, so no read of it runs before the barrier is set.
+          // The barrier is raised also when conversion is off, because
+          // SetOptions() can turn it on later.
+          if (max_imported_seq > 0) {
+            cfd->mem()->BumpIngestSeqnoBarrier(max_imported_seq);
+          }
         }
       }
 
