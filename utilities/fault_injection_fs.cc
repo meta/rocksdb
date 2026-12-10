@@ -285,14 +285,16 @@ TestFSWritableFile::TestFSWritableFile(const std::string& fname,
                                        const FileOptions& file_opts,
                                        std::unique_ptr<FSWritableFile>&& f,
                                        FaultInjectionTestFS* fs,
-                                       bool reopened_for_write)
+                                       bool reopened_for_write,
+                                       const std::string& atomic_temp_name)
     : state_(fname),
       file_opts_(file_opts),
       target_(std::move(f)),
       should_forward_close_(true),
       fs_(fs),
       unsync_data_loss_(fs_->InjectUnsyncedDataLoss()),
-      reopened_for_write_(reopened_for_write) {
+      reopened_for_write_(reopened_for_write),
+      atomic_temp_name_(atomic_temp_name) {
   assert(target_ != nullptr);
   assert(state_.pos_at_last_append_ == 0);
   assert(state_.pos_at_last_sync_ == 0);
@@ -312,7 +314,20 @@ TestFSWritableFile::~TestFSWritableFile() {
     ThreadStatusUtil::SetThreadOperation(
         ThreadStatus::OperationType::OP_UNKNOWN);
   }
-  CloseImpl(IOOptions(), nullptr).PermitUncheckedError();
+  if (IsAtomicReplace()) {
+    // If the caller destroys the file without calling Close(), drop the
+    // buffered data and delete the hidden temp file, so that nothing is
+    // published (contract property 5 of kAtomicReplaceOnClose). After the first
+    // Close() call, should_forward_close_ is false: that call already published
+    // the file or cleaned up, also when it returned an error.
+    MutexLock l(&mutex_);
+    if (should_forward_close_) {
+      should_forward_close_ = false;
+      DiscardAtomicFile(IOOptions(), nullptr /* dbg */);
+    }
+  } else {
+    CloseImpl(IOOptions(), nullptr).PermitUncheckedError();
+  }
   if (thread_op != ThreadStatus::OperationType::OP_UNKNOWN) {
     ThreadStatusUtil::SetThreadOperation(thread_op);
   }
@@ -337,7 +352,7 @@ IOStatus TestFSWritableFile::Append(const Slice& data, const IOOptions& options,
     return s;
   }
 
-  if (target_->use_direct_io() || !unsync_data_loss_) {
+  if (!IsAtomicReplace() && (target_->use_direct_io() || !unsync_data_loss_)) {
     // TODO(hx235): buffer data for direct IO write to simulate data loss like
     // non-direct IO write
     s = target_->Append(data, options, dbg);
@@ -392,7 +407,7 @@ IOStatus TestFSWritableFile::Append(
     return IOStatus::Corruption(msg);
   }
 
-  if (target_->use_direct_io() || !unsync_data_loss_) {
+  if (!IsAtomicReplace() && (target_->use_direct_io() || !unsync_data_loss_)) {
     // TODO(hx235): buffer data for direct IO write to simulate data loss like
     // non-direct IO write
     s = target_->Append(data, options, dbg);
@@ -423,7 +438,11 @@ IOStatus TestFSWritableFile::Truncate(uint64_t size, const IOOptions& options,
     return s;
   }
 
-  s = target_->Truncate(size, options, dbg);
+  if (IsAtomicReplace()) {
+    state_.buffer_.resize(static_cast<size_t>(size));
+  } else {
+    s = target_->Truncate(size, options, dbg);
+  }
   if (s.ok()) {
     state_.pos_at_last_append_ = size;
   }
@@ -440,6 +459,11 @@ IOStatus TestFSWritableFile::PositionedAppend(const Slice& data,
   }
   if (fs_->ShouldDataCorruptionBeforeWrite()) {
     return IOStatus::Corruption("Data is corrupted!");
+  }
+  if (IsAtomicReplace()) {
+    // RocksDB writes CURRENT, IDENTITY and OPTIONS files with Append() only.
+    return IOStatus::NotSupported(
+        "PositionedAppend on an atomic-replace file: " + state_.filename_);
   }
   IOStatus s = ValidateWrite("PositionedAppend");
   if (!s.ok()) {
@@ -472,6 +496,11 @@ IOStatus TestFSWritableFile::PositionedAppend(
   }
   if (fs_->ShouldDataCorruptionBeforeWrite()) {
     return IOStatus::Corruption("Data is corrupted!");
+  }
+  if (IsAtomicReplace()) {
+    // RocksDB writes CURRENT, IDENTITY and OPTIONS files with Append() only.
+    return IOStatus::NotSupported(
+        "PositionedAppend on an atomic-replace file: " + state_.filename_);
   }
   IOStatus s = ValidateWrite("PositionedAppend");
   if (!s.ok()) {
@@ -529,12 +558,27 @@ IOStatus TestFSWritableFile::CloseImpl(const IOOptions& options,
   // close attempt even if fault injection aborts the metadata close path.
   fs_->WritableFileClosed(state_);
   if (!fs_->IsFilesystemActive()) {
+    if (IsAtomicReplace()) {
+      DiscardAtomicFile(options, dbg);
+    }
     return fs_->GetError();
   }
   IOStatus io_s = fs_->MaybeInjectThreadLocalError(
       FaultInjectionIOType::kMetadataWrite, options, "Close", state_.filename_);
   if (!io_s.ok()) {
+    if (IsAtomicReplace()) {
+      if (fs_->InjectCloseErrorAfterPublish()) {
+        // The file is published, but the caller sees the injected error.
+        IOStatus publish_s = PublishAtomicFile(options, dbg);
+        return publish_s.ok() ? io_s : publish_s;
+      }
+      DiscardAtomicFile(options, dbg);
+    }
     return io_s;
+  }
+
+  if (IsAtomicReplace()) {
+    return PublishAtomicFile(options, dbg);
   }
 
   // Drop buffered data that was never synced because close is not a syncing
@@ -542,6 +586,60 @@ IOStatus TestFSWritableFile::CloseImpl(const IOOptions& options,
   state_.buffer_.resize(0);
   io_s = target_->Close(options, dbg);
   return io_s;
+}
+
+IOStatus TestFSWritableFile::PublishAtomicFile(const IOOptions& options,
+                                               IODebugContext* dbg) {
+  assert(IsAtomicReplace());
+  IOStatus io_s = target_->Append(state_.buffer_, options, dbg);
+  if (io_s.ok()) {
+    io_s = target_->Sync(options, dbg);
+  }
+  if (io_s.ok()) {
+    // CloseImpl() has already cleared should_forward_close_, so this is the
+    // only Close() of target_. DiscardAtomicFile() below skips it.
+    target_open_ = false;
+    io_s = target_->Close(options, dbg);
+  }
+  if (io_s.ok()) {
+    // A whitebox crash test can kill here and leave the complete hidden temp
+    // file, with the old file still under the final name.
+    TEST_KILL_RANDOM_WITH_WEIGHT("FaultInjectionTestFS::PublishAtomicFile:0",
+                                 REDUCE_ODDS2);
+    // Rename on the target directly, so that this file system does not track
+    // the published file.
+    io_s = fs_->target()->RenameFile(atomic_temp_name_, state_.filename_,
+                                     options, dbg);
+  }
+  state_.buffer_.clear();
+  if (io_s.ok()) {
+    // Forget the crash state of an older file with this name, so that a
+    // simulated crash does not delete or revert the published file.
+    fs_->UntrackFile(state_.filename_);
+    fs_->ReleaseAtomicFile(state_.filename_);
+  } else {
+    DiscardAtomicFile(options, dbg);
+  }
+  return io_s;
+}
+
+void TestFSWritableFile::DiscardAtomicFile(const IOOptions& options,
+                                           IODebugContext* dbg) {
+  assert(IsAtomicReplace());
+  state_.buffer_.clear();
+  // Cleanup after a failure or without a Close(). The file is not published
+  // either way, so the status of the cleanup does not matter. The calls pass
+  // the IOOptions of the caller, because a target file system can check them.
+  // For example, the db_stress file system checks that io_activity matches
+  // the operation of the thread.
+  if (target_open_) {
+    target_open_ = false;
+    target_->Close(options, dbg).PermitUncheckedError();
+  }
+  fs_->target()
+      ->DeleteFile(atomic_temp_name_, options, dbg)
+      .PermitUncheckedError();
+  fs_->ReleaseAtomicFile(state_.filename_);
 }
 
 IOStatus TestFSWritableFile::Flush(const IOOptions&, IODebugContext*) {
@@ -557,6 +655,11 @@ IOStatus TestFSWritableFile::Sync(const IOOptions& options,
   MutexLock l(&mutex_);
   if (!fs_->IsFilesystemActive()) {
     return fs_->GetError();
+  }
+  if (IsAtomicReplace()) {
+    // An atomic-replace file keeps its data in memory until Close(), and a
+    // sync must not publish it (contract property 1 of kAtomicReplaceOnClose).
+    return IOStatus::OK();
   }
   if (target_->use_direct_io()) {
     // For Direct IO mode, we don't buffer anything in TestFSWritableFile.
@@ -578,6 +681,10 @@ IOStatus TestFSWritableFile::RangeSync(uint64_t offset, uint64_t nbytes,
   MutexLock l(&mutex_);
   if (!fs_->IsFilesystemActive()) {
     return fs_->GetError();
+  }
+  if (IsAtomicReplace()) {
+    // See Sync().
+    return IOStatus::OK();
   }
   // Assumes caller passes consecutive byte ranges.
   uint64_t sync_limit = offset + nbytes;
@@ -1130,6 +1237,17 @@ IOStatus FaultInjectionTestFS::NewWritableFile(
     return GetError();
   }
 
+  if (HasFileOpenContract(file_opts.open_contract,
+                          FileOpenContract::kAtomicReplaceOnClose)) {
+    if (!AtomicReplaceOnClose()) {
+      return IOStatus::InvalidArgument(
+          "FaultInjectionTestFS: kAtomicReplaceOnClose requested outside the "
+          "atomic-replace mode",
+          fname);
+    }
+    return NewAtomicReplaceFile(fname, file_opts, result, dbg);
+  }
+
   if (IsFilesystemDirectWritable()) {
     return target()->NewWritableFile(fname, file_opts, result, dbg);
   }
@@ -1163,6 +1281,69 @@ IOStatus FaultInjectionTestFS::NewWritableFile(
       // dropping unsynced files.
       list[dir_and_name.second] = kNewFileNoOverwrite;
     }
+  }
+  return io_s;
+}
+
+void FaultInjectionTestFS::ReleaseAtomicFile(const std::string& fname) {
+  MutexLock l(&mutex_);
+  open_atomic_files_.erase(fname);
+}
+
+bool FaultInjectionTestFS::InjectCloseErrorAfterPublish() {
+  ErrorContext* ctx = GetErrorContextFromFaultInjectionIOType(
+      FaultInjectionIOType::kMetadataWrite);
+  return ctx != nullptr && ctx->rand.OneIn(2);
+}
+
+IOStatus FaultInjectionTestFS::NewAtomicReplaceFile(
+    const std::string& fname, const FileOptions& file_opts,
+    std::unique_ptr<FSWritableFile>* result, IODebugContext* dbg) {
+  if (!IsFilesystemDirectWritable()) {
+    IOStatus io_s = MaybeInjectThreadLocalError(
+        FaultInjectionIOType::kWrite, file_opts.io_options, "NewWritableFile",
+        fname, {}, FaultInjectionTestFS::ErrorOperation::kOpen);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
+  {
+    // Two open handles of one name would share the hidden temp file, and one
+    // could overwrite the file that the other published. open_atomic_files_
+    // holds the names of the open atomic-replace files. The check compares the
+    // names as strings, so it does not catch two spellings of one path, such as
+    // "db/CURRENT" and "db//CURRENT". RocksDB builds these names from one DB
+    // path, so it never uses two spellings.
+    MutexLock l(&mutex_);
+    if (!open_atomic_files_.insert(fname).second) {
+      return IOStatus::IOError(
+          "FaultInjectionTestFS: atomic-replace file is already open", fname);
+    }
+  }
+  // The hidden temp file is in the directory of the final file. A name without
+  // a directory part, such as "CURRENT", gets a temp name without one.
+  const size_t slash = fname.find_last_of("/\\");
+  const size_t base_pos = slash == std::string::npos ? 0 : slash + 1;
+  const std::string temp_name = fname.substr(0, base_pos) +
+                                kAtomicTempFilePrefix + fname.substr(base_pos);
+  // Close() writes the whole content with one append, which may not be
+  // aligned for direct IO.
+  FileOptions temp_opts(file_opts);
+  temp_opts.use_direct_writes = false;
+  IOStatus io_s = target()->NewWritableFile(temp_name, temp_opts, result, dbg);
+  if (io_s.ok()) {
+    // The open does not add the final name to open_managed_files_, the map of
+    // open writable files that this file system tracks for simulated crashes.
+    // The append and close callbacks (WritableFileAppended() and
+    // WritableFileClosed()) act only on names in that map, so they keep the
+    // crash state of an older, closed file with this name: its entries in
+    // db_file_state_ and dir_to_new_files_since_last_sync_.
+    // PublishAtomicFile() removes that state after a successful rename.
+    result->reset(new TestFSWritableFile(fname, file_opts, std::move(*result),
+                                         this, /*reopened_for_write=*/false,
+                                         temp_name));
+  } else {
+    ReleaseAtomicFile(fname);
   }
   return io_s;
 }
