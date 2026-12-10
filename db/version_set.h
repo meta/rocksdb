@@ -1543,18 +1543,20 @@ class VersionSet {
       int max_file_opening_threads = 1);
 
   // Commits flush results, like LogAndApply(). edit_lists[i] holds the flush
-  // edits of cfds[i], and the last edit of edit_lists.back() is `wal_edit`, an
-  // otherwise empty edit. `wal_edit` is completed in the MANIFEST write that
-  // includes it, after every earlier MANIFEST write has been applied, with the
-  // resulting min_log_number_to_keep and, with
-  // track_and_verify_wals_in_manifest, the deletion of older WALs. A column
-  // family with no unflushed data counts as needing no WAL older than the
-  // current one (see SetCurrentWalNumber()), whatever its log number.
+  // edits of cfds[i], which commit the flush of its memtables up to and
+  // including newest_flushed_memtables[i] (nullptr if none). The last edit of
+  // edit_lists.back() is `wal_edit`, an otherwise empty edit. `wal_edit` is
+  // completed in the MANIFEST write that includes it, after every earlier
+  // MANIFEST write has been applied, with the resulting min_log_number_to_keep
+  // and, with track_and_verify_wals_in_manifest, the deletion of older WALs. A
+  // column family with no unflushed data counts as needing no WAL older than
+  // the current one (see SetCurrentWalNumber()), whatever its log number.
   // `prep_tracker` is required with allow_2pc.
   // REQUIRES: *mu is held on entry.
   Status LogAndApplyFlushResults(
       const autovector<ColumnFamilyData*>& cfds,
       const autovector<autovector<VersionEdit*>>& edit_lists,
+      const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables,
       VersionEdit* wal_edit, LogsWithPrepTracker* prep_tracker,
       const ReadOptions& read_options, const WriteOptions& write_options,
       InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
@@ -2331,11 +2333,21 @@ class VersionSet {
   struct WalEditToFill {
     VersionEdit* wal_edit;
     LogsWithPrepTracker* prep_tracker;
+    // Parallel to the column families of the call
+    const autovector<const ReadOnlyMemTable*>* newest_flushed_memtables;
   };
-  // Per column family, the largest log number set by the edits so far in the
+  // Per column family, the log numbers set by the edits so far in the
   // MANIFEST write being prepared.
   using BatchLogNumbers =
       autovector<std::pair<const ColumnFamilyData*, uint64_t>>;
+  // What the edits so far in the MANIFEST write being prepared change for the
+  // WALs that recovery needs.
+  struct BatchUpdates {
+    BatchLogNumbers log_numbers;
+    // Per column family, the newest memtable whose flush is committed.
+    // Memtables commit oldest first, so the older memtables are committed too.
+    autovector<const ReadOnlyMemTable*> newest_flushed_memtables;
+  };
 
   Status LogAndApplyImpl(
       const autovector<ColumnFamilyData*>& column_family_datas,
@@ -2352,15 +2364,15 @@ class VersionSet {
   static uint64_t LogNumberAfterBatch(const ColumnFamilyData& cfd,
                                       const BatchLogNumbers& batch_log_numbers);
   // The min_log_number_to_keep for recovery after the edits in
-  // `batch_log_numbers`. `prep_tracker` is required with allow_2pc.
+  // `batch_updates`. `prep_tracker` is required with allow_2pc.
   // REQUIRES: DB mutex held.
-  uint64_t ComputeMinLogNumberToKeep(const BatchLogNumbers& batch_log_numbers,
+  uint64_t ComputeMinLogNumberToKeep(const BatchUpdates& batch_updates,
                                      LogsWithPrepTracker* prep_tracker) const;
   // Sets the WAL fields of `wal_edit_to_fill.wal_edit` for recovery after the
-  // edits in `batch_log_numbers`.
+  // edits in `batch_updates`.
   // REQUIRES: DB mutex held.
   void FillWalEdit(const WalEditToFill& wal_edit_to_fill,
-                   const BatchLogNumbers& batch_log_numbers) const;
+                   const BatchUpdates& batch_updates) const;
 
   void LogAndApplyCFHelper(VersionEdit* edit,
                            SequenceNumber* max_last_sequence);

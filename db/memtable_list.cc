@@ -708,8 +708,9 @@ Status MemTableList::TryInstallMemtableFlushResults(
         edit_list.push_back(&wal_edit);
         // this can release and reacquire the mutex.
         s = vset->LogAndApplyFlushResults(
-            {cfd}, {edit_list}, &wal_edit, prep_tracker, read_options,
-            write_options, mu, db_directory, {manifest_write_cb});
+            {cfd}, {edit_list}, {memtables_to_flush.back()}, &wal_edit,
+            prep_tracker, read_options, write_options, mu, db_directory,
+            {manifest_write_cb});
       } else {
         // If write_edit is false (e.g: successful mempurge),
         // then remove old memtables, wake up manifest write queue threads,
@@ -923,12 +924,16 @@ void MemTableList::RemoveMemTablesOrRestoreFlags(
 }
 
 uint64_t MemTableList::PrecomputeMinLogContainingPrepSection(
-    uint64_t log_number) const {
+    const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables) const {
   uint64_t min_log = 0;
 
+  // From the newest memtable
   for (auto& m : current_->memlist_) {
-    if (IsFlushed(*m, log_number)) {
-      continue;
+    if (std::find(newest_flushed_memtables.begin(),
+                  newest_flushed_memtables.end(),
+                  m) != newest_flushed_memtables.end()) {
+      // It and the older memtables are flushed
+      break;
     }
 
     auto log = m->GetMinLogContainingPrepSection();
@@ -941,13 +946,13 @@ uint64_t MemTableList::PrecomputeMinLogContainingPrepSection(
   return min_log;
 }
 
-bool MemTableList::HasUnflushedData(uint64_t log_number) const {
-  for (const ReadOnlyMemTable* m : current_->memlist_) {
-    if (!IsFlushed(*m, log_number)) {
-      return true;
-    }
-  }
-  return false;
+bool MemTableList::HasUnflushedData(
+    const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables) const {
+  const auto& memlist = current_->memlist_;
+  return !memlist.empty() &&
+         std::find(newest_flushed_memtables.begin(),
+                   newest_flushed_memtables.end(),
+                   memlist.front()) == newest_flushed_memtables.end();
 }
 
 // Commit a successful atomic flush in the manifest file.
@@ -1003,6 +1008,7 @@ Status InstallMemtableAtomicFlushResults(
   Status s;
 
   autovector<autovector<VersionEdit*>> edit_lists;
+  autovector<const ReadOnlyMemTable*> newest_flushed_memtables;
   uint32_t num_entries = 0;
   for (const auto mems : mems_list) {
     assert(mems != nullptr);
@@ -1011,6 +1017,7 @@ Status InstallMemtableAtomicFlushResults(
     edits.emplace_back((*mems)[0]->GetEdits());
     ++num_entries;
     edit_lists.emplace_back(edits);
+    newest_flushed_memtables.push_back(mems->back());
   }
 
   VersionEdit wal_edit;
@@ -1031,9 +1038,10 @@ Status InstallMemtableAtomicFlushResults(
   }
 
   // this can release and reacquire the mutex.
-  s = vset->LogAndApplyFlushResults(cfds, edit_lists, &wal_edit, prep_tracker,
-                                    read_options, write_options, mu,
-                                    db_directory, /*manifest_wcbs=*/{});
+  s = vset->LogAndApplyFlushResults(cfds, edit_lists, newest_flushed_memtables,
+                                    &wal_edit, prep_tracker, read_options,
+                                    write_options, mu, db_directory,
+                                    /*manifest_wcbs=*/{});
 
   for (size_t k = 0; k != cfds.size(); ++k) {
     auto* imm = (imm_lists == nullptr) ? cfds[k]->imm() : imm_lists->at(k);

@@ -328,9 +328,9 @@ uint64_t DBImpl::TEST_FindMinPrepLogReferencedByMemTable() {
     if (cfd->IsDropped()) {
       continue;
     }
-    for (uint64_t log :
-         {cfd->imm()->PrecomputeMinLogContainingPrepSection(/*log_number=*/0),
-          cfd->mem()->GetMinLogContainingPrepSection()}) {
+    for (uint64_t log : {cfd->imm()->PrecomputeMinLogContainingPrepSection(
+                             /*newest_flushed_memtables=*/{}),
+                         cfd->mem()->GetMinLogContainingPrepSection()}) {
       if (log > 0 && (min_log == 0 || log < min_log)) {
         min_log = log;
       }

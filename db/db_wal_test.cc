@@ -3066,19 +3066,21 @@ TEST_F(DBWALTest, FlushAcrossWalSwitchThenTornWal) {
   CreateAndReopenWithCF({"one"}, options);
 
   std::atomic<int> flush_calls{0};
-  std::atomic<bool> power_lost{false};
   SyncPoint::GetInstance()->LoadDependency(
       {{"DBImpl::FlushMemTableToOutputFile:AfterPickMemtables",
         "DBWALTest::FlushAcrossWalSwitchThenTornWal:BeforeSwitch"},
        {"DBWALTest::FlushAcrossWalSwitchThenTornWal:AfterSwitch",
-        "FlushJob::WriteLevel0Table"}});
+        "FlushJob::WriteLevel0Table"},
+       {"DBWALTest::FlushAcrossWalSwitchThenTornWal:PowerLost",
+        "DBWALTest::FlushAcrossWalSwitchThenTornWal:WaitForPowerLoss"}});
   // The power loss happens when the next flush job starts, before it syncs
   // the WAL that the switch closed.
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::BackgroundCallFlush:start", [&](void* /*arg*/) {
         if (flush_calls.fetch_add(1) == 1) {
           fault_fs->SetFilesystemActive(false);
-          power_lost.store(true);
+          TEST_SYNC_POINT(
+              "DBWALTest::FlushAcrossWalSwitchThenTornWal:PowerLost");
         }
       });
   SyncPoint::GetInstance()->EnableProcessing();
@@ -3096,9 +3098,8 @@ TEST_F(DBWALTest, FlushAcrossWalSwitchThenTornWal) {
   ASSERT_OK(db_->Flush(flush_options, handles_[0]));
   ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), torn_wal);
   TEST_SYNC_POINT("DBWALTest::FlushAcrossWalSwitchThenTornWal:AfterSwitch");
-  while (!power_lost.load()) {
-    env_->SleepForMicroseconds(1000);
-  }
+  TEST_SYNC_POINT(
+      "DBWALTest::FlushAcrossWalSwitchThenTornWal:WaitForPowerLoss");
   Close();
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();

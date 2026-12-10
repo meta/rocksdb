@@ -5726,15 +5726,29 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       WaitForPendingWrites();
       // Once the drop is applied, min_log_number_to_keep can reach the current
       // WAL without the flush that would have synced the WAL directory (see
-      // SyncClosedWals()), and older WALs can be purged. Make the current
-      // WAL's directory entry durable first, or recovery can find no WAL,
-      // which track_and_verify_wals reports as corruption. The current WAL
-      // cannot change while this thread holds the write thread.
-      mutex_.Unlock();
-      s = directories_.GetWalDir()->FsyncWithDirOptions(
-          IOOptions(), nullptr,
-          DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
-      mutex_.Lock();
+      // SyncClosedWals()), and older WALs can be purged. With
+      // track_and_verify_wals, make the current WAL's directory entry durable
+      // first, or recovery can find no WAL and report corruption. Without it,
+      // losing the entry of a WAL that was never synced loses only unsynced
+      // data. The current WAL cannot change while this thread holds the write
+      // thread.
+      bool sync_wal_dir = false;
+      if (immutable_db_options_.track_and_verify_wals) {
+        InstrumentedMutexLock wl(&wal_write_mutex_);
+        sync_wal_dir = !wal_dir_synced_;
+      }
+      if (sync_wal_dir) {
+        mutex_.Unlock();
+        // Not kNewFileSynced, with which btrfs skips the directory fsync,
+        // because the WAL itself might not be synced.
+        s = directories_.GetWalDir()->FsyncWithDirOptions(IOOptions(), nullptr,
+                                                          DirFsyncOptions());
+        mutex_.Lock();
+        if (s.ok()) {
+          InstrumentedMutexLock wl(&wal_write_mutex_);
+          wal_dir_synced_ = true;
+        }
+      }
       if (s.ok()) {
         s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                    &mutex_, directories_.GetDbDir());

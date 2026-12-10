@@ -477,19 +477,22 @@ class MemTableList {
 
   // Returns the WAL number of the oldest WAL that contains a prepared
   // transaction that corresponds to the content in this MemTableList, skipping
-  // memtables flushed as of column family log number `log_number` (see
-  // HasUnflushedData()). 0 skips none.
-  uint64_t PrecomputeMinLogContainingPrepSection(uint64_t log_number) const;
+  // memtables counted as flushed by `newest_flushed_memtables` (see
+  // HasUnflushedData()).
+  uint64_t PrecomputeMinLogContainingPrepSection(
+      const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables)
+      const;
 
-  // Returns whether a memtable in the list is not flushed as of column family
-  // log number `log_number`: its flush has not completed, or its
-  // GetNextLogNumber() is larger. A memtable holds data only from WALs older
-  // than its GetNextLogNumber(), which the edit that commits it sets as the
-  // log number. Memtables commit oldest first, so one that counts as flushed
-  // before its own commit was sealed while the WAL was empty, with the same
-  // GetNextLogNumber() as the one before, and holds no data from any WAL.
+  // Returns whether a memtable in the list is not flushed, counting as flushed
+  // the memtables up to and including one in `newest_flushed_memtables`.
+  // Memtables commit oldest first, so if one of them is committed, so are the
+  // older ones. Only commits count: a memtable whose flush has completed but
+  // is not committed can still hold data that needs a WAL, even when it was
+  // sealed in the same WAL as the memtable before it. For example, a 2PC
+  // commit written without the WAL needs the WAL of its prepare.
   // REQUIRES: db mutex held.
-  bool HasUnflushedData(uint64_t log_number) const;
+  bool HasUnflushedData(const autovector<const ReadOnlyMemTable*>&
+                            newest_flushed_memtables) const;
 
   uint64_t GetEarliestMemTableID() const {
     auto& memlist = current_->memlist_;
@@ -585,11 +588,6 @@ class MemTableList {
 
   // DB mutex held
   void InstallNewVersion();
-
-  // See HasUnflushedData()
-  static bool IsFlushed(const ReadOnlyMemTable& m, uint64_t log_number) {
-    return m.flush_completed_ && m.GetNextLogNumber() <= log_number;
-  }
 
   // DB mutex held
   // Called after writing to MANIFEST
