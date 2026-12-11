@@ -7121,7 +7121,7 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
   // LSM Version, so they do not need a VersionBuilder.
   assert(builder || edit->IsWalManipulation() ||
          edit->IsOptionsFileManipulation());
-  return builder ? builder->Apply(edit) : Status::OK();
+  return builder ? builder->ApplyForManifestWrite(edit) : Status::OK();
 }
 
 FileOptions VersionSet::GetFileOptionsForManifestWrite() const {

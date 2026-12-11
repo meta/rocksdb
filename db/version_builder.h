@@ -112,6 +112,13 @@ class VersionBuilder {
   //======= End of APIs only used by VersionEditPointInTime==========//
 
  private:
+  friend class VersionSet;
+
+  // Every base field read by CheckConsistency() must remain unchanged through
+  // SaveTo(). Use only on a builder local to a single DB-mutex-held MANIFEST
+  // batch.
+  Status ApplyForManifestWrite(const VersionEdit* edit);
+
   class Rep;
   std::unique_ptr<Rep> rep_;
 };
