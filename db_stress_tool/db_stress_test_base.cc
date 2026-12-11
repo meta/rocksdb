@@ -6897,6 +6897,31 @@ void StressTest::Reopen(ThreadState* thread) {
         s, "Error re-enabling auto compactions after MANIFEST verification");
   }
 
+  // With a compaction filter, Open() keeps auto compactions off until the
+  // first VerifyDb() has run, and the driver turns them on before the
+  // operations start (see ShouldDisableAutoCompactionsBeforeVerifyDb()). A
+  // reopen runs no VerifyDb(), so turn them on here. Otherwise they stay off
+  // for the rest of the run.
+  if (ShouldDisableAutoCompactionsBeforeVerifyDb()) {
+    Status s = EnableAutoCompaction();
+    DB_STRESS_ASSERT_OK_MSG(s,
+                            "Error re-enabling auto compactions after reopen");
+  }
+  // Every column family must now use the auto compaction setting of the
+  // flags.
+  for (ColumnFamilyHandle* cfh : column_families_) {
+    if (db_->GetOptions(cfh).disable_auto_compactions !=
+        FLAGS_disable_auto_compactions) {
+      fprintf(stderr,
+              "Auto compactions of column family %s are %s after reopen, but "
+              "--disable_auto_compactions=%d\n",
+              cfh->GetName().c_str(),
+              FLAGS_disable_auto_compactions ? "on" : "off",
+              FLAGS_disable_auto_compactions ? 1 : 0);
+      std::abort();
+    }
+  }
+
   if (thread->shared->GetStressTest()->MightHaveUnsyncedDataLoss() &&
       IsStateTracked()) {
     Status s = thread->shared->SaveAtAndAfter(db_);
