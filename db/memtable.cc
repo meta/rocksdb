@@ -17,6 +17,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_partition_manager.h"
@@ -190,6 +191,91 @@ void ReadOnlyMemTable::ReleaseProtectedSealedBlobFiles() {
   protected_blob_file_numbers_.clear();
 }
 
+namespace {
+// Returns the name of the first enabled option that a key-owning rep (see
+// MemTableRep::OwnsKeys()) cannot serve, or nullptr if there is none:
+// - inplace_update_support, paranoid_memory_checks and
+//   memtable_verify_per_key_checksum_on_seek read or rewrite entries through
+//   the encoded-entry layout;
+// - a user comparator with timestamps: MaybeUpdateNewestUDT keeps a pointer to
+//   the inserted key, which a key-owning rep does not keep stable;
+// - allow_concurrent_memtable_write (a DB option, true by default): key-owning
+//   reps are single-writer. DB::Open rejects it for a factory whose
+//   IsInsertConcurrentlySupported() is false (see
+//   CheckConcurrentWritesSupported). Read-only, secondary and follower
+//   instances do not validate options, so there this check decides the rep.
+const char* OptionNeedingEncodedEntries(
+    const ImmutableOptions& ioptions, const ImmutableMemTableOptions& moptions,
+    const MemTable::KeyComparator& comparator) {
+  if (moptions.inplace_update_support) {
+    return "inplace_update_support";
+  }
+  if (moptions.paranoid_memory_checks) {
+    return "paranoid_memory_checks";
+  }
+  if (moptions.memtable_verify_per_key_checksum_on_seek) {
+    return "memtable_verify_per_key_checksum_on_seek";
+  }
+  if (comparator.user_comparator()->timestamp_size() > 0) {
+    return "a user comparator with timestamps";
+  }
+  if (ioptions.allow_concurrent_memtable_write) {
+    return "allow_concurrent_memtable_write";
+  }
+  return nullptr;
+}
+
+// Chooses the point-key memtable rep: the factory's rep, or a skip list when
+// the rep owns its keys and OptionNeedingEncodedEntries() names an option it
+// cannot serve. MemPurge needs no fallback: only its sampling
+// (MemTable::UniqueRandomSample()) reads encoded entries, and FlushJob::Run
+// skips MemPurge when a flushed memtable owns its keys.
+MemTableRep* CreateMemTableRepWithFallback(
+    const ImmutableOptions& ioptions,
+    const MutableCFOptions& mutable_cf_options,
+    const ImmutableMemTableOptions& moptions,
+    const MemTable::KeyComparator& comparator, Allocator* arena,
+    uint32_t column_family_id) {
+  MemTableRepFactory* factory = ioptions.memtable_factory.get();
+  const SliceTransform* transform = mutable_cf_options.prefix_extractor.get();
+  const char* incompatible_option =
+      OptionNeedingEncodedEntries(ioptions, moptions, comparator);
+  const bool needs_encoded_entries = incompatible_option != nullptr;
+  auto skip_list_fallback = [&](const char* reason) {
+    ROCKS_LOG_WARN(ioptions.logger,
+                   "%s. This setting is in use: %s, which such a rep does "
+                   "not support; falling back to a skip list.",
+                   reason, incompatible_option);
+    return SkipListFactory().CreateMemTableRep(
+        comparator, arena, transform, ioptions.logger, column_family_id);
+  };
+
+  // Deciding from the factory's OwnsKeys() before building avoids building a
+  // key-owning rep only to discard it.
+  if (factory->OwnsKeys() && needs_encoded_entries) {
+    return skip_list_fallback(
+        "A memtable rep that owns its keys was requested");
+  }
+  MemTableRep* rep = factory->CreateMemTableRep(
+      comparator, arena, transform, ioptions.logger, column_family_id);
+
+  // The check above trusts the factory, but MemTable follows the rep's own
+  // OwnsKeys() (table_owns_keys_). A factory that does not override
+  // MemTableRepFactory::OwnsKeys() while its reps own keys would skip the check
+  // and leave a key-owning rep in use with these features (for example
+  // MemTable::Update would rewrite an entry that holds no key). Check the rep
+  // that was built too, so the fallback does not depend on the factory being
+  // right. Only a misbehaving factory reaches the discard below; the rep's
+  // arena allocations, if any, stay with this memtable's arena.
+  if (rep->OwnsKeys() && needs_encoded_entries) {
+    delete rep;
+    return skip_list_fallback(
+        "A memtable rep owns its keys but its factory's OwnsKeys() is false");
+  }
+  return rep;
+}
+}  // namespace
+
 MemTable::MemTable(const InternalKeyComparator& cmp,
                    const ImmutableOptions& ioptions,
                    const MutableCFOptions& mutable_cf_options,
@@ -207,9 +293,9 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                  ? &mem_tracker_
                  : nullptr,
              mutable_cf_options.memtable_huge_page_size),
-      table_(ioptions.memtable_factory->CreateMemTableRep(
-          comparator_, &arena_, mutable_cf_options.prefix_extractor.get(),
-          ioptions.logger, column_family_id)),
+      table_(CreateMemTableRepWithFallback(ioptions, mutable_cf_options,
+                                           moptions_, comparator_, &arena_,
+                                           column_family_id)),
       // range del table must support concurrent inserts
       range_del_table_(SkipListFactory().CreateMemTableRep(
           comparator_, &arena_, nullptr /* transform */, ioptions.logger,
@@ -245,6 +331,10 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
               ? std::bind(&MemTable::ValidateKey, this, std::placeholders::_1,
                           std::placeholders::_2)
               : std::function<Status(const char*, bool)>(nullptr)) {
+  // CreateMemTableRepWithFallback has already chosen a skip list over a
+  // key-owning rep when the column family needs the encoded-entry layout, so
+  // the rep's OwnsKeys() is the final word here.
+  table_owns_keys_ = table_->OwnsKeys();
   UpdateFlushState();
   // something went wrong if we need to flush before inserting anything
   assert(!ShouldScheduleFlush());
@@ -399,6 +489,23 @@ void MemTable::UpdateOldestKeyTime() {
   }
 }
 
+namespace {
+Status ChecksumMismatchStatus(const Slice& user_key, ValueType type,
+                              SequenceNumber seq, bool allow_data_in_errors) {
+  std::string msg(
+      "Corrupted memtable entry, per key-value checksum verification "
+      "failed.");
+  if (allow_data_in_errors) {
+    msg.append("Unrecognized value type: " +
+               std::to_string(static_cast<int>(type)) + ". ");
+    msg.append("User key: " + user_key.ToString(/*hex=*/true) + ". ");
+    msg.append("seq: " + std::to_string(seq) + ".");
+  }
+  return Status::Corruption(msg.c_str());
+}
+
+}  // namespace
+
 Status MemTable::VerifyEntryChecksum(const char* entry,
                                      uint32_t protection_bytes_per_key,
                                      bool allow_data_in_errors) {
@@ -435,16 +542,46 @@ Status MemTable::VerifyEntryChecksum(const char* entry,
           .ProtectS(seq)
           .Verify(static_cast<uint8_t>(protection_bytes_per_key), checksum_ptr);
   if (!match) {
-    std::string msg(
-        "Corrupted memtable entry, per key-value checksum verification "
-        "failed.");
-    if (allow_data_in_errors) {
-      msg.append("Unrecognized value type: " +
-                 std::to_string(static_cast<int>(type)) + ". ");
-      msg.append("User key: " + user_key.ToString(/*hex=*/true) + ". ");
-      msg.append("seq: " + std::to_string(seq) + ".");
-    }
-    return Status::Corruption(msg.c_str());
+    return ChecksumMismatchStatus(user_key, type, seq, allow_data_in_errors);
+  }
+  return Status::OK();
+}
+
+// The same steps as the const char* overload, which keeps its own copy so
+// that it makes one call per entry.
+Status MemTable::VerifyEntryChecksum(const MemTableRep::EntryView& entry,
+                                     uint32_t protection_bytes_per_key,
+                                     bool allow_data_in_errors) {
+  if (protection_bytes_per_key == 0) {
+    return Status::OK();
+  }
+  const Slice& internal_key = entry.internal_key;
+  if (internal_key.size() < 8) {
+    return Status::Corruption("Memtable entry internal key length too short.");
+  }
+  Slice user_key(internal_key.data(), internal_key.size() - 8);
+
+  const uint64_t tag = DecodeFixed64(user_key.data() + user_key.size());
+  ValueType type;
+  SequenceNumber seq;
+  UnPackSequenceAndType(tag, &seq, &type);
+
+  uint32_t value_length = 0;
+  const char* value_ptr =
+      GetVarint32Ptr(entry.value_part, entry.value_part + 5, &value_length);
+  if (value_ptr == nullptr) {
+    return Status::Corruption("Unable to parse internal key value");
+  }
+  Slice value = Slice(value_ptr, value_length);
+
+  const char* checksum_ptr = value_ptr + value_length;
+  bool match =
+      ProtectionInfo64()
+          .ProtectKVO(user_key, value, type)
+          .ProtectS(seq)
+          .Verify(static_cast<uint8_t>(protection_bytes_per_key), checksum_ptr);
+  if (!match) {
+    return ChecksumMismatchStatus(user_key, type, seq, allow_data_in_errors);
   }
   return Status::OK();
 }
@@ -488,10 +625,23 @@ const char* EncodeKey(std::string* scratch, const Slice& target) {
   return scratch->data();
 }
 
-class MemTableIterator : public InternalIterator {
- public:
+// Shared by both MemTableIteratorImpl instantiations, so callers name Kind
+// without picking one.
+struct MemTableIteratorKind {
   enum Kind { kPointEntries, kRangeDelEntries };
-  MemTableIterator(
+};
+
+// kOwnsKeys selects how keys and values are read: from encoded entries
+// (false), or through MemTableRep::Iterator::entry() for a key-owning rep
+// (true), whose keys may be rebuilt on each move. Each instantiation is final,
+// so calls between its own methods (for example key() from write_unix_time()
+// and NextAndGetResult()) are direct, and neither has a per-call branch on
+// key ownership.
+template <bool kOwnsKeys>
+class MemTableIteratorImpl final : public InternalIterator,
+                                   public MemTableIteratorKind {
+ public:
+  MemTableIteratorImpl(
       Kind kind, const MemTable& mem, const ReadOptions& read_options,
       UnownedPtr<const SeqnoToTimeMapping> seqno_to_time_mapping = nullptr,
       Arena* arena = nullptr,
@@ -531,15 +681,16 @@ class MemTableIterator : public InternalIterator {
       assert(kind == kPointEntries);
       iter_ = mem.table_->GetIterator(arena);
     }
+    assert(kOwnsKeys == (kind == kPointEntries && mem.table_owns_keys_));
     status_.PermitUncheckedError();
   }
   // No copying allowed
-  MemTableIterator(const MemTableIterator&) = delete;
-  void operator=(const MemTableIterator&) = delete;
-  MemTableIterator(MemTableIterator&&) = delete;
-  void operator=(MemTableIterator&&) = delete;
+  MemTableIteratorImpl(const MemTableIteratorImpl&) = delete;
+  void operator=(const MemTableIteratorImpl&) = delete;
+  MemTableIteratorImpl(MemTableIteratorImpl&&) = delete;
+  void operator=(MemTableIteratorImpl&&) = delete;
 
-  ~MemTableIterator() override {
+  ~MemTableIteratorImpl() override {
 #ifndef NDEBUG
     // Assert that the MemTableIterator is never deleted while
     // Pinning is Enabled.
@@ -674,7 +825,11 @@ class MemTableIterator : public InternalIterator {
   }
   Slice key() const override {
     assert(Valid());
-    return GetLengthPrefixedSlice(iter_->key());
+    if constexpr (kOwnsKeys) {
+      return iter_->entry().internal_key;
+    } else {
+      return GetLengthPrefixedSlice(iter_->key());
+    }
   }
 
   uint64_t write_unix_time() const override {
@@ -693,15 +848,24 @@ class MemTableIterator : public InternalIterator {
 
   Slice value() const override {
     assert(Valid());
-    Slice key_slice = GetLengthPrefixedSlice(iter_->key());
-    return GetLengthPrefixedSlice(key_slice.data() + key_slice.size());
+    if constexpr (kOwnsKeys) {
+      return GetLengthPrefixedSlice(iter_->entry().value_part);
+    } else {
+      Slice key_slice = GetLengthPrefixedSlice(iter_->key());
+      return GetLengthPrefixedSlice(key_slice.data() + key_slice.size());
+    }
   }
 
   Status status() const override { return status_; }
 
   bool IsKeyPinned() const override {
-    // memtable data is always pinned
-    return true;
+    // Encoded entries are pinned for the memtable's lifetime; a rep that owns
+    // keys may rebuild them on each move.
+    if constexpr (kOwnsKeys) {
+      return iter_->IsKeyPinned();
+    } else {
+      return true;
+    }
   }
 
   bool IsValuePinned() const override {
@@ -728,22 +892,47 @@ class MemTableIterator : public InternalIterator {
   const bool allow_data_in_error_;
   const std::function<Status(const char*, bool)> key_validation_callback_;
 
+  // Called on every positioning, so keep the checksums-off check small enough
+  // to inline; the verification itself is out of line.
   void VerifyEntryChecksum() {
     if (protection_bytes_per_key_ > 0 && Valid()) {
-      status_ = MemTable::VerifyEntryChecksum(iter_->key(),
-                                              protection_bytes_per_key_);
-      if (!status_.ok()) {
-        ROCKS_LOG_ERROR(logger_, "In MemtableIterator: %s", status_.getState());
-      }
+      VerifyEntryChecksumSlow();
     }
   }
+  void VerifyEntryChecksumSlow();
 };
+
+using MemTableIterator = MemTableIteratorImpl</*kOwnsKeys=*/false>;
+using KeyOwningMemTableIterator = MemTableIteratorImpl</*kOwnsKeys=*/true>;
+
+// Runs only when Valid(), which requires status_.ok(), so status_ is assigned
+// only when the check fails.
+template <bool kOwnsKeys>
+void MemTableIteratorImpl<kOwnsKeys>::VerifyEntryChecksumSlow() {
+  Status s;
+  if constexpr (kOwnsKeys) {
+    s = MemTable::VerifyEntryChecksum(iter_->entry(), protection_bytes_per_key_,
+                                      allow_data_in_error_);
+  } else {
+    s = MemTable::VerifyEntryChecksum(iter_->key(), protection_bytes_per_key_);
+  }
+  if (UNLIKELY(!s.ok())) {
+    ROCKS_LOG_ERROR(logger_, "In MemtableIterator: %s", s.getState());
+    status_ = std::move(s);
+  }
+}
 
 InternalIterator* MemTable::NewIterator(
     const ReadOptions& read_options,
     UnownedPtr<const SeqnoToTimeMapping> seqno_to_time_mapping, Arena* arena,
     const SliceTransform* prefix_extractor, bool /*for_flush*/) {
   assert(arena != nullptr);
+  if (table_owns_keys_) {
+    void* mem = arena->AllocateAligned(sizeof(KeyOwningMemTableIterator));
+    return new (mem) KeyOwningMemTableIterator(
+        MemTableIteratorKind::kPointEntries, *this, read_options,
+        seqno_to_time_mapping, arena, prefix_extractor);
+  }
   auto mem = arena->AllocateAligned(sizeof(MemTableIterator));
   return new (mem)
       MemTableIterator(MemTableIterator::kPointEntries, *this, read_options,
@@ -1225,6 +1414,41 @@ void MemTable::UpdateEntryChecksum(const ProtectionInfoKVOS64* kv_prot_info,
   }
 }
 
+// The rep keeps the key; the arena entry holds only the value part.
+Status MemTable::AddToKeyOwningTable(SequenceNumber s, ValueType type,
+                                     const Slice& key, const Slice& value,
+                                     const ProtectionInfoKVOS64* kv_prot_info,
+                                     KeyHandle* handle, Slice* encoded) {
+  const uint32_t val_size = static_cast<uint32_t>(value.size());
+  const uint32_t value_part_len =
+      VarintLength(val_size) + val_size + moptions_.protection_bytes_per_key;
+  char* value_part = nullptr;
+  *handle = table_->AllocateWithKey(key, PackSequenceAndType(s, type),
+                                    value_part_len, &value_part);
+  char* p = EncodeVarint32(value_part, val_size);
+  memcpy(p, value.data(), val_size);
+  // The write's protection info is checked against the caller's key and the
+  // value bytes copied here, and the entry checksum is computed from the
+  // caller's data; neither covers the key and seq/type the rep stores. There
+  // is no cheap way to re-read the rep's copy before insert (Add()'s encoded
+  // path, through VerifyEncodedEntry(), checks the copy it just wrote), so
+  // corruption of the rep's stored key/seq/type is detected on read only, and
+  // only when protection_bytes_per_key > 0. VerifyEncodedEntry() parses a full
+  // encoded entry, which does not exist here, so the protection info is
+  // checked against the key and value directly. `encoded` holds the value part
+  // without its checksum bytes (the varint32 value length and the value), also
+  // as passed to the MemTable::Add:BeforeReturn:Encoded sync point.
+  UpdateEntryChecksum(kv_prot_info, key, value, type, s, p + val_size);
+  *encoded =
+      Slice(value_part, value_part_len - moptions_.protection_bytes_per_key);
+  if (kv_prot_info != nullptr) {
+    return kv_prot_info->StripS(s)
+        .StripKVO(key, GetLengthPrefixedSlice(value_part), type)
+        .GetStatus();
+  }
+  return Status::OK();
+}
+
 Status MemTable::Add(SequenceNumber s, ValueType type,
                      const Slice& key, /* user key */
                      const Slice& value,
@@ -1238,6 +1462,9 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   //  value_size   : varint32 of value.size()
   //  value bytes  : char[value.size()]
   //  checksum     : char[moptions_.protection_bytes_per_key]
+  // For a rep that owns its keys (table_owns_keys_), the rep stores the
+  // internal key, and the arena buffer holds only value_size, value bytes and
+  // checksum: the value part (see MemTableRep::EntryView).
   uint32_t key_size = static_cast<uint32_t>(key.size());
   uint32_t val_size = static_cast<uint32_t>(value.size());
   uint32_t internal_key_size = key_size + 8;
@@ -1252,28 +1479,48 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   // AddLogicallyRedundantRangeTombstone can also insert range tombstones.
   assert(type != kTypeRangeDeletion || allow_concurrent);
 
-  KeyHandle handle = table->Allocate(encoded_len, &buf);
-
-  char* p = EncodeVarint32(buf, internal_key_size);
-  memcpy(p, key.data(), key_size);
-  Slice key_slice(p, key_size);
-  p += key_size;
-  uint64_t packed = PackSequenceAndType(s, type);
-  EncodeFixed64(p, packed);
-  p += 8;
-  p = EncodeVarint32(p, val_size);
-  memcpy(p, value.data(), val_size);
-  assert((unsigned)(p + val_size - buf + moptions_.protection_bytes_per_key) ==
-         (unsigned)encoded_len);
-
-  UpdateEntryChecksum(kv_prot_info, key, value, type, s,
-                      buf + encoded_len - moptions_.protection_bytes_per_key);
-  Slice encoded(buf, encoded_len - moptions_.protection_bytes_per_key);
-  if (kv_prot_info != nullptr) {
-    TEST_SYNC_POINT_CALLBACK("MemTable::Add:Encoded", &encoded);
-    Status status = VerifyEncodedEntry(encoded, *kv_prot_info);
+  KeyHandle handle;
+  Slice key_slice;
+  Slice encoded;
+  if (table_owns_keys_ && table == table_) {
+    // Only the point-key table can own keys: range deletions always go to
+    // range_del_table_, a skip list. key_slice is then the caller's key, which
+    // is freed after the write (see the insert-hint check below). Separate
+    // local outputs keep this branch's cost off the encoded-entry path.
+    KeyHandle owned_handle = nullptr;
+    Slice owned_value_part;
+    Status status = AddToKeyOwningTable(s, type, key, value, kv_prot_info,
+                                        &owned_handle, &owned_value_part);
     if (!status.ok()) {
       return status;
+    }
+    handle = owned_handle;
+    key_slice = key;
+    encoded = owned_value_part;
+  } else {
+    handle = table->Allocate(encoded_len, &buf);
+
+    char* p = EncodeVarint32(buf, internal_key_size);
+    memcpy(p, key.data(), key_size);
+    key_slice = Slice(p, key_size);
+    p += key_size;
+    EncodeFixed64(p, PackSequenceAndType(s, type));
+    p += 8;
+    p = EncodeVarint32(p, val_size);
+    memcpy(p, value.data(), val_size);
+    assert(
+        (unsigned)(p + val_size - buf + moptions_.protection_bytes_per_key) ==
+        (unsigned)encoded_len);
+
+    UpdateEntryChecksum(kv_prot_info, key, value, type, s,
+                        buf + encoded_len - moptions_.protection_bytes_per_key);
+    encoded = Slice(buf, encoded_len - moptions_.protection_bytes_per_key);
+    if (kv_prot_info != nullptr) {
+      TEST_SYNC_POINT_CALLBACK("MemTable::Add:Encoded", &encoded);
+      Status status = VerifyEncodedEntry(encoded, *kv_prot_info);
+      if (!status.ok()) {
+        return status;
+      }
     }
   }
 
@@ -1282,8 +1529,12 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
 
   if (!allow_concurrent) {
     // Extract prefix for insert with hint. Hints are for point key table
-    // (`table_`) only, not `range_del_table_`.
+    // (`table_`) only, not `range_del_table_`. Key-owning reps are excluded:
+    // their `key_slice` aliases the caller's key buffer, which is freed after
+    // the write, so the prefix stored in `insert_hints_` would dangle. The
+    // hint is only a lookup optimization, so skipping it is safe.
     if (table == table_ && insert_with_hint_prefix_extractor_ != nullptr &&
+        !table_owns_keys_ &&
         insert_with_hint_prefix_extractor_->InDomain(key_slice)) {
       Slice prefix = insert_with_hint_prefix_extractor_->Transform(key_slice);
       bool res = table->InsertKeyWithHint(handle, &insert_hints_[prefix]);
@@ -1302,6 +1553,13 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     // BatchPostProcess() (e.g., from AddLogicallyRedundantRangeTombstone
     // called on a read path).
     activate_flush_initiator = num_entries_.FetchAddRelaxed(1) == 0;
+    // data_size_ counts the logical encoded size for every rep, so size
+    // estimates (ApproximateStats) and flush statistics do not depend on how
+    // the rep stores keys. Memory is accounted separately: the arena is charged
+    // to the WriteBufferManager, and the rep's ApproximateMemoryUsage() is
+    // counted in the memtable's memory usage (the flush trigger,
+    // MemoryAllocatedBytes() for memtable history trimming, and the size
+    // properties) but not charged to the WriteBufferManager.
     data_size_.FetchAddRelaxed(encoded_len);
     if (type == kTypeDeletion || type == kTypeSingleDeletion ||
         type == kTypeDeletionWithTimestamp) {
@@ -1457,8 +1715,29 @@ void HandleBlobIndexMergeBase(Saver* s, const Slice& stored_user_key,
 }
 }  // anonymous namespace
 
-static bool SaveValue(void* arg, const char* entry) {
+// Refer to comments under MemTable::Add() for entry format.
+static MemTableRep::EntryView ToEntryView(const char* entry) {
+  uint32_t key_length = 0;
+  const char* key_ptr = GetVarint32Ptr(entry, entry + 5, &key_length);
+  return {Slice(key_ptr, key_length), key_ptr + key_length};
+}
+
+static const MemTableRep::EntryView& ToEntryView(
+    const MemTableRep::EntryView& entry) {
+  return entry;
+}
+
+// The point-read callback. kOwnsKeys means the same as for
+// MemTableIteratorImpl: SaveValue<false> reads an encoded entry, and
+// SaveValue<true> an EntryView from a rep that owns keys. Each instantiation
+// is passed as the callback itself, so the default path has no extra call.
+template <bool kOwnsKeys>
+static bool SaveValue(
+    void* arg,
+    std::conditional_t<kOwnsKeys, const MemTableRep::EntryView&, const char*>
+        raw_entry) {
   Saver* s = static_cast<Saver*>(arg);
+  const MemTableRep::EntryView& entry = ToEntryView(raw_entry);
   assert(s != nullptr);
   assert(!s->value || !s->columns);
   assert(!*(s->found_final_value));
@@ -1470,10 +1749,9 @@ static bool SaveValue(void* arg, const char* entry) {
 
   assert(merge_context != nullptr);
 
-  // Refer to comments under MemTable::Add() for entry format.
   // Check that it belongs to same user key.
-  uint32_t key_length = 0;
-  const char* key_ptr = GetVarint32Ptr(entry, entry + 5, &key_length);
+  const size_t key_length = entry.internal_key.size();
+  const char* key_ptr = entry.internal_key.data();
   assert(key_length >= 8);
   Slice user_key_slice = Slice(key_ptr, key_length - 8);
   const Comparator* user_comparator =
@@ -1486,7 +1764,9 @@ static bool SaveValue(void* arg, const char* entry) {
   if (user_comparator->EqualWithoutTimestamp(user_key_slice,
                                              s->key->user_key())) {
     // Correct user key
-    TEST_SYNC_POINT_CALLBACK("Memtable::SaveValue:Found:entry", &entry);
+    if constexpr (!kOwnsKeys) {
+      TEST_SYNC_POINT_CALLBACK("Memtable::SaveValue:Found:entry", &raw_entry);
+    }
     std::optional<ReadLock> read_lock;
     if (s->inplace_update_support) {
       read_lock.emplace(s->mem->GetLock(s->key->user_key()));
@@ -1561,7 +1841,7 @@ static bool SaveValue(void* arg, const char* entry) {
         // no blob fetcher and does not support merge.
         if (s->blob_fetcher != nullptr &&
             (!s->do_merge || *(s->merge_in_progress))) {
-          Slice blob_index = GetLengthPrefixedSlice(key_ptr + key_length);
+          Slice blob_index = GetLengthPrefixedSlice(entry.value_part);
           // The blob read can do file I/O, so it must not hold the lock that
           // in-place updates of this key take. Copy the blob reference first,
           // because an in-place update can rewrite the entry's value bytes
@@ -1603,7 +1883,7 @@ static bool SaveValue(void* arg, const char* entry) {
           return false;
         }
 
-        Slice v = GetLengthPrefixedSlice(key_ptr + key_length);
+        Slice v = GetLengthPrefixedSlice(entry.value_part);
 
         *(s->status) = Status::OK();
 
@@ -1620,7 +1900,7 @@ static bool SaveValue(void* arg, const char* entry) {
       }
       case kTypeValue:
       case kTypeValuePreferredSeqno: {
-        Slice v = GetLengthPrefixedSlice(key_ptr + key_length);
+        Slice v = GetLengthPrefixedSlice(entry.value_part);
         if (type == kTypeValuePreferredSeqno) {
           v = ParsePackedValueForValue(v);
         }
@@ -1634,7 +1914,7 @@ static bool SaveValue(void* arg, const char* entry) {
         return false;
       }
       case kTypeWideColumnEntity: {
-        Slice v = GetLengthPrefixedSlice(key_ptr + key_length);
+        Slice v = GetLengthPrefixedSlice(entry.value_part);
 
         *(s->status) = Status::OK();
         bool default_blob_index_returned = false;
@@ -1708,7 +1988,7 @@ static bool SaveValue(void* arg, const char* entry) {
         return false;
       }
       case kTypeMerge: {
-        Slice v = GetLengthPrefixedSlice(key_ptr + key_length);
+        Slice v = GetLengthPrefixedSlice(entry.value_part);
         *(s->merge_in_progress) = true;
         *(s->found_final_value) = ReadOnlyMemTable::HandleTypeMerge(
             s->key->user_key(), v, s->inplace_update_support == false,
@@ -1873,13 +2153,20 @@ void MemTable::GetFromTable(
   saver.protection_bytes_per_key = moptions_.protection_bytes_per_key;
   saver.newer_version_present = newer_version_present;
 
-  if (!moptions_.paranoid_memory_checks &&
-      !moptions_.memtable_verify_per_key_checksum_on_seek) {
-    table_->Get(key, &saver, SaveValue);
+  if (table_owns_keys_) {
+    // Options that need encoded entries (including paranoid_memory_checks and
+    // memtable_verify_per_key_checksum_on_seek) make
+    // CreateMemTableRepWithFallback choose a skip list instead, so no
+    // validation is needed here.
+    table_->GetEntries(key, &saver, SaveValue</*kOwnsKeys=*/true>);
+  } else if (!moptions_.paranoid_memory_checks &&
+             !moptions_.memtable_verify_per_key_checksum_on_seek) {
+    table_->Get(key, &saver, SaveValue</*kOwnsKeys=*/false>);
   } else {
     Status check_s = table_->GetAndValidate(
-        key, &saver, SaveValue, moptions_.allow_data_in_errors,
-        moptions_.paranoid_memory_checks, key_validation_callback_);
+        key, &saver, SaveValue</*kOwnsKeys=*/false>,
+        moptions_.allow_data_in_errors, moptions_.paranoid_memory_checks,
+        key_validation_callback_);
     if (check_s.IsCorruption()) {
       *(saver.status) = check_s;
       // Should stop searching the LSM.
@@ -1952,7 +2239,9 @@ void MemTable::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
   }
 
   // Use batch lookup optimization when enabled
-  bool use_batch_optimization = moptions_.memtable_batch_lookup_optimization;
+  // The batched lookup reads encoded entries.
+  bool use_batch_optimization =
+      moptions_.memtable_batch_lookup_optimization && !table_owns_keys_;
   bool validate = moptions_.paranoid_memory_checks ||
                   moptions_.memtable_verify_per_key_checksum_on_seek;
 
@@ -2061,11 +2350,11 @@ void MemTable::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
 
     // Phase 2: Batched lookup
     if (num_keys > 0) {
-      Status check_s =
-          table_->MultiGet(num_keys, memtable_keys.data(), callback_args.data(),
-                           SaveValue, moptions_.allow_data_in_errors,
-                           validate ? moptions_.paranoid_memory_checks : false,
-                           validate ? key_validation_callback_ : nullptr);
+      Status check_s = table_->MultiGet(
+          num_keys, memtable_keys.data(), callback_args.data(),
+          SaveValue</*kOwnsKeys=*/false>, moptions_.allow_data_in_errors,
+          validate ? moptions_.paranoid_memory_checks : false,
+          validate ? key_validation_callback_ : nullptr);
       if (check_s.IsCorruption()) {
         // Mark all remaining keys as corruption
         for (auto iter = temp_range.begin(); iter != temp_range.end(); ++iter) {
@@ -2204,6 +2493,8 @@ void MemTable::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
 Status MemTable::Update(SequenceNumber seq, ValueType value_type,
                         const Slice& key, const Slice& value,
                         const ProtectionInfoKVOS64* kv_prot_info) {
+  // In-place updates make the constructor fall back to a skip list.
+  assert(!table_owns_keys_);
   LookupKey lkey(key, seq);
   Slice mem_key = lkey.memtable_key();
 
@@ -2271,6 +2562,7 @@ Status MemTable::Update(SequenceNumber seq, ValueType value_type,
 Status MemTable::UpdateCallback(SequenceNumber seq, const Slice& key,
                                 const Slice& delta,
                                 const ProtectionInfoKVOS64* kv_prot_info) {
+  assert(!table_owns_keys_);
   LookupKey lkey(key, seq);
   Slice memkey = lkey.memtable_key();
 
@@ -2379,15 +2671,17 @@ size_t MemTable::CountSuccessiveMergeEntries(const LookupKey& key,
   size_t num_successive_merges = 0;
 
   for (; iter->Valid() && num_successive_merges < limit; iter->Next()) {
-    const char* entry = iter->key();
-    uint32_t key_length = 0;
-    const char* iter_key_ptr = GetVarint32Ptr(entry, entry + 5, &key_length);
+    // Reps that do not own keys decode key() directly; going through entry()
+    // would add a second virtual call per entry on this non-owning path.
+    const Slice internal_key = table_owns_keys_
+                                   ? iter->entry().internal_key
+                                   : GetLengthPrefixedSlice(iter->key());
     if (!comparator_.comparator.user_comparator()->Equal(
-            Slice(iter_key_ptr, key_length - 8), key.user_key())) {
+            ExtractUserKey(internal_key), key.user_key())) {
       break;
     }
 
-    const uint64_t tag = DecodeFixed64(iter_key_ptr + key_length - 8);
+    const uint64_t tag = ExtractInternalKeyFooter(internal_key);
     ValueType type;
     uint64_t unused;
     UnPackSequenceAndType(tag, &unused, &type);
@@ -2406,6 +2700,18 @@ void MemTableRep::Get(const LookupKey& k, void* callback_args,
   auto iter = GetDynamicPrefixIterator();
   for (iter->Seek(k.internal_key(), k.memtable_key().data());
        iter->Valid() && callback_func(callback_args, iter->key());
+       iter->Next()) {
+  }
+}
+
+void MemTableRep::GetEntries(const LookupKey& k, void* callback_args,
+                             bool (*callback_func)(void* arg,
+                                                   const EntryView& entry)) {
+  // Like the default Get(), use the prefix iterator: a prefix-aware rep can
+  // then avoid building a total order over the whole memtable per lookup.
+  std::unique_ptr<Iterator> iter(GetDynamicPrefixIterator());
+  for (iter->Seek(k.internal_key(), k.memtable_key().data());
+       iter->Valid() && callback_func(callback_args, iter->entry());
        iter->Next()) {
   }
 }

@@ -256,6 +256,11 @@ public class ReadOptions extends RocksObject {
    * tables created with BlockBasedTableOptions::use_delta_encoding = false,
    * Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed to
    * return 1.
+   * <p>
+   * EXPERIMENTAL exception: a memtable rep that owns its keys (see
+   * MemTableRep::OwnsKeys() in the C++ API) may rebuild a key when its
+   * iterator moves, so "rocksdb.iterator.is-key-pinned" can return 0 for such
+   * a memtable even with pinData and use_delta_encoding = false.
    *
    * @param pinData if true, the blocks loaded by the iterator will be pinned
    * @return the reference to the current ReadOptions.
