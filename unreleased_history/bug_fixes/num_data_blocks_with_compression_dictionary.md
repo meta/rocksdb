@@ -1,0 +1,1 @@
+Fixed a bug where, with dictionary compression (`CompressionOptions::max_dict_bytes` or `zstd_max_train_bytes`), the `num_data_blocks` table property did not count the data blocks buffered to sample the dictionary from, so it was too low and 0 for a file that fit in the buffer, e.g. any file written by an `SstFileWriter` with no `max_dict_buffer_bytes`.

@@ -4025,6 +4025,13 @@ void BlockBasedTableBuilder::MaybeEnterUnbuffered(
       first_key_in_loop_next_block_ptr = first_key_in_next_block;
     }
 
+    // Buffered blocks are not counted when they are finalized, they are
+    // counted here as they are emitted, as in the unbuffered path
+    ++r->props.num_data_blocks;
+    if (r->filter_builder != nullptr) {
+      r->filter_builder->OnDataBlockFinalized(r->props.num_data_blocks);
+    }
+
     auto& data_block = r->data_block_buffers[i];
     iter->SeekToLast();
     assert(iter->Valid());
