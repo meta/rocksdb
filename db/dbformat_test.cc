@@ -244,6 +244,69 @@ TEST_P(IterKeySwapTest, SwapAndDestroy) {
   ASSERT_EQ(a.GetUserKey().ToString(), expected_b);
 }
 
+// The destination must keep the source's key after the source is overwritten
+// with a new key and after the source is destroyed.
+TEST_P(IterKeySwapTest, TakeKeyFrom) {
+  auto [a_key_len, a_copy, a_use_secondary, b_key_len, b_copy,
+        b_use_secondary] = GetParam();
+
+  std::string expected_b;
+  // Storage for pinned keys -- must outlive the IterKeys.
+  std::string a_storage;
+  std::string b_storage;
+  IterKey a;
+  PopulateKey(a, a_key_len, 'a', a_copy, a_use_secondary, a_storage);
+  {
+    IterKey b;
+    expected_b =
+        PopulateKey(b, b_key_len, 'b', b_copy, b_use_secondary, b_storage);
+
+    a.TakeKeyFrom(b);
+    ASSERT_TRUE(a.IsUserKey());
+    ASSERT_EQ(a.GetUserKey().ToString(), expected_b);
+    ASSERT_EQ(a.IsKeyPinned(), !b_copy);
+
+    // The source can take a new key, short or long, without changing the
+    // destination.
+    b.SetUserKey(std::string(10, 'c'));
+    ASSERT_EQ(b.GetUserKey().ToString(), std::string(10, 'c'));
+    b.SetUserKey(std::string(100, 'd'));
+    ASSERT_EQ(b.GetUserKey().ToString(), std::string(100, 'd'));
+    ASSERT_EQ(a.GetUserKey().ToString(), expected_b);
+  }  // b destroyed here -- must not free memory that a uses.
+
+  ASSERT_EQ(a.GetUserKey().ToString(), expected_b);
+}
+
+// The destination takes an internal key as an internal key. Two empty cases
+// matter to DBIter: an internal key cleared by Clear() has no bytes, so it is
+// an empty key, and an internal key of an empty user key still has its
+// 8-byte footer, so it is not empty.
+TEST_F(FormatTest, IterKeyTakeKeyFromInternalKey) {
+  for (const size_t len : {size_t{0}, size_t{10}, size_t{100}}) {
+    SCOPED_TRACE("len=" + std::to_string(len));
+    const std::string user_key(len, 'k');
+    IterKey src;
+    src.SetInternalKey(user_key, /*s=*/7, kTypeValue);
+    const std::string expected = src.GetInternalKey().ToString();
+    IterKey dst;
+    dst.TakeKeyFrom(src);
+    ASSERT_FALSE(dst.IsUserKey());
+    ASSERT_EQ(dst.Size(), len + kNumInternalBytes);
+    ASSERT_EQ(dst.GetInternalKey().ToString(), expected);
+    ASSERT_EQ(dst.GetUserKey().ToString(), user_key);
+    src.SetUserKey(std::string(len + 1, 'z'));
+    ASSERT_EQ(dst.GetInternalKey().ToString(), expected);
+
+    // A cleared internal key gives an empty internal key.
+    src.SetInternalKey(user_key, /*s=*/7, kTypeValue);
+    src.Clear();
+    dst.TakeKeyFrom(src);
+    ASSERT_FALSE(dst.IsUserKey());
+    ASSERT_EQ(dst.Size(), size_t{0});
+  }
+}
+
 INSTANTIATE_TEST_CASE_P(
     IterKeySwap, IterKeySwapTest,
     ::testing::Combine(
