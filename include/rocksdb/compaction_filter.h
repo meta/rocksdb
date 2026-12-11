@@ -247,7 +247,8 @@ class CompactionFilter : public Customizable {
     //   default), memtables keep head marks over deleted key ranges. A
     //   compaction or flush that runs the filter does not update them, so
     //   after a skip exposes an older value inside such a range, a scan that
-    //   starts with Seek() can miss that value while Get() returns it, until
+    //   starts with Seek(), SeekForPrev(), or SeekToLast() with
+    //   iterate_upper_bound can miss that value while Get() returns it, until
     //   the memtable that holds the mark is flushed.
     kRemoveAndSkipUntil,
 
