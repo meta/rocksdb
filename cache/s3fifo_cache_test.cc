@@ -1,0 +1,6325 @@
+//  Copyright (c) Meta Platforms, Inc. and affiliates.
+//  This source code is licensed under both the GPLv2 (found in the
+//  COPYING file in the root directory) and Apache 2.0 License
+//  (found in the LICENSE.Apache file in the root directory).
+
+#include "cache/s3fifo_cache.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#include "port/port.h"
+#include "rocksdb/cache.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "util/random.h"
+
+namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// Secondary-compatible helper whose create callback must never fire: the
+// shard performs primary-only lookup and ignores promotion parameters.
+Status DummyCreate(const Slice& /*data*/, CompressionType /*type*/,
+                   CacheTier /*source*/, Cache::CreateContext* /*context*/,
+                   MemoryAllocator* /*allocator*/,
+                   Cache::ObjectPtr* /*out_obj*/, size_t* /*out_charge*/) {
+  ADD_FAILURE() << "CreateCallback must not be called without secondary cache";
+  return Status::NotSupported();
+}
+size_t DummySize(Cache::ObjectPtr /*obj*/) { return 0; }
+Status DummySaveTo(Cache::ObjectPtr /*from_obj*/, size_t /*from_offset*/,
+                   size_t /*length*/, char* /*out_buf*/) {
+  return Status::OK();
+}
+// NOTE: no global secondary-compatible helper: its constructor reads the
+// without_secondary_compat pointee, which would be an initialization-order
+// fiasco against kNoopCacheItemHelper from another TU. Tests build it
+// locally instead.
+
+// How long a test waits for an event it expects before failing instead of
+// hanging. Several minutes (repo CLAUDE.md), since CI machines can stall; a
+// passing test returns as soon as the event happens.
+constexpr auto kExpectedEventTimeout = std::chrono::minutes(5);
+
+// Starts fn on *t and returns whether it finished within
+// kExpectedEventTimeout, waiting on a future rather than spinning. The caller
+// joins *t (after releasing whatever fn may be blocked on).
+bool FinishesBeforeTimeout(const std::function<void()>& fn, port::Thread* t) {
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> finished = done->get_future();
+  *t = port::Thread([fn, done] {
+    fn();
+    done->set_value();
+  });
+  return finished.wait_for(kExpectedEventTimeout) == std::future_status::ready;
+}
+
+// S3FifoCacheOptions has no positional constructor; tests set the fields.
+S3FifoCacheOptions TestS3FifoOptions(size_t capacity, int num_shard_bits,
+                                     bool strict_capacity_limit,
+                                     CacheMetadataChargePolicy policy) {
+  S3FifoCacheOptions opts;
+  opts.capacity = capacity;
+  opts.num_shard_bits = num_shard_bits;
+  opts.strict_capacity_limit = strict_capacity_limit;
+  opts.metadata_charge_policy = policy;
+  return opts;
+}
+
+// Records the level and formatted text of every log line that names
+// S3FifoCache.
+class S3FifoLogRecorder : public Logger {
+ public:
+  using Logger::Logv;
+  void Logv(const InfoLogLevel level, const char* format, va_list ap) override {
+    if (std::strstr(format, "S3FifoCache") != nullptr) {
+      char buf[1024];
+      vsnprintf(buf, sizeof(buf), format, ap);
+      lines_.emplace_back(level, buf);
+    }
+  }
+  // Lines logged since the last call.
+  std::vector<std::pair<InfoLogLevel, std::string>> Pop() {
+    std::vector<std::pair<InfoLogLevel, std::string>> out;
+    out.swap(lines_);
+    return out;
+  }
+
+ private:
+  std::vector<std::pair<InfoLogLevel, std::string>> lines_;
+};
+}  // namespace
+
+// Most tests drive a single S3FifoCacheShard, built in place by NewCache
+// and held in cache_ (named for the cache it stands in for); tests of the
+// public Cache interface build their own S3FifoCache.
+class S3FifoCacheTest : public testing::Test {
+ public:
+  S3FifoCacheTest() = default;
+  ~S3FifoCacheTest() override { DeleteCache(); }
+
+  void DeleteCache() {
+    if (cache_ != nullptr) {
+      cache_->~S3FifoCacheShard();
+      port::cacheline_aligned_free(cache_);
+      cache_ = nullptr;
+    }
+  }
+
+  void NewCache(size_t capacity, bool strict_capacity_limit = false,
+                CacheMetadataChargePolicy metadata_charge_policy =
+                    kDontChargeCacheMetadata) {
+    DeleteCache();
+    cache_ = static_cast<S3FifoCacheShard*>(
+        port::cacheline_aligned_alloc(sizeof(S3FifoCacheShard)));
+    new (cache_) S3FifoCacheShard(
+        capacity, strict_capacity_limit, kDefaultToAdaptiveMutex,
+        metadata_charge_policy, /*allocator*/ nullptr, &eviction_callback_,
+        std::make_shared<s3fifo_cache::S3FifoHelperRegistry>());
+  }
+
+  Status Insert(const std::string& key, size_t charge = 1,
+                S3FifoHandle** handle = nullptr,
+                Cache::Priority priority = Cache::Priority::LOW) {
+    return cache_->Insert(key, S3FifoCacheShard::ComputeHash(key, 0),
+                          nullptr /*value*/, &kNoopCacheItemHelper, charge,
+                          handle, priority);
+  }
+
+  S3FifoHandle* Lookup(const std::string& key) {
+    return cache_->Lookup(key, S3FifoCacheShard::ComputeHash(key, 0), nullptr,
+                          nullptr, Cache::Priority::LOW, nullptr);
+  }
+
+  // Whether key is cached: a Lookup whose handle is released at once. It is a
+  // hit like any other (it raises the entry's freq), so checking a probation
+  // entry this way can get it promoted instead of evicted.
+  bool LookupBool(const std::string& key) {
+    S3FifoHandle* handle = Lookup(key);
+    if (handle) {
+      cache_->Release(handle, true /*useful*/, false /*erase*/);
+      return true;
+    }
+    return false;
+  }
+
+  void HitNTimes(const std::string& key, int times) {
+    for (int i = 0; i < times; i++) {
+      S3FifoHandle* h = Lookup(key);
+      ASSERT_NE(nullptr, h);
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+  }
+
+  // Presence probe that performs no Lookup, so it never credits frequency.
+  bool ContainsForTest(const std::string& key) {
+    bool found = false;
+    size_t state = 0;
+    while (state != SIZE_MAX) {
+      cache_->ApplyToSomeEntries(
+          [&](const Slice& k, Cache::ObjectPtr /*value*/, size_t /*charge*/,
+              const Cache::CacheItemHelper* /*helper*/) {
+            if (k.ToString() == key) {
+              found = true;
+            }
+          },
+          /*average_entries_per_lock*/ 1000, &state);
+    }
+    return found;
+  }
+
+  // Drives resident second-chance laps around "k" and returns the number of
+  // resident evictions before "k" itself is evicted. Everything travels the
+  // public path. Fillers reach resident through pressure promotion: they are
+  // hit twice, then an over-budget probation sweep promotes them while a
+  // cold sacrificial entry covers the eviction. Resident holds exactly 10
+  // entries whenever a round applies pressure, so the hand visits k once per
+  // 9 evictions, and a counter of n means exactly 9n evictions before k.
+  // Capacity is 11, so a refill (filler plus sacrificial) stages without
+  // pressure. Each round's trigger has charge 2 and probation is empty, so
+  // the probation pass frees nothing and resident covers exactly one
+  // charge-1 eviction. Rounds are capped, so a broken termination bound
+  // fails instead of hanging.
+  int CountEvictionsBeforeK(int hits) {
+    NewCache(/*capacity*/ 11);
+    EXPECT_OK(Insert("k"));
+    HitNTimes("k", 2);
+    for (int i = 0; i < 9; i++) {
+      std::string y = "y" + std::to_string(i);
+      EXPECT_OK(Insert(y));
+      HitNTimes(y, 2);
+    }
+    EXPECT_OK(Insert("s"));
+    // Promotes k and y0..y8, evicts s: resident holds k plus 9 cold.
+    EXPECT_OK(Insert("t"));
+    Erase("t");
+    HitNTimes("k", hits);
+    int evicted = 0;
+    int next_filler = 9;
+    for (int round = 0; round < 40; round++) {
+      std::string l = "l" + std::to_string(round);
+      EXPECT_OK(Insert(l, /*charge*/ 2));
+      if (!ContainsForTest("k")) {
+        break;
+      }
+      Erase(l);
+      evicted++;
+      // Restore resident to 10 without disturbing it: the sweep promotes
+      // the filler and spends the sacrificial.
+      std::string y = "y" + std::to_string(next_filler++);
+      EXPECT_OK(Insert(y));
+      HitNTimes(y, 2);
+      EXPECT_OK(Insert("s" + std::to_string(round)));
+      std::string t = "t" + std::to_string(round);
+      EXPECT_OK(Insert(t));
+      Erase(t);
+    }
+    EXPECT_FALSE(ContainsForTest("k"));
+    return evicted;
+  }
+
+  void Erase(const std::string& key) {
+    cache_->Erase(key, S3FifoCacheShard::ComputeHash(key, 0));
+  }
+
+  // Whether key is linked in probation. Performs no Lookup. Like
+  // ValidateProbationList, it needs keys that are not 16 bytes long.
+  bool InProbationForTest(const std::string& key) {
+    S3FifoHandle* fifo;
+    cache_->TEST_GetProbationList(&fifo);
+    for (S3FifoHandle* h = cache_->TEST_Next(fifo); h != fifo;
+         h = cache_->TEST_Next(h)) {
+      if (h->key().ToString() == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void InsertN(const std::string& prefix, int n) {
+    for (int i = 0; i < n; i++) {
+      ASSERT_OK(Insert(prefix + std::to_string(i)));
+    }
+  }
+
+  // Keys from oldest to newest. It reads keys with S3FifoHandle::key(), so
+  // it needs keys that are not 16 bytes long.
+  void ValidateProbationList(const std::vector<std::string>& keys) {
+    S3FifoHandle* fifo;
+    cache_->TEST_GetProbationList(&fifo);
+    S3FifoHandle* iter = cache_->TEST_Next(fifo);
+    for (const auto& key : keys) {
+      ASSERT_NE(fifo, iter);
+      ASSERT_EQ(key, iter->key().ToString());
+      iter = cache_->TEST_Next(iter);
+    }
+    ASSERT_EQ(fifo, iter);
+  }
+
+  S3FifoCacheShard* cache_ = nullptr;
+  Cache::EvictionCallback eviction_callback_;
+};
+
+// Oldest unpinned entry is evicted first.
+TEST_F(S3FifoCacheTest, FifoOrderEvictsOldest) {
+  NewCache(/*capacity*/ 3);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  ValidateProbationList({"a", "b", "c"});
+  EXPECT_OK(Insert("d"));
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+  EXPECT_TRUE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("d"));
+  ValidateProbationList({"b", "c", "d"});
+  EXPECT_OK(Insert("e"));
+  EXPECT_FALSE(LookupBool("b"));
+  ValidateProbationList({"c", "d", "e"});
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetOccupancyCount());
+}
+
+// One hit (below kPromoteThreshold) neither reorders nor protects a probation
+// entry.
+TEST_F(S3FifoCacheTest, LookupDoesNotReorder) {
+  NewCache(/*capacity*/ 3);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  EXPECT_TRUE(LookupBool("a"));
+  ValidateProbationList({"a", "b", "c"});
+  EXPECT_OK(Insert("d"));
+  EXPECT_FALSE(LookupBool("a"));
+  ValidateProbationList({"b", "c", "d"});
+}
+
+// A pin/release cycle does not change insertion position.
+TEST_F(S3FifoCacheTest, ReleaseDoesNotReorder) {
+  NewCache(/*capacity*/ 3);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  S3FifoHandle* h = Lookup("b");
+  ASSERT_NE(nullptr, h);
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  ValidateProbationList({"a", "b", "c"});
+  EXPECT_OK(Insert("d"));
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+}
+
+// A pinned entry survives eviction pressure; the next unpinned goes.
+TEST_F(S3FifoCacheTest, PinnedEntriesSurviveEviction) {
+  NewCache(/*capacity*/ 3);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  S3FifoHandle* pinned = Lookup("a");
+  ASSERT_NE(nullptr, pinned);
+  EXPECT_OK(Insert("d"));
+  EXPECT_TRUE(LookupBool("a"));
+  EXPECT_FALSE(LookupBool("b"));
+  EXPECT_TRUE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("d"));
+  EXPECT_FALSE(cache_->Release(pinned, true, false));
+  // The scan that evicted b moved pinned a behind it.
+  ValidateProbationList({"c", "a", "d"});
+}
+
+// A pinned entry the eviction scan meets moves to the tail, so the next
+// eviction starts at an unpinned entry instead of re-walking the pins.
+TEST_F(S3FifoCacheTest, PinnedEntriesMoveBehindTheScan) {
+  NewCache(/*capacity*/ 5);
+  S3FifoHandle* p1 = nullptr;
+  S3FifoHandle* p2 = nullptr;
+  EXPECT_OK(Insert("p1", 1, &p1));
+  EXPECT_OK(Insert("p2", 1, &p2));
+  EXPECT_OK(Insert("c0"));
+  EXPECT_OK(Insert("c1"));
+  EXPECT_OK(Insert("c2"));
+  EXPECT_OK(Insert("d"));
+  ValidateProbationList({"c1", "c2", "p1", "p2", "d"});
+  EXPECT_OK(Insert("e"));
+  ValidateProbationList({"c2", "p1", "p2", "d", "e"});
+  EXPECT_FALSE(cache_->Release(p1, true, false));
+  EXPECT_FALSE(cache_->Release(p2, true, false));
+}
+
+// Eviction skips over multiple pinned entries and keeps scanning.
+TEST_F(S3FifoCacheTest, EvictionSkipsMultiplePinned) {
+  NewCache(/*capacity*/ 4);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  EXPECT_OK(Insert("d"));
+  S3FifoHandle* pa = Lookup("a");
+  S3FifoHandle* pb = Lookup("b");
+  ASSERT_NE(nullptr, pa);
+  ASSERT_NE(nullptr, pb);
+  EXPECT_OK(Insert("e"));
+  EXPECT_OK(Insert("f"));
+  EXPECT_TRUE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+  EXPECT_FALSE(LookupBool("c"));
+  EXPECT_FALSE(LookupBool("d"));
+  EXPECT_TRUE(LookupBool("e"));
+  EXPECT_TRUE(LookupBool("f"));
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+  ValidateProbationList({"a", "b", "e", "f"});
+}
+
+// An all-pinned shard evicts nothing and terminates.
+TEST_F(S3FifoCacheTest, AllPinnedEvictsNothing) {
+  NewCache(/*capacity*/ 2);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  S3FifoHandle* pa = Lookup("a");
+  S3FifoHandle* pb = Lookup("b");
+  ASSERT_NE(nullptr, pa);
+  ASSERT_NE(nullptr, pb);
+  // Non-strict insert without a handle is dropped but returns OK.
+  EXPECT_OK(Insert("c"));
+  EXPECT_FALSE(LookupBool("c"));
+  EXPECT_EQ(2, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetOccupancyCount());
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+  EXPECT_TRUE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+}
+
+// Non-strict insert with a handle over a fully-pinned shard exceeds
+// capacity rather than evicting.
+TEST_F(S3FifoCacheTest, AllPinnedInsertWithHandleExceedsCapacity) {
+  NewCache(/*capacity*/ 2);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  S3FifoHandle* pa = Lookup("a");
+  S3FifoHandle* pb = Lookup("b");
+  S3FifoHandle* pc = nullptr;
+  EXPECT_OK(Insert("c", /*charge*/ 1, &pc));
+  ASSERT_NE(nullptr, pc);
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetPinnedUsage());
+  // Releasing does not erase, even over capacity (as in HyperClockCache):
+  // the next insert evicts the oldest.
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+  EXPECT_FALSE(cache_->Release(pc, true, false));
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_OK(Insert("d"));
+  EXPECT_EQ(2, cache_->GetUsage());
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_FALSE(ContainsForTest("b"));
+  EXPECT_TRUE(ContainsForTest("c"));
+  EXPECT_TRUE(ContainsForTest("d"));
+}
+
+// Usage and pinned usage stay exact across pin, ref, release, erase.
+TEST_F(S3FifoCacheTest, VariableChargeAccounting) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a", /*charge*/ 3));
+  EXPECT_OK(Insert("b", /*charge*/ 5));
+  EXPECT_EQ(8, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  S3FifoHandle* h = Lookup("a");
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(3, cache_->GetPinnedUsage());
+  EXPECT_TRUE(cache_->Ref(h));
+  EXPECT_EQ(3, cache_->GetPinnedUsage());
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_EQ(3, cache_->GetPinnedUsage());
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_EQ(8, cache_->GetUsage());
+  Erase("b");
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_EQ(1, cache_->GetOccupancyCount());
+}
+
+// A single large oldest entry can cover the whole deficit.
+TEST_F(S3FifoCacheTest, MixedChargesSingleVictim) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a", /*charge*/ 6));
+  EXPECT_OK(Insert("b", /*charge*/ 2));
+  EXPECT_OK(Insert("c", /*charge*/ 2));
+  EXPECT_OK(Insert("d", /*charge*/ 5));
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+  EXPECT_TRUE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("d"));
+  EXPECT_EQ(9, cache_->GetUsage());
+  ValidateProbationList({"b", "c", "d"});
+}
+
+// Eviction takes as many oldest entries as needed.
+TEST_F(S3FifoCacheTest, MixedChargesMultiVictim) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a", /*charge*/ 2));
+  EXPECT_OK(Insert("b", /*charge*/ 2));
+  EXPECT_OK(Insert("c", /*charge*/ 2));
+  EXPECT_OK(Insert("d", /*charge*/ 2));
+  EXPECT_OK(Insert("e", /*charge*/ 6));
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_FALSE(LookupBool("b"));
+  EXPECT_TRUE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("d"));
+  EXPECT_TRUE(LookupBool("e"));
+  EXPECT_EQ(10, cache_->GetUsage());
+  ValidateProbationList({"c", "d", "e"});
+}
+
+// Overwrite reports OkOverwritten and replaces charge.
+TEST_F(S3FifoCacheTest, OverwriteUnpinned) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a", /*charge*/ 2));
+  Status s = Insert("a", /*charge*/ 5);
+  EXPECT_TRUE(s.IsOkOverwritten());
+  EXPECT_EQ(5, cache_->GetUsage());
+  EXPECT_EQ(1, cache_->GetOccupancyCount());
+  S3FifoHandle* h = Lookup("a");
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(5, h->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_FALSE(cache_->Release(h, true, false));
+}
+
+// Overwriting a pinned entry keeps the old charge until release.
+TEST_F(S3FifoCacheTest, OverwritePinnedKeepsOldCharged) {
+  NewCache(/*capacity*/ 10);
+  S3FifoHandle* old = nullptr;
+  EXPECT_OK(Insert("a", /*charge*/ 2, &old));
+  ASSERT_NE(nullptr, old);
+  Status s = Insert("a", /*charge*/ 5);
+  EXPECT_TRUE(s.IsOkOverwritten());
+  EXPECT_EQ(7, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetPinnedUsage());
+  EXPECT_EQ(1, cache_->GetOccupancyCount());
+  S3FifoHandle* cur = Lookup("a");
+  ASSERT_NE(nullptr, cur);
+  EXPECT_EQ(5, cur->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_EQ(7, cache_->GetPinnedUsage());
+  EXPECT_TRUE(cache_->Release(old, true, false));
+  EXPECT_EQ(5, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(cur, true, false));
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+// GetStats counts pinned rotations and set-asides, evictions by occupancy and
+// standalone entries for a full table, and reports the aside list and the
+// reclamation backlog.
+TEST_F(S3FifoCacheTest, StatsCountEvictionEvents) {
+  NewCache(/*capacity*/ 200);
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 200; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pinned.push_back(h);
+  }
+  // Rotates p0..p63 and sets p64..p199 aside; x is dropped.
+  ASSERT_OK(Insert("x"));
+  S3FifoCacheShard::Stats stats = cache_->GetStats();
+  EXPECT_EQ(64, stats.pinned_rotations);
+  EXPECT_EQ(136, stats.set_aside);
+  EXPECT_EQ(136, stats.aside_entries);
+  EXPECT_EQ(0, stats.occupancy_evictions);
+  EXPECT_EQ(0, stats.table_full_standalone);
+  for (S3FifoHandle* h : pinned) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+
+  // 64 KiB reserves 2048 homes: past about 1228 entries, new keys evict by
+  // occupancy. The evicted slots wait in limbo or on the pending list.
+  NewCache(/*capacity*/ 64 << 10);
+  for (int i = 0; i < 5000; ++i) {
+    ASSERT_OK(Insert("k" + std::to_string(i)));
+  }
+  stats = cache_->GetStats();
+  EXPECT_EQ(5000 - cache_->GetOccupancyCount(), stats.occupancy_evictions);
+  EXPECT_EQ(0, stats.table_full_standalone);
+  EXPECT_LE(stats.limbo_slots, stats.occupancy_evictions);
+
+  // Every slot pinned: the next insert with a handle gets a standalone entry.
+  NewCache(/*capacity*/ 64 << 10);
+  pinned.clear();
+  for (int i = 0; i < 2048; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("q" + std::to_string(i), /*charge*/ 1, &h));
+    pinned.push_back(h);
+  }
+  S3FifoHandle* extra = nullptr;
+  ASSERT_OK(Insert("extra", /*charge*/ 1, &extra));
+  ASSERT_NE(nullptr, extra);
+  EXPECT_TRUE(extra->IsStandalone());
+  EXPECT_EQ(1, cache_->GetStats().table_full_standalone);
+  EXPECT_TRUE(cache_->Release(extra, true, false));
+  for (S3FifoHandle* h : pinned) {
+    cache_->Release(h, true, false);
+  }
+}
+
+// GetStats counts probation victims that were never hit; an entry hit once
+// is still evicted from probation but not counted, and a promoted entry
+// leaves probation without being evicted.
+TEST_F(S3FifoCacheTest, StatsCountEvictionsWithoutHit) {
+  NewCache(/*capacity*/ 3);
+  ASSERT_OK(Insert("a"));
+  ASSERT_OK(Insert("b"));
+  ASSERT_OK(Insert("c"));
+  EXPECT_TRUE(LookupBool("b"));  // freq 1: evicted, but was hit.
+  EXPECT_TRUE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("c"));  // freq 2: promoted once it is the head.
+  // Evicts a (never hit) and then b (hit once); c (freq 2) stays in
+  // probation, ahead of d and e.
+  ASSERT_OK(Insert("d"));
+  ASSERT_OK(Insert("e"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_FALSE(ContainsForTest("b"));
+  ValidateProbationList({"c", "d", "e"});
+  EXPECT_EQ(1, cache_->GetStats().evicted_without_hit);
+  // c is now the probation head: it is promoted, which is not counted, and
+  // then d (never hit) is evicted, which is.
+  ASSERT_OK(Insert("f"));
+  EXPECT_TRUE(ContainsForTest("c"));
+  EXPECT_FALSE(InProbationForTest("c"));
+  EXPECT_FALSE(ContainsForTest("d"));
+  ValidateProbationList({"e", "f"});
+  EXPECT_EQ(2, cache_->GetStats().evicted_without_hit);
+}
+
+// Standalone entries are unfindable but charged.
+TEST_F(S3FifoCacheTest, CreateStandaloneCharged) {
+  NewCache(/*capacity*/ 10);
+  S3FifoHandle* h = cache_->CreateStandalone(
+      "s", kNullUniqueId64x2, nullptr, &kNoopCacheItemHelper, /*charge*/ 4,
+      /*allow_uncharged*/ false);
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(nullptr, Lookup("s"));
+  EXPECT_EQ(4, cache_->GetUsage());
+  EXPECT_EQ(4, cache_->GetPinnedUsage());
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(0, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+// Strict + no room + allow_uncharged creates a zero-charge entry.
+TEST_F(S3FifoCacheTest, CreateStandaloneUnchargedAllowed) {
+  NewCache(/*capacity*/ 5, /*strict*/ true);
+  S3FifoHandle* pinned = nullptr;
+  EXPECT_OK(Insert("a", /*charge*/ 5, &pinned));
+  ASSERT_NE(nullptr, pinned);
+  S3FifoHandle* h = cache_->CreateStandalone(
+      "s", kNullUniqueId64x2, nullptr, &kNoopCacheItemHelper, /*charge*/ 3,
+      /*allow_uncharged*/ true);
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(0, h->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_EQ(5, cache_->GetUsage());
+  EXPECT_EQ(5, cache_->GetPinnedUsage());
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(5, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(pinned, true, false));
+  EXPECT_EQ(5, cache_->GetUsage());
+}
+
+// An uncharged standalone entry reports no charge even when its key is kept
+// on the heap and metadata is charged: its total charge is 0, and the heap
+// key's metadata must not be subtracted from it.
+TEST_F(S3FifoCacheTest, CreateStandaloneUnchargedHeapKeyReportsNoCharge) {
+  NewCache(/*capacity*/ 1000, /*strict*/ true, kFullChargeCacheMetadata);
+  // A pinned 16-byte-key entry fills what the table's own charge leaves.
+  S3FifoHandle* pinned = nullptr;
+  ASSERT_OK(Insert("aaaaaaaaaaaaaaaa", /*charge*/ 1000 - cache_->GetUsage(),
+                   &pinned));
+  ASSERT_NE(nullptr, pinned);
+  const size_t usage = cache_->GetUsage();
+  ASSERT_EQ(1000, usage);
+  // A 1-byte key is stored as a heap copy, charged as metadata.
+  S3FifoHandle* h = cache_->CreateStandalone(
+      "s", kNullUniqueId64x2, nullptr, &kNoopCacheItemHelper, /*charge*/ 3,
+      /*allow_uncharged*/ true);
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(0, h->GetCharge(kFullChargeCacheMetadata));
+  EXPECT_EQ(usage, cache_->GetUsage());
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(usage, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(pinned, true, false));
+}
+
+// Strict + no room + !allow_uncharged fails.
+TEST_F(S3FifoCacheTest, CreateStandaloneUnchargedNotAllowed) {
+  NewCache(/*capacity*/ 5, /*strict*/ true);
+  S3FifoHandle* pinned = nullptr;
+  EXPECT_OK(Insert("a", /*charge*/ 5, &pinned));
+  ASSERT_NE(nullptr, pinned);
+  S3FifoHandle* h = cache_->CreateStandalone(
+      "s", kNullUniqueId64x2, nullptr, &kNoopCacheItemHelper, /*charge*/ 3,
+      /*allow_uncharged*/ false);
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(5, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(pinned, true, false));
+}
+
+// Metadata charging adds overhead but preserves logical charge.
+TEST_F(S3FifoCacheTest, FullMetadataCharge) {
+  NewCache(/*capacity*/ 100000, /*strict*/ false, kFullChargeCacheMetadata);
+  EXPECT_OK(Insert("a", /*charge*/ 1));
+  S3FifoHandle* h = Lookup("a");
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(1, h->GetCharge(kFullChargeCacheMetadata));
+  EXPECT_GT(cache_->GetUsage(), 1);
+  // Pinned usage includes the pinned entry's share of the table
+  // (TableChargeFor(1)), which the table's charge also covers.
+  EXPECT_EQ(
+      cache_->GetUsage(),
+      cache_->GetPinnedUsage() - S3FifoCacheShard::TableChargeFor(1) +
+          S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()));
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_GT(cache_->GetUsage(), 1);
+}
+
+// Under strict_capacity_limit the table only grows when the growth fits, so
+// an admitted insert never leaves usage above capacity.
+TEST_F(S3FifoCacheTest, StrictInsertDefersTableGrowth) {
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ true, kFullChargeCacheMetadata);
+  std::vector<S3FifoHandle*> handles;
+  auto key = [](int i) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "k%02d", i);
+    return std::string(buf);
+  };
+  size_t entry_charge = 0;
+  // 2 pinned entries: the 3rd takes the 4-home table past its 3/5 load
+  // factor and would grow it by one home.
+  for (int i = 0; i < 2; ++i) {
+    const size_t before = cache_->GetUsage();
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert(key(i), /*charge*/ 1, &h));
+    entry_charge = cache_->GetUsage() - before;
+    handles.push_back(h);
+  }
+  ASSERT_EQ(4, cache_->GetTableAddressCount());
+  const size_t growth =
+      S3FifoCacheShard::TableChargeFor(5) - S3FifoCacheShard::TableChargeFor(4);
+
+  // Room for the 3rd entry but not for the growth: admitted without
+  // growing, so usage lands exactly on capacity.
+  const size_t capacity = cache_->GetUsage() + entry_charge;
+  cache_->SetCapacity(capacity);
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert(key(2), /*charge*/ 1, &h));
+  handles.push_back(h);
+  EXPECT_EQ(4, cache_->GetTableAddressCount());
+  EXPECT_EQ(capacity, cache_->GetUsage());
+
+  // Room for another entry plus the growth: that insert grows the table.
+  cache_->SetCapacity(capacity + entry_charge + growth);
+  ASSERT_OK(Insert(key(3), /*charge*/ 1, &h));
+  handles.push_back(h);
+  EXPECT_EQ(5, cache_->GetTableAddressCount());
+  EXPECT_EQ(capacity + entry_charge + growth, cache_->GetUsage());
+  for (int i = 0; i <= 3; ++i) {
+    EXPECT_TRUE(LookupBool(key(i)));
+  }
+
+  for (S3FifoHandle* p : handles) {
+    EXPECT_FALSE(cache_->Release(p, true, false));
+  }
+}
+
+// Under strict_capacity_limit, a full table whose growth does not fit
+// evicts unpinned entries for the growth instead of turning away every
+// insert: each capacity below keeps admitting new entries, with or without
+// a handle, and stays within capacity.
+TEST_F(S3FifoCacheTest, StrictInsertEvictsForTableGrowth) {
+  for (size_t capacity = 280; capacity <= 1200; capacity += 4) {
+    NewCache(capacity, /*strict*/ true, kFullChargeCacheMetadata);
+    for (int i = 0; i < 64; ++i) {
+      const std::string key = "k" + std::to_string(i);
+      if (i % 2 == 0) {
+        S3FifoHandle* h = nullptr;
+        ASSERT_OK(Insert(key, /*charge*/ 1, &h)) << "capacity " << capacity;
+        EXPECT_FALSE(cache_->Release(h, true, false));
+      } else {
+        ASSERT_OK(Insert(key, /*charge*/ 1));
+        EXPECT_TRUE(ContainsForTest(key)) << "capacity " << capacity;
+      }
+      EXPECT_LE(cache_->GetUsage(), capacity);
+    }
+  }
+}
+
+// Strict, no handle, no room -> OK but not inserted.
+TEST_F(S3FifoCacheTest, StrictInsertWithoutHandleDropped) {
+  NewCache(/*capacity*/ 3, /*strict*/ true);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  S3FifoHandle* pa = Lookup("a");
+  S3FifoHandle* pb = Lookup("b");
+  S3FifoHandle* pc = Lookup("c");
+  ASSERT_NE(nullptr, pa);
+  ASSERT_NE(nullptr, pb);
+  ASSERT_NE(nullptr, pc);
+  EXPECT_OK(Insert("d"));
+  EXPECT_EQ(nullptr, Lookup("d"));
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetOccupancyCount());
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+  EXPECT_FALSE(cache_->Release(pc, true, false));
+}
+
+// Strict, with handle, no room -> MemoryLimit.
+TEST_F(S3FifoCacheTest, StrictInsertWithHandleFails) {
+  NewCache(/*capacity*/ 3, /*strict*/ true);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  S3FifoHandle* pa = Lookup("a");
+  S3FifoHandle* pb = Lookup("b");
+  S3FifoHandle* pc = Lookup("c");
+  ASSERT_NE(nullptr, pa);
+  ASSERT_NE(nullptr, pb);
+  ASSERT_NE(nullptr, pc);
+  S3FifoHandle* pd = nullptr;
+  Status s = Insert("d", /*charge*/ 1, &pd);
+  EXPECT_TRUE(s.IsMemoryLimit());
+  EXPECT_EQ(nullptr, pd);
+  EXPECT_EQ(nullptr, Lookup("d"));
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+  EXPECT_FALSE(cache_->Release(pc, true, false));
+}
+
+// Charges near SIZE_MAX neither wrap a capacity check nor usage: such an
+// entry is refused (or left uncharged where allowed), strict or not, and
+// usage stays exact.
+TEST_F(S3FifoCacheTest, HugeChargesDoNotWrapAccounting) {
+  constexpr size_t kHuge = std::numeric_limits<size_t>::max() - 10;
+  for (bool strict : {true, false}) {
+    NewCache(/*capacity*/ 1000, strict, kFullChargeCacheMetadata);
+    // A pinned entry, so eviction attempts cannot change usage.
+    S3FifoHandle* pinned = nullptr;
+    ASSERT_OK(Insert("p", /*charge*/ 20, &pinned));
+    const size_t usage = cache_->GetUsage();
+
+    S3FifoHandle* h = nullptr;
+    EXPECT_TRUE(Insert("huge", kHuge, &h).IsMemoryLimit());
+    EXPECT_EQ(nullptr, h);
+    EXPECT_EQ(usage, cache_->GetUsage());
+    // Without a handle it is dropped, like any entry that does not fit.
+    EXPECT_OK(Insert("huge2", kHuge));
+    EXPECT_FALSE(ContainsForTest("huge2"));
+    EXPECT_EQ(usage, cache_->GetUsage());
+
+    // A 1-byte key adds heap-key metadata to the charge: the sum saturates.
+    S3FifoHandle* s = cache_->CreateStandalone("s", kNullUniqueId64x2, nullptr,
+                                               &kNoopCacheItemHelper, kHuge,
+                                               /*allow_uncharged*/ true);
+    ASSERT_NE(nullptr, s);
+    EXPECT_EQ(0, s->GetCharge(kFullChargeCacheMetadata));
+    EXPECT_EQ(usage, cache_->GetUsage());
+    EXPECT_TRUE(cache_->Release(s, true, false));
+    EXPECT_EQ(nullptr, cache_->CreateStandalone("t", kNullUniqueId64x2, nullptr,
+                                                &kNoopCacheItemHelper, kHuge,
+                                                /*allow_uncharged*/ false));
+    EXPECT_EQ(usage, cache_->GetUsage());
+    EXPECT_FALSE(cache_->Release(pinned, true, false));
+  }
+}
+
+// Without strict_capacity_limit, an insert with a handle at the growth
+// boundary: usage plus the entry fits in size_t, but a growth step on top
+// would wrap. The table does not grow (a non-strict insert grows on the load
+// factor only when the step fits capacity, and a free slot remains, so the
+// out-of-slots growth is not reached) and usage stays exact. Usage gets near
+// SIZE_MAX through a pinned standalone entry, as a charge that large has no
+// slot.
+TEST_F(S3FifoCacheTest, HugeChargeAtGrowthBoundaryDoesNotWrap) {
+  if (sizeof(size_t) < 8) {
+    // With a 32-bit size_t a charge near SIZE_MAX fits a slot's 32 bits,
+    // so it is not standalone and the test's setup does not hold.
+    ROCKSDB_GTEST_BYPASS("a slotless charge needs a 64-bit size_t");
+    return;
+  }
+  NewCache(/*capacity*/ 1000, /*strict*/ false, kFullChargeCacheMetadata);
+  // Two pinned 16-byte-key entries: the third new key takes the 4-home table
+  // past its load factor and would grow it by one home.
+  S3FifoHandle* a = nullptr;
+  S3FifoHandle* b = nullptr;
+  ASSERT_OK(Insert("aaaaaaaaaaaaaaaa", /*charge*/ 1, &a));
+  ASSERT_OK(Insert("bbbbbbbbbbbbbbbb", /*charge*/ 1, &b));
+  ASSERT_EQ(4, cache_->GetTableAddressCount());
+  const size_t usage = cache_->GetUsage();
+  const size_t charge = std::numeric_limits<size_t>::max() - usage - 10;
+  S3FifoHandle* big = nullptr;
+  ASSERT_OK(Insert("bigbigbigbigbigb", charge, &big));
+  ASSERT_NE(nullptr, big);
+  EXPECT_EQ(4, cache_->GetTableAddressCount());
+  EXPECT_EQ(usage + charge, cache_->GetUsage());
+
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert("cccccccccccccccc", /*charge*/ 1, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(4, cache_->GetTableAddressCount());
+  EXPECT_EQ(usage + charge + 1, cache_->GetUsage());
+  // Released, it stays cached and charged until evicted or erased.
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_EQ(usage + charge + 1, cache_->GetUsage());
+  Erase("cccccccccccccccc");
+  EXPECT_EQ(usage + charge, cache_->GetUsage());
+  EXPECT_TRUE(cache_->Release(big, true, false));
+  EXPECT_EQ(usage, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(a, true, false));
+  EXPECT_FALSE(cache_->Release(b, true, false));
+}
+
+// An entry that can never fit, larger than the capacity left beside the
+// smallest table's own metadata charge, is refused under
+// strict_capacity_limit or dropped without a handle, and nothing is evicted
+// for it first: every earlier unpinned entry stays. The same holds for
+// CreateStandalone under strict_capacity_limit.
+TEST_F(S3FifoCacheTest, OversizedInsertKeepsUnpinnedEntries) {
+  auto expect_kept = [this](size_t usage) {
+    for (int i = 0; i < 3; i++) {
+      EXPECT_TRUE(ContainsForTest("k" + std::to_string(i)));
+    }
+    EXPECT_FALSE(ContainsForTest("big"));
+    EXPECT_EQ(usage, cache_->GetUsage());
+  };
+  for (bool strict : {false, true}) {
+    for (bool with_handle : {false, true}) {
+      if (!strict && with_handle) {
+        // Admitted over capacity, by the Cache contract.
+        continue;
+      }
+      SCOPED_TRACE(std::string(strict ? "strict" : "not strict") +
+                   (with_handle ? ", with handle" : ", without handle"));
+      NewCache(/*capacity*/ 10, strict);
+      InsertN("k", 3);
+      S3FifoHandle* h = nullptr;
+      const Status s = Insert("big", /*charge*/ 11, with_handle ? &h : nullptr);
+      if (with_handle) {
+        EXPECT_TRUE(s.IsMemoryLimit());
+        EXPECT_EQ(nullptr, h);
+      } else {
+        EXPECT_OK(s);
+      }
+      expect_kept(3);
+    }
+  }
+
+  // CreateStandalone under strict_capacity_limit: refused, or left
+  // uncharged, without evicting.
+  for (bool allow_uncharged : {false, true}) {
+    SCOPED_TRACE(allow_uncharged ? "allow_uncharged" : "charged only");
+    NewCache(/*capacity*/ 10, /*strict*/ true);
+    InsertN("k", 3);
+    S3FifoHandle* h = cache_->CreateStandalone(
+        "big", S3FifoCacheShard::ComputeHash("big", 0), nullptr,
+        &kNoopCacheItemHelper, /*charge*/ 11, allow_uncharged);
+    expect_kept(3);
+    if (allow_uncharged) {
+      ASSERT_NE(nullptr, h);
+      EXPECT_EQ(0, h->GetCharge(kDontChargeCacheMetadata));
+      cache_->Release(h, true, false);
+    } else {
+      EXPECT_EQ(nullptr, h);
+    }
+  }
+
+  // Full metadata charge: the entry fits the capacity on its own, but not
+  // beside the 4-home table every shard keeps, so it can never fit.
+  NewCache(/*capacity*/ 1000, /*strict*/ true, kFullChargeCacheMetadata);
+  InsertN("k", 3);
+  const size_t usage = cache_->GetUsage();
+  EXPECT_OK(Insert("big",
+                   /*charge*/ 1000 - S3FifoCacheShard::TableChargeFor(4) + 1));
+  expect_kept(usage);
+}
+
+#ifndef NDEBUG
+// Under kFullChargeCacheMetadata, an insert that no table size could make fit
+// is refused (or dropped) without scanning the process's readers under the
+// shard mutex, however many retired slots wait for reclamation. Only an insert
+// that could fit after a table shrink scans.
+TEST_F(S3FifoCacheTest, NeverFittingInsertScansNoReaders) {
+  for (bool strict : {false, true}) {
+    for (bool with_handle : {false, true}) {
+      if (!strict && with_handle) {
+        continue;  // Admitted over capacity, by the Cache contract.
+      }
+      SCOPED_TRACE(std::string(strict ? "strict" : "not strict") +
+                   (with_handle ? ", with handle" : ", without handle"));
+      constexpr size_t kCapacity = 64 << 10;
+      NewCache(kCapacity, strict, kFullChargeCacheMetadata);
+      InsertN("k", 3);
+      // Retired slots waiting: an erased entry's slot is retired after the
+      // shard mutex is released.
+      Erase("k0");
+      std::atomic<int> scans{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "S3FifoCacheShard::OldestAnnouncedEpoch",
+          [&](void*) { scans.fetch_add(1); });
+      SyncPoint::GetInstance()->EnableProcessing();
+      S3FifoHandle* h = nullptr;
+      const Status s =
+          Insert("big", /*charge*/ kCapacity + 1, with_handle ? &h : nullptr);
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      if (with_handle) {
+        EXPECT_TRUE(s.IsMemoryLimit());
+        EXPECT_EQ(nullptr, h);
+      } else {
+        EXPECT_OK(s);
+      }
+      EXPECT_EQ(0, scans.load());
+      EXPECT_TRUE(ContainsForTest("k1"));
+      EXPECT_TRUE(ContainsForTest("k2"));
+    }
+  }
+}
+#endif  // !NDEBUG
+
+// Both strict branches on one pinned shard, with mixed charges.
+TEST_F(S3FifoCacheTest, StrictMixedChargesBothBranches) {
+  NewCache(/*capacity*/ 10, /*strict*/ true);
+  S3FifoHandle* pa = nullptr;
+  S3FifoHandle* pb = nullptr;
+  EXPECT_OK(Insert("a", /*charge*/ 6, &pa));
+  EXPECT_OK(Insert("b", /*charge*/ 4, &pb));
+  ASSERT_NE(nullptr, pa);
+  ASSERT_NE(nullptr, pb);
+  EXPECT_OK(Insert("c", /*charge*/ 5));
+  EXPECT_EQ(nullptr, Lookup("c"));
+  S3FifoHandle* pc = nullptr;
+  Status s = Insert("c", /*charge*/ 5, &pc);
+  EXPECT_TRUE(s.IsMemoryLimit());
+  EXPECT_EQ(nullptr, pc);
+  EXPECT_EQ(10, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+}
+
+// Strict still evicts unpinned entries to make room.
+TEST_F(S3FifoCacheTest, StrictEvictsUnpinned) {
+  NewCache(/*capacity*/ 3, /*strict*/ true);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  S3FifoHandle* pd = nullptr;
+  EXPECT_OK(Insert("d", /*charge*/ 1, &pd));
+  ASSERT_NE(nullptr, pd);
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("d"));
+  EXPECT_FALSE(cache_->Release(pd, true, false));
+}
+
+// Erase of a pinned entry detaches it; charge drops on last release.
+TEST_F(S3FifoCacheTest, ErasePinnedDetaches) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a", /*charge*/ 3));
+  S3FifoHandle* h = Lookup("a");
+  ASSERT_NE(nullptr, h);
+  Erase("a");
+  EXPECT_EQ(nullptr, Lookup("a"));
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetPinnedUsage());
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(0, cache_->GetUsage());
+}
+
+// Erasing a missing key is a no-op.
+TEST_F(S3FifoCacheTest, EraseMissingIsNoop) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  Erase("missing");
+  EXPECT_EQ(1, cache_->GetUsage());
+  EXPECT_TRUE(LookupBool("a"));
+}
+
+// Release with erase_if_last_ref removes an under-capacity entry.
+TEST_F(S3FifoCacheTest, ReleaseEraseIfLastRef) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  S3FifoHandle* h = Lookup("a");
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(cache_->Release(h, true, true /*erase*/));
+  EXPECT_EQ(nullptr, Lookup("a"));
+  EXPECT_EQ(1, cache_->GetUsage());
+  EXPECT_TRUE(LookupBool("b"));
+}
+
+// Shrinking capacity evicts by the eviction policy; growing keeps everything.
+TEST_F(S3FifoCacheTest, SetCapacity) {
+  NewCache(/*capacity*/ 5);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_OK(Insert("c"));
+  EXPECT_OK(Insert("d"));
+  EXPECT_OK(Insert("e"));
+  cache_->SetCapacity(2);
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_FALSE(LookupBool("b"));
+  EXPECT_FALSE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("d"));
+  EXPECT_TRUE(LookupBool("e"));
+  EXPECT_EQ(2, cache_->GetUsage());
+  cache_->SetCapacity(10);
+  EXPECT_EQ(2, cache_->GetUsage());
+  EXPECT_TRUE(LookupBool("d"));
+}
+
+// Toggling the strict limit changes insert behavior.
+TEST_F(S3FifoCacheTest, SetStrictCapacityLimit) {
+  NewCache(/*capacity*/ 1, /*strict*/ false);
+  S3FifoHandle* pa = nullptr;
+  EXPECT_OK(Insert("a", /*charge*/ 1, &pa));
+  ASSERT_NE(nullptr, pa);
+  cache_->SetStrictCapacityLimit(true);
+  S3FifoHandle* pb = nullptr;
+  Status s = Insert("b", /*charge*/ 1, &pb);
+  EXPECT_TRUE(s.IsMemoryLimit());
+  cache_->SetStrictCapacityLimit(false);
+  EXPECT_OK(Insert("b", /*charge*/ 1, &pb));
+  ASSERT_NE(nullptr, pb);
+  EXPECT_EQ(2, cache_->GetUsage());
+  // Over capacity, but a Release does not erase.
+  EXPECT_FALSE(cache_->Release(pa, true, false));
+  EXPECT_FALSE(cache_->Release(pb, true, false));
+  EXPECT_EQ(2, cache_->GetUsage());
+}
+
+// GetOccupancyCount counts the entries in the table (a standalone entry is
+// not one), and GetTableAddressCount, the homes the load factor divides by,
+// is positive.
+TEST_F(S3FifoCacheTest, OccupancyAndTableAddresses) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  EXPECT_EQ(2, cache_->GetOccupancyCount());
+  EXPECT_GT(cache_->GetTableAddressCount(), 0);
+  S3FifoHandle* h = cache_->CreateStandalone(
+      "s", kNullUniqueId64x2, nullptr, &kNoopCacheItemHelper, /*charge*/ 1,
+      /*allow_uncharged*/ false);
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(2, cache_->GetOccupancyCount());
+  EXPECT_TRUE(cache_->Release(h, true, false));
+}
+
+// A capacity cut below the grown slot table's own metadata charge evicts
+// every entry; the empty table then shrinks, so the shard keeps caching
+// within the new capacity instead of turning every key away.
+TEST_F(S3FifoCacheTest, SetCapacityBelowTableChargeKeepsCaching) {
+  for (bool strict : {false, true}) {
+    NewCache(/*capacity*/ 1 << 20, strict, kFullChargeCacheMetadata);
+    for (int i = 0; i < 400; ++i) {
+      ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 4000));
+    }
+    cache_->SetCapacity(16 << 10);
+    EXPECT_LE(cache_->GetUsage(), size_t{16} << 10);
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("z", /*charge*/ 1000, &h));
+    ASSERT_NE(nullptr, h);
+    EXPECT_FALSE(
+        cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false));
+    EXPECT_TRUE(ContainsForTest("z"));
+    EXPECT_LE(cache_->GetUsage(), size_t{16} << 10);
+  }
+  // An entry pinned through the cut keeps the table in use; once it is
+  // released, the next insert evicts it and shrinks the table.
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kFullChargeCacheMetadata);
+  S3FifoHandle* pinned = nullptr;
+  ASSERT_OK(Insert("p", /*charge*/ 4000, &pinned));
+  for (int i = 0; i < 400; ++i) {
+    ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 4000));
+  }
+  cache_->SetCapacity(16 << 10);
+  EXPECT_FALSE(
+      cache_->Release(pinned, /*useful*/ true, /*erase_if_last_ref*/ false));
+  ASSERT_OK(Insert("z", /*charge*/ 1000));
+  EXPECT_FALSE(ContainsForTest("p"));
+  EXPECT_TRUE(ContainsForTest("z"));
+  EXPECT_LE(cache_->GetUsage(), size_t{16} << 10);
+}
+
+// A cut that evicts every entry while the table's own charge still fits
+// also shrinks the emptied table, so normal-size entries fit again.
+TEST_F(S3FifoCacheTest, SetCapacityJustAboveTableChargeShrinksTable) {
+  for (bool strict : {false, true}) {
+    NewCache(/*capacity*/ 1 << 20, strict, kFullChargeCacheMetadata);
+    for (int i = 0; i < 400; ++i) {
+      ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 4000));
+    }
+    const size_t table_charge =
+        S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount());
+    // No entry fits beside the table's charge, so all are evicted, but the
+    // table's charge alone is within the new capacity.
+    cache_->SetCapacity(table_charge + 2000);
+    EXPECT_EQ(0, cache_->GetOccupancyCount());
+    EXPECT_LT(S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()),
+              table_charge);
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("z", /*charge*/ 4000, &h));
+    ASSERT_NE(nullptr, h);
+    EXPECT_FALSE(
+        cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false));
+    EXPECT_TRUE(ContainsForTest("z"));
+  }
+}
+
+// Entries erased while pinned keep their slots but leave the load factor's
+// count. The table grows past them instead of refusing new keys while
+// capacity is free.
+TEST_F(S3FifoCacheTest, ErasedPinnedSlotsDoNotBlockGrowth) {
+  for (bool strict : {false, true}) {
+    NewCache(/*capacity*/ 1 << 20, strict);
+    std::vector<S3FifoHandle*> pinned;
+    for (int i = 0; i < 100; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+      pinned.push_back(h);
+    }
+    for (int i = 0; i < 100; ++i) {
+      const std::string key = "p" + std::to_string(i);
+      cache_->Erase(key, S3FifoCacheShard::ComputeHash(key, 0));
+    }
+    for (int i = 0; i < 200; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(
+          Insert("n" + std::to_string(i), /*charge*/ 1, strict ? &h : nullptr));
+      if (h != nullptr) {
+        cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false);
+      }
+    }
+    for (int i = 0; i < 200; ++i) {
+      EXPECT_TRUE(ContainsForTest("n" + std::to_string(i))) << i;
+    }
+    for (S3FifoHandle* h : pinned) {
+      EXPECT_TRUE(
+          cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false));
+    }
+    EXPECT_EQ(0, cache_->GetPinnedUsage());
+  }
+}
+
+// Under kFullChargeCacheMetadata each pinned entry's share of the slot table
+// (TableChargeFor(1)) counts toward pinned usage, as HyperClockCache counts
+// each pinned handle; a 16-byte key, the block cache's, has no heap key copy
+// to stand in for it. Without a metadata charge only the charges count.
+TEST_F(S3FifoCacheTest, PinnedUsageCountsSlotShare) {
+  for (CacheMetadataChargePolicy policy :
+       {kDontChargeCacheMetadata, kFullChargeCacheMetadata}) {
+    SCOPED_TRACE(policy == kFullChargeCacheMetadata ? "full charge"
+                                                    : "no metadata charge");
+    NewCache(/*capacity*/ 1 << 20, /*strict*/ false, policy);
+    std::vector<S3FifoHandle*> pinned;
+    for (int i = 0; i < 10; ++i) {
+      std::string key = "p" + std::to_string(i);
+      key.resize(16, '_');
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert(key, /*charge*/ 100, &h));
+      pinned.push_back(h);
+    }
+    const size_t per_entry = policy == kFullChargeCacheMetadata
+                                 ? 100 + S3FifoCacheShard::TableChargeFor(1)
+                                 : 100;
+    EXPECT_EQ(10 * per_entry, cache_->GetPinnedUsage());
+    for (S3FifoHandle* h : pinned) {
+      cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false);
+    }
+    EXPECT_EQ(0, cache_->GetPinnedUsage());
+  }
+}
+
+// Without strict_capacity_limit, an insert whose table grows also evicts for
+// the growth's metadata charge, so usage stays within capacity.
+TEST_F(S3FifoCacheTest, NonStrictGrowthStaysWithinCapacity) {
+  const size_t kCapacity = 64 << 10;
+  NewCache(kCapacity, /*strict*/ false, kFullChargeCacheMetadata);
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_OK(Insert("big" + std::to_string(i), /*charge*/ 1000));
+  }
+  for (int i = 0; i < 400; ++i) {
+    ASSERT_OK(Insert("small" + std::to_string(i), /*charge*/ 100));
+    EXPECT_LE(cache_->GetUsage(), kCapacity) << i;
+  }
+  // The newest entry survives a hit and release.
+  S3FifoHandle* h = Lookup("small399");
+  ASSERT_NE(nullptr, h);
+  EXPECT_FALSE(
+      cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false));
+  EXPECT_TRUE(ContainsForTest("small399"));
+}
+
+// Steady churn (a full shard where every insert evicts) reuses retired slots
+// without piling up stale free-slot indices, so reclamation never pays for an
+// O(table) rebuild of the free list under the mutex.
+TEST_F(S3FifoCacheTest, SteadyChurnDoesNotRebuildFreeSlots) {
+  for (bool hashed_key : {false, true}) {
+    SCOPED_TRACE(hashed_key ? "16-byte keys" : "heap keys");
+    NewCache(/*capacity*/ 1000);
+    for (int i = 0; i < 200000; ++i) {
+      std::string key = "k" + std::to_string(i);
+      if (hashed_key) {
+        key.resize(16, '_');
+      }
+      ASSERT_OK(Insert(key));
+    }
+    EXPECT_EQ(1000, cache_->GetOccupancyCount());
+    EXPECT_EQ(0, cache_->TEST_GetFreeSlotRebuilds());
+    EXPECT_TRUE(cache_->TEST_FreeListMatchesTable());
+  }
+}
+
+// A last Release never erases an entry because the shard is over capacity
+// (as in HyperClockCache): pinned entries pushed usage over capacity, and a
+// hot entry admitted then, looked up and released again, stays cached. The
+// next insert evicts by the eviction policy instead.
+TEST_F(S3FifoCacheTest, OverCapacityReleaseKeepsHotEntry) {
+  NewCache(/*capacity*/ 10);
+  std::vector<S3FifoHandle*> pins;
+  for (int i = 0; i < 10; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pins.push_back(h);
+  }
+  S3FifoHandle* hot = nullptr;
+  ASSERT_OK(Insert("hot", /*charge*/ 1, &hot));
+  ASSERT_NE(nullptr, hot);
+  EXPECT_EQ(11, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(hot, true, false));
+  EXPECT_TRUE(ContainsForTest("hot"));
+  for (int i = 0; i < 3; ++i) {
+    S3FifoHandle* h = Lookup("hot");
+    ASSERT_NE(nullptr, h);
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  EXPECT_TRUE(ContainsForTest("hot"));
+  EXPECT_EQ(11, cache_->GetUsage());
+  // Releasing a pin does not erase it either.
+  EXPECT_FALSE(cache_->Release(pins[0], true, false));
+  EXPECT_TRUE(ContainsForTest("p0"));
+  for (size_t i = 1; i < pins.size(); ++i) {
+    EXPECT_FALSE(cache_->Release(pins[i], true, false));
+  }
+  // The next insert evicts the oldest unpinned entries, p0 and p1.
+  ASSERT_OK(Insert("new"));
+  EXPECT_EQ(10, cache_->GetUsage());
+  EXPECT_FALSE(ContainsForTest("p0"));
+  EXPECT_FALSE(ContainsForTest("p1"));
+  EXPECT_TRUE(ContainsForTest("hot"));
+}
+
+#if !defined(MUST_FREE_HEAP_ALLOCATIONS) && !defined(__SANITIZE_THREAD__)
+// A key copy that cannot be allocated fails the insert with MemoryLimit,
+// leaving the value with the caller and nothing cached or charged. (Sanitizer
+// allocators abort on such a request instead of returning nullptr.) See also
+// HeapKeyAllocFailureReturnsMemoryLimit, which fails it through a sync point.
+TEST_F(S3FifoCacheTest, KeyAllocationFailureFailsInsert) {
+  NewCache(/*capacity*/ 100);
+  const char byte = 'k';
+  // malloc refuses this size, so the key bytes are never read.
+  const Slice huge(&byte, std::numeric_limits<size_t>::max() / 2);
+  const UniqueId64x2 hash{{1, 2}};
+  S3FifoHandle* handle = nullptr;
+  Status s =
+      cache_->Insert(huge, hash, /*value*/ nullptr, &kNoopCacheItemHelper,
+                     /*charge*/ 1, &handle, Cache::Priority::LOW);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, handle);
+  EXPECT_EQ(0, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_EQ(nullptr, cache_->CreateStandalone(huge, hash, /*value*/ nullptr,
+                                              &kNoopCacheItemHelper,
+                                              /*charge*/ 1,
+                                              /*allow_uncharged*/ true));
+}
+#endif  // !MUST_FREE_HEAP_ALLOCATIONS && !__SANITIZE_THREAD__
+
+// Batched iteration visits every entry exactly once.
+TEST_F(S3FifoCacheTest, ApplyToSomeEntriesCoversAll) {
+  NewCache(/*capacity*/ 100);
+  for (int i = 0; i < 10; i++) {
+    EXPECT_OK(Insert("key" + std::to_string(i)));
+  }
+  std::set<std::string> seen;
+  size_t total = 0;
+  size_t state = 0;
+  while (state != SIZE_MAX) {
+    cache_->ApplyToSomeEntries(
+        [&](const Slice& key, Cache::ObjectPtr /*value*/, size_t charge,
+            const Cache::CacheItemHelper* /*helper*/) {
+          EXPECT_EQ(1, charge);
+          seen.insert(key.ToString());
+          total++;
+        },
+        /*average_entries_per_lock*/ 3, &state);
+  }
+  EXPECT_EQ(10, total);
+  EXPECT_EQ(10, seen.size());
+}
+
+// A batch size near SIZE_MAX visits every entry in one call and finishes:
+// the batch end must not wrap below the first slot.
+TEST_F(S3FifoCacheTest, ApplyToSomeEntriesHugeBatchFinishes) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  for (size_t batch : {SIZE_MAX, SIZE_MAX - 1}) {
+    size_t visited = 0;
+    size_t state = 0;
+    cache_->ApplyToSomeEntries(
+        [&](const Slice&, Cache::ObjectPtr, size_t,
+            const Cache::CacheItemHelper*) { ++visited; },
+        batch, &state);
+    EXPECT_EQ(2, visited);
+    EXPECT_EQ(SIZE_MAX, state);
+  }
+
+  // Through the sharded dispatcher, which calls again until every shard
+  // reports SIZE_MAX.
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 1 << 20, /*num_shard_bits*/ 1,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(cache->Insert("k" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, /*charge*/ 1));
+  }
+  Cache::ApplyToAllEntriesOptions all;
+  all.average_entries_per_lock = SIZE_MAX;
+  size_t entries = 0;
+  cache->ApplyToAllEntries([&](const Slice&, Cache::ObjectPtr, size_t,
+                               const Cache::CacheItemHelper*) { ++entries; },
+                           all);
+  EXPECT_EQ(10, entries);
+}
+
+// EraseUnRefEntries drops only unpinned entries.
+TEST_F(S3FifoCacheTest, EraseUnRefEntriesKeepsPinned) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a", /*charge*/ 2));
+  EXPECT_OK(Insert("b", /*charge*/ 3));
+  EXPECT_OK(Insert("c", /*charge*/ 4));
+  S3FifoHandle* h = Lookup("b");
+  ASSERT_NE(nullptr, h);
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(nullptr, Lookup("a"));
+  EXPECT_EQ(nullptr, Lookup("c"));
+  EXPECT_EQ(3, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetPinnedUsage());
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_TRUE(LookupBool("b"));
+  EXPECT_EQ(3, cache_->GetUsage());
+}
+
+// Secondary-cache lookup parameters are ignored without secondary.
+TEST_F(S3FifoCacheTest, LookupIgnoresSecondaryParameters) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  Cache::CreateContext context;
+  Cache::CacheItemHelper secondary_helper(CacheEntryRole::kMisc, nullptr,
+                                          DummySize, DummySaveTo, DummyCreate,
+                                          &kNoopCacheItemHelper);
+  S3FifoHandle* h = cache_->Lookup("a", S3FifoCacheShard::ComputeHash("a", 0),
+                                   &secondary_helper, &context,
+                                   Cache::Priority::HIGH, nullptr);
+  ASSERT_NE(nullptr, h);
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_EQ(nullptr,
+            cache_->Lookup("missing", kNullUniqueId64x2, &secondary_helper,
+                           &context, Cache::Priority::HIGH, nullptr));
+}
+
+// Priorities do not affect probation order.
+TEST_F(S3FifoCacheTest, PriorityIgnored) {
+  NewCache(/*capacity*/ 2);
+  EXPECT_OK(Insert("a", /*charge*/ 1, nullptr, Cache::Priority::HIGH));
+  EXPECT_OK(Insert("b", /*charge*/ 1, nullptr, Cache::Priority::BOTTOM));
+  ValidateProbationList({"a", "b"});
+  EXPECT_OK(Insert("c", /*charge*/ 1, nullptr, Cache::Priority::HIGH));
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+  EXPECT_TRUE(LookupBool("c"));
+}
+
+// There is no positional constructor, so positional calls written for this or
+// another cache's options, in the order of ShardedCacheOptions (fifth: metadata
+// charge policy) or HyperClockCacheOptions (second: estimated entry charge), do
+// not compile.
+static_assert(
+    !std::is_constructible_v<S3FifoCacheOptions, size_t, int, bool,
+                             std::nullptr_t, bool, CacheMetadataChargePolicy>);
+static_assert(
+    !std::is_constructible_v<S3FifoCacheOptions, size_t, int, bool,
+                             std::nullptr_t, CacheMetadataChargePolicy>);
+static_assert(
+    !std::is_constructible_v<S3FifoCacheOptions, size_t, size_t, int, bool,
+                             std::nullptr_t, CacheMetadataChargePolicy>);
+
+// Factory builds a working cache behind the Cache interface.
+TEST_F(S3FifoCacheTest, MakeSharedCacheBasic) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 10, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_STREQ("S3FifoCache", cache->Name());
+  EXPECT_EQ(10, cache->GetCapacity());
+  EXPECT_FALSE(cache->HasStrictCapacityLimit());
+  EXPECT_OK(cache->Insert("k1", reinterpret_cast<Cache::ObjectPtr>(42),
+                          &kNoopCacheItemHelper, /*charge*/ 1));
+  Cache::Handle* h = cache->Lookup("k1");
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(42, reinterpret_cast<uintptr_t>(cache->Value(h)));
+  EXPECT_EQ(1, cache->GetCharge(h));
+  EXPECT_EQ(&kNoopCacheItemHelper, cache->GetCacheItemHelper(h));
+  EXPECT_EQ(1, cache->GetUsage());
+  EXPECT_EQ(1, cache->GetPinnedUsage());
+  cache->Release(h);
+  EXPECT_EQ(0, cache->GetPinnedUsage());
+  cache->Erase("k1");
+  EXPECT_EQ(nullptr, cache->Lookup("k1"));
+  EXPECT_EQ(0, cache->GetUsage());
+}
+
+// Probation order holds through the sharded Cache interface (1 shard).
+TEST_F(S3FifoCacheTest, CacheInterfaceFifoOrder) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 3, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_OK(cache->Insert("a", nullptr, &kNoopCacheItemHelper, 1));
+  EXPECT_OK(cache->Insert("b", nullptr, &kNoopCacheItemHelper, 1));
+  EXPECT_OK(cache->Insert("c", nullptr, &kNoopCacheItemHelper, 1));
+  EXPECT_OK(cache->Insert("d", nullptr, &kNoopCacheItemHelper, 1));
+  EXPECT_EQ(nullptr, cache->Lookup("a"));
+  for (const char* k : {"b", "c", "d"}) {
+    Cache::Handle* h = cache->Lookup(k);
+    EXPECT_NE(nullptr, h) << k;
+    if (h) {
+      cache->Release(h);
+    }
+  }
+  EXPECT_EQ(3, cache->GetOccupancyCount());
+  EXPECT_GT(cache->GetTableAddressCount(), 0);
+}
+
+// Strict asymmetry through the Cache interface.
+TEST_F(S3FifoCacheTest, CacheInterfaceStrict) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 2, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ true,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_OK(cache->Insert("a", nullptr, &kNoopCacheItemHelper, 1));
+  EXPECT_OK(cache->Insert("b", nullptr, &kNoopCacheItemHelper, 1));
+  Cache::Handle* pa = cache->Lookup("a");
+  Cache::Handle* pb = cache->Lookup("b");
+  ASSERT_NE(nullptr, pa);
+  ASSERT_NE(nullptr, pb);
+  EXPECT_OK(cache->Insert("c", nullptr, &kNoopCacheItemHelper, 1));
+  EXPECT_EQ(nullptr, cache->Lookup("c"));
+  Cache::Handle* pc = nullptr;
+  Status s = cache->Insert("c", nullptr, &kNoopCacheItemHelper, 1, &pc);
+  EXPECT_TRUE(s.IsMemoryLimit());
+  EXPECT_EQ(nullptr, pc);
+  cache->Release(pa);
+  cache->Release(pb);
+}
+
+// Option validation and defaults.
+TEST_F(S3FifoCacheTest, MakeSharedCacheValidation) {
+  S3FifoCacheOptions bad = TestS3FifoOptions(
+      /*capacity*/ 10, /*num_shard_bits*/ 20, /*strict_capacity_limit*/ false,
+      kDefaultCacheMetadataChargePolicy);
+  EXPECT_EQ(nullptr, bad.MakeSharedCache());
+  // Large enough for the slot table, charged under the default
+  // kFullChargeCacheMetadata.
+  S3FifoCacheOptions dflt = TestS3FifoOptions(
+      /*capacity*/ 1000, /*num_shard_bits*/ -1, /*strict_capacity_limit*/ false,
+      kDefaultCacheMetadataChargePolicy);
+  std::shared_ptr<Cache> cache = dflt.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_OK(cache->Insert("a", nullptr, &kNoopCacheItemHelper, 1));
+  Cache::Handle* h = cache->Lookup("a");
+  EXPECT_NE(nullptr, h);
+  if (h) {
+    cache->Release(h);
+  }
+}
+
+#ifndef NDEBUG
+// A shard whose slot-table reservation fails makes MakeSharedCache return
+// nullptr (instead of aborting the process); the shards already built are
+// destroyed cleanly.
+TEST_F(S3FifoCacheTest, ReservationFailureReturnsNull) {
+  int shards_seen = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::S3FifoCacheShard:Reserved", [&](void* arg) {
+        // Fail the third shard's reservation.
+        if (++shards_seen == 3) {
+          *static_cast<S3FifoHandle**>(arg) = nullptr;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 1 << 20, /*num_shard_bits*/ 2,
+      /*strict_capacity_limit*/ false, kDefaultCacheMetadataChargePolicy);
+  EXPECT_EQ(nullptr, opts.MakeSharedCache());
+  EXPECT_EQ(4, shards_seen);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  // Without the injected failure the same options work.
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_OK(cache->Insert("a", nullptr, &kNoopCacheItemHelper, 1));
+}
+#endif  // NDEBUG
+
+#ifndef NDEBUG
+// A key that is not 16 bytes is copied to the heap. When that copy cannot be
+// allocated, Insert returns MemoryLimit, clears *handle and leaves the cache
+// unchanged; CreateStandalone returns nullptr. 16-byte keys need no copy and
+// are unaffected. See also KeyAllocationFailureFailsInsert, which fails a
+// real allocation.
+TEST_F(S3FifoCacheTest, HeapKeyAllocFailureReturnsMemoryLimit) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("a"));
+  const size_t usage = cache_->GetUsage();
+  int failed_allocs = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::NewHeapKey:Malloc", [&](void* arg) {
+        auto** hk = static_cast<S3FifoHandle::HeapKey**>(arg);
+        free(*hk);
+        *hk = nullptr;
+        ++failed_allocs;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  S3FifoHandle sentinel;
+  S3FifoHandle* h = &sentinel;
+  EXPECT_TRUE(Insert("b", /*charge*/ 1, &h).IsMemoryLimit());
+  EXPECT_EQ(nullptr, h);
+  EXPECT_TRUE(Insert("c").IsMemoryLimit());
+  EXPECT_EQ(nullptr,
+            cache_->CreateStandalone("s", kNullUniqueId64x2, nullptr,
+                                     &kNoopCacheItemHelper, /*charge*/ 1,
+                                     /*allow_uncharged*/ true));
+  EXPECT_EQ(3, failed_allocs);
+  EXPECT_EQ(usage, cache_->GetUsage());
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(ContainsForTest("b"));
+  EXPECT_FALSE(ContainsForTest("c"));
+  const std::string inline_key(S3FifoCacheShard::kInlineKeySize, 'k');
+  EXPECT_OK(Insert(inline_key));
+  EXPECT_EQ(3, failed_allocs);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_OK(Insert("b"));
+  EXPECT_TRUE(ContainsForTest("b"));
+}
+#endif  // NDEBUG
+
+// ApplyToAllEntries and EraseUnRefEntries through the interface.
+TEST_F(S3FifoCacheTest, CacheInterfaceBulkOps) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 100, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  for (int i = 0; i < 5; i++) {
+    EXPECT_OK(cache->Insert("k" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, 1));
+  }
+  size_t total = 0;
+  cache->ApplyToAllEntries(
+      [&](const Slice& /*key*/, Cache::ObjectPtr /*value*/, size_t charge,
+          const Cache::CacheItemHelper* /*helper*/) {
+        EXPECT_EQ(1, charge);
+        total++;
+      },
+      {});
+  EXPECT_EQ(5, total);
+  Cache::Handle* pinned = cache->Lookup("k0");
+  ASSERT_NE(nullptr, pinned);
+  cache->EraseUnRefEntries();
+  EXPECT_EQ(1, cache->GetUsage());
+  EXPECT_EQ(nullptr, cache->Lookup("k1"));
+  cache->Release(pinned);
+  Cache::Handle* h = cache->Lookup("k0");
+  EXPECT_NE(nullptr, h);
+  if (h) {
+    cache->Release(h);
+  }
+  EXPECT_EQ(0, cache->GetPinnedUsage());
+  EXPECT_EQ(1, cache->GetUsage());
+}
+
+// Under kFullChargeCacheMetadata an empty shard is already charged for its
+// table, and entries add both their charge and the homes the table grows by.
+TEST_F(S3FifoCacheTest, MetadataChargeIncludesTableAddresses) {
+  NewCache(/*capacity*/ 1 << 20, /*strict_capacity_limit*/ false,
+           kFullChargeCacheMetadata);
+  const size_t empty_usage = cache_->GetUsage();
+  EXPECT_GT(empty_usage, 0);
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+
+  for (int i = 0; i < 32; ++i) {
+    EXPECT_OK(Insert("k" + std::to_string(i)));
+  }
+
+  EXPECT_EQ(32, cache_->GetOccupancyCount());
+  EXPECT_EQ(32, cache_->GetOccupancyCount());
+  EXPECT_GT(cache_->GetUsage(), empty_usage + 32);
+  EXPECT_GT(cache_->GetTableAddressCount(), 16);
+}
+
+// A batched walk visits every entry exactly once even when inserts between
+// batches grow the table: slots never move, so the next slot index stays a
+// valid resume point.
+TEST_F(S3FifoCacheTest, ApplyToAllEntriesCoversEachKeyOnceAcrossResize) {
+  NewCache(/*capacity*/ 1 << 20);
+  auto insert_hashed = [&](const std::string& key) {
+    EXPECT_OK(cache_->Insert(key, S3FifoCacheShard::ComputeHash(key, 0),
+                             nullptr, &kNoopCacheItemHelper, 1, nullptr,
+                             Cache::Priority::LOW));
+  };
+  for (int i = 0; i < 15; ++i) {
+    insert_hashed("k" + std::to_string(i));
+  }
+  const size_t length_before = cache_->GetTableAddressCount();
+
+  std::multiset<std::string> visited;
+  auto record = [&](const Slice& key, Cache::ObjectPtr /*value*/,
+                    size_t /*charge*/,
+                    const Cache::CacheItemHelper* /*helper*/) {
+    visited.insert(key.ToString());
+  };
+  size_t state = 0;
+  cache_->ApplyToSomeEntries(record, length_before / 2, &state);
+  ASSERT_NE(SIZE_MAX, state);
+  EXPECT_GT(visited.size(), 0);
+  EXPECT_LT(visited.size(), 15);
+
+  // ShardedCache::ApplyToAllEntries releases the shard mutex between calls,
+  // so an insert may grow the table here.
+  for (int i = 15; i < 64; ++i) {
+    insert_hashed("k" + std::to_string(i));
+  }
+  ASSERT_GT(cache_->GetTableAddressCount(), length_before);
+  while (state != SIZE_MAX) {
+    cache_->ApplyToSomeEntries(record, /*average_entries_per_lock*/ 4, &state);
+  }
+
+  for (int i = 0; i < 15; ++i) {
+    EXPECT_EQ(1, visited.count("k" + std::to_string(i)));
+  }
+  for (const std::string& key : visited) {
+    EXPECT_EQ(1, visited.count(key)) << key;
+  }
+}
+
+// Threads mixing inserts (with and without a handle), lookups, erases,
+// SetCapacity, walks and releases (some erasing) leave usage equal to the
+// charge of the entries left and nothing pinned.
+TEST_F(S3FifoCacheTest, ConcurrentOpsKeepUsageConsistent) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 1000, /*num_shard_bits*/ 2, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+
+  constexpr int kThreads = 4;
+  constexpr int kOpsPerThread = 20000;
+  std::vector<port::Thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&cache, t]() {
+      Random rnd(301 + t);
+      std::vector<Cache::Handle*> held;
+      for (int i = 0; i < kOpsPerThread; ++i) {
+        const std::string key = "k" + std::to_string(rnd.Uniform(400));
+        switch (rnd.Uniform(6)) {
+          case 0: {
+            Cache::Handle* h = nullptr;
+            EXPECT_OK(cache->Insert(key, nullptr, &kNoopCacheItemHelper,
+                                    1 + rnd.Uniform(10),
+                                    rnd.OneIn(2) ? &h : nullptr));
+            if (h != nullptr) {
+              held.push_back(h);
+            }
+            break;
+          }
+          case 1:
+          case 2: {
+            Cache::Handle* h = cache->Lookup(key);
+            if (h != nullptr) {
+              held.push_back(h);
+            }
+            break;
+          }
+          case 3:
+            cache->Erase(key);
+            break;
+          case 4:
+            if (rnd.OneIn(50)) {
+              cache->SetCapacity(rnd.OneIn(2) ? 500 : 1000);
+            }
+            break;
+          default:
+            if (rnd.OneIn(50)) {
+              cache->ApplyToAllEntries(
+                  [](const Slice& /*key*/, Cache::ObjectPtr /*value*/,
+                     size_t /*charge*/,
+                     const Cache::CacheItemHelper* /*helper*/) {},
+                  {});
+            }
+            break;
+        }
+        if (held.size() > 8 || (!held.empty() && rnd.OneIn(3))) {
+          const size_t idx = rnd.Uniform(static_cast<int>(held.size()));
+          cache->Release(held[idx], /*erase_if_last_ref*/ rnd.OneIn(10));
+          held[idx] = held.back();
+          held.pop_back();
+        }
+      }
+      for (Cache::Handle* h : held) {
+        cache->Release(h);
+      }
+    });
+  }
+  for (port::Thread& thread : threads) {
+    thread.join();
+  }
+
+  size_t charge_sum = 0;
+  cache->ApplyToAllEntries(
+      [&](const Slice& /*key*/, Cache::ObjectPtr /*value*/, size_t charge,
+          const Cache::CacheItemHelper* /*helper*/) { charge_sum += charge; },
+      {});
+  EXPECT_EQ(0, cache->GetPinnedUsage());
+  EXPECT_EQ(charge_sum, cache->GetUsage());
+}
+
+// Under kDontChargeCacheMetadata usage is the entries' charge alone, also
+// after the table grows.
+TEST_F(S3FifoCacheTest, UsageStaysPayloadOnlyAcrossResizeWithNoMetadataCharge) {
+  NewCache(/*capacity*/ 1 << 20, /*strict_capacity_limit*/ false,
+           kDontChargeCacheMetadata);
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_OK(Insert("k" + std::to_string(i), /*charge*/ 2));
+  }
+  EXPECT_EQ(200, cache_->GetUsage());
+  for (int i = 100; i < 500; ++i) {
+    EXPECT_OK(Insert("k" + std::to_string(i), /*charge*/ 1));
+  }
+  EXPECT_EQ(600, cache_->GetUsage());
+}
+
+// Rules out promoting at >= 1 (b would survive), at >= 3 or never (a would
+// be evicted), and plain FIFO (a, the oldest, would be evicted).
+TEST_F(S3FifoCacheTest, TwoHitsPromoteOneHitEvicts) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  HitNTimes("a", 2);
+  EXPECT_OK(Insert("b"));
+  HitNTimes("b", 1);
+  for (int i = 0; i < 8; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  EXPECT_OK(Insert("x"));
+  EXPECT_TRUE(LookupBool("a"));
+  EXPECT_FALSE(LookupBool("b"));
+  EXPECT_EQ(10, cache_->GetUsage());
+}
+
+// Rules out plain FIFO and never-promote: the oldest entry survives pressure
+// that evicts newer cold entries because its hits promoted it.
+TEST_F(S3FifoCacheTest, PromotedEntrySurvivesColdPressure) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("old"));
+  HitNTimes("old", 2);
+  for (int i = 0; i < 9; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  EXPECT_OK(Insert("new"));
+  EXPECT_TRUE(LookupBool("old"));
+  EXPECT_FALSE(LookupBool("c0"));
+  EXPECT_EQ(10, cache_->GetUsage());
+}
+
+// A resident entry with counter n is evicted after exactly 9n other resident
+// evictions. Rules out moving to the head instead of the tail (k would go
+// after 0), a single reference bit (k with 2 hits would go after 9), and not
+// decrementing (k would never go).
+TEST_F(S3FifoCacheTest, ResidentSecondChanceExactLaps) {
+  EXPECT_EQ(0, CountEvictionsBeforeK(0));
+  EXPECT_EQ(9, CountEvictionsBeforeK(1));
+  EXPECT_EQ(18, CountEvictionsBeforeK(2));
+}
+
+// The resident clock evicts in FIFO-reinsertion order: an entry promoted
+// while the hand is mid-ring becomes the newest, and erasing the entry under
+// the hand moves the hand to the next oldest. Reinsertion order, traced:
+// [a1 b0 c0] +u -> a rotates, b evicted -> [c0 u0 a0]; +w -> c evicted
+// -> [u0 a0 w0]; erase u -> [a0 w1]; +p -> a evicted. A hand left on the
+// erased entry, or moved to its predecessor, would evict w or p instead.
+TEST_F(S3FifoCacheTest, ResidentClockKeepsReinsertionOrder) {
+  std::vector<std::string> evicted;
+  eviction_callback_ = [&evicted](const Slice& key, Cache::Handle* /*h*/,
+                                  bool /*was_hit*/) {
+    evicted.push_back(key.ToString());
+    return false;
+  };
+  NewCache(/*capacity*/ 4);
+  for (const char* k : {"a", "b", "c"}) {
+    EXPECT_OK(Insert(k));
+    HitNTimes(k, 2);
+  }
+  EXPECT_OK(Insert("s"));
+  // Promotes a, b, c in that order and evicts s.
+  EXPECT_OK(Insert("t"));
+  Erase("t");
+  HitNTimes("a", 1);
+  EXPECT_OK(Insert("u"));
+  HitNTimes("u", 2);
+  EXPECT_OK(Insert("v"));
+  Erase("v");
+  EXPECT_OK(Insert("w"));
+  HitNTimes("w", 2);
+  EXPECT_OK(Insert("x"));
+  Erase("x");
+  Erase("u");
+  HitNTimes("w", 1);
+  EXPECT_OK(Insert("p"));
+  HitNTimes("p", 2);
+  EXPECT_OK(Insert("q", /*charge*/ 2));
+  EXPECT_EQ((std::vector<std::string>{"s", "b", "c", "a"}), evicted);
+  EXPECT_TRUE(ContainsForTest("w"));
+  EXPECT_TRUE(ContainsForTest("p"));
+  EXPECT_TRUE(ContainsForTest("q"));
+  EXPECT_EQ(4, cache_->GetUsage());
+  eviction_callback_ = nullptr;
+}
+
+// Rules out an unbounded counter (100 hits would survive 100 laps worth of
+// evictions) and saturation at any value other than 3.
+TEST_F(S3FifoCacheTest, FrequencySaturatesAtThree) {
+  EXPECT_EQ(27, CountEvictionsBeforeK(3));
+  EXPECT_EQ(27, CountEvictionsBeforeK(100));
+}
+
+// Rules out counting a promoted entry's charge again on entering resident,
+// and dropping it.
+TEST_F(S3FifoCacheTest, PromotionPreservesUsage) {
+  NewCache(/*capacity*/ 30);
+  EXPECT_OK(Insert("k", /*charge*/ 10));
+  HitNTimes("k", 2);
+  EXPECT_OK(Insert("a", /*charge*/ 9));
+  EXPECT_OK(Insert("b", /*charge*/ 9));
+  EXPECT_OK(Insert("c", /*charge*/ 2));
+  EXPECT_EQ(30, cache_->GetUsage());
+  // Promotes k and evicts a: 30 - 9 + 5.
+  EXPECT_OK(Insert("d", /*charge*/ 5));
+  EXPECT_TRUE(LookupBool("k"));
+  EXPECT_FALSE(LookupBool("a"));
+  EXPECT_TRUE(LookupBool("b"));
+  EXPECT_TRUE(LookupBool("c"));
+  EXPECT_TRUE(LookupBool("d"));
+  EXPECT_EQ(26, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+// Priority is ignored: HIGH and LOW entries with the same access pattern
+// behave identically. Rules out seeding the counter from priority and
+// bypassing probation for HIGH. The first scenario pins that priority is
+// ignored; the second pins promotion.
+TEST_F(S3FifoCacheTest, PriorityIgnoredForPlacement) {
+  NewCache(/*capacity*/ 6);
+  EXPECT_OK(Insert("h", /*charge*/ 1, nullptr, Cache::Priority::HIGH));
+  EXPECT_OK(Insert("l", /*charge*/ 1, nullptr, Cache::Priority::LOW));
+  for (int i = 0; i < 4; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(LookupBool("h"));
+  EXPECT_TRUE(LookupBool("l"));
+
+  NewCache(/*capacity*/ 6);
+  EXPECT_OK(Insert("h2", /*charge*/ 1, nullptr, Cache::Priority::HIGH));
+  HitNTimes("h2", 2);
+  EXPECT_OK(Insert("l2", /*charge*/ 1, nullptr, Cache::Priority::LOW));
+  HitNTimes("l2", 2);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  EXPECT_OK(Insert("y"));
+  EXPECT_TRUE(LookupBool("h2"));
+  EXPECT_TRUE(LookupBool("l2"));
+}
+
+// Rules out an eviction loop that re-reads a queue head, which would spin on
+// a pinned head forever.
+TEST_F(S3FifoCacheTest, FullyPinnedTerminates) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  HitNTimes("a", 2);
+  EXPECT_OK(Insert("b"));
+  HitNTimes("b", 2);
+  for (int i = 0; i < 8; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  // Promotes a and b and evicts c0, populating both queues.
+  EXPECT_OK(Insert("g"));
+  EXPECT_EQ(10, cache_->GetOccupancyCount());
+
+  std::vector<std::string> keys = {"a", "b", "g"};
+  for (int i = 1; i < 8; i++) {
+    keys.push_back("c" + std::to_string(i));
+  }
+  std::vector<S3FifoHandle*> pinned;
+  for (const auto& key : keys) {
+    S3FifoHandle* h = Lookup(key);
+    ASSERT_NE(nullptr, h);
+    pinned.push_back(h);
+  }
+  EXPECT_OK(Insert("h"));
+  EXPECT_FALSE(LookupBool("h"));
+  EXPECT_EQ(10, cache_->GetOccupancyCount());
+  S3FifoHandle* pi = nullptr;
+  EXPECT_OK(Insert("i", /*charge*/ 1, &pi));
+  ASSERT_NE(nullptr, pi);
+  EXPECT_EQ(11, cache_->GetUsage());
+  EXPECT_EQ(11, cache_->GetPinnedUsage());
+
+  pinned.push_back(pi);
+  for (S3FifoHandle* h : pinned) {
+    cache_->Release(h, true, false);
+  }
+  // Releasing does not erase, even over capacity; the next insert evicts.
+  EXPECT_EQ(11, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_OK(Insert("j"));
+  EXPECT_EQ(10, cache_->GetUsage());
+}
+
+// Both values of use_adaptive_mutex build a working shard and cache. DMutex
+// exposes no introspection (and the folly DMutex ignores the flag), so this
+// cannot check that the value reaches the shard.
+TEST_F(S3FifoCacheTest, UseAdaptiveMutexBothValuesWork) {
+  for (bool adaptive : {false, true}) {
+    S3FifoCacheShard* shard = static_cast<S3FifoCacheShard*>(
+        port::cacheline_aligned_alloc(sizeof(S3FifoCacheShard)));
+    Cache::EvictionCallback no_cb;
+    new (shard) S3FifoCacheShard(
+        /*capacity*/ 10,
+        /*strict_capacity_limit*/ false, adaptive, kDontChargeCacheMetadata,
+        /*allocator*/ nullptr, &no_cb,
+        std::make_shared<s3fifo_cache::S3FifoHelperRegistry>());
+    EXPECT_OK(shard->Insert("a", kNullUniqueId64x2, nullptr,
+                            &kNoopCacheItemHelper, 1, nullptr,
+                            Cache::Priority::LOW));
+    S3FifoHandle* h = shard->Lookup("a", kNullUniqueId64x2, nullptr, nullptr,
+                                    Cache::Priority::LOW, nullptr);
+    EXPECT_NE(nullptr, h);
+    if (h != nullptr) {
+      EXPECT_FALSE(shard->Release(h, true, false));
+    }
+    shard->~S3FifoCacheShard();
+    port::cacheline_aligned_free(shard);
+
+    S3FifoCacheOptions opts = TestS3FifoOptions(
+        /*capacity*/ 10, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+        kDontChargeCacheMetadata);
+    opts.use_adaptive_mutex = adaptive;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache);
+    EXPECT_OK(cache->Insert("a", nullptr, &kNoopCacheItemHelper, 1));
+    Cache::Handle* ch = cache->Lookup("a");
+    EXPECT_NE(nullptr, ch);
+    if (ch != nullptr) {
+      cache->Release(ch);
+    }
+  }
+}
+
+// Exceeding the probation budget under total capacity evicts nothing. Once
+// resident holds an entry, only the budget sends eviction to probation
+// first: the cold head goes on the next pressure, the pass goes on to
+// promote a twice-hit entry behind it, and the resident entry survives.
+TEST_F(S3FifoCacheTest, ProbationOverBudgetEvictsProbationHead) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_EQ(12, cache_->TEST_GetProbationBudget());
+  EXPECT_OK(Insert("r"));
+  HitNTimes("r", 2);
+  EXPECT_OK(Insert("x"));
+  EXPECT_OK(Insert("a"));
+  EXPECT_OK(Insert("b"));
+  HitNTimes("b", 2);
+  for (int i = 0; i < 11; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  // Probation holds 15, over the budget of 12, but total 15 is under
+  // capacity: nothing evicted.
+  EXPECT_EQ(15, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(15, cache_->GetUsage());
+  ValidateProbationList({"r", "x", "a", "b", "c0", "c1", "c2", "c3", "c4", "c5",
+                         "c6", "c7", "c8", "c9", "c10"});
+  for (int i = 0; i < 85; i++) {
+    EXPECT_OK(Insert("d" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Resident is empty, so probation goes first whatever the budget: r is
+  // promoted (at freq 0) and x is evicted.
+  EXPECT_OK(Insert("y"));
+  EXPECT_FALSE(ContainsForTest("x"));
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_FALSE(InProbationForTest("r"));
+  // r, at freq 0, would be the first resident victim, but probation (99) is
+  // over its budget, so it goes first: a (never hit) is evicted, b is
+  // promoted, and c0 is evicted for the rest of e's charge of 2.
+  EXPECT_OK(Insert("e", /*charge*/ 2));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_TRUE(ContainsForTest("b"));
+  EXPECT_FALSE(InProbationForTest("b"));
+  EXPECT_FALSE(ContainsForTest("c0"));
+  EXPECT_TRUE(ContainsForTest("c1"));
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_TRUE(ContainsForTest("e"));
+  EXPECT_EQ(100, cache_->GetUsage());
+}
+
+// With probation under budget, pressure draws from resident first, not
+// always from probation.
+TEST_F(S3FifoCacheTest, ProbationUnderBudgetDrawsFromResident) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("r"));
+  HitNTimes("r", 2);
+  for (int i = 0; i < 88; i++) {
+    std::string y = "y" + std::to_string(i);
+    EXPECT_OK(Insert(y));
+    HitNTimes(y, 2);
+  }
+  EXPECT_OK(Insert("s"));
+  for (int i = 0; i < 10; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i)));
+  }
+  // Total is 100; the sweep promotes r and y0..y87 and evicts s.
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_OK(Insert("t"));
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_FALSE(ContainsForTest("s"));
+  // Probation holds p0..p9 plus t: 11, so x lands it at (not over) the
+  // budget.
+  EXPECT_EQ(11, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("r"));
+  EXPECT_TRUE(ContainsForTest("p0"));
+  EXPECT_TRUE(ContainsForTest("x"));
+}
+
+// The queue choice counts the probation-bound incoming charge: probation at
+// budget draws from probation when the incoming entry would push it over,
+// and from resident when it lands exactly at budget.
+TEST_F(S3FifoCacheTest, ProbationBudgetCountsIncomingCharge) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 88));
+  HitNTimes("big", 2);
+  for (int i = 0; i < 12; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Promotes big, evicts p0.
+  EXPECT_OK(Insert("t"));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_FALSE(ContainsForTest("p0"));
+  // Probation holds p1..p11 plus t: 12, exactly at budget.
+  EXPECT_EQ(12, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Incoming charge 5 pushes probation to 17: probation pays, p1..p5 go.
+  EXPECT_OK(Insert("x", /*charge*/ 5));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_FALSE(ContainsForTest("p5"));
+  EXPECT_TRUE(ContainsForTest("p6"));
+  EXPECT_TRUE(ContainsForTest("x"));
+  EXPECT_EQ(12, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(100, cache_->GetUsage());
+
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 89));
+  HitNTimes("big", 2);
+  InsertN("p", 11);
+  // Promotes big, evicts p0: probation holds 11.
+  EXPECT_OK(Insert("t"));
+  EXPECT_EQ(11, cache_->TEST_GetProbationUsage());
+  // 11 + 1 lands exactly at budget: resident pays.
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("big"));
+  EXPECT_TRUE(ContainsForTest("p1"));
+  EXPECT_TRUE(ContainsForTest("x"));
+}
+
+// Promotion moves charge out of probation only; usage and pinned usage
+// are unchanged. A pinned bystander keeps pinned usage nonzero across it.
+TEST_F(S3FifoCacheTest, PromotionPreservesUsageAndPinnedUsage) {
+  NewCache(/*capacity*/ 30);
+  S3FifoHandle* pinned = nullptr;
+  EXPECT_OK(Insert("pin", /*charge*/ 4, &pinned));
+  ASSERT_NE(nullptr, pinned);
+  EXPECT_OK(Insert("k", /*charge*/ 10));
+  HitNTimes("k", 2);
+  EXPECT_OK(Insert("a", /*charge*/ 9));
+  EXPECT_OK(Insert("b", /*charge*/ 7));
+  EXPECT_EQ(30, cache_->GetUsage());
+  EXPECT_EQ(4, cache_->GetPinnedUsage());
+  EXPECT_EQ(30, cache_->TEST_GetProbationUsage());
+  // Promotes k and evicts a: usage drops by a's charge only; pinned usage
+  // holds; probation drops by k's and a's charges and gains d's.
+  EXPECT_OK(Insert("d", /*charge*/ 5));
+  EXPECT_TRUE(ContainsForTest("k"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_EQ(26, cache_->GetUsage());
+  EXPECT_EQ(4, cache_->GetPinnedUsage());
+  EXPECT_EQ(16, cache_->TEST_GetProbationUsage());
+  EXPECT_FALSE(cache_->Release(pinned, true, false));
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+// The probation charge tracks inserts, evictions, promotions, erases
+// and overwrites by charge, not entry count.
+TEST_F(S3FifoCacheTest, ProbationUsageAccounting) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_EQ(0, cache_->TEST_GetProbationUsage());
+  EXPECT_OK(Insert("a", /*charge*/ 5));
+  EXPECT_OK(Insert("b", /*charge*/ 7));
+  EXPECT_EQ(12, cache_->TEST_GetProbationUsage());
+  HitNTimes("a", 2);
+  // Fill to capacity without pressure, then promote a and evict b.
+  for (int i = 0; i < 88; i++) {
+    EXPECT_OK(Insert("f" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_EQ(100, cache_->TEST_GetProbationUsage());
+  EXPECT_OK(Insert("t"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(ContainsForTest("b"));
+  // a promoted (5 left probation), b evicted (7 left), t entered (1).
+  EXPECT_EQ(89, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(94, cache_->GetUsage());
+  // Erasing from resident leaves probation alone; erasing from probation
+  // drops it.
+  Erase("a");
+  EXPECT_EQ(89, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(89, cache_->GetUsage());
+  Erase("f0");
+  EXPECT_EQ(88, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(88, cache_->GetUsage());
+  // Overwriting a probation entry swaps its charge.
+  Status s = Insert("f1", /*charge*/ 3);
+  EXPECT_TRUE(s.IsOkOverwritten());
+  EXPECT_EQ(90, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(90, cache_->GetUsage());
+}
+
+// The budget tracks capacity up and down; shrinking below the
+// probation charge makes the shrink draw probation first.
+TEST_F(S3FifoCacheTest, SetCapacityRetracksProbationBudget) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_EQ(12, cache_->TEST_GetProbationBudget());
+  cache_->SetCapacity(200);
+  EXPECT_EQ(24, cache_->TEST_GetProbationBudget());
+  cache_->SetCapacity(50);
+  EXPECT_EQ(6, cache_->TEST_GetProbationBudget());
+  EXPECT_OK(Insert("r"));
+  HitNTimes("r", 2);
+  for (int i = 0; i < 49; i++) {
+    EXPECT_OK(Insert("f" + std::to_string(i)));
+  }
+  EXPECT_EQ(50, cache_->GetUsage());
+  // Promotes r, evicts f0.
+  EXPECT_OK(Insert("t"));
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_FALSE(ContainsForTest("f0"));
+  EXPECT_EQ(49, cache_->TEST_GetProbationUsage());
+  cache_->SetCapacity(10);
+  EXPECT_EQ(1, cache_->TEST_GetProbationBudget());
+  // Shrink draws probation first (over budget): oldest probation entries
+  // go, resident r stays.
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_EQ(10, cache_->GetUsage());
+  cache_->SetCapacity(100);
+  EXPECT_EQ(12, cache_->TEST_GetProbationBudget());
+  EXPECT_EQ(10, cache_->GetUsage());
+}
+
+// A shrink re-derives the budget before evicting. Probation at 10 is
+// under the old budget of 12 but over the new budget of 6, so the shrink
+// draws probation first.
+TEST_F(S3FifoCacheTest, SetCapacityShrinkUsesFreshBudget) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 90));
+  HitNTimes("big", 2);
+  for (int i = 0; i < 10; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Promotes big, evicts p0.
+  EXPECT_OK(Insert("t"));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_FALSE(ContainsForTest("p0"));
+  // Probation holds p1..p9 plus t: 10.
+  EXPECT_EQ(10, cache_->TEST_GetProbationUsage());
+  cache_->SetCapacity(50);
+  // Fresh budget is 6: probation first, so p1 goes. A stale budget of 12
+  // would draw resident first and leave p1 alone.
+  EXPECT_FALSE(ContainsForTest("p1"));
+}
+
+// The probation entry count, which picks the queue at the occupancy limit,
+// matches a walk of the probation queue and the aside list through inserts,
+// promotion, eviction, pinned rotation, setting aside, Erase, overwrite and
+// release of pins.
+TEST_F(S3FifoCacheTest, ProbationEntryCounterMatchesQueue) {
+  NewCache(/*capacity*/ 200);
+  auto expect_counter_matches = [&](const char* step) {
+    SCOPED_TRACE(step);
+    EXPECT_EQ(cache_->TEST_CountProbationEntries(),
+              cache_->TEST_GetProbationEntries());
+  };
+  // More pinned entries than one probation pass rotates, so some go aside.
+  std::vector<S3FifoHandle*> pins;
+  for (int i = 0; i < 70; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pins.push_back(h);
+  }
+  InsertN("a", 130);
+  HitNTimes("a0", 2);
+  HitNTimes("a1", 2);
+  expect_counter_matches("filled");
+  InsertN("b", 50);
+  EXPECT_FALSE(InProbationForTest("a0"));
+  EXPECT_GT(cache_->GetStats().set_aside, 0);
+  expect_counter_matches("evicted");
+  Erase("b0");
+  expect_counter_matches("erased");
+  ASSERT_OK(Insert("b49"));
+  expect_counter_matches("overwritten");
+  for (S3FifoHandle* h : pins) {
+    cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false);
+  }
+  InsertN("c", 100);
+  expect_counter_matches("pins released");
+  EXPECT_GT(cache_->TEST_GetProbationEntries(), 0);
+}
+
+// The budget is exact on small capacities, never overflows, and rounds
+// to zero (probation-first) on tiny shards.
+TEST_F(S3FifoCacheTest, ProbationBudgetArithmetic) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_EQ(12, cache_->TEST_GetProbationBudget());
+  NewCache(/*capacity*/ 99);
+  EXPECT_EQ(11, cache_->TEST_GetProbationBudget());
+  NewCache(/*capacity*/ 8);
+  EXPECT_EQ(0, cache_->TEST_GetProbationBudget());
+  // SIZE_MAX = 100q + r (r = 15 with a 64-bit size_t, 95 with a 32-bit
+  // one), so floor(12%) is 12q + floor(12r / 100). Raised by SetCapacity,
+  // which reserves nothing, so the test does not map a table for SIZE_MAX
+  // (Windows commits the whole reservation).
+  NewCache(/*capacity*/ 100);
+  cache_->SetCapacity(SIZE_MAX);
+  size_t q = SIZE_MAX / 100;
+  EXPECT_EQ(q * 12 + (SIZE_MAX % 100) * 12 / 100,
+            cache_->TEST_GetProbationBudget());
+  // capacity * 12 / 100 would wrap here; the split form does not.
+  EXPECT_GT(cache_->TEST_GetProbationBudget(), SIZE_MAX / 10);
+}
+
+// A shard bounded by its slot table rather than by charge holds far less
+// charge than capacity_, and every new key evicts one entry by count. The
+// queue choice there compares probation's entry count with 12% of the
+// entries, so the one-time keys that fill the table are paid for by
+// probation and a hot set that fits stays resident, whatever the two sets'
+// charges. A charge comparison would let small one-time entries hold most of
+// the slots while their charge stays under budget, sending every eviction to
+// resident first and draining the hot set.
+TEST_F(S3FifoCacheTest, OccupancyBoundShardKeepsHotSet) {
+  // 1 MiB reserves 16384 homes, so the table stops at 9830 entries.
+  auto hot_misses = [this](int hot, size_t hot_charge) {
+    NewCache(/*capacity*/ 1 << 20);
+    for (int i = 0; i < hot; i++) {
+      const std::string key = "h" + std::to_string(i);
+      EXPECT_OK(Insert(key, hot_charge));
+      HitNTimes(key, 2);
+    }
+    int misses = 0;
+    for (int i = 0; i < 40000; i++) {
+      EXPECT_OK(Insert("c" + std::to_string(i)));
+      const std::string key = "h" + std::to_string(i % hot);
+      if (!LookupBool(key)) {
+        ++misses;
+        EXPECT_OK(Insert(key, hot_charge));
+      }
+    }
+    EXPECT_EQ(9830, cache_->GetOccupancyCount());
+    return misses;
+  };
+  // Uniform charge 1: the entries hold under 1% of capacity.
+  EXPECT_EQ(0, hot_misses(/*hot*/ 2000, /*hot_charge*/ 1));
+  EXPECT_LT(cache_->GetUsage(), (size_t{1} << 20) / 100);
+  // Hot entries 100 times the one-time ones: 4000 of them hold 400000 of the
+  // 1 MiB, and probation's charge (one per entry) stays far under 12% of the
+  // charge in the table while its entries take most of the slots.
+  EXPECT_EQ(0, hot_misses(/*hot*/ 4000, /*hot_charge*/ 100));
+  EXPECT_LT(cache_->GetUsage(), size_t{1} << 20);
+}
+
+// The probation budget is 12% of the charge the shard can give entries:
+// capacity_ minus the table's metadata charge. It does not change when the
+// shard reaches its occupancy limit, where it still decides evictions for
+// charge; only the eviction by count there compares entries (see
+// OccupancyBoundShardKeepsHotSet).
+TEST_F(S3FifoCacheTest, ProbationBudgetBaseIsEntryCharge) {
+  // 1 MiB: 9829 entries are just below the occupancy limit, 9830 at it.
+  NewCache(/*capacity*/ 1 << 20);
+  for (int i = 0; i < 9829; i++) {
+    ASSERT_OK(Insert("k" + std::to_string(i)));
+  }
+  ASSERT_EQ(9829, cache_->GetOccupancyCount());
+  const size_t below = cache_->TEST_GetProbationBudget();
+  EXPECT_EQ((size_t{1} << 20) / 100 * 12 + (size_t{1} << 20) % 100 * 12 / 100,
+            below);
+  ASSERT_OK(Insert("k9829"));
+  ASSERT_EQ(9830, cache_->GetOccupancyCount());
+  EXPECT_EQ(below, cache_->TEST_GetProbationBudget());
+
+  // Under full metadata charging, an empty shard's usage is its table's
+  // charge, which the base leaves out.
+  NewCache(/*capacity*/ 1 << 20, /*strict_capacity_limit*/ false,
+           kFullChargeCacheMetadata);
+  const size_t table = cache_->GetUsage();
+  ASSERT_GT(table, 0);
+  const size_t base = (size_t{1} << 20) - table;
+  EXPECT_EQ(base / 100 * 12 + base % 100 * 12 / 100,
+            cache_->TEST_GetProbationBudget());
+}
+
+// An entry larger than the whole probation budget waits in probation like
+// any other and is promoted or evicted on its turn; the bound never
+// splits, refuses, or spins on it.
+TEST_F(S3FifoCacheTest, SingleEntryExceedsProbationBudget) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 20));
+  EXPECT_EQ(20, cache_->TEST_GetProbationUsage());
+  for (int i = 0; i < 80; i++) {
+    EXPECT_OK(Insert("f" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_OK(Insert("t"));
+  // Resident is empty, so probation goes first; its head, big, is cold and
+  // is evicted.
+  EXPECT_FALSE(ContainsForTest("big"));
+  EXPECT_TRUE(ContainsForTest("t"));
+  EXPECT_EQ(81, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(81, cache_->GetUsage());
+
+  // Twice-hit instead: the same oversized entry promotes to resident.
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 20));
+  HitNTimes("big", 2);
+  for (int i = 0; i < 80; i++) {
+    EXPECT_OK(Insert("f" + std::to_string(i)));
+  }
+  EXPECT_OK(Insert("t"));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_FALSE(ContainsForTest("f0"));
+  EXPECT_EQ(80, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(100, cache_->GetUsage());
+}
+
+// When resident, tried first, frees nothing and the probation fallback only
+// promotes, the resident pass runs again, with and without
+// strict_capacity_limit and with an insert that takes a handle. See also
+// ResidentRetriedAfterProbationPromotes.
+TEST_F(S3FifoCacheTest, ProbationFallbackPromotionRetriesResident) {
+  for (bool strict : {true, false}) {
+    SCOPED_TRACE("strict=" + std::to_string(strict));
+    NewCache(/*capacity*/ 100, strict);
+    EXPECT_OK(Insert("r", /*charge*/ 89));
+    HitNTimes("r", 2);
+    EXPECT_OK(Insert("s", /*charge*/ 11));
+    // Promotes r, evicts s.
+    EXPECT_OK(Insert("t"));
+    Erase("t");
+    S3FifoHandle* hr = Lookup("r");
+    ASSERT_NE(nullptr, hr);
+    EXPECT_OK(Insert("p", /*charge*/ 10));
+    HitNTimes("p", 2);
+    ASSERT_FALSE(InProbationForTest("r"));
+    ASSERT_EQ(10, cache_->TEST_GetProbationUsage());
+    ASSERT_EQ(99, cache_->GetUsage());
+
+    // Probation stays within its budget of 12, so resident is tried first
+    // and frees nothing; the probation fallback only promotes p, so the
+    // resident pass must run again to evict it.
+    S3FifoHandle* hx = nullptr;
+    EXPECT_OK(Insert("x", /*charge*/ 2, &hx));
+    EXPECT_NE(nullptr, hx);
+    EXPECT_LE(cache_->GetUsage(), 100);
+    EXPECT_FALSE(ContainsForTest("p"));
+    if (hx != nullptr) {
+      cache_->Release(hx, true, false);
+    }
+    cache_->Release(hr, true, false);
+  }
+}
+
+// A probation fallback that promotes entries but frees too little runs the
+// resident pass again: the promoted entry, unpinned at freq 0, makes room.
+// See also ProbationFallbackPromotionRetriesResident.
+TEST_F(S3FifoCacheTest, ResidentRetriedAfterProbationPromotes) {
+  NewCache(/*capacity*/ 86, /*strict_capacity_limit*/ true);
+  EXPECT_OK(Insert("r", 80));
+  HitNTimes("r", 2);
+  EXPECT_OK(Insert("s", 6));
+  // Promotes r and evicts s.
+  EXPECT_OK(Insert("t", 1));
+  Erase("t");
+  S3FifoHandle* hr = Lookup("r");
+  ASSERT_NE(nullptr, hr);
+  EXPECT_OK(Insert("p", 5));
+  HitNTimes("p", 2);
+  EXPECT_OK(Insert("c", 1));
+  // Probation (6) is within budget (10), so resident goes first and frees
+  // nothing (r is pinned). Probation promotes p and evicts c, freeing 1 of
+  // the 2 needed; resident then evicts p.
+  S3FifoHandle* hx = nullptr;
+  EXPECT_OK(Insert("x", 2, &hx));
+  ASSERT_NE(nullptr, hx);
+  EXPECT_FALSE(ContainsForTest("p"));
+  EXPECT_LE(cache_->GetUsage(), 86);
+  EXPECT_FALSE(cache_->Release(hx, true, false));
+  EXPECT_FALSE(cache_->Release(hr, true, false));
+}
+
+// With every entry pinned eviction returns at once; releasing one entry,
+// in either queue, must make it evictable again.
+TEST_F(S3FifoCacheTest, ReleasedEntryEvictableInFullyPinnedShard) {
+  NewCache(/*capacity*/ 10);
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 10; ++i) {
+    S3FifoHandle* h = nullptr;
+    EXPECT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pinned.push_back(h);
+  }
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("x"));
+  EXPECT_FALSE(cache_->Release(pinned[3], true, false));
+  EXPECT_OK(Insert("y"));
+  EXPECT_TRUE(ContainsForTest("y"));
+  EXPECT_FALSE(ContainsForTest("p3"));
+  for (int i = 0; i < 10; ++i) {
+    if (i != 3) {
+      cache_->Release(pinned[i], true, false);
+    }
+  }
+
+  NewCache(/*capacity*/ 10);
+  for (int i = 0; i < 9; ++i) {
+    EXPECT_OK(Insert("r" + std::to_string(i)));
+    HitNTimes("r" + std::to_string(i), 2);
+  }
+  EXPECT_OK(Insert("s"));
+  // Promotes r0..r8, evicts s.
+  EXPECT_OK(Insert("t"));
+  Erase("t");
+  pinned.clear();
+  for (int i = 0; i < 9; ++i) {
+    S3FifoHandle* h = Lookup("r" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    ASSERT_FALSE(InProbationForTest("r" + std::to_string(i)));
+    pinned.push_back(h);
+  }
+  EXPECT_FALSE(cache_->Release(pinned[4], true, false));
+  EXPECT_OK(Insert("y", /*charge*/ 2));
+  EXPECT_TRUE(ContainsForTest("y"));
+  EXPECT_FALSE(ContainsForTest("r4"));
+  for (int i = 0; i < 9; ++i) {
+    if (i != 4) {
+      cache_->Release(pinned[i], true, false);
+    }
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+// A configured secondary cache wraps the primary instead of failing.
+TEST_F(S3FifoCacheTest, SecondaryCacheWrapped) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 10, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  opts.secondary_cache =
+      CompressedSecondaryCacheOptions(/*capacity*/ 1000, /*num_shard_bits*/ 0,
+                                      /*strict_capacity_limit*/ false, 0.5)
+          .MakeSharedSecondaryCache();
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_OK(cache->Insert("a", nullptr, &kNoopCacheItemHelper, 1));
+  Cache::Handle* h = cache->Lookup("a");
+  EXPECT_NE(nullptr, h);
+  if (h != nullptr) {
+    cache->Release(h);
+  }
+}
+
+// A slotless insert (a charge of 4 GiB or more, handed out standalone) adds
+// nothing to probation, so it does not count toward the queue choice: with
+// probation's small entries under budget, resident pays for it. Counting it
+// would empty probation first.
+TEST_F(S3FifoCacheTest, SlotlessInsertDoesNotCountTowardProbation) {
+  if (sizeof(size_t) < 8) {
+    ROCKSDB_GTEST_BYPASS("charges over 4 GiB need a 64-bit size_t");
+    return;
+  }
+  constexpr size_t kMiB = size_t{1} << 20;
+  constexpr size_t kGiB = size_t{1} << 30;
+  // Raised by SetCapacity, which reserves nothing, so the test does not
+  // map a large table (Windows commits the whole reservation).
+  NewCache(/*capacity*/ kMiB);
+  cache_->SetCapacity(8 * kGiB);
+  EXPECT_OK(Insert("r1", 3686 * kMiB));
+  HitNTimes("r1", 2);
+  EXPECT_OK(Insert("r2", 3686 * kMiB));
+  HitNTimes("r2", 2);
+  EXPECT_OK(Insert("a", 8 * kGiB - 2 * 3686 * kMiB));
+  // Promotes r1 and r2, evicts a.
+  EXPECT_OK(Insert("b", kMiB));
+  ASSERT_FALSE(InProbationForTest("r1"));
+  ASSERT_FALSE(InProbationForTest("r2"));
+  for (int i = 0; i < 10; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i), kMiB));
+  }
+  S3FifoHandle* h = nullptr;
+  EXPECT_OK(Insert("huge", 5 * kGiB, &h));
+  ASSERT_NE(nullptr, h);
+  // Resident paid: r1 and r2 are gone, probation is intact.
+  EXPECT_FALSE(ContainsForTest("r1"));
+  EXPECT_FALSE(ContainsForTest("r2"));
+  EXPECT_TRUE(ContainsForTest("b"));
+  for (int i = 0; i < 10; i++) {
+    EXPECT_TRUE(ContainsForTest("p" + std::to_string(i)));
+  }
+  EXPECT_TRUE(cache_->Release(h, true, false));
+}
+
+// At the occupancy limit each new key evicts one entry by count (step 5),
+// and the queue choice there counts the incoming entry when it adds to
+// probation. A 64 KiB shard holds 1228 entries, 12% of which is 147.36. With
+// 1200 promoted keys resident would leave probation under that share, so
+// resident pays until a stream of cold keys settles with 147 entries in
+// probation; without the incoming one, at 148.
+TEST_F(S3FifoCacheTest, OccupancyEvictionCountsIncomingEntry) {
+  NewCache(/*capacity*/ 64 << 10);
+  for (int i = 0; i < 1200; i++) {
+    const std::string h = "h" + std::to_string(i);
+    EXPECT_OK(Insert(h));
+    HitNTimes(h, 2);
+  }
+  InsertN("c", 5000);
+  ASSERT_EQ(1228, cache_->GetOccupancyCount());
+  EXPECT_EQ(147, cache_->TEST_GetProbationSize());
+}
+
+// A zero-charge entry still takes a slot and joins probation, so at the
+// occupancy limit the queue choice counts it as an incoming probation entry,
+// as it counts a charged one: the same stream of cold keys, at charge 0,
+// settles with 147 probation entries (148 if it were not counted).
+TEST_F(S3FifoCacheTest, OccupancyEvictionCountsZeroChargeIncomingEntry) {
+  NewCache(/*capacity*/ 64 << 10);
+  for (int i = 0; i < 1200; i++) {
+    const std::string h = "h" + std::to_string(i);
+    EXPECT_OK(Insert(h));
+    HitNTimes(h, 2);
+  }
+  for (int i = 0; i < 5000; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i), /*charge*/ 0));
+  }
+  ASSERT_EQ(1228, cache_->GetOccupancyCount());
+  EXPECT_EQ(147, cache_->TEST_GetProbationSize());
+}
+
+// The entry comparison at the occupancy limit decides only the eviction by
+// count (policy step 5). An eviction for charge in a shard that is at the
+// occupancy limit and full by charge still compares charges, so probation
+// pays for a cold arrival while it is over its charge budget. A 64 KiB shard
+// holds 1228 entries; here 1100 resident entries of charge 40 and 128 cold
+// probation entries of charge 160 (2.6x the 7864 budget) fill it to 64,480.
+// A cold insert of 2000 then frees 944 from probation (6 entries); by entry
+// count (129 of 1228, under 12%) resident would pay with 24 entries.
+TEST_F(S3FifoCacheTest, OccupancyLimitChargeEvictionComparesCharge) {
+  NewCache(/*capacity*/ 64 << 10);
+  for (int i = 0; i < 1100; i++) {
+    const std::string r = "r" + std::to_string(i);
+    ASSERT_OK(Insert(r, /*charge*/ 40));
+    HitNTimes(r, 2);
+  }
+  // 128 cold entries fill the table to its limit; the 129th evicts one by
+  // count, which promotes every r (resident was empty) and evicts p0.
+  for (int i = 0; i < 129; i++) {
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 160));
+  }
+  ASSERT_EQ(1228, cache_->GetOccupancyCount());
+  ASSERT_EQ(128, cache_->TEST_GetProbationSize());
+  ASSERT_EQ(128 * 160, cache_->TEST_GetProbationUsage());
+  ASSERT_EQ(1100 * 40 + 128 * 160, cache_->GetUsage());
+  ASSERT_OK(Insert("big", /*charge*/ 2000));
+  int resident_left = 0;
+  for (int i = 0; i < 1100; i++) {
+    resident_left += ContainsForTest("r" + std::to_string(i)) ? 1 : 0;
+  }
+  int probation_left = 0;
+  for (int i = 1; i < 129; i++) {
+    probation_left += ContainsForTest("p" + std::to_string(i)) ? 1 : 0;
+  }
+  EXPECT_EQ(1100, resident_left);
+  EXPECT_EQ(128 - 6, probation_left);
+  EXPECT_TRUE(ContainsForTest("big"));
+}
+
+// An entry larger than the whole probation budget inserts when the
+// shard has room, takes its room from probation first and from resident
+// only for the remainder, then waits in probation over budget and is
+// decided on its turn. If the queue choice ignored the incoming charge,
+// resident would pay for all 20.
+TEST_F(S3FifoCacheTest, OversizedEntryPaidByProbationFirst) {
+  for (bool strict : {false, true}) {
+    NewCache(/*capacity*/ 100, strict);
+    for (int i = 0; i < 8; i++) {
+      std::string r = "r" + std::to_string(i);
+      EXPECT_OK(Insert(r, /*charge*/ 11));
+      HitNTimes(r, 2);
+    }
+    InsertN("p", 12);
+    // Promotes r0..r7, evicts p0: probation holds 12, at budget.
+    EXPECT_OK(Insert("t"));
+    EXPECT_EQ(12, cache_->TEST_GetProbationUsage());
+    S3FifoHandle* h = nullptr;
+    EXPECT_OK(Insert("x", /*charge*/ 20, &h));
+    ASSERT_NE(nullptr, h);
+    EXPECT_FALSE(cache_->Release(h, true, false));
+    // Probation's 12 went first; resident covered the other 8 with r0.
+    EXPECT_FALSE(ContainsForTest("p11"));
+    EXPECT_FALSE(ContainsForTest("t"));
+    EXPECT_FALSE(ContainsForTest("r0"));
+    EXPECT_TRUE(ContainsForTest("r1"));
+    EXPECT_EQ(20, cache_->TEST_GetProbationUsage());
+    EXPECT_EQ(97, cache_->GetUsage());
+    // Over budget and cold at the head: x is the next victim.
+    EXPECT_OK(Insert("y", /*charge*/ 4));
+    EXPECT_FALSE(ContainsForTest("x"));
+    for (int i = 1; i < 8; i++) {
+      EXPECT_TRUE(ContainsForTest("r" + std::to_string(i)));
+    }
+    EXPECT_EQ(81, cache_->GetUsage());
+  }
+}
+
+// The promotion rule under mixed charges on a shard whose budget rounds to
+// zero: every probation-bound insert is over budget, so eviction is
+// probation-first and probation still sorts twice-hit from once-hit entries.
+TEST_F(S3FifoCacheTest, ZeroBudgetMixedChargesKeepPromotion) {
+  NewCache(/*capacity*/ 8);
+  EXPECT_EQ(0, cache_->TEST_GetProbationBudget());
+  EXPECT_OK(Insert("a", /*charge*/ 1));
+  HitNTimes("a", 2);
+  EXPECT_OK(Insert("b", /*charge*/ 3));
+  HitNTimes("b", 1);
+  EXPECT_OK(Insert("c", /*charge*/ 4));
+  // Promotes a, evicts b.
+  EXPECT_OK(Insert("d", /*charge*/ 2));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  EXPECT_FALSE(ContainsForTest("b"));
+  EXPECT_EQ(7, cache_->GetUsage());
+  EXPECT_OK(Insert("e", /*charge*/ 1));
+  // Needs 5: c and d go from probation, resident a is untouched.
+  EXPECT_OK(Insert("f", /*charge*/ 5));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(ContainsForTest("c"));
+  EXPECT_FALSE(ContainsForTest("d"));
+  EXPECT_TRUE(ContainsForTest("f"));
+  EXPECT_EQ(7, cache_->GetUsage());
+}
+
+// Under a workload whose charges span 4 to 20000 (beyond three orders
+// of magnitude; the largest exceeds the probation budget of 12000):
+// usage never exceeds capacity after any operation, matches the sum of
+// in-cache charges exactly, and every insert succeeds, including strict
+// inserts with a handle, since nothing stays pinned.
+TEST_F(S3FifoCacheTest, MixedChargeWorkloadRespectsCapacity) {
+  const size_t kCapacity = 100000;
+  const size_t kCharges[] = {4, 40, 400, 4000, 20000};
+  const uint32_t seed = static_cast<uint32_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
+  SCOPED_TRACE("seed " + std::to_string(seed));
+  for (bool strict : {false, true}) {
+    NewCache(kCapacity, strict);
+    Random rnd(seed);
+    for (int op = 0; op < 20000; op++) {
+      int k = static_cast<int>(rnd.Uniform(2000));
+      std::string key = "k" + std::to_string(k);
+      size_t charge = kCharges[k % 5];
+      uint32_t action = rnd.Uniform(10);
+      if (action < 7) {
+        if (!LookupBool(key)) {
+          S3FifoHandle* h = nullptr;
+          ASSERT_OK(Insert(key, charge, strict ? &h : nullptr));
+          if (strict) {
+            ASSERT_NE(nullptr, h);
+            EXPECT_FALSE(cache_->Release(h, true, false));
+          }
+        }
+      } else if (action < 9) {
+        ASSERT_OK(Insert(key, charge));
+      } else {
+        Erase(key);
+      }
+      ASSERT_LE(cache_->GetUsage(), kCapacity);
+      if (op % 1000 == 0) {
+        size_t sum = 0;
+        size_t state = 0;
+        while (state != SIZE_MAX) {
+          cache_->ApplyToSomeEntries(
+              [&](const Slice& /*k*/, Cache::ObjectPtr /*value*/, size_t c,
+                  const Cache::CacheItemHelper* /*helper*/) { sum += c; },
+              /*average_entries_per_lock*/ 1000, &state);
+        }
+        ASSERT_EQ(sum, cache_->GetUsage());
+      }
+    }
+    EXPECT_EQ(0, cache_->GetPinnedUsage());
+  }
+}
+
+// Pathological alternation of tiny (4) and huge (20000, over the budget of
+// 12000) cold entries around one hot entry of each size: no loop, no
+// capacity violation, and neither size class is starved. Both hot entries
+// hit on every round after the first, and every cold entry of either size
+// is admitted.
+TEST_F(S3FifoCacheTest, AlternatingTinyAndHugeNoStarvation) {
+  const size_t kCapacity = 100000;
+  NewCache(kCapacity);
+  int tiny_hits = 0;
+  int huge_hits = 0;
+  const int kRounds = 1000;
+  for (int round = 0; round < kRounds; round++) {
+    if (LookupBool("hot_tiny")) {
+      tiny_hits++;
+    } else {
+      ASSERT_OK(Insert("hot_tiny", /*charge*/ 4));
+    }
+    ASSERT_LE(cache_->GetUsage(), kCapacity);
+    if (LookupBool("hot_huge")) {
+      huge_hits++;
+    } else {
+      ASSERT_OK(Insert("hot_huge", /*charge*/ 20000));
+    }
+    ASSERT_LE(cache_->GetUsage(), kCapacity);
+    std::string tiny = "t" + std::to_string(round);
+    ASSERT_OK(Insert(tiny, /*charge*/ 4));
+    ASSERT_LE(cache_->GetUsage(), kCapacity);
+    ASSERT_TRUE(ContainsForTest(tiny));
+    std::string huge = "h" + std::to_string(round);
+    ASSERT_OK(Insert(huge, /*charge*/ 20000));
+    ASSERT_LE(cache_->GetUsage(), kCapacity);
+    ASSERT_TRUE(ContainsForTest(huge));
+  }
+  EXPECT_EQ(kRounds - 1, tiny_hits);
+  EXPECT_EQ(kRounds - 1, huge_hits);
+}
+
+// Values that detect use after free and double free: the deleter marks the
+// value dead before freeing it, and holders check that what they read is
+// alive and belongs to the key they looked up. LiveValues() counts the
+// values not yet deleted, so a leak or a double free leaves it nonzero.
+namespace {
+constexpr uint32_t kLiveMagic = 0x1a7e1a7e;
+constexpr uint32_t kDeadMagic = 0xdeaddead;
+std::atomic<int64_t>& LiveValues() {
+  static std::atomic<int64_t> count{0};
+  return count;
+}
+struct StressValue {
+  explicit StressValue(uint32_t k) : magic(kLiveMagic), key(k) {
+    LiveValues().fetch_add(1);
+  }
+  std::atomic<uint32_t> magic;
+  const uint32_t key;
+};
+void DeleteStressValue(Cache::ObjectPtr obj, MemoryAllocator* /*alloc*/) {
+  auto* value = static_cast<StressValue*>(obj);
+  EXPECT_EQ(kLiveMagic, value->magic.exchange(kDeadMagic));
+  LiveValues().fetch_sub(1);
+  delete value;
+}
+const Cache::CacheItemHelper* StressHelper() {
+  static const Cache::CacheItemHelper helper{CacheEntryRole::kMisc,
+                                             &DeleteStressValue};
+  return &helper;
+}
+// When set (before the stress threads start), StressKey pads keys to 16
+// bytes, so they take the bijective-hash path every block cache key takes
+// instead of a heap copy.
+std::atomic<bool>& StressHashedKeys() {
+  static std::atomic<bool> hashed{false};
+  return hashed;
+}
+std::string StressKey(uint32_t k) {
+  std::string key = "key" + std::to_string(k);
+  if (StressHashedKeys().load(std::memory_order_relaxed)) {
+    key.resize(S3FifoCacheShard::kInlineKeySize, '_');
+  }
+  return key;
+}
+void CheckStressValue(Cache* cache, Cache::Handle* h, uint32_t k) {
+  auto* value = static_cast<StressValue*>(cache->Value(h));
+  ASSERT_EQ(kLiveMagic, value->magic.load());
+  ASSERT_EQ(k, value->key);
+}
+}  // namespace
+
+// Populates both queues: resident holds a and b, probation c1..c7 and g.
+void PopulateBothQueues(S3FifoCacheTest* t) {
+  t->NewCache(/*capacity*/ 10);
+  ASSERT_OK(t->Insert("a"));
+  t->HitNTimes("a", 2);
+  ASSERT_OK(t->Insert("b"));
+  t->HitNTimes("b", 2);
+  for (int i = 0; i < 8; i++) {
+    ASSERT_OK(t->Insert("c" + std::to_string(i)));
+  }
+  ASSERT_OK(t->Insert("g"));
+  ASSERT_FALSE(t->InProbationForTest("a"));
+  ASSERT_TRUE(t->InProbationForTest("g"));
+}
+
+// Hits on both queues, Ref, non-erasing Release and a miss.
+void HitLoop(S3FifoCacheTest* t, int rounds) {
+  for (int i = 0; i < rounds; ++i) {
+    for (const char* key : {"a", "g"}) {
+      S3FifoHandle* h = t->Lookup(key);
+      ASSERT_NE(nullptr, h);
+      EXPECT_TRUE(t->cache_->Ref(h));
+      EXPECT_FALSE(t->cache_->Release(h, true, false));
+      EXPECT_FALSE(t->cache_->Release(h, true, false));
+    }
+    EXPECT_EQ(nullptr, t->Lookup("missing"));
+  }
+}
+
+// Lookup (hit or miss), Ref and a Release that does not erase never take
+// the shard lock: another thread completes them while this one holds it,
+// including registering its thread's reader.
+TEST_F(S3FifoCacheTest, HitsNeverTakeShardLock) {
+  PopulateBothQueues(this);
+  bool completed = false;
+  port::Thread hitter;
+  {
+    DMutexLock l(cache_->TEST_GetMutex());
+    // A hit that takes the lock blocks until this scope ends.
+    completed = FinishesBeforeTimeout([&] { HitLoop(this, 1000); }, &hitter);
+  }
+  hitter.join();
+  EXPECT_TRUE(completed);
+}
+
+// Hits write no byte of the shard object: only the entries and the
+// thread's reader change.
+TEST_F(S3FifoCacheTest, HitsWriteNoShardState) {
+  PopulateBothQueues(this);
+  HitLoop(this, 1);
+  const std::string before(reinterpret_cast<const char*>(cache_),
+                           sizeof(S3FifoCacheShard));
+  HitLoop(this, 100);
+  const std::string after(reinterpret_cast<const char*>(cache_),
+                          sizeof(S3FifoCacheShard));
+  EXPECT_TRUE(before == after);
+}
+
+// GetUsage, GetOccupancyCount and GetTableAddressCount take no lock: another
+// thread completes them while this one holds the shard mutex. (Blob-cache
+// charging calls GetUsage on every blob insert and lookup.)
+TEST_F(S3FifoCacheTest, GettersTakeNoLock) {
+  PopulateBothQueues(this);
+  const size_t homes = cache_->GetTableAddressCount();
+  size_t usage = 0;
+  size_t occupancy = 0;
+  size_t addresses = 0;
+  bool completed = false;
+  port::Thread getter;
+  {
+    DMutexLock l(cache_->TEST_GetMutex());
+    // A getter that takes the lock cannot finish until this scope ends.
+    completed = FinishesBeforeTimeout(
+        [&] {
+          usage = cache_->GetUsage();
+          occupancy = cache_->GetOccupancyCount();
+          addresses = cache_->GetTableAddressCount();
+        },
+        &getter);
+  }
+  getter.join();
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(10, usage);
+  EXPECT_EQ(10, occupancy);
+  EXPECT_EQ(homes, addresses);
+}
+
+#ifndef NDEBUG
+// Runs op on another thread, parks it at sync point `point`, runs
+// `meanwhile` here, then lets op finish. Only op's first arrival parks:
+// processing is off before `meanwhile` runs, so `meanwhile` may pass the
+// same point.
+void RunWhileParked(const std::string& point, const std::function<void()>& op,
+                    const std::function<void()>& meanwhile) {
+  std::promise<void> reached;
+  std::promise<void> resume;
+  std::shared_future<void> resumed = resume.get_future().share();
+  SyncPoint::GetInstance()->SetCallBack(point, [&](void*) {
+    reached.set_value();
+    resumed.wait();
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  port::Thread t(op);
+  // Fails (aborting on the joinable thread) instead of hanging if op never
+  // reaches the point.
+  ASSERT_EQ(std::future_status::ready,
+            reached.get_future().wait_for(kExpectedEventTimeout));
+  SyncPoint::GetInstance()->DisableProcessing();
+  meanwhile();
+  resume.set_value();
+  t.join();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// A Lookup parked on the first entry of a chain while the table grows many
+// steps (each split relinks that chain) finishes in a bounded number of
+// steps, and a hit is on its own key.
+TEST_F(S3FifoCacheTest, LookupRacingSplitsTakesBoundedSteps) {
+  NewCache(/*capacity*/ 1 << 20);
+  // Keys whose hashes agree on the low 8 bits share home 0 until the table
+  // has 256 homes, so they form one chain through every split below.
+  std::vector<std::string> chain;
+  for (int i = 0; chain.size() < 5; ++i) {
+    const std::string key = "c" + std::to_string(i);
+    if ((S3FifoCacheShard::ComputeHash(key, 0)[0] & 0xff) == 0) {
+      chain.push_back(key);
+    }
+  }
+  for (const std::string& key : chain) {
+    ASSERT_OK(Insert(key));
+  }
+  // The oldest key is at the end of its chain (new entries link at the
+  // head), so the Lookup walks the whole chain.
+  const std::string target = chain.front();
+  std::atomic<std::thread::id> lookup_thread{};
+  std::atomic<int> steps{0};
+  std::promise<void> reached;
+  std::promise<void> resume;
+  std::shared_future<void> resumed = resume.get_future().share();
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::Lookup:ChainStep", [&](void*) {
+        if (std::this_thread::get_id() != lookup_thread.load()) {
+          return;
+        }
+        if (steps.fetch_add(1) == 0) {
+          reached.set_value();
+          resumed.wait();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  S3FifoHandle* found = nullptr;
+  port::Thread t([&] {
+    lookup_thread.store(std::this_thread::get_id());
+    found = Lookup(target);
+  });
+  ASSERT_EQ(std::future_status::ready,
+            reached.get_future().wait_for(kExpectedEventTimeout));
+  // EXPECT, not ASSERT: t must be resumed and joined before the test returns.
+  for (int i = 0; i < 200; ++i) {
+    EXPECT_OK(Insert("g" + std::to_string(i)));
+  }
+  EXPECT_GT(cache_->GetTableAddressCount(), 200);
+  resume.set_value();
+  t.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_LE(steps.load(), static_cast<int>(cache_->GetOccupancyCount()) + 1);
+  if (found != nullptr) {
+    UniqueId64x2 buf;
+    EXPECT_EQ(target, cache_->KeyOf(found, &buf).ToString());
+    cache_->Release(found, true, false);
+  }
+  EXPECT_TRUE(ContainsForTest(target));
+}
+
+// Reclamation: a Lookup parked after finding its entry keeps that slot
+// from being reused across many reclaim passes, so once the entry is
+// erased the Lookup misses instead of taking a ref on whatever reused the
+// slot. A Lookup parked before reading its home across table growth may
+// miss, but never crashes or loops.
+TEST_F(S3FifoCacheTest, ReclaimWaitsForInFlightLookup) {
+  NewCache(/*capacity*/ 1000);
+  ASSERT_OK(Insert("k"));
+  S3FifoHandle* found = nullptr;
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:Found", [&] { found = Lookup("k"); },
+      [&] {
+        Erase("k");
+        // Enough locked operations to run reclaim, none of which grows the
+        // table, then an entry with k's hash: it would land in k's slot
+        // were that slot already free.
+        for (int i = 0; i < 100; ++i) {
+          Erase("missing" + std::to_string(i));
+        }
+        ASSERT_OK(cache_->Insert("k2", S3FifoCacheShard::ComputeHash("k", 0),
+                                 nullptr, &kNoopCacheItemHelper, 1, nullptr,
+                                 Cache::Priority::LOW));
+      });
+  EXPECT_EQ(nullptr, found);
+
+  NewCache(/*capacity*/ 1000);
+  ASSERT_OK(Insert("k"));
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:HomeLoaded",
+      [&] {
+        // Growth may have moved k to another chain, so a miss is allowed.
+        found = Lookup("k");
+        if (found != nullptr) {
+          cache_->Release(found, true, false);
+        }
+      },
+      [&] {
+        const size_t homes = cache_->GetTableAddressCount();
+        InsertN("x", 300);
+        ASSERT_GT(cache_->GetTableAddressCount(), homes);
+      });
+  EXPECT_TRUE(LookupBool("k"));
+}
+
+// A Lookup stalled between its epoch announcement and its end keeps every
+// slot retired meanwhile on its shard from being reused. The table does not
+// grow for those slots: once the free slots run out, inserts are not cached
+// until the Lookup ends, and the table keeps its size, during the stall and
+// after it. (Before, each such insert grew the table for good.)
+TEST_F(S3FifoCacheTest, StalledLookupDoesNotGrowTable) {
+  constexpr size_t kCapacity = 4 << 20;
+  constexpr size_t kCharge = 4096;
+  NewCache(kCapacity);
+  for (int i = 0; i < 2000; ++i) {
+    ASSERT_OK(Insert("w" + std::to_string(i), kCharge));
+  }
+  const size_t homes = cache_->GetTableAddressCount();
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:Found", [&] { LookupBool("w1999"); },
+      [&] {
+        for (int i = 0; i < 10000; ++i) {
+          ASSERT_OK(Insert("s" + std::to_string(i), kCharge));
+        }
+        EXPECT_EQ(homes, cache_->GetTableAddressCount());
+      });
+  // The inserts that found no free slot are counted as reclaim waits, not as
+  // a full table.
+  const S3FifoCacheShard::Stats stats = cache_->GetStats();
+  EXPECT_GT(stats.reclaim_wait_dropped, 0);
+  EXPECT_EQ(0, stats.table_full_dropped);
+  // Once the Lookup ended, its slots are reused and inserts are cached again,
+  // with no growth.
+  for (int i = 0; i < 50000; ++i) {
+    ASSERT_OK(Insert("a" + std::to_string(i), kCharge));
+  }
+  EXPECT_EQ(homes, cache_->GetTableAddressCount());
+  EXPECT_TRUE(ContainsForTest("a49999"));
+  EXPECT_LE(cache_->GetUsage(), kCapacity);
+}
+
+// The same stall through S3FifoCache: S3FifoCache::GetStats sums the reclaim
+// waits of its shards, and ReportProblems names them apart from a full table.
+TEST_F(S3FifoCacheTest, CacheReportsReclaimWaits) {
+  constexpr size_t kCharge = 4096;
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 4 << 20, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  for (int i = 0; i < 2000; ++i) {
+    ASSERT_OK(cache->Insert("w" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, kCharge));
+  }
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:Found",
+      [&] {
+        Cache::Handle* h = cache->Lookup("w1999");
+        if (h != nullptr) {
+          cache->Release(h);
+        }
+      },
+      [&] {
+        for (int i = 0; i < 10000; ++i) {
+          ASSERT_OK(cache->Insert("s" + std::to_string(i), nullptr,
+                                  &kNoopCacheItemHelper, kCharge));
+        }
+      });
+  const S3FifoCacheShard::Stats stats =
+      static_cast<S3FifoCache*>(cache.get())->GetStats();
+  EXPECT_GT(stats.reclaim_wait_dropped, 0);
+  EXPECT_EQ(0, stats.table_full_dropped);
+  auto log = std::make_shared<S3FifoLogRecorder>();
+  cache->ReportProblems(log);
+  bool reported = false;
+  for (const auto& [level, line] : log->Pop()) {
+    if (line.find("while slots retired for in-flight lookups waited") !=
+        std::string::npos) {
+      reported = true;
+      EXPECT_EQ(InfoLogLevel::WARN_LEVEL, level);
+      EXPECT_NE(std::string::npos,
+                line.find("(0 found no free slot in a full table"))
+          << line;
+    }
+  }
+  EXPECT_TRUE(reported);
+}
+
+#endif  // !NDEBUG
+
+// Many threads mix Lookup, Release (some erasing), Insert with and
+// without a handle, overwrite, Erase and SetCapacity on a small cache whose
+// tables grow during the run, while holding some pins for a long time.
+// Every value a holder reads must be alive and its own; at the end every
+// value is deleted exactly once.
+TEST_F(S3FifoCacheTest, ConcurrentStressKeepsLifetimeExact) {
+  // Heap keys, then 16-byte keys (the production path).
+  for (bool hashed_keys : {false, true}) {
+    SCOPED_TRACE(hashed_keys ? "16-byte keys" : "heap keys");
+    StressHashedKeys().store(hashed_keys);
+    {
+      S3FifoCacheOptions opts = TestS3FifoOptions(
+          /*capacity*/ 64 << 10, /*num_shard_bits*/ 1,
+          /*strict_capacity_limit*/ false, kFullChargeCacheMetadata);
+      std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+      ASSERT_NE(nullptr, cache);
+      constexpr int kThreads = 8;
+      std::vector<port::Thread> threads;
+      threads.reserve(kThreads);
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&cache, t] {
+          Random rnd(7 + t);
+          std::vector<std::pair<Cache::Handle*, uint32_t>> held;
+          std::vector<std::pair<Cache::Handle*, uint32_t>> long_held;
+          for (int i = 0; i < 20000; ++i) {
+            const uint32_t k = rnd.Skewed(11);
+            const std::string key = StressKey(k);
+            switch (rnd.Uniform(12)) {
+              case 0:
+              case 1:
+              case 2: {
+                Cache::Handle* h = nullptr;
+                ASSERT_OK(cache->Insert(key, new StressValue(k), StressHelper(),
+                                        64 + rnd.Uniform(2048),
+                                        rnd.OneIn(2) ? &h : nullptr));
+                if (h != nullptr) {
+                  held.emplace_back(h, k);
+                }
+                break;
+              }
+              case 3:
+                cache->Erase(key);
+                break;
+              case 4:
+                if (rnd.OneIn(100)) {
+                  cache->SetCapacity(rnd.OneIn(2) ? (16 << 10) : (64 << 10));
+                }
+                break;
+              default: {
+                Cache::Handle* h = cache->Lookup(key);
+                if (h == nullptr) {
+                  break;
+                }
+                CheckStressValue(cache.get(), h, k);
+                if (rnd.OneIn(50) && long_held.size() < 4) {
+                  long_held.emplace_back(h, k);
+                } else {
+                  held.emplace_back(h, k);
+                }
+                break;
+              }
+            }
+            if (held.size() > 4 || (!held.empty() && rnd.OneIn(2))) {
+              const size_t idx = rnd.Uniform(static_cast<int>(held.size()));
+              CheckStressValue(cache.get(), held[idx].first, held[idx].second);
+              cache->Release(held[idx].first,
+                             /*erase_if_last_ref*/ rnd.OneIn(10));
+              held[idx] = held.back();
+              held.pop_back();
+            }
+            if (!long_held.empty() && rnd.OneIn(2000)) {
+              CheckStressValue(cache.get(), long_held.back().first,
+                               long_held.back().second);
+              cache->Release(long_held.back().first);
+              long_held.pop_back();
+            }
+          }
+          for (auto* list : {&held, &long_held}) {
+            for (const auto& [h, k] : *list) {
+              CheckStressValue(cache.get(), h, k);
+              cache->Release(h);
+            }
+          }
+        });
+      }
+      for (port::Thread& thread : threads) {
+        thread.join();
+      }
+      EXPECT_EQ(0, cache->GetPinnedUsage());
+      size_t charge_sum = 0;
+      cache->ApplyToAllEntries(
+          [&](const Slice& /*key*/, Cache::ObjectPtr value, size_t charge,
+              const Cache::CacheItemHelper* /*helper*/) {
+            EXPECT_EQ(kLiveMagic,
+                      static_cast<StressValue*>(value)->magic.load());
+            charge_sum += charge;
+          },
+          {});
+      EXPECT_LE(charge_sum, cache->GetUsage());
+    }
+    EXPECT_EQ(0, LiveValues().load());
+  }
+  StressHashedKeys().store(false);
+}
+
+// Short-lived threads look up entries while a writer evicts and erases, so
+// readers are created, exit and are adopted while slots are retired and
+// reclaimed. Every value a reader sees must be alive and its own, and every
+// value is deleted exactly once. Meant for ASan.
+TEST_F(S3FifoCacheTest, ThreadChurnLookupsKeepLifetimeExact) {
+  {
+    S3FifoCacheOptions opts = TestS3FifoOptions(
+        /*capacity*/ 32 << 10, /*num_shard_bits*/ 1,
+        /*strict_capacity_limit*/ false, kDefaultCacheMetadataChargePolicy);
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache);
+    constexpr uint32_t kKeys = 2000;
+    std::atomic<bool> stop{false};
+    port::Thread writer([&] {
+      Random rnd(11);
+      for (int i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+        const uint32_t k = rnd.Uniform(kKeys);
+        ASSERT_OK(cache->Insert(StressKey(k), new StressValue(k),
+                                StressHelper(), /*charge*/ 64));
+        if (i % 7 == 0) {
+          cache->Erase(StressKey(rnd.Uniform(kKeys)));
+        }
+      }
+    });
+    for (int wave = 0; wave < 200; ++wave) {
+      std::vector<port::Thread> readers;
+      readers.reserve(4);
+      for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&cache, wave, t] {
+          Random rnd(static_cast<uint32_t>(wave * 4 + t));
+          for (int i = 0; i < 200; ++i) {
+            const uint32_t k = rnd.Uniform(kKeys);
+            Cache::Handle* h = cache->Lookup(StressKey(k));
+            if (h != nullptr) {
+              CheckStressValue(cache.get(), h, k);
+              cache->Release(h);
+            }
+          }
+        });
+      }
+      for (port::Thread& r : readers) {
+        r.join();
+      }
+    }
+    stop.store(true);
+    writer.join();
+  }
+  EXPECT_EQ(0, LiveValues().load());
+}
+
+// A thread whose Lookup on shard A is followed by a Lookup on shard B must
+// stay visible to A's reader scan until its first Lookup's reads are done,
+// or A frees slots and heap keys that Lookup still reads. ThreadReader::shard
+// is stored with release and loaded with acquire for this. x86 keeps stores
+// in order, so only a weakly ordered CPU (aarch64) can fail this test; run it
+// there under ASan with --gtest_repeat. Not observed to fail with the
+// orderings relaxed: a smoke test, not a reproducer.
+TEST_F(S3FifoCacheTest, CrossShardLookupPingPong) {
+  {
+    S3FifoCacheOptions opts = TestS3FifoOptions(
+        /*capacity*/ 32 << 10, /*num_shard_bits*/ 1,
+        /*strict_capacity_limit*/ false, kDefaultCacheMetadataChargePolicy);
+    opts.hash_seed = 0;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache);
+    // Heap-stored keys (not 16 bytes long) of each shard.
+    std::vector<uint32_t> keys[2];
+    for (uint32_t k = 0; keys[0].size() < 64 || keys[1].size() < 64; ++k) {
+      const auto hash = S3FifoCacheShard::ComputeHash(StressKey(k), 0);
+      std::vector<uint32_t>& shard_keys =
+          keys[S3FifoCacheShard::HashPieceForSharding(hash) & 1];
+      if (shard_keys.size() < 64) {
+        shard_keys.push_back(k);
+      }
+    }
+    std::atomic<bool> stop{false};
+    // Writers churn both shards, so slots and heap keys are retired and
+    // reclaimed while the readers run.
+    std::vector<port::Thread> writers;
+    writers.reserve(2);
+    for (int w = 0; w < 2; ++w) {
+      writers.emplace_back([&, w] {
+        Random rnd(101 + w);
+        while (!stop.load(std::memory_order_relaxed)) {
+          const uint32_t k = keys[rnd.Uniform(2)][rnd.Uniform(64)];
+          if (rnd.OneIn(4)) {
+            cache->Erase(StressKey(k));
+          } else {
+            ASSERT_OK(cache->Insert(StressKey(k), new StressValue(k),
+                                    StressHelper(), 512 + rnd.Uniform(512)));
+          }
+        }
+      });
+    }
+    // Readers alternate between the two shards on every Lookup.
+    std::vector<port::Thread> readers;
+    readers.reserve(4);
+    for (int r = 0; r < 4; ++r) {
+      readers.emplace_back([&, r] {
+        Random rnd(201 + r);
+        for (int i = 0; i < 100000; ++i) {
+          const uint32_t k = keys[i & 1][rnd.Uniform(64)];
+          Cache::Handle* h = cache->Lookup(StressKey(k));
+          if (h != nullptr) {
+            CheckStressValue(cache.get(), h, k);
+            cache->Release(h);
+          }
+        }
+      });
+    }
+    for (port::Thread& t : readers) {
+      t.join();
+    }
+    stop.store(true);
+    for (port::Thread& t : writers) {
+      t.join();
+    }
+  }
+  EXPECT_EQ(0, LiveValues().load());
+}
+
+// Under strict_capacity_limit, concurrent inserts (with and without a
+// handle), hits and releases never take usage above capacity, even while
+// pins hold most of it.
+TEST_F(S3FifoCacheTest, StrictCapacityHoldsUnderConcurrency) {
+  static constexpr size_t kCapacity = 32 << 10;
+  S3FifoCacheOptions opts = TestS3FifoOptions(kCapacity, /*num_shard_bits*/ 0,
+                                              /*strict_capacity_limit*/ true,
+                                              kFullChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  std::vector<port::Thread> threads;
+  threads.reserve(6);
+  for (int t = 0; t < 6; ++t) {
+    threads.emplace_back([&cache, t] {
+      Random rnd(50 + t);
+      std::vector<Cache::Handle*> held;
+      for (int i = 0; i < 20000; ++i) {
+        const std::string key = "k" + std::to_string(rnd.Skewed(10));
+        if (rnd.OneIn(3)) {
+          Cache::Handle* h = nullptr;
+          Status s = cache->Insert(key, nullptr, &kNoopCacheItemHelper,
+                                   512 + rnd.Uniform(2048),
+                                   rnd.OneIn(2) ? &h : nullptr);
+          EXPECT_TRUE(s.ok() || s.IsMemoryLimit()) << s.ToString();
+          if (h != nullptr) {
+            held.push_back(h);
+          }
+        } else if (Cache::Handle* h = cache->Lookup(key)) {
+          held.push_back(h);
+        }
+        // Up to six pins per thread hold more than the capacity in total,
+        // so inserts keep running into the limit.
+        if (held.size() > 6 || (!held.empty() && rnd.OneIn(4))) {
+          cache->Release(held.front(), rnd.OneIn(10));
+          held.erase(held.begin());
+        }
+        ASSERT_LE(cache->GetUsage(), kCapacity);
+      }
+      for (Cache::Handle* h : held) {
+        cache->Release(h);
+      }
+    });
+  }
+  for (port::Thread& thread : threads) {
+    thread.join();
+  }
+  EXPECT_LE(cache->GetUsage(), kCapacity);
+  EXPECT_EQ(0, cache->GetPinnedUsage());
+}
+
+// Slot table: a 16-byte key is stored as a reversible hash, so it must come
+// back exactly, under a nonzero seed, from ApplyToAllEntries and the
+// eviction callback; other lengths come back from their heap copy.
+TEST_F(S3FifoCacheTest, SlotTableReturnsExactKeys) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 1 << 20, /*num_shard_bits*/ 2,
+      /*strict_capacity_limit*/ false, kDefaultCacheMetadataChargePolicy);
+  opts.hash_seed = 12345;
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  std::set<std::string> inserted;
+  for (int i = 0; i < 200; ++i) {
+    char buf[17];
+    snprintf(buf, sizeof(buf), "blockkey%08d", i);
+    inserted.insert(std::string(buf, 16));
+    inserted.insert("k" + std::to_string(i));
+  }
+  for (const std::string& key : inserted) {
+    ASSERT_OK(cache->Insert(key, nullptr, &kNoopCacheItemHelper, 1));
+  }
+  std::set<std::string> listed;
+  cache->ApplyToAllEntries(
+      [&](const Slice& key, Cache::ObjectPtr /*value*/, size_t /*charge*/,
+          const Cache::CacheItemHelper* /*helper*/) {
+        listed.insert(key.ToString());
+      },
+      {});
+  EXPECT_EQ(inserted, listed);
+  for (const std::string& key : inserted) {
+    Cache::Handle* h = cache->Lookup(key);
+    ASSERT_NE(nullptr, h);
+    cache->Release(h);
+  }
+
+  std::set<std::string> evicted;
+  cache->SetEvictionCallback(
+      [&](const Slice& key, Cache::Handle* /*h*/, bool /*was_hit*/) {
+        evicted.insert(key.ToString());
+        return false;
+      });
+  cache->SetCapacity(0);
+  EXPECT_EQ(inserted, evicted);
+}
+
+// Slot table: linear-hashing growth relinks chains as the table grows past
+// its initial size, and every key stays findable through growth and
+// erasure.
+TEST_F(S3FifoCacheTest, SlotTableGrowthKeepsEveryKeyFindable) {
+  NewCache(/*capacity*/ 1 << 20);
+  const size_t initial_homes = cache_->GetTableAddressCount();
+  auto key = [](int i) {
+    if (i % 2 == 0) {
+      char buf[17];
+      snprintf(buf, sizeof(buf), "slotkey%09d", i);
+      return std::string(buf, 16);
+    }
+    return "s" + std::to_string(i);
+  };
+  constexpr int kKeys = 5000;
+  for (int i = 0; i < kKeys; ++i) {
+    ASSERT_OK(Insert(key(i)));
+  }
+  EXPECT_GT(cache_->GetTableAddressCount(), initial_homes);
+  EXPECT_EQ(kKeys, cache_->GetOccupancyCount());
+  for (int i = 0; i < kKeys; ++i) {
+    ASSERT_TRUE(LookupBool(key(i))) << key(i);
+  }
+  for (int i = 0; i < kKeys; i += 3) {
+    Erase(key(i));
+  }
+  for (int i = 0; i < kKeys; ++i) {
+    ASSERT_EQ(i % 3 != 0, LookupBool(key(i))) << key(i);
+  }
+}
+
+// Slot table: the table never holds more slots than it reserved. Unpinned
+// entries are evicted by occupancy before it fills; once every slot holds a
+// pinned entry, an insert with a handle gets an entry outside the table,
+// under strict_capacity_limit too since it fits.
+TEST_F(S3FifoCacheTest, FullSlotTableEvictsOrGoesStandalone) {
+  // capacity / 64 is the 2048-home floor of the table, so the table tops
+  // out at 2048 homes while charge never runs out.
+  constexpr int kHomes = 2048;
+  NewCache(/*capacity*/ kHomes * 64);
+  for (int i = 0; i < 3 * kHomes; ++i) {
+    ASSERT_OK(Insert("u" + std::to_string(i)));
+  }
+  EXPECT_EQ(kHomes, cache_->GetTableAddressCount());
+  EXPECT_LE(cache_->GetOccupancyCount(), kHomes * 3 / 5 + 1);
+  EXPECT_GT(cache_->GetOccupancyCount(), 0);
+  cache_->EraseUnRefEntries();
+
+  std::vector<S3FifoHandle*> pins;
+  for (int i = 0; i < kHomes; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pins.push_back(h);
+  }
+  EXPECT_EQ(kHomes, cache_->GetOccupancyCount());
+  S3FifoHandle* outside = nullptr;
+  ASSERT_OK(Insert("outside", /*charge*/ 1, &outside));
+  ASSERT_NE(nullptr, outside);
+  EXPECT_EQ(kHomes, cache_->GetOccupancyCount());
+  EXPECT_FALSE(LookupBool("outside"));
+  EXPECT_EQ(kHomes + 1, cache_->GetPinnedUsage());
+  EXPECT_TRUE(cache_->Release(outside, true, false));
+
+  cache_->SetStrictCapacityLimit(true);
+  S3FifoHandle* strict = nullptr;
+  ASSERT_OK(Insert("strict", /*charge*/ 1, &strict));
+  ASSERT_NE(nullptr, strict);
+  EXPECT_TRUE(strict->IsStandalone());
+  EXPECT_EQ(kHomes, cache_->GetOccupancyCount());
+  EXPECT_FALSE(LookupBool("strict"));
+  EXPECT_EQ(kHomes + 1, cache_->GetPinnedUsage());
+  EXPECT_TRUE(cache_->Release(strict, true, false));
+  for (S3FifoHandle* h : pins) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+namespace {
+struct CountedValue {
+  int deletes = 0;
+};
+void DeleteCounted(Cache::ObjectPtr obj, MemoryAllocator* /*alloc*/) {
+  ++static_cast<CountedValue*>(obj)->deletes;
+}
+const Cache::CacheItemHelper* CountedHelper() {
+  static const Cache::CacheItemHelper helper{CacheEntryRole::kMisc,
+                                             &DeleteCounted};
+  return &helper;
+}
+
+Status InsertCounted(S3FifoCacheShard* shard, const std::string& key,
+                     CountedValue* value, S3FifoHandle** handle) {
+  return shard->Insert(key, S3FifoCacheShard::ComputeHash(key, 0), value,
+                       CountedHelper(), /*charge*/ 1, handle,
+                       Cache::Priority::LOW);
+}
+
+std::string ProbationHeadKey(S3FifoCacheTest* t) {
+  S3FifoHandle* fifo;
+  t->cache_->TEST_GetProbationList(&fifo);
+  return t->cache_->TEST_Next(fifo)->key().ToString();
+}
+}  // namespace
+
+// Overwriting a key at max table length: the occupancy eviction, which the
+// overwrite does not need, must not evict the entry being replaced, here
+// the probation head and then the resident hand (the next victim of each
+// queue). The overwrite replaces it like any other: the new value is
+// visible, occupancy is unchanged, the old value is deleted exactly once.
+// For the resident hand every probation entry is pinned during the
+// overwrite, so an occupancy eviction there could take only the hand.
+TEST_F(S3FifoCacheTest, OverwriteAtMaxLengthKeepsReplacedEntry) {
+  for (bool resident_victim : {false, true}) {
+    SCOPED_TRACE("resident_victim=" + std::to_string(resident_victim));
+    // 2048 homes, the table's floor; charge never runs out.
+    NewCache(/*capacity*/ 2048 * 64);
+    InsertN("u", 3000);
+    ASSERT_EQ(2048, cache_->GetTableAddressCount());
+    CountedValue old_value;
+    CountedValue new_value;
+    ASSERT_OK(InsertCounted(cache_, "victim", &old_value, nullptr));
+    int filler = 0;
+    std::vector<S3FifoHandle*> pins;
+    if (resident_victim) {
+      HitNTimes("victim", 2);
+      // Resident is empty, so the probation pass that reaches victim
+      // promotes it; it is then resident's only entry, the hand.
+      while (InProbationForTest("victim")) {
+        ASSERT_OK(Insert("f" + std::to_string(filler++)));
+      }
+      // Every probation entry pinned: an occupancy eviction finds nothing
+      // to evict there and goes on to victim.
+      std::vector<std::string> keys;
+      S3FifoHandle* fifo;
+      cache_->TEST_GetProbationList(&fifo);
+      for (S3FifoHandle* e = cache_->TEST_Next(fifo); e != fifo;
+           e = cache_->TEST_Next(e)) {
+        keys.push_back(e->key().ToString());
+      }
+      for (const std::string& key : keys) {
+        S3FifoHandle* pin = Lookup(key);
+        ASSERT_NE(nullptr, pin) << key;
+        pins.push_back(pin);
+      }
+    } else {
+      while (ProbationHeadKey(this) != "victim") {
+        ASSERT_OK(Insert("f" + std::to_string(filler++)));
+      }
+    }
+    // The next new entry would run occupancy eviction.
+    const size_t occupancy = cache_->GetOccupancyCount();
+    ASSERT_GT((occupancy + 1) * 5, size_t{2048} * 3);
+
+    Status st = InsertCounted(cache_, "victim", &new_value, nullptr);
+    EXPECT_TRUE(st.IsOkOverwritten()) << st.ToString();
+    EXPECT_EQ(occupancy, cache_->GetOccupancyCount());
+    EXPECT_EQ(1, old_value.deletes);
+    EXPECT_EQ(0, new_value.deletes);
+    for (S3FifoHandle* pin : pins) {
+      EXPECT_FALSE(cache_->Release(pin, true, false));
+    }
+    S3FifoHandle* h = Lookup("victim");
+    ASSERT_NE(nullptr, h);
+    EXPECT_EQ(&new_value, h->value());
+    EXPECT_FALSE(cache_->Release(h, true, false));
+    DeleteCache();
+    EXPECT_EQ(1, old_value.deletes);
+    EXPECT_EQ(1, new_value.deletes);
+  }
+}
+
+// An overwrite that finds no free slot is still accepted (with a handle, as
+// an entry outside the table; without one, dropped), strict or not when it
+// fits, so the old value must not stay visible.
+TEST_F(S3FifoCacheTest, OverwriteWithoutFreeSlotHidesOldValue) {
+  constexpr int kHomes = 2048;
+  for (int mode = 0; mode < 4; ++mode) {
+    const bool with_handle = (mode & 1) != 0;
+    const bool strict = (mode & 2) != 0;
+    SCOPED_TRACE("with_handle=" + std::to_string(with_handle) +
+                 " strict=" + std::to_string(strict));
+    NewCache(/*capacity*/ kHomes * 64, strict);
+    std::vector<S3FifoHandle*> pins;
+    for (int i = 0; i < kHomes - 1; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+      pins.push_back(h);
+    }
+    CountedValue old_value;
+    CountedValue new_value;
+    S3FifoHandle* old_handle = nullptr;
+    ASSERT_OK(InsertCounted(cache_, "k", &old_value, &old_handle));
+    ASSERT_EQ(kHomes, cache_->GetOccupancyCount());
+
+    S3FifoHandle* outside = nullptr;
+    Status st = InsertCounted(cache_, "k", &new_value,
+                              with_handle ? &outside : nullptr);
+    EXPECT_TRUE(st.IsOkOverwritten()) << st.ToString();
+    EXPECT_EQ(nullptr, Lookup("k"));
+    EXPECT_EQ(kHomes - 1, cache_->GetOccupancyCount());
+    EXPECT_EQ(0, old_value.deletes);
+    EXPECT_EQ(with_handle ? 0 : 1, new_value.deletes);
+    if (with_handle) {
+      ASSERT_NE(nullptr, outside);
+      EXPECT_TRUE(outside->IsStandalone());
+      EXPECT_EQ(&new_value, outside->value());
+      EXPECT_TRUE(cache_->Release(outside, true, false));
+      EXPECT_EQ(1, new_value.deletes);
+    }
+    EXPECT_TRUE(cache_->Release(old_handle, true, false));
+    EXPECT_EQ(1, old_value.deletes);
+    for (S3FifoHandle* p : pins) {
+      EXPECT_FALSE(cache_->Release(p, true, false));
+    }
+    EXPECT_EQ(0, cache_->GetPinnedUsage());
+  }
+}
+
+// Occupancy eviction is bounded by entries: at max table length, each
+// insert of a zero-charge entry (as CacheWithSecondaryAdapter inserts)
+// evicts exactly one entry, not every zero-charge entry it meets.
+TEST_F(S3FifoCacheTest, OccupancyEvictionFreesOneEntryPerInsert) {
+  NewCache(/*capacity*/ 2048 * 64);
+  size_t evicted = 0;
+  eviction_callback_ = [&](const Slice& /*key*/, Cache::Handle* /*h*/,
+                           bool /*was_hit*/) {
+    ++evicted;
+    return false;
+  };
+  size_t most_per_insert = 0;
+  for (int i = 0; i < 3000; ++i) {
+    const size_t before = evicted;
+    ASSERT_OK(Insert("z" + std::to_string(i), /*charge*/ 0));
+    most_per_insert = std::max(most_per_insert, evicted - before);
+  }
+  EXPECT_EQ(2048, cache_->GetTableAddressCount());
+  EXPECT_EQ(1, most_per_insert);
+  EXPECT_EQ(3000, cache_->GetOccupancyCount() + evicted);
+}
+
+// At max table length every new insert also evicts by occupancy, and
+// overwrites of hot keys race lookups, erases, releases and GetPinnedUsage:
+// every value a holder reads is alive and its own, and every value is
+// deleted exactly once.
+TEST_F(S3FifoCacheTest, ConcurrentMaxLengthOverwritesKeepLifetimeExact) {
+  {
+    // 2048 homes per shard, and about one byte per entry: occupancy, not
+    // charge, bounds the table.
+    S3FifoCacheOptions opts = TestS3FifoOptions(
+        /*capacity*/ 256 << 10, /*num_shard_bits*/ 1,
+        /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache);
+    constexpr int kThreads = 8;
+    std::atomic<bool> done{false};
+    // GetPinnedUsage scans the slot table without the shard lock while
+    // entries come and go.
+    port::Thread poller([&] {
+      while (!done.load()) {
+        cache->GetPinnedUsage();
+      }
+    });
+    std::vector<port::Thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&cache, t] {
+        Random rnd(500 + t);
+        std::vector<std::pair<Cache::Handle*, uint32_t>> held;
+        for (int i = 0; i < 20000; ++i) {
+          const uint32_t k = rnd.Skewed(13);
+          const std::string key = StressKey(k);
+          const uint32_t op = rnd.Uniform(100);
+          if (op < 30) {
+            Cache::Handle* h = nullptr;
+            ASSERT_OK(cache->Insert(key, new StressValue(k), StressHelper(),
+                                    1 + rnd.Uniform(2),
+                                    rnd.OneIn(2) ? &h : nullptr));
+            if (h != nullptr) {
+              CheckStressValue(cache.get(), h, k);
+              held.emplace_back(h, k);
+            }
+          } else if (op < 35) {
+            cache->Erase(key);
+          } else if (Cache::Handle* h = cache->Lookup(key)) {
+            CheckStressValue(cache.get(), h, k);
+            held.emplace_back(h, k);
+          }
+          if (held.size() > 8 || (!held.empty() && rnd.OneIn(2))) {
+            const size_t idx = rnd.Uniform(static_cast<int>(held.size()));
+            CheckStressValue(cache.get(), held[idx].first, held[idx].second);
+            cache->Release(held[idx].first,
+                           /*erase_if_last_ref*/ rnd.OneIn(10));
+            held[idx] = held.back();
+            held.pop_back();
+          }
+        }
+        for (const auto& [h, k] : held) {
+          CheckStressValue(cache.get(), h, k);
+          cache->Release(h);
+        }
+      });
+    }
+    for (port::Thread& thread : threads) {
+      thread.join();
+    }
+    done.store(true);
+    poller.join();
+    EXPECT_EQ(0, cache->GetPinnedUsage());
+    // Both shards reached max length, so occupancy eviction ran.
+    EXPECT_EQ(2 * 2048, cache->GetTableAddressCount());
+  }
+  EXPECT_EQ(0, LiveValues().load());
+}
+
+// GetPinnedUsage takes no shard lock and is exact for every kind of pin:
+// inserts with a handle and lock-free hits, in both queues and from two
+// threads, an erased entry still pinned, and a standalone entry.
+TEST_F(S3FifoCacheTest, GetPinnedUsageTakesNoShardLock) {
+  NewCache(/*capacity*/ 1000);
+  ASSERT_OK(Insert("r", /*charge*/ 2));
+  HitNTimes("r", 2);
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_OK(Insert("c" + std::to_string(i)));
+  }
+  cache_->SetCapacity(9);
+  ASSERT_FALSE(InProbationForTest("r"));
+  cache_->SetCapacity(1000);
+  std::vector<S3FifoHandle*> held;
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert("p", /*charge*/ 3, &h));
+  held.push_back(h);
+  held.push_back(Lookup("r"));
+  held.push_back(Lookup("c7"));
+  port::Thread([&] {
+    held.push_back(Lookup("r"));
+    held.push_back(Lookup("c6"));
+  }).join();
+  ASSERT_OK(Insert("e", /*charge*/ 5));
+  held.push_back(Lookup("e"));
+  Erase("e");
+  held.push_back(
+      cache_->CreateStandalone("s", S3FifoCacheShard::ComputeHash("s", 0),
+                               nullptr, &kNoopCacheItemHelper,
+                               /*charge*/ 7, /*allow_uncharged*/ false));
+  for (S3FifoHandle* x : held) {
+    ASSERT_NE(nullptr, x);
+  }
+  // p + r (pinned twice, counted once) + c7 + c6 + e + s
+  const size_t expected = 3 + 2 + 1 + 1 + 5 + 7;
+
+  size_t seen = 0;
+  bool completed = false;
+  port::Thread reader;
+  {
+    DMutexLock l(cache_->TEST_GetMutex());
+    completed = FinishesBeforeTimeout([&] { seen = cache_->GetPinnedUsage(); },
+                                      &reader);
+  }
+  reader.join();
+  EXPECT_TRUE(completed);
+  EXPECT_EQ(expected, seen);
+  for (S3FifoHandle* x : held) {
+    cache_->Release(x, true, false);
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+#ifndef NDEBUG
+// Counts the entries eviction visits (moves, checks, evicts) during op.
+size_t CountEvictionVisits(const std::function<void()>& op) {
+  std::atomic<size_t> visits{0};
+  SyncPoint::GetInstance()->SetCallBack("S3FifoCacheShard::EvictionVisit",
+                                        [&](void*) { visits.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  op();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  return visits.load();
+}
+
+// In a shard whose entries are all pinned, or all but one percent, an
+// insert visits a bounded number of entries once the first eviction has set
+// the long pins aside, instead of rotating past every pinned entry of both
+// queues each time.
+TEST_F(S3FifoCacheTest, MostlyPinnedEvictionVisitsBounded) {
+  // At most kPinnedRotationsPerPass (64) rotations per probation pass and per
+  // idle resident lap (the resident count resets on each idle lap): one
+  // probation pass and up to kMaxResidentIdlePasses (4) idle resident laps,
+  // plus two aside checks and one evicted entry per insert.
+  constexpr size_t kBound = 64 + 4 * 64 + 2 + 1;
+  std::vector<S3FifoHandle*> pinned;
+  auto release_all = [&] {
+    for (S3FifoHandle* h : pinned) {
+      cache_->Release(h, true, false);
+    }
+    pinned.clear();
+  };
+
+  // Fully pinned: 500 resident and 500 probation entries.
+  NewCache(/*capacity*/ 1000);
+  for (int i = 0; i < 500; ++i) {
+    ASSERT_OK(Insert("r" + std::to_string(i)));
+    HitNTimes("r" + std::to_string(i), 2);
+  }
+  InsertN("p", 500);
+  // Promotes r0..r499, evicts p0.
+  ASSERT_OK(Insert("x"));
+  ASSERT_FALSE(InProbationForTest("r0"));
+  for (const char* prefix : {"r", "p"}) {
+    for (int i = 0; i < 500; ++i) {
+      S3FifoHandle* h = Lookup(prefix + std::to_string(i));
+      if (h != nullptr) {
+        pinned.push_back(h);
+      }
+    }
+  }
+  pinned.push_back(Lookup("x"));
+  ASSERT_EQ(1000, pinned.size());
+  ASSERT_OK(Insert("first"));
+  size_t most = 0;
+  for (int i = 0; i < 100; ++i) {
+    most = std::max(most, CountEvictionVisits([&] {
+                      ASSERT_OK(Insert("y" + std::to_string(i)));
+                    }));
+  }
+  EXPECT_LE(most, kBound);
+  EXPECT_EQ(1000, cache_->GetPinnedUsage());
+  release_all();
+
+  // 99% pinned: each insert evicts one of the unpinned entries.
+  NewCache(/*capacity*/ 1000);
+  for (int i = 0; i < 990; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pinned.push_back(h);
+  }
+  InsertN("u", 10);
+  ASSERT_OK(Insert("first"));
+  most = 0;
+  for (int i = 0; i < 100; ++i) {
+    most = std::max(most, CountEvictionVisits([&] {
+                      ASSERT_OK(Insert("y" + std::to_string(i)));
+                    }));
+    ASSERT_TRUE(ContainsForTest("y" + std::to_string(i)));
+  }
+  EXPECT_LE(most, kBound);
+  EXPECT_EQ(1000, cache_->GetUsage());
+  EXPECT_EQ(990, cache_->GetPinnedUsage());
+  release_all();
+}
+#endif  // !NDEBUG
+
+// Entries set aside stay in the table, charged to their queue, findable
+// and erasable; once unpinned they return to their queue and are evicted
+// in turn, or removed by EraseUnRefEntries.
+TEST_F(S3FifoCacheTest, AsideEntriesReturnOnceUnpinned) {
+  NewCache(/*capacity*/ 200);
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 200; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pinned.push_back(h);
+  }
+  // Rotates p0..p63 and sets p64..p199 aside; x is dropped.
+  ASSERT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("x"));
+  ValidateProbationList([] {
+    std::vector<std::string> keys;
+    keys.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+      keys.push_back("p" + std::to_string(i));
+    }
+    return keys;
+  }());
+  EXPECT_EQ(200, cache_->GetPinnedUsage());
+
+  // Aside entries are found, and erased while pinned.
+  EXPECT_TRUE(LookupBool("p150"));
+  Erase("p160");
+  EXPECT_FALSE(LookupBool("p160"));
+  EXPECT_EQ(200, cache_->GetPinnedUsage());
+  EXPECT_TRUE(cache_->Release(pinned[160], true, false));
+
+  // An unpinned aside entry returns within a bounded number of evictions
+  // and is evicted; the pinned ones stay.
+  EXPECT_FALSE(cache_->Release(pinned[150], true, false));
+  int inserts = 0;
+  while (ContainsForTest("p150") && inserts < 200) {
+    ASSERT_OK(Insert("y" + std::to_string(inserts++)));
+  }
+  EXPECT_FALSE(ContainsForTest("p150"));
+  // 136 aside entries (p64..p199), kAsideChecksPerEviction (2) checked per
+  // insert.
+  EXPECT_LE(inserts, (200 - 64) / 2 + 1);
+  // 198 pinned entries, the insert that evicted p150 and the one before it.
+  EXPECT_EQ(200, cache_->GetOccupancyCount());
+
+  // EraseUnRefEntries removes an unpinned aside entry at once.
+  EXPECT_FALSE(cache_->Release(pinned[151], true, false));
+  cache_->EraseUnRefEntries();
+  EXPECT_FALSE(ContainsForTest("p151"));
+  EXPECT_EQ(197, cache_->GetOccupancyCount());
+  EXPECT_EQ(197, cache_->GetPinnedUsage());
+  for (int i = 0; i < 200; ++i) {
+    if (i != 150 && i != 151 && i != 160) {
+      EXPECT_FALSE(cache_->Release(pinned[i], true, false));
+    }
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+// Entries set aside while pinned stay within eviction's reach once
+// released: an eviction that would fall short returns them to their queues,
+// a chunk at a time, until its need is met, so a shrink or a large insert
+// frees them like any other unpinned entry.
+TEST_F(S3FifoCacheTest, ReleasedAsideEntriesAreEvictable) {
+  auto pin_then_release = [&] {
+    std::vector<S3FifoHandle*> pinned;
+    for (int i = 0; i < 200; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+      pinned.push_back(h);
+    }
+    // Rotates p0..p63 and sets p64..p199 aside; x is dropped.
+    ASSERT_OK(Insert("x"));
+    ASSERT_EQ(136, cache_->TEST_GetAsideSize());
+    for (S3FifoHandle* h : pinned) {
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+    ASSERT_EQ(0, cache_->GetPinnedUsage());
+  };
+
+  // A shrink reaches its target.
+  NewCache(/*capacity*/ 200);
+  pin_then_release();
+  cache_->SetCapacity(100);
+  EXPECT_EQ(100, cache_->GetUsage());
+
+  // A strict insert with a handle that fits once unpinned entries are
+  // evicted succeeds.
+  NewCache(/*capacity*/ 200, /*strict*/ true);
+  pin_then_release();
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert("big", /*charge*/ 100, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_EQ(200, cache_->GetUsage());
+  EXPECT_FALSE(cache_->Release(h, true, false));
+
+  // So does one without a handle, instead of being dropped.
+  NewCache(/*capacity*/ 200);
+  pin_then_release();
+  ASSERT_OK(Insert("big", /*charge*/ 100));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_EQ(200, cache_->GetUsage());
+}
+
+#ifndef NDEBUG
+// After a burst of pins is released, an eviction that falls short returns
+// unpinned aside entries a chunk at a time and stops once its need is met,
+// instead of walking the whole aside list under the mutex. The entries it
+// did not reach stay within eviction's reach.
+TEST_F(S3FifoCacheTest, AsideReturnIsBounded) {
+  // Entries of charge kUnit in 2000 * kUnit: the table is large enough that
+  // 2000 entries stay below the occupancy limit, so only charge decides what
+  // is evicted.
+  constexpr size_t kUnit = 512;
+  NewCache(/*capacity*/ 2000 * kUnit);
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 2000; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ kUnit, &h));
+    pinned.push_back(h);
+  }
+  // Rotates p0..p63 and sets the other 1936 aside; x is dropped.
+  ASSERT_OK(Insert("x"));
+  ASSERT_EQ(1936, cache_->TEST_GetAsideSize());
+  for (S3FifoHandle* h : pinned) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  int visits = 0;
+  SyncPoint::GetInstance()->SetCallBack("S3FifoCacheShard::EvictionVisit",
+                                        [&](void*) { ++visits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // Needs 100: the queue holds 66 (p0..p63 and two returned), the rest
+  // comes from the aside list.
+  ASSERT_OK(Insert("big", /*charge*/ 100 * kUnit));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_EQ(2000 * kUnit, cache_->GetUsage());
+  EXPECT_GT(visits, 0);
+  EXPECT_LT(visits, 300);
+  EXPECT_GT(cache_->TEST_GetAsideSize(), 1000);
+  // The rest of the aside list is still evictable.
+  cache_->SetCapacity(100 * kUnit);
+  EXPECT_EQ(100 * kUnit, cache_->GetUsage());
+}
+
+// The last Release of an entry can race with eviction setting it aside: it
+// checks the aside flag before SetAside sets it, so it does not flag the
+// shard. SetAside then sees the unref itself, and the entry stays within
+// eviction's reach.
+TEST_F(S3FifoCacheTest, AsideEntryReleasedWhileSetAsideIsEvictable) {
+  NewCache(/*capacity*/ 200);
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 200; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("p" + std::to_string(i), /*charge*/ 1, &h));
+    pinned.push_back(h);
+  }
+  // p0..p63 rotate; the tenth entry set aside, p73, is released between
+  // its move and its flag.
+  int set_aside = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::SetAside:BeforeFlag", [&](void* arg) {
+        if (++set_aside == 10) {
+          ASSERT_EQ(pinned[73], arg);
+          EXPECT_FALSE(cache_->Release(pinned[73], true, false));
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // All other entries are pinned, and the two aside checks ran before
+  // anything was set aside, so only the chunked aside walk (EvictNeed) can
+  // make room for x.
+  ASSERT_OK(Insert("x"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_TRUE(ContainsForTest("x"));
+  EXPECT_FALSE(ContainsForTest("p73"));
+  EXPECT_EQ(135, cache_->TEST_GetAsideSize());
+  EXPECT_EQ(199, cache_->GetPinnedUsage());
+  for (int i = 0; i < 200; ++i) {
+    if (i != 73) {
+      EXPECT_FALSE(cache_->Release(pinned[i], true, false));
+    }
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+#endif  // !NDEBUG
+
+// Inserts prefix0..prefix<n-1> and returns the highest slot index any of
+// them landed in, counted from slot 0 (the probation queue head).
+size_t InsertNAndGetHighestSlot(S3FifoCacheTest* t, const std::string& prefix,
+                                int n) {
+  t->InsertN(prefix, n);
+  size_t highest = 0;
+  for (int i = 0; i < n; ++i) {
+    S3FifoHandle* h = t->Lookup(prefix + std::to_string(i));
+    EXPECT_NE(nullptr, h);
+    if (h != nullptr) {
+      highest = std::max(highest, t->cache_->TEST_IndexOf(h));
+      t->cache_->Release(h, true, false);
+    }
+  }
+  return highest;
+}
+
+// EraseUnRefEntries returns an emptied table to its initial homes and their
+// charge, but never below a slot still in use, here a pinned entry erased
+// from the table. Slots 0 and 1 are the queue heads, so slot i needs i - 1
+// homes. The table grows again afterwards.
+TEST_F(S3FifoCacheTest, EraseUnRefEntriesShrinksEmptyTable) {
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kFullChargeCacheMetadata);
+  const size_t baseline_usage = cache_->GetUsage();
+  const size_t initial_homes = cache_->GetTableAddressCount();
+  const size_t highest = InsertNAndGetHighestSlot(this, "k", 100);
+  const size_t grown = cache_->GetTableAddressCount();
+  ASSERT_GT(highest - 1, initial_homes);
+  std::string pinned_key;
+  for (int i = 0; i < 100 && pinned_key.empty(); ++i) {
+    S3FifoHandle* h = Lookup("k" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    if (cache_->TEST_IndexOf(h) == highest) {
+      pinned_key = "k" + std::to_string(i);
+    }
+    cache_->Release(h, true, false);
+  }
+  S3FifoHandle* pinned = Lookup(pinned_key);
+  ASSERT_NE(nullptr, pinned);
+
+  // An entry left in the table: no shrink.
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(1, cache_->GetOccupancyCount());
+  EXPECT_EQ(grown, cache_->GetTableAddressCount());
+
+  // Erased but pinned: the table is empty but keeps the entry's slot, and
+  // stays fully charged.
+  Erase(pinned_key);
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_EQ(highest - 1, cache_->GetTableAddressCount());
+  EXPECT_TRUE(cache_->TEST_FreeListMatchesTable());
+  // Pinned usage includes the detached entry's share of the table
+  // (TableChargeFor(1)), which the table's charge also covers.
+  EXPECT_EQ(
+      cache_->GetUsage(),
+      cache_->GetPinnedUsage() - S3FifoCacheShard::TableChargeFor(1) +
+          S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()));
+
+  EXPECT_TRUE(cache_->Release(pinned, true, false));
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(initial_homes, cache_->GetTableAddressCount());
+  EXPECT_EQ(baseline_usage, cache_->GetUsage());
+
+  InsertN("k", 100);
+  EXPECT_EQ(grown, cache_->GetTableAddressCount());
+  for (int i = 0; i < 100; ++i) {
+    EXPECT_TRUE(LookupBool("k" + std::to_string(i)));
+  }
+}
+
+// An insert whose own eviction empties the shard cannot shrink the table past
+// the evicted entries' slots: they are retired only after the shard mutex is
+// released, so the table stays grown. The next insert that finds the shard
+// empty shrinks it back to its initial homes.
+TEST_F(S3FifoCacheTest, InsertThatEmptiesShardShrinksTableOnlyLater) {
+  NewCache(/*capacity*/ 100);
+  InsertN("k", 100);
+  const size_t grown = cache_->GetTableAddressCount();
+  ASSERT_GT(grown, 64);
+  ASSERT_OK(Insert("big", /*charge*/ 100));
+  EXPECT_EQ(1, cache_->GetOccupancyCount());
+  EXPECT_GT(cache_->GetTableAddressCount(), 64);
+  Erase("big");
+  ASSERT_OK(Insert("x"));
+  EXPECT_EQ(4, cache_->GetTableAddressCount());
+  EXPECT_TRUE(ContainsForTest("x"));
+}
+
+// An insert that fits beside the initial table but not beside the grown one
+// cannot be admitted by evicting (see the test above). Under
+// strict_capacity_limit, or without a handle, it is refused or dropped without
+// evicting, rather than emptying the shard for nothing.
+TEST_F(S3FifoCacheTest, InsertThatFitsOnlyBesideInitialTableEvictsNothing) {
+  constexpr size_t kCapacity = size_t{1} << 20;
+  // 16 bytes, so no heap key adds to its charge.
+  const std::string big = "0123456789abcdef";
+  for (bool strict : {true, false}) {
+    SCOPED_TRACE(strict);
+    NewCache(kCapacity, strict, kFullChargeCacheMetadata);
+    // The largest charge that fits beside the initial table.
+    const size_t fits_initial_table = kCapacity - cache_->GetUsage();
+    InsertN("k", 300);
+    ASSERT_GT(cache_->GetTableAddressCount(), 64);
+    const size_t usage = cache_->GetUsage();
+    if (strict) {
+      S3FifoHandle* h = nullptr;
+      EXPECT_TRUE(Insert(big, fits_initial_table, &h).IsMemoryLimit());
+      EXPECT_EQ(nullptr, h);
+      EXPECT_EQ(300, cache_->GetOccupancyCount());
+      // CreateStandalone never shrinks the table: refused without evicting.
+      EXPECT_EQ(nullptr, cache_->CreateStandalone(
+                             big, kNullUniqueId64x2, nullptr,
+                             &kNoopCacheItemHelper, fits_initial_table,
+                             /*allow_uncharged*/ false));
+      EXPECT_EQ(300, cache_->GetOccupancyCount());
+    }
+    EXPECT_OK(Insert(big, fits_initial_table));
+    EXPECT_FALSE(ContainsForTest(big));
+    EXPECT_EQ(300, cache_->GetOccupancyCount());
+    EXPECT_EQ(usage, cache_->GetUsage());
+  }
+}
+
+#ifndef NDEBUG
+// A Lookup in flight holds back reclamation of every slot retired since it
+// started, so EraseUnRefEntries shrinks the table only down to the highest
+// of those slots; once the Lookup finishes (missing the erased key), the
+// table returns to its initial homes and charge.
+TEST_F(S3FifoCacheTest, ShrinkKeepsSlotsOfInFlightLookup) {
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kFullChargeCacheMetadata);
+  const size_t baseline_usage = cache_->GetUsage();
+  const size_t initial_homes = cache_->GetTableAddressCount();
+  const size_t highest = InsertNAndGetHighestSlot(this, "k", 100);
+  ASSERT_GT(highest - 1, initial_homes);
+  S3FifoHandle* found = nullptr;
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:Found", [&] { found = Lookup("k0"); },
+      [&] {
+        cache_->EraseUnRefEntries();
+        EXPECT_EQ(0, cache_->GetOccupancyCount());
+        EXPECT_EQ(highest - 1, cache_->GetTableAddressCount());
+      });
+  EXPECT_EQ(nullptr, found);
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(initial_homes, cache_->GetTableAddressCount());
+  EXPECT_EQ(baseline_usage, cache_->GetUsage());
+}
+#endif  // !NDEBUG
+
+#ifndef NDEBUG
+// The periodic reader scan runs after the shard lock is released. Reclaim
+// still scans under the lock on three rarer paths: an insert that finds no
+// free slot, EvictionCannotMakeRoom and ShrinkTableIfEmpty.
+TEST_F(S3FifoCacheTest, ReaderScanRunsOutsideShardLock) {
+  NewCache(/*capacity*/ 1000);
+  bool completed = false;
+  port::Thread locker;
+  RunWhileParked(
+      "S3FifoCacheShard::ScanReaders",
+      [&] {
+        ASSERT_OK(Insert("k"));
+        Erase("k");
+        // Two kReclaimInterval rounds.
+        for (int i = 0; i < 2 * 16; ++i) {
+          Erase("missing" + std::to_string(i));
+        }
+      },
+      [&] {
+        // TEST_GetProbationSize takes mutex_ (GetUsage does not), so it
+        // blocks if the parked scan holds the lock.
+        completed = FinishesBeforeTimeout(
+            [&] { cache_->TEST_GetProbationSize(); }, &locker);
+      });
+  // The parked scan has resumed, so a blocked locker can finish now.
+  locker.join();
+  EXPECT_TRUE(completed);
+}
+
+// A scan's result frees only the batches stamped before the scan was
+// asked for. Here a scan that found no reader is still pending when a
+// Lookup starts and the entry it stands on is erased; that slot is not
+// reused while the Lookup is in flight, so the Lookup misses instead of
+// taking a ref on the entry that would reuse the slot.
+TEST_F(S3FifoCacheTest, ReaderScanCoversOnlyEarlierBatches) {
+  NewCache(/*capacity*/ 1000);
+  std::atomic<int> scans{0};
+  SyncPoint::GetInstance()->SetCallBack("S3FifoCacheShard::ScanReaders",
+                                        [&](void*) { scans.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto erase_until_scans = [&](int target) {
+    for (int i = 0; scans.load() < target; ++i) {
+      ASSERT_LT(i, 1000);
+      Erase("missing" + std::to_string(i));
+    }
+  };
+  ASSERT_OK(Insert("x"));
+  ASSERT_OK(Insert("b"));
+  Erase("x");
+  // Ends right after a scan that saw no reader; its result is not applied
+  // yet.
+  erase_until_scans(1);
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  S3FifoHandle* found = nullptr;
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:Found", [&] { found = Lookup("b"); },
+      [&] {
+        Erase("b");
+        SyncPoint::GetInstance()->SetCallBack(
+            "S3FifoCacheShard::ScanReaders",
+            [&](void*) { scans.fetch_add(1); });
+        SyncPoint::GetInstance()->EnableProcessing();
+        // Applies the pending result, then scans twice more with the
+        // Lookup in flight.
+        erase_until_scans(3);
+        SyncPoint::GetInstance()->DisableProcessing();
+        // An entry with b's hash: it would land in b's slot were that slot
+        // already free.
+        ASSERT_OK(cache_->Insert("b2", S3FifoCacheShard::ComputeHash("b", 0),
+                                 nullptr, &kNoopCacheItemHelper, 1, nullptr,
+                                 Cache::Priority::LOW));
+      });
+  EXPECT_EQ(nullptr, found);
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+namespace {
+// Runs a Lookup from its destructor, which runs after the thread's
+// ThreadReaderHolder is destroyed when the object was constructed first.
+struct LookupAtThreadExit {
+  std::function<void()> fn;
+  ~LookupAtThreadExit() {
+    if (fn) {
+      fn();
+    }
+  }
+};
+LookupAtThreadExit& ThreadExitLookup() {
+  thread_local LookupAtThreadExit lookup;
+  return lookup;
+}
+}  // namespace
+
+// A Lookup made after the calling thread released its reader (from a
+// later thread_local destructor) announces itself in a reader no other
+// thread uses, so a thread that adopts the released reader cannot clear
+// the announcement and let the Lookup's slot be reclaimed under it.
+TEST_F(S3FifoCacheTest, LookupAtThreadExitKeepsItsAnnouncement) {
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kFullChargeCacheMetadata);
+  const size_t initial_homes = cache_->GetTableAddressCount();
+  const size_t highest = InsertNAndGetHighestSlot(this, "k", 100);
+  ASSERT_GT(highest - 1, initial_homes);
+  std::string late_key;
+  for (int i = 0; i < 100 && late_key.empty(); ++i) {
+    S3FifoHandle* h = Lookup("k" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    if (cache_->TEST_IndexOf(h) == highest) {
+      late_key = "k" + std::to_string(i);
+    }
+    cache_->Release(h, true, false);
+  }
+
+  S3FifoHandle* found = nullptr;
+  std::atomic<bool> armed{false};
+  std::promise<void> reached;
+  std::promise<void> resume;
+  std::shared_future<void> resumed = resume.get_future().share();
+  SyncPoint::GetInstance()->SetCallBack("S3FifoCacheShard::Lookup:Found",
+                                        [&](void*) {
+                                          if (armed.exchange(false)) {
+                                            reached.set_value();
+                                            resumed.wait();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->EnableProcessing();
+  port::Thread exiting([&] {
+    // Constructed before the thread's first Lookup creates its reader, so
+    // destroyed after it.
+    ThreadExitLookup().fn = [&] {
+      armed.store(true);
+      found = Lookup(late_key);
+    };
+    EXPECT_TRUE(LookupBool(late_key));
+  });
+  ASSERT_EQ(std::future_status::ready,
+            reached.get_future().wait_for(kExpectedEventTimeout));
+  // Another thread, likely adopting the released reader, looks up and
+  // finishes; then every entry is erased and the table shrinks, but not
+  // below the slot the exiting thread's Lookup stands on.
+  port::Thread([&] { EXPECT_TRUE(LookupBool("k0")); }).join();
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_EQ(highest - 1, cache_->GetTableAddressCount());
+  EXPECT_TRUE(cache_->TEST_FreeListMatchesTable());
+  resume.set_value();
+  exiting.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(nullptr, found);
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(initial_homes, cache_->GetTableAddressCount());
+}
+#endif  // !NDEBUG
+
+// Lookups, inserts, erases and releases race EraseUnRefEntries and the table
+// shrinks it makes: every value a holder reads is alive and its own, every
+// value is deleted exactly once, and once all pins are released the cache
+// is back to its initial table charge.
+TEST_F(S3FifoCacheTest, ConcurrentShrinkKeepsLifetimeExact) {
+  // Heap keys, then 16-byte keys (the production path).
+  for (bool hashed_keys : {false, true}) {
+    SCOPED_TRACE(hashed_keys ? "16-byte keys" : "heap keys");
+    StressHashedKeys().store(hashed_keys);
+    {
+      S3FifoCacheOptions opts = TestS3FifoOptions(
+          /*capacity*/ 64 << 10, /*num_shard_bits*/ 1,
+          /*strict_capacity_limit*/ false, kFullChargeCacheMetadata);
+      std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+      ASSERT_NE(nullptr, cache);
+      const size_t baseline_usage = cache->GetUsage();
+      constexpr int kThreads = 6;
+      std::vector<port::Thread> threads;
+      threads.reserve(kThreads);
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&cache, t] {
+          Random rnd(300 + t);
+          std::vector<std::pair<Cache::Handle*, uint32_t>> held;
+          for (int i = 0; i < 20000; ++i) {
+            const uint32_t k = rnd.Skewed(9);
+            const std::string key = StressKey(k);
+            const uint32_t op = rnd.Uniform(100);
+            if (op < 25) {
+              Cache::Handle* h = nullptr;
+              ASSERT_OK(cache->Insert(key, new StressValue(k), StressHelper(),
+                                      64 + rnd.Uniform(512),
+                                      rnd.OneIn(2) ? &h : nullptr));
+              if (h != nullptr) {
+                held.emplace_back(h, k);
+              }
+            } else if (op < 30) {
+              cache->Erase(key);
+            } else if (op < 32) {
+              cache->EraseUnRefEntries();
+            } else if (Cache::Handle* h = cache->Lookup(key)) {
+              CheckStressValue(cache.get(), h, k);
+              held.emplace_back(h, k);
+            }
+            if (held.size() > 4 || (!held.empty() && rnd.OneIn(2))) {
+              const size_t idx = rnd.Uniform(static_cast<int>(held.size()));
+              CheckStressValue(cache.get(), held[idx].first, held[idx].second);
+              cache->Release(held[idx].first,
+                             /*erase_if_last_ref*/ rnd.OneIn(10));
+              held[idx] = held.back();
+              held.pop_back();
+            }
+          }
+          for (const auto& [h, k] : held) {
+            CheckStressValue(cache.get(), h, k);
+            cache->Release(h);
+          }
+        });
+      }
+      for (port::Thread& thread : threads) {
+        thread.join();
+      }
+      EXPECT_EQ(0, cache->GetPinnedUsage());
+      cache->EraseUnRefEntries();
+      EXPECT_EQ(baseline_usage, cache->GetUsage());
+    }
+    EXPECT_EQ(0, LiveValues().load());
+  }
+  StressHashedKeys().store(false);
+}
+
+// A shard sets pinned entries aside once one probation pass, or one resident
+// call between idle passes, meets more than kPinnedRotationsPerPass of them.
+// Here 30 of 501 entries are pinned and one eviction takes three decay laps
+// over resident before it evicts. Every one of those laps is idle (decay only),
+// so the count resets each lap and the 30 pins are never set aside.
+TEST_F(S3FifoCacheTest, ModestPinCountSetsNothingAside) {
+  NewCache(/*capacity*/ 600);
+  for (int i = 0; i < 500; ++i) {
+    ASSERT_OK(Insert("r" + std::to_string(i)));
+    HitNTimes("r" + std::to_string(i), 2);
+  }
+  InsertN("p", 100);
+  // Promotes r0..r499, evicts p0.
+  ASSERT_OK(Insert("x"));
+  ASSERT_FALSE(InProbationForTest("r0"));
+  for (int i = 1; i < 100; ++i) {
+    const std::string key = "p" + std::to_string(i);
+    cache_->Erase(key, S3FifoCacheShard::ComputeHash(key, 0));
+  }
+  for (int i = 0; i < 500; ++i) {
+    HitNTimes("r" + std::to_string(i), 3);
+  }
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 30; ++i) {
+    pinned.push_back(Lookup("r" + std::to_string(i)));
+    ASSERT_NE(nullptr, pinned.back());
+  }
+  ASSERT_EQ(501, cache_->GetUsage());
+  // Needs one unit; resident pays.
+  cache_->SetCapacity(500);
+  EXPECT_EQ(500, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->TEST_GetAsideSize());
+  for (S3FifoHandle* h : pinned) {
+    cache_->Release(h, true, false);
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
+#ifndef NDEBUG
+// The reader scan runs once per ReaderWorkInterval() calls, which grows with
+// the readers in the process, so a process with many threads does not make
+// every insert pay for visiting all of them. The readers it creates outlive
+// it, so later tests in the same process see at least 512 readers (a longer
+// ReaderWorkInterval).
+TEST_F(S3FifoCacheTest, ReaderScanIntervalGrowsWithReaders) {
+  if (sizeof(void*) < 8) {
+    // 512 live threads with default stacks would exhaust a 32-bit address
+    // space.
+    ROCKSDB_GTEST_BYPASS("512 live threads need a 64-bit address space");
+    return;
+  }
+  // Room for a table whose eighth is far above readers / 8.
+  NewCache(/*capacity*/ 1 << 20);
+  // Threads alive at once each take a reader of their own, and the reader
+  // outlives its thread.
+  constexpr int kThreads = 512;
+  bool started_all = true;
+  {
+    // A blocking barrier, so waiting threads use no CPU (a spinning one
+    // starves thread creation under TSan).
+    std::mutex mu;
+    std::condition_variable cv;
+    int arrived = 0;
+    std::vector<port::Thread> threads;
+    threads.reserve(kThreads);
+    try {
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+          EXPECT_EQ(nullptr, Lookup("absent"));
+          std::unique_lock<std::mutex> lock(mu);
+          if (++arrived >= kThreads) {
+            cv.notify_all();
+          } else {
+            cv.wait(lock, [&] { return arrived >= kThreads; });
+          }
+        });
+      }
+    } catch (const std::system_error&) {
+      // Thread creation can fail under a thread, pid or address-space
+      // limit. Release the threads already started (destroying a joinable
+      // thread aborts the process), join them, and skip.
+      started_all = false;
+      std::lock_guard<std::mutex> lock(mu);
+      arrived = kThreads;
+      cv.notify_all();
+    }
+    for (port::Thread& t : threads) {
+      t.join();
+    }
+  }
+  if (!started_all) {
+    ROCKSDB_GTEST_BYPASS("could not start 512 threads");
+    return;
+  }
+  constexpr int kEntries = 8192;
+  constexpr size_t kCharge = 128;
+  for (int i = 0; i < kEntries; ++i) {
+    ASSERT_OK(Insert("f" + std::to_string(i), kCharge));
+  }
+
+  // Every insert from here evicts one entry and retires its slot. With at
+  // least 512 readers, a scan is asked for at most once per 64 calls,
+  // instead of once per kReclaimInterval (16).
+  std::atomic<int> scans{0};
+  SyncPoint::GetInstance()->SetCallBack("S3FifoCacheShard::ScanReaders",
+                                        [&](void*) { scans.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (int i = 0; i < kEntries; ++i) {
+    ASSERT_OK(Insert("g" + std::to_string(i), kCharge));
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_LE(scans.load(), kEntries / 64 + 2);
+  // Retired slots are still reclaimed: the table holds the newest entries
+  // without having grown past what one shard's worth of entries needs.
+  EXPECT_GE(scans.load(), 1);
+  EXPECT_TRUE(ContainsForTest("g" + std::to_string(kEntries - 1)));
+  EXPECT_EQ(kEntries, cache_->GetOccupancyCount());
+  EXPECT_LT(cache_->GetTableAddressCount(), 2 * kEntries);
+}
+#endif  // !NDEBUG
+
+// Slot layout: 42-byte slots, three to a 128-byte group. At every
+// position the fields a Lookup reads (key, state, head, chain_next) stay in
+// one 64-byte line, and every 2-byte atomic sits at an even offset.
+TEST_F(S3FifoCacheTest, SlotLayoutPacksThreePerGroup) {
+  EXPECT_EQ(42, sizeof(S3FifoHandle));
+  EXPECT_EQ(2, alignof(S3FifoHandle));
+  EXPECT_EQ(128, sizeof(S3FifoSlotGroup));
+  EXPECT_EQ(128, alignof(S3FifoSlotGroup));
+  EXPECT_EQ(3, S3FifoSlotGroup::kSlots);
+  S3FifoSlotGroup group;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(&group);
+  auto offset = [base](const void* p) {
+    return static_cast<size_t>(reinterpret_cast<uintptr_t>(p) - base);
+  };
+  for (size_t r = 0; r < S3FifoSlotGroup::kSlots; ++r) {
+    SCOPED_TRACE("slot " + std::to_string(r));
+    const S3FifoHandle& h = group.s[r];
+    const size_t start = offset(&h);
+    EXPECT_EQ(42 * r, start);
+    EXPECT_EQ(start + 0, offset(h.key_data));
+    EXPECT_EQ(start + 16, offset(&h.state));
+    EXPECT_EQ(start + 18, offset(&h.head));
+    EXPECT_EQ(start + 20, offset(&h.chain_next));
+    EXPECT_EQ(start + 22, offset(h.value_data));
+    EXPECT_EQ(start + 30, offset(h.charge_data));
+    EXPECT_EQ(start + 34, offset(&h.next));
+    EXPECT_EQ(start + 36, offset(&h.prev));
+    EXPECT_EQ(start + 38, offset(&h.helper_index));
+    EXPECT_EQ(start + 39, offset(&h.flags));
+    EXPECT_EQ(start + 40, offset(&h.aside));
+    EXPECT_EQ(start + 41, offset(&h.freq));
+    const size_t lookup_last = offset(&h.chain_next) + sizeof(h.chain_next) - 1;
+    EXPECT_EQ(start / 64, lookup_last / 64);
+    for (const void* atomic16 :
+         {static_cast<const void*>(&h.state), static_cast<const void*>(&h.head),
+          static_cast<const void*>(&h.chain_next)}) {
+      EXPECT_EQ(0, offset(atomic16) % 2);
+    }
+  }
+}
+
+// Slot indexes are 16 bits: a shard holds at most kMaxLength homes, whatever
+// its capacity, with the aside head (the highest slot index) below kNoLink.
+// A shard filled at the cap keeps working: the table stops there, new keys
+// evict by occupancy, and every entry stays reachable.
+TEST_F(S3FifoCacheTest, TableCappedAt16BitSlotIndexes) {
+  EXPECT_EQ(65532, S3FifoCacheShard::kMaxLength);
+  EXPECT_EQ(0xFFFF, S3FifoCacheShard::kNoLink);
+  EXPECT_EQ(S3FifoCacheShard::kMaxLength,
+            S3FifoCacheShard::MaxLengthFor(SIZE_MAX));
+  if constexpr (sizeof(size_t) > 4) {
+    EXPECT_EQ(S3FifoCacheShard::kMaxLength,
+              S3FifoCacheShard::MaxLengthFor(size_t{16} << 30));
+  }
+  // At 64 bytes per home: a capacity worth 65531 homes, just below the cap,
+  // gets them all; one worth 65533, just above it, gets the cap (65532).
+  EXPECT_EQ(65531, S3FifoCacheShard::MaxLengthFor(65531 * 64));
+  EXPECT_EQ(65532, S3FifoCacheShard::MaxLengthFor(65533 * 64));
+
+  NewCache(/*capacity*/ 64 << 20);
+  std::string printable;
+  cache_->AppendPrintableOptions(printable);
+  EXPECT_NE(std::string::npos,
+            printable.find("reserved_homes_per_shard: 65532\n"))
+      << printable;
+  constexpr int kKeys = 50000;
+  for (int i = 0; i < kKeys; ++i) {
+    ASSERT_OK(Insert("k" + std::to_string(i)));
+  }
+  EXPECT_EQ(S3FifoCacheShard::kMaxLength, cache_->GetTableAddressCount());
+  const size_t occupancy = cache_->GetOccupancyCount();
+  EXPECT_LE(occupancy, S3FifoCacheShard::kMaxLength * 3 / 5 + 1);
+  EXPECT_GT(occupancy, S3FifoCacheShard::kMaxLength * 3 / 5 - 64);
+  EXPECT_GT(cache_->GetStats().occupancy_evictions, 0);
+  EXPECT_TRUE(cache_->TEST_FreeListMatchesTable());
+  // Every entry the table holds is found by Lookup, up to the highest slots.
+  size_t found = 0;
+  size_t highest = 0;
+  for (int i = 0; i < kKeys; ++i) {
+    S3FifoHandle* h = Lookup("k" + std::to_string(i));
+    if (h != nullptr) {
+      ++found;
+      highest = std::max(highest, cache_->TEST_IndexOf(h));
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+  }
+  EXPECT_EQ(occupancy, found);
+  EXPECT_GT(highest, size_t{65000});
+  EXPECT_LT(highest, size_t{S3FifoCacheShard::kNoLink} - 1);
+  EXPECT_TRUE(LookupBool("k" + std::to_string(kKeys - 1)));
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_EQ(4, cache_->GetTableAddressCount());
+  EXPECT_EQ(0, cache_->GetUsage());
+}
+
+// Refs are 14 bits. At the cap a Lookup misses without taking a ref, and Ref
+// is refused, so the count never carries into kInCache; Release still
+// balances, and the entry is found again once a ref is dropped.
+TEST_F(S3FifoCacheTest, LookupAndRefStopAtRefCap) {
+  constexpr int kRefCap = (1 << 14) - 1;
+  EXPECT_EQ(kRefCap, S3FifoHandle::kRefMask);
+  NewCache(/*capacity*/ 100);
+  S3FifoHandle* first = nullptr;
+  ASSERT_OK(Insert("k", /*charge*/ 1, &first));
+  ASSERT_NE(nullptr, first);
+  std::vector<S3FifoHandle*> held{first};
+  while (held.size() < kRefCap) {
+    S3FifoHandle* h = Lookup("k");
+    ASSERT_NE(nullptr, h);
+    ASSERT_EQ(first, h);
+    held.push_back(h);
+  }
+  S3FifoHandle* over = Lookup("k");
+  EXPECT_EQ(nullptr, over);
+  if (over != nullptr) {
+    held.push_back(over);
+  }
+  const bool ref_over = cache_->Ref(first);
+  EXPECT_FALSE(ref_over);
+  if (ref_over) {
+    held.push_back(first);
+  }
+  EXPECT_EQ(1, cache_->GetPinnedUsage());
+
+  // One ref below the cap, Ref and Lookup work again, up to the cap.
+  EXPECT_FALSE(cache_->Release(held.back(), true, false));
+  held.pop_back();
+  EXPECT_TRUE(cache_->Ref(first));
+  held.push_back(first);
+  EXPECT_FALSE(cache_->Ref(first));
+  EXPECT_FALSE(cache_->Release(held.back(), true, false));
+  held.pop_back();
+  S3FifoHandle* again = Lookup("k");
+  EXPECT_EQ(first, again);
+  if (again != nullptr) {
+    held.push_back(again);
+  }
+  EXPECT_EQ(nullptr, Lookup("k"));
+
+  for (S3FifoHandle* h : held) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_EQ(1, cache_->GetUsage());
+  EXPECT_TRUE(InProbationForTest("k"));
+  EXPECT_TRUE(LookupBool("k"));
+}
+
+// A slot keeps a 32-bit charge. An entry whose total charge is above
+// UINT32_MAX is handed out standalone with its full charge (with a handle;
+// under strict_capacity_limit only if it fits) or dropped (without one), and
+// accounted exactly; one of UINT32_MAX still goes in the table.
+TEST_F(S3FifoCacheTest, ChargeAboveUint32GoesStandalone) {
+  if (sizeof(size_t) < 8) {
+    ROCKSDB_GTEST_BYPASS("charges over 4 GiB need a 64-bit size_t");
+    return;
+  }
+  constexpr size_t kMaxSlotCharge = std::numeric_limits<uint32_t>::max();
+  constexpr size_t kBig = size_t{5} << 30;
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kDontChargeCacheMetadata);
+  cache_->SetCapacity(size_t{64} << 30);
+  auto insert = [this](const std::string& key, CountedValue* value,
+                       size_t charge, S3FifoHandle** handle) {
+    return cache_->Insert(key, S3FifoCacheShard::ComputeHash(key, 0), value,
+                          CountedHelper(), charge, handle,
+                          Cache::Priority::LOW);
+  };
+  auto charge_in_table = [this](const std::string& key) {
+    size_t charge = 0;
+    size_t state = 0;
+    while (state != SIZE_MAX) {
+      cache_->ApplyToSomeEntries(
+          [&](const Slice& k, Cache::ObjectPtr, size_t c,
+              const Cache::CacheItemHelper*) {
+            if (k.ToString() == key) {
+              charge = c;
+            }
+          },
+          /*average_entries_per_lock*/ 1000, &state);
+    }
+    return charge;
+  };
+
+  CountedValue edge;
+  ASSERT_OK(insert("edge", &edge, kMaxSlotCharge, nullptr));
+  EXPECT_EQ(kMaxSlotCharge, charge_in_table("edge"));
+  EXPECT_EQ(kMaxSlotCharge, cache_->GetUsage());
+
+  // With a handle: standalone, charged in full while held.
+  CountedValue big;
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(insert("big", &big, kBig, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(kBig, h->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_EQ(CountedHelper(), h->GetHelper(cache_->helpers()));
+  EXPECT_EQ(kMaxSlotCharge + kBig, cache_->GetUsage());
+  EXPECT_EQ(kBig, cache_->GetPinnedUsage());
+  EXPECT_FALSE(ContainsForTest("big"));
+  EXPECT_EQ(nullptr, Lookup("big"));
+  EXPECT_EQ(1, cache_->GetStats().large_charge_standalone);
+  EXPECT_EQ(0, cache_->GetStats().table_full_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, big.deletes);
+  EXPECT_EQ(kMaxSlotCharge, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+
+  // Without a handle: dropped, like an insert into a full table.
+  CountedValue dropped;
+  ASSERT_OK(insert("dropped", &dropped, kBig, nullptr));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_FALSE(ContainsForTest("dropped"));
+  EXPECT_EQ(kMaxSlotCharge, cache_->GetUsage());
+
+  // Overwriting a key in the table: the old entry goes, the new one is
+  // standalone.
+  CountedValue edge2;
+  S3FifoHandle* h2 = nullptr;
+  Status s = insert("edge", &edge2, kBig, &h2);
+  EXPECT_TRUE(s.IsOkOverwritten()) << s.ToString();
+  ASSERT_NE(nullptr, h2);
+  EXPECT_EQ(1, edge.deletes);
+  EXPECT_FALSE(ContainsForTest("edge"));
+  EXPECT_EQ(kBig, cache_->GetUsage());
+  EXPECT_TRUE(cache_->Release(h2, true, false));
+  EXPECT_EQ(1, edge2.deletes);
+  EXPECT_EQ(0, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetStats().large_charge_standalone);
+
+  // Under strict_capacity_limit it fits, so it is standalone too (see
+  // StrictLargeChargeInsertThatFitsGoesStandalone; one that does not fit is
+  // refused, see StrictLargeChargeInsertThatDoesNotFitIsRefused).
+  cache_->SetStrictCapacityLimit(true);
+  CountedValue kept;
+  ASSERT_OK(insert("kept", &kept, 1, nullptr));
+  CountedValue strict_big;
+  S3FifoHandle* h3 = nullptr;
+  ASSERT_OK(insert("strict", &strict_big, kBig, &h3));
+  ASSERT_NE(nullptr, h3);
+  EXPECT_TRUE(h3->IsStandalone());
+  EXPECT_FALSE(ContainsForTest("strict"));
+  EXPECT_TRUE(ContainsForTest("kept"));
+  EXPECT_EQ(1 + kBig, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetStats().large_charge_standalone);
+  EXPECT_TRUE(cache_->Release(h3, true, false));
+  EXPECT_EQ(1, strict_big.deletes);
+  EXPECT_EQ(1, cache_->GetUsage());
+  // The values live on this stack frame: free the cache before they go.
+  DeleteCache();
+  EXPECT_EQ(1, kept.deletes);
+}
+
+// S3FifoCache::GetStats sums every shard counter, including inserts dropped
+// for a full helper registry or a full slot table.
+TEST_F(S3FifoCacheTest, CacheGetStatsSumsDroppedInserts) {
+  constexpr int kHelpers = 300;
+  constexpr int kRegistered = 255;
+  std::deque<Cache::CacheItemHelper> helpers;
+  for (int i = 0; i < kHelpers; ++i) {
+    helpers.emplace_back(CacheEntryRole::kMisc, &DeleteCounted);
+  }
+  std::vector<CountedValue> values(kHelpers);
+  // Declared before the cache, whose destructor frees the entries still in it
+  // through DeleteCounted.
+  std::vector<CountedValue> pinned_values(2048);
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 64 << 10, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  auto* fifo = static_cast<S3FifoCache*>(cache.get());
+  // Without a handle, each helper past the registry's 255 is dropped.
+  for (int i = 0; i < kHelpers; ++i) {
+    ASSERT_OK(cache->Insert("h" + std::to_string(i), &values[i], &helpers[i],
+                            /*charge*/ 1));
+  }
+  EXPECT_EQ(kHelpers - kRegistered, fifo->GetStats().helper_overflow_dropped);
+
+  // Every slot pinned: an insert without a handle finds no slot and is
+  // dropped.
+  std::vector<Cache::Handle*> pinned;
+  for (size_t i = 0; i < pinned_values.size(); ++i) {
+    Cache::Handle* h = nullptr;
+    ASSERT_OK(cache->Insert("p" + std::to_string(i), &pinned_values[i],
+                            &helpers[0], /*charge*/ 1, &h));
+    ASSERT_NE(nullptr, h);
+    pinned.push_back(h);
+  }
+  CountedValue dropped;
+  ASSERT_OK(cache->Insert("x", &dropped, &helpers[0], /*charge*/ 1));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_EQ(1, fifo->GetStats().table_full_dropped);
+  EXPECT_EQ(kHelpers - kRegistered, fifo->GetStats().helper_overflow_dropped);
+  for (Cache::Handle* h : pinned) {
+    cache->Release(h);
+  }
+}
+// A handle-less insert with a 256th or later distinct helper is counted as
+// dropped (helper_overflow_dropped, reported by ReportProblems) also when the
+// shard is full, which is when such an insert is not admitted: it evicts
+// nothing, since it could not be cached anyway.
+TEST_F(S3FifoCacheTest, HelperOverflowDropIsCountedInFullShard) {
+  auto log = std::make_shared<S3FifoLogRecorder>();
+  constexpr size_t kCapacity = 64 << 10;
+  // Declared before the cache, which frees its entries through them.
+  std::deque<Cache::CacheItemHelper> helpers;
+  for (int i = 0; i < 256; ++i) {
+    helpers.emplace_back(CacheEntryRole::kMisc, nullptr);
+  }
+  S3FifoCacheOptions opts = TestS3FifoOptions(kCapacity, /*num_shard_bits*/ 0,
+                                              /*strict_capacity_limit*/ false,
+                                              kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  auto* fifo = static_cast<S3FifoCache*>(cache.get());
+  // Fill the registry with 255 helpers, then the shard to capacity.
+  for (int i = 0; i < 255; ++i) {
+    ASSERT_OK(cache->Insert("r" + std::to_string(i), nullptr, &helpers[i],
+                            /*charge*/ 1));
+  }
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(cache->Insert("f" + std::to_string(i), nullptr, &helpers[0],
+                            /*charge*/ 1024));
+  }
+  ASSERT_EQ(kCapacity, cache->GetUsage());
+  cache->ReportProblems(log);
+  log->Pop();
+  ASSERT_EQ(0, fifo->GetStats().helper_overflow_dropped);
+
+  ASSERT_OK(cache->Insert("x", nullptr, &helpers[255], /*charge*/ 1024));
+  EXPECT_EQ(nullptr, cache->Lookup("x"));
+  EXPECT_EQ(kCapacity, cache->GetUsage());  // nothing evicted for it
+  EXPECT_EQ(1, fifo->GetStats().helper_overflow_dropped);
+  cache->ReportProblems(log);
+  bool uncached = false;
+  for (const auto& [level, format] : log->Pop()) {
+    if (format.find("not cached") != std::string::npos) {
+      uncached = true;
+    }
+  }
+  EXPECT_TRUE(uncached);
+}
+
+// Helpers are registered per cache, up to 255 distinct ones, so each slot
+// keeps a one-byte index. Every reader (GetCacheItemHelper, Value,
+// ApplyToAllEntries, the eviction callback, the deleter) gets the entry's own
+// helper back, across shards. An entry with a helper past the 255th is
+// standalone (with a handle) or dropped (without one), and the standalone
+// ones are counted.
+TEST_F(S3FifoCacheTest, HelperRegistryOverflowGoesStandalone) {
+  constexpr int kHelpers = 300;
+  constexpr int kRegistered = 255;
+  std::deque<Cache::CacheItemHelper> helpers;
+  for (int i = 0; i < kHelpers; ++i) {
+    helpers.emplace_back(CacheEntryRole::kMisc, &DeleteCounted);
+  }
+  std::vector<CountedValue> values(kHelpers);
+  auto index_of = [](const Slice& key) {
+    return std::stoi(key.ToString().substr(1));
+  };
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 64 << 20, /*num_shard_bits*/ 2,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  auto* fifo = static_cast<S3FifoCache*>(cache.get());
+  std::vector<Cache::Handle*> standalone;
+  for (int i = 0; i < kHelpers; ++i) {
+    Cache::Handle* h = nullptr;
+    ASSERT_OK(cache->Insert("h" + std::to_string(i), &values[i], &helpers[i],
+                            /*charge*/ 1, &h));
+    ASSERT_NE(nullptr, h);
+    EXPECT_EQ(&helpers[i], cache->GetCacheItemHelper(h)) << i;
+    EXPECT_EQ(&values[i], cache->Value(h)) << i;
+    if (i < kRegistered) {
+      cache->Release(h);
+    } else {
+      standalone.push_back(h);
+    }
+  }
+  EXPECT_EQ(kHelpers - kRegistered,
+            fifo->GetStats().helper_overflow_standalone);
+  EXPECT_EQ(0, fifo->GetStats().table_full_standalone);
+
+  int in_table = 0;
+  cache->ApplyToAllEntries(
+      [&](const Slice& key, Cache::ObjectPtr value, size_t,
+          const Cache::CacheItemHelper* helper) {
+        const int i = index_of(key);
+        EXPECT_LT(i, kRegistered);
+        EXPECT_EQ(&helpers[i], helper) << i;
+        EXPECT_EQ(&values[i], value) << i;
+        ++in_table;
+      },
+      {});
+  EXPECT_EQ(kRegistered, in_table);
+  for (int i = 0; i < kHelpers; ++i) {
+    Cache::Handle* h = cache->Lookup("h" + std::to_string(i));
+    if (i < kRegistered) {
+      ASSERT_NE(nullptr, h) << i;
+      EXPECT_EQ(&helpers[i], cache->GetCacheItemHelper(h)) << i;
+      cache->Release(h);
+    } else {
+      EXPECT_EQ(nullptr, h) << i;
+    }
+  }
+  for (Cache::Handle* h : standalone) {
+    EXPECT_TRUE(cache->Release(h));
+  }
+  for (int i = kRegistered; i < kHelpers; ++i) {
+    EXPECT_EQ(1, values[i].deletes) << i;
+  }
+
+  // Without a handle, an unregistered helper's entry is dropped; a
+  // registered helper still finds a slot once the registry is full.
+  CountedValue dropped;
+  ASSERT_OK(cache->Insert("x", &dropped, &helpers[kHelpers - 1], 1));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_EQ(nullptr, cache->Lookup("x"));
+  CountedValue late;
+  ASSERT_OK(cache->Insert("y", &late, &helpers[7], 1));
+  Cache::Handle* y = cache->Lookup("y");
+  ASSERT_NE(nullptr, y);
+  EXPECT_EQ(&helpers[7], cache->GetCacheItemHelper(y));
+  cache->Release(y);
+  // Only entries handed out standalone count; the dropped one does not.
+  EXPECT_EQ(kHelpers - kRegistered,
+            fifo->GetStats().helper_overflow_standalone);
+
+  // Eviction hands each callback its entry's helper, and the deleter of that
+  // helper frees the value.
+  int evicted = 0;
+  cache->SetEvictionCallback(
+      [&](const Slice& key, Cache::Handle* h, bool /*was_hit*/) {
+        const int i = key == "y" ? 7 : index_of(key);
+        EXPECT_EQ(&helpers[i], cache->GetCacheItemHelper(h)) << key.ToString();
+        ++evicted;
+        return false;
+      });
+  cache->SetCapacity(0);
+  EXPECT_EQ(kRegistered + 1, evicted);
+  for (int i = 0; i < kHelpers; ++i) {
+    EXPECT_EQ(1, values[i].deletes) << i;
+  }
+  EXPECT_EQ(1, late.deletes);
+}
+
+namespace {
+Status InsertWithHelper(S3FifoCacheShard* shard, const std::string& key,
+                        CountedValue* value,
+                        const Cache::CacheItemHelper* helper, size_t charge,
+                        S3FifoHandle** handle) {
+  return shard->Insert(key, S3FifoCacheShard::ComputeHash(key, 0), value,
+                       helper, charge, handle, Cache::Priority::LOW);
+}
+
+// Fills the shard's helper registry: one unpinned, charge-1 entry ("r0" to
+// "r254") for each of kMaxHelpers distinct helpers, which must outlive the
+// shard. The next distinct helper is slotless.
+void FillHelperRegistry(S3FifoCacheShard* shard,
+                        std::deque<Cache::CacheItemHelper>* helpers) {
+  for (size_t i = 0; i < s3fifo_cache::S3FifoHelperRegistry::kMaxHelpers; ++i) {
+    helpers->emplace_back(CacheEntryRole::kMisc);
+    const std::string key = "r" + std::to_string(i);
+    ASSERT_OK(shard->Insert(key, S3FifoCacheShard::ComputeHash(key, 0), nullptr,
+                            &helpers->back(), /*charge*/ 1, nullptr,
+                            Cache::Priority::LOW));
+  }
+  ASSERT_EQ(s3fifo_cache::S3FifoHelperRegistry::kMaxHelpers,
+            shard->helpers().size());
+}
+}  // namespace
+
+// Under strict_capacity_limit, an entry with a charge above UINT32_MAX
+// inserted with a handle is handed out standalone when it fits, as
+// CreateStandalone would: charged in full while held, not findable, freed on
+// release. Unpinned entries are evicted for it first, as for CreateStandalone.
+// Without a handle it is still dropped.
+TEST_F(S3FifoCacheTest, StrictLargeChargeInsertThatFitsGoesStandalone) {
+  if (sizeof(size_t) < 8) {
+    ROCKSDB_GTEST_BYPASS("charges over 4 GiB need a 64-bit size_t");
+    return;
+  }
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kBig = 5 * kGiB;
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ true, kDontChargeCacheMetadata);
+  cache_->SetCapacity(64 * kGiB);
+
+  CountedValue kept;
+  ASSERT_OK(
+      InsertWithHelper(cache_, "kept", &kept, CountedHelper(), 1, nullptr));
+  CountedValue big;
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "big", &big, CountedHelper(), kBig, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(kBig, h->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_EQ(CountedHelper(), h->GetHelper(cache_->helpers()));
+  EXPECT_EQ(&big, h->value());
+  EXPECT_EQ(1 + kBig, cache_->GetUsage());
+  EXPECT_EQ(kBig, cache_->GetPinnedUsage());
+  EXPECT_FALSE(ContainsForTest("big"));
+  EXPECT_EQ(nullptr, Lookup("big"));
+  EXPECT_TRUE(ContainsForTest("kept"));
+  EXPECT_EQ(1, cache_->GetStats().large_charge_standalone);
+  EXPECT_EQ(0, cache_->GetStats().helper_overflow_standalone);
+  EXPECT_EQ(0, cache_->GetStats().table_full_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, big.deletes);
+  EXPECT_EQ(1, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+
+  // Overwriting a key in the table: the old entry goes, the new one is
+  // standalone.
+  CountedValue big2;
+  h = nullptr;
+  Status s = InsertWithHelper(cache_, "kept", &big2, CountedHelper(), kBig, &h);
+  EXPECT_TRUE(s.IsOkOverwritten()) << s.ToString();
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(1, kept.deletes);
+  EXPECT_FALSE(ContainsForTest("kept"));
+  EXPECT_EQ(kBig, cache_->GetUsage());
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, big2.deletes);
+  EXPECT_EQ(0, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetStats().large_charge_standalone);
+
+  // Fits only once unpinned entries are evicted: they are, and the entry
+  // fills the capacity exactly.
+  cache_->SetCapacity(kBig + 2 * kGiB);
+  std::vector<CountedValue> small(3);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(InsertWithHelper(cache_, "u" + std::to_string(i), &small[i],
+                               CountedHelper(), kGiB, nullptr));
+  }
+  ASSERT_EQ(3 * kGiB, cache_->GetUsage());
+  CountedValue big3;
+  h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "big3", &big3, CountedHelper(), kBig, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(kBig + 2 * kGiB, cache_->GetUsage());
+  EXPECT_EQ(1, small[0].deletes);
+  EXPECT_TRUE(ContainsForTest("u1"));
+  EXPECT_TRUE(ContainsForTest("u2"));
+  EXPECT_EQ(3, cache_->GetStats().large_charge_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, big3.deletes);
+  EXPECT_EQ(2 * kGiB, cache_->GetUsage());
+
+  // Without a handle: still dropped, uncounted, and nothing is evicted.
+  CountedValue dropped;
+  ASSERT_OK(InsertWithHelper(cache_, "dropped", &dropped, CountedHelper(), kBig,
+                             nullptr));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_FALSE(ContainsForTest("dropped"));
+  EXPECT_TRUE(ContainsForTest("u1"));
+  EXPECT_TRUE(ContainsForTest("u2"));
+  EXPECT_EQ(2 * kGiB, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetStats().large_charge_standalone);
+
+  // Without a handle, when it would fit only once unpinned entries are
+  // evicted (room 4 GiB, charge 5 GiB, capacity 6 GiB): still dropped, and
+  // nothing is evicted for it.
+  cache_->SetCapacity(kBig + kGiB);
+  ASSERT_EQ(2 * kGiB, cache_->GetUsage());
+  CountedValue dropped2;
+  ASSERT_OK(InsertWithHelper(cache_, "dropped2", &dropped2, CountedHelper(),
+                             kBig, nullptr));
+  EXPECT_EQ(1, dropped2.deletes);
+  EXPECT_FALSE(ContainsForTest("dropped2"));
+  EXPECT_EQ(0, small[1].deletes);
+  EXPECT_EQ(0, small[2].deletes);
+  EXPECT_TRUE(ContainsForTest("u1"));
+  EXPECT_TRUE(ContainsForTest("u2"));
+  EXPECT_EQ(2 * kGiB, cache_->GetUsage());
+  EXPECT_EQ(3, cache_->GetStats().large_charge_standalone);
+  // The values live on this stack frame: free the cache before they go.
+  DeleteCache();
+  EXPECT_EQ(1, small[1].deletes);
+  EXPECT_EQ(1, small[2].deletes);
+}
+
+// Under strict_capacity_limit, an entry with a charge above UINT32_MAX that
+// does not fit even after eviction is refused (MemoryLimit, no handle, the
+// caller keeps the value), as CreateStandalone refuses it: unpinned entries
+// are evicted for it first, unless it can never fit. A refused overwrite
+// does not detach the old entry; unless pinned, eviction for the insert may
+// still remove it.
+TEST_F(S3FifoCacheTest, StrictLargeChargeInsertThatDoesNotFitIsRefused) {
+  if (sizeof(size_t) < 8) {
+    ROCKSDB_GTEST_BYPASS("charges over 4 GiB need a 64-bit size_t");
+    return;
+  }
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kBig = 5 * kGiB;
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ true, kDontChargeCacheMetadata);
+  cache_->SetCapacity(7 * kGiB);
+
+  CountedValue pinned;
+  S3FifoHandle* p = nullptr;
+  ASSERT_OK(
+      InsertWithHelper(cache_, "p", &pinned, CountedHelper(), 3 * kGiB, &p));
+  CountedValue unpinned;
+  ASSERT_OK(
+      InsertWithHelper(cache_, "u", &unpinned, CountedHelper(), kGiB, nullptr));
+  ASSERT_EQ(4 * kGiB, cache_->GetUsage());
+
+  CountedValue refused;
+  S3FifoHandle* h = nullptr;
+  Status s =
+      InsertWithHelper(cache_, "big", &refused, CountedHelper(), kBig, &h);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(0, refused.deletes);
+  EXPECT_FALSE(ContainsForTest("big"));
+  // "u" was evicted for it; the pinned entry stays.
+  EXPECT_EQ(1, unpinned.deletes);
+  EXPECT_TRUE(ContainsForTest("p"));
+  EXPECT_EQ(3 * kGiB, cache_->GetUsage());
+  EXPECT_EQ(3 * kGiB, cache_->GetPinnedUsage());
+  EXPECT_EQ(0, cache_->GetStats().large_charge_standalone);
+
+  // A refused overwrite does not detach the old entry, here pinned, so
+  // eviction cannot remove it either.
+  CountedValue refused2;
+  h = nullptr;
+  s = InsertWithHelper(cache_, "p", &refused2, CountedHelper(), kBig, &h);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(0, refused2.deletes);
+  EXPECT_EQ(0, pinned.deletes);
+  EXPECT_TRUE(LookupBool("p"));
+  EXPECT_EQ(3 * kGiB, cache_->GetUsage());
+
+  // Larger than the capacity: refused, and nothing is evicted for it.
+  CountedValue unpinned2;
+  ASSERT_OK(InsertWithHelper(cache_, "u2", &unpinned2, CountedHelper(), kGiB,
+                             nullptr));
+  CountedValue never;
+  h = nullptr;
+  s = InsertWithHelper(cache_, "never", &never, CountedHelper(), 8 * kGiB, &h);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(0, never.deletes);
+  EXPECT_TRUE(ContainsForTest("u2"));
+  EXPECT_EQ(4 * kGiB, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetStats().large_charge_standalone);
+
+  EXPECT_FALSE(cache_->Release(p, true, false));
+  DeleteCache();
+  EXPECT_EQ(1, pinned.deletes);
+  EXPECT_EQ(1, unpinned2.deletes);
+}
+
+// Under strict_capacity_limit, an entry whose helper is the 256th distinct
+// one, inserted with a handle, is handed out standalone when it fits (after
+// evicting unpinned entries, as CreateStandalone does), and counted. Without
+// a handle it is still dropped.
+TEST_F(S3FifoCacheTest, StrictHelperOverflowInsertThatFitsGoesStandalone) {
+  NewCache(/*capacity*/ 1000, /*strict*/ true, kDontChargeCacheMetadata);
+  std::deque<Cache::CacheItemHelper> helpers;
+  FillHelperRegistry(cache_, &helpers);
+  ASSERT_EQ(255, cache_->GetUsage());
+  const Cache::CacheItemHelper overflow{CacheEntryRole::kMisc, &DeleteCounted};
+
+  CountedValue v;
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "o", &v, &overflow, 100, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(&overflow, h->GetHelper(cache_->helpers()));
+  EXPECT_EQ(100, h->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_EQ(355, cache_->GetUsage());
+  EXPECT_EQ(100, cache_->GetPinnedUsage());
+  EXPECT_FALSE(ContainsForTest("o"));
+  EXPECT_EQ(nullptr, Lookup("o"));
+  EXPECT_TRUE(ContainsForTest("r0"));
+  EXPECT_TRUE(ContainsForTest("r254"));
+  EXPECT_EQ(1, cache_->GetStats().helper_overflow_standalone);
+  EXPECT_EQ(0, cache_->GetStats().large_charge_standalone);
+  EXPECT_EQ(0, cache_->GetStats().table_full_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, v.deletes);
+  EXPECT_EQ(255, cache_->GetUsage());
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+
+  // Fits only once unpinned entries are evicted: they are, and usage stays
+  // within capacity.
+  CountedValue v2;
+  h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "o2", &v2, &overflow, 800, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_LE(cache_->GetUsage(), 1000);
+  EXPECT_LT(cache_->GetUsage(), 255 + 800);
+  EXPECT_FALSE(ContainsForTest("r0"));
+  EXPECT_EQ(2, cache_->GetStats().helper_overflow_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, v2.deletes);
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+
+  // Without a handle: still dropped, uncounted.
+  const size_t usage = cache_->GetUsage();
+  CountedValue dropped;
+  ASSERT_OK(InsertWithHelper(cache_, "d", &dropped, &overflow, 1, nullptr));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_FALSE(ContainsForTest("d"));
+  EXPECT_EQ(usage, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetStats().helper_overflow_standalone);
+
+  // Without a handle, when it would fit only once unpinned entries are
+  // evicted (a charge of the full capacity, with unpinned entries cached):
+  // still dropped, and nothing is evicted for it.
+  ASSERT_GT(usage, 0);
+  const auto resident_count = [&] {
+    size_t n = 0;
+    for (size_t i = 0; i < helpers.size(); ++i) {
+      n += ContainsForTest("r" + std::to_string(i)) ? 1 : 0;
+    }
+    return n;
+  };
+  const size_t resident = resident_count();
+  ASSERT_GT(resident, 0);
+  CountedValue dropped2;
+  ASSERT_OK(
+      InsertWithHelper(cache_, "d2", &dropped2, &overflow, 1000, nullptr));
+  EXPECT_EQ(1, dropped2.deletes);
+  EXPECT_FALSE(ContainsForTest("d2"));
+  EXPECT_EQ(usage, cache_->GetUsage());
+  EXPECT_EQ(resident, resident_count());
+  EXPECT_EQ(2, cache_->GetStats().helper_overflow_standalone);
+  DeleteCache();
+}
+
+// Under strict_capacity_limit, an entry whose helper is the 256th distinct
+// one that does not fit even after eviction is refused (MemoryLimit, no
+// handle, the caller keeps the value), as CreateStandalone refuses it:
+// unpinned entries are evicted for it first, unless it can never fit.
+TEST_F(S3FifoCacheTest, StrictHelperOverflowInsertThatDoesNotFitIsRefused) {
+  NewCache(/*capacity*/ 1000, /*strict*/ true, kDontChargeCacheMetadata);
+  std::deque<Cache::CacheItemHelper> helpers;
+  FillHelperRegistry(cache_, &helpers);
+  const Cache::CacheItemHelper overflow{CacheEntryRole::kMisc, &DeleteCounted};
+
+  // Larger than the capacity: refused, and nothing is evicted for it.
+  CountedValue never;
+  S3FifoHandle* h = nullptr;
+  Status s = InsertWithHelper(cache_, "n", &never, &overflow, 1001, &h);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(0, never.deletes);
+  EXPECT_EQ(255, cache_->GetUsage());
+  EXPECT_TRUE(ContainsForTest("r0"));
+
+  // A pinned entry with a registered helper leaves too little room once the
+  // unpinned entries are evicted.
+  S3FifoHandle* p = nullptr;
+  ASSERT_OK(cache_->Insert("p", S3FifoCacheShard::ComputeHash("p", 0), nullptr,
+                           &helpers[0], 700, &p, Cache::Priority::LOW));
+  CountedValue refused;
+  h = nullptr;
+  s = InsertWithHelper(cache_, "o", &refused, &overflow, 400, &h);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(0, refused.deletes);
+  EXPECT_FALSE(ContainsForTest("o"));
+  EXPECT_FALSE(ContainsForTest("r0"));
+  EXPECT_TRUE(ContainsForTest("p"));
+  EXPECT_EQ(700, cache_->GetUsage());
+  EXPECT_EQ(700, cache_->GetPinnedUsage());
+  EXPECT_EQ(0, cache_->GetStats().helper_overflow_standalone);
+  EXPECT_FALSE(cache_->Release(p, true, false));
+  DeleteCache();
+}
+
+// Without strict_capacity_limit a slotless entry (either cause) inserted with
+// a handle is handed out standalone even past capacity, and one inserted
+// without a handle is dropped.
+TEST_F(S3FifoCacheTest, NonStrictSlotlessInsertGoesStandalonePastCapacity) {
+  NewCache(/*capacity*/ 100, /*strict*/ false, kDontChargeCacheMetadata);
+  std::deque<Cache::CacheItemHelper> helpers;
+  FillHelperRegistry(cache_, &helpers);
+  const Cache::CacheItemHelper overflow{CacheEntryRole::kMisc, &DeleteCounted};
+  CountedValue v;
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "o", &v, &overflow, 200, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(200, cache_->GetUsage());
+  EXPECT_EQ(1, cache_->GetStats().helper_overflow_standalone);
+  CountedValue dropped;
+  ASSERT_OK(InsertWithHelper(cache_, "d", &dropped, &overflow, 1, nullptr));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_EQ(1, cache_->GetStats().helper_overflow_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, v.deletes);
+  EXPECT_EQ(0, cache_->GetUsage());
+
+  if (sizeof(size_t) < 8) {
+    return;  // Charges over 4 GiB need a 64-bit size_t.
+  }
+  constexpr size_t kBig = size_t{5} << 30;
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kDontChargeCacheMetadata);
+  CountedValue big;
+  h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "big", &big, CountedHelper(), kBig, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(kBig, cache_->GetUsage());
+  EXPECT_EQ(1, cache_->GetStats().large_charge_standalone);
+  CountedValue dropped2;
+  ASSERT_OK(
+      InsertWithHelper(cache_, "d", &dropped2, CountedHelper(), kBig, nullptr));
+  EXPECT_EQ(1, dropped2.deletes);
+  EXPECT_EQ(1, cache_->GetStats().large_charge_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, big.deletes);
+  EXPECT_EQ(0, cache_->GetUsage());
+}
+
+namespace {
+// A table with no free slot: kTableFullHomes (capacity / 64, the table's
+// floor, so it tops out there) pinned entries of the given charge, one per
+// slot. With every slot pinned, the eviction and growth steps of an insert
+// can free or add none.
+constexpr int kTableFullHomes = 2048;
+constexpr size_t kTableFullCapacity = kTableFullHomes * 64;
+
+void PinEverySlot(S3FifoCacheTest* t, int count, size_t charge,
+                  std::vector<S3FifoHandle*>* pins) {
+  for (int i = 0; i < count; ++i) {
+    S3FifoHandle* h = nullptr;
+    const std::string key = "p" + std::to_string(i);
+    ASSERT_OK(t->cache_->Insert(key, S3FifoCacheShard::ComputeHash(key, 0),
+                                nullptr, &kNoopCacheItemHelper, charge, &h,
+                                Cache::Priority::LOW));
+    ASSERT_NE(nullptr, h);
+    ASSERT_FALSE(h->IsStandalone()) << key;
+    pins->push_back(h);
+  }
+  ASSERT_EQ(kTableFullHomes, t->cache_->GetTableAddressCount());
+}
+
+void ReleaseAll(S3FifoCacheTest* t, const std::vector<S3FifoHandle*>& pins) {
+  for (S3FifoHandle* h : pins) {
+    EXPECT_FALSE(t->cache_->Release(h, true, false));
+  }
+  EXPECT_EQ(0, t->cache_->GetPinnedUsage());
+}
+}  // namespace
+
+// Under strict_capacity_limit, a new key inserted with a handle into a table
+// with no free slot (every slot pinned, the table at its reserved length) is
+// handed out standalone when it fits, as a non-strict one is: charged in full
+// while held, not findable, counted in table_full_standalone, freed on
+// release. It may fill the capacity exactly. Without a handle it is still
+// dropped.
+TEST_F(S3FifoCacheTest, StrictFullSlotTableInsertThatFitsGoesStandalone) {
+  NewCache(kTableFullCapacity, /*strict*/ true, kDontChargeCacheMetadata);
+  std::vector<S3FifoHandle*> pins;
+  PinEverySlot(this, kTableFullHomes, /*charge*/ 1, &pins);
+  ASSERT_EQ(kTableFullHomes, cache_->GetOccupancyCount());
+  ASSERT_EQ(kTableFullHomes, cache_->GetUsage());
+
+  CountedValue v;
+  S3FifoHandle* h = nullptr;
+  Status s = InsertWithHelper(cache_, "outside", &v, CountedHelper(), 100, &h);
+  EXPECT_TRUE(s.ok()) << s.ToString();
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(100, h->GetCharge(kDontChargeCacheMetadata));
+  EXPECT_EQ(CountedHelper(), h->GetHelper(cache_->helpers()));
+  EXPECT_EQ(&v, h->value());
+  EXPECT_EQ(kTableFullHomes + 100, cache_->GetUsage());
+  EXPECT_EQ(kTableFullHomes + 100, cache_->GetPinnedUsage());
+  EXPECT_EQ(kTableFullHomes, cache_->GetOccupancyCount());
+  EXPECT_EQ(kTableFullHomes, cache_->GetTableAddressCount());
+  EXPECT_FALSE(ContainsForTest("outside"));
+  EXPECT_EQ(nullptr, Lookup("outside"));
+  EXPECT_EQ(1, cache_->GetStats().table_full_standalone);
+  EXPECT_EQ(0, cache_->GetStats().helper_overflow_standalone);
+  EXPECT_EQ(0, cache_->GetStats().large_charge_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, v.deletes);
+  EXPECT_EQ(kTableFullHomes, cache_->GetUsage());
+  EXPECT_EQ(kTableFullHomes, cache_->GetPinnedUsage());
+
+  // Fills the capacity exactly: accepted. Then one more unit of charge does
+  // not fit: refused, nothing charged.
+  CountedValue exact;
+  h = nullptr;
+  s = InsertWithHelper(cache_, "exact", &exact, CountedHelper(),
+                       kTableFullCapacity - kTableFullHomes, &h);
+  EXPECT_TRUE(s.ok()) << s.ToString();
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(kTableFullCapacity, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetStats().table_full_standalone);
+  CountedValue over;
+  S3FifoHandle* h2 = nullptr;
+  s = InsertWithHelper(cache_, "over", &over, CountedHelper(), 1, &h2);
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h2);
+  EXPECT_EQ(0, over.deletes);
+  EXPECT_EQ(kTableFullCapacity, cache_->GetUsage());
+  EXPECT_EQ(2, cache_->GetStats().table_full_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, exact.deletes);
+  EXPECT_EQ(kTableFullHomes, cache_->GetUsage());
+
+  // Without a handle: dropped (OK), uncounted, nothing charged.
+  CountedValue dropped;
+  ASSERT_OK(InsertWithHelper(cache_, "dropped", &dropped, CountedHelper(), 1,
+                             nullptr));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_FALSE(ContainsForTest("dropped"));
+  EXPECT_EQ(kTableFullHomes, cache_->GetUsage());
+  EXPECT_EQ(kTableFullHomes, cache_->GetOccupancyCount());
+  EXPECT_EQ(2, cache_->GetStats().table_full_standalone);
+
+  ReleaseAll(this, pins);
+}
+
+// Under strict_capacity_limit, a new key inserted with a handle into a table
+// with no free slot that does not fit is refused (MemoryLimit, no handle,
+// the caller keeps the value), and nothing is charged or counted. So is one
+// larger than the capacity.
+TEST_F(S3FifoCacheTest, StrictFullSlotTableInsertThatDoesNotFitIsRefused) {
+  NewCache(kTableFullCapacity, /*strict*/ true, kDontChargeCacheMetadata);
+  std::vector<S3FifoHandle*> pins;
+  PinEverySlot(this, kTableFullHomes, /*charge*/ 60, &pins);
+  constexpr size_t kUsage = size_t{kTableFullHomes} * 60;
+  ASSERT_EQ(kUsage, cache_->GetUsage());
+
+  // Room is 8192; 9000 does not fit, and every entry is pinned.
+  for (size_t charge : {size_t{9000}, kTableFullCapacity + 1}) {
+    SCOPED_TRACE("charge=" + std::to_string(charge));
+    CountedValue refused;
+    S3FifoHandle* h = nullptr;
+    Status s = InsertWithHelper(cache_, "refused", &refused, CountedHelper(),
+                                charge, &h);
+    EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+    EXPECT_EQ(nullptr, h);
+    EXPECT_EQ(0, refused.deletes);
+    EXPECT_FALSE(ContainsForTest("refused"));
+    EXPECT_EQ(kUsage, cache_->GetUsage());
+    EXPECT_EQ(kUsage, cache_->GetPinnedUsage());
+    EXPECT_EQ(kTableFullHomes, cache_->GetOccupancyCount());
+    EXPECT_EQ(0, cache_->GetStats().table_full_standalone);
+  }
+
+  ReleaseAll(this, pins);
+}
+
+// Under strict_capacity_limit, an overwrite that finds no free slot and fits
+// is accepted with a handle as a standalone entry: OkOverwritten, the old
+// entry detached (freed at once if unpinned, on its last release if pinned)
+// and no longer findable. Without a handle the new value is dropped and the
+// old one still detached (OkOverwritten).
+TEST_F(S3FifoCacheTest, StrictOverwriteWithoutFreeSlotGoesStandalone) {
+  for (int mode = 0; mode < 4; ++mode) {
+    const bool old_pinned = (mode & 1) != 0;
+    const bool with_handle = (mode & 2) != 0;
+    SCOPED_TRACE("old_pinned=" + std::to_string(old_pinned) +
+                 " with_handle=" + std::to_string(with_handle));
+    NewCache(kTableFullCapacity, /*strict*/ true, kDontChargeCacheMetadata);
+    std::vector<S3FifoHandle*> pins;
+    PinEverySlot(this, kTableFullHomes - 1, /*charge*/ 1, &pins);
+    CountedValue old_value;
+    S3FifoHandle* old_handle = nullptr;
+    ASSERT_OK(InsertWithHelper(cache_, "k", &old_value, CountedHelper(), 1,
+                               old_pinned ? &old_handle : nullptr));
+    ASSERT_EQ(kTableFullHomes, cache_->GetOccupancyCount());
+    ASSERT_EQ(kTableFullHomes, cache_->GetTableAddressCount());
+
+    CountedValue new_value;
+    S3FifoHandle* h = nullptr;
+    Status s = InsertWithHelper(cache_, "k", &new_value, CountedHelper(), 100,
+                                with_handle ? &h : nullptr);
+    EXPECT_TRUE(s.IsOkOverwritten()) << s.ToString();
+    EXPECT_EQ(nullptr, Lookup("k"));
+    EXPECT_EQ(kTableFullHomes - 1, cache_->GetOccupancyCount());
+    EXPECT_EQ(old_pinned ? 0 : 1, old_value.deletes);
+    EXPECT_EQ(with_handle ? 0 : 1, new_value.deletes);
+    EXPECT_EQ(with_handle ? 1 : 0, cache_->GetStats().table_full_standalone);
+    // The pins, the old entry while pinned, and the new one while held.
+    EXPECT_EQ(
+        kTableFullHomes - 1 + (old_pinned ? 1 : 0) + (with_handle ? 100 : 0),
+        cache_->GetUsage());
+    EXPECT_LE(cache_->GetUsage(), kTableFullCapacity);
+    if (with_handle) {
+      ASSERT_NE(nullptr, h);
+      EXPECT_TRUE(h->IsStandalone());
+      EXPECT_EQ(&new_value, h->value());
+      EXPECT_EQ(100, h->GetCharge(kDontChargeCacheMetadata));
+      EXPECT_TRUE(cache_->Release(h, true, false));
+      EXPECT_EQ(1, new_value.deletes);
+    }
+    if (old_pinned) {
+      EXPECT_TRUE(cache_->Release(old_handle, true, false));
+      EXPECT_EQ(1, old_value.deletes);
+    }
+    EXPECT_EQ(kTableFullHomes - 1, cache_->GetUsage());
+    ReleaseAll(this, pins);
+    DeleteCache();
+  }
+}
+
+// Under strict_capacity_limit, a refused overwrite (it does not fit) does
+// not detach the old entry: pinned, it stays cached with its value. Unpinned,
+// eviction for the insert may still remove it, as for any refused strict
+// insert.
+TEST_F(S3FifoCacheTest, StrictOverwriteThatDoesNotFitKeepsOldEntry) {
+  for (bool old_pinned : {true, false}) {
+    SCOPED_TRACE("old_pinned=" + std::to_string(old_pinned));
+    NewCache(kTableFullCapacity, /*strict*/ true, kDontChargeCacheMetadata);
+    std::vector<S3FifoHandle*> pins;
+    PinEverySlot(this, kTableFullHomes - 1, /*charge*/ 60, &pins);
+    constexpr size_t kPinned = size_t{kTableFullHomes - 1} * 60;
+    CountedValue old_value;
+    S3FifoHandle* old_handle = nullptr;
+    ASSERT_OK(InsertWithHelper(cache_, "k", &old_value, CountedHelper(), 1000,
+                               old_pinned ? &old_handle : nullptr));
+    ASSERT_EQ(kTableFullHomes, cache_->GetOccupancyCount());
+    ASSERT_EQ(kPinned + 1000, cache_->GetUsage());
+
+    // 9000 does not fit, even with the old entry's 1000 evicted.
+    CountedValue new_value;
+    S3FifoHandle* h = nullptr;
+    Status s =
+        InsertWithHelper(cache_, "k", &new_value, CountedHelper(), 9000, &h);
+    EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+    EXPECT_EQ(nullptr, h);
+    EXPECT_EQ(0, new_value.deletes);
+    EXPECT_EQ(0, cache_->GetStats().table_full_standalone);
+    if (old_pinned) {
+      EXPECT_EQ(0, old_value.deletes);
+      S3FifoHandle* found = Lookup("k");
+      ASSERT_NE(nullptr, found);
+      EXPECT_EQ(&old_value, found->value());
+      EXPECT_FALSE(cache_->Release(found, true, false));
+      EXPECT_EQ(kPinned + 1000, cache_->GetUsage());
+      EXPECT_FALSE(cache_->Release(old_handle, true, false));
+    } else {
+      // Evicted for the insert, which still did not fit.
+      EXPECT_EQ(1, old_value.deletes);
+      EXPECT_EQ(nullptr, Lookup("k"));
+      EXPECT_EQ(kPinned, cache_->GetUsage());
+    }
+    ReleaseAll(this, pins);
+    DeleteCache();
+  }
+}
+
+// Without strict_capacity_limit, a new key inserted into a table with no
+// free slot: with a handle it is standalone even past capacity;
+// without one it is dropped.
+TEST_F(S3FifoCacheTest,
+       NonStrictFullSlotTableInsertGoesStandalonePastCapacity) {
+  NewCache(kTableFullCapacity, /*strict*/ false, kDontChargeCacheMetadata);
+  std::vector<S3FifoHandle*> pins;
+  PinEverySlot(this, kTableFullHomes, /*charge*/ 60, &pins);
+  constexpr size_t kUsage = size_t{kTableFullHomes} * 60;
+  CountedValue v;
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(InsertWithHelper(cache_, "outside", &v, CountedHelper(), 9000, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_TRUE(h->IsStandalone());
+  EXPECT_EQ(kUsage + 9000, cache_->GetUsage());
+  EXPECT_GT(cache_->GetUsage(), kTableFullCapacity);
+  EXPECT_EQ(nullptr, Lookup("outside"));
+  EXPECT_EQ(1, cache_->GetStats().table_full_standalone);
+  CountedValue dropped;
+  ASSERT_OK(InsertWithHelper(cache_, "dropped", &dropped, CountedHelper(), 1,
+                             nullptr));
+  EXPECT_EQ(1, dropped.deletes);
+  EXPECT_EQ(1, cache_->GetStats().table_full_standalone);
+  EXPECT_TRUE(cache_->Release(h, true, false));
+  EXPECT_EQ(1, v.deletes);
+  EXPECT_EQ(kUsage, cache_->GetUsage());
+  ReleaseAll(this, pins);
+}
+
+// Threads registering the same helpers in different orders, on different
+// shards, agree on every helper's index: each entry reads back its own
+// helper.
+TEST_F(S3FifoCacheTest, ConcurrentHelperRegistration) {
+  constexpr int kHelpers = 200;
+  constexpr int kThreads = 8;
+  std::deque<Cache::CacheItemHelper> helpers;
+  for (int i = 0; i < kHelpers; ++i) {
+    helpers.emplace_back(CacheEntryRole::kMisc);
+  }
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 64 << 20, /*num_shard_bits*/ 3,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  std::vector<port::Thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      Random rnd(static_cast<uint32_t>(t + 1));
+      for (int n = 0; n < 2000; ++n) {
+        const int i = static_cast<int>(rnd.Uniform(kHelpers));
+        const std::string key =
+            "t" + std::to_string(t) + "_" + std::to_string(n);
+        Cache::Handle* h = nullptr;
+        ASSERT_OK(cache->Insert(key, nullptr, &helpers[i], 1, &h));
+        EXPECT_EQ(&helpers[i], cache->GetCacheItemHelper(h));
+        cache->Release(h);
+        Cache::Handle* found = cache->Lookup(key);
+        if (found != nullptr) {
+          EXPECT_EQ(&helpers[i], cache->GetCacheItemHelper(found));
+          cache->Release(found);
+        }
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(0, static_cast<S3FifoCache*>(cache.get())
+                   ->GetStats()
+                   .helper_overflow_standalone);
+}
+
+#ifndef NDEBUG
+// A thread whose probe misses a helper that another thread then registers as
+// the 255th, filling the registry, still gets that helper's index (not
+// kFull): seeing the registry full, it probes again.
+TEST_F(S3FifoCacheTest, HelperRegisteredLastIsFoundAfterProbeMiss) {
+  using s3fifo_cache::S3FifoHelperRegistry;
+  constexpr size_t kMax = S3FifoHelperRegistry::kMaxHelpers;
+  std::deque<Cache::CacheItemHelper> helpers;
+  for (size_t i = 0; i < kMax; ++i) {
+    helpers.emplace_back(CacheEntryRole::kMisc);
+  }
+  S3FifoHelperRegistry registry;
+  for (size_t i = 0; i + 1 < kMax; ++i) {
+    ASSERT_EQ(static_cast<int>(i), registry.IndexOf(&helpers[i]));
+  }
+  const Cache::CacheItemHelper* last = &helpers.back();
+  int parked_index = -1;
+  int registered_index = -1;
+  // The parked thread's probe misses last; this thread then registers it.
+  RunWhileParked(
+      "S3FifoHelperRegistry::IndexOf:ProbeMissed",
+      [&] { parked_index = registry.IndexOf(last); },
+      [&] { registered_index = registry.IndexOf(last); });
+  EXPECT_EQ(static_cast<int>(kMax) - 1, registered_index);
+  EXPECT_EQ(kMax, registry.size());
+  EXPECT_EQ(registered_index, parked_index);
+}
+#endif  // NDEBUG
+
+// Left at -1, num_shard_bits keeps every shard within [kMinShardSize,
+// kMaxShardSize]: up to 64 shards while shards stay at least 4 MiB, and more
+// than 64 when needed to keep them at most 128 MiB, up to 4096 shards
+// (kMaxDefaultShardBits).
+TEST_F(S3FifoCacheTest, DefaultShardBitsKeepShardsWithinBounds) {
+  constexpr uint64_t kMiB = uint64_t{1} << 20;
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  EXPECT_EQ(4 * kMiB, S3FifoCache::kMinShardSize);
+  EXPECT_EQ(128 * kMiB, S3FifoCache::kMaxShardSize);
+  const std::vector<std::pair<uint64_t, int>> cases = {
+      {0, 0},
+      {kMiB, 0},
+      {8 * kMiB - 1, 0},
+      {8 * kMiB, 1},
+      {32 * kMiB, 3},
+      {256 * kMiB - 1, 5},
+      {256 * kMiB, 6},
+      {4 * kGiB - 1, 6},
+      {4 * kGiB, 6},
+      {8 * kGiB, 6},
+      {8 * kGiB + 1, 7},
+      {16 * kGiB, 7},
+      {64 * kGiB, 9},
+      {uint64_t{512} << 30, 12},
+      {(uint64_t{512} << 30) + 1, 12},
+      {uint64_t{64} << 40, 12},
+      {std::numeric_limits<uint64_t>::max(), 12},
+  };
+  for (const auto& [capacity, bits] : cases) {
+    if (capacity > std::numeric_limits<size_t>::max()) {
+      continue;  // 32-bit
+    }
+    SCOPED_TRACE("capacity " + std::to_string(capacity));
+    const int got =
+        S3FifoCache::DefaultShardBits(static_cast<size_t>(capacity));
+    EXPECT_EQ(bits, got);
+    // Every shard (capacity / shards, rounded up as the cache splits it)
+    // within the bounds, as far as 64 shards and kMaxDefaultShardBits allow.
+    const uint64_t per_shard =
+        (capacity >> got) +
+        ((capacity & ((uint64_t{1} << got) - 1)) != 0 ? 1 : 0);
+    if (capacity >= 2 * S3FifoCache::kMinShardSize) {
+      EXPECT_GE(per_shard, S3FifoCache::kMinShardSize);
+    }
+    if (got < S3FifoCache::kMaxDefaultShardBits) {
+      EXPECT_LE(per_shard, S3FifoCache::kMaxShardSize);
+    }
+  }
+}
+
+// MakeSharedCache shards by DefaultShardBits when num_shard_bits is -1, and
+// an explicit num_shard_bits wins, even past either bound.
+TEST_F(S3FifoCacheTest, MakeSharedCacheUsesDefaultShardBits) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  auto shard_bits = [](size_t capacity, int num_shard_bits) {
+    S3FifoCacheOptions opts;
+    opts.capacity = capacity;
+    opts.num_shard_bits = num_shard_bits;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    EXPECT_NE(nullptr, cache);
+    return cache == nullptr
+               ? -1
+               : static_cast<S3FifoCache*>(cache.get())->GetNumShardBits();
+  };
+  EXPECT_EQ(0, shard_bits(1 * kMiB, -1));
+  EXPECT_EQ(3, shard_bits(32 * kMiB, -1));
+  EXPECT_EQ(6, shard_bits(256 * kMiB, -1));
+  EXPECT_EQ(1, shard_bits(32 * kMiB, 1));
+  EXPECT_EQ(5, shard_bits(1 * kMiB, 5));
+  // 128 capped shards reserve ~341 MiB, committed up front on Windows.
+#if !defined(OS_WIN)
+  if (sizeof(size_t) == 8) {
+    // 128 shards of 128 MiB, each reserving its capped table.
+    EXPECT_EQ(7, shard_bits(size_t{16} << 30, -1));
+    EXPECT_EQ(2, shard_bits(size_t{16} << 30, 2));
+  }
+#endif  // !OS_WIN
+}
+
+// ReportProblems, which DBImpl::DumpStats calls every stats_dump_period_sec,
+// reports the current state: capacity that shards cannot use because their
+// tables are full (they hold as many entries as the table allows), with a
+// num_shard_bits that would avoid it or, as for these 100-byte entries, the
+// note that none does; and inserts not cached since the cache was created. A
+// cache with neither logs nothing.
+TEST_F(S3FifoCacheTest, ReportProblemsLogsUnusableCapacityAndUncachedInserts) {
+  auto log = std::make_shared<S3FifoLogRecorder>();
+  // 100-byte entries: one 64 MiB shard fills its table (about 39K entries)
+  // with under 4 MiB of charge.
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 64 << 20, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  // Declared before the cache, which frees its entries through them.
+  std::deque<Cache::CacheItemHelper> helpers;
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  for (int i = 0; i < 100000; ++i) {
+    ASSERT_OK(cache->Insert("k" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, /*charge*/ 100));
+  }
+  cache->ReportProblems(log);
+  auto lines = log->Pop();
+  ASSERT_EQ(1, lines.size());
+  EXPECT_EQ(InfoLogLevel::ERROR_LEVEL, lines[0].first);
+  EXPECT_NE(std::string::npos,
+            lines[0].second.find("No num_shard_bits up to 19 with shards of at "
+                                 "least 128 KiB avoids it (now 0)"))
+      << lines[0].second;
+  // The same state gets the same report again.
+  cache->ReportProblems(log);
+  EXPECT_EQ(lines, log->Pop());
+
+  // Without a handle, an entry with a 256th or later distinct helper is
+  // dropped: reported as not cached.
+  for (int i = 0; i < 300; ++i) {
+    helpers.emplace_back(CacheEntryRole::kMisc, nullptr);
+    ASSERT_OK(cache->Insert("h" + std::to_string(i), nullptr, &helpers.back(),
+                            /*charge*/ 1));
+  }
+  cache->ReportProblems(log);
+  lines = log->Pop();
+  ASSERT_FALSE(lines.empty());
+  bool uncached = false;
+  for (const auto& [level, format] : lines) {
+    if (format.find("not cached") != std::string::npos) {
+      uncached = true;
+      EXPECT_EQ(InfoLogLevel::WARN_LEVEL, level);
+    }
+  }
+  EXPECT_TRUE(uncached);
+
+  // 4 KiB entries in 4 MiB: capacity, not the table, bounds the shard.
+  S3FifoCacheOptions big = TestS3FifoOptions(
+      /*capacity*/ 4 << 20, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> fits = big.MakeSharedCache();
+  ASSERT_NE(nullptr, fits);
+  for (int i = 0; i < 10000; ++i) {
+    ASSERT_OK(fits->Insert("b" + std::to_string(i), nullptr,
+                           &kNoopCacheItemHelper, /*charge*/ 4096));
+  }
+  fits->ReportProblems(log);
+  EXPECT_EQ(0, log->Pop().size());
+}
+
+// ReportProblems evaluates the shards' current state on every call, so DBs
+// that share one cache (each calling it from DBImpl::DumpStats) each log the
+// full picture, whichever calls first.
+TEST_F(S3FifoCacheTest, ReportProblemsSameForEveryCaller) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 64 << 20, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  for (int i = 0; i < 100000; ++i) {
+    ASSERT_OK(cache->Insert("k" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, /*charge*/ 100));
+  }
+  auto db_a = std::make_shared<S3FifoLogRecorder>();
+  auto db_b = std::make_shared<S3FifoLogRecorder>();
+  cache->ReportProblems(db_a);
+  cache->ReportProblems(db_b);
+  const auto lines_a = db_a->Pop();
+  const auto lines_b = db_b->Pop();
+  ASSERT_EQ(1, lines_a.size());
+  EXPECT_EQ(lines_a, lines_b);
+}
+
+// ReportProblems recommends the fewest bits, from the current ones up, whose
+// shards hold the entries needed, each table sized for its shard's share of the
+// capacity (a cache built at this capacity), never more than the 19 bits
+// MakeSharedCache accepts and never shards under 128 KiB, where the 2048-home
+// floor's reservation (about 86 KiB) and resident state (about 16 KiB)
+// approach the shard's capacity. With no such value it returns -1.
+TEST_F(S3FifoCacheTest, RecommendedShardBitsStaysWithinTheAcceptedRange) {
+  constexpr uint64_t kMiB = uint64_t{1} << 20;
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  // 4 KiB entries: shards of 64 MiB and more reach the table cap (39,319
+  // entries); 16 GiB needs 4M entries, so 128 shards.
+  EXPECT_EQ(7, S3FifoCache::RecommendedShardBits(0, 16 * kGiB, 4194305));
+  EXPECT_EQ(7, S3FifoCache::RecommendedShardBits(6, 16 * kGiB, 4194305));
+  // 512-byte entries in 64 MiB: 131K entries, so 4 shards of 16 MiB.
+  EXPECT_EQ(2, S3FifoCache::RecommendedShardBits(0, 64 * kMiB, 131073));
+  // The current bits when they suffice for a cache built at this capacity: 8
+  // MiB built with 64 shards of 128 KiB (2048 homes each), raised to 12 MiB,
+  // fills its tables with 150-byte entries; rebuilt at 12 MiB the same 64
+  // shards reserve 3072 homes each, enough.
+  EXPECT_EQ(6, S3FifoCache::RecommendedShardBits(6, 12 * kMiB, 83887));
+  EXPECT_EQ(19, S3FifoCache::RecommendedShardBits(19, 64 * kGiB, 1));
+  // None: 100-byte or 10-byte entries in 64 MiB. Down to 128 KiB a shard's
+  // table shrinks with it (about capacity / 107 entries in total at any shard
+  // count); only the floor's 64 KiB (10 bits) or 8 KiB (13 bits) shards would
+  // hold them. Nor at 19 bits when 19 is too few, or with 1-byte entries.
+  EXPECT_EQ(-1, S3FifoCache::RecommendedShardBits(0, 64 * kMiB, 671089));
+  EXPECT_EQ(-1, S3FifoCache::RecommendedShardBits(4, 64 * kMiB, 6710887));
+  EXPECT_EQ(-1, S3FifoCache::RecommendedShardBits(19, 64 * kMiB, 1));
+  EXPECT_EQ(-1, S3FifoCache::RecommendedShardBits(6, kGiB, kGiB + 1));
+}
+
+// The recommendation avoids the problem it reports: rebuilt with the
+// recommended num_shard_bits, the same workload leaves no capacity unused.
+TEST_F(S3FifoCacheTest, RecommendedShardBitsAvoidTheReportedProblem) {
+  auto log = std::make_shared<S3FifoLogRecorder>();
+  constexpr size_t kCapacity = size_t{64} << 20;
+  constexpr size_t kCharge = 512;
+  auto fill = [](Cache* cache) {
+    for (int i = 0; i < 300000; ++i) {
+      ASSERT_OK(cache->Insert("k" + std::to_string(i), nullptr,
+                              &kNoopCacheItemHelper, kCharge));
+    }
+  };
+  // One 64 MiB shard holds 39,319 entries, about 20 MB of 512-byte ones.
+  S3FifoCacheOptions opts = TestS3FifoOptions(kCapacity, /*num_shard_bits*/ 0,
+                                              /*strict_capacity_limit*/ false,
+                                              kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> one = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, one);
+  fill(one.get());
+  one->ReportProblems(log);
+  auto lines = log->Pop();
+  ASSERT_EQ(1, lines.size());
+  EXPECT_NE(std::string::npos,
+            lines[0].second.find("Recommend num_shard_bits=2, building at"))
+      << lines[0].second;
+  // Average entry 512 bytes, as ReportProblems computes it.
+  opts.num_shard_bits =
+      S3FifoCache::RecommendedShardBits(0, kCapacity, kCapacity / kCharge + 1);
+  ASSERT_EQ(2, opts.num_shard_bits);
+  std::shared_ptr<Cache> rebuilt = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, rebuilt);
+  fill(rebuilt.get());
+  rebuilt->ReportProblems(log);
+  EXPECT_EQ(0, log->Pop().size());
+}
+
+// Left at -1, num_shard_bits stops at 12 bits (4096 shards), so a huge
+// capacity such as SIZE_MAX ("unbounded") costs at most 4096 shards. A
+// capacity whose per-shard share would wrap (capacity + shards - 1 past
+// SIZE_MAX) is rejected: MakeSharedCache returns nullptr. One shard takes any
+// capacity.
+TEST_F(S3FifoCacheTest, MakeSharedCacheRejectsWrappingCapacity) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  ASSERT_EQ(12, S3FifoCache::DefaultShardBits(kMax));
+  S3FifoCacheOptions opts;
+  opts.capacity = kMax;
+  opts.num_shard_bits = -1;
+  EXPECT_EQ(nullptr, opts.MakeSharedCache());
+  opts.num_shard_bits = 4;
+  EXPECT_EQ(nullptr, opts.MakeSharedCache());
+  // The largest capacity 16 shards split without wrapping.
+  opts.capacity = kMax - 15;
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  EXPECT_EQ(kMax - 15, cache->GetCapacity());
+  opts.capacity = kMax - 14;
+  EXPECT_EQ(nullptr, opts.MakeSharedCache());
+  opts.num_shard_bits = 0;
+  opts.capacity = kMax;
+  EXPECT_NE(nullptr, opts.MakeSharedCache());
+}
+
+// Without strict_capacity_limit, an entry larger than its whole shard,
+// inserted with a handle, evicts every other unpinned entry and is admitted
+// over capacity (as LRUCache does). Usage stays above capacity after its
+// Release, since a Release never evicts, until the next insert evicts it.
+TEST_F(S3FifoCacheTest, InsertLargerThanShardIsAdmittedOverCapacity) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ kMiB, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(cache->Insert("s" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, /*charge*/ 64 << 10));
+  }
+  Cache::Handle* big = nullptr;
+  ASSERT_OK(cache->Insert("big", nullptr, &kNoopCacheItemHelper,
+                          /*charge*/ 2 * kMiB, &big));
+  ASSERT_NE(nullptr, big);
+  EXPECT_EQ(2 * kMiB, cache->GetUsage());
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(nullptr, cache->Lookup("s" + std::to_string(i))) << i;
+  }
+  cache->Release(big);
+  EXPECT_EQ(2 * kMiB, cache->GetUsage());
+  ASSERT_OK(cache->Insert("after", nullptr, &kNoopCacheItemHelper,
+                          /*charge*/ 1));
+  EXPECT_EQ(1, cache->GetUsage());
+}
+
+// An insert whose own eviction empties the shard shrinks the table (step 3),
+// while the slots it evicted are still held: they are retired only after the
+// shard mutex is released. When those slots fill every home below the shrunk
+// length, the shrink keeps one more home, so the insert still gets a slot and
+// is cached, with no reclaim wait. Whether the evicted entries fill the low
+// homes depends on the hash seed (about one seed in a thousand), so every
+// seed below 5000 is tried, strict or not, with a handle or without.
+TEST_F(S3FifoCacheTest, InsertThatEmptiesShardKeepsSlotForItself) {
+  constexpr size_t kMiB = size_t{1} << 20;
+  for (bool strict : {false, true}) {
+    for (bool with_handle : {false, true}) {
+      SCOPED_TRACE(std::string(strict ? "strict" : "not strict") +
+                   (with_handle ? ", with handle" : ", without handle"));
+      int not_cached = 0;
+      for (uint32_t seed = 0; seed < 5000; ++seed) {
+        S3FifoCacheOptions opts = TestS3FifoOptions(
+            /*capacity*/ kMiB, /*num_shard_bits*/ 0, strict,
+            kDontChargeCacheMetadata);
+        opts.hash_seed = static_cast<int32_t>(seed);
+        std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+        ASSERT_NE(nullptr, cache);
+        for (int i = 0; i < 10; ++i) {
+          ASSERT_OK(cache->Insert("s" + std::to_string(i), nullptr,
+                                  &kNoopCacheItemHelper,
+                                  /*charge*/ 64 << 10));
+        }
+        // Fits only once all ten are evicted.
+        Cache::Handle* h = nullptr;
+        ASSERT_OK(cache->Insert("big", nullptr, &kNoopCacheItemHelper,
+                                /*charge*/ kMiB, with_handle ? &h : nullptr));
+        ASSERT_EQ(with_handle, h != nullptr);
+        if (h != nullptr) {
+          cache->Release(h);
+        }
+        const S3FifoCacheShard::Stats stats =
+            static_cast<S3FifoCache*>(cache.get())->GetStats();
+        Cache::Handle* found = cache->Lookup("big");
+        if (found == nullptr || stats.reclaim_wait_standalone != 0 ||
+            stats.reclaim_wait_dropped != 0) {
+          ++not_cached;
+          ADD_FAILURE() << "seed " << seed << ": not cached";
+        }
+        if (found != nullptr) {
+          cache->Release(found);
+        }
+        if (not_cached >= 3) {
+          return;
+        }
+      }
+    }
+  }
+}
+
+// An insert whose own eviction frees the only slots a full table could give
+// it (the rest held by entries erased while pinned) grows the table past the
+// slots it evicted, which are retired only after the shard mutex is released:
+// it is cached, with no reclaim wait, as no Lookup is in flight.
+TEST_F(S3FifoCacheTest, InsertEvictingIntoHeldTableGrowsPastOwnEvictions) {
+  constexpr size_t kKiB = size_t{1} << 10;
+  for (bool strict : {false, true}) {
+    for (bool with_handle : {false, true}) {
+      SCOPED_TRACE(std::string(strict ? "strict" : "not strict") +
+                   (with_handle ? ", with handle" : ", without handle"));
+      S3FifoCacheOptions opts =
+          TestS3FifoOptions(/*capacity*/ 1024 * kKiB, /*num_shard_bits*/ 0,
+                            strict, kDontChargeCacheMetadata);
+      std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+      ASSERT_NE(nullptr, cache);
+      Cache::Handle* p1 = nullptr;
+      Cache::Handle* p2 = nullptr;
+      ASSERT_OK(cache->Insert("p1", nullptr, &kNoopCacheItemHelper,
+                              /*charge*/ 64 * kKiB, &p1));
+      ASSERT_OK(cache->Insert("p2", nullptr, &kNoopCacheItemHelper,
+                              /*charge*/ 64 * kKiB, &p2));
+      ASSERT_OK(cache->Insert("x", nullptr, &kNoopCacheItemHelper,
+                              /*charge*/ 64 * kKiB));
+      ASSERT_EQ(5, cache->GetTableAddressCount());
+      // Erased while pinned: their slots stay held.
+      cache->Erase("p1");
+      cache->Erase("p2");
+      ASSERT_OK(cache->Insert("b", nullptr, &kNoopCacheItemHelper,
+                              /*charge*/ 64 * kKiB));
+      ASSERT_OK(cache->Insert("c", nullptr, &kNoopCacheItemHelper,
+                              /*charge*/ 64 * kKiB));
+      // Every slot held: p1 and p2 (detached), x, b and c.
+      ASSERT_EQ(5, cache->GetTableAddressCount());
+      ASSERT_EQ(3, cache->GetOccupancyCount());
+      // Fits only once x, b and c are evicted.
+      Cache::Handle* h = nullptr;
+      ASSERT_OK(cache->Insert("big", nullptr, &kNoopCacheItemHelper,
+                              /*charge*/ 1024 * kKiB - 128 * kKiB,
+                              with_handle ? &h : nullptr));
+      if (h != nullptr) {
+        cache->Release(h);
+      }
+      const S3FifoCacheShard::Stats stats =
+          static_cast<S3FifoCache*>(cache.get())->GetStats();
+      EXPECT_EQ(0, stats.reclaim_wait_standalone);
+      EXPECT_EQ(0, stats.reclaim_wait_dropped);
+      Cache::Handle* found = cache->Lookup("big");
+      EXPECT_NE(nullptr, found);
+      if (found != nullptr) {
+        cache->Release(found);
+      }
+      EXPECT_EQ(6, cache->GetTableAddressCount());
+      cache->Release(p1);
+      cache->Release(p2);
+    }
+  }
+}
+
+// Resident entries pinned across an eviction rotate or go aside like
+// probation ones. Once released, the ones set aside return to resident (not
+// probation) and can be evicted like any other resident entry, so a burst of
+// resident pins does not leave entries out of eviction's reach.
+TEST_F(S3FifoCacheTest, ReleasedResidentPinsReturnToResident) {
+  NewCache(/*capacity*/ 100);
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(Insert("r" + std::to_string(i)));
+    HitNTimes("r" + std::to_string(i), 2);
+  }
+  // Promotes every r, then evicts r0 from resident.
+  ASSERT_OK(Insert("x"));
+  ASSERT_FALSE(InProbationForTest("r1"));
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 1; i < 100; ++i) {
+    pinned.push_back(Lookup("r" + std::to_string(i)));
+    ASSERT_NE(nullptr, pinned.back());
+  }
+  // Probation (x) is under its budget, so resident evicts first: its pass
+  // rotates past kPinnedRotationsPerPass pinned entries and sets the rest
+  // aside.
+  InsertN("y", 20);
+  ASSERT_GT(cache_->TEST_GetAsideSize(), 0);
+  for (S3FifoHandle* h : pinned) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  // Evictions return the released entries from the aside list, to resident:
+  // new keys then pay in probation (scan resistance), and the r entries are
+  // evictable again.
+  InsertN("z", 300);
+  EXPECT_EQ(0, cache_->TEST_GetAsideSize());
+  for (int i = 1; i < 100; ++i) {
+    EXPECT_FALSE(InProbationForTest("r" + std::to_string(i))) << i;
+  }
+  cache_->SetCapacity(10);
+  EXPECT_LE(cache_->GetUsage(), 10);
+}
+
+#ifndef NDEBUG
+// Under strict_capacity_limit, an insert can be refused while nothing is
+// pinned: the resident clock gives up after kMaxResidentIdlePasses passes that
+// evict nothing, and an entry whose counter is c when the call starts survives
+// if 4 - c hits land before its fourth visit. Here every resident entry is at
+// the counter's maximum and is hit at every eviction step.
+TEST_F(S3FifoCacheTest, StrictInsertRefusedWhileResidentStaysHot) {
+  NewCache(/*capacity*/ 10, /*strict*/ true);
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Insert("r" + std::to_string(i)));
+    HitNTimes("r" + std::to_string(i), 2);
+  }
+  // Promotes every r, then evicts r0 from resident.
+  ASSERT_OK(Insert("x"));
+  Erase("x");
+  for (int i = 1; i < 10; ++i) {
+    HitNTimes("r" + std::to_string(i), 3);
+  }
+  ASSERT_EQ(0, cache_->TEST_GetProbationSize());
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::EvictionVisit", [&](void*) {
+        for (int i = 1; i < 10; ++i) {
+          S3FifoHandle* h = Lookup("r" + std::to_string(i));
+          if (h != nullptr) {
+            cache_->Release(h, true, false);
+          }
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  S3FifoHandle* h = nullptr;
+  Status s = Insert("big", /*charge*/ 2, &h);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+  EXPECT_EQ(nullptr, h);
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  // Without the hits the clock drains the counters and evicts.
+  ASSERT_OK(Insert("big", /*charge*/ 2, &h));
+  ASSERT_NE(nullptr, h);
+  EXPECT_FALSE(cache_->Release(h, true, false));
+}
+#endif  // !NDEBUG
+
+}  // namespace ROCKSDB_NAMESPACE
+
+int main(int argc, char** argv) {
+  ROCKSDB_NAMESPACE::port::InstallStackTraceHandler();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}
