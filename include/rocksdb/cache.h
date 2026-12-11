@@ -483,11 +483,22 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 };
 
 // EXPERIMENTAL: the API is subject to change.
-// S3FifoCache - A sharded cache that evicts each shard's oldest unpinned entry
-// first (FIFO). Lookup, Ref and most Releases take no lock. Cache::Priority is
-// ignored; pinned entries are never evicted. Unlike LRUCache, a Release never
-// evicts for being over capacity, an entry holds at most 32767 references (then
-// Lookup misses and Ref returns false), and it cannot be the primary of
+// S3FifoCache - A sharded cache with S3-FIFO eviction (SOSP '23): new entries
+// enter a probation queue; an entry hit at least twice before it reaches the
+// probation head moves to a resident queue. In each shard, probation evicts
+// first while it holds more than a small share of the shard (details in
+// cache/s3fifo_cache.h) or while resident is empty. Lookup, Ref and most
+// Releases take no lock. Cache::Priority is ignored; pinned entries are never
+// evicted. An insert can also find nothing to evict while nothing is pinned,
+// when no unpinned entry of its shard can be evicted during the insert:
+// probation entries hit twice are promoted rather than evicted, and every
+// resident entry, including those just promoted, is hit often enough to
+// outlast the clock (in practice only small shards whose entries are all
+// hot): it is then dropped (no handle), admitted over capacity (with a
+// handle), or under strict_capacity_limit refused with MemoryLimit (with a
+// handle). Unlike LRUCache, a Release never evicts for being over capacity, an
+// entry holds at most 16383 references (then Lookup misses and Ref returns
+// false), and it cannot be the primary of
 // NewTieredCache. An entry the table cannot hold (a total charge, including a
 // heap copy of a key that is not 16 bytes, of 4 GiB or more, the 256th and
 // later distinct CacheItemHelpers of a cache, or any entry while every slot of
