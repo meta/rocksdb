@@ -4,12 +4,15 @@
 import os
 import random
 import sys
+import tempfile
+import types
 
 from block_cache_pysim import (
     ARCCache,
     CacheEntry,
     create_cache,
     GDSizeCache,
+    GDSizeEntry,
     HashTable,
     HyperbolicPolicy,
     kMicrosInSecond,
@@ -18,9 +21,12 @@ from block_cache_pysim import (
     LinUCBCache,
     LRUCache,
     LRUPolicy,
+    MissRatioStats,
     MRUPolicy,
     OPTCache,
     OPTCacheEntry,
+    PolicyStats,
+    report_stats,
     run,
     ThompsonSamplingCache,
     TraceCache,
@@ -533,6 +539,178 @@ def test_hybrid(cache):
     print(f"Test {cache.cache_name()} cache: Success")
 
 
+def test_hyperbolic_compare_is_antisymmetric():
+    print("Test hyperbolic compare is antisymmetric")
+    # cmp_to_key needs compare(a, b) == -compare(b, a). An entry inserted at
+    # `now` has zero duration and orders after any other, whichever side it
+    # is on.
+    now = 10 * kMicrosInSecond
+
+    def sample(insertion_time, num_hits):
+        return types.SimpleNamespace(
+            value=types.SimpleNamespace(
+                insertion_time=insertion_time, value_size=1, num_hits=num_hits
+            )
+        )
+
+    old = sample(0, 1)
+    new = sample(now, 0)
+    policy = HyperbolicPolicy()
+    assert policy.compare(new, old, now) == 1
+    assert policy.compare(old, new, now) == -1
+    for samples in ([old, new], [new, old]):
+        assert policy.prioritize_samples(samples, [now, None, None])[-1] is new
+    print("Test hyperbolic compare is antisymmetric: Success")
+
+
+def test_stats_timelines_use_integer_time_units():
+    print("Test stats timelines use integer time units")
+    # Accesses bucket by whole time units, and the timeline writers that
+    # report_stats calls span [start, end) in those units.
+    start = 10 * kMicrosInSecond
+    end = 12 * kMicrosInSecond
+    miss_stats = MissRatioStats(1)
+    policy_stats = PolicyStats(1, [LRUPolicy()])
+    for access_time, is_hit in [
+        (start + 1, False),
+        (start + kMicrosInSecond // 2, True),
+        (start + kMicrosInSecond, False),
+    ]:
+        miss_stats.update_metrics(access_time, is_hit, miss_bytes=7)
+        policy_stats.update_metrics(access_time, 0)
+    assert miss_stats.time_accesses == {10: 2, 11: 1}
+    assert miss_stats.time_misses == {10: 1, 11: 1}
+    assert policy_stats.time_accesses == {10: 2, 11: 1}
+    with tempfile.TemporaryDirectory() as result_dir:
+        args = ("lru", 100, "all", result_dir, start, end)
+        miss_stats.write_miss_timeline(*args)
+        miss_stats.write_miss_ratio_timeline(*args)
+        policy_stats.write_policy_timeline(*args)
+        policy_stats.write_policy_ratio_timeline(*args)
+        for name in ["miss", "miss-ratio", "policy", "policy-ratio"]:
+            with open(f"{result_dir}/header-ml-{name}-timeline-1-lru-100-all") as f:
+                assert f.read() == "time,10,11\n", name
+        with open(f"{result_dir}/data-ml-miss-timeline-1-lru-100-all") as f:
+            assert f.read() == "lru,1,1\n"
+    print("Test stats timelines use integer time units: Success")
+
+
+def test_report_stats_timelines_include_last_record():
+    print("Test report_stats timelines include the last record")
+    # report_stats gets the last record's time as the end; every timeline
+    # (per second, minute and hour) covers the bucket that holds it. Each run
+    # rewrites the header with the data's bucket range, so a header left by
+    # an earlier run (here an empty one) does not stay next to new data.
+    cache = create_cache("lru", 1 << 20, 1)
+    start = 1000 * kMicrosInSecond
+    end = 1009 * kMicrosInSecond
+    for i, access_time in enumerate([start, start + kMicrosInSecond // 2, end]):
+        cache.access(
+            TraceRecord(
+                access_time=access_time,
+                block_id=i,
+                block_type=9,
+                block_size=1,
+                cf_id=0,
+                cf_name="all",
+                level=0,
+                fd=0,
+                caller=1,
+                no_insert=0,
+                get_id=i,
+                key_id=i,
+                kv_size=5,
+                is_hit=0,
+                referenced_key_exist_in_block=0,
+                num_keys_in_block=0,
+                table_id=0,
+                seq_number=0,
+                block_key_size=0,
+                key_size=0,
+                block_offset_in_file=0,
+                next_access_seq_no=0,
+            )
+        )
+    with tempfile.TemporaryDirectory() as result_dir:
+        stale = f"{result_dir}/header-ml-miss-timeline-1-lru-{1 << 20}-all"
+        open(stale, "w").close()
+        report_stats(cache, "lru", 1 << 20, "all", result_dir, start, end)
+        for stats in [
+            cache.per_second_miss_ratio_stats,
+            cache.miss_ratio_stats,
+            cache.per_hour_miss_ratio_stats,
+        ]:
+            unit = kMicrosInSecond * stats.time_unit
+            buckets = list(range(start // unit, end // unit + 1))
+            label = f"{stats.time_unit}-lru-{1 << 20}-all"
+            for name in ["miss", "miss-ratio"]:
+                with open(f"{result_dir}/header-ml-{name}-timeline-{label}") as f:
+                    assert f.read() == "time," + ",".join(map(str, buckets)) + "\n"
+                with open(f"{result_dir}/data-ml-{name}-timeline-{label}") as f:
+                    row = f.read().rstrip("\n").split(",")
+                    assert row[0] == "lru" and len(row) == len(buckets) + 1, row
+            with open(f"{result_dir}/data-ml-miss-timeline-{label}") as f:
+                misses = [int(x) for x in f.read().rstrip("\n").split(",")[1:]]
+                assert sum(misses) == 3 and misses[-1] >= 1, misses
+    print("Test report_stats timelines include the last record: Success")
+
+
+def test_report_stats_policy_timelines_include_last_record():
+    print("Test report_stats policy timelines include the last record")
+    # Two insertable misses at 3599.9 s and 3600 s: the last record opens a
+    # new minute and a new hour. Both policy timelines (per minute and per
+    # hour) must cover its bucket, with exact counts and ratios.
+    cache = create_cache("pyhb", 1 << 20, 1)
+    start = 3599 * kMicrosInSecond + 9 * kMicrosInSecond // 10
+    end = 3600 * kMicrosInSecond
+    for i, access_time in enumerate([start, end]):
+        cache.access(
+            TraceRecord(
+                access_time=access_time,
+                block_id=i,
+                block_type=9,
+                block_size=1,
+                cf_id=0,
+                cf_name="all",
+                level=0,
+                fd=0,
+                caller=1,
+                no_insert=0,
+                get_id=i,
+                key_id=i,
+                kv_size=5,
+                is_hit=0,
+                referenced_key_exist_in_block=0,
+                num_keys_in_block=0,
+                table_id=0,
+                seq_number=0,
+                block_key_size=0,
+                key_size=0,
+                block_offset_in_file=0,
+                next_access_seq_no=0,
+            )
+        )
+    with tempfile.TemporaryDirectory() as result_dir:
+        report_stats(cache, "pyhb", 1 << 20, "all", result_dir, start, end)
+        for time_unit, header in [(60, "time,59,60\n"), (3600, "time,0,1\n")]:
+            label = f"{time_unit}-pyhb-{1 << 20}-all"
+            for name, row in [
+                ("policy", "pyhb-hb,1,1\n"),
+                ("policy-ratio", "pyhb-hb,100.00,100.00\n"),
+            ]:
+                with open(f"{result_dir}/header-ml-{name}-timeline-{label}") as f:
+                    assert f.read() == header, (name, time_unit)
+                with open(f"{result_dir}/data-ml-{name}-timeline-{label}") as f:
+                    assert f.read() == row, (name, time_unit)
+    print("Test report_stats policy timelines include the last record: Success")
+
+
+def test_gdsize_entry_repr():
+    print("Test GDSizeEntry repr")
+    assert repr(GDSizeEntry("k", 7, 3)) == "(k 3 7 False)"
+    print("Test GDSizeEntry repr: Success")
+
+
 def test_opt_cache():
     print("Test OPT cache")
     cache = OPTCache(3)
@@ -681,6 +859,11 @@ def test_trace_cache():
 if __name__ == "__main__":
     test_hash_table()
     test_trace_cache()
+    test_hyperbolic_compare_is_antisymmetric()
+    test_gdsize_entry_repr()
+    test_stats_timelines_use_integer_time_units()
+    test_report_stats_timelines_include_last_record()
+    test_report_stats_policy_timelines_include_last_record()
     test_opt_cache()
     test_lru_cache(
         ThompsonSamplingCache(
