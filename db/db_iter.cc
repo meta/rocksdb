@@ -913,7 +913,8 @@ bool DBIter::MergeValuesNewToOld() {
           iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
       PERF_COUNTER_ADD(internal_merge_count, 1);
     } else if (kTypeBlobIndex == ikey.type) {
-      if (!MergeWithBlobBaseValue(iter_.value(), ikey.user_key)) {
+      if (!MergeWithBlobBaseValue(iter_.value(), ikey.user_key,
+                                  ikey.user_key)) {
         return false;
       }
 
@@ -1301,6 +1302,12 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
           } else {
             pinned_value_ = iter_.value();
           }
+          if (timestamp_size_ > 0 && last_key_entry_type == kTypeBlobIndex) {
+            // Take the key from iter_: preparing the value can move it.
+            const Slice blob_user_key = ExtractUserKey(iter_.key());
+            blob_base_user_key_.assign(blob_user_key.data(),
+                                       blob_user_key.size());
+          }
         } else {
           valid_ = false;
           status_ = Status::NotSupported(
@@ -1397,7 +1404,14 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
         }
         return true;
       } else if (last_not_merge_type == kTypeBlobIndex) {
-        if (!MergeWithBlobBaseValue(pinned_value_, saved_key_.GetUserKey())) {
+        // With timestamps, saved_key_ has the timestamp of the newest merge
+        // operand at this point, not the timestamp of the blob. The merge
+        // operator gets saved_key_.
+        const Slice blob_user_key = timestamp_size_ > 0
+                                        ? Slice(blob_base_user_key_)
+                                        : saved_key_.GetUserKey();
+        if (!MergeWithBlobBaseValue(pinned_value_, blob_user_key,
+                                    saved_key_.GetUserKey())) {
           return false;
         }
 
@@ -1640,7 +1654,11 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
           iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
       PERF_COUNTER_ADD(internal_merge_count, 1);
     } else if (ikey.type == kTypeBlobIndex) {
-      if (!MergeWithBlobBaseValue(iter_.value(), saved_key_.GetUserKey())) {
+      // Read the blob with the key of its own entry, which with timestamps can
+      // differ from saved_key_. Take it from iter_: preparing the value can
+      // move it. The merge operator gets saved_key_.
+      if (!MergeWithBlobBaseValue(iter_.value(), ExtractUserKey(iter_.key()),
+                                  saved_key_.GetUserKey())) {
         return false;
       }
 
@@ -1710,6 +1728,7 @@ bool DBIter::MergeWithPlainBaseValue(const Slice& value,
 }
 
 bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
+                                    const Slice& blob_user_key,
                                     const Slice& user_key) {
   assert(!blob_state_->is_blob);
 
@@ -1720,8 +1739,8 @@ bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
     return false;
   }
 
-  const Status s =
-      blob_state_.mut()->reader.RetrieveAndSetBlobValue(user_key, blob_index);
+  const Status s = blob_state_.mut()->reader.RetrieveAndSetBlobValue(
+      blob_user_key, blob_index);
   if (!s.ok()) {
     status_ = s;
     valid_ = false;

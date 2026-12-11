@@ -3686,6 +3686,23 @@ class DBBlobWithTimestampTest : public DBBasicTestWithTimestampBase {
  protected:
   DBBlobWithTimestampTest()
       : DBBasicTestWithTimestampBase("db_blob_with_timestamp_test") {}
+
+  // Writes "key0", "key1" and "key2" at timestamp 1 and flushes them, so that
+  // their values go to a blob file, then writes merge operands "m2" and "m3"
+  // for "key1" at timestamps 2 and 3 and flushes them.
+  void WriteMergeOperandsOntoOlderBlob() {
+    const WriteOptions write_opts;
+    const std::string ts1 = Timestamp(1, 0);
+    ASSERT_OK(db_->Put(write_opts, "key0", ts1, "v0"));
+    ASSERT_OK(db_->Put(write_opts, "key1", ts1, "v1"));
+    ASSERT_OK(db_->Put(write_opts, "key2", ts1, "v2"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_->Merge(write_opts, db_->DefaultColumnFamily(), "key1",
+                         Timestamp(2, 0), "m2"));
+    ASSERT_OK(db_->Merge(write_opts, db_->DefaultColumnFamily(), "key1",
+                         Timestamp(3, 0), "m3"));
+    ASSERT_OK(Flush());
+  }
 };
 
 TEST_F(DBBlobWithTimestampTest, RepairPreservesTimestampHistoryAfterRecovery) {
@@ -4125,6 +4142,186 @@ TEST_F(DBBlobWithTimestampTest, MultiGetMergeBlobWithPut) {
 
   ASSERT_OK(statuses[2]);
   ASSERT_EQ(values[2], "v2_0");
+}
+
+TEST_F(DBBlobWithTimestampTest, IterateMergeBlobWithOlderPut) {
+  // The merge operands of "key1" have newer timestamps than its base value,
+  // which is in a blob file. The blob record stores the key with the timestamp
+  // of the base, so both iteration directions must read the base with that
+  // key. With max_sequential_skip_in_iterations=2, reverse iteration reads
+  // "key1" by seeking to its newest version instead of stepping back over all
+  // of its versions. MaxOperator returns the base value itself as the merge
+  // result, so the iterator's value is the blob value, which no blob cache
+  // keeps here.
+  struct MergeCase {
+    std::shared_ptr<MergeOperator> merge_operator;
+    std::string merged_value;
+  };
+  const std::vector<MergeCase> merge_cases = {
+      {MergeOperators::CreateStringAppendOperator(), "v1,m2,m3"},
+      {MergeOperators::CreateMaxOperator(), "v1"}};
+  const size_t kTimestampSize = Timestamp(0, 0).size();
+  TestComparator test_cmp(kTimestampSize);
+  Defer close_db([this]() { Close(); });
+  const std::string ts1 = Timestamp(1, 0);
+  const std::string ts3 = Timestamp(3, 0);
+  const std::string read_ts = Timestamp(4, 0);
+  const Slice read_ts_slice(read_ts);
+
+  for (const MergeCase& merge_case : merge_cases) {
+    const std::string& merged = merge_case.merged_value;
+    for (const uint64_t max_skip : {uint64_t{8}, uint64_t{2}}) {
+      for (const bool allow_unprepared_value : {false, true}) {
+        SCOPED_TRACE(std::string(merge_case.merge_operator->Name()) +
+                     " max_skip=" + std::to_string(max_skip) +
+                     " allow_unprepared_value=" +
+                     std::to_string(allow_unprepared_value));
+        Options options = GetDefaultOptions();
+        options.create_if_missing = true;
+        options.enable_blob_files = true;
+        options.min_blob_size = 0;
+        options.merge_operator = merge_case.merge_operator;
+        options.max_sequential_skip_in_iterations = max_skip;
+        options.comparator = &test_cmp;
+        DestroyAndReopen(options);
+        ASSERT_NO_FATAL_FAILURE(WriteMergeOperandsOntoOlderBlob());
+
+        ReadOptions read_opts;
+        read_opts.timestamp = &read_ts_slice;
+        read_opts.allow_unprepared_value = allow_unprepared_value;
+        std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+        auto check_entry = [&iter](const std::string& key,
+                                   const std::string& ts,
+                                   const std::string& value) {
+          ASSERT_OK(iter->status());
+          ASSERT_TRUE(iter->Valid());
+          ASSERT_TRUE(iter->PrepareValue());
+          ASSERT_EQ(iter->key(), key);
+          ASSERT_EQ(iter->timestamp(), ts);
+          ASSERT_EQ(iter->value(), value);
+        };
+
+        iter->SeekToFirst();
+        ASSERT_NO_FATAL_FAILURE(check_entry("key0", ts1, "v0"));
+        iter->Next();
+        ASSERT_NO_FATAL_FAILURE(check_entry("key1", ts3, merged));
+        iter->Next();
+        ASSERT_NO_FATAL_FAILURE(check_entry("key2", ts1, "v2"));
+        // Change direction on "key2".
+        iter->Prev();
+        ASSERT_NO_FATAL_FAILURE(check_entry("key1", ts3, merged));
+        iter->Prev();
+        ASSERT_NO_FATAL_FAILURE(check_entry("key0", ts1, "v0"));
+
+        iter->SeekForPrev("key2");
+        ASSERT_NO_FATAL_FAILURE(check_entry("key2", ts1, "v2"));
+        iter->Prev();
+        ASSERT_NO_FATAL_FAILURE(check_entry("key1", ts3, merged));
+
+        iter->SeekForPrev("key1");
+        ASSERT_NO_FATAL_FAILURE(check_entry("key1", ts3, merged));
+      }
+    }
+  }
+}
+
+namespace {
+// Records the key that its last full merge got. The merge result is the newest
+// operand.
+class KeyRecordingMergeOperator : public MergeOperator {
+ public:
+  bool FullMergeV2(const MergeOperationInput& merge_in,
+                   MergeOperationOutput* merge_out) const override {
+    last_key_ = merge_in.key.ToString();
+    merge_out->new_value = merge_in.operand_list.back().ToString();
+    return true;
+  }
+  const char* Name() const override { return "KeyRecordingMergeOperator"; }
+
+  const std::string& last_key() const { return last_key_; }
+  void ClearLastKey() { last_key_.clear(); }
+
+ private:
+  mutable std::string last_key_;
+};
+}  // namespace
+
+TEST_F(DBBlobWithTimestampTest, IterateMergeOntoBlobKeepsMergeKey) {
+  // Keeping the base value in a blob file instead of in the SST file does not
+  // change the key that iteration gives the merge operator. In reverse, that
+  // key is saved_key_, which can have the timestamp of a newer version than the
+  // base, while the blob read needs the key of the base's own entry. Reads that
+  // skip the check of the key stored in the blob record, a blob cache hit or a
+  // file read with verify_checksums=false, already reached the merge operator
+  // before the blob reads used the base's key. With
+  // max_sequential_skip_in_iterations=2, reverse iteration reads "key1" by
+  // seeking.
+  const size_t kTimestampSize = Timestamp(0, 0).size();
+  TestComparator test_cmp(kTimestampSize);
+  Defer close_db([this]() { Close(); });
+  const std::string read_ts = Timestamp(4, 0);
+  const Slice read_ts_slice(read_ts);
+  const auto merge_operator = std::make_shared<KeyRecordingMergeOperator>();
+
+  // Reads "key1" forward and in reverse, and returns the keys that the merge
+  // operator got.
+  auto read_merge_keys = [&](uint64_t max_skip, bool blob_base,
+                             bool use_blob_cache, std::string* forward_key,
+                             std::string* reverse_key) {
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.enable_blob_files = blob_base;
+    options.min_blob_size = 0;
+    options.merge_operator = merge_operator;
+    options.max_sequential_skip_in_iterations = max_skip;
+    options.comparator = &test_cmp;
+    if (use_blob_cache) {
+      options.blob_cache = NewLRUCache(1 << 20);
+    }
+    DestroyAndReopen(options);
+    ASSERT_NO_FATAL_FAILURE(WriteMergeOperandsOntoOlderBlob());
+
+    ReadOptions read_opts;
+    read_opts.timestamp = &read_ts_slice;
+    // Without the blob cache, skip the key check of the file read instead.
+    read_opts.verify_checksums = use_blob_cache;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+    for (const bool forward : {true, false}) {
+      merge_operator->ClearLastKey();
+      // The forward read fills the blob cache for the reverse read.
+      if (forward) {
+        iter->Seek("key1");
+      } else {
+        iter->SeekForPrev("key1");
+      }
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "key1");
+      ASSERT_EQ(iter->value(), "m3");
+      *(forward ? forward_key : reverse_key) = merge_operator->last_key();
+    }
+  };
+
+  for (const uint64_t max_skip : {uint64_t{8}, uint64_t{2}}) {
+    std::string inline_forward_key;
+    std::string inline_reverse_key;
+    ASSERT_NO_FATAL_FAILURE(read_merge_keys(
+        max_skip, /*blob_base=*/false,
+        /*use_blob_cache=*/false, &inline_forward_key, &inline_reverse_key));
+    ASSERT_FALSE(inline_forward_key.empty());
+    ASSERT_FALSE(inline_reverse_key.empty());
+    for (const bool use_blob_cache : {false, true}) {
+      SCOPED_TRACE("max_skip=" + std::to_string(max_skip) +
+                   " use_blob_cache=" + std::to_string(use_blob_cache));
+      std::string forward_key;
+      std::string reverse_key;
+      ASSERT_NO_FATAL_FAILURE(read_merge_keys(max_skip, /*blob_base=*/true,
+                                              use_blob_cache, &forward_key,
+                                              &reverse_key));
+      ASSERT_EQ(forward_key, inline_forward_key);
+      ASSERT_EQ(reverse_key, inline_reverse_key);
+    }
+  }
 }
 
 TEST_F(DBBlobWithTimestampTest, IterateBlobs) {
