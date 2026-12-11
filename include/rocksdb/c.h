@@ -5640,6 +5640,12 @@ extern ROCKSDB_LIBRARY_API uint32_t
 rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
     rocksdb_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_range_conversion_head_marks(
+    rocksdb_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_options_get_range_conversion_head_marks(rocksdb_options_t* opt);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_cf_allow_ingest_behind(
     rocksdb_options_t* opt, unsigned char v);
 

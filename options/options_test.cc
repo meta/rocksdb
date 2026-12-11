@@ -1911,6 +1911,12 @@ TEST_F(OptionsTest, MutableCFOptions) {
   ASSERT_NOK(GetColumnFamilyOptionsFromMap(
       config_options, cf_opts, {{"force_consistency_checks", "true"}},
       &cf_opts));
+  // Head marks are off by default and can be turned on with SetOptions().
+  ASSERT_FALSE(ColumnFamilyOptions().range_conversion_head_marks);
+  ASSERT_OK(GetColumnFamilyOptionsFromMap(
+      config_options, cf_opts, {{"range_conversion_head_marks", "true"}},
+      &cf_opts));
+  ASSERT_TRUE(cf_opts.range_conversion_head_marks);
 
   // Attempt to change the table factory kind. This was previously disallowed
   // and is a dubious operation but is tricky to disallow without breaking

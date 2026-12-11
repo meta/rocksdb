@@ -10830,6 +10830,484 @@ TEST_P(ReadPathRangeTombstoneTest, ReplaceRangeIngestionWithoutSequenceNumber) {
   }
 }
 
+// DeleteFilesInRanges() and FIFO compaction drop SST files without a new
+// sequence number. In the DeleteFilesInRanges() tests an L2 file puts "a",
+// "b", "c" and "z", an L1 file deletes "b" and "c", and the memtable puts "0".
+// Dropping the L1 file makes "b" and "c" visible again. An iterator created
+// before the drop still sees the run of deleted keys "b", "c". If it converted
+// the run after the drop, the range tombstone would delete "b" and "c" again
+// for every later read. The drop takes the ingestion lock, and before it
+// releases the lock it raises the Version barrier of the active memtable, which
+// refuses that conversion.
+class FileDropReadPathRangeTombstoneTest : public ReadPathRangeTombstoneTest {
+ protected:
+  // Opens the DB and writes the data that is described above.
+  // `before_memtable_writes`, if set, runs after the SST files are written and
+  // before the memtable write.
+  void OpenAndWrite(Options* options,
+                    const std::function<void()>& before_memtable_writes = {}) {
+    *options = CurrentOptions();
+    options->min_tombstones_for_range_conversion = 2;
+    options->disable_auto_compactions = true;
+    options->statistics = CreateDBStatistics();
+    DestroyAndReopen(*options);
+    attempted_insert_ranges_.clear();
+    for (const char* key : {"a", "b", "c", "z"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(2);
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Flush());
+    // DeleteFilesInRanges() does not drop L0 files.
+    MoveFilesToLevel(1);
+    if (before_memtable_writes) {
+      before_memtable_writes();
+    }
+    ASSERT_OK(Put("0", "v0"));
+  }
+
+  // Drops the L1 file. The L2 file is not inside the range, so it stays.
+  void DropL1File() {
+    RangeOpt range("b", "c");
+    ASSERT_OK(DeleteFilesInRanges(db_.get(), db_->DefaultColumnFamily(), &range,
+                                  1, true /* include_end */));
+  }
+
+  // Returns the levels of the live SST files, in increasing order.
+  std::vector<int> LiveFileLevels() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    std::vector<int> levels;
+    levels.reserve(files.size());
+    for (const auto& f : files) {
+      levels.push_back(f.level);
+    }
+    std::sort(levels.begin(), levels.end());
+    return levels;
+  }
+
+  // Reads all keys with `iter` in the direction of the test.
+  std::vector<std::string> ReadAll(Iterator* iter) {
+    std::vector<std::string> seen;
+    if (Forward()) {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+    } else {
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        seen.insert(seen.begin(), iter->key().ToString());
+      }
+    }
+    EXPECT_OK(iter->status());
+    return seen;
+  }
+
+  // Scans `old_iter`, whose Version is from before the drop. The scan sees
+  // the run "b", "c" and tries to convert it, and the conversion is refused.
+  // Then checks that reads after the drop see "b" and "c": a snapshot taken
+  // after the drop and before the scan, and a new iterator.
+  void AssertOldIteratorCannotConvert(Iterator* old_iter,
+                                      const Snapshot* snapshot,
+                                      const std::vector<std::string>& old_view,
+                                      const std::vector<std::string>& new_view,
+                                      const Options& options) {
+    ASSERT_EQ(old_view, ReadAll(old_iter));
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ("vb", Get("b", snapshot));
+    ASSERT_EQ("vc", Get("c", snapshot));
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    ASSERT_EQ(new_view, ReadAll(iter.get()));
+  }
+
+  // Writes the same keys as OpenAndWrite() into a column family that migrates
+  // from level compaction to FIFO compaction with a TTL. The L2 file is
+  // written with level compaction, and the DB is reopened with FIFO
+  // compaction. Then the L0 file deletes "b" and "c". The test makes the L0
+  // file expire with the mock clock, and the TTL drop removes it. The
+  // arguments are as in OpenAndWrite().
+  void OpenFifoAndWrite(
+      Options* options,
+      const std::function<void()>& before_memtable_writes = {}) {
+    env_->SetMockSleep();
+    *options = CurrentOptions();
+    options->env = env_;
+    options->min_tombstones_for_range_conversion = 2;
+    options->disable_auto_compactions = true;
+    options->statistics = CreateDBStatistics();
+    DestroyAndReopen(*options);
+    attempted_insert_ranges_.clear();
+    for (const char* key : {"a", "b", "c", "z"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(2);
+
+    options->compaction_style = kCompactionStyleFIFO;
+    options->max_open_files = -1;
+    options->ttl = 60 * 60;
+    // Large enough that only the TTL drops files.
+    options->compaction_options_fifo.max_table_files_size = uint64_t{1} << 40;
+    Reopen(*options);
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Flush());
+    ASSERT_EQ(std::vector<int>({0, 2}), LiveFileLevels());
+    if (before_memtable_writes) {
+      before_memtable_writes();
+    }
+    ASSERT_OK(Put("0", "v0"));
+  }
+
+  // Makes the L0 file of OpenFifoAndWrite() expire, and runs the TTL drop.
+  void ExpireAndDropFifoFile() {
+    env_->MockSleepForSeconds(2 * 60 * 60);
+    // CompactRange() would flush the memtable first.
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  }
+
+  // LogAndApply() groups queued MANIFEST writes, and the first writer in the
+  // queue (the leader) applies all of them. This groups the MANIFEST write of
+  // a drop behind the write of a flush. The leader makes the Version with the
+  // drop current and releases the DB mutex, and only later does the dropping
+  // thread wake up and raise the barrier. In that gap, an iterator from
+  // before the drop scans and tries to convert the run "b", "c". The drop
+  // still holds the ingestion lock, so the conversion is refused.
+  //
+  // `open_and_write` is OpenAndWrite() or OpenFifoAndWrite(). Before the
+  // memtable write, it writes "y" and starts a flush without waiting, so the
+  // flush leads the batch. `drop` drops the file with the tombstones of "b"
+  // and "c".
+  void CheckDropGroupedBehindFlush(
+      const std::function<void(Options*, const std::function<void()>&)>&
+          open_and_write,
+      const std::function<void()>& drop) {
+    std::atomic<bool> armed{false};
+    std::thread::id leader_thread;
+    std::thread::id drop_thread;
+    std::promise<void> old_iter_created;
+    std::promise<void> drop_queued;
+    port::Thread dropper;
+    std::unique_ptr<Iterator> old_iter;
+    std::vector<std::string> gap_view;
+    bool scanned_in_gap = false;
+    bool wait_timed_out = false;
+    int same_cf_batches = 0;
+    // Each callback runs under the DB mutex, which orders the accesses to the
+    // variables above. The waits are bounded, so that a drop that never
+    // queues fails the test instead of hanging it.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+          if (!armed.load() || leader_thread != std::thread::id()) {
+            return;
+          }
+          // The flush is the leader. It starts the drop on another thread
+          // and waits until the drop is queued behind it.
+          leader_thread = std::this_thread::get_id();
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          if (old_iter_created.get_future().wait_for(std::chrono::minutes(5)) ==
+              std::future_status::ready) {
+            dropper = port::Thread(drop);
+            wait_timed_out =
+                drop_queued.get_future().wait_for(std::chrono::minutes(5)) !=
+                std::future_status::ready;
+          } else {
+            wait_timed_out = true;
+          }
+          mu->Lock();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+          if (leader_thread == std::thread::id() ||
+              leader_thread == std::this_thread::get_id() ||
+              drop_thread != std::thread::id()) {
+            return;
+          }
+          drop_thread = std::this_thread::get_id();
+          drop_queued.set_value();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:SameColumnFamily", [&](void*) {
+          if (armed.load()) {
+            ++same_cf_batches;
+          }
+        });
+    // The grouped drop wakes up here, after the leader applied it and
+    // released the DB mutex, and before the drop raises the barrier.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+          if (drop_thread != std::this_thread::get_id() || scanned_in_gap) {
+            return;
+          }
+          scanned_in_gap = true;
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          port::Thread scanner([&]() { gap_view = ReadAll(old_iter.get()); });
+          scanner.join();
+          mu->Lock();
+        });
+
+    // The flush starts on a memtable that holds only "y", so the memtable
+    // write of `open_and_write` goes to the next memtable, which stays active.
+    Options options;
+    open_and_write(&options, [&]() {
+      ASSERT_OK(Put("y", "vy"));
+      armed.store(true);
+      FlushOptions flush_options;
+      flush_options.wait = false;
+      ASSERT_OK(db_->Flush(flush_options));
+    });
+    old_iter.reset(db_->NewIterator(ReadOptions()));
+    old_iter_created.set_value();
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+    if (dropper.joinable()) {
+      dropper.join();
+    }
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::ProcessManifestWrites:SameColumnFamily");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone");
+    ASSERT_FALSE(wait_timed_out);
+    ASSERT_TRUE(scanned_in_gap);
+    ASSERT_EQ(1, same_cf_batches);
+    ASSERT_EQ(std::vector<int>({0, 2}), LiveFileLevels());
+    const std::vector<std::string> old_view = {"0", "a", "y", "z"};
+    ASSERT_EQ(old_view, gap_view);
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+    // After the drop, the barrier refuses the next try too.
+    attempted_insert_ranges_.clear();
+    const Snapshot* snapshot = db_->GetSnapshot();
+    Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+    AssertOldIteratorCannotConvert(old_iter.get(), snapshot, old_view,
+                                   {"0", "a", "b", "c", "y", "z"}, options);
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(FileDropReadPathRangeTombstoneTest,
+                        FileDropReadPathRangeTombstoneTest, ::testing::Bool());
+
+// The iterator is created before the drop and first positioned after it. An
+// iterator reads the range tombstones of the active memtable when it is first
+// positioned, so a later read sees a range tombstone that it inserts.
+TEST_P(FileDropReadPathRangeTombstoneTest, OldIteratorCannotConvertAfterDrop) {
+  Options options;
+  OpenAndWrite(&options);
+  std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+  DropL1File();
+  ASSERT_EQ(std::vector<int>({2}), LiveFileLevels());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    ASSERT_EQ(std::vector<std::string>({"0", "a", "b", "c", "z"}),
+              ReadAll(iter.get()));
+  }
+  AssertOldIteratorCannotConvert(old_iter.get(), snapshot, {"0", "a", "z"},
+                                 {"0", "a", "b", "c", "z"}, options);
+}
+
+// The MANIFEST write of DeleteFilesInRanges() is grouped behind a flush (see
+// CheckDropGroupedBehindFlush()).
+TEST_P(FileDropReadPathRangeTombstoneTest, DropGroupedBehindFlush) {
+  CheckDropGroupedBehindFlush(
+      [&](Options* options, const std::function<void()>& before) {
+        OpenAndWrite(options, before);
+      },
+      [&]() { DropL1File(); });
+}
+
+// The drop raises the barrier of the memtable that is active when the drop
+// finishes. Here a flush switches the memtable while the drop writes the
+// MANIFEST without the DB mutex. Then a write goes to the new memtable, and
+// an iterator is created with the new memtable and the Version from before
+// the drop. After the drop, the iterator tries to convert the run "b", "c"
+// into the new memtable, and the barrier of that memtable refuses it.
+TEST_P(FileDropReadPathRangeTombstoneTest, MemtableSwitchDuringDrop) {
+  Options options;
+  OpenAndWrite(&options);
+  std::atomic<bool> armed{true};
+  std::unique_ptr<Iterator> old_iter;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (!armed.exchange(false)) {
+          return;
+        }
+        port::Thread writer([&]() {
+          FlushOptions flush_options;
+          flush_options.wait = false;
+          ASSERT_OK(db_->Flush(flush_options));
+          ASSERT_OK(Put("1", "v1"));
+          old_iter.reset(db_->NewIterator(ReadOptions()));
+        });
+        writer.join();
+      });
+  DropL1File();
+  SyncPoint::GetInstance()->ClearCallBack(
+      "VersionSet::LogAndApply:WriteManifest");
+  ASSERT_FALSE(armed.load());
+  ASSERT_NE(nullptr, old_iter);
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  ASSERT_EQ(std::vector<int>({0, 2}), LiveFileLevels());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+  AssertOldIteratorCannotConvert(old_iter.get(), snapshot, {"0", "1", "a", "z"},
+                                 {"0", "1", "a", "b", "c", "z"}, options);
+}
+
+// A column family that migrates from level compaction to FIFO compaction
+// still has files below L0, and FIFO TTL compaction drops expired L0 files
+// without looking at them. Here the L2 file puts "a", "b", "c" and "z", and
+// the expired L0 file deletes "b" and "c", so the TTL drop makes "b" and "c"
+// visible again, as DeleteFilesInRanges() does in the tests above.
+TEST_P(FileDropReadPathRangeTombstoneTest, MultiLevelFifoTtlDrop) {
+  Options options;
+  OpenFifoAndWrite(&options);
+  std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+  ExpireAndDropFifoFile();
+  ASSERT_EQ(std::vector<int>({2}), LiveFileLevels());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+  AssertOldIteratorCannotConvert(old_iter.get(), snapshot, {"0", "a", "z"},
+                                 {"0", "a", "b", "c", "z"}, options);
+}
+
+// The MANIFEST write of the FIFO TTL drop of MultiLevelFifoTtlDrop is grouped
+// behind a flush (see CheckDropGroupedBehindFlush()).
+TEST_P(FileDropReadPathRangeTombstoneTest, FifoDropGroupedBehindFlush) {
+  CheckDropGroupedBehindFlush(
+      [&](Options* options, const std::function<void()>& before) {
+        OpenFifoAndWrite(options, before);
+      },
+      [&]() { ExpireAndDropFifoFile(); });
+}
+
+// A FIFO drop takes the ingestion lock. Here the test holds the lock in write
+// mode, as a conversion does while it inserts its range tombstone, and starts
+// a drop of the oldest of two L0 files. The drop waits for the lock without
+// the DB mutex, and it finishes after the lock is released. This runs for an
+// automatic compaction and for a manual CompactRange().
+TEST_F(DBIteratorBaseTest, FifoDropWaitsForConversion) {
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer disable_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  for (bool manual : {false, true}) {
+    SCOPED_TRACE(manual ? "manual CompactRange()" : "automatic compaction");
+    Options options = CurrentOptions();
+    options.compaction_style = kCompactionStyleFIFO;
+    options.max_open_files = -1;
+    options.compaction_options_fifo.max_table_files_size = uint64_t{1} << 40;
+    options.disable_auto_compactions = manual;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("b", "vb"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(2, files.size());
+    // FIFO compaction drops the oldest file until the total size is at most
+    // the limit, so a limit of the larger file size drops only the oldest.
+    const uint64_t limit = std::max(files[0].size, files[1].size);
+    const std::unordered_map<std::string, std::string> new_limit = {
+        {"compaction_options_fifo",
+         "{max_table_files_size=" + std::to_string(limit) + ";}"}};
+    if (manual) {
+      // With automatic compactions off, this schedules nothing.
+      ASSERT_OK(db_->SetOptions(new_limit));
+    }
+
+    port::RWMutex& ingest_sst_lock =
+        static_cast_with_check<ColumnFamilyHandleImpl>(
+            db_->DefaultColumnFamily())
+            ->cfd()
+            ->GetIngestSstLock();
+    std::atomic<bool> waited{false};
+    std::promise<void> waiting;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::BackgroundCompaction:WaitForIngestSstLock", [&](void*) {
+          if (!waited.exchange(true)) {
+            waiting.set_value();
+          }
+        });
+    ingest_sst_lock.WriteLock();
+    bool locked = true;
+    port::Thread trigger;
+    port::Thread mutex_checker;
+    // Releases the lock also when an assertion below fails, so that the drop
+    // and the DB close can finish, and then joins the helper threads.
+    Defer unlock([&]() {
+      if (locked) {
+        ingest_sst_lock.WriteUnlock();
+      }
+      if (trigger.joinable()) {
+        trigger.join();
+      }
+      if (mutex_checker.joinable()) {
+        mutex_checker.join();
+      }
+    });
+    // Another thread starts the drop, because a drop that waited with the
+    // DB mutex held would block it. With automatic compactions on,
+    // SetOptions() schedules the drop and then takes the DB mutex to write
+    // the options file.
+    trigger = port::Thread([&]() {
+      if (manual) {
+        ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+      } else {
+        ASSERT_OK(db_->SetOptions(new_limit));
+      }
+    });
+    // The waits are bounded, so that a drop that does not wait for the lock,
+    // or that waits with the DB mutex held, fails the test instead of hanging
+    // it.
+    const bool drop_waits =
+        waiting.get_future().wait_for(std::chrono::minutes(5)) ==
+        std::future_status::ready;
+    bool mutex_free = false;
+    if (drop_waits) {
+      // The drop waits without the DB mutex: another thread can take it.
+      std::promise<void> mutex_taken;
+      std::future<void> mutex_taken_future = mutex_taken.get_future();
+      mutex_checker = port::Thread([&]() {
+        dbfull()->TEST_LockMutex();
+        dbfull()->TEST_UnlockMutex();
+        mutex_taken.set_value();
+      });
+      mutex_free = mutex_taken_future.wait_for(std::chrono::minutes(5)) ==
+                   std::future_status::ready;
+      if (mutex_free) {
+        // The drop has not dropped the file.
+        EXPECT_EQ(2, NumTableFilesAtLevel(0));
+      }
+    }
+    ingest_sst_lock.WriteUnlock();
+    locked = false;
+    trigger.join();
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::BackgroundCompaction:WaitForIngestSstLock");
+    ASSERT_TRUE(drop_waits);
+    ASSERT_TRUE(mutex_free);
+    ASSERT_EQ(1, NumTableFilesAtLevel(0));
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ("vb", Get("b"));
+  }
+}
+
 // The in-place path of Iterator::Refresh() can still pair an old Version
 // with an ingested sequence number. One IngestExternalFiles() call ingests
 // into the column families "other" and default, and pauses after it has

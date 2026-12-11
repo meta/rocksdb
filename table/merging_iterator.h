@@ -19,6 +19,7 @@ namespace ROCKSDB_NAMESPACE {
 class Arena;
 class ArenaWrappedDBIter;
 class InternalKeyComparator;
+class ReadOnlyMemTable;
 
 template <class TValue>
 class InternalIteratorBase;
@@ -75,6 +76,42 @@ class MergeIteratorBuilder {
       std::unique_ptr<TruncatedRangeDelIterator>** tombstone_iter_ptr =
           nullptr);
 
+  // Tells the merging iterator that the iterator added last reads memtable
+  // `mem`, whose head marks a seek from DBIter may use (see
+  // MemTableHeadMark). The caller calls this only if head marks are enabled
+  // for `mem`, even if it has no mark yet, because a scan can publish the
+  // first mark after this iterator is built. The caller tests
+  // ReadOnlyMemTable::HeadMarksEnabled() itself, so that building an iterator
+  // with marks disabled costs no call here.
+  void AddHeadMarkMemTable(const ReadOnlyMemTable* mem);
+
+  // Same as AddPointAndTombstoneIterator(), for the mutable memtable. The
+  // merging iterator remembers the child index of this sorted run, and
+  // dropped-key tracking (see EnableDroppedKeyTracking()) does not record the
+  // keys that this sorted run drops. When the mutable memtable is not added,
+  // for example because MultiScan pruned it, every sorted run is tracked. The
+  // reason for this rule belongs to the user of the tracking (see "Dropped
+  // keys in a conversion run" in db/db_iter.h).
+  void AddMutableMemtableIterator(
+      InternalIterator* point_iter,
+      std::unique_ptr<TruncatedRangeDelIterator>&& tombstone_iter);
+
+  // Makes the merging iterator record the point keys that it drops because a
+  // range tombstone from the same sorted run covers them. The caller reads
+  // them with InternalIterator::GetDroppedKeyInfo(). Used by read-path
+  // range tombstone conversion in DBIter. The record and its key buffers are
+  // allocated from the arena here, so a merging iterator without tracking
+  // does not carry them.
+  void EnableDroppedKeyTracking();
+
+  // Marks the children added so far whose iterator keeps every key at a
+  // stable address for the lifetime of the merging iterator
+  // (InternalIterator::IsKeyPinned() of a memtable iterator). Dropped-key
+  // tracking then points to their keys instead of copying them. Call it after
+  // the memtable iterators and before the SST iterators, whose keys are not
+  // stable.
+  void MarkStableKeyChildren();
+
   // Get arena used to build the merging iterator. It is called one a child
   // iterator needs to be allocated.
   Arena* GetArena() { return arena; }
@@ -93,6 +130,9 @@ class MergeIteratorBuilder {
  private:
   MergingIterator* merge_iter;
   InternalIterator* first_iter;
+  // The number of point iterators added. The i-th added one becomes child i
+  // of the merging iterator.
+  size_t num_iters_ = 0;
   bool use_merging_iter;
   Arena* arena;
   // Used to set LevelIterator.range_tombstone_iter_.

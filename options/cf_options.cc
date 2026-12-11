@@ -824,6 +824,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
                    range_tombstone_conversion_cache_invalidation_threshold),
           OptionType::kUInt32T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"range_conversion_head_marks",
+         {offsetof(struct MutableCFOptions, range_conversion_head_marks),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
 };
 
 static std::unordered_map<std::string, OptionTypeInfo>
@@ -1353,6 +1357,8 @@ void MutableCFOptions::Dump(Logger* log) const {
       "          range_tombstone_conversion_cache_invalidation_threshold: "
       "%" PRIu32,
       range_tombstone_conversion_cache_invalidation_threshold);
+  ROCKS_LOG_INFO(log, "                 range_conversion_head_marks: %d",
+                 range_conversion_head_marks);
   // Universal Compaction Options
   ROCKS_LOG_INFO(log, "compaction_options_universal.size_ratio : %d",
                  compaction_options_universal.size_ratio);

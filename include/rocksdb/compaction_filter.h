@@ -242,6 +242,14 @@ class CompactionFilter : public Customizable {
     // * Doesn't work with PlainTableFactory in prefix mode.
     // * If you use kRemoveAndSkipUntil for table files created by compaction,
     //   consider also reducing compaction_readahead_size option.
+    // * With ColumnFamilyOptions::min_tombstones_for_range_conversion > 0
+    //   and ColumnFamilyOptions::range_conversion_head_marks = true (off by
+    //   default), memtables keep head marks over deleted key ranges. A
+    //   compaction or flush that runs the filter does not update them, so
+    //   after a skip exposes an older value inside such a range, a scan that
+    //   starts with Seek(), SeekForPrev(), or SeekToLast() with
+    //   iterate_upper_bound can miss that value while Get() returns it, until
+    //   the memtable that holds the mark is flushed.
     kRemoveAndSkipUntil,
 
     // Used internally by the old stacked BlobDB implementation. Returning this

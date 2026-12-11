@@ -75,6 +75,9 @@ struct FileTemperatureAge {
   bool operator==(const FileTemperatureAge& rhs) const = default;
 };
 
+// With min_tombstones_for_range_conversion, a read that runs while FIFO
+// compaction deletes files (by size or by TTL) can see part of the deletion
+// (see that option).
 struct CompactionOptionsFIFO {
   // once the total sum of table files reaches this, we will delete the oldest
   // table file
@@ -1451,6 +1454,18 @@ struct AdvancedColumnFamilyOptions {
   // of the run can stay a point tombstone. This is a logically redundant entry
   // that does not change any data, but optimizes future iterators by
   // potentially skipping a large number of tombstone scans.
+  // The count also includes point entries of any type (values as well as
+  // deletes) in an immutable memtable or SST file that the read stepped over
+  // because a range tombstone in the same memtable or file covers them. Each
+  // such entry (one version of a key) counts once, so a key with several
+  // versions under such a range tombstone counts several times, while a visible
+  // point tombstone counts once per key. The inserted range can start at such
+  // an entry. So a range tombstone can be inserted when the run has fewer
+  // visible point tombstones than this value, or none at all, for example when
+  // every counted entry is a value hidden by such a range tombstone. Counting
+  // entries keeps scans cheaper than counting keys and fits queue workloads,
+  // where a key rarely has several versions. At a small threshold, such as 2,
+  // one key with several such versions can trigger a conversion.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
@@ -1489,6 +1504,33 @@ struct AdvancedColumnFamilyOptions {
   //     while the active memtable was current, and the iterator's sequence
   //     number is not above the DB's latest sequence number at the time of
   //     that call.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and the
+  //     iterator's Version predates that drop.
+  //
+  // DeleteFilesInRange(), DeleteFilesInRanges() and FIFO compaction drop files
+  // without a new sequence number. A read that started before such a drop
+  // keeps seeing the dropped files. A newer iterator can convert a run of
+  // deleted keys that surrounds a key of a dropped file, and the older read
+  // then sees that key as deleted while it still sees the other keys of the
+  // dropped files. So with this option, a read that runs during such a drop
+  // can see part of the drop.
+  //
+  // A memtable created while this option is > 0 and range_conversion_head_marks
+  // is true also keeps head marks. When a scan that starts with Seek(),
+  // SeekForPrev(), or SeekToLast() with iterate_upper_bound sees such a run
+  // right after its seek, in its merged view of the memtables and SST files, it
+  // records the deleted range as a head mark in the active memtable. A later
+  // seek in the same direction into the range then skips the range in one step,
+  // in that memtable and in every older memtable and SST file. Head marks live
+  // only in memory and change no data. They are not used with user-defined
+  // timestamps, inplace_update_support, unordered_write, two_write_queues, FIFO
+  // compaction, MemPurge (a memtable created while
+  // experimental_mempurge_threshold > 0), memtables that are not skip lists, or
+  // iterators with a read callback, table_filter or ignore_range_deletions.
+  // After a compaction filter returns kRemoveAndSkipUntil, a scan that uses a
+  // head mark can miss a key that Get() returns. A scan that cannot use a mark
+  // works as it does without one.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
@@ -1515,6 +1557,37 @@ struct AdvancedColumnFamilyOptions {
   // Set to 0 to let every conversion invalidate the cache.
   // Dynamically changeable through the SetOptions() API.
   uint32_t range_tombstone_conversion_cache_invalidation_threshold = 300;
+
+  // EXPERIMENTAL
+  //
+  // Turns head marks on or off. Head marks are part of read-path range
+  // tombstone conversion and are used only when
+  // min_tombstones_for_range_conversion > 0 (see the head mark paragraph of
+  // that option). They help queue workloads, where a consumer seeks to the
+  // oldest item, reads it and deletes it, so that each scan from the queue
+  // start steps over more deleted items. A queue can be consumed from its
+  // smallest key with Seek() or from its largest key with SeekForPrev() or
+  // SeekToLast(); this option covers head marks of both directions. Head marks
+  // also cost some CPU when there is no such workload: each write to a
+  // memtable that keeps marks checks them, and each Seek() and SeekForPrev()
+  // looks for a mark. So head marks are off by default: a user of
+  // min_tombstones_for_range_conversion gets the conversion without head
+  // marks, and without their cost, until the user sets this option to true.
+  //
+  // When false, memtables created after that point keep no head marks, and
+  // iterators created after that point neither use nor record head marks. The
+  // conversion still inserts range tombstones as set by
+  // min_tombstones_for_range_conversion.
+  //
+  // Dynamically changeable through SetOptions() API. A change does not affect
+  // iterators that already exist. The current active memtable keeps the value
+  // it was created with until it becomes immutable. So after a change to
+  // false, writes to that memtable still check its marks until the next
+  // memtable switch, and after a change to true, only the next memtable keeps
+  // marks.
+  //
+  // Default: false
+  bool range_conversion_head_marks = false;
 
   // If either DBOptions::allow_ingest_behind or this option is set to true,
   // this column family will prepare for ingesting files to the last level

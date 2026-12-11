@@ -2014,6 +2014,10 @@ DEFINE_uint32(
     ROCKSDB_NAMESPACE::ColumnFamilyOptions()
         .range_tombstone_conversion_cache_invalidation_threshold,
     "Sets CF option range_tombstone_conversion_cache_invalidation_threshold.");
+DEFINE_bool(
+    range_conversion_head_marks,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions().range_conversion_head_marks,
+    "Sets CF option range_conversion_head_marks.");
 
 DEFINE_bool(
     universal_reduce_file_locking,

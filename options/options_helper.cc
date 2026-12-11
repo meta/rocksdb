@@ -440,6 +440,7 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.min_tombstones_for_range_conversion;
   cf_opts->range_tombstone_conversion_cache_invalidation_threshold =
       moptions.range_tombstone_conversion_cache_invalidation_threshold;
+  cf_opts->range_conversion_head_marks = moptions.range_conversion_head_marks;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
