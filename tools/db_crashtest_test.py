@@ -493,6 +493,61 @@ class DBCrashTestTest(unittest.TestCase):
             self.assertEqual(0, choose_tracking())
             self.assertEqual(1, choose_tracking())
 
+    def test_s3fifo_charge_ghost_metadata_is_randomized(self):
+        db_crashtest = self.load_db_crashtest()
+        choose = db_crashtest.default_params["s3fifo_charge_ghost_metadata"]
+
+        with mock.patch.object(db_crashtest.random, "randint", side_effect=[0, 1]):
+            self.assertEqual(0, choose())
+            self.assertEqual(1, choose())
+
+    def test_finalize_s3fifo_drops_secondary_cache_and_picks_auto_shards(self):
+        db_crashtest = self.load_db_crashtest()
+        uri = "compressed_secondary_cache://capacity=8388608"
+
+        def finalize(overrides, coin):
+            params = self.build_params(
+                db_crashtest.default_params,
+                {"cache_type": "s3fifo_cache", **overrides},
+            )
+            with mock.patch.object(
+                db_crashtest.random,
+                "randint",
+                side_effect=lambda a, b: b if coin else a,
+            ):
+                return db_crashtest.finalize_and_sanitize(params)
+
+        drawn_size = {
+            "secondary_cache_uri": lambda: "",
+            "compressed_secondary_cache_size": lambda: 16777216,
+        }
+        drawn_uri = {
+            "secondary_cache_uri": lambda: uri,
+            "compressed_secondary_cache_size": lambda: 16777216,
+        }
+        # Both coins up: no secondary cache, automatic shard count.
+        for drawn in (drawn_size, drawn_uri):
+            finalized = finalize(drawn, coin=True)
+            self.assertEqual("", finalized["secondary_cache_uri"])
+            self.assertEqual(0, finalized["compressed_secondary_cache_size"])
+            self.assertEqual(0.0, finalized["compressed_secondary_cache_ratio"])
+            self.assertEqual(-1, finalized["cache_numshardbits"])
+        # Both coins down: the drawn secondary cache stays, shards untouched.
+        finalized = finalize(drawn_size, coin=False)
+        self.assertEqual(16777216, finalized["compressed_secondary_cache_size"])
+        self.assertNotIn("cache_numshardbits", finalized)
+        self.assertEqual(uri, finalize(drawn_uri, coin=False)["secondary_cache_uri"])
+        # A secondary cache given explicitly is never dropped.
+        explicit_size = {
+            "secondary_cache_uri": "",
+            "compressed_secondary_cache_size": 16777216,
+        }
+        finalized = finalize(explicit_size, coin=True)
+        self.assertEqual(16777216, finalized["compressed_secondary_cache_size"])
+        self.assertEqual(-1, finalized["cache_numshardbits"])
+        finalized = finalize({"secondary_cache_uri": uri}, coin=True)
+        self.assertEqual(uri, finalized["secondary_cache_uri"])
+
     def test_cf_lifecycle_profile_and_schedule(self):
         db_crashtest = self.load_db_crashtest()
         params = db_crashtest.gen_cmd_params(
