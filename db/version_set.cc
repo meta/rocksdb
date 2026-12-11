@@ -6755,6 +6755,17 @@ Status VersionSet::ProcessManifestWrites(
     if (io_status_.ok()) {
       io_status_ = io_s;
     }
+    // Mark the edits of every writer that gets the failure status of this
+    // batch, also a writer whose column family was dropped while it waited,
+    // whose edits are not in batch_edits.
+    for (ManifestWriter* w : manifest_writers_) {
+      for (VersionEdit* e : w->edit_list) {
+        e->MarkManifestWriteFailed();
+      }
+      if (w == last_writer) {
+        break;
+      }
+    }
     if (error_handler_) {
       error_handler_->AddFilesToQuarantine(files_to_quarantine_if_commit_fail);
     }

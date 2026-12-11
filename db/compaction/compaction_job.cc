@@ -1376,11 +1376,13 @@ Status CompactionJob::Install(bool* compaction_released) {
 
   if (status.ok()) {
     status = InstallCompactionResults(compaction_released);
-    // A failed commit reports its own error. versions_->io_status() keeps
-    // the first MANIFEST write error until a new MANIFEST is written, so it
-    // can be from an older, unrelated call. If the compaction failed before
-    // its commit, it keeps its own error.
-    if (!status.ok() && !versions_->io_status().ok()) {
+    // A commit whose MANIFEST or CURRENT write failed reports its own error,
+    // whatever its code (see VersionEdit::ManifestWriteFailed()), not
+    // versions_->io_status(), which keeps the first MANIFEST write error and
+    // can be from an older, unrelated call. A commit that failed before any
+    // MANIFEST I/O, and a compaction that failed before its commit, keep
+    // their own IO status.
+    if (!status.ok() && compact_->compaction->edit()->ManifestWriteFailed()) {
       io_status_ = status_to_io_status(Status(status));
     }
   }
