@@ -25,12 +25,16 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
+#include "cache/lru_cache.h"
 #include "port/port.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/table.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/random.h"
@@ -4628,6 +4632,359 @@ TEST_F(S3FifoCacheTest, AlternatingTinyAndHugeNoStarvation) {
   EXPECT_EQ(kRounds - 1, huge_hits);
 }
 
+#ifndef NDEBUG
+// A slot-table reservation that fails at construction is reported by
+// Cache::CreateFromString as InvalidArgument, with no cache, instead of
+// aborting.
+TEST_F(S3FifoCacheTest, CreateFromStringReportsReservationFailure) {
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::S3FifoCacheShard:Reserved",
+      [](void* arg) { *static_cast<S3FifoHandle**>(arg) = nullptr; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ConfigOptions config_options;
+  std::shared_ptr<Cache> cache;
+  const Status s = Cache::CreateFromString(
+      config_options, "s3fifo_cache://capacity=1M;num_shard_bits=2", &cache);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  EXPECT_EQ(nullptr, cache);
+}
+#endif  // NDEBUG
+
+// Every exposed scalar option survives serialize -> parse, both into
+// S3FifoCacheOptions and through Cache::CreateFromString into the cache.
+TEST_F(S3FifoCacheTest, CreateFromStringRoundTripsScalarOptions) {
+  ConfigOptions config_options;
+  S3FifoCacheOptions a = TestS3FifoOptions(
+      /*capacity*/ 12345, /*num_shard_bits*/ 3,
+      /*strict_capacity_limit*/ true, kDontChargeCacheMetadata);
+  a.use_adaptive_mutex = !kDefaultToAdaptiveMutex;
+  a.charge_ghost_metadata = false;
+  S3FifoCacheOptions b = TestS3FifoOptions(
+      /*capacity*/ size_t{1} << 30, /*num_shard_bits*/ 0,
+      /*strict_capacity_limit*/ false, kFullChargeCacheMetadata);
+  for (const S3FifoCacheOptions& opts : {a, b}) {
+    std::string str;
+    ASSERT_OK(OptionTypeInfo::SerializeType(
+        config_options, S3FifoCacheOptionsTypeInfo(), &opts, &str));
+    EXPECT_EQ(std::string::npos, str.find("memory_allocator"));
+    EXPECT_EQ(std::string::npos, str.find("secondary_cache"));
+
+    S3FifoCacheOptions parsed;
+    ASSERT_OK(OptionTypeInfo::ParseStruct(config_options, "s3fifo_cache",
+                                          &S3FifoCacheOptionsTypeInfo(),
+                                          "s3fifo_cache", str, &parsed));
+    EXPECT_EQ(opts.capacity, parsed.capacity);
+    EXPECT_EQ(opts.num_shard_bits, parsed.num_shard_bits);
+    EXPECT_EQ(opts.strict_capacity_limit, parsed.strict_capacity_limit);
+    EXPECT_EQ(opts.metadata_charge_policy, parsed.metadata_charge_policy);
+    EXPECT_EQ(opts.use_adaptive_mutex, parsed.use_adaptive_mutex);
+    EXPECT_EQ(opts.charge_ghost_metadata, parsed.charge_ghost_metadata);
+
+    std::shared_ptr<Cache> cache;
+    ASSERT_OK(Cache::CreateFromString(config_options, "s3fifo_cache://" + str,
+                                      &cache));
+    auto* fifo = dynamic_cast<S3FifoCache*>(cache.get());
+    ASSERT_NE(nullptr, fifo);
+    EXPECT_EQ(opts.capacity, fifo->GetCapacity());
+    EXPECT_EQ(opts.num_shard_bits, fifo->GetNumShardBits());
+    EXPECT_EQ(opts.strict_capacity_limit, fifo->HasStrictCapacityLimit());
+    ASSERT_OK(cache->Insert("k", nullptr, &kNoopCacheItemHelper, 1));
+    EXPECT_EQ(opts.metadata_charge_policy == kDontChargeCacheMetadata,
+              cache->GetUsage() == 1);
+  }
+}
+
+// charge_ghost_metadata in a s3fifo_cache:// string reaches the shards: an
+// empty one-shard cache under the default kFullChargeCacheMetadata charges its
+// initial table, plus its initial ghost only when the option is on.
+TEST_F(S3FifoCacheTest, CreateFromStringPassesChargeGhostMetadata) {
+  ConfigOptions config_options;
+  for (bool charge_ghost : {false, true}) {
+    SCOPED_TRACE(charge_ghost ? "ghost charged" : "ghost not charged");
+    std::shared_ptr<Cache> cache;
+    ASSERT_OK(Cache::CreateFromString(
+        config_options,
+        std::string("s3fifo_cache://capacity=1M;num_shard_bits=0;"
+                    "charge_ghost_metadata=") +
+            (charge_ghost ? "true" : "false"),
+        &cache));
+    ASSERT_NE(nullptr, dynamic_cast<S3FifoCache*>(cache.get()));
+    EXPECT_EQ(charge_ghost ? S3FifoCacheShard::MetaChargeFor(4)
+                           : S3FifoCacheShard::TableChargeFor(4),
+              cache->GetUsage());
+  }
+}
+
+// Spaces inside the braces are trimmed as in the LRU form, so a s3fifo_cache://
+// value written that way builds a S3FifoCache instead of falling through to the
+// object registry, which returns OK and leaves the caller's cache unchanged.
+TEST_F(S3FifoCacheTest, CreateFromStringTrimsSpacesInsideBraces) {
+  ConfigOptions config_options;
+  for (const char* value :
+       {"{ s3fifo_cache://capacity=1M}", "{s3fifo_cache://capacity=1M }",
+        "{  s3fifo_cache://capacity=1M; num_shard_bits=2 }",
+        " s3fifo_cache://capacity=1M", " {s3fifo_cache://capacity=1M} ",
+        "{{s3fifo_cache://capacity=1M}}",
+        " { {s3fifo_cache://capacity=1M} } "}) {
+    std::shared_ptr<Cache> cache;
+    ASSERT_OK(Cache::CreateFromString(config_options, value, &cache)) << value;
+    ASSERT_NE(nullptr, cache) << value;
+    EXPECT_STREQ("S3FifoCache", cache->Name()) << value;
+    EXPECT_EQ(size_t{1} << 20, cache->GetCapacity()) << value;
+  }
+}
+
+// Invalid configuration fails with InvalidArgument naming the field, and
+// leaves the output untouched.
+TEST_F(S3FifoCacheTest, CreateFromStringRejectsInvalidOptions) {
+  ConfigOptions config_options;
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"s3fifo_cache://", "capacity"},
+      {"s3fifo_cache://num_shard_bits=2", "capacity"},
+      {"s3fifo_cache://capacity=0", "capacity"},
+      // SIZE_MAX over the default 4096 shards: each share would wrap.
+      {"s3fifo_cache://capacity=-1", "capacity"},
+      {"s3fifo_cache://capacity=1M;num_shard_bits=20", "num_shard_bits"},
+      {"s3fifo_cache://capacity=1M;num_shard_bits=25", "num_shard_bits"},
+      {"s3fifo_cache://capacity=abc", "capacity"},
+      {"s3fifo_cache://capacity=1M;num_shard_bits=x", "num_shard_bits"},
+      {"s3fifo_cache://capacity=1M;strict_capacity_limit=maybe",
+       "strict_capacity_limit"},
+      {"s3fifo_cache://capacity=1M;metadata_charge_policy=kSometimes",
+       "metadata_charge_policy"},
+      // hash_seed is an expert option for diagnostics; the string does not
+      // take it, so one value cannot reach many hosts through a shared
+      // options string.
+      {"s3fifo_cache://capacity=1M;hash_seed=42", "hash_seed"},
+      {"s3fifo_cache://capacity=1M;use_adaptive_mutex=2", "use_adaptive_mutex"},
+      {"s3fifo_cache://capacity=1M;charge_ghost_metadata=sometimes",
+       "charge_ghost_metadata"},
+      {"s3fifo_cache://capacity=1M;high_pri_pool_ratio=0.5",
+       "high_pri_pool_ratio"},
+      {"s3fifo_cache://capacity=1M;probation_ratio=0.2", "probation_ratio"},
+      {"s3fifo_cache://capacity=1M;memory_allocator=jemalloc",
+       "memory_allocator"},
+      {"s3fifo_cache://capacity=1M;"
+       "secondary_cache=compressed_secondary_cache://capacity=1M",
+       "secondary_cache"},
+  };
+  for (const auto& [value, field] : cases) {
+    std::shared_ptr<Cache> sentinel = NewLRUCache(1);
+    std::shared_ptr<Cache> cache = sentinel;
+    Status s = Cache::CreateFromString(config_options, value, &cache);
+    EXPECT_TRUE(s.IsInvalidArgument()) << value << " -> " << s.ToString();
+    EXPECT_NE(std::string::npos, s.ToString().find(field))
+        << value << " -> " << s.ToString();
+    EXPECT_EQ(sentinel, cache) << value;
+  }
+  // Any negative value picks the shard bits automatically, as in
+  // ShardedCacheOptions; 0 is the lowest explicit value. 32 MiB picks 3
+  // automatic bits, so automatic and 0 differ.
+  const int kAutoBits = S3FifoCache::DefaultShardBits(size_t{32} << 20);
+  ASSERT_EQ(3, kAutoBits);
+  for (const auto& [value, bits] : std::vector<std::pair<std::string, int>>{
+           {"s3fifo_cache://capacity=32M;num_shard_bits=-1", kAutoBits},
+           {"s3fifo_cache://capacity=32M;num_shard_bits=-2", kAutoBits},
+           {"s3fifo_cache://capacity=32M;num_shard_bits=-100", kAutoBits},
+           {"s3fifo_cache://capacity=32M;num_shard_bits=0", 0}}) {
+    std::shared_ptr<Cache> cache;
+    ASSERT_OK(Cache::CreateFromString(config_options, value, &cache)) << value;
+    ASSERT_NE(nullptr, cache) << value;
+    EXPECT_EQ(bits, static_cast<S3FifoCache*>(cache.get())->GetNumShardBits())
+        << value;
+  }
+}
+
+// kMaxLength caps each shard's reservation (at 2.7 MiB), so a string with a
+// huge capacity builds capped tables: 16 shards at the cap reserve about
+// 43 MiB, which every platform can afford.
+TEST_F(S3FifoCacheTest, CreateFromStringBuildsCappedTables) {
+  const size_t kCappedShardBytes = S3FifoCacheShard::ReservationBytes(SIZE_MAX);
+  // kFirstSlot + homes + the aside head, rounded up to whole groups.
+  EXPECT_EQ(
+      (2 + S3FifoCacheShard::kMaxLength + 1 + 2) / 3 * sizeof(S3FifoSlotGroup),
+      kCappedShardBytes);
+  EXPECT_LT(kCappedShardBytes, size_t{2800} << 10);
+  // A 32-bit size_t: a 1 PiB capacity does not fit.
+  if constexpr (sizeof(size_t) > 4) {
+    ConfigOptions config_options;
+    std::shared_ptr<Cache> cache;
+    ASSERT_OK(Cache::CreateFromString(
+        config_options,
+        "s3fifo_cache://capacity=1125899906842624;num_shard_bits=4", &cache));
+    ASSERT_NE(nullptr, cache);
+    EXPECT_NE(std::string::npos, cache->GetPrintableOptions().find(
+                                     "reserved_homes_per_shard: 65532\n"));
+  }
+}
+
+// The s3fifo_cache:// path shards as MakeSharedCache does: num_shard_bits
+// left at -1 follows S3FifoCache::DefaultShardBits, and an explicit one wins.
+TEST_F(S3FifoCacheTest, CreateFromStringUsesDefaultShardBits) {
+  // {string, expected bits}
+  std::vector<std::pair<std::string, int>> cases = {
+      {"s3fifo_cache://capacity=1M", 0},
+      {"s3fifo_cache://capacity=32M", 3},
+      {"s3fifo_cache://capacity=256M", 6},
+      {"s3fifo_cache://capacity=32M;num_shard_bits=1", 1},
+      {"s3fifo_cache://capacity=1M;num_shard_bits=5", 5},
+  };
+  // 128 capped shards reserve ~341 MiB, committed up front on Windows.
+#if !defined(OS_WIN)
+  if (sizeof(size_t) == 8) {
+    cases.emplace_back("s3fifo_cache://capacity=16G", 7);
+  }
+#endif  // !OS_WIN
+  ConfigOptions config_options;
+  for (const auto& [value, bits] : cases) {
+    SCOPED_TRACE(value);
+    std::shared_ptr<Cache> cache;
+    ASSERT_OK(Cache::CreateFromString(config_options, value, &cache));
+    ASSERT_NE(nullptr, cache);
+    EXPECT_EQ(bits, static_cast<S3FifoCache*>(cache.get())->GetNumShardBits());
+  }
+}
+
+// A block_cache= string builds the selected S3FifoCache, not a fallback,
+// with the options it names. Its policy is covered by the shard tests.
+TEST_F(S3FifoCacheTest, CreateFromStringBuildsSelectedCache) {
+  for (const char* policy :
+       {"kDontChargeCacheMetadata", "kFullChargeCacheMetadata"}) {
+    SCOPED_TRACE(policy);
+    BlockBasedTableOptions table_opts;
+    ASSERT_OK(GetBlockBasedTableOptionsFromString(
+        ConfigOptions(), BlockBasedTableOptions(),
+        std::string("block_cache={s3fifo_cache://capacity=1M;num_shard_bits=2;"
+                    "strict_capacity_limit=true;metadata_charge_policy=") +
+            policy + "}",
+        &table_opts));
+    ASSERT_NE(nullptr, table_opts.block_cache);
+    EXPECT_STREQ("S3FifoCache", table_opts.block_cache->Name());
+    auto* fifo = dynamic_cast<S3FifoCache*>(table_opts.block_cache.get());
+    ASSERT_NE(nullptr, fifo);
+    EXPECT_EQ(size_t{1} << 20, fifo->GetCapacity());
+    EXPECT_EQ(2, fifo->GetNumShardBits());
+    EXPECT_TRUE(fifo->HasStrictCapacityLimit());
+    // Only full metadata charging charges an empty cache for its tables.
+    EXPECT_EQ(std::string(policy) == "kFullChargeCacheMetadata",
+              fifo->GetUsage() > 0);
+  }
+}
+
+// The advertised column-family forms build an S3FifoCache too: the nested
+// block_based_table_factory={block_cache={...}} and blob_cache=, both through
+// GetColumnFamilyOptionsFromString.
+TEST_F(S3FifoCacheTest, ColumnFamilyOptionsStringsBuildS3FifoCache) {
+  ColumnFamilyOptions cf_opts;
+  ASSERT_OK(GetColumnFamilyOptionsFromString(
+      ConfigOptions(), ColumnFamilyOptions(),
+      "block_based_table_factory={block_cache={s3fifo_cache://capacity=1M;"
+      "num_shard_bits=2}};blob_cache={s3fifo_cache://capacity=2M;"
+      "num_shard_bits=1}",
+      &cf_opts));
+  ASSERT_NE(nullptr, cf_opts.table_factory);
+  const auto* table_opts =
+      cf_opts.table_factory->GetOptions<BlockBasedTableOptions>();
+  ASSERT_NE(nullptr, table_opts);
+  auto* block = dynamic_cast<S3FifoCache*>(table_opts->block_cache.get());
+  ASSERT_NE(nullptr, block);
+  EXPECT_EQ(size_t{1} << 20, block->GetCapacity());
+  EXPECT_EQ(2, block->GetNumShardBits());
+  auto* blob = dynamic_cast<S3FifoCache*>(cf_opts.blob_cache.get());
+  ASSERT_NE(nullptr, blob);
+  EXPECT_EQ(size_t{2} << 20, blob->GetCapacity());
+  EXPECT_EQ(1, blob->GetNumShardBits());
+}
+
+// MakeSharedCache applies the string path's rules (ValidateS3FifoCacheOptions)
+// and returns nullptr where Cache::CreateFromString returns InvalidArgument,
+// except for capacity 0, which only the string treats as left out.
+TEST_F(S3FifoCacheTest, MakeSharedCacheValidatesLikeCreateFromString) {
+  S3FifoCacheOptions opts;
+  opts.capacity = 1 << 20;
+  for (int bits : {20, 25}) {
+    opts.num_shard_bits = bits;
+    EXPECT_TRUE(ValidateS3FifoCacheOptions(opts).IsInvalidArgument()) << bits;
+    EXPECT_EQ(nullptr, opts.MakeSharedCache()) << bits;
+  }
+  // Any negative value is automatic, as ShardedCacheOptions documents. 32 MiB
+  // picks 3 automatic bits, so automatic and 0 differ.
+  opts.capacity = size_t{32} << 20;
+  ASSERT_EQ(3, S3FifoCache::DefaultShardBits(opts.capacity));
+  for (int bits : {-1, -2, -100}) {
+    opts.num_shard_bits = bits;
+    EXPECT_OK(ValidateS3FifoCacheOptions(opts)) << bits;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache) << bits;
+    EXPECT_EQ(S3FifoCache::DefaultShardBits(opts.capacity),
+              static_cast<S3FifoCache*>(cache.get())->GetNumShardBits())
+        << bits;
+  }
+  opts.num_shard_bits = -1;
+  opts.capacity = SIZE_MAX;
+  EXPECT_TRUE(ValidateS3FifoCacheOptions(opts).IsInvalidArgument());
+  EXPECT_EQ(nullptr, opts.MakeSharedCache());
+  opts.capacity = 0;
+  EXPECT_OK(ValidateS3FifoCacheOptions(opts));
+  EXPECT_NE(nullptr, opts.MakeSharedCache());
+}
+
+// Strings that worked before never reach the s3fifo_cache:// branch: each
+// builds the same LRUCache as the direct factory, and other URIs still go
+// to the object registry.
+TEST_F(S3FifoCacheTest, CreateFromStringLeavesExistingStringsUnchanged) {
+  ConfigOptions config_options;
+  LRUCacheOptions full(/*capacity*/ 1 << 20, /*num_shard_bits*/ 4,
+                       /*strict_capacity_limit*/ true,
+                       /*high_pri_pool_ratio*/ 0.25);
+  full.low_pri_pool_ratio = 0.125;
+  const std::string full_str =
+      "capacity=1M;num_shard_bits=4;strict_capacity_limit=true;"
+      "high_pri_pool_ratio=0.25;low_pri_pool_ratio=0.125";
+  const std::vector<std::pair<std::string, std::shared_ptr<Cache>>> cases = {
+      {"1M", NewLRUCache(1 << 20)},
+      {"capacity=2M", NewLRUCache(2 << 20)},
+      {full_str, full.MakeSharedCache()},
+      {"{" + full_str + "}", full.MakeSharedCache()},
+  };
+  for (const auto& [value, expected] : cases) {
+    std::shared_ptr<Cache> direct;
+    ASSERT_OK(Cache::CreateFromString(config_options, value, &direct));
+    BlockBasedTableOptions table_opts;
+    ASSERT_OK(GetBlockBasedTableOptionsFromString(
+        config_options, BlockBasedTableOptions(),
+        "block_cache=" +
+            (value.find(';') == std::string::npos || value[0] == '{'
+                 ? value
+                 : "{" + value + "}"),
+        &table_opts));
+    for (const std::shared_ptr<Cache>& actual :
+         {direct, table_opts.block_cache}) {
+      auto* lru = dynamic_cast<LRUCache*>(actual.get());
+      auto* want = static_cast<LRUCache*>(expected.get());
+      ASSERT_NE(nullptr, lru) << value;
+      EXPECT_STREQ("LRUCache", lru->Name());
+      EXPECT_EQ(want->GetCapacity(), lru->GetCapacity()) << value;
+      EXPECT_EQ(want->GetNumShardBits(), lru->GetNumShardBits()) << value;
+      EXPECT_EQ(want->HasStrictCapacityLimit(), lru->HasStrictCapacityLimit());
+      EXPECT_EQ(want->GetHashSeed(), lru->GetHashSeed()) << value;
+      EXPECT_EQ(want->GetHighPriPoolRatio(), lru->GetHighPriPoolRatio());
+      EXPECT_EQ(want->GetShard(0).GetLowPriPoolRatio(),
+                lru->GetShard(0).GetLowPriPoolRatio());
+    }
+  }
+
+  for (const char* uri : {"foo://bar", "my_s3fifo_cache://capacity=1"}) {
+    std::shared_ptr<Cache> sentinel = NewLRUCache(1);
+    std::shared_ptr<Cache> cache = sentinel;
+    Status s = Cache::CreateFromString(config_options, uri, &cache);
+    EXPECT_FALSE(s.IsInvalidArgument()) << s.ToString();
+    EXPECT_EQ(sentinel, cache);
+  }
+}
+
 // Values that detect use after free and double free: the deleter marks the
 // value dead before freeing it, and holders check that what they read is
 // alive and belongs to the key they looked up. LiveValues() counts the
@@ -7431,6 +7788,8 @@ TEST_F(S3FifoCacheTest, TableCappedAt16BitSlotIndexes) {
   // gets them all; one worth 65533, just above it, gets the cap (65532).
   EXPECT_EQ(65531, S3FifoCacheShard::MaxLengthFor(65531 * 64));
   EXPECT_EQ(65532, S3FifoCacheShard::MaxLengthFor(65533 * 64));
+  // kFirstSlot + kMaxLength + 1 slots, in whole 128-byte groups.
+  EXPECT_EQ(21845 * 128, S3FifoCacheShard::ReservationBytes(SIZE_MAX));
 
   NewCache(/*capacity*/ 64 << 20);
   std::string printable;
