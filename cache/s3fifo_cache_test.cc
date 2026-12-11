@@ -5,7 +5,11 @@
 
 #include "cache/s3fifo_cache.h"
 
+#include <algorithm>
 #include <atomic>
+#ifndef OS_WIN
+#include <pthread.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -29,6 +33,7 @@
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/random.h"
+#include "util/thread_local.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -250,6 +255,40 @@ class S3FifoCacheTest : public testing::Test {
       }
     }
     return false;
+  }
+
+  // Probation's charge, and the part of it no handle pins, from a walk of
+  // the queue (to check the counters against).
+  struct ProbationWalk {
+    size_t charge = 0;
+    size_t unpinned = 0;
+  };
+  ProbationWalk WalkProbation() {
+    ProbationWalk walk;
+    S3FifoHandle* fifo;
+    cache_->TEST_GetProbationList(&fifo);
+    for (S3FifoHandle* h = cache_->TEST_Next(fifo); h != fifo;
+         h = cache_->TEST_Next(h)) {
+      walk.charge += h->TotalCharge();
+      if (!h->HasRefs()) {
+        walk.unpinned += h->TotalCharge();
+      }
+    }
+    return walk;
+  }
+
+  // Capacity 100: big (80, hit twice) is promoted to resident by the probation
+  // pass of the last insert, which also evicts p0; probation holds p1..p19
+  // and t (20, against a budget of 12).
+  void PromoteBigOverFullProbation() {
+    NewCache(/*capacity*/ 100);
+    ASSERT_OK(Insert("big", /*charge*/ 80));
+    HitNTimes("big", 2);
+    for (int i = 0; i < 20; ++i) {
+      ASSERT_OK(Insert("p" + std::to_string(i)));
+    }
+    ASSERT_OK(Insert("t"));
+    ASSERT_FALSE(InProbationForTest("big"));
   }
 
   void InsertN(const std::string& prefix, int n) {
@@ -2186,6 +2225,46 @@ TEST_F(S3FifoCacheTest, ProbationBudgetCountsIncomingCharge) {
   EXPECT_TRUE(ContainsForTest("x"));
 }
 
+// Long-lived pins in probation (cache reservations, pinned index/filter
+// blocks) do not count toward the budget: with 13 pins over a budget of 12
+// the resident clock still runs, so a stale resident entry is evicted
+// rather than the next unpinned probation entry.
+TEST_F(S3FifoCacheTest, PinnedProbationEntriesDoNotHoldBudget) {
+  NewCache(/*capacity*/ 100);
+  std::vector<S3FifoHandle*> pins;
+  for (int i = 0; i < 13; i++) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("pin" + std::to_string(i), /*charge*/ 1, &h));
+    pins.push_back(h);
+  }
+  for (int i = 0; i < 80; i++) {
+    std::string hot = "h" + std::to_string(i);
+    EXPECT_OK(Insert(hot));
+    HitNTimes(hot, 2);
+  }
+  for (int i = 0; i < 7; i++) {
+    EXPECT_OK(Insert("c" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Resident is empty, so probation goes first: promotes h0..h79, evicts c0.
+  EXPECT_OK(Insert("x0"));
+  EXPECT_FALSE(ContainsForTest("c0"));
+  // Probation holds c1..c6, x0 and the 13 pins: 20 linked, 7 unpinned.
+  EXPECT_EQ(20, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(7, cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_EQ(12, cache_->TEST_GetProbationBudget());
+  // Unpinned probation is within budget, so resident pays: h0 is at freq 0
+  // after promotion and is evicted; c1 survives.
+  EXPECT_OK(Insert("x1"));
+  EXPECT_FALSE(ContainsForTest("h0"));
+  EXPECT_TRUE(ContainsForTest("c1"));
+  EXPECT_TRUE(ContainsForTest("x1"));
+  for (S3FifoHandle* h : pins) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
+
 // Promotion moves charge out of probation only; usage and pinned usage
 // are unchanged. A pinned bystander keeps pinned usage nonzero across it.
 TEST_F(S3FifoCacheTest, PromotionPreservesUsageAndPinnedUsage) {
@@ -2340,6 +2419,222 @@ TEST_F(S3FifoCacheTest, ProbationEntryCounterMatchesQueue) {
   EXPECT_GT(cache_->TEST_GetProbationEntries(), 0);
 }
 
+// SetCapacity folds every thread's pin counts before choosing which queue
+// evicts first, so pins another thread's lock-free hits took since the last
+// fold are counted.
+TEST_F(S3FifoCacheTest, SetCapacityFoldsOtherThreadsPins) {
+  PromoteBigOverFullProbation();
+
+  // Another thread pins p1..p15 with lock-free hits, which only its own
+  // ReaderSlot records until the shard folds it.
+  std::promise<void> pinned;
+  std::promise<void> release;
+  port::Thread pinner([&] {
+    std::vector<S3FifoHandle*> handles;
+    for (int i = 1; i <= 15; ++i) {
+      handles.push_back(Lookup("p" + std::to_string(i)));
+    }
+    pinned.set_value();
+    release.get_future().wait();
+    for (S3FifoHandle* h : handles) {
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+  });
+  pinned.get_future().wait();
+
+  // Unpinned probation is 5, under budget, so resident (big) pays. Without
+  // the pins it would look like 20 and probation would pay first, evicting
+  // p16..p19 and t.
+  cache_->SetCapacity(90);
+  EXPECT_FALSE(ContainsForTest("big"));
+  EXPECT_TRUE(ContainsForTest("p16"));
+  EXPECT_TRUE(ContainsForTest("t"));
+  release.set_value();
+  pinner.join();
+}
+
+// A thread that releases pins another thread's lock-free hits took since
+// the last fold reads its own share live, below zero, against others'
+// shares from the fold. That must count as nothing pinned, not everything:
+// probation (20, all unpinned, against a budget of 12) still pays, and the
+// hot resident entry stays.
+TEST_F(S3FifoCacheTest, CrossThreadReleaseKeepsProbationPaying) {
+  PromoteBigOverFullProbation();
+  std::vector<S3FifoHandle*> handles;
+  port::Thread pinner([&] {
+    for (int i = 1; i <= 15; ++i) {
+      handles.push_back(Lookup("p" + std::to_string(i)));
+    }
+  });
+  pinner.join();
+  // Released here, before the shard folds the pinner's ReaderSlot.
+  for (S3FifoHandle* h : handles) {
+    ASSERT_NE(nullptr, h);
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  ASSERT_OK(Insert("x"));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_FALSE(ContainsForTest("p1"));
+}
+
+#ifndef NDEBUG
+// An insert with a handle and the lock-free Release that ends its pin must
+// credit the same place. Both go to the inserting thread's ReaderSlot, so
+// the pin nets to zero there and no other thread sees it after the
+// Release. Crediting the insert to the shared probation_pinned_usage_
+// instead would leave every other thread counting the released pins as
+// pinned until the next fold, so they would let resident pay while
+// probation is over its budget.
+TEST_F(S3FifoCacheTest, InsertPinCreditedToInsertingThread) {
+  NewCache(/*capacity*/ 1000);
+  // Hit twice, so the first probation pass promotes all 87 to resident.
+  for (int i = 0; i < 87; ++i) {
+    const std::string key = "hot" + std::to_string(i);
+    ASSERT_OK(Insert(key, /*charge*/ 10));
+    HitNTimes(key, 2);
+  }
+  for (int i = 0; i < 13; ++i) {
+    ASSERT_OK(Insert("cold" + std::to_string(i), /*charge*/ 10));
+  }
+  // Full: promotes hot0..hot86 and evicts cold0. Probation holds cold1..
+  // cold12 and c13: 130 of charge, over the budget of 12% of 1000.
+  ASSERT_OK(Insert("c13", /*charge*/ 10));
+  ASSERT_EQ(130, cache_->TEST_GetProbationUsage());
+  ASSERT_EQ(120, cache_->TEST_GetProbationBudget());
+  for (int i = 0; i < 87; ++i) {
+    ASSERT_FALSE(InProbationForTest("hot" + std::to_string(i)));
+    HitNTimes("hot" + std::to_string(i), 1);
+  }
+
+  std::atomic<int> folds{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::FoldReaderSlots:AfterWalk",
+      [&](void*) { folds.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // Erasing an absent key changes nothing but counts toward the periodic
+  // fold. Stop right after one, so the 14 inserts below fit before the next
+  // (at most one per kReclaimInterval = 16 locked calls).
+  for (int i = 0; i < 64 && folds.load() == 0; ++i) {
+    Erase("absent");
+  }
+  ASSERT_EQ(1, folds.load());
+
+  // Each insert finds probation over budget and evicts its head, so
+  // probation keeps 130 of charge: cold1..c13 leave, h0..h12 stay.
+  port::Thread helper([&] {
+    for (int i = 0; i < 13; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("h" + std::to_string(i), /*charge*/ 10, &h));
+      ASSERT_NE(nullptr, h);
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+  });
+  helper.join();
+  ASSERT_TRUE(ContainsForTest("h0"));
+  ASSERT_EQ(130, cache_->TEST_GetProbationUsage());
+
+  // Nothing is pinned, so probation (130 against 120) pays first and its
+  // head h0 goes. 130 of stale pins would make probation look fully pinned
+  // (no unpinned charge, so within budget) and send the eviction to resident.
+  ASSERT_OK(Insert("x", /*charge*/ 10));
+  EXPECT_EQ(1, folds.load());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_FALSE(ContainsForTest("h0"));
+  for (int i = 0; i < 87; ++i) {
+    EXPECT_TRUE(ContainsForTest("hot" + std::to_string(i))) << i;
+  }
+}
+#endif  // !NDEBUG
+
+// The periodic fold reads the ReaderSlots outside mutex_, then applies its
+// reading under the lock: another thread's lock-free pins reach
+// folded_slot_sum_ through inserts alone, without SetCapacity or a test
+// getter folding.
+TEST_F(S3FifoCacheTest, DeferredFoldReachesFoldedSum) {
+  NewCache(/*capacity*/ 1000);
+  for (int i = 1; i <= 15; ++i) {
+    ASSERT_OK(Insert("p" + std::to_string(i)));
+  }
+  std::promise<void> pinned;
+  std::promise<void> release;
+  port::Thread pinner([&] {
+    std::vector<S3FifoHandle*> handles;
+    for (int i = 1; i <= 15; ++i) {
+      handles.push_back(Lookup("p" + std::to_string(i)));
+    }
+    pinned.set_value();
+    release.get_future().wait();
+    for (S3FifoHandle* h : handles) {
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+  });
+  pinned.get_future().wait();
+  EXPECT_EQ(0, cache_->TEST_GetFoldedSlotSum());
+  // Enough locked calls for a fold to be read and then applied.
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_OK(Insert("x" + std::to_string(i)));
+  }
+  EXPECT_EQ(15, cache_->TEST_GetFoldedSlotSum());
+  release.set_value();
+  pinner.join();
+}
+
+#ifndef NDEBUG
+// The periodic fold reads every ReaderSlot line, a walk that grows with the
+// process's threads, so it must not hold mutex_. Right after the walk, before
+// the fold takes the lock to apply its reading, a probe thread tries the
+// shard lock: it gets it unless the walk held it. folly's try_lock may fail
+// spuriously, so the probe retries; a held lock fails every try.
+TEST_F(S3FifoCacheTest, PeriodicFoldRunsOutsideShardLock) {
+  NewCache(/*capacity*/ 1000);
+  // The first insert allocates this thread's ReaderSlot chunk.
+  ASSERT_OK(Insert("p"));
+  S3FifoHandle* h = Lookup("p");
+  ASSERT_NE(nullptr, h);
+  int folds = 0;
+  int held = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::FoldReaderSlots:AfterWalk", [&](void*) {
+        ++folds;
+        bool acquired = false;
+        port::Thread probe([this, &acquired] {
+          DMutex& mu = cache_->TEST_GetMutex();
+          for (int i = 0; i < 1000 && !acquired; ++i) {
+#ifdef USE_FOLLY
+            auto proxy = mu.try_lock();
+            if (proxy) {
+              mu.unlock(std::move(proxy));
+              acquired = true;
+            }
+#else
+            if (mu.try_lock()) {
+              mu.unlock();
+              acquired = true;
+            }
+#endif
+            if (!acquired) {
+              std::this_thread::yield();
+            }
+          }
+        });
+        probe.join();
+        if (!acquired) {
+          ++held;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (int i = 0; i < 64; ++i) {
+    ASSERT_OK(Insert("k" + std::to_string(i)));
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_FALSE(cache_->Release(h, true, false));
+  EXPECT_GE(folds, 1);
+  EXPECT_EQ(0, held);
+}
+#endif  // !NDEBUG
+
 // The budget is exact on small capacities, never overflows, and rounds
 // to zero (probation-first) on tiny shards.
 TEST_F(S3FifoCacheTest, ProbationBudgetArithmetic) {
@@ -2431,6 +2726,117 @@ TEST_F(S3FifoCacheTest, ProbationBudgetBaseIsEntryCharge) {
             cache_->TEST_GetProbationBudget());
 }
 
+// probation_entries_ follows the entries that belong to probation, in its
+// queue or set aside, through every way an entry joins, moves within or
+// leaves it: insert, pinned rotation, set-aside and return, promotion,
+// eviction, Erase of a queued or set-aside entry (pinned or not), and
+// EraseUnRefEntries. The unpinned count leaves out exactly the pinned ones.
+TEST_F(S3FifoCacheTest, ProbationEntryCountFollowsQueue) {
+  NewCache(/*capacity*/ 300);
+  auto expect_count_matches = [this](const char* step) {
+    SCOPED_TRACE(step);
+    EXPECT_EQ(cache_->TEST_CountProbationEntries(),
+              cache_->TEST_GetProbationEntries());
+  };
+  for (int i = 0; i < 300; i++) {
+    ASSERT_OK(Insert("p" + std::to_string(i)));
+  }
+  expect_count_matches("inserted");
+  // Pin the oldest 100, more than kPinnedRotationsPerPass, so an eviction
+  // pass rotates 64 of them and sets the rest aside.
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 100; i++) {
+    S3FifoHandle* h = Lookup("p" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    pinned.push_back(h);
+  }
+  EXPECT_EQ(200, cache_->TEST_GetProbationUnpinnedEntries());
+  ASSERT_OK(Insert("x0"));
+  ASSERT_GT(cache_->TEST_GetAsideSize(), 0);
+  expect_count_matches("set aside");
+  // Erase a pinned entry in each place, then an unpinned queued one.
+  cache_->Erase("p0", S3FifoCacheShard::ComputeHash("p0", 0));
+  cache_->Erase("p99", S3FifoCacheShard::ComputeHash("p99", 0));
+  cache_->Erase("p150", S3FifoCacheShard::ComputeHash("p150", 0));
+  expect_count_matches("erased");
+  // Two pinned entries were erased, so 98 of the probation entries are
+  // pinned.
+  EXPECT_EQ(cache_->TEST_GetProbationEntries() - 98,
+            cache_->TEST_GetProbationUnpinnedEntries());
+  for (S3FifoHandle* h : pinned) {
+    cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false);
+  }
+  EXPECT_EQ(cache_->TEST_GetProbationEntries(),
+            cache_->TEST_GetProbationUnpinnedEntries());
+  // Hit some entries twice so the next passes promote them, then evict: the
+  // aside entries return to probation as they are checked.
+  for (int i = 200; i < 230; i++) {
+    HitNTimes("p" + std::to_string(i), 2);
+  }
+  for (int i = 1; i < 400; i++) {
+    ASSERT_OK(Insert("x" + std::to_string(i)));
+  }
+  EXPECT_EQ(0, cache_->TEST_GetAsideSize());
+  expect_count_matches("returned, promoted and evicted");
+  // An insert with a handle pins its entry; the last Release with
+  // erase_if_last_ref (ReleaseLocked) both unpins and removes it.
+  S3FifoHandle* w = nullptr;
+  ASSERT_OK(Insert("w", /*charge*/ 1, &w));
+  ASSERT_NE(nullptr, w);
+  ASSERT_TRUE(InProbationForTest("w"));
+  EXPECT_EQ(cache_->TEST_GetProbationEntries() - 1,
+            cache_->TEST_GetProbationUnpinnedEntries());
+  EXPECT_TRUE(cache_->Release(w, /*useful*/ true, /*erase_if_last_ref*/ true));
+  EXPECT_EQ(cache_->TEST_GetProbationEntries(),
+            cache_->TEST_GetProbationUnpinnedEntries());
+  expect_count_matches("inserted pinned, released with erase");
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(0, cache_->TEST_GetProbationEntries());
+  expect_count_matches("emptied");
+}
+
+// At the occupancy limit the queue choice counts only unpinned probation
+// entries, as the charge budget counts only unpinned charge. Pinned entries
+// still in the queue (not yet set aside) would otherwise keep probation first,
+// and every eviction there would rotate up to kPinnedRotationsPerPass of them
+// before freeing a slot.
+TEST_F(S3FifoCacheTest, OccupancyLimitSkipsPinnedProbationEntries) {
+  // 1 MiB reserves 16384 homes, so the table stops at 9830 entries, and 12%
+  // of them is 1179.
+  NewCache(/*capacity*/ 1 << 20);
+  for (int i = 0; i < 8000; i++) {
+    const std::string key = "r" + std::to_string(i);
+    ASSERT_OK(Insert(key));
+    HitNTimes(key, 2);
+  }
+  for (int i = 0; i < 1830; i++) {
+    ASSERT_OK(Insert("f" + std::to_string(i)));
+  }
+  ASSERT_EQ(9830, cache_->GetOccupancyCount());
+  // At the limit with resident empty: the pass promotes every r and evicts
+  // f0, leaving 1830 entries in probation.
+  ASSERT_OK(Insert("g"));
+  ASSERT_FALSE(LookupBool("f0"));
+  ASSERT_EQ(1830, cache_->TEST_GetProbationSize());
+  // Pin 1500 of them where no pass has visited them yet: 330 unpinned stay.
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 1; i <= 1500; i++) {
+    S3FifoHandle* h = Lookup("f" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    pinned.push_back(h);
+  }
+  ASSERT_EQ(330, cache_->TEST_GetProbationUnpinnedEntries());
+  // 330 unpinned entries plus the incoming one are under 1179: resident
+  // evicts first, its oldest entry r0, and probation is not walked.
+  ASSERT_OK(Insert("n0"));
+  EXPECT_EQ(0, cache_->TEST_GetAsideSize());
+  EXPECT_FALSE(LookupBool("r0"));
+  EXPECT_TRUE(LookupBool("f1501"));
+  for (S3FifoHandle* h : pinned) {
+    cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false);
+  }
+}
+
 // An entry larger than the whole probation budget waits in probation like
 // any other and is promoted or evicted on its turn; the bound never
 // splits, refuses, or spins on it.
@@ -2462,6 +2868,114 @@ TEST_F(S3FifoCacheTest, SingleEntryExceedsProbationBudget) {
   EXPECT_FALSE(ContainsForTest("f0"));
   EXPECT_EQ(80, cache_->TEST_GetProbationUsage());
   EXPECT_EQ(100, cache_->GetUsage());
+}
+
+// With probation fully pinned, eviction terminates: with resident empty it
+// evicts nothing; with resident entries it evicts from resident, which goes
+// first since pinned probation charge does not count toward the budget, or
+// second when the incoming charge alone puts probation over the budget (its
+// pass frees nothing).
+TEST_F(S3FifoCacheTest, FullyPinnedProbationOverBudgetTerminates) {
+  NewCache(/*capacity*/ 100);
+  for (int i = 0; i < 100; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->TEST_GetProbationUsage());
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 100; i++) {
+    S3FifoHandle* h = Lookup("p" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    pinned.push_back(h);
+  }
+  // Probation over budget and fully pinned, resident empty: terminates,
+  // evicts nothing, drops the insert.
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("x"));
+  EXPECT_EQ(100, cache_->GetUsage());
+  for (S3FifoHandle* h : pinned) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+
+  // Probation fully pinned with an evictable resident entry: pinned
+  // probation charge does not count toward the budget, so resident goes
+  // first and covers.
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("r"));
+  HitNTimes("r", 2);
+  for (int i = 0; i < 99; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_OK(Insert("t"));
+  // Promotes r, evicts p0.
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_FALSE(ContainsForTest("p0"));
+  std::vector<S3FifoHandle*> pinned2;
+  for (int i = 1; i < 99; i++) {
+    S3FifoHandle* h = Lookup("p" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    pinned2.push_back(h);
+  }
+  S3FifoHandle* ht = Lookup("t");
+  ASSERT_NE(nullptr, ht);
+  pinned2.push_back(ht);
+  // Probation holds 99, all pinned, so its unpinned charge (0) is within
+  // the budget; resident r is unpinned.
+  EXPECT_EQ(99, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(0, cache_->TEST_GetProbationUnpinnedUsage());
+  const uint64_t rotations = cache_->GetStats().pinned_rotations;
+  const uint64_t set_aside = cache_->GetStats().set_aside;
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("r"));
+  EXPECT_TRUE(ContainsForTest("p1"));
+  // No probation pass ran.
+  EXPECT_EQ(rotations, cache_->GetStats().pinned_rotations);
+  EXPECT_EQ(set_aside, cache_->GetStats().set_aside);
+  for (S3FifoHandle* h : pinned2) {
+    cache_->Release(h, true, false);
+  }
+
+  // Probation fully pinned again, but the incoming entry's charge (13) is
+  // over the budget of 12 by itself, so probation goes first: its pass
+  // rotates 64 pinned entries, sets the other 23 aside and frees nothing,
+  // and resident covers by evicting r.
+  NewCache(/*capacity*/ 100);
+  EXPECT_EQ(12, cache_->TEST_GetProbationBudget());
+  EXPECT_OK(Insert("r", /*charge*/ 13));
+  HitNTimes("r", 2);
+  for (int i = 0; i < 87; i++) {
+    EXPECT_OK(Insert("p" + std::to_string(i)));
+  }
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_OK(Insert("t"));
+  // Resident is empty, so probation goes first: promotes r, evicts p0.
+  EXPECT_FALSE(InProbationForTest("r"));
+  EXPECT_TRUE(ContainsForTest("r"));
+  EXPECT_FALSE(ContainsForTest("p0"));
+  std::vector<S3FifoHandle*> pinned3;
+  for (int i = 1; i < 87; i++) {
+    S3FifoHandle* h = Lookup("p" + std::to_string(i));
+    ASSERT_NE(nullptr, h);
+    pinned3.push_back(h);
+  }
+  ht = Lookup("t");
+  ASSERT_NE(nullptr, ht);
+  pinned3.push_back(ht);
+  EXPECT_EQ(87, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(0, cache_->TEST_GetProbationUnpinnedUsage());
+  const uint64_t rotations3 = cache_->GetStats().pinned_rotations;
+  const uint64_t set_aside3 = cache_->GetStats().set_aside;
+  EXPECT_OK(Insert("x", /*charge*/ 13));
+  EXPECT_EQ(rotations3 + 64, cache_->GetStats().pinned_rotations);
+  EXPECT_EQ(set_aside3 + 23, cache_->GetStats().set_aside);
+  EXPECT_FALSE(ContainsForTest("r"));
+  EXPECT_TRUE(ContainsForTest("x"));
+  EXPECT_TRUE(ContainsForTest("p1"));
+  EXPECT_EQ(100, cache_->GetUsage());
+  for (S3FifoHandle* h : pinned3) {
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  }
 }
 
 // When resident, tried first, frees nothing and the probation fallback only
@@ -2945,7 +3459,7 @@ void HitLoop(S3FifoCacheTest* t, int rounds) {
 
 // Lookup (hit or miss), Ref and a Release that does not erase never take
 // the shard lock: another thread completes them while this one holds it,
-// including registering its thread's reader.
+// including registering its reader slot.
 TEST_F(S3FifoCacheTest, HitsNeverTakeShardLock) {
   PopulateBothQueues(this);
   bool completed = false;
@@ -2959,8 +3473,8 @@ TEST_F(S3FifoCacheTest, HitsNeverTakeShardLock) {
   EXPECT_TRUE(completed);
 }
 
-// Hits write no byte of the shard object: only the entries and the
-// thread's reader change.
+// Once the thread's reader slot exists, hits write no byte of the shard
+// object: only the entries and the slot change.
 TEST_F(S3FifoCacheTest, HitsWriteNoShardState) {
   PopulateBothQueues(this);
   HitLoop(this, 1);
@@ -2999,6 +3513,79 @@ TEST_F(S3FifoCacheTest, GettersTakeNoLock) {
   EXPECT_EQ(10, usage);
   EXPECT_EQ(10, occupancy);
   EXPECT_EQ(homes, addresses);
+}
+
+// After a multi-threaded run of lock-free and locked ref changes, pinned
+// usage and unpinned probation charge match a walk of the queues, both while
+// some handles are still held and after all are released.
+TEST_F(S3FifoCacheTest, ConcurrentRefChangesKeepCountersExact) {
+  NewCache(/*capacity*/ 300);
+  constexpr int kThreads = 6;
+  std::vector<std::vector<S3FifoHandle*>> held(kThreads);
+  std::vector<port::Thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([this, t, &held] {
+      Random rnd(1000 + t);
+      std::vector<S3FifoHandle*>& mine = held[t];
+      for (int i = 0; i < 20000; ++i) {
+        const std::string key = "k" + std::to_string(rnd.Uniform(120));
+        const uint32_t op = rnd.Uniform(10);
+        if (op < 6) {
+          S3FifoHandle* h = Lookup(key);
+          if (h != nullptr) {
+            mine.push_back(h);
+          }
+        } else if (op < 8) {
+          S3FifoHandle* h = nullptr;
+          EXPECT_OK(
+              Insert(key, 1 + rnd.Uniform(4), rnd.OneIn(2) ? &h : nullptr));
+          if (h != nullptr) {
+            mine.push_back(h);
+          }
+        } else if (op == 8) {
+          Erase(key);
+        } else if (!mine.empty()) {
+          const size_t idx = rnd.Uniform(static_cast<int>(mine.size()));
+          cache_->Release(mine[idx], true, rnd.OneIn(8));
+          mine[idx] = mine.back();
+          mine.pop_back();
+        }
+        if (mine.size() > 6) {
+          cache_->Release(mine.front(), true, false);
+          mine.erase(mine.begin());
+        }
+      }
+    });
+  }
+  for (port::Thread& thread : threads) {
+    thread.join();
+  }
+
+  auto check = [&] {
+    std::set<S3FifoHandle*> distinct;
+    for (const auto& mine : held) {
+      distinct.insert(mine.begin(), mine.end());
+    }
+    size_t pinned = 0;
+    for (S3FifoHandle* h : distinct) {
+      pinned += h->TotalCharge();
+    }
+    const ProbationWalk walk = WalkProbation();
+    EXPECT_EQ(pinned, cache_->GetPinnedUsage());
+    EXPECT_EQ(walk.charge, cache_->TEST_GetProbationUsage());
+    EXPECT_EQ(walk.unpinned, cache_->TEST_GetProbationUnpinnedUsage());
+  };
+  check();
+  // Released from a thread that did not take most of these refs.
+  for (auto& mine : held) {
+    for (S3FifoHandle* h : mine) {
+      cache_->Release(h, true, false);
+    }
+    mine.clear();
+  }
+  check();
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
 }
 
 #ifndef NDEBUG
@@ -3288,6 +3875,58 @@ TEST_F(S3FifoCacheTest, CacheReportsReclaimWaits) {
   EXPECT_TRUE(reported);
 }
 
+// Attribution: a lock-free 0 <-> 1 ref change is credited to the queue in
+// its own CAS snapshot, even when the lock holder moves the entry before
+// the credit lands: a Release that unpins a probation entry promoted
+// before it credits, and a Lookup that pins a probation entry erased
+// before it credits.
+TEST_F(S3FifoCacheTest, RefChangesCreditTheirSnapshotQueue) {
+  auto expect_counters_match_walk = [&] {
+    EXPECT_EQ(WalkProbation().unpinned,
+              cache_->TEST_GetProbationUnpinnedUsage());
+  };
+  // Release vs promotion. Capacity 10, budget 1: p is hit twice and pinned;
+  // c0..c8 fill the shard.
+  NewCache(/*capacity*/ 10);
+  ASSERT_OK(Insert("p"));
+  HitNTimes("p", 2);
+  S3FifoHandle* p = Lookup("p");
+  ASSERT_NE(nullptr, p);
+  InsertN("c", 9);
+  RunWhileParked(
+      "S3FifoCacheShard::Release:AfterUnref",
+      [&] { EXPECT_FALSE(cache_->Release(p, true, false)); },
+      [&] {
+        // p is unpinned now, so this insert's probation pass promotes it.
+        ASSERT_OK(Insert("x"));
+        ASSERT_FALSE(InProbationForTest("p"));
+        ASSERT_TRUE(ContainsForTest("p"));
+      });
+  expect_counters_match_walk();
+
+  // Lookup vs Erase: q is in probation with unpinned company, and a
+  // bystander probation entry b stays pinned throughout, so a credit landing
+  // in the wrong queue shows as a mismatch instead of being clamped away as
+  // "nothing pinned".
+  NewCache(/*capacity*/ 10);
+  ASSERT_OK(Insert("q"));
+  ASSERT_OK(Insert("r"));
+  ASSERT_OK(Insert("b"));
+  S3FifoHandle* b = Lookup("b");
+  ASSERT_NE(nullptr, b);
+  S3FifoHandle* q = nullptr;
+  RunWhileParked(
+      "S3FifoCacheShard::Lookup:AfterRef", [&] { q = Lookup("q"); },
+      [&] { Erase("q"); });
+  ASSERT_NE(nullptr, q);
+  expect_counters_match_walk();
+  EXPECT_TRUE(cache_->Release(q, true, false));
+  expect_counters_match_walk();
+  EXPECT_EQ(1, cache_->GetPinnedUsage());
+  EXPECT_FALSE(cache_->Release(b, true, false));
+  expect_counters_match_walk();
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+}
 #endif  // !NDEBUG
 
 // Many threads mix Lookup, Release (some erasing), Insert with and
@@ -4146,12 +4785,14 @@ TEST_F(S3FifoCacheTest, AsideEntriesReturnOnceUnpinned) {
     }
     return keys;
   }());
+  EXPECT_EQ(200, cache_->TEST_GetProbationUsage());
   EXPECT_EQ(200, cache_->GetPinnedUsage());
 
   // Aside entries are found, and erased while pinned.
   EXPECT_TRUE(LookupBool("p150"));
   Erase("p160");
   EXPECT_FALSE(LookupBool("p160"));
+  EXPECT_EQ(199, cache_->TEST_GetProbationUsage());
   EXPECT_EQ(200, cache_->GetPinnedUsage());
   EXPECT_TRUE(cache_->Release(pinned[160], true, false));
 
@@ -4175,12 +4816,15 @@ TEST_F(S3FifoCacheTest, AsideEntriesReturnOnceUnpinned) {
   EXPECT_FALSE(ContainsForTest("p151"));
   EXPECT_EQ(197, cache_->GetOccupancyCount());
   EXPECT_EQ(197, cache_->GetPinnedUsage());
+  EXPECT_EQ(197, cache_->TEST_GetProbationUsage());
   for (int i = 0; i < 200; ++i) {
     if (i != 150 && i != 151 && i != 160) {
       EXPECT_FALSE(cache_->Release(pinned[i], true, false));
     }
   }
   EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_EQ(197, cache_->TEST_GetProbationUsage());
+  EXPECT_EQ(197, cache_->TEST_GetProbationUnpinnedUsage());
 }
 
 // Entries set aside while pinned stay within eviction's reach once
@@ -4884,6 +5528,517 @@ TEST_F(S3FifoCacheTest, ModestPinCountSetsNothingAside) {
   EXPECT_EQ(0, cache_->GetPinnedUsage());
 }
 
+#ifndef OS_WIN
+namespace {
+struct ExitWork {
+  S3FifoCacheShard* cache;
+  S3FifoHandle* pinned_at_exit;
+  std::string lookup_key;
+};
+
+// Releases the handle its thread pinned, then pins and releases another
+// probation entry. Runs as a pthread key destructor, after the thread's C++
+// thread_local destructors and after ThreadLocalPtr's own exit handler.
+void RefChangesAtExit(void* arg) {
+  auto* work = static_cast<ExitWork*>(arg);
+  if (work->pinned_at_exit != nullptr) {
+    work->cache->Release(work->pinned_at_exit, true, false);
+  }
+  const std::string& key = work->lookup_key;
+  S3FifoHandle* h =
+      work->cache->Lookup(key, S3FifoCacheShard::ComputeHash(key, 0), nullptr,
+                          nullptr, Cache::Priority::LOW, nullptr);
+  if (h != nullptr) {
+    work->cache->Release(h, true, false);
+  }
+}
+}  // namespace
+
+// Lookups and Releases of probation entries from a thread that is exiting
+// must not touch per-thread state the thread no longer owns, and must keep
+// pinned and unpinned-probation charge exact.
+TEST_F(S3FifoCacheTest, RefChangesAtThreadExitStayExact) {
+  NewCache(/*capacity*/ 100);
+  ASSERT_OK(Insert("a"));
+  ASSERT_OK(Insert("b"));
+  ASSERT_OK(Insert("c"));
+  S3FifoHandle* bystander = Lookup("c");
+  ASSERT_NE(nullptr, bystander);
+  // Another component's thread-local state, set up before the key below, as
+  // in a process where RocksDB's ThreadLocalPtr exit handler runs first.
+  ThreadLocalPtr other_component;
+  pthread_key_t key;
+  ASSERT_EQ(0, pthread_key_create(&key, &RefChangesAtExit));
+
+  ExitWork used_before{cache_, nullptr, "b"};
+  std::thread first([&] {
+    other_component.Reset(&used_before);
+    // Pins a probation entry, released only at exit.
+    used_before.pinned_at_exit = Lookup("a");
+    ASSERT_NE(nullptr, used_before.pinned_at_exit);
+    pthread_setspecific(key, &used_before);
+  });
+  first.join();
+  // This thread pins c throughout: a credit the exiting thread lost would
+  // otherwise make the pinned sums negative, which reads as "nothing
+  // pinned", exactly what an unpinned shard expects.
+  EXPECT_EQ(1, cache_->GetPinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationUsage() - 1,
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationEntries() - 1,
+            cache_->TEST_GetProbationUnpinnedEntries());
+  EXPECT_FALSE(cache_->Release(bystander, true, false));
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationUsage(),
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationEntries(),
+            cache_->TEST_GetProbationUnpinnedEntries());
+  ASSERT_EQ(0, pthread_key_delete(key));
+}
+
+namespace {
+struct InsertAtExitWork {
+  S3FifoCacheShard* cache = nullptr;
+  S3FifoHandle* handed_out = nullptr;
+};
+
+// Runs as a pthread key destructor, after the thread released its reader,
+// so each insert with a handle credits the locked counters.
+void InsertsWithHandleAtExit(void* arg) {
+  auto* work = static_cast<InsertAtExitWork*>(arg);
+  S3FifoCacheShard* cache = work->cache;
+  auto insert = [cache](const std::string& key, S3FifoHandle** h) {
+    return cache->Insert(key, S3FifoCacheShard::ComputeHash(key, 0), nullptr,
+                         &kNoopCacheItemHelper, /*charge*/ 1, h,
+                         Cache::Priority::LOW);
+  };
+  S3FifoHandle* h = nullptr;
+  // Unpinned by a lock-free Release: the slotless atomics.
+  EXPECT_OK(insert("e1", &h));
+  EXPECT_FALSE(cache->Release(h, true, false));
+  // Unpinned by ReleaseLocked: the locked counters.
+  EXPECT_OK(insert("e2", &h));
+  EXPECT_TRUE(cache->Release(h, true, true));
+  // Unpinned later by another thread: its ReaderSlot.
+  EXPECT_OK(insert("e3", &h));
+  work->handed_out = h;
+}
+}  // namespace
+
+// An insert with a handle from a thread with no ReaderSlot credits the
+// locked counters; its unpin, wherever it is credited, cancels it. b stays
+// pinned so that a lost credit cannot hide behind the below-zero clamp.
+TEST_F(S3FifoCacheTest, SlotlessInsertWithHandleStaysExact) {
+  NewCache(/*capacity*/ 100);
+  ASSERT_OK(Insert("a"));
+  ASSERT_OK(Insert("b"));
+  S3FifoHandle* b = Lookup("b");
+  ASSERT_NE(nullptr, b);
+  pthread_key_t key;
+  ASSERT_EQ(0, pthread_key_create(&key, &InsertsWithHandleAtExit));
+  InsertAtExitWork work;
+  work.cache = cache_;
+  std::thread exiting([&] {
+    // Takes the thread's reader, which it releases at exit before the key
+    // destructor runs.
+    EXPECT_TRUE(LookupBool("a"));
+    pthread_setspecific(key, &work);
+  });
+  exiting.join();
+  ASSERT_NE(nullptr, work.handed_out);
+  // b and e3 are pinned.
+  EXPECT_EQ(cache_->TEST_GetProbationUsage() - 2,
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationEntries() - 2,
+            cache_->TEST_GetProbationUnpinnedEntries());
+  EXPECT_FALSE(cache_->Release(work.handed_out, true, false));
+  EXPECT_EQ(cache_->TEST_GetProbationUsage() - 1,
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_FALSE(cache_->Release(b, true, false));
+  EXPECT_EQ(cache_->TEST_GetProbationUsage(),
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationEntries(),
+            cache_->TEST_GetProbationUnpinnedEntries());
+  ASSERT_EQ(0, pthread_key_delete(key));
+}
+
+#ifndef NDEBUG
+// A thread with no ReaderSlot (here, one that is exiting) credits a
+// probation pin without taking the shard mutex, so a hit stays lock-free even
+// inside an ApplyToAllEntries callback, which runs under that mutex: a Lookup
+// and Release of a probation entry there finish (they deadlocked when the
+// credit took the mutex), and the counters stay exact.
+TEST_F(S3FifoCacheTest, SlotlessPinCreditTakesNoShardLock) {
+  NewCache(/*capacity*/ 100);
+  ASSERT_OK(Insert("p"));
+  ASSERT_TRUE(InProbationForTest("p"));
+  bool hit = false;
+  port::Thread waiter;
+  const bool finished = FinishesBeforeTimeout(
+      [&] {
+        port::Thread exiting([&] {
+          ThreadExitLookup().fn = [&] {
+            size_t state = 0;
+            cache_->ApplyToSomeEntries(
+                [&](const Slice& /*key*/, Cache::ObjectPtr /*value*/,
+                    size_t /*charge*/,
+                    const Cache::CacheItemHelper* /*helper*/) {
+                  S3FifoHandle* h = Lookup("p");
+                  if (h != nullptr) {
+                    hit = true;
+                    cache_->Release(h, true, false);
+                  }
+                },
+                /*average_entries_per_lock*/ 1000, &state);
+          };
+          // The thread's first use takes its reader, released at exit before
+          // the callback above runs.
+          EXPECT_TRUE(LookupBool("p"));
+        });
+        exiting.join();
+      },
+      &waiter);
+  if (!finished) {
+    // Deadlocked: leave the stuck threads behind rather than hang.
+    waiter.detach();
+    FAIL() << "a slotless pin credit waited for the shard mutex";
+  }
+  waiter.join();
+  EXPECT_TRUE(hit);
+  EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationUsage(),
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_EQ(cache_->TEST_GetProbationEntries(),
+            cache_->TEST_GetProbationUnpinnedEntries());
+}
+#endif  // !NDEBUG
+#endif  // OS_WIN
+
+namespace {
+// Threads that each take a ThreadReader (their first S3FifoCache use) and
+// hold it until released one at a time; a released thread exits, which frees
+// its reader for reuse.
+class ReaderHolders {
+ public:
+  explicit ReaderHolders(int n) : indexes_(n), released_(n, false) {
+    threads_.reserve(n);
+    for (int i = 0; i < n; ++i) {
+      threads_.emplace_back([this, i] {
+        const uint32_t index = S3FifoCacheShard::TEST_ThreadReaderIndex();
+        std::unique_lock<std::mutex> lock(mu_);
+        indexes_[i] = index;
+        ++holding_;
+        cv_.notify_all();
+        cv_.wait(lock, [&] { return released_[i]; });
+      });
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return holding_ == n; });
+  }
+  ReaderHolders(const ReaderHolders&) = delete;
+  ReaderHolders& operator=(const ReaderHolders&) = delete;
+  ~ReaderHolders() {
+    for (size_t i = 0; i < threads_.size(); ++i) {
+      Release(i);
+    }
+  }
+
+  // The reader indexes, sorted.
+  std::vector<uint32_t> SortedIndexes() const {
+    std::vector<uint32_t> sorted = indexes_;
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+  }
+
+  // Ends the thread holding the reader with this index, freeing the reader.
+  void ReleaseIndex(uint32_t index) {
+    for (size_t i = 0; i < indexes_.size(); ++i) {
+      if (indexes_[i] == index) {
+        Release(i);
+        return;
+      }
+    }
+    ADD_FAILURE() << "no holder of reader " << index;
+  }
+
+ private:
+  void Release(size_t i) {
+    if (!threads_[i].joinable()) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      released_[i] = true;
+    }
+    cv_.notify_all();
+    threads_[i].join();
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  int holding_ = 0;
+  std::vector<uint32_t> indexes_;
+  std::vector<bool> released_;
+  std::vector<port::Thread> threads_;
+};
+
+// Sets the preferred-readers bound and restores the previous one when done.
+class PreferredReadersBound {
+ public:
+  explicit PreferredReadersBound(size_t bound)
+      : old_bound_(S3FifoCacheShard::TEST_SetPreferredReaders(bound)) {}
+  ~PreferredReadersBound() {
+    S3FifoCacheShard::TEST_SetPreferredReaders(old_bound_);
+  }
+  PreferredReadersBound(const PreferredReadersBound&) = delete;
+  PreferredReadersBound& operator=(const PreferredReadersBound&) = delete;
+
+ private:
+  size_t old_bound_;
+};
+
+// Holds eight readers, then frees the two lowest and the two highest. The
+// preferred bound (the ReaderSlot count in production) is set between the
+// fourth and fifth lowest, so the freed high readers, the newest and nearest
+// the list head, are past it. Restores the bound when done.
+class ReaderReuseSetup {
+ public:
+  ReaderReuseSetup() : holders_(kHolders), sorted_(holders_.SortedIndexes()) {
+    bound_ = sorted_[kHolders / 2];
+    for (int i : {0, 1, kHolders - 2, kHolders - 1}) {
+      holders_.ReleaseIndex(sorted_[i]);
+    }
+    old_bound_ = S3FifoCacheShard::TEST_SetPreferredReaders(bound_);
+  }
+  ~ReaderReuseSetup() {
+    S3FifoCacheShard::TEST_SetPreferredReaders(old_bound_);
+  }
+
+  static constexpr int kHolders = 8;
+  uint32_t bound() const { return bound_; }
+  uint32_t highest_freed() const { return sorted_[kHolders - 1]; }
+  uint32_t second_highest_freed() const { return sorted_[kHolders - 2]; }
+
+ private:
+  ReaderHolders holders_;
+  std::vector<uint32_t> sorted_;
+  uint32_t bound_ = 0;
+  size_t old_bound_ = 0;
+};
+}  // namespace
+
+// Only a thread that pins or unpins a probation entry, or inserts with a
+// handle, needs a ReaderSlot chunk (any Lookup takes a ThreadReader). Building
+// a cache, SetCapacity and inserts without a handle take neither, including
+// inserts whose eviction reads the probation pinned share: a thread with no
+// slot in a shard has credited nothing there, so its share is read as zero.
+TEST_F(S3FifoCacheTest, UnpinnedOperationsTakeNoReader) {
+  port::Thread builder([this] {
+    ASSERT_FALSE(S3FifoCacheShard::TEST_HasThreadReader());
+    NewCache(/*capacity*/ 100);
+    cache_->SetCapacity(100);
+    EXPECT_FALSE(S3FifoCacheShard::TEST_HasThreadReader());
+    EXPECT_EQ(0, cache_->TEST_ReaderSlotChunks());
+  });
+  builder.join();
+  // Resident non-empty (big promoted) and probation over budget, so each
+  // eviction below compares probation's unpinned charge with its budget.
+  ASSERT_OK(Insert("big", /*charge*/ 80));
+  HitNTimes("big", 2);
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_OK(Insert("p" + std::to_string(i)));
+  }
+  ASSERT_OK(Insert("t"));
+  ASSERT_TRUE(ContainsForTest("big"));
+  ASSERT_FALSE(InProbationForTest("big"));
+  const size_t chunks = cache_->TEST_ReaderSlotChunks();
+  port::Thread inserter([this, chunks] {
+    for (int i = 0; i < 300; ++i) {
+      ASSERT_OK(Insert("k" + std::to_string(i)));
+    }
+    cache_->SetCapacity(90);
+    EXPECT_FALSE(S3FifoCacheShard::TEST_HasThreadReader());
+    EXPECT_EQ(chunks, cache_->TEST_ReaderSlotChunks());
+    // An insert with a handle credits its pin to the thread's slot.
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("pinned", /*charge*/ 1, &h));
+    ASSERT_NE(nullptr, h);
+    EXPECT_TRUE(S3FifoCacheShard::TEST_HasThreadReader());
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  });
+  inserter.join();
+}
+
+#ifndef NDEBUG
+// Inserts without a handle and SetCapacity install no ReaderSlot chunk in the
+// shard, whatever reader the inserting thread gets. The setup runs from a
+// thread that has already released its reader (its Lookups credit the
+// slotless atomics), so the shard has no chunk when the inserter starts and
+// any chunk its unpinned operations install shows in the count; its insert
+// with a handle then installs the one chunk its reader needs.
+TEST_F(S3FifoCacheTest, UnpinnedOperationsInstallNoSlotChunk) {
+  port::Thread setup([this] {
+    // Constructed before the thread's reader holder, so it runs after the
+    // holder released the reader.
+    ThreadExitLookup().fn = [this] { PromoteBigOverFullProbation(); };
+    S3FifoCacheShard::TEST_ThreadReaderIndex();
+  });
+  setup.join();
+  ASSERT_NE(nullptr, cache_);
+  ASSERT_FALSE(InProbationForTest("big"));
+  ASSERT_EQ(0, cache_->TEST_ReaderSlotChunks());
+  port::Thread inserter([this] {
+    for (int i = 0; i < 300; ++i) {
+      ASSERT_OK(Insert("k" + std::to_string(i)));
+    }
+    cache_->SetCapacity(90);
+    EXPECT_FALSE(S3FifoCacheShard::TEST_HasThreadReader());
+    EXPECT_EQ(0, cache_->TEST_ReaderSlotChunks());
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("pinned", /*charge*/ 1, &h));
+    ASSERT_NE(nullptr, h);
+    EXPECT_EQ(1, cache_->TEST_ReaderSlotChunks());
+    EXPECT_FALSE(cache_->Release(h, true, false));
+  });
+  inserter.join();
+}
+#endif  // !NDEBUG
+
+#ifndef NDEBUG
+// ProbationPinned() counts the calling thread's own probation pins exactly
+// once, at their live value: it reads the thread's own ReaderSlot, adds the
+// pins credited there since the last fold and takes off what that fold read
+// from it. A new thread pins y0 before a fold and y1 and y2 after it, holding
+// all three. y0 and y1 each find probation's unpinned charge plus 10 over its
+// budget of 120 and evict cold1 and cold2; y2 counts the 20 they pin, so
+// probation (110 + 10) fits and resident pays, leaving cold3. Without the
+// thread's live value, or reading another reader's slot, y2 evicts cold3;
+// counting y0 twice, y1 already fits and cold2 stays.
+TEST_F(S3FifoCacheTest, OwnPinsCountOnceAtLiveValue) {
+  NewCache(/*capacity*/ 1000);
+  // 87 hot entries (870) are promoted to resident; probation holds cold1..
+  // cold12 and c13 (130, against a budget of 120).
+  for (int i = 0; i < 87; ++i) {
+    const std::string key = "hot" + std::to_string(i);
+    ASSERT_OK(Insert(key, /*charge*/ 10));
+    HitNTimes(key, 2);
+  }
+  for (int i = 0; i < 13; ++i) {
+    ASSERT_OK(Insert("cold" + std::to_string(i), /*charge*/ 10));
+  }
+  ASSERT_OK(Insert("c13", /*charge*/ 10));
+  ASSERT_EQ(130, cache_->TEST_GetProbationUsage());
+  ASSERT_EQ(120, cache_->TEST_GetProbationBudget());
+
+  // The pinner's reader must not be the first in its ReaderSlot chunk, or
+  // reading the chunk's first slot instead of its own goes unnoticed. The
+  // newest free reader can be (an earlier test leaves free readers up to
+  // 512), so one is held here and the pinner takes the next.
+  ReaderHolders holder(1);
+  std::atomic<int> folds{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::FoldReaderSlots:AfterWalk",
+      [&](void*) { folds.fetch_add(1); });
+  S3FifoHandle* held[3] = {};
+  port::Thread pinner([&] {
+    ASSERT_OK(Insert("y0", /*charge*/ 10, &held[0]));
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Stop right after a fold (it reads y0's pin), so that y1 and y2 come
+    // before the next.
+    for (int i = 0; i < 64 && folds.load() == 0; ++i) {
+      Erase("absent");
+    }
+    ASSERT_EQ(1, folds.load());
+    ASSERT_OK(Insert("y1", /*charge*/ 10, &held[1]));
+    ASSERT_OK(Insert("y2", /*charge*/ 10, &held[2]));
+    EXPECT_EQ(1, folds.load());
+  });
+  pinner.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  EXPECT_FALSE(ContainsForTest("cold2"));
+  EXPECT_TRUE(ContainsForTest("cold3"));
+  int hot = 0;
+  for (int i = 0; i < 87; ++i) {
+    hot += ContainsForTest("hot" + std::to_string(i)) ? 1 : 0;
+  }
+  EXPECT_EQ(86, hot);
+  for (S3FifoHandle* h : held) {
+    if (h != nullptr) {
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+  }
+}
+#endif  // !NDEBUG
+
+// A thread's first use reuses a free reader below the ReaderSlot count (one
+// with a ReaderSlot in every shard) before a newer, higher one from the list
+// head. Otherwise, once a process had run more threads at once than there are
+// ReaderSlots, a later thread could get a reader without a slot while a lower
+// one was free, and credit its probation pins to the shard-wide
+// slotless_pinned_ atomics instead of its own slot until it exits. The bound is
+// lowered so that a few threads stand in for 8192.
+TEST_F(S3FifoCacheTest, ReaderReusePrefersReadersWithSlots) {
+  ReaderReuseSetup setup;
+  uint32_t got = std::numeric_limits<uint32_t>::max();
+  port::Thread([&] {
+    got = S3FifoCacheShard::TEST_ThreadReaderIndex();
+  }).join();
+  EXPECT_LT(got, setup.bound());
+  EXPECT_NE(got, setup.highest_freed());
+  EXPECT_NE(got, setup.second_highest_freed());
+}
+
+// Threads taking their first reader at the same time each get a distinct
+// free reader below the bound while there are enough of them; a lost race
+// for one moves on to the next.
+TEST_F(S3FifoCacheTest, ReaderReusePrefersReadersWithSlotsInParallel) {
+  ReaderReuseSetup setup;
+  constexpr int kThreads = 2;
+  std::vector<uint32_t> got(kThreads, std::numeric_limits<uint32_t>::max());
+  std::atomic<int> ready{0};
+  std::atomic<int> taken{0};
+  std::vector<port::Thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      ready.fetch_add(1);
+      while (ready.load() < kThreads) {
+        std::this_thread::yield();
+      }
+      got[t] = S3FifoCacheShard::TEST_ThreadReaderIndex();
+      // Keep the reader until every thread has one: an exited thread's
+      // reader would be free for the next thread to take.
+      taken.fetch_add(1);
+      while (taken.load() < kThreads) {
+        std::this_thread::yield();
+      }
+    });
+  }
+  for (port::Thread& t : threads) {
+    t.join();
+  }
+  EXPECT_NE(got[0], got[1]);
+  for (uint32_t index : got) {
+    EXPECT_LT(index, setup.bound());
+  }
+}
+
+// With no free reader below the bound, a thread still reuses a free one
+// rather than create a reader: here the bound is 0, below every reader.
+TEST_F(S3FifoCacheTest, ReaderReuseFallsBackToAnyFreeReader) {
+  ReaderHolders holders(2);
+  const std::vector<uint32_t> sorted = holders.SortedIndexes();
+  holders.ReleaseIndex(sorted[1]);
+  PreferredReadersBound bound(0);
+  const size_t readers = S3FifoCacheShard::TEST_ThreadReaderCount();
+  port::Thread([&] { S3FifoCacheShard::TEST_ThreadReaderIndex(); }).join();
+  // A new reader would raise the process's reader count; any free reader may
+  // be reused, whatever its index.
+  EXPECT_EQ(readers, S3FifoCacheShard::TEST_ThreadReaderCount());
+}
+
 #ifndef NDEBUG
 // The reader scan runs once per ReaderWorkInterval() calls, which grows with
 // the readers in the process, so a process with many threads does not make
@@ -5092,6 +6247,7 @@ TEST_F(S3FifoCacheTest, LookupAndRefStopAtRefCap) {
     held.push_back(first);
   }
   EXPECT_EQ(1, cache_->GetPinnedUsage());
+  EXPECT_EQ(0, cache_->TEST_GetProbationUnpinnedUsage());
 
   // One ref below the cap, Ref and Lookup work again, up to the cap.
   EXPECT_FALSE(cache_->Release(held.back(), true, false));
@@ -5112,6 +6268,7 @@ TEST_F(S3FifoCacheTest, LookupAndRefStopAtRefCap) {
     EXPECT_FALSE(cache_->Release(h, true, false));
   }
   EXPECT_EQ(0, cache_->GetPinnedUsage());
+  EXPECT_EQ(1, cache_->TEST_GetProbationUnpinnedUsage());
   EXPECT_EQ(1, cache_->GetUsage());
   EXPECT_TRUE(InProbationForTest("k"));
   EXPECT_TRUE(LookupBool("k"));
