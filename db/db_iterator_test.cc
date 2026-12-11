@@ -965,6 +965,138 @@ TEST_P(DBIteratorTest, IteratorProperty) {
   Close();
 }
 
+// GetProperty("rocksdb.iterator.internal-key") also works when the iterator is
+// not valid. When the inner iterator has no entries, as in this empty DB, a
+// Seek() or SeekForPrev() leaves its target in saved_key_ as an internal key.
+// A later SeekToLast() that finds no key must leave a valid empty key there,
+// so the property returns an empty string. The 1-byte target fits in the
+// inline buffer of IterKey (39 bytes), and the 100-byte target needs a heap
+// buffer. Both are tested because IterKey moves the two kinds of buffer
+// differently. Range tombstone conversion is checked off and on, because it
+// moves saved_key_ in PrevInternal().
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterSeekToLastFindsNoKey) {
+  for (const int threshold : {0, 2}) {
+    for (const bool seek_for_prev : {false, true}) {
+      for (const std::string& target :
+           {std::string("a"), std::string(100, 'a')}) {
+        SCOPED_TRACE("threshold=" + std::to_string(threshold) +
+                     " seek_for_prev=" + std::to_string(seek_for_prev) +
+                     " target size=" + std::to_string(target.size()));
+        Options options = CurrentOptions();
+        options.min_tombstones_for_range_conversion = threshold;
+        DestroyAndReopen(options);
+        std::unique_ptr<Iterator> iter(NewIterator(ReadOptions()));
+        if (seek_for_prev) {
+          iter->SeekForPrev(target);
+        } else {
+          iter->Seek(target);
+        }
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        iter->SeekToLast();
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        std::string prop;
+        ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+        ASSERT_EQ(prop, "");
+      }
+    }
+  }
+}
+
+// An unbounded SeekToLast() whose inner iterator has no entry, here because
+// every SST read fails, must not bring back a key left by an earlier reverse
+// seek. SeekForPrev("b") visits the point tombstones of b and a, finds no live
+// key, and converts the run to the range [a, b), so range tombstone conversion
+// has already tracked a run on this iterator. Each data block holds one entry
+// (block_size 1), and there is no block cache, so SeekToLast() must read the
+// file.
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterSeekToLastReadError) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_size = 1;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  for (char c = 'a'; c <= 'e'; c++) {
+    ASSERT_OK(Put(std::string(1, c), "v"));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(Delete("a"));
+  ASSERT_OK(Delete("b"));
+
+  std::unique_ptr<Iterator> iter(NewIterator(ReadOptions()));
+  iter->SeekForPrev("b");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::Read::AnyOffset", [](void* arg) {
+        auto* p = static_cast<std::pair<std::string*, IOStatus*>*>(arg);
+        *p->second = IOStatus::IOError("injected");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  iter->SeekToLast();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsIOError());
+  std::string prop;
+  ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+  ASSERT_EQ(prop, "");
+}
+
+// After a reverse scan runs out of keys, rocksdb.iterator.internal-key gives
+// the user key where the iteration stopped: the first key of the DB. This must
+// hold with range tombstone conversion off and on, for a key in the inline
+// buffer of IterKey (1 byte; the inline buffer holds up to 39 bytes), a key in
+// a heap buffer (100 bytes), and a pinned key (ReadOptions::pin_data with the
+// keys in an SST file). Delta encoding is off, so that every key in a data
+// block is stored whole and can be pinned, as in the pinned-data tests.
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterReverseScanEnds) {
+  for (const int threshold : {0, 2}) {
+    for (const size_t key_size : {size_t{1}, size_t{100}}) {
+      for (const bool pin_data : {false, true}) {
+        SCOPED_TRACE("threshold=" + std::to_string(threshold) +
+                     " key_size=" + std::to_string(key_size) +
+                     " pin_data=" + std::to_string(pin_data));
+        Options options = CurrentOptions();
+        options.min_tombstones_for_range_conversion = threshold;
+        BlockBasedTableOptions table_options;
+        table_options.use_delta_encoding = false;
+        options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+        DestroyAndReopen(options);
+        auto key = [&](char c) { return std::string(key_size, c); };
+        for (char c = 'a'; c <= 'c'; c++) {
+          ASSERT_OK(Put(key(c), "v"));
+        }
+        ASSERT_OK(Flush());
+
+        ReadOptions ro;
+        ro.pin_data = pin_data;
+        std::unique_ptr<Iterator> iter(NewIterator(ro));
+        std::string seen;
+        for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+          seen += iter->key().ToString().substr(0, 1);
+          if (iter->key() == key('a')) {
+            // The last live key is pinned exactly when pin_data is on.
+            std::string pinned;
+            ASSERT_OK(
+                iter->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+            ASSERT_EQ(pinned, pin_data ? "1" : "0");
+          }
+        }
+        ASSERT_OK(iter->status());
+        ASSERT_EQ(seen, "cba");
+        std::string prop;
+        ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+        ASSERT_EQ(prop, key('a'));
+      }
+    }
+  }
+}
+
 TEST_P(DBIteratorTest, PersistedTierOnIterator) {
   // The test needs to be changed if kPersistedTier is supported in iterator.
   Options options = CurrentOptions();
@@ -8636,6 +8768,72 @@ TEST_P(ReadPathRangeTombstoneTest, ExhaustedIteratorNoBounds) {
   }
 }
 
+// IterKey stores a key of up to 39 bytes in its inline buffer and a longer key
+// in a heap buffer. This test uses 100-byte keys, so the end key of a run
+// (the live key g next to the run: after it in a forward scan, before it in a
+// reverse scan) lives in a heap buffer. Only the reverse scan uses
+// IterKey::TakeKeyFrom(). The test runs with ReadOptions::pin_data off, where
+// the end key is copied into a heap buffer, and on, where the iterator refers
+// to the pinned key bytes. The live keys are in an SST file, so they can be
+// pinned; the point tombstones are in the memtable.
+TEST_P(ReadPathRangeTombstoneTest, KeysLongerThanInlineBuffer) {
+  auto key = [](char c) { return std::string(1, c) + std::string(99, 'x'); };
+  for (const bool pin_data : {false, true}) {
+    SCOPED_TRACE("pin_data=" + std::to_string(pin_data));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    for (char c = 'a'; c <= 'j'; c++) {
+      ASSERT_OK(Put(key(c), std::string("v") + c));
+    }
+    ASSERT_OK(Flush());
+    for (const char c : {'c', 'd', 'e', 'f'}) {
+      ASSERT_OK(Delete(key(c)));
+    }
+    attempted_insert_ranges_.clear();
+
+    ReadOptions ro;
+    ro.pin_data = pin_data;
+    std::vector<std::string> seen;
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      // Key g ends the run of tombstones in both directions. Its pinning
+      // decides which IterKey case keeps the end key.
+      auto record = [&]() {
+        seen.push_back(iter->key().ToString());
+        if (iter->key() == key('g')) {
+          std::string pinned;
+          ASSERT_OK(
+              iter->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+          ASSERT_EQ(pinned, pin_data ? "1" : "0");
+        }
+      };
+      if (Forward()) {
+        for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+          record();
+        }
+      } else {
+        for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+          record();
+        }
+      }
+      ASSERT_OK(iter->status());
+    }
+    std::vector<std::string> expected = {key('a'), key('b'), key('g'),
+                                         key('h'), key('i'), key('j')};
+    if (!Forward()) {
+      std::reverse(expected.begin(), expected.end());
+    }
+    ASSERT_EQ(seen, expected);
+    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+    AssertRange(0, key('c'), key('g'));
+    ASSERT_EQ(
+        options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+        1);
+  }
+}
+
 TEST_P(ReadPathRangeTombstoneTest, DirectionChange) {
   Options options = CurrentOptions();
   options.min_tombstones_for_range_conversion = 4;
@@ -10075,6 +10273,95 @@ TEST_P(ReadPathRangeTombstoneTest, SeekToLastStaleSavedKey) {
   ASSERT_TRUE(iter->Valid());
   ASSERT_OK(iter->status());
   ASSERT_EQ("w", iter->key().ToString());
+
+  // A SeekForPrev() that finds no key leaves its target in saved_key_ as an
+  // internal key. SeekToLast() clears it, and must then start with no end key.
+  // The long target is kept in a heap buffer, the short one inline.
+  for (const std::string& target : {std::string("0"), std::string(100, '0')}) {
+    SCOPED_TRACE("target size=" + std::to_string(target.size()));
+    iter->SeekForPrev(target);
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+    iter->SeekToLast();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ("z", iter->key().ToString());
+    iter->Prev();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("w", iter->key().ToString());
+  }
+
+  // The other ways into a reverse scan, after each other on one iterator:
+  // SeekForPrev() that finds a key, Prev() after Next(), and SeekToLast()
+  // after Refresh().
+  iter->SeekForPrev("m");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("m", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("l", iter->key().ToString());
+  iter->Seek("a");
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("b", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("a", iter->key().ToString());
+  iter->Prev();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  ASSERT_OK(iter->Refresh());
+  iter->SeekToLast();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("z", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("w", iter->key().ToString());
+  ASSERT_OK(iter->status());
+}
+
+// SeekForPrev("") gives the first run of a reverse scan an end key: the empty
+// key. An unbounded SeekToLast() gives it no end key. With
+// ReverseBytewiseComparator the empty key sorts after every other key, so
+// SeekForPrev("") starts at the largest key and the run before the first live
+// key can convert.
+TEST_P(ReadPathRangeTombstoneTest, EmptySeekForPrevTargetIsAnEndKey) {
+  if (Forward()) {
+    ROCKSDB_GTEST_BYPASS("SeekForPrev() starts a reverse scan.");
+  }
+  for (const bool seek_for_prev : {false, true}) {
+    SCOPED_TRACE("seek_for_prev=" + std::to_string(seek_for_prev));
+    Options options = CurrentOptions();
+    options.comparator = ReverseBytewiseComparator();
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    // In comparator order the keys are e < d < c < b < a < "".
+    SetupTestData('a', 'e', {}, {"a", "b"});
+    attempted_insert_ranges_.clear();
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    if (seek_for_prev) {
+      iter->SeekForPrev("");
+    } else {
+      iter->SeekToLast();
+    }
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ("c", iter->key().ToString());
+    if (seek_for_prev) {
+      ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+      AssertRange(0, "b", "");
+      ASSERT_EQ(options.statistics->getTickerCount(
+                    READ_PATH_RANGE_TOMBSTONES_INSERTED),
+                1);
+    } else {
+      ASSERT_TRUE(attempted_insert_ranges_.empty());
+      ASSERT_EQ(options.statistics->getTickerCount(
+                    READ_PATH_RANGE_TOMBSTONES_INSERTED),
+                0);
+    }
+  }
 }
 
 TEST_P(ReadPathRangeTombstoneTest, SeekToLastTombstones) {

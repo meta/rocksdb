@@ -1080,11 +1080,29 @@ bool DBIter::ReverseToBackward() {
   return FindUserKeyBeforeSavedKey();
 }
 
-void DBIter::PrevInternal() {
-  // Capture saved_key_ (previous live key) into range_tomb_end_key_ before
-  // saved_key_ is overwritten below.
-  if (min_tombstones_for_range_conversion_ > 0) {
-    range_tomb_end_key_.Swap(saved_key_);
+template <bool kConversion>
+void DBIter::PrevInternalImpl() {
+  // Capture saved_key_ into range_tomb_end_key_ before saved_key_ is
+  // overwritten below. saved_key_ holds the end key of a tombstone run that
+  // this call may find: the previous live key (a user key) for Prev(), the
+  // seek target or the upper bound (an internal key) for SeekForPrev(), or an
+  // empty key (no end key) for an unbounded SeekToLast(). TakeKeyFrom() keeps
+  // the format, so an empty user key from a seek target is still an end key:
+  // its internal key is not empty.
+  //
+  // When the inner iterator has no entry, the loop does not run and nothing
+  // overwrites saved_key_, so it is left in place:
+  // GetProperty("rocksdb.iterator.internal-key") reads it as the key where the
+  // iteration stopped. A pending tombstone run still needs its end key for the
+  // flush after the loop, so the capture also runs when
+  // contiguous_tombstone_count_ > 0. The count is expected to be 0 here: a
+  // seek resets it, Prev() resets it when it turns from forward to reverse,
+  // and in reverse order a Prev() follows a call that returned a key, which
+  // flushed any run. The check keeps the end key correct if it is not 0. In
+  // that case TakeKeyFrom() could leave saved_key_ empty, and the property
+  // would return an empty key.
+  if (kConversion && (iter_.Valid() || contiguous_tombstone_count_ > 0)) {
+    range_tomb_end_key_.TakeKeyFrom(saved_key_);
   }
 
   while (iter_.Valid()) {
@@ -1100,7 +1118,7 @@ void DBIter::PrevInternal() {
     if (!PrefixCheck(saved_key_without_ts)) {
       // Insert any pending tombstone run before leaving the seek prefix.
       // Only insert if end_key (previous live key) is within the seek prefix.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1119,7 +1137,7 @@ void DBIter::PrevInternal() {
             saved_key_.GetUserKey(), /*a_has_ts=*/true, *iterate_lower_bound_,
             /*b_has_ts=*/false) < 0) {
       // We've iterated earlier than the user-specified lower bound.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1139,13 +1157,13 @@ void DBIter::PrevInternal() {
     // treated as a tombstone.  Additionally, ikey_ is only updated when a
     // visible entry is found, so reading ikey_.sequence without this guard
     // would use a stale value.
-    if (min_tombstones_for_range_conversion_ > 0 &&
-        range_tomb_end_key_.Size() > 0 && timestamp_lb_ == nullptr) {
+    if (kConversion && range_tomb_end_key_.Size() > 0 &&
+        timestamp_lb_ == nullptr) {
       if (!valid_ && found_visible && PrefixCheck(saved_key_without_ts)) {
         // Key was deleted and is within the seek prefix -- track it.
         TrackContiguousTombstone(saved_key_.GetUserKey(),
                                  /*always_update_first_key=*/true);
-      } else if (valid_) {
+      } else if (valid_ && contiguous_tombstone_count_ > 0) {
         // Live key breaks the run.
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
@@ -1168,13 +1186,26 @@ void DBIter::PrevInternal() {
     }
   }
 
-  if (range_tomb_end_key_.Size() > 0) {
+  if (kConversion && range_tomb_end_key_.Size() > 0) {
     FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                              /*check_prefix_match=*/true);
   }
 
   // We haven't found any key - iterator is not valid
   valid_ = false;
+}
+
+void DBIter::PrevInternal() {
+  // Range tombstone conversion is fixed for the life of this DBIter
+  // (min_tombstones_for_range_conversion_ is const), so the choice is the same
+  // on every call. With conversion off, PrevInternalImpl<false>() does no
+  // tombstone tracking in its loop; the threshold check here is the only cost
+  // left.
+  if (min_tombstones_for_range_conversion_ > 0) {
+    PrevInternalImpl</*kConversion=*/true>();
+  } else {
+    PrevInternalImpl</*kConversion=*/false>();
+  }
 }
 
 // Used for backwards iteration.
@@ -2488,9 +2519,15 @@ void DBIter::SeekToLast() {
   ClearSavedValue();
   is_key_seqnum_zero_ = false;
 
-  // Clear stale saved_key_ so PrevInternal()'s Swap does not pollute
-  // range_tomb_end_key_ with a key from a previous seek operation.
-  saved_key_.Clear();
+  // Reset saved_key_ to an empty user key. A previous seek can leave a key
+  // there, for example the internal key of a Seek() or SeekForPrev() target.
+  // With range tombstone conversion, PrevInternal() moves saved_key_ into
+  // range_tomb_end_key_ as the end key of a tombstone run, so a stale key must
+  // not stay. GetProperty("rocksdb.iterator.internal-key") reads saved_key_
+  // even when this seek finds no key, so saved_key_ must stay a valid key.
+  // Clear() alone keeps the format. After a Seek() or SeekForPrev() that is the
+  // internal-key format, and an internal key with no bytes is not valid.
+  saved_key_.SetUserKey(Slice());
 
   {
     PERF_TIMER_GUARD(seek_internal_seek_time);
