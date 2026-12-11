@@ -1577,6 +1577,50 @@ TEST_F(ImportColumnFamilyTest, ImportedFileNotDeletedDuringCallback) {
   ASSERT_OK(db_->Get(ReadOptions(), import_cfh_, Key(0), &value));
   ASSERT_EQ(Key(0) + "_1", value);
 }
+
+TEST_F(ImportColumnFamilyTest, PersistOptionsFailureDoesNotLeaveColumnFamily) {
+  // CreateColumnFamilyWithImport() creates the column family and then writes
+  // the OPTIONS file. If that write fails, the call must not leave the column
+  // family behind: it is documented as not present on error return, and a
+  // leftover family makes a retry under the same name fail.
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"koko"}, options);
+  ASSERT_OK(Put(1, "K1", "V1"));
+  ASSERT_OK(Flush(1));
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  ASSERT_OK(checkpoint->ExportColumnFamily(handles_[1], export_files_dir_,
+                                           &metadata_ptr_));
+  ASSERT_NE(metadata_ptr_, nullptr);
+  delete checkpoint;
+
+  // Fail the next file creation: the temporary OPTIONS file written after the
+  // column family is created.
+  env_->non_writable_count_ = 1;
+  Status s = db_->CreateColumnFamilyWithImport(options, "toto",
+                                               ImportColumnFamilyOptions(),
+                                               *metadata_ptr_, &import_cfh_);
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  ASSERT_NE(s.ToString().find("Unable to persist options"), std::string::npos)
+      << s.ToString();
+  ASSERT_EQ(env_->non_writable_count_.load(), 0U);
+
+  std::vector<std::string> cf_names;
+  ASSERT_OK(DB::ListColumnFamilies(options, dbname_, &cf_names));
+  std::set<std::string> cf_name_set(cf_names.begin(), cf_names.end());
+  ASSERT_EQ(cf_name_set.count("toto"), 0U);
+  ASSERT_EQ(import_cfh_, nullptr);
+
+  // The import can be retried under the same name.
+  ASSERT_OK(db_->CreateColumnFamilyWithImport(options, "toto",
+                                              ImportColumnFamilyOptions(),
+                                              *metadata_ptr_, &import_cfh_));
+  ASSERT_NE(import_cfh_, nullptr);
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), import_cfh_, "K1", &value));
+  ASSERT_EQ("V1", value);
+}
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
