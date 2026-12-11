@@ -3629,6 +3629,14 @@ class DBImpl : public DB
   SnapshotImpl* GetSnapshotImpl(bool is_write_conflict_boundary,
                                 SnapshotLockMode lock_mode);
 
+  // Called by a snapshot creator after it acquires mutex_. Waits until no
+  // counted ingestion commit is between choosing sequence numbers and
+  // installing its SuperVersion (see num_ingestion_commits_blocking_snapshots_
+  // for which commits count). A thread that runs a LogAndApply() call does not
+  // wait (see VersionSet::InManifestCommit()).
+  // REQUIRES: mutex_ held. May release and reacquire it.
+  void WaitForIngestionCommitsBeforeSnapshot();
+
   // Updates compaction state after the oldest snapshot advances and also
   // reconciles `installed_cfd`, when non-null, if its Version has not processed
   // the current oldest snapshot yet. Requires mutex_.
@@ -4537,6 +4545,29 @@ class DBImpl : public DB
   // calls.
   // REQUIRES: mutex held
   int num_running_ingest_file_ = 0;
+
+  // Number of ingestion commits between snapshots_.BlockNew() and
+  // snapshots_.UnblockNew() that snapshot creators must wait for. In that
+  // range a commit chooses the sequence numbers of its files and then installs
+  // them. A file that overlaps no data gets sequence number 0 when no snapshot
+  // exists, and every snapshot sees sequence number 0. The commit holds mutex_
+  // in that range, except inside LogAndApply(), which releases it while it
+  // waits in the MANIFEST queue and while it writes the MANIFEST. A snapshot
+  // created then would read the old SuperVersion first and see the file after
+  // the install, so snapshot creators wait until this count is 0.
+  //
+  // Which commits count: a commit counts if at least one of its jobs has
+  // snapshot_consistency = true and ingest_behind = false. Only such a job
+  // lets Run() react to the snapshots that exist. The other jobs ignore
+  // snapshots, so a snapshot created while they commit behaves like a
+  // snapshot created just before Run(). This includes atomic replace, which
+  // requires snapshot_consistency = false. A commit that counts can still be
+  // one whose files no new snapshot could see appear later, for example when
+  // every file gets a new sequence number. Counting it anyway is deliberately
+  // conservative: the rule needs no sequence number comparison, and the cost
+  // is a wait that changes nothing for that commit.
+  // REQUIRES: mutex held
+  int num_ingestion_commits_blocking_snapshots_ = 0;
 
   // Number of FileIngestionHandle objects produced by PrepareFileIngestion()
   // that have not been committed or destroyed yet.
