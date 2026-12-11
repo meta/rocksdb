@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 
+import functools
 import gc
 import heapq
 import random
 import sys
 import time
 from collections import OrderedDict
-from os import path
 
 import numpy as np
 
@@ -317,7 +317,7 @@ class MissRatioStats:
         self.time_accesses = {}
 
     def update_metrics(self, access_time, is_hit, miss_bytes):
-        access_time /= kMicrosInSecond * self.time_unit
+        access_time //= kMicrosInSecond * self.time_unit
         self.num_accesses += 1
         if access_time not in self.time_accesses:
             self.time_accesses[access_time] = 0
@@ -357,17 +357,17 @@ class MissRatioStats:
     def write_miss_timeline(
         self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-miss-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-miss-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -380,17 +380,17 @@ class MissRatioStats:
     def write_miss_ratio_timeline(
         self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-miss-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-miss-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -417,7 +417,7 @@ class PolicyStats:
             self.policy_names[i] = policies[i].policy_name()
 
     def update_metrics(self, access_time, selected_policy):
-        access_time /= kMicrosInSecond * self.time_unit
+        access_time //= kMicrosInSecond * self.time_unit
         if access_time not in self.time_accesses:
             self.time_accesses[access_time] = 0
         self.time_accesses[access_time] += 1
@@ -431,17 +431,17 @@ class PolicyStats:
     def write_policy_timeline(
         self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-policy-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-policy-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -458,19 +458,19 @@ class PolicyStats:
                 file.write(row + "\n")
 
     def write_policy_ratio_timeline(
-        self, cache_type, cache_size, target_cf_name, file_path, start, end
+        self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-policy-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-policy-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -524,8 +524,10 @@ class LRUPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
         return sorted(
             samples,
-            cmp=lambda e1, e2: e1.value.last_access_number
-            - e2.value.last_access_number,
+            key=functools.cmp_to_key(
+                lambda e1, e2: e1.value.last_access_number
+                - e2.value.last_access_number
+            ),
         )
 
     def policy_name(self):
@@ -536,8 +538,10 @@ class MRUPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
         return sorted(
             samples,
-            cmp=lambda e1, e2: e2.value.last_access_number
-            - e1.value.last_access_number,
+            key=functools.cmp_to_key(
+                lambda e1, e2: e2.value.last_access_number
+                - e1.value.last_access_number
+            ),
         )
 
     def policy_name(self):
@@ -546,7 +550,12 @@ class MRUPolicy(Policy):
 
 class LFUPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
-        return sorted(samples, cmp=lambda e1, e2: e1.value.num_hits - e2.value.num_hits)
+        return sorted(
+            samples,
+            key=functools.cmp_to_key(
+                lambda e1, e2: e1.value.num_hits - e2.value.num_hits
+            ),
+        )
 
     def policy_name(self):
         return "lfu"
@@ -571,10 +580,12 @@ class HyperbolicPolicy(Policy):
         )
         if e1_duration == e2_duration:
             return e1.value.num_hits - e2.value.num_hits
+        # Antisymmetric, as cmp_to_key needs: an entry with zero duration
+        # (just inserted) orders after any other.
         if e1_duration == 0:
             return 1
         if e2_duration == 0:
-            return 1
+            return -1
         diff = (float(e1.value.num_hits) / (float(e1_duration))) - (
             float(e2.value.num_hits) / float(e2_duration)
         )
@@ -588,7 +599,10 @@ class HyperbolicPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
         assert len(auxilliary_info) == 3
         now = auxilliary_info[0]
-        return sorted(samples, cmp=lambda e1, e2: self.compare(e1, e2, now))
+        return sorted(
+            samples,
+            key=functools.cmp_to_key(lambda e1, e2: self.compare(e1, e2, now)),
+        )
 
     def policy_name(self):
         return "hb"
@@ -645,8 +659,10 @@ class CostClassPolicy(Policy):
         cost_class_label = auxilliary_info[2]
         return sorted(
             samples,
-            cmp=lambda e1, e2: self.compare(
-                e1, e2, now, cost_classes, cost_class_label
+            key=functools.cmp_to_key(
+                lambda e1, e2: self.compare(
+                    e1, e2, now, cost_classes, cost_class_label
+                )
             ),
         )
 
@@ -1122,6 +1138,10 @@ class OPTCacheEntry:
             return other.next_access_seq_no - self.next_access_seq_no
         return self.value_size - other.value_size
 
+    # heapq orders entries with <; Python 3 ignores __cmp__.
+    def __lt__(self, other):
+        return self.__cmp__(other) < 0
+
     def __repr__(self):
         return "({} {} {} {})".format(
             self.key, self.next_access_seq_no, self.value_size, self.is_removed
@@ -1252,9 +1272,13 @@ class GDSizeEntry:
             return self.priority - other.priority
         return self.value_size - other.value_size
 
+    # heapq orders entries with <; Python 3 ignores __cmp__.
+    def __lt__(self, other):
+        return self.__cmp__(other) < 0
+
     def __repr__(self):
         return "({} {} {} {})".format(
-            self.key, self.next_access_seq_no, self.value_size, self.is_removed
+            self.key, self.priority, self.value_size, self.is_removed
         )
 
 
@@ -1872,6 +1896,14 @@ def report_stats(
     trace_end_time,
 ):
     cache_label = f"{cache_type}-{cache_size}-{target_cf_name}"
+
+    def end_after_last_record(time_unit):
+        # trace_end_time is the last record's time. The timeline writers span
+        # [start, end), so pass the start of the next bucket in their unit:
+        # the bucket that holds the last record is written too.
+        unit = kMicrosInSecond * time_unit
+        return (trace_end_time // unit + 1) * unit
+
     with open(f"{result_dir}/data-ml-mrc-{cache_label}", "w+") as mrc_file:
         mrc_file.write(
             "{},0,0,{},{},{}\n".format(
@@ -1916,7 +1948,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(cache_stats[i].time_unit),
         )
         cache_stats[i].write_miss_ratio_timeline(
             cache_type,
@@ -1924,7 +1956,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(cache_stats[i].time_unit),
         )
 
     if not cache.is_ml_cache():
@@ -1938,7 +1970,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(policy_stats[i].time_unit),
         )
         policy_stats[i].write_policy_ratio_timeline(
             cache_type,
@@ -1946,7 +1978,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(policy_stats[i].time_unit),
         )
 
 
