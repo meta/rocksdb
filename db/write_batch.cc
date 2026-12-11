@@ -64,6 +64,7 @@
 #include "monitoring/perf_context_imp.h"
 #include "monitoring/statistics_impl.h"
 #include "port/lang.h"
+#include "port/likely.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/system_clock.h"
 #include "util/aligned_storage.h"
@@ -3282,6 +3283,13 @@ class MemTableInserter : public WriteBatch::Handler {
       // No need to batch counters locally if we don't use concurrent mode.
       return nullptr;
     }
+    return GetPostProcessInfoInMap(mem);
+  }
+  // Out of line, so that the map lookup and the construction of a new
+  // MemTablePostProcessInfo do not make every caller of
+  // get_post_process_info() larger (see ROCKSDB_NOINLINE).
+  ROCKSDB_NOINLINE MemTablePostProcessInfo* GetPostProcessInfoInMap(
+      MemTable* mem) {
     return &GetPostMap()[mem];
   }
 };

@@ -16,3 +16,26 @@
 #define LIKELY(x) (x)
 #define UNLIKELY(x) (x)
 #endif
+
+// Keeps a function out of line. Use it for rarely run code in a hot function,
+// so that the hot function stays small and the compiler inlines its callers as
+// before.
+#if defined(__GNUC__) || defined(__clang__)
+#define ROCKSDB_NOINLINE __attribute__((__noinline__))
+#elif defined(_MSC_VER)
+#define ROCKSDB_NOINLINE __declspec(noinline)
+#else
+#define ROCKSDB_NOINLINE
+#endif
+
+// Marks a function as rarely run. The compiler keeps it out of line and puts
+// it away from the hot code, so that the hot code uses fewer instruction cache
+// lines. The compiler also treats a path that calls a cold function as
+// unlikely, so a call site needs no LIKELY() or UNLIKELY() hint. Use it for
+// code that is not on the hot path of the default configuration and would
+// otherwise make a hot function larger.
+#if defined(__GNUC__) || defined(__clang__)
+#define ROCKSDB_COLD __attribute__((__cold__))
+#else
+#define ROCKSDB_COLD
+#endif
