@@ -1542,6 +1542,38 @@ class VersionSet {
       const std::function<Status()>& pre_cb = {},
       int max_file_opening_threads = 1);
 
+  // Commits flush results, like LogAndApply(). edit_lists[i] holds the flush
+  // edits of cfds[i], which commit the flush of its memtables up to and
+  // including newest_flushed_memtables[i] (nullptr if none). The last edit of
+  // edit_lists.back() is `wal_edit`, an otherwise empty edit. `wal_edit` is
+  // completed in the MANIFEST write that includes it, after every earlier
+  // MANIFEST write has been applied, with the resulting min_log_number_to_keep
+  // and, with track_and_verify_wals_in_manifest, the deletion of older WALs. A
+  // column family with no unflushed data counts as needing no WAL older than
+  // the current one (see SetCurrentWalNumber()), whatever its log number.
+  // `prep_tracker` is required with allow_2pc.
+  // REQUIRES: *mu is held on entry.
+  Status LogAndApplyFlushResults(
+      const autovector<ColumnFamilyData*>& cfds,
+      const autovector<autovector<VersionEdit*>>& edit_lists,
+      const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables,
+      VersionEdit* wal_edit, LogsWithPrepTracker* prep_tracker,
+      const ReadOptions& read_options, const WriteOptions& write_options,
+      InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
+      const std::vector<std::function<void(const Status&)>>& manifest_wcbs);
+
+  // If something other than a flush commit, such as dropping a column family,
+  // lets min_log_number_to_keep rise, writes a MANIFEST record with the WAL
+  // fields that LogAndApplyFlushResults() would add, completed in the same
+  // way. Writes nothing if min_log_number_to_keep would not rise now.
+  // `prep_tracker` is required with allow_2pc.
+  // REQUIRES: *mu is held on entry.
+  Status LogAndApplyMinLogNumberToKeep(LogsWithPrepTracker* prep_tracker,
+                                       const ReadOptions& read_options,
+                                       const WriteOptions& write_options,
+                                       InstrumentedMutex* mu,
+                                       FSDirectory* dir_contains_current_file);
+
   void WakeUpWaitingManifestWriters();
 
   // Recover the last saved descriptor (MANIFEST) from persistent storage.
@@ -1797,6 +1829,16 @@ class VersionSet {
   // from ::LogAndApply where the global mutex is held.
   void MarkMinLogNumberToKeep(uint64_t number);
 
+  // Sets the number of the WAL that new writes go to. A write not yet in a
+  // memtable is in this WAL or a newer one, because a WAL switch first waits
+  // for pending memtable writes. So a column family with no unflushed data
+  // needs no older WAL. Zero, the initial value, keeps
+  // LogAndApplyFlushResults() from relying on it.
+  // REQUIRES: DB mutex held.
+  void SetCurrentWalNumber(uint64_t wal_number) {
+    cur_wal_number_ = wal_number;
+  }
+
   // Return the log file number for the log file that is currently
   // being compacted, or zero if there is no such log file.
   uint64_t prev_log_number() const { return prev_log_number_; }
@@ -1835,23 +1877,6 @@ class VersionSet {
     uint64_t min_log_num = std::numeric_limits<uint64_t>::max();
     for (auto cfd : *column_family_set_) {
       if (cfd == cfd_to_skip) {
-        continue;
-      }
-      // It's safe to ignore dropped column families here:
-      // cfd->IsDropped() becomes true after the drop is persisted in MANIFEST.
-      if (min_log_num > cfd->GetLogNumber() && !cfd->IsDropped()) {
-        min_log_num = cfd->GetLogNumber();
-      }
-    }
-    return min_log_num;
-  }
-  // Returns the minimum log number which still has data not flushed to any SST
-  // file, except data from `cfds_to_skip`.
-  uint64_t PreComputeMinLogNumberWithUnflushedData(
-      const std::unordered_set<const ColumnFamilyData*>& cfds_to_skip) const {
-    uint64_t min_log_num = std::numeric_limits<uint64_t>::max();
-    for (auto cfd : *column_family_set_) {
-      if (cfds_to_skip.count(cfd)) {
         continue;
       }
       // It's safe to ignore dropped column families here:
@@ -2194,6 +2219,8 @@ class VersionSet {
   // Any WAL number smaller than this should be ignored during recovery,
   // and is qualified for being deleted.
   std::atomic<uint64_t> min_log_number_to_keep_ = {0};
+  // See SetCurrentWalNumber(). Protected by DB mutex.
+  uint64_t cur_wal_number_ = 0;
   uint64_t manifest_file_number_;
   uint64_t options_file_number_;
   uint64_t options_file_size_;
@@ -2317,6 +2344,27 @@ class VersionSet {
                                const ReadOptions& read_options,
                                const WriteOptions& write_options);
 
+  // What a MANIFEST write needs to complete the edits of a
+  // LogAndApplyFlushResults() or LogAndApplyMinLogNumberToKeep() call.
+  struct WalEditToFill {
+    VersionEdit* wal_edit;
+    LogsWithPrepTracker* prep_tracker;
+    // Parallel to the column families of the call
+    const autovector<const ReadOnlyMemTable*>* newest_flushed_memtables;
+  };
+  // Per column family, the log numbers set by the edits so far in the
+  // MANIFEST write being prepared.
+  using BatchLogNumbers =
+      autovector<std::pair<const ColumnFamilyData*, uint64_t>>;
+  // What the edits so far in the MANIFEST write being prepared change for the
+  // WALs that recovery needs.
+  struct BatchUpdates {
+    BatchLogNumbers log_numbers;
+    // Per column family, the newest memtable whose flush is committed.
+    // Memtables commit oldest first, so the older memtables are committed too.
+    autovector<const ReadOnlyMemTable*> newest_flushed_memtables;
+  };
+
   Status LogAndApplyImpl(
       const autovector<ColumnFamilyData*>& column_family_datas,
       const ReadOptions& read_options, const WriteOptions& write_options,
@@ -2325,7 +2373,22 @@ class VersionSet {
       bool new_descriptor_log, const ColumnFamilyOptions* new_cf_options,
       bool new_cf_options_are_sanitized,
       const std::vector<std::function<void(const Status&)>>& manifest_wcbs,
-      const std::function<Status()>& pre_cb, int max_file_opening_threads);
+      const std::function<Status()>& pre_cb, int max_file_opening_threads,
+      const WalEditToFill* wal_edit_to_fill);
+
+  // The log number of `cfd` after the edits in `batch_log_numbers`.
+  static uint64_t LogNumberAfterBatch(const ColumnFamilyData& cfd,
+                                      const BatchLogNumbers& batch_log_numbers);
+  // The min_log_number_to_keep for recovery after the edits in
+  // `batch_updates`. `prep_tracker` is required with allow_2pc.
+  // REQUIRES: DB mutex held.
+  uint64_t ComputeMinLogNumberToKeep(const BatchUpdates& batch_updates,
+                                     LogsWithPrepTracker* prep_tracker) const;
+  // Sets the WAL fields of `wal_edit_to_fill.wal_edit` for recovery after the
+  // edits in `batch_updates`.
+  // REQUIRES: DB mutex held.
+  void FillWalEdit(const WalEditToFill& wal_edit_to_fill,
+                   const BatchUpdates& batch_updates) const;
 
   void LogAndApplyCFHelper(VersionEdit* edit,
                            SequenceNumber* max_last_sequence);

@@ -696,40 +696,21 @@ Status MemTableList::TryInstallMemtableFlushResults(
     size_t num_mem_to_flush = memtables_to_flush.size();
     // TODO(myabandeh): Not sure how batch_count could be 0 here.
     if (num_mem_to_flush > 0) {
-      VersionEdit edit;
-#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
-      if (memtables_to_flush.size() == memlist.size()) {
-        // TODO(yuzhangyu): remove this testing code once the
-        // `GetEditForDroppingCurrentVersion` API is used by the atomic data
-        // replacement. This function can get the same edits for wal related
-        // fields, and some duplicated fields as contained already in edit_list
-        // for column family's recovery.
-        edit = GetEditForDroppingCurrentVersion(cfd, vset, prep_tracker);
-      } else {
-        edit = GetDBRecoveryEditForObsoletingMemTables(
-            vset, *cfd, edit_list, memtables_to_flush, prep_tracker);
-      }
-#else
-      edit = GetDBRecoveryEditForObsoletingMemTables(
-          vset, *cfd, edit_list, memtables_to_flush, prep_tracker);
-#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
       TEST_SYNC_POINT_CALLBACK(
-          "MemTableList::TryInstallMemtableFlushResults:"
-          "AfterComputeMinWalToKeep",
-          nullptr);
-      edit_list.push_back(&edit);
-
+          "MemTableList::TryInstallMemtableFlushResults:BeforeCommit", nullptr);
       const auto manifest_write_cb = [this, cfd, num_mem_to_flush, log_buffer,
                                       to_delete, mu](const Status& status) {
         RemoveMemTablesOrRestoreFlags(status, cfd, num_mem_to_flush, log_buffer,
                                       to_delete, mu);
       };
       if (write_edits) {
+        VersionEdit wal_edit;
+        edit_list.push_back(&wal_edit);
         // this can release and reacquire the mutex.
-        s = vset->LogAndApply(cfd, read_options, write_options, edit_list, mu,
-                              db_directory, /*new_descriptor_log=*/false,
-                              /*column_family_options=*/nullptr,
-                              manifest_write_cb);
+        s = vset->LogAndApplyFlushResults(
+            {cfd}, {edit_list}, {memtables_to_flush.back()}, &wal_edit,
+            prep_tracker, read_options, write_options, mu, db_directory,
+            {manifest_write_cb});
       } else {
         // If write_edit is false (e.g: successful mempurge),
         // then remove old memtables, wake up manifest write queue threads,
@@ -943,12 +924,16 @@ void MemTableList::RemoveMemTablesOrRestoreFlags(
 }
 
 uint64_t MemTableList::PrecomputeMinLogContainingPrepSection(
-    const std::unordered_set<ReadOnlyMemTable*>* memtables_to_flush) const {
+    const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables) const {
   uint64_t min_log = 0;
 
+  // From the newest memtable
   for (auto& m : current_->memlist_) {
-    if (memtables_to_flush && memtables_to_flush->count(m)) {
-      continue;
+    if (std::find(newest_flushed_memtables.begin(),
+                  newest_flushed_memtables.end(),
+                  m) != newest_flushed_memtables.end()) {
+      // It and the older memtables are flushed
+      break;
     }
 
     auto log = m->GetMinLogContainingPrepSection();
@@ -959,6 +944,15 @@ uint64_t MemTableList::PrecomputeMinLogContainingPrepSection(
   }
 
   return min_log;
+}
+
+bool MemTableList::HasUnflushedData(
+    const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables) const {
+  const auto& memlist = current_->memlist_;
+  return !memlist.empty() &&
+         std::find(newest_flushed_memtables.begin(),
+                   newest_flushed_memtables.end(),
+                   memlist.front()) == newest_flushed_memtables.end();
 }
 
 // Commit a successful atomic flush in the manifest file.
@@ -1014,6 +1008,7 @@ Status InstallMemtableAtomicFlushResults(
   Status s;
 
   autovector<autovector<VersionEdit*>> edit_lists;
+  autovector<const ReadOnlyMemTable*> newest_flushed_memtables;
   uint32_t num_entries = 0;
   for (const auto mems : mems_list) {
     assert(mems != nullptr);
@@ -1022,24 +1017,11 @@ Status InstallMemtableAtomicFlushResults(
     edits.emplace_back((*mems)[0]->GetEdits());
     ++num_entries;
     edit_lists.emplace_back(edits);
+    newest_flushed_memtables.push_back(mems->back());
   }
 
-  WalNumber min_wal_number_to_keep = 0;
-  if (vset->db_options()->allow_2pc) {
-    min_wal_number_to_keep = PrecomputeMinLogNumberToKeep2PC(
-        vset, cfds, edit_lists, mems_list, prep_tracker);
-  } else {
-    min_wal_number_to_keep =
-        PrecomputeMinLogNumberToKeepNon2PC(vset, cfds, edit_lists);
-  }
-
-  VersionEdit wal_deletion;
-  wal_deletion.SetMinLogNumberToKeep(min_wal_number_to_keep);
-  if (vset->db_options()->track_and_verify_wals_in_manifest &&
-      min_wal_number_to_keep > vset->GetWalSet().GetMinWalNumberToKeep()) {
-    wal_deletion.DeleteWalsBefore(min_wal_number_to_keep);
-  }
-  edit_lists.back().push_back(&wal_deletion);
+  VersionEdit wal_edit;
+  edit_lists.back().push_back(&wal_edit);
   ++num_entries;
 
   // Mark the version edits as an atomic group if the number of version edits
@@ -1056,8 +1038,10 @@ Status InstallMemtableAtomicFlushResults(
   }
 
   // this can release and reacquire the mutex.
-  s = vset->LogAndApply(cfds, read_options, write_options, edit_lists, mu,
-                        db_directory);
+  s = vset->LogAndApplyFlushResults(cfds, edit_lists, newest_flushed_memtables,
+                                    &wal_edit, prep_tracker, read_options,
+                                    write_options, mu, db_directory,
+                                    /*manifest_wcbs=*/{});
 
   for (size_t k = 0; k != cfds.size(); ++k) {
     auto* imm = (imm_lists == nullptr) ? cfds[k]->imm() : imm_lists->at(k);
@@ -1159,40 +1143,6 @@ void MemTableList::RemoveOldMemTables(
 
   UpdateCachedValuesFromMemTableListVersion();
   ResetTrimHistoryNeeded();
-}
-
-VersionEdit MemTableList::GetEditForDroppingCurrentVersion(
-    const ColumnFamilyData* cfd, VersionSet* vset,
-    LogsWithPrepTracker* prep_tracker) const {
-  assert(cfd);
-  auto& memlist = current_->memlist_;
-  if (memlist.empty()) {
-    return VersionEdit();
-  }
-
-  uint64_t max_next_log_number = 0;
-  autovector<VersionEdit*> edit_list;
-  autovector<ReadOnlyMemTable*> memtables_to_drop;
-  for (auto it = memlist.rbegin(); it != memlist.rend(); ++it) {
-    ReadOnlyMemTable* m = *it;
-    memtables_to_drop.push_back(m);
-    max_next_log_number = std::max(m->GetNextLogNumber(), max_next_log_number);
-  }
-
-  // Check the obsoleted MemTables' impact on WALs related to DB's recovery (min
-  // log number to keep, a delta of WAL files to delete).
-  VersionEdit edit_with_log_number;
-  edit_with_log_number.SetPrevLogNumber(0);
-  edit_with_log_number.SetLogNumber(max_next_log_number);
-  edit_list.push_back(&edit_with_log_number);
-  VersionEdit edit = GetDBRecoveryEditForObsoletingMemTables(
-      vset, *cfd, edit_list, memtables_to_drop, prep_tracker);
-
-  // Set fields related to the column family's recovery.
-  edit.SetColumnFamily(cfd->GetID());
-  edit.SetPrevLogNumber(0);
-  edit.SetLogNumber(max_next_log_number);
-  return edit;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

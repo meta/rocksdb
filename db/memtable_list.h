@@ -476,12 +476,23 @@ class MemTableList {
   size_t* current_memory_usage() { return &current_memory_usage_; }
 
   // Returns the WAL number of the oldest WAL that contains a prepared
-  // transaction that corresponds to the content in this MemTableList,
-  // after memtables listed in `memtables_to_flush` are flushed and their
-  // status is persisted in manifest.
+  // transaction that corresponds to the content in this MemTableList, skipping
+  // memtables counted as flushed by `newest_flushed_memtables` (see
+  // HasUnflushedData()).
   uint64_t PrecomputeMinLogContainingPrepSection(
-      const std::unordered_set<ReadOnlyMemTable*>* memtables_to_flush =
-          nullptr) const;
+      const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables)
+      const;
+
+  // Returns whether a memtable in the list is not flushed, counting as flushed
+  // the memtables up to and including one in `newest_flushed_memtables`.
+  // Memtables commit oldest first, so if one of them is committed, so are the
+  // older ones. Only commits count: a memtable whose flush has completed but
+  // is not committed can still hold data that needs a WAL, even when it was
+  // sealed in the same WAL as the memtable before it. For example, a 2PC
+  // commit written without the WAL needs the WAL of its prepare.
+  // REQUIRES: db mutex held.
+  bool HasUnflushedData(const autovector<const ReadOnlyMemTable*>&
+                            newest_flushed_memtables) const;
 
   uint64_t GetEarliestMemTableID() const {
     auto& memlist = current_->memlist_;
@@ -562,12 +573,6 @@ class MemTableList {
     const auto& memlist = current_->memlist_;
     return !memlist.empty() && memlist.back()->GetNextLogNumber() <= log_number;
   }
-
-  // This API is only used by atomic date replacement. To get an edit for
-  // dropping the current `MemTableListVersion`.
-  VersionEdit GetEditForDroppingCurrentVersion(
-      const ColumnFamilyData* cfd, VersionSet* vset,
-      LogsWithPrepTracker* prep_tracker) const;
 
  private:
   friend Status InstallMemtableAtomicFlushResults(

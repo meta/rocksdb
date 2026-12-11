@@ -445,6 +445,170 @@ TEST_P(TransactionTest, SwitchMemtableDuringPrepareAndCommitWC) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+// While a transaction is prepared, flush commits keep the WAL of its prepare,
+// although no column family has unflushed data in it. After the commit, the
+// flush commit of the memtable with the committed data lets that WAL go.
+TEST_P(TransactionTest, FlushCommitsKeepPrepareWalUntilCommitFlushed) {
+  if (txn_db_options.write_policy != TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test applies to write-committed only");
+    return;
+  }
+  options.recycle_log_file_num = 0;
+  ASSERT_OK(ReOpen());
+  DBImpl* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+  const auto min_log_number_to_keep = [&]() {
+    uint64_t value = 0;
+    EXPECT_TRUE(
+        db->GetIntProperty(DB::Properties::kMinLogNumberToKeep, &value));
+    return value;
+  };
+
+  Transaction* txn = db->BeginTransaction(WriteOptions());
+  ASSERT_OK(txn->SetName("txn1"));
+  ASSERT_OK(txn->Put("x", "y"));
+  ASSERT_OK(txn->Prepare());
+  const uint64_t prepare_wal = txn->GetLogNumber();
+  ASSERT_OK(db->Put(WriteOptions(), "k0", "v0"));
+
+  FlushOptions flush_options;
+  flush_options.allow_write_stall = true;
+  ASSERT_OK(db->Flush(flush_options));
+  ASSERT_GT(db_impl->TEST_GetCurrentLogNumber(), prepare_wal);
+  ASSERT_EQ(min_log_number_to_keep(), prepare_wal);
+
+  // The committed data in the memtable needs prepare_wal until it is flushed
+  ASSERT_OK(txn->Commit());
+  delete txn;
+  ASSERT_OK(db->Flush(flush_options));
+  ASSERT_EQ(min_log_number_to_keep(), db_impl->TEST_GetCurrentLogNumber());
+  ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(env->FileExists(LogFileName(dbname, prepare_wal)).IsNotFound());
+
+  ASSERT_OK(ReOpenNoDelete());
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "x", &value));
+  ASSERT_EQ(value, "y");
+  ASSERT_OK(db->Get(ReadOptions(), "k0", &value));
+  ASSERT_EQ(value, "v0");
+}
+
+// A transaction committed without the WAL leaves the WAL empty, so sealing the
+// memtable with its data does not switch to a new WAL, and that memtable has
+// the same next log number as the memtable before it. Its data still needs
+// the WAL of the prepare. Here its flush completes while the flush commit of
+// the memtable before it waits for another MANIFEST write. That flush commit
+// must not count it as flushed, or a crash before its own flush commit can
+// lose the transaction.
+TEST_P(TransactionTest, CommitWithoutWalKeepsPrepareWalUntilFlushCommitted) {
+  if (txn_db_options.write_policy != TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test applies to write-committed only");
+    return;
+  }
+  // Two immutable memtables, and three flushes at a time
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 4;
+  options.recycle_log_file_num = 0;
+  options.avoid_flush_during_shutdown = true;
+  ASSERT_OK(ReOpen());
+  ColumnFamilyHandle* cf_one_ptr = nullptr;
+  ASSERT_OK(
+      db->CreateColumnFamily(ColumnFamilyOptions(options), "one", &cf_one_ptr));
+  std::unique_ptr<ColumnFamilyHandle> cf_one(cf_one_ptr);
+  DBImpl* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+  std::vector<ColumnFamilyHandle*> handles;
+  Defer cleanup([&] {
+    for (ColumnFamilyHandle* handle : handles) {
+      delete handle;
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->LoadDependency({});
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  // The prepare is written to the WAL anyway
+  Transaction* txn = db->BeginTransaction(no_wal);
+  ASSERT_OK(txn->SetName("txn1"));
+  ASSERT_OK(txn->Put("x", "y"));
+  ASSERT_OK(txn->Prepare());
+  const uint64_t prepare_wal = txn->GetLogNumber();
+  ASSERT_OK(db->Put(WriteOptions(), "k0", "v0"));
+  ASSERT_OK(db->Put(WriteOptions(), cf_one.get(), "k1", "v1"));
+
+  std::atomic<int> num_queued{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        if (num_queued.fetch_add(1) == 1) {
+          TEST_SYNC_POINT(
+              "TransactionTest::CommitWithoutWal:OlderFlushCommitQueued");
+        }
+      });
+  // The power loss happens right after the flush commit of the older memtable
+  std::atomic<int> num_flush_commits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTableList::TryInstallMemtableFlushResults:BeforeCommit",
+      [&](void* /*arg*/) {
+        if (num_flush_commits.fetch_add(1) == 2) {
+          fault_fs->SetFilesystemActive(false);
+        }
+      });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"VersionSet::LogAndApply:WriteManifestStart",
+        "TransactionTest::CommitWithoutWal:SealOlder"},
+       {"TransactionTest::CommitWithoutWal:OlderFlushCommitQueued",
+        "TransactionTest::CommitWithoutWal:SealNewer"},
+       // The newer memtable's flush finds the older one's commit in progress
+       {"MemTableList::TryInstallMemtableFlushResults:InProgress",
+        "VersionSet::LogAndApply:WriteManifest"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  // Sealing the memtable of "one" switches to empty_wal. The MANIFEST write
+  // of its flush commit waits.
+  ASSERT_OK(db->Flush(flush_options, cf_one.get()));
+  const uint64_t empty_wal = db_impl->TEST_GetCurrentLogNumber();
+  ASSERT_GT(empty_wal, prepare_wal);
+  TEST_SYNC_POINT("TransactionTest::CommitWithoutWal:SealOlder");
+  // The flush commit of the older memtable, with k0, waits behind it
+  ASSERT_OK(db->Flush(flush_options));
+  TEST_SYNC_POINT("TransactionTest::CommitWithoutWal:SealNewer");
+  ASSERT_OK(txn->Commit());
+  delete txn;
+  // Sealing the newer memtable, with x, keeps empty_wal
+  ASSERT_OK(db->Flush(flush_options));
+  ASSERT_EQ(db_impl->TEST_GetCurrentLogNumber(), empty_wal);
+  // The flush commit of the newer memtable fails
+  db_impl->TEST_WaitForBackgroundWork().PermitUncheckedError();
+  ASSERT_EQ(num_flush_commits.load(), 3);
+  uint64_t min_log_number_to_keep = 0;
+  ASSERT_TRUE(db->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
+                                 &min_log_number_to_keep));
+  EXPECT_LE(min_log_number_to_keep, prepare_wal);
+
+  cf_one.reset();
+  delete db;
+  db = nullptr;
+  fault_fs->SetFilesystemActive(true);
+  std::vector<ColumnFamilyDescriptor> column_families{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"one", ColumnFamilyOptions(options)}};
+  ASSERT_OK(ReOpenNoDelete(column_families, &handles));
+  Transaction* recovered = db->GetTransactionByName("txn1");
+  ASSERT_NE(recovered, nullptr);
+  ASSERT_OK(recovered->Commit());
+  delete recovered;
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "x", &value));
+  ASSERT_EQ(value, "y");
+  ASSERT_OK(db->Get(ReadOptions(), "k0", &value));
+  ASSERT_EQ(value, "v0");
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "k1", &value));
+  ASSERT_EQ(value, "v1");
+}
+
 // The test clarifies the contract of do_validate and assume_tracked
 // in GetForUpdate and Put/Merge/Delete
 TEST_P(TransactionTest, AssumeExclusiveTracked) {

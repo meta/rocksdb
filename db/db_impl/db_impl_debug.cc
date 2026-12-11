@@ -323,8 +323,20 @@ size_t DBImpl::TEST_LogsWithPrepSize() {
 }
 
 uint64_t DBImpl::TEST_FindMinPrepLogReferencedByMemTable() {
-  autovector<ReadOnlyMemTable*> empty_list;
-  return FindMinPrepLogReferencedByMemTable(versions_.get(), empty_list);
+  uint64_t min_log = 0;
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    for (uint64_t log : {cfd->imm()->PrecomputeMinLogContainingPrepSection(
+                             /*newest_flushed_memtables=*/{}),
+                         cfd->mem()->GetMinLogContainingPrepSection()}) {
+      if (log > 0 && (min_log == 0 || log < min_log)) {
+        min_log = log;
+      }
+    }
+  }
+  return min_log;
 }
 
 Status DBImpl::TEST_GetLatestMutableCFOptions(
