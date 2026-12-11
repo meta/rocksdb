@@ -625,6 +625,36 @@ extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_cf_slice(
     char** errs, const bool sorted_input);
 
 /*
+ * Runs a single batched MultiGet across column families. Each key has a
+ * corresponding handle from db in column_families. All arrays have num_keys
+ * entries, and results are returned in input order, including duplicates.
+ * For num_keys == 0, the arrays may be NULL.
+ *
+ * If sorted_input is true, entries must be ordered by ascending column family
+ * ID (rocksdb_column_family_handle_get_id), then by each column family's key
+ * comparator. Otherwise RocksDB sorts internally.
+ *
+ * For a hit, values[i] owns the value and errs[i] is NULL. Read the value with
+ * rocksdb_pinnableslice_value() and destroy each returned slice with
+ * rocksdb_pinnableslice_destroy() before closing db. For a miss, both outputs
+ * are NULL. For any other error, values[i] is NULL and errs[i] must be freed
+ * with rocksdb_free().
+ */
+extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_multi_cf(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    const rocksdb_column_family_handle_t* const* column_families,
+    size_t num_keys, const char* const* keys_list,
+    const size_t* keys_list_sizes, rocksdb_pinnableslice_t** values,
+    char** errs, const bool sorted_input);
+
+/* Same as rocksdb_batched_multi_get_multi_cf() with a slice array for keys. */
+extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_multi_cf_slice(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    const rocksdb_column_family_handle_t* const* column_families,
+    size_t num_keys, const rocksdb_slice_t* keys_list,
+    rocksdb_pinnableslice_t** values, char** errs, const bool sorted_input);
+
+/*
  * Result states returned by rocksdb_pinnable_multi_get_result().
  */
 enum {
