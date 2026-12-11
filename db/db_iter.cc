@@ -1082,8 +1082,17 @@ bool DBIter::ReverseToBackward() {
 
 void DBIter::PrevInternal() {
   // Capture saved_key_ (previous live key) into range_tomb_end_key_ before
-  // saved_key_ is overwritten below.
-  if (min_tombstones_for_range_conversion_ > 0) {
+  // saved_key_ is overwritten below. When the inner iterator has no entry, the
+  // loop does not run and nothing overwrites saved_key_, so it is left in
+  // place: GetProperty("rocksdb.iterator.internal-key") reads it as the key
+  // where the iteration stopped. A pending tombstone run still needs its end
+  // key for the flush after the loop, so the capture also runs when
+  // contiguous_tombstone_count_ > 0. The count is expected to be 0 here: a
+  // seek resets it, Prev() resets it when it turns from forward to reverse,
+  // and in reverse order a Prev() follows a call that returned a key, which
+  // flushed any run. The check keeps the end key correct if it is not 0.
+  if (min_tombstones_for_range_conversion_ > 0 &&
+      (iter_.Valid() || contiguous_tombstone_count_ > 0)) {
     range_tomb_end_key_.Swap(saved_key_);
   }
 
@@ -2488,9 +2497,15 @@ void DBIter::SeekToLast() {
   ClearSavedValue();
   is_key_seqnum_zero_ = false;
 
-  // Clear stale saved_key_ so PrevInternal()'s Swap does not pollute
-  // range_tomb_end_key_ with a key from a previous seek operation.
-  saved_key_.Clear();
+  // Reset saved_key_ to an empty user key. A previous seek can leave a key
+  // there, for example the internal key of a Seek() or SeekForPrev() target.
+  // With range tombstone conversion, PrevInternal() moves saved_key_ into
+  // range_tomb_end_key_ as the end key of a tombstone run, so a stale key must
+  // not stay. GetProperty("rocksdb.iterator.internal-key") reads saved_key_
+  // even when this seek finds no key, so saved_key_ must stay a valid key.
+  // Clear() alone keeps the format. After a Seek() or SeekForPrev() that is the
+  // internal-key format, and an internal key with no bytes is not valid.
+  saved_key_.SetUserKey(Slice());
 
   {
     PERF_TIMER_GUARD(seek_internal_seek_time);
