@@ -196,10 +196,15 @@ Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
     return Status::OK();
   } else if (prop_name == "rocksdb.iterator.is-value-pinned") {
     if (valid_) {
-      *prop = (pin_thru_lifetime_ && iter_.Valid() &&
-               iter_.value().data() == value_columns_state_->value().data())
-                  ? "1"
-                  : "0";
+      // In reverse, the child has moved past the value we are returning.
+      const bool exposes_record_value =
+          !current_entry_is_merged_ &&
+          (ikey_.type == kTypeValue || ikey_.type == kTypeValuePreferredSeqno ||
+           (ikey_.type == kTypeBlobIndex && expose_blob_index_));
+      const bool pinned = pin_thru_lifetime_ && exposes_record_value &&
+                          (direction_ == kReverse ? reverse_value_is_pinned_
+                                                  : iter_.IsValuePinned());
+      *prop = pinned ? "1" : "0";
     } else {
       *prop = "Iterator is not valid.";
     }
@@ -242,6 +247,7 @@ void DBIter::Next() {
   iter_step_since_seek_++;
   bool ok = true;
   if (direction_ == kReverse) {
+    ReleaseOversizedReverseValueCopy();
     is_key_seqnum_zero_ = false;
     ResetContiguousTombstoneTracking();
     if (!ReverseToForward()) {
@@ -972,6 +978,7 @@ void DBIter::Prev() {
   ReleaseTempPinnedData();
   ResetBlobData();
   ResetValueAndColumns();
+  ReleaseOversizedReverseValueCopy();
   ResetInternalKeysSkippedCounter();
   bool ok = true;
   if (direction_ == kForward) {
@@ -1177,6 +1184,20 @@ void DBIter::PrevInternal() {
   valid_ = false;
 }
 
+inline bool DBIter::SaveValueForReverseIteration(ValueType value_type,
+                                                 Slice* value) {
+  reverse_value_is_pinned_ = iter_.IsValuePinned();
+  if (!reverse_value_is_pinned_) {
+    return CopyUnpinnedReverseValue(value_type, value);
+  }
+
+  *value = iter_.value();
+  if (value_type == kTypeValuePreferredSeqno) {
+    *value = ParsePackedValueForValue(*value);
+  }
+  return true;
+}
+
 // Used for backwards iteration.
 // Looks at the entries with user key saved_key_ and finds the most up-to-date
 // value for it, or executes a merge, or determines that the value was deleted.
@@ -1294,24 +1315,13 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
       case kTypeValuePreferredSeqno:
       case kTypeBlobIndex:
       case kTypeWideColumnEntity:
-        if (iter_.iter()->IsValuePinned()) {
-          saved_write_unix_time_ = iter_.write_unix_time();
-          if (last_key_entry_type == kTypeValuePreferredSeqno) {
-            pinned_value_ = ParsePackedValueForValue(iter_.value());
-          } else {
-            pinned_value_ = iter_.value();
-          }
-        } else {
-          valid_ = false;
-          status_ = Status::NotSupported(
-              "Backward iteration not supported if underlying iterator's value "
-              "cannot be pinned.");
-        }
-        merge_context_.Clear();
-        last_not_merge_type = last_key_entry_type;
-        if (!status_.ok()) {
+        if (!SaveValueForReverseIteration(last_key_entry_type,
+                                          &pinned_value_)) {
           return false;
         }
+        saved_write_unix_time_ = iter_.write_unix_time();
+        merge_context_.Clear();
+        last_not_merge_type = last_key_entry_type;
         break;
       case kTypeDeletion:
       case kTypeDeletionWithTimestamp:
@@ -1548,13 +1558,10 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   }
   if (ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno ||
       ikey.type == kTypeBlobIndex || ikey.type == kTypeWideColumnEntity) {
-    assert(iter_.iter()->IsValuePinned());
-    saved_write_unix_time_ = iter_.write_unix_time();
-    if (ikey.type == kTypeValuePreferredSeqno) {
-      pinned_value_ = ParsePackedValueForValue(iter_.value());
-    } else {
-      pinned_value_ = iter_.value();
+    if (!SaveValueForReverseIteration(ikey.type, &pinned_value_)) {
+      return false;
     }
+    saved_write_unix_time_ = iter_.write_unix_time();
     if (ikey.type == kTypeBlobIndex) {
       if (!SetValueAndColumnsFromBlob(ikey.user_key, pinned_value_)) {
         return false;
@@ -1627,11 +1634,11 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
     }
 
     if (ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno) {
-      Slice value = iter_.value();
-      if (ikey.type == kTypeValuePreferredSeqno) {
-        value = ParsePackedValueForValue(value);
-      }
-      if (!MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
+      // A merge operator can return the base value itself, so save it first to
+      // keep the result valid after iter_ moves.
+      Slice value;
+      if (!SaveValueForReverseIteration(ikey.type, &value) ||
+          !MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
         return false;
       }
       return true;
@@ -1681,6 +1688,28 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   }
 
   valid_ = true;
+  return true;
+}
+
+bool DBIter::CopyUnpinnedReverseValue(ValueType value_type, Slice* value) {
+  if (iter_.iter()->IsValueMutable()) {
+    // TODO: Copy the value under the per-key read lock in MemTableIterator.
+    valid_ = false;
+    status_ = Status::NotSupported(
+        "Backward iteration requires pinned values with in-place memtable "
+        "updates.");
+    return false;
+  }
+
+  Slice current = iter_.value();
+  if (value_type == kTypeValuePreferredSeqno) {
+    current = ParsePackedValueForValue(current);
+  }
+  if (!unpinned_reverse_value_copy_) {
+    unpinned_reverse_value_copy_ = std::make_unique<std::string>();
+  }
+  unpinned_reverse_value_copy_->assign(current.data(), current.size());
+  *value = Slice(*unpinned_reverse_value_copy_);
   return true;
 }
 

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "rocksdb/advanced_iterator.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/file_checksum.h"
@@ -203,6 +204,21 @@ class ExternalTableIteratorBase : public IteratorBase {
   // position is a valid key, kOutOfBound if the key is out of bound (i.e
   // scan has terminated), or kUnknown if end of file.
   virtual IterBoundCheck UpperBoundCheckResult() = 0;
+
+  // Pin the bytes returned by value() at the current position. On success,
+  // return true and keep those bytes valid until RocksDB runs the cleanups
+  // registered with pin. RocksDB can run those cleanups after this iterator
+  // and the table reader that created it are destroyed, so neither the bytes
+  // nor the cleanups may depend on them.
+  // When RocksDB runs the cleanups of a pin, it stops using the values that the
+  // same iterator pinned after it in the same pinning scope, such as one
+  // backward step, or the whole iteration with ReadOptions::pin_data. So an
+  // iterator can return true without registering cleanups while one of its own
+  // earlier pins in that scope, whose cleanups have not run, keeps these bytes
+  // valid. A pin that another iterator took gives no such guarantee.
+  // Return false and register no cleanups if pinning is unavailable.
+  // REQUIRES: Valid() and the current value has been prepared.
+  virtual bool PinValue(Cleanable& /*pin*/) const { return false; }
 };
 
 using ExternalTableIterator = ExternalTableIteratorBase;

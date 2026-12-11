@@ -358,10 +358,9 @@ int db_stress_tool(int argc, char** argv) {
           "use_full_external_table does not support sequence-number time "
           "tracking");
     }
-    if (FLAGS_test_backward_scan ||
-        (FLAGS_use_multiscan && FLAGS_multiscan_reverse)) {
+    if (FLAGS_use_multiscan && FLAGS_multiscan_reverse) {
       return ReturnValidationError(
-          "use_full_external_table does not support backward iteration");
+          "use_full_external_table does not support reverse MultiScan");
     }
   }
 

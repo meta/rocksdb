@@ -3432,7 +3432,7 @@ struct SavedEntry {
 
 // Checks the iterator's current entry against true_data and the expected
 // is-key-pinned property (nullptr: varies by block), then saves it.
-// is-value-pinned is only reported in the forward direction.
+// Forward steps also check is-value-pinned.
 void CheckAndSave(Iterator* iter,
                   const std::map<std::string, std::string>& true_data,
                   const char* expected_keys_pinned, bool forward,
@@ -5734,6 +5734,17 @@ TEST_F(DBIteratorTest, BackwardIterationOnInplaceUpdateMemtable) {
     std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
     iter->SeekToLast();
     // Backward iteration not supported due to inplace_update_support = true.
+    ASSERT_TRUE(iter->status().IsNotSupported());
+    ASSERT_FALSE(iter->Valid());
+  }
+
+  // An older version of the key in an SST puts a MergingIterator above the
+  // memtable, which must still report the memtable value as mutable.
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(Key(kNumKeys - 1), "new"));
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+    iter->SeekToLast();
     ASSERT_TRUE(iter->status().IsNotSupported());
     ASSERT_FALSE(iter->Valid());
   }

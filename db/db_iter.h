@@ -323,6 +323,10 @@ class DBIter final : public Iterator {
     }
   };
 
+  // Movement frees a value buffer whose capacity exceeds this, so that one
+  // large value does not hold its memory for the life of the iterator.
+  static constexpr size_t kMaxRetainedValueBufferCapacity = 1 << 20;
+
   // Groups the current iterator result together with the backing storage and
   // lazy entity-resolution metadata it depends on. Resetting this object drops
   // all aliases into the saved entity buffer and resolver cache at once.
@@ -379,7 +383,7 @@ class DBIter final : public Iterator {
     }
 
     inline void ClearSavedValue() {
-      if (saved_value_.capacity() > 1048576) {
+      if (saved_value_.capacity() > kMaxRetainedValueBufferCapacity) {
         std::string empty;
         swap(empty, saved_value_);
       } else {
@@ -473,6 +477,15 @@ class DBIter final : public Iterator {
   void SetSavedKeyToSeekForPrevTarget(const Slice& target);
   bool FindValueForCurrentKey(bool& found_visible);
   bool FindValueForCurrentKeyUsingSeek();
+  // Backward iteration moves iter_ past an entry before it returns the
+  // entry's value, so it saves the value first. SaveValueForReverseIteration()
+  // keeps the slice when iter_ pins the value. Otherwise
+  // CopyUnpinnedReverseValue() copies it into unpinned_reverse_value_copy_,
+  // which the next copy overwrites, or fails with NotSupported when an
+  // in-place memtable update can change the value. A saved value stays valid
+  // until this iterator moves.
+  bool SaveValueForReverseIteration(ValueType value_type, Slice* value);
+  bool CopyUnpinnedReverseValue(ValueType value_type, Slice* value);
   bool FindUserKeyBeforeSavedKey();
   // If `skipping_saved_key` is true, the function will keep iterating until it
   // finds a user key that is larger than `saved_key_`.
@@ -508,6 +521,14 @@ class DBIter final : public Iterator {
 
   inline void ClearSavedValue() {
     value_columns_state_.mut()->ClearSavedValue();
+  }
+
+  void ReleaseOversizedReverseValueCopy() {
+    if (unpinned_reverse_value_copy_ &&
+        unpinned_reverse_value_copy_->capacity() >
+            kMaxRetainedValueBufferCapacity) {
+      unpinned_reverse_value_copy_.reset();
+    }
   }
 
   inline void ResetInternalKeysSkippedCounter() {
@@ -651,6 +672,7 @@ class DBIter final : public Iterator {
     ReleaseTempPinnedData();
     ResetBlobData();
     ResetValueAndColumns();
+    ReleaseOversizedReverseValueCopy();
     ResetInternalKeysSkippedCounter();
     ResetContiguousTombstoneTracking();
     prefix_.reset();
@@ -772,6 +794,9 @@ class DBIter final : public Iterator {
   Direction direction_;
   bool valid_;
   bool current_entry_is_merged_;
+  // Whether the value saved in backward iteration is pinned, which
+  // is-value-pinned reports after iter_ moved past the entry.
+  bool reverse_value_is_pinned_ = false;
   // True if we know that the current entry's seqnum is 0.
   // This information is used as that the next entry will be for another
   // user key.
@@ -805,5 +830,9 @@ class DBIter final : public Iterator {
 
   IterKey range_tomb_first_key_;
   IterKey range_tomb_end_key_;
+
+  // An unpinned value can outlive movement of iter_ and construction of the
+  // merge result in ValueColumnsState::saved_value().
+  std::unique_ptr<std::string> unpinned_reverse_value_copy_;
 };
 }  // namespace ROCKSDB_NAMESPACE

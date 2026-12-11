@@ -3996,9 +3996,8 @@ Status ScanCommand::CheckIterationModeSupported(ColumnFamilyHandle* cfh) {
   }
   const std::shared_ptr<TableFactory> table_factory =
       db_->GetOptions(cfh).table_factory;
-  // PlainTable iterators support neither SeekForPrev() nor Prev().
-  // CuckooTable iterators do not support SeekForPrev(), and DBIter rejects
-  // backward iteration over them because their values cannot be pinned.
+  // PlainTable iterators support neither SeekForPrev() nor Prev(), and
+  // CuckooTable iterators do not support SeekForPrev().
   if (table_factory->IsInstanceOf(TableFactory::kPlainTableName()) ||
       table_factory->IsInstanceOf(TableFactory::kCuckooTableName())) {
     return Status::NotSupported(
