@@ -756,10 +756,7 @@ int db_stress_tool(int argc, char** argv) {
         "merge_before_filter_remove_deleted require "
         "merge_before_compaction_filter");
   }
-  if (((FLAGS_enable_compaction_filter &&
-        (!FLAGS_merge_before_compaction_filter ||
-         FLAGS_merge_before_filter_remove_deleted)) ||
-       FLAGS_inplace_update_support) &&
+  if (SnapshotReadsMayChange() &&
       (FLAGS_acquire_snapshot_one_in > 0 || FLAGS_compact_range_one_in > 0 ||
        FLAGS_iterpercent > 0 || FLAGS_prefixpercent > 0 ||
        FLAGS_test_batches_snapshots || FLAGS_test_cf_consistency ||

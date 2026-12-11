@@ -1004,6 +1004,13 @@ bool VerifyIteratorAttributeGroups(
   return true;
 }
 
+bool SnapshotReadsMayChange() {
+  return (FLAGS_enable_compaction_filter &&
+          (!FLAGS_merge_before_compaction_filter ||
+           FLAGS_merge_before_filter_remove_deleted)) ||
+         FLAGS_inplace_update_support;
+}
+
 std::string GetNowNanos() {
   uint64_t t = raw_env->NowNanos();
   std::string ret;
