@@ -7490,6 +7490,11 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
+void DBImpl::RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  cfd->mem()->BumpIngestVersionBarrier(cfd->current()->GetVersionNumber());
+}
+
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
@@ -7523,6 +7528,13 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
   std::set<FileMetaData*> deleted_files;
   JobContext job_context(next_job_id_.fetch_add(1), true);
   {
+    // Like a file ingestion, the drop takes ingest_sst_lock before the DB
+    // mutex. It holds the lock until it raises the Version barrier below (see
+    // RaiseVersionBarrierAfterFileDrop()). A read unlock never waits, so the
+    // drop releases the lock with the DB mutex held, before the cleanup that
+    // follows.
+    port::RWMutex& ingest_sst_lock = cfd->GetIngestSstLock();
+    ingest_sst_lock.ReadLock();
     InstrumentedMutexLock l(&mutex_);
     Version* input_version = cfd->current();
 
@@ -7583,6 +7595,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                        cfd->GetFullHistoryTsLow());
     }
     if (edit.GetDeletedFiles().empty()) {
+      ingest_sst_lock.ReadUnlock();
       job_context.Clean();
       return status;
     }
@@ -7593,7 +7606,9 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
       InstallSuperVersionAndScheduleWork(
           cfd, job_context.superversion_contexts.data(),
           /*defer_snapshot_refresh=*/false);
+      RaiseVersionBarrierAfterFileDrop(cfd);
     }
+    ingest_sst_lock.ReadUnlock();
     for (auto* deleted_file : deleted_files) {
       deleted_file->being_compacted = false;
     }

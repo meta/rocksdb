@@ -1065,7 +1065,10 @@ bool MemTable::AddLogicallyRedundantRangeTombstone(
     return false;
   }
   // The iterator's Version predates an ingestion, so the deleted run it saw
-  // can surround ingested keys that it cannot see.
+  // can surround ingested keys that it cannot see. Or its Version predates a
+  // file drop, so the run can hold point tombstones of a dropped file, whose
+  // older keys came back with the drop (see
+  // DBImpl::RaiseVersionBarrierAfterFileDrop()).
   if (version_number < ingest_version_barrier_.LoadRelaxed()) {
     return false;
   }

@@ -75,6 +75,9 @@ struct FileTemperatureAge {
   bool operator==(const FileTemperatureAge& rhs) const = default;
 };
 
+// With min_tombstones_for_range_conversion, a read that runs while FIFO
+// compaction deletes files (by size or by TTL) can see part of the deletion
+// (see that option).
 struct CompactionOptionsFIFO {
   // once the total sum of table files reaches this, we will delete the oldest
   // table file
@@ -1489,6 +1492,17 @@ struct AdvancedColumnFamilyOptions {
   //     while the active memtable was current, and the iterator's sequence
   //     number is not above the DB's latest sequence number at the time of
   //     that call.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and the
+  //     iterator's Version predates that drop.
+  //
+  // DeleteFilesInRange(), DeleteFilesInRanges() and FIFO compaction drop files
+  // without a new sequence number. A read that started before such a drop
+  // keeps seeing the dropped files. A newer iterator can convert a run of
+  // deleted keys that surrounds a key of a dropped file, and the older read
+  // then sees that key as deleted while it still sees the other keys of the
+  // dropped files. So with this option, a read that runs during such a drop
+  // can see part of the drop.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
