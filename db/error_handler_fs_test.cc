@@ -2183,6 +2183,88 @@ TEST_F(DBErrorHandlingFSTest, MultipleRecoveryThreads) {
   Destroy(options);
 }
 
+// A background error after an earlier automatic recovery joins the old
+// recovery thread with the DB mutex released, then starts a new recovery
+// thread. This test runs Close() in that window. Close() then finds no
+// recovery thread to join, so no new recovery thread may start: a thread that
+// is still joinable when the DB is destroyed calls std::terminate().
+TEST_F(DBErrorHandlingFSTest, CloseWhileJoiningPreviousRecoveryThread) {
+  // Counts the recoveries that end because the DB is closing.
+  class ShutdownRecoveryEndCounter : public EventListener {
+   public:
+    void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+      if (info.new_bg_error.IsShutdownInProgress()) {
+        count_.fetch_add(1);
+      }
+    }
+    int count() const { return count_.load(); }
+
+   private:
+    std::atomic<int> count_{0};
+  };
+  std::shared_ptr<ErrorHandlerFSListener> listener =
+      std::make_shared<ErrorHandlerFSListener>();
+  std::shared_ptr<ShutdownRecoveryEndCounter> shutdown_ends =
+      std::make_shared<ShutdownRecoveryEndCounter>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.listeners.emplace_back(listener);
+  options.listeners.emplace_back(shutdown_ends);
+  options.max_bgerror_resume_count = 100;
+  options.bgerror_resume_retry_interval = 100000;  // 0.1 second
+  listener->EnableAutoRecovery(false);
+  DestroyAndReopen(options);
+
+  IOStatus error_msg = IOStatus::IOError("Retryable IO Error");
+  error_msg.SetRetryable(true);
+  WriteOptions wo = WriteOptions();
+  wo.disableWAL = true;
+
+  // The first flush fails, and an automatic recovery thread starts. The
+  // recovery succeeds after the file system works again. The finished thread
+  // stays in the error handler until the next recovery joins it.
+  fault_fs_->SetFilesystemActive(false, error_msg);
+  ASSERT_OK(Put(Key(1), "val1", wo));
+  ASSERT_NOK(Flush());
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_TRUE(listener->WaitForRecovery(5000000));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  // The second flush fails in the background. Its thread stops after it
+  // released the DB mutex to join the old recovery thread. Close() runs while
+  // that thread waits, and the thread goes on after Close() ended the
+  // automatic recovery.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"StartRecoverFromRetryableBGIOError:BeforeWaitingForOtherThread",
+        "CloseWhileJoiningPreviousRecoveryThread:BeforeClose"},
+       {"PostEndAutoRecovery",
+        "StartRecoverFromRetryableBGIOError:AfterWaitingForOtherThread"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  fault_fs_->SetFilesystemActive(false, error_msg);
+  ASSERT_OK(Put(Key(2), "val2", wo));
+  FlushOptions flush_opts;
+  flush_opts.wait = false;
+  ASSERT_OK(dbfull()->Flush(flush_opts));
+  TEST_SYNC_POINT("CloseWhileJoiningPreviousRecoveryThread:BeforeClose");
+  fault_fs_->SetFilesystemActive(true);
+  Close();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // The recovery that the second flush error began ends once, because the DB
+  // is closing. The first recovery ended with success.
+  ASSERT_EQ(1, shutdown_ends->count());
+
+  // The first value was flushed. The second value was written without the WAL,
+  // and its flush failed, so it is lost.
+  Reopen(options);
+  ASSERT_EQ("val1", Get(Key(1)));
+  Destroy(options);
+}
+
 TEST_F(DBErrorHandlingFSTest, FlushWritNoWALRetryableErrorAutoRecover2) {
   // Activate the FS before the first resume
   std::shared_ptr<ErrorHandlerFSListener> listener =

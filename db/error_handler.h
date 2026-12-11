@@ -73,6 +73,14 @@ class ErrorHandler {
     recovery_error_.PermitUncheckedError();
   }
 
+  ~ErrorHandler() {
+    // Destroying a joinable std::thread calls std::terminate(). A DB close
+    // calls EndAutoRecovery(), which sets end_recovery_ and joins the stored
+    // recovery thread. StartRecoverFromRetryableBGIOError() starts no thread
+    // after end_recovery_ is set, so no joinable thread can be left here.
+    assert(!recovery_thread_ || !recovery_thread_->joinable());
+  }
+
   void EnableAutoRecovery() { auto_recovery_ = true; }
 
   Status::Severity GetErrorSeverity(BackgroundErrorReason reason,
