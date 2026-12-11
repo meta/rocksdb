@@ -58,31 +58,67 @@ struct ALIGN_AS(CACHE_LINE_SIZE) ThreadReader {
   std::atomic<uint64_t> epoch{0};
   std::atomic<bool> owned{true};
   ThreadReader* next = nullptr;
+  // Distinct per reader, kept when another thread adopts it. Each shard keeps
+  // the ReaderSlot of reader i at index i, so a slot has one writer at a time.
+  uint32_t index = 0;
 };
 
 std::atomic<ThreadReader*>& ThreadReaders() {
   static std::atomic<ThreadReader*> head{nullptr};
   return head;
 }
-// Readers in ThreadReaders(). Sets how often a shard visits them all (see
+// Readers in ThreadReaders(), which is also the next new reader's index.
+// Sets how often a shard visits them all (see
 // S3FifoCacheShard::ReaderWorkInterval).
 std::atomic<uint32_t>& ThreadReaderCount() {
   static std::atomic<uint32_t> count{0};
   return count;
 }
 
+// Readers below ReaderSlotCount() get a ReaderSlot in every shard; a thread's
+// first use prefers to reuse a reader below this index, which is
+// ReaderSlotCount() except in tests
+// (S3FifoCacheShard::TEST_SetPreferredReaders).
+std::atomic<size_t>& PreferredReaders() {
+  static std::atomic<size_t> bound{S3FifoCacheShard::ReaderSlotCount()};
+  return bound;
+}
+
+// Reuses a free reader, preferring one below PreferredReaders(), which has a
+// ReaderSlot in every shard. New readers go to the list head, so a free one
+// past the slots, left from a time with more threads than slots, would
+// otherwise often come first. Creates a reader only if none is free. Runs at
+// a thread's first use (and per call of an exiting thread), so the second
+// pass over the list costs only then, and only while it holds readers past
+// the bound.
 ThreadReader* AcquireThreadReader() {
-  for (ThreadReader* r = ThreadReaders().load(std::memory_order_acquire);
-       r != nullptr; r = r->next) {
-    bool owned = false;
-    if (!r->owned.load(std::memory_order_relaxed) &&
-        r->owned.compare_exchange_strong(owned, true,
-                                         std::memory_order_acquire)) {
-      return r;
+  const size_t preferred = PreferredReaders().load(std::memory_order_relaxed);
+  // Pass 0 takes only readers below `preferred`; pass 1, run only if pass 0
+  // passed over a free reader at or above it, takes any. A lost race for a
+  // reader moves on to the next one.
+  bool passed_free = false;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (ThreadReader* r = ThreadReaders().load(std::memory_order_acquire);
+         r != nullptr; r = r->next) {
+      if (r->owned.load(std::memory_order_relaxed)) {
+        continue;
+      }
+      if (pass == 0 && r->index >= preferred) {
+        passed_free = true;
+        continue;
+      }
+      bool owned = false;
+      if (r->owned.compare_exchange_strong(owned, true,
+                                           std::memory_order_acquire)) {
+        return r;
+      }
+    }
+    if (!passed_free) {
+      break;
     }
   }
   auto* r = new ThreadReader();
-  ThreadReaderCount().fetch_add(1, std::memory_order_relaxed);
+  r->index = ThreadReaderCount().fetch_add(1, std::memory_order_relaxed);
   r->next = ThreadReaders().load(std::memory_order_relaxed);
   while (!ThreadReaders().compare_exchange_weak(
       r->next, r, std::memory_order_release, std::memory_order_relaxed)) {
@@ -419,6 +455,10 @@ S3FifoCacheShard::S3FifoCacheShard(
       occupancy_(0),
       probation_usage_(0),
       probation_entries_(0),
+      probation_pinned_usage_(0),
+      probation_pinned_entries_(0),
+      folded_slot_sum_(),
+      fold_in_flight_(false),
       detached_pinned_usage_(0),
       detached_slots_(0),
       resident_hand_(nullptr),
@@ -466,6 +506,9 @@ S3FifoCacheShard::S3FifoCacheShard(
 }
 
 S3FifoCacheShard::~S3FifoCacheShard() {
+  for (auto& chunk : reader_slot_chunks_) {
+    delete[] chunk.load(std::memory_order_relaxed);
+  }
   // Entries still referenced are the caller's leak; their values
   // are not freed. Retired slots already released their values.
   for (size_t i = 0; i < used_length_; ++i) {
@@ -622,6 +665,28 @@ void S3FifoCacheShard::ApplyToSomeEntries(
 size_t S3FifoCacheShard::TEST_GetProbationUsage() const {
   DMutexLock l(mutex_);
   return probation_usage_;
+}
+
+size_t S3FifoCacheShard::TEST_GetProbationUnpinnedUsage() {
+  // Allocates the fold's vector before mutex_, so that nothing under it
+  // allocates.
+  std::vector<PinnedShare> spare = SpareFoldedSlots();
+  DMutexLock l(mutex_);
+  FoldSlots(&spare);
+  return ProbationUnpinnedUsage();
+}
+
+size_t S3FifoCacheShard::TEST_GetProbationUnpinnedEntries() {
+  // As in TEST_GetProbationUnpinnedUsage.
+  std::vector<PinnedShare> spare = SpareFoldedSlots();
+  DMutexLock l(mutex_);
+  FoldSlots(&spare);
+  return ProbationUnpinnedEntries();
+}
+
+size_t S3FifoCacheShard::TEST_GetFoldedSlotSum() const {
+  DMutexLock l(mutex_);
+  return folded_slot_sum_.charge;
 }
 
 size_t S3FifoCacheShard::TEST_GetProbationBudget() const {
@@ -810,6 +875,131 @@ void S3FifoCacheShard::ReturnUnpinnedAside() {
   }
 }
 
+std::vector<S3FifoCacheShard::PinnedShare> S3FifoCacheShard::SpareFoldedSlots()
+    const {
+  size_t chunks = 0;
+  for (size_t c = 0; c < kReaderSlotChunks; ++c) {
+    if (reader_slot_chunks_[c].load(std::memory_order_acquire) != nullptr) {
+      chunks = c + 1;
+    }
+  }
+  return std::vector<PinnedShare>(chunks * kReaderSlotsPerChunk);
+}
+
+void S3FifoCacheShard::FoldSlots(std::vector<PinnedShare>* spare) {
+  if (spare->size() > folded_slot_values_.size()) {
+    std::copy(folded_slot_values_.begin(), folded_slot_values_.end(),
+              spare->begin());
+    folded_slot_values_.swap(*spare);
+  }
+  for (size_t c = 0; c < kReaderSlotChunks; ++c) {
+    const ReaderSlot* slots =
+        reader_slot_chunks_[c].load(std::memory_order_acquire);
+    if (slots == nullptr) {
+      continue;
+    }
+    const size_t first = c * kReaderSlotsPerChunk;
+    if (folded_slot_values_.size() < first + kReaderSlotsPerChunk) {
+      folded_slot_values_.resize(first + kReaderSlotsPerChunk);
+    }
+    for (size_t i = 0; i < kReaderSlotsPerChunk; ++i) {
+      const PinnedShare v = ReadSlot(slots[i]);
+      PinnedShare& folded = folded_slot_values_[first + i];
+      folded_slot_sum_.charge += v.charge - folded.charge;
+      folded_slot_sum_.entries += v.entries - folded.entries;
+      folded = v;
+    }
+  }
+}
+
+void S3FifoCacheShard::FoldReaderSlots() {
+  size_t chunks = 0;
+  for (size_t c = 0; c < kReaderSlotChunks; ++c) {
+    if (reader_slot_chunks_[c].load(std::memory_order_acquire) != nullptr) {
+      chunks = c + 1;
+    }
+  }
+  // Chunks are never freed, so a chunk seen above is still installed below;
+  // one installed after the first pass is left to the next fold.
+  fold_values_.assign(chunks * kReaderSlotsPerChunk, PinnedShare());
+  PinnedShare sum;
+  for (size_t c = 0; c < chunks; ++c) {
+    const ReaderSlot* slots =
+        reader_slot_chunks_[c].load(std::memory_order_acquire);
+    if (slots == nullptr) {
+      continue;
+    }
+    for (size_t i = 0; i < kReaderSlotsPerChunk; ++i) {
+      const PinnedShare v = ReadSlot(slots[i]);
+      fold_values_[c * kReaderSlotsPerChunk + i] = v;
+      sum.charge += v.charge;
+      sum.entries += v.entries;
+    }
+  }
+  TEST_SYNC_POINT("S3FifoCacheShard::FoldReaderSlots:AfterWalk");
+  DMutexLock l(mutex_);
+  // A FoldSlots run during the walk (SetCapacity) is replaced by this
+  // reading, at most one walk older.
+  folded_slot_values_.swap(fold_values_);
+  folded_slot_sum_ = sum;
+  fold_in_flight_ = false;
+}
+
+S3FifoCacheShard::PinnedShare S3FifoCacheShard::ReadSlot(
+    const ReaderSlot& slot) {
+  PinnedShare v;
+  v.charge = slot.probation_pinned.load(std::memory_order_relaxed);
+  v.entries = slot.probation_pinned_entries.load(std::memory_order_relaxed);
+  return v;
+}
+
+S3FifoCacheShard::PinnedShare S3FifoCacheShard::ProbationPinned() {
+  // The caller's slot only if it already has one: a thread with no reader,
+  // or no chunk installed in this shard, has never credited a slot here, so
+  // its share is zero, and nothing is allocated for it under mutex_.
+  const ReaderSlot* own = ExistingSlot();
+  PinnedShare own_live;
+  PinnedShare own_folded;
+  if (own != nullptr) {
+    own_live = ReadSlot(*own);
+    if (own->index < folded_slot_values_.size()) {
+      own_folded = folded_slot_values_[own->index];
+    }
+  }
+  PinnedShare pinned;
+  pinned.charge = probation_pinned_usage_ +
+                  slotless_pinned_.charge.load(std::memory_order_relaxed) +
+                  folded_slot_sum_.charge + own_live.charge - own_folded.charge;
+  pinned.entries = probation_pinned_entries_ +
+                   slotless_pinned_.entries.load(std::memory_order_relaxed) +
+                   folded_slot_sum_.entries + own_live.entries -
+                   own_folded.entries;
+  return pinned;
+}
+
+namespace {
+// total minus a pinned share of it. The caller's share is live and the
+// others' come from the last fold, so the share wraps below zero when the
+// caller released pins another thread took since then; it is never negative,
+// so that means none is pinned, not all. It is above total while a ref change
+// is in flight, or until the next fold when another thread released pins the
+// caller took since then.
+size_t UnpinnedPart(size_t total, size_t pinned) {
+  if (pinned > std::numeric_limits<size_t>::max() / 2) {
+    return total;
+  }
+  return pinned >= total ? 0 : total - pinned;
+}
+}  // namespace
+
+size_t S3FifoCacheShard::ProbationUnpinnedUsage() {
+  return UnpinnedPart(probation_usage_, ProbationPinned().charge);
+}
+
+size_t S3FifoCacheShard::ProbationUnpinnedEntries() {
+  return UnpinnedPart(probation_entries_, ProbationPinned().entries);
+}
+
 void S3FifoCacheShard::ReturnUnpinnedAsideChunk() {
   // Consumes the aside head each step, as ReturnUnpinnedAside does, so a
   // pinned entry moves to the aside tail, behind the entries the walk has
@@ -881,24 +1071,28 @@ void S3FifoCacheShard::EvictNeed(EvictionData* data, IncomingProbation incoming,
 void S3FifoCacheShard::EvictFromQueues(EvictionData* data,
                                        IncomingProbation incoming,
                                        autovector<S3FifoHandle*>* deleted) {
-  // The budget selects the queue from the probation charge plus the incoming
-  // entry's charge, so probation pays for its own arrivals. The incoming entry
-  // is predicted before eviction and can miss, only for this insert's queue
-  // choice: an insert that then finds no slot is handed out standalone,
-  // counted. Pinned probation entries count as well, though they can be
-  // neither evicted nor promoted, so many long-held pins keep probation over
-  // its budget. The eviction by count at the occupancy limit (policy step 5,
-  // need_charge 0) compares the probation entries, with the incoming one, with
-  // 12% of the entries in the table instead; an eviction for charge compares
-  // charges there too. Either pass can free nothing (all pinned), so the
+  // The budget selects the queue from the unpinned probation charge (see
+  // ProbationUnpinnedUsage) plus the incoming entry's charge, so probation
+  // pays for its own arrivals. The incoming entry is predicted before eviction
+  // and can miss, each time only for this insert's queue choice: an insert
+  // that then finds no slot is handed out standalone, counted; and an insert
+  // with a handle is linked pinned, so it adds no unpinned charge, yet is
+  // counted. The last also makes probation pay for long-held pins, such as
+  // CacheReservationManager's dummy entries, when they are inserted. The
+  // eviction by count at the occupancy limit (policy step 5, need_charge 0)
+  // compares the unpinned probation entries (ProbationUnpinnedEntries), with
+  // the incoming one, with 12% of the entries in the table instead; an
+  // eviction for charge compares charges there too. Either pass can free
+  // nothing (all pinned), so the
   // other queue is always tried when need remains.
   bool probation_first = Next(resident()) == resident();
   if (!probation_first && data->need_charge == 0 && AtOccupancyLimit()) {
-    const size_t entries = probation_entries_ + (incoming.adds_entry ? 1 : 0);
+    const size_t entries =
+        ProbationUnpinnedEntries() + (incoming.adds_entry ? 1 : 0);
     probation_first = entries * 100 > occupancy_.Get() * kProbationPercent;
   } else if (!probation_first) {
     probation_first =
-        !FitsIn(probation_usage_, incoming.charge, ProbationBudget());
+        !FitsIn(ProbationUnpinnedUsage(), incoming.charge, ProbationBudget());
   }
   if (probation_first) {
     EvictFromProbation(data, deleted);
@@ -1121,19 +1315,25 @@ size_t S3FifoCacheShard::ReaderWorkInterval() const {
       std::min(readers / kReadersPerReaderTick, used_length_ / 8));
 }
 
-bool S3FifoCacheShard::MaybeReclaim(
+S3FifoCacheShard::ReaderWork S3FifoCacheShard::MaybeReclaim(
     std::vector<S3FifoHandle::HeapKey*>* heap_keys) {
+  ReaderWork work;
   if (++reclaim_ticks_ < kReclaimInterval) {
-    return false;
+    return work;
   }
   reclaim_ticks_ = 0;
-  // Work that visits every reader in the process (the scan of their
-  // announcements) runs once per ReaderWorkInterval() calls: about
-  // kReadersPerReaderTick readers per call once the table has as many homes as
-  // there are readers, more in a smaller table (see ReaderWorkInterval).
+  // Work that visits every reader in the process (folding their pin slots and
+  // scanning their announcements) runs once per ReaderWorkInterval() calls:
+  // about kReadersPerReaderTick readers per call once the table has as many
+  // homes as there are readers, more in a smaller table (see
+  // ReaderWorkInterval).
   reader_ticks_ += kReclaimInterval;
   if (reader_ticks_ >= ReaderWorkInterval()) {
     reader_ticks_ = 0;
+    if (!fold_in_flight_) {
+      fold_in_flight_ = true;
+      work.fold = true;
+    }
     scan_due_ = true;
   }
   StampPending();
@@ -1141,19 +1341,29 @@ bool S3FifoCacheShard::MaybeReclaim(
     const uint64_t oldest = scan_result_.exchange(0, std::memory_order_acquire);
     if (oldest == 0) {
       // Not scanned yet.
-      return false;
+      return work;
     }
     FreeBatches(scan_covers_seq_, oldest, heap_keys);
     scan_covers_seq_ = 0;
   }
   if (!scan_due_ || limbo_.empty()) {
-    return false;
+    return work;
   }
   scan_due_ = false;
   // The caller scans after this critical section, so after every batch
   // stamped so far was unlinked.
   scan_covers_seq_ = stamped_seq_;
-  return true;
+  work.scan = true;
+  return work;
+}
+
+void S3FifoCacheShard::RunReaderWork(const ReaderWork& work) {
+  if (work.fold) {
+    FoldReaderSlots();
+  }
+  if (work.scan) {
+    ScanReaders();
+  }
 }
 
 void S3FifoCacheShard::Reclaim(std::vector<S3FifoHandle::HeapKey*>* heap_keys) {
@@ -1253,11 +1463,98 @@ void S3FifoCacheShard::FreeHeapKeys(
   }
 }
 
+size_t S3FifoCacheShard::TEST_ThreadReaderCount() {
+  return ThreadReaderCount().load(std::memory_order_relaxed);
+}
+
+bool S3FifoCacheShard::TEST_HasThreadReader() { return TlsReader() != nullptr; }
+
+size_t S3FifoCacheShard::TEST_ReaderSlotChunks() const {
+  size_t n = 0;
+  for (const auto& chunk : reader_slot_chunks_) {
+    n += chunk.load(std::memory_order_acquire) != nullptr ? 1 : 0;
+  }
+  return n;
+}
+
+uint32_t S3FifoCacheShard::TEST_ThreadReaderIndex() {
+  const ThreadReader* reader = OwnThreadReader();
+  return reader == nullptr ? std::numeric_limits<uint32_t>::max()
+                           : reader->index;
+}
+
+size_t S3FifoCacheShard::TEST_SetPreferredReaders(size_t bound) {
+  return PreferredReaders().exchange(bound, std::memory_order_relaxed);
+}
+
+const S3FifoCacheShard::ReaderSlot* S3FifoCacheShard::ExistingSlot() const {
+  // TlsReader, not OwnThreadReader: a thread without a reader gets none.
+  const ThreadReader* reader = TlsReader();
+  if (reader == nullptr) {
+    return nullptr;
+  }
+  const size_t chunk = reader->index / kReaderSlotsPerChunk;
+  if (UNLIKELY(chunk >= kReaderSlotChunks)) {
+    return nullptr;
+  }
+  const ReaderSlot* slots =
+      reader_slot_chunks_[chunk].load(std::memory_order_acquire);
+  return slots == nullptr ? nullptr
+                          : &slots[reader->index % kReaderSlotsPerChunk];
+}
+
+S3FifoCacheShard::ReaderSlot* S3FifoCacheShard::MySlot() {
+  const ThreadReader* reader = OwnThreadReader();
+  if (UNLIKELY(reader == nullptr)) {
+    // Exiting thread: its reader may already belong to another thread.
+    return nullptr;
+  }
+  const size_t chunk = reader->index / kReaderSlotsPerChunk;
+  if (UNLIKELY(chunk >= kReaderSlotChunks)) {
+    return nullptr;
+  }
+  ReaderSlot* slots =
+      reader_slot_chunks_[chunk].load(std::memory_order_acquire);
+  if (UNLIKELY(slots == nullptr)) {
+    auto* fresh = new ReaderSlot[kReaderSlotsPerChunk];
+    for (size_t i = 0; i < kReaderSlotsPerChunk; ++i) {
+      fresh[i].index = chunk * kReaderSlotsPerChunk + i;
+    }
+    if (reader_slot_chunks_[chunk].compare_exchange_strong(
+            slots, fresh, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+      slots = fresh;
+    } else {
+      delete[] fresh;
+    }
+  }
+  return &slots[reader->index % kReaderSlotsPerChunk];
+}
+
+void S3FifoCacheShard::CreditProbationPin(size_t delta, size_t entries) {
+  ReaderSlot* slot = MySlot();
+  if (LIKELY(slot != nullptr)) {
+    slot->AddProbationPinned(delta, entries);
+  } else {
+    // No mutex_: Lookup and Release must not take it (an ApplyToAllEntries
+    // callback that looks up an entry already holds it). Relaxed, as the
+    // ReaderSlots are; read under mutex_ by ProbationPinned.
+    slotless_pinned_.charge.fetch_add(delta, std::memory_order_relaxed);
+    slotless_pinned_.entries.fetch_add(entries, std::memory_order_relaxed);
+  }
+}
+
 void S3FifoCacheShard::SetCapacity(size_t capacity) {
   autovector<S3FifoHandle*> last_reference_list;
+  // Allocates the fold's vector before mutex_, so that nothing under it
+  // allocates.
+  std::vector<PinnedShare> spare = SpareFoldedSlots();
   {
     DMutexLock l(mutex_);
     capacity_ = capacity;
+    // Fresh pin counts for the queue choice: folds otherwise run only once
+    // per ReaderWorkInterval() calls.
+    FoldSlots(&spare);
     // The probation budget is derived at each use (see ProbationBudget), so
     // it already tracks the new capacity when eviction below runs.
     EvictToFit(0, IncomingProbation{}, &last_reference_list,
@@ -1335,11 +1632,17 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
   const bool large_charge = total_charge > std::numeric_limits<uint32_t>::max();
   const bool slotless = helper_overflow || large_charge;
 
-  bool scan = false;
+  // An insert with a handle credits its probation pin to the thread's
+  // ReaderSlot, so it takes its slot (allocating the chunk) before mutex_.
+  // Other inserts need none: eviction reads the caller's share only if it
+  // has a slot (see ProbationPinned). my_slot is the thread's ReaderSlot, not
+  // a table slot.
+  ReaderSlot* const my_slot = handle != nullptr ? MySlot() : nullptr;
+  ReaderWork work;
   {
     DMutexLock l(mutex_);
     // Step 1: reclaim retired slots.
-    scan = MaybeReclaim(&heap_keys);
+    work = MaybeReclaim(&heap_keys);
 
     // Skip eviction when the entry will be refused or dropped anyway:
     // handle-less inserts that are slotless or that eviction cannot make room
@@ -1509,6 +1812,25 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
                                              S3FifoHandle::kInProbation |
                                              (handle != nullptr ? 1 : 0)),
                        std::memory_order_release);
+        if (handle != nullptr) {
+          // Where the lock-free Release that usually ends this pin credits
+          // its unpin, so the two cancel in one place. Credited to the
+          // shared counter instead, the pin would stay visible to other
+          // threads after that Release until the next fold. A Release with
+          // erase_if_last_ref (e.g. CacheReservationManager's dummy entries)
+          // ends the pin under mutex_ instead and debits
+          // probation_pinned_usage_, so other threads count total_charge more
+          // unpinned probation charge than there is until a fold reads this
+          // slot's credit: bounded staleness that affects only the queue
+          // choice, as when ReleaseLocked or Detach debits a pin that a
+          // lock-free Lookup credited to a slot.
+          if (my_slot != nullptr) {
+            my_slot->AddProbationPinned(total_charge, 1);
+          } else {
+            probation_pinned_usage_ += total_charge;
+            ++probation_pinned_entries_;
+          }
+        }
         LinkIntoChain(e);
         occupancy_ += 1;
         if (old != nullptr) {
@@ -1591,9 +1913,7 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
     }
   }
 
-  if (scan) {
-    ScanReaders();
-  }
+  RunReaderWork(work);
   NotifyEvicted(last_reference_list);
   FreeHeapKeys(heap_keys);
 
@@ -1650,6 +1970,11 @@ S3FifoHandle* S3FifoCacheShard::Lookup(const Slice& key, HashCref hash,
   if (e == nullptr) {
     return nullptr;
   }
+  TEST_SYNC_POINT_CALLBACK("S3FifoCacheShard::Lookup:AfterRef", e);
+  if ((s & S3FifoHandle::kRefMask) == 0 &&
+      (s & S3FifoHandle::kInProbation) != 0) {
+    CreditProbationPin(e->SlotCharge(), 1);
+  }
   // Credit the hit, saturating at kMaxFrequency.
   const uint8_t freq = e->freq.load(std::memory_order_relaxed);
   if (freq < kMaxFrequency) {
@@ -1677,6 +2002,8 @@ bool S3FifoCacheShard::Release(S3FifoHandle* e, bool /*useful*/,
   if (e == nullptr) {
     return false;
   }
+  // Once the ref is dropped, e may be freed.
+  const size_t charge = e->TotalCharge();
   uint16_t s = e->state.load(std::memory_order_relaxed);
   do {
     assert((s & S3FifoHandle::kRefMask) > 0);
@@ -1699,6 +2026,11 @@ bool S3FifoCacheShard::Release(S3FifoHandle* e, bool /*useful*/,
     // pinned again since).
     aside_unpinned_.store(true, std::memory_order_release);
   }
+  TEST_SYNC_POINT("S3FifoCacheShard::Release:AfterUnref");
+  if ((s & S3FifoHandle::kRefMask) == 1 &&
+      (s & S3FifoHandle::kInProbation) != 0) {
+    CreditProbationPin(size_t{0} - charge, size_t{0} - 1);
+  }
   return false;
 }
 
@@ -1718,6 +2050,10 @@ bool S3FifoCacheShard::ReleaseLocked(S3FifoHandle* e, bool erase_if_last_ref) {
         s, desired, std::memory_order_acq_rel, std::memory_order_relaxed));
     if ((s & S3FifoHandle::kRefMask) != 1) {
       return false;
+    }
+    if ((s & S3FifoHandle::kInProbation) != 0) {
+      probation_pinned_usage_ -= charge;
+      --probation_pinned_entries_;
     }
     if ((s & S3FifoHandle::kInCache) != 0) {
       // Release comes here without erase_if_last_ref only for an entry already
@@ -1766,6 +2102,10 @@ bool S3FifoCacheShard::Detach(S3FifoHandle* e) {
   // e stays charged, and keeps its slot, until its last Release.
   detached_pinned_usage_ += e->SlotCharge();
   detached_slots_ += 1;
+  if (in_probation) {
+    probation_pinned_usage_ -= e->SlotCharge();
+    --probation_pinned_entries_;
+  }
   return false;
 }
 
@@ -1850,19 +2190,17 @@ void S3FifoCacheShard::Erase(const Slice& key, HashCref hash) {
   S3FifoHandle* e = nullptr;
   bool last_reference = false;
   std::vector<S3FifoHandle::HeapKey*> heap_keys;
-  bool scan = false;
+  ReaderWork work;
   {
     DMutexLock l(mutex_);
-    scan = MaybeReclaim(&heap_keys);
+    work = MaybeReclaim(&heap_keys);
     e = FindInTable(key, hash);
     if (e != nullptr) {
       last_reference = Detach(e);
     }
   }
 
-  if (scan) {
-    ScanReaders();
-  }
+  RunReaderWork(work);
   // Free the entry here outside of mutex for performance reasons.
   // last_reference will only be true if e != nullptr.
   if (last_reference) {
