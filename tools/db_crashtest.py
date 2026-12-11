@@ -425,6 +425,9 @@ default_params = {
             "fixed_hyper_clock_cache",
             "auto_hyper_clock_cache",
             "auto_hyper_clock_cache",
+            # No tiered_ variant: TieredCacheOptions cannot have S3FifoCache as
+            # its primary.
+            "s3fifo_cache",
             "tiered_lru_cache",
             "tiered_fixed_hyper_clock_cache",
             "tiered_auto_hyper_clock_cache",
@@ -620,6 +623,7 @@ default_params = {
     "index_shortening": lambda: random.choice([0, 1, 2]),
     "metadata_charge_policy": lambda: random.choice([0, 1]),
     "use_adaptive_mutex_lru": lambda: random.choice([0, 1]),
+    "s3fifo_charge_ghost_metadata": lambda: random.randint(0, 1),
     "manifest_preallocation_size": lambda: random.choice([0, 5 * 1024]),
     "enable_checksum_handoff": lambda: random.choice([0, 1]),
     "max_total_wal_size": lambda: random.choice([0] * 4 + [64 * 1024 * 1024]),
@@ -2044,6 +2048,21 @@ def finalize_and_sanitize(src_params):
         if dest_params["secondary_cache_uri"]:
             dest_params["compressed_secondary_cache_size"] = 0
             dest_params["compressed_secondary_cache_ratio"] = 0.0
+    # An s3fifo_cache:// string cannot attach a secondary cache, so also run
+    # S3FifoCache without one, and with its automatic shard count. Only
+    # S3FifoCache runs draw these numbers. A --cache_numshardbits given on the
+    # command line is passed through after the generated flags, so it wins.
+    if dest_params["cache_type"] == "s3fifo_cache":
+        if (
+            callable(src_params.get("compressed_secondary_cache_size"))
+            and callable(src_params.get("secondary_cache_uri"))
+            and random.randint(0, 1) == 1
+        ):
+            dest_params["secondary_cache_uri"] = ""
+            dest_params["compressed_secondary_cache_size"] = 0
+            dest_params["compressed_secondary_cache_ratio"] = 0.0
+        if random.randint(0, 1) == 1:
+            dest_params["cache_numshardbits"] = -1
     if dest_params["use_write_buffer_manager"]:
         if dest_params["cache_size"] <= 0 or dest_params["db_write_buffer_size"] <= 0:
             dest_params["use_write_buffer_manager"] = 0

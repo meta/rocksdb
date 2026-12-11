@@ -37,6 +37,7 @@
 #include "rocksdb/write_batch.h"
 #include "util/compression.h"
 #ifdef GFLAGS
+#include "cache/s3fifo_cache.h"
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_compaction_filter.h"
 #include "db_stress_tool/db_stress_compaction_service.h"
@@ -1595,6 +1596,30 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
     } else {
       opts.secondary_cache = std::move(secondary_cache);
       block_cache = NewLRUCache(opts);
+    }
+  } else if (cache_type == "s3fifo_cache" && !tiered) {
+    S3FifoCacheOptions opts;
+    opts.capacity = cache_size;
+    opts.num_shard_bits = num_shard_bits;
+    opts.metadata_charge_policy =
+        static_cast<CacheMetadataChargePolicy>(FLAGS_metadata_charge_policy);
+    opts.hash_seed = BitwiseAnd(FLAGS_seed, INT32_MAX);
+    opts.charge_ghost_metadata = FLAGS_s3fifo_charge_ghost_metadata;
+    opts.secondary_cache = std::move(secondary_cache);
+    // Without these checks the DB would silently get the default block cache.
+    const Status s = ValidateS3FifoCacheOptions(opts);
+    if (!s.ok()) {
+      fprintf(stderr, "S3FifoCache: %s\n", s.ToString().c_str());
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
+    }
+    block_cache = opts.MakeSharedCache();
+    if (block_cache == nullptr) {
+      // The options are valid, so a shard could not reserve address space
+      // for its slot table.
+      fprintf(stderr,
+              "S3FifoCache: could not reserve address space for slot "
+              "tables.\n");
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
   } else {
     fprintf(stderr, "Cache type not supported.");
