@@ -2325,6 +2325,69 @@ int main(int argc, char** argv) {
     rocksdb_iter_destroy(iter);
   }
 
+  StartPhase("iter_prepare_value");
+  {
+    // Large values in blob files are deferred when allow_unprepared_value is
+    // set; rocksdb_iter_prepare_value() must load them.
+    char pv_dbname[200];
+    snprintf(pv_dbname, sizeof(pv_dbname), "%s/rocksdb_c_test-%d-prepare-value",
+             GetTempDir(), ((int)geteuid()));
+    rocksdb_options_t* pv_options = rocksdb_options_create();
+    rocksdb_options_set_create_if_missing(pv_options, 1);
+    rocksdb_options_set_enable_blob_files(pv_options, 1);
+    rocksdb_options_set_min_blob_size(pv_options, 0);
+    rocksdb_destroy_db(pv_options, pv_dbname, &err);
+    Free(&err);
+    rocksdb_t* pv_db = rocksdb_open(pv_options, pv_dbname, &err);
+    CheckNoError(err);
+
+    rocksdb_put(pv_db, woptions, "k1", 2, "blob_value_1", 12, &err);
+    CheckNoError(err);
+    rocksdb_put(pv_db, woptions, "k2", 2, "blob_value_2", 12, &err);
+    CheckNoError(err);
+    rocksdb_flushoptions_t* pv_flush = rocksdb_flushoptions_create();
+    rocksdb_flushoptions_set_wait(pv_flush, 1);
+    rocksdb_flush(pv_db, pv_flush, &err);
+    CheckNoError(err);
+    rocksdb_flushoptions_destroy(pv_flush);
+
+    rocksdb_readoptions_t* pv_roptions = rocksdb_readoptions_create();
+    rocksdb_readoptions_set_allow_unprepared_value(pv_roptions, 1);
+    rocksdb_iterator_t* iter = rocksdb_create_iterator(pv_db, pv_roptions);
+    rocksdb_iter_seek_to_first(iter);
+    CheckCondition(rocksdb_iter_valid(iter));
+    CheckCondition(1 == rocksdb_iter_prepare_value(iter));
+    CheckIter(iter, "k1", "blob_value_1");
+    // Preparing an already prepared value is a no-op.
+    CheckCondition(1 == rocksdb_iter_prepare_value(iter));
+    CheckIter(iter, "k1", "blob_value_1");
+
+    rocksdb_iter_next(iter);
+    CheckCondition(rocksdb_iter_valid(iter));
+    CheckCondition(1 == rocksdb_iter_prepare_value(iter));
+    rocksdb_slice_t pv_value = rocksdb_iter_value_slice(iter);
+    CheckEqual("blob_value_2", pv_value.data, pv_value.size);
+
+    rocksdb_iter_get_error(iter, &err);
+    CheckNoError(err);
+    rocksdb_iter_destroy(iter);
+
+    // Without the option, PrepareValue() is a no-op that succeeds.
+    rocksdb_readoptions_t* pv_roptions_default = rocksdb_readoptions_create();
+    iter = rocksdb_create_iterator(pv_db, pv_roptions_default);
+    rocksdb_iter_seek_to_first(iter);
+    CheckCondition(1 == rocksdb_iter_prepare_value(iter));
+    CheckIter(iter, "k1", "blob_value_1");
+    rocksdb_iter_destroy(iter);
+
+    rocksdb_readoptions_destroy(pv_roptions_default);
+    rocksdb_readoptions_destroy(pv_roptions);
+    rocksdb_close(pv_db);
+    rocksdb_destroy_db(pv_options, pv_dbname, &err);
+    CheckNoError(err);
+    rocksdb_options_destroy(pv_options);
+  }
+
   StartPhase("wbwi_iter");
   {
     rocksdb_iterator_t* base_iter = rocksdb_create_iterator(db, roptions);
