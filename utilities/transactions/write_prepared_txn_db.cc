@@ -792,6 +792,17 @@ void WritePreparedTxnDB::AdvanceMaxEvictedSeq(const SequenceNumber& prev_max,
   };
 }
 
+void WritePreparedTxnDB::WaitForIngestionInstall() {
+  InstrumentedMutexLock l(db_impl_->mutex());
+  // DBImpl signals bg_cv_ after ingestion_state_counter_ becomes even.
+  while (db_impl_->ingestion_state_counter_.load(std::memory_order_acquire) %
+             2 !=
+         0) {
+    TEST_SYNC_POINT("WritePreparedTxnDB::WaitForIngestionInstall:Wait");
+    db_impl_->bg_cv_.Wait();
+  }
+}
+
 const Snapshot* WritePreparedTxnDB::GetSnapshot() {
   const bool kForWWConflictCheck = true;
   return GetSnapshotInternal(!kForWWConflictCheck);
@@ -799,6 +810,15 @@ const Snapshot* WritePreparedTxnDB::GetSnapshot() {
 
 SnapshotImpl* WritePreparedTxnDB::GetSnapshotInternal(
     bool for_ww_conflict_check) {
+  return GetSnapshotInternal(for_ww_conflict_check,
+                             /*read_only_status=*/nullptr,
+                             /*ignored_by_ingestion=*/false);
+}
+
+SnapshotImpl* WritePreparedTxnDB::GetSnapshotInternal(
+    bool for_ww_conflict_check, Status* read_only_status,
+    bool ignored_by_ingestion) {
+  assert(!ignored_by_ingestion || read_only_status != nullptr);
   // Note: for this optimization setting the last sequence number and obtaining
   // the smallest uncommitted seq should be done atomically. However to avoid
   // the mutex overhead, we call SmallestUnCommittedSeq BEFORE taking the
@@ -809,14 +829,31 @@ SnapshotImpl* WritePreparedTxnDB::GetSnapshotInternal(
   // this optimization works as long as min_uncommitted is less than or equal
   // than the smallest uncommitted seq when the snapshot was taken.
   auto min_uncommitted = WritePreparedTxnDB::SmallestUnCommittedSeq();
+  TEST_SYNC_POINT_CALLBACK(
+      "WritePreparedTxnDB::GetSnapshotInternal:AfterMinUncommitted",
+      read_only_status);
   SnapshotImpl* snap_impl = db_impl_->GetSnapshotImpl(
-      for_ww_conflict_check, DBImpl::SnapshotLockMode::kTryWithoutDBMutex);
+      for_ww_conflict_check, DBImpl::SnapshotLockMode::kTryWithoutDBMutex,
+      ignored_by_ingestion);
   TEST_SYNC_POINT("WritePreparedTxnDB::GetSnapshotInternal:first");
+  if (read_only_status != nullptr && snap_impl == nullptr) {
+    *read_only_status = Status::NotSupported(
+        "A snapshot is needed, but a memtable of this DB does not support "
+        "snapshots");
+    return nullptr;
+  }
   assert(snap_impl);
   SequenceNumber snap_seq = snap_impl->GetSequenceNumber();
   // Note: Check against future_max_evicted_seq_ (in contrast with
   // max_evicted_seq_) in case there is a concurrent AdvanceMaxEvictedSeq.
   if (UNLIKELY(snap_seq != 0 && snap_seq <= future_max_evicted_seq_)) {
+    if (read_only_status != nullptr) {
+      // The retry loop below writes to the DB, so a read-only caller gets
+      // TryAgain instead.
+      ReleaseSnapshot(snap_impl);
+      *read_only_status = Status::TryAgain();
+      return nullptr;
+    }
     // There is a very rare case in which the commit entry evicts another commit
     // entry that is not published yet thus advancing max evicted seq beyond the
     // last published seq. This case is not likely in real-world setup so we
@@ -834,7 +871,8 @@ SnapshotImpl* WritePreparedTxnDB::GetSnapshotInternal(
       // by one.
       AdvanceSeqByOne();
       snap_impl = db_impl_->GetSnapshotImpl(
-          for_ww_conflict_check, DBImpl::SnapshotLockMode::kTryWithoutDBMutex);
+          for_ww_conflict_check, DBImpl::SnapshotLockMode::kTryWithoutDBMutex,
+          /*ignored_by_ingestion=*/false);
       assert(snap_impl);
       retry++;
     }

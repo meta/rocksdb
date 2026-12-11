@@ -4642,14 +4642,14 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
           }
         }
       }
-      // The memtable check above does not see an ingestion that assigns no
-      // new sequence number to some of its files, because *snapshot cannot
-      // hide those files. A file gets sequence number 0 when it overlaps no
-      // data and no snapshot exists, or with ingest_behind, and a DB-generated
-      // file keeps its own sequence number. Such an ingestion can finish
-      // between the sequence number read and the first reference, or between
-      // two references, and the read would see part of it. A compaction or
-      // flush that leads the MANIFEST write group of an ingestion can also
+      // The memtable check above does not see an ingestion that assigns no new
+      // sequence number to some of its files, because *snapshot cannot hide
+      // those files. A file gets sequence number 0 when it overlaps no data and
+      // no snapshot that ingestion counts exists, or with ingest_behind, and a
+      // DB-generated file keeps its own sequence number. Such an ingestion can
+      // finish between the sequence number read and the first reference, or
+      // between two references, and the read would see part of it. A compaction
+      // or flush that leads the MANIFEST write group of an ingestion can also
       // install its own column family's new SuperVersion before the ingestion
       // installs the others.
       //
@@ -6397,11 +6397,13 @@ Status DBImpl::NewIterators(
 }
 
 const Snapshot* DBImpl::GetSnapshot() {
-  return GetSnapshotImpl(false, SnapshotLockMode::kTryWithoutDBMutex);
+  return GetSnapshotImpl(false, SnapshotLockMode::kTryWithoutDBMutex,
+                         /*ignored_by_ingestion=*/false);
 }
 
 const Snapshot* DBImpl::GetSnapshotForWriteConflictBoundary() {
-  return GetSnapshotImpl(true, SnapshotLockMode::kTryWithoutDBMutex);
+  return GetSnapshotImpl(true, SnapshotLockMode::kTryWithoutDBMutex,
+                         /*ignored_by_ingestion=*/false);
 }
 
 std::pair<Status, std::shared_ptr<const Snapshot>>
@@ -6446,7 +6448,8 @@ Status DBImpl::GetTimestampedSnapshots(
 }
 
 SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
-                                      SnapshotLockMode lock_mode) {
+                                      SnapshotLockMode lock_mode,
+                                      bool ignored_by_ingestion) {
   int64_t unix_time = 0;
   immutable_db_options_.clock->GetCurrentTime(&unix_time)
       .PermitUncheckedError();  // Ignore error
@@ -6454,8 +6457,8 @@ SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
     mutex_.AssertHeld();
   }
   SnapshotImpl* s = new SnapshotImpl;
-  auto try_new = [this, s, unix_time,
-                  is_write_conflict_boundary](bool db_mutex_held) {
+  auto try_new = [this, s, unix_time, is_write_conflict_boundary,
+                  ignored_by_ingestion](bool db_mutex_held) {
     return snapshots_.TryNew(
         s, [this]() { return GetLastPublishedSequence(); },
         [this]() {
@@ -6463,7 +6466,8 @@ SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
         },
         [](SequenceNumber /*seq*/) { return true; },
         [](SequenceNumber /*seq*/) {}, unix_time, is_write_conflict_boundary,
-        std::numeric_limits<uint64_t>::max(), db_mutex_held);
+        std::numeric_limits<uint64_t>::max(), db_mutex_held,
+        ignored_by_ingestion);
   };
 
   ShardedSnapshotList::NewResult result;
@@ -6576,7 +6580,7 @@ DBImpl::CreateTimestampedSnapshotImpl(SequenceNumber snapshot_seq, uint64_t ts,
         }
       },
       unix_time, /*is_write_conflict_boundary=*/true, ts,
-      /*db_mutex_held=*/true);
+      /*db_mutex_held=*/true, /*ignored_by_ingestion=*/false);
 
   if (result != ShardedSnapshotList::NewResult::kSuccess) {
     delete s;
@@ -9199,11 +9203,12 @@ Status DBImpl::CommitFileIngestionHandles(
       }
     }
     // Run() may decide how to assign sequence numbers based on whether any
-    // snapshot exists, and the last sequence number is published before the
-    // new SuperVersion is installed. Snapshot creation does not normally take
-    // mutex_, so make it fall back to mutex_ until the SuperVersion is
-    // installed. A snapshot can still be created while LogAndApply releases
-    // mutex_, matching the old serialization.
+    // snapshot that ingestion counts exists (see
+    // SnapshotImpl::ignored_by_ingestion_), and the last sequence number is
+    // published before the new SuperVersion is installed. Snapshot creation
+    // does not normally take mutex_, so make it fall back to mutex_ until the
+    // SuperVersion is installed. A snapshot can still be created while
+    // LogAndApply releases mutex_, matching the old serialization.
     const bool snapshots_blocked = status.ok();
     if (snapshots_blocked) {
       snapshots_.BlockNew();
@@ -9391,7 +9396,8 @@ Status DBImpl::CommitFileIngestionHandles(
     }
     // Every path from the MANIFEST write callback reaches this point under the
     // DB mutex, after the sequence numbers are published and the SuperVersions
-    // installed. The waiters in MultiCFSnapshot() are woken by the bg_cv_
+    // installed. The waiters in MultiCFSnapshot() and
+    // WritePreparedTxnDB::WaitForIngestionInstall() are woken by the bg_cv_
     // signal below, in the same critical section. They check the value under
     // the DB mutex before they wait, so the signal is not lost.
     if (installing) {

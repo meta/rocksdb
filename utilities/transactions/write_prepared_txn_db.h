@@ -122,6 +122,39 @@ class WritePreparedTxnDB : public WritePreparedTxnDBBase {
                                OutputMetadata* output_metadata) override;
 
   using DB::MultiGet;
+  // Without ReadOptions::snapshot, a batch of two or more keys reads all keys
+  // at one implicit snapshot, as ReadOptions::snapshot describes, with these
+  // limits:
+  // - With DBOptions::row_cache, the batch reads each key at its own sequence
+  //   number, so a concurrent write can be visible to some keys and not to
+  //   others, and each key can return TryAgain on its own. See the comment in
+  //   the implementation for why.
+  // - Without row_cache, the batch can rarely return TryAgain for every key,
+  //   when a concurrent commit-cache eviction races with taking the snapshot.
+  //   The caller can retry the call.
+  // - Without row_cache, on a DB whose memtable does not support snapshots,
+  //   the batch returns NotSupported for every key.
+  // - Without row_cache, the batch reads again when an external file
+  //   ingestion into any column family installs its files during the read,
+  //   because each key takes the current SuperVersion, and an ingested file
+  //   with sequence number 0 is visible to every snapshot. Before each new
+  //   attempt the batch waits until no ingestion is installing files. The
+  //   wait does not check ReadOptions::deadline. After kMaxBatchReadAttempts
+  //   attempts that each overlap an ingestion install, the batch returns
+  //   TryAgain for every key. Because the batch reads again when an ingestion
+  //   installs files during its read, its snapshot does not count as a live
+  //   snapshot for an ingestion (see SnapshotImpl::ignored_by_ingestion_), so
+  //   it does not make the ingested files take a global sequence number.
+  //   If an attempt that must read again has a key with a hard error (any
+  //   status other than OK, NotFound and Incomplete), the batch does not read
+  //   again: each key with a hard error keeps its error, and every other key
+  //   returns TryAgain.
+  // - An ingested file that took a global sequence number has no commit-cache
+  //   entry, so while an older transaction is still prepared, the batch may
+  //   not see its keys until the commit-cache eviction boundary passes the
+  //   file's sequence number. If the boundary passes it during the batch, some
+  //   keys can see the file and others not. A planned follow-up change fixes
+  //   the visibility of ingested sequence numbers.
   DECLARE_SYNC_AND_ASYNC_OVERRIDE(void, MultiGet,
                                   const ReadOptions& _read_options,
                                   const size_t num_keys,
@@ -575,6 +608,8 @@ class WritePreparedTxnDB : public WritePreparedTxnDBBase {
   friend class WritePreparedTransactionTest_IsInSnapshotReleased_Test;
   friend class WritePreparedTransactionTest_IsInSnapshot_Test;
   friend class WritePreparedTransactionTest_NewSnapshotLargerThanMax_Test;
+  friend class
+      WritePreparedTransactionTest_MultiGetEvictionRaceReturnsTryAgain_Test;
   friend class WritePreparedTransactionTest_MaxCatchupWithNewSnapshot_Test;
   friend class WritePreparedTransactionTest_MaxCatchupWithUnbackedSnapshot_Test;
   friend class
@@ -589,6 +624,43 @@ class WritePreparedTxnDB : public WritePreparedTxnDBBase {
   friend class WriteUnpreparedTxnDB;
   friend class WriteUnpreparedTransactionTest;
   friend class MultiOpsTxnsStressTest;
+
+  // The implementation of GetSnapshotInternal(for_ww_conflict_check), which
+  // passes a null read_only_status and ignored_by_ingestion=false. In that
+  // mode the function may write, through AdvanceSeqByOne(). A non-null
+  // read_only_status selects a read-only mode for reads that must never write
+  // to the DB, such as the implicit snapshot of a MultiGet batch. When
+  // read_only_status is not null and the snapshot is taken, the function
+  // returns the snapshot and leaves *read_only_status unchanged, so the caller
+  // should pass an OK status. In two cases it instead returns nullptr and sets
+  // *read_only_status, rather than failing an assert or writing:
+  // - NotSupported: a memtable of this DB does not support snapshots.
+  // - TryAgain: the new snapshot is not above future_max_evicted_seq_ after a
+  //   concurrent commit-cache eviction. With a null read_only_status, the
+  //   function would then call AdvanceSeqByOne, which prepares and commits an
+  //   empty transaction to move the sequence number forward.
+  // If ignored_by_ingestion is true, the snapshot is also marked
+  // SnapshotImpl::ignored_by_ingestion_, so a concurrent ingestion can add
+  // files with sequence number 0 that this snapshot sees. Only a caller that
+  // reads again when DBImpl's ingestion_state_counter_ changes, as MultiGet()
+  // does, may pass true; it also requires a non-null read_only_status.
+  SnapshotImpl* GetSnapshotInternal(bool for_ww_conflict_check,
+                                    Status* read_only_status,
+                                    bool ignored_by_ingestion);
+
+  // A MultiGet batch without ReadOptions::snapshot reads again when an
+  // ingestion was installed during the batch (DBImpl's
+  // ingestion_state_counter_ changed). Before each new attempt it waits for
+  // the install in progress to end, so running out of attempts needs each of
+  // them to overlap an ingestion install (the first can already be in progress
+  // when the call starts). The value 3 is a small bound for that rare case;
+  // after it the batch returns TryAgain for every key.
+  static constexpr int kMaxBatchReadAttempts = 3;
+
+  // Takes the DB mutex and waits on bg_cv_ until DBImpl's
+  // ingestion_state_counter_ is even, that is, until no ingestion is installing
+  // files. It does not check ReadOptions::deadline.
+  void WaitForIngestionInstall();
 
   void Init(const TransactionDBOptions& txn_db_opts);
 

@@ -3626,8 +3626,12 @@ class DBImpl : public DB
     kDBMutexHeld,
     kAcquireDBMutex,
   };
+
+  // `ignored_by_ingestion` sets SnapshotImpl::ignored_by_ingestion_ on the new
+  // snapshot. See that field for who may ask for it.
   SnapshotImpl* GetSnapshotImpl(bool is_write_conflict_boundary,
-                                SnapshotLockMode lock_mode);
+                                SnapshotLockMode lock_mode,
+                                bool ignored_by_ingestion);
 
   // Updates compaction state after the oldest snapshot advances and also
   // reconciles `installed_cfd`, when non-null, if its Version has not processed
@@ -4550,6 +4554,8 @@ class DBImpl : public DB
   //
   // A multi column family read without a snapshot (MultiCFSnapshot()) uses it
   // to tell whether an ingestion may have changed what the read sees. The
+  // WritePrepared MultiGet() without a snapshot also reads it and waits on
+  // bg_cv_ for it (see WritePreparedTxnDB::WaitForIngestionInstall()). The
   // install starts in the MANIFEST write callback of the commit, under the DB
   // mutex and in the same critical section that makes the ingestion's
   // Versions current. That is before any thread can install a SuperVersion
