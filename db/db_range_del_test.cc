@@ -5622,15 +5622,17 @@ struct HeadMarkView {
   std::string end;
   std::string usable_end;
   bool lowered = false;
+  bool start_exclusive = false;
   bool operator==(const HeadMarkView& o) const {
     return start == o.start && end == o.end && usable_end == o.usable_end &&
-           lowered == o.lowered;
+           lowered == o.lowered && start_exclusive == o.start_exclusive;
   }
 };
 
 std::ostream& operator<<(std::ostream& os, const HeadMarkView& m) {
   return os << "[" << m.start << ", " << m.end
-            << ") usable_end=" << m.usable_end << (m.lowered ? " lowered" : "");
+            << ") usable_end=" << m.usable_end << (m.lowered ? " lowered" : "")
+            << (m.start_exclusive ? " start_exclusive" : "");
 }
 
 // Counts the seeks that a mark moved and records every publish result.
@@ -5640,9 +5642,15 @@ class HeadMarkTracker {
     SyncPoint::GetInstance()->SetCallBack("MergingIterator::SeekOverHeadMark",
                                           [this](void*) { ++uses; });
     SyncPoint::GetInstance()->SetCallBack(
+        "MergingIterator::SeekForPrevOverHeadMark",
+        [this](void*) { ++reverse_uses; });
+    SyncPoint::GetInstance()->SetCallBack(
         "DBIter::MaybePublishHeadMark:Result", [this](void* arg) {
           results.push_back(*static_cast<HeadMarkPublishResult*>(arg));
         });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBIter::SeekInnerIterWithHeadMarks:ExtendClaim",
+        [this](void*) { ++claim_extensions; });
     SyncPoint::GetInstance()->EnableProcessing();
   }
   ~HeadMarkTracker() {
@@ -5651,9 +5659,15 @@ class HeadMarkTracker {
   }
   void Reset() {
     uses = 0;
+    reverse_uses = 0;
+    claim_extensions = 0;
     results.clear();
   }
   int uses = 0;
+  int reverse_uses = 0;
+  // Reverse seeks moved last by an immutable memtable's mark that extend a
+  // claim of the active memtable (see DBIter::SeekInnerIterWithHeadMarks()).
+  int claim_extensions = 0;
   std::vector<HeadMarkPublishResult> results;
 };
 
@@ -5708,14 +5722,15 @@ class DBHeadMarkTest : public DBRangeDelTest {
         ->HeadMarksEnabled();
   }
 
-  std::vector<HeadMarkView> ActiveMarks() {
+  std::vector<HeadMarkView> ActiveMarks(
+      HeadMarkDirection dir = HeadMarkDirection::kForward) {
     auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
         db_->DefaultColumnFamily());
     std::vector<HeadMarkView> views;
     for (const MemTableHeadMark& m :
-         cfh->cfd()->mem()->MemTable::TEST_HeadMarks()) {
+         cfh->cfd()->mem()->MemTable::TEST_HeadMarks(dir)) {
       views.push_back({m.start.ToString(), m.end.ToString(),
-                       m.usable_end.ToString(), m.lowered});
+                       m.usable_end.ToString(), m.lowered, m.start_exclusive});
     }
     return views;
   }
@@ -5911,6 +5926,26 @@ class DBHeadMarkTest : public DBRangeDelTest {
     filter->enabled = false;
     ASSERT_EQ("old", Get(QKey(15)));
     ASSERT_EQ(QKey(20), SeekFirst("q"));
+  }
+
+  // Returns the last key at or before `target`, or "" if there is none.
+  std::string SeekForPrevLast(const std::string& target,
+                              const ReadOptions& ro = ReadOptions()) {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekForPrev(target);
+    EXPECT_OK(iter->status());
+    return iter->Valid() ? iter->key().ToString() : "";
+  }
+
+  // Returns the last key below `upper_bound` with SeekToLast(), or "".
+  std::string SeekToLastBelow(const std::string& upper_bound) {
+    const Slice ub(upper_bound);
+    ReadOptions ro;
+    ro.iterate_upper_bound = &ub;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekToLast();
+    EXPECT_OK(iter->status());
+    return iter->Valid() ? iter->key().ToString() : "";
   }
 
   // Returns the first key at or after `target`, or "" if there is none.
@@ -8395,6 +8430,1626 @@ TEST_F(DBHeadMarkTest, ConcurrentQueueSeekMatchesFullScan) {
   ASSERT_EQ(1, uses.load());
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// Reverse marks (see "Reverse marks" at MemTableHeadMark). In these tests the
+// queue is consumed from its largest key: "q0010" to "q0019" are deleted and
+// "q0000" to "q0009" are live.
+class DBReverseHeadMarkTest : public DBHeadMarkTest {
+ public:
+  void MakeReverseQueue() {
+    for (int i = 0; i < 20; ++i) {
+      ASSERT_OK(Put(QKey(i), "v"));
+    }
+    for (int i = 10; i < 20; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+  }
+  static constexpr HeadMarkDirection kReverse = HeadMarkDirection::kReverse;
+
+  // A queue consumed from the largest key, with deletes among the 4 largest
+  // live items and no late items (items written above the largest live item).
+  // After every scan, the scan returns the largest live item and no fragment
+  // of the active memtable has more than one seqno. At the end, Get() of every
+  // key matches the model, so no conversion deleted a live key. Each seek kind
+  // starts with a fresh database, so each one publishes and reuses its own
+  // marks and converted ranges. seed drives the random operations. Adds the
+  // number of claim extensions of the active memtable (see
+  // HeadMarkTracker::claim_extensions) to *claim_extensions.
+  void CheckRandomReverseQueueConversionsDoNotNest(uint32_t seed,
+                                                   int* claim_extensions) {
+    SCOPED_TRACE("seed=" + std::to_string(seed));
+    Random rnd(seed);
+    for (const bool seek_to_last : {false, true}) {
+      SCOPED_TRACE(seek_to_last ? "SeekToLast" : "SeekForPrev");
+      Options options = HeadMarkOptions();
+      // See RandomQueueMatchesModel.
+      options.max_write_buffer_number = 64;
+      options.disable_auto_compactions = false;
+      options.statistics = CreateDBStatistics();
+      DestroyAndReopen(options);
+      std::set<int> live;
+      std::set<int> deleted;
+      // Items are added downward from 9999.
+      int next = 9999;
+      HeadMarkTracker tracker;
+      int switches = 0;
+      for (int step = 0; step < 4000; ++step) {
+        const uint32_t op = rnd.Uniform(100);
+        if (op < 45) {
+          if (next >= 0) {
+            ASSERT_OK(Put(QKey(next), "v"));
+            live.insert(next--);
+          }
+        } else if (op < 90) {
+          if (!live.empty()) {
+            const int skip = static_cast<int>(rnd.Uniform(
+                static_cast<int>(std::min<size_t>(4, live.size()))));
+            auto it = std::prev(live.end(), 1 + skip);
+            ASSERT_OK(Delete(QKey(*it)));
+            deleted.insert(*it);
+            live.erase(it);
+          }
+        } else if (op < 91) {
+          // TEST_SwitchMemtable() does not schedule a flush. Flush on every
+          // 16th switch, so the immutable memtables never reach
+          // max_write_buffer_number, which would stop the writes.
+          if (++switches % 16 == 0) {
+            ASSERT_OK(Flush());
+          } else {
+            ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+          }
+        } else {
+          const std::string expected = live.empty() ? "" : QKey(*live.rbegin());
+          ASSERT_EQ(expected,
+                    seek_to_last ? SeekToLastBelow("r") : SeekForPrevLast("r"));
+          ASSERT_NO_FATAL_FAILURE(AssertOneSeqnoPerFragment());
+        }
+      }
+      for (const int k : live) {
+        ASSERT_EQ("v", Get(QKey(k))) << k;
+      }
+      for (const int k : deleted) {
+        ASSERT_EQ("NOT_FOUND", Get(QKey(k))) << k;
+      }
+      ASSERT_GT(tracker.reverse_uses, 0);
+      *claim_extensions += tracker.claim_extensions;
+    }
+  }
+
+  // One (start, end, seqno) entry per fragment and seqno of the active
+  // memtable's range tombstones, in fragment order, newest seqno first. It
+  // asks for a refreshed cache, so it also sees the conversions that did not
+  // invalidate the cache (see the option
+  // range_tombstone_conversion_cache_invalidation_threshold).
+  using RangeDels =
+      std::vector<std::tuple<std::string, std::string, SequenceNumber>>;
+  RangeDels ActiveRangeDels() {
+    auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
+        db_->DefaultColumnFamily());
+    std::unique_ptr<FragmentedRangeTombstoneIterator> iter(
+        cfh->cfd()->mem()->NewRangeTombstoneIterator(
+            ReadOptions(), kMaxSequenceNumber, /*immutable_memtable=*/false,
+            /*refresh_if_lagging=*/true));
+    RangeDels dels;
+    if (iter == nullptr) {
+      return dels;
+    }
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      dels.emplace_back(iter->start_key().ToString(),
+                        iter->end_key().ToString(), iter->seq());
+    }
+    return dels;
+  }
+
+  // Asserts that no fragment of the active memtable has more than one seqno,
+  // that is, that the converted range tombstones do not nest.
+  void AssertOneSeqnoPerFragment() {
+    const RangeDels dels = ActiveRangeDels();
+    for (size_t i = 1; i < dels.size(); ++i) {
+      ASSERT_NE(std::get<0>(dels[i - 1]), std::get<0>(dels[i]))
+          << "fragment with more than one seqno at " << std::get<0>(dels[i]);
+    }
+  }
+
+  // The reverse form of MakeWrongMark(). Makes the active memtable's reverse
+  // mark ("q0010", "q1"] wrong: it skips q0015, but Get(q0015) returns "old".
+  // L2 holds q0015 = "old". The scans see a delete of q0015 in L0 and publish
+  // and extend the mark over it, and then `filter` drops that delete in a
+  // compaction into L1. The memtable keeps the live keys q0007 to q0010. The
+  // DB must be open with WrongMarkOptions(filter).
+  void MakeReverseWrongMark(HeadMarkSkipFilter* filter) {
+    ASSERT_OK(Put(QKey(15), "old"));
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(2);
+    // An L0 file deletes q0015. Its "p" makes the filter skip that delete.
+    ASSERT_OK(Put("p", "x"));
+    ASSERT_OK(Delete(QKey(15)));
+    ASSERT_OK(Flush());
+    for (int i : {7, 8, 9, 10, 24, 25, 26, 27, 28, 29, 30}) {
+      ASSERT_OK(Put(QKey(i), "v"));
+    }
+    for (int i = 25; i <= 30; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+    ASSERT_EQ(QKey(24), SeekForPrevLast("q1"));
+    // A late put lowers the mark to ("q0025", "q1"]. The next scan, sent by
+    // the lowered mark, sees a run of 3 deletes (q0025, q0024 and the L0
+    // delete of q0015), which is below the threshold of 4. It extends the
+    // mark down to q0010 and converts nothing, so no range tombstone covers
+    // q0015.
+    ASSERT_OK(Put(QKey(25), "late"));
+    ASSERT_OK(Delete(QKey(25)));
+    ASSERT_OK(Delete(QKey(24)));
+    ASSERT_EQ(QKey(10), SeekForPrevLast("q1"));
+    ASSERT_EQ(std::vector<HeadMarkView>({{"q1", QKey(10), QKey(10), false}}),
+              ActiveMarks(kReverse));
+
+    // The filter drops the delete of q0015, so Get() returns the old value
+    // again, but the mark still skips q0015.
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(&meta);
+    ASSERT_EQ(1, meta.levels[0].files.size());
+    filter->enabled = true;
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(),
+                                {meta.levels[0].files[0].name}, 1));
+    filter->enabled = false;
+    ASSERT_EQ("old", Get(QKey(15)));
+    ASSERT_EQ(QKey(10), SeekForPrevLast("q1"));
+  }
+};
+
+TEST_F(DBReverseHeadMarkTest, SeekForPrevPublishesInclusiveMark) {
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+      tracker.results);
+  // The mark claims ("q0009", "q0019"], stored in descending order.
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(9), QKey(9), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_TRUE(ActiveMarks().empty());
+
+  tracker.Reset();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(15)));
+  ASSERT_EQ(2, tracker.reverse_uses);
+  ASSERT_EQ(0, tracker.uses);
+  // A seek from above the mark finds the tombstone of q0019 first. The mark
+  // contains that merged position, so the seek uses the mark there.
+  ASSERT_EQ(QKey(9), SeekForPrevLast("q1"));
+  ASSERT_EQ(3, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, LowerBoundEndsMarkAtLowestTombstone) {
+  // A reverse scan that stops at a key below iterate_lower_bound ends its mark
+  // at the lowest tombstone of the run, which the mark excludes. This rule is
+  // defensive. A child iterator that stopped early at the bound would not
+  // have read every key between the bound and the stop key. No child iterator
+  // stops early in reverse today, so the mark could also end at the stop key,
+  // but the scan does not rely on that (see DBIter::MaybePublishHeadMark()).
+  // In this test the bound is "q0012", so the run is "q0019" down to "q0012",
+  // and the scan stops at "q0011", the next key below the bound.
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  const std::string lower = QKey(12);
+  const Slice lower_slice(lower);
+  ReadOptions ro;
+  ro.iterate_lower_bound = &lower_slice;
+  ASSERT_EQ("", SeekForPrevLast(QKey(19), ro));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(12), QKey(12), false}}),
+            ActiveMarks(kReverse));
+  // A scan without the bound uses the mark and still finds "q0009".
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, PrevAfterLiveSeekForPrevPublishesNothing) {
+  // Only the tombstone run right after a seek may publish a mark, because the
+  // mark claims every key from the seek key down to the end of that run. A
+  // SeekForPrev() that finds a live key first leaves no such run. A later
+  // Prev() then reads a run below that live key. If that run published a mark
+  // from the seek key, the mark would claim the live key, and later scans
+  // would skip it. So Prev() must stop the scan from publishing.
+  // In this test "q0020" is live, "q0010" to "q0019" are deleted, and "q0009"
+  // is live.
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  ASSERT_OK(Put(QKey(20), "v"));
+  {
+    HeadMarkTracker tracker;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->SeekForPrev(QKey(25));
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(QKey(20), iter->key());
+    iter->Prev();
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(QKey(9), iter->key());
+    // The run below "q0020" did not follow the seek, so the scan did not try
+    // to publish a mark.
+    ASSERT_TRUE(tracker.results.empty());
+  }
+  ASSERT_TRUE(ActiveMarks(kReverse).empty());
+  ASSERT_EQ(QKey(20), SeekForPrevLast(QKey(25)));
+}
+
+TEST_F(DBReverseHeadMarkTest, RunToEndOfDataEndsMarkAtLowestTombstone) {
+  // When a reverse run reaches the end of the data, the scan stops at the
+  // lowest tombstone of the run, and the mark excludes it. In this test every
+  // key from "q0000" to "q0009" is deleted.
+  DestroyAndReopen(HeadMarkOptions());
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Put(QKey(i), "v"));
+  }
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ("", SeekForPrevLast(QKey(9)));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(9), QKey(0), QKey(0), false}}),
+            ActiveMarks(kReverse));
+  HeadMarkTracker tracker;
+  ASSERT_EQ("", SeekForPrevLast(QKey(9)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+  // A put inside the claim lowers the mark, and the next scan finds the key.
+  ASSERT_OK(Put(QKey(5), "late"));
+  ASSERT_EQ(QKey(5), SeekForPrevLast(QKey(9)));
+}
+
+TEST_F(DBReverseHeadMarkTest, ExtensionInsideClaimChecksOnlyItsRun) {
+  DestroyAndReopen(HeadMarkOptions());
+  for (int i = 0; i < 30; ++i) {
+    ASSERT_OK(Put(QKey(i), "v"));
+  }
+  for (int i = 10; i < 30; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  // Two late puts after the snapshot. The snapshot scan claims ("q0009",
+  // "q0029"], and its walk down from "q0029" stops at "q0025".
+  const Snapshot* snap = db_->GetSnapshot();
+  ASSERT_OK(Put(QKey(15), "late"));
+  ASSERT_OK(Put(QKey(25), "late"));
+  ReadOptions ro;
+  ro.snapshot = snap;
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(29), ro));
+  db_->ReleaseSnapshot(snap);
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(29), QKey(9), QKey(25), false}}),
+            ActiveMarks(kReverse));
+
+  // A newer scan is sent by the mark to "q0025", sees "q0025" down to "q0016"
+  // deleted and stops at the live "q0015", inside the claim. The mark becomes
+  // usable only down to "q0015". The deletions are repeated above the
+  // snapshot scan's converted range tombstone, so that the scan counts them.
+  for (int i = 16; i < 26; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(15), SeekForPrevLast(QKey(29)));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(29), QKey(9), QKey(15), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_EQ(QKey(15), SeekForPrevLast(QKey(29)));
+}
+
+// A prefix scan that leaves its prefix backward stops at a key of another
+// prefix. Its mark must not claim the keys between that key and the run: an
+// SST prefix filter can hide a whole prefix there.
+TEST_F(DBReverseHeadMarkTest, PrefixScanMarkStaysInsidePrefix) {
+  Options options = HeadMarkOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(1));
+  options.statistics = CreateDBStatistics();
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  table_options.whole_key_filtering = false;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  // The SST holds only prefix "b".
+  ASSERT_OK(Put("b5", "vb"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("a0", "va"));
+  for (const char* k : {"a1", "a2", "c1", "c2"}) {
+    ASSERT_OK(Delete(k));
+  }
+  HeadMarkTracker tracker;
+
+  // The prefix filter makes the SST skip the seek. The scan visits "c2" and
+  // "c1", then stops at "a2" outside its prefix.
+  ReadOptions prefix_ro;
+  prefix_ro.prefix_same_as_start = true;
+  ASSERT_EQ("", SeekForPrevLast("c9", prefix_ro));
+  ASSERT_GT(options.statistics->getTickerCount(NON_LAST_LEVEL_SEEK_FILTERED) +
+                options.statistics->getTickerCount(LAST_LEVEL_SEEK_FILTERED),
+            0);
+  // The mark ends at the lowest tombstone of the run, not at "a2".
+  ASSERT_EQ(std::vector<HeadMarkView>({{"c9", "c1", "c1", false}}),
+            ActiveMarks(kReverse));
+
+  // A total order scan finds "b5", and no conversion hides it.
+  ReadOptions total_ro;
+  total_ro.total_order_seek = true;
+  ASSERT_EQ("b5", SeekForPrevLast("c9", total_ro));
+  ASSERT_EQ("vb", Get("b5"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("vb", Get("b5"));
+  ASSERT_EQ("b5", SeekForPrevLast("c9", total_ro));
+}
+
+TEST_F(DBReverseHeadMarkTest, SeekToLastPublishesExclusiveMark) {
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  // "q0020" is the upper bound. It is live, but the scan excludes it.
+  ASSERT_OK(Put(QKey(20), "v"));
+  ASSERT_EQ(QKey(9), SeekToLastBelow(QKey(20)));
+  const std::vector<HeadMarkView> expected(
+      {{QKey(20), QKey(9), QKey(9), false, /*start_exclusive=*/true}});
+  ASSERT_EQ(expected, ActiveMarks(kReverse));
+
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(9), SeekToLastBelow(QKey(20)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+  // SeekForPrev("q0020") includes "q0020", which the mark does not claim, so
+  // it must not use the mark.
+  ASSERT_EQ(QKey(20), SeekForPrevLast(QKey(20)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+  // A put at the exclusive start does not change the mark.
+  ASSERT_OK(Put(QKey(20), "v2"));
+  ASSERT_EQ(expected, ActiveMarks(kReverse));
+}
+
+TEST_F(DBReverseHeadMarkTest, ValidationSkipsVersionsOfExclusiveStart) {
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  ASSERT_OK(Put(QKey(20), "v"));
+  // The scan reads at this snapshot. After it, more than kMaxHeadMarkWalk
+  // (16384) versions of the upper bound "q0020" make the validation walk run.
+  // The claim excludes "q0020", so the walk must step over none of them.
+  const Snapshot* snap = db_->GetSnapshot();
+  constexpr int kVersions = 17000;
+  WriteBatch batch;
+  for (int i = 0; i < kVersions; ++i) {
+    ASSERT_OK(batch.Put(QKey(20), "v"));
+  }
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  std::vector<std::string> steps;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTable::ValidateHeadMarkRange:Step", [&](void* arg) {
+        steps.push_back(static_cast<Slice*>(arg)->ToString());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const std::string upper_bound = QKey(20);
+  const Slice ub(upper_bound);
+  ReadOptions ro;
+  ro.snapshot = snap;
+  ro.iterate_upper_bound = &ub;
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekToLast();
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(QKey(9), iter->key());
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  db_->ReleaseSnapshot(snap);
+  // The walk visits the put and the deletion of each key from "q0019" down to
+  // "q0010", and stops at "q0009", the end of the claim.
+  std::vector<std::string> expected;
+  for (int i = 19; i >= 10; --i) {
+    expected.push_back(QKey(i));
+    expected.push_back(QKey(i));
+  }
+  expected.push_back(QKey(9));
+  ASSERT_EQ(expected, steps);
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(20), QKey(9), QKey(9), false,
+                                        /*start_exclusive=*/true}}),
+            ActiveMarks(kReverse));
+}
+
+TEST_F(DBReverseHeadMarkTest, ReverseMarkDoesNotChangePinnedVersion) {
+  // The reverse form of HeadMarkDoesNotChangePinnedVersionAfterIngestion:
+  // iterator A keeps the Version from before an ingestion and reads at the
+  // ingested file's sequence number.
+  Options options = HeadMarkOptions();
+  DestroyAndReopen(options);
+  CreateColumnFamilies({"other"}, options);
+  // An SST file holds the live key q0005. The memtable deletes the keys
+  // around it, and q0000 is live.
+  ASSERT_OK(Put(QKey(5), "old"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(QKey(0), "v"));
+  for (int i = 1; i < 10; ++i) {
+    if (i != 5) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+  }
+  std::unique_ptr<Iterator> a =
+      IteratorWithOldVersionAtNewSeq(options, /*deleted=*/QKey(5));
+  ASSERT_NE(nullptr, a);
+
+  HeadMarkTracker tracker;
+  // A still sees q0005, and its publish is refused.
+  a->SeekForPrev(QKey(9));
+  ASSERT_OK(a->status());
+  ASSERT_TRUE(a->Valid());
+  ASSERT_EQ(QKey(5), a->key().ToString());
+  ASSERT_EQ(std::vector<HeadMarkPublishResult>(
+                {HeadMarkPublishResult::kRefusedIngest}),
+            tracker.results);
+  ASSERT_TRUE(ActiveMarks(kReverse).empty());
+
+  // A new scan sees the ingested delete and publishes (q0000, q0009].
+  ASSERT_EQ(QKey(0), SeekForPrevLast(QKey(9)));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(9), QKey(0), QKey(0), false}}),
+            ActiveMarks(kReverse));
+
+  // A must not use that mark.
+  tracker.Reset();
+  a->SeekForPrev(QKey(9));
+  ASSERT_OK(a->status());
+  ASSERT_TRUE(a->Valid());
+  ASSERT_EQ(QKey(5), a->key().ToString());
+  ASSERT_EQ(0, tracker.reverse_uses);
+  ASSERT_EQ(QKey(0), SeekForPrevLast(QKey(9)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, LatePutLowersReverseMark) {
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  // A late item inside the claim moves the claim's lower end up to it.
+  ASSERT_OK(Put(QKey(15), "late"));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(15), QKey(15), true}}),
+            ActiveMarks(kReverse));
+  ASSERT_EQ(QKey(15), SeekForPrevLast(QKey(19)));
+
+  // After the consumer deletes it, one tombstone extends the lowered mark.
+  HeadMarkTracker tracker;
+  ASSERT_OK(Delete(QKey(15)));
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kExtended},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(9), QKey(9), false}}),
+            ActiveMarks(kReverse));
+}
+
+TEST_F(DBReverseHeadMarkTest, ScanSentByReverseMarkExtendsIt) {
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  for (int i = 6; i < 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(5), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kExtended},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(5), QKey(5), false}}),
+            ActiveMarks(kReverse));
+}
+
+TEST_F(DBReverseHeadMarkTest, ReverseValidationStopsAtNewerLiveEntry) {
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  // A put after the scan's snapshot is invisible to the scan, so the scan
+  // claims it. The walk goes down from "q0019" and stops at it.
+  const Snapshot* snap = db_->GetSnapshot();
+  ASSERT_OK(Put(QKey(12), "late"));
+  ReadOptions ro;
+  ro.snapshot = snap;
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19), ro));
+  db_->ReleaseSnapshot(snap);
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(9), QKey(12), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_EQ(QKey(12), SeekForPrevLast(QKey(19)));
+}
+
+TEST_F(DBReverseHeadMarkTest, CascadeReachesExclusiveStart) {
+  // A newer level's range tombstone moves a reverse seek to the tombstone's
+  // start, which the seek then excludes. If that start equals the exclusive
+  // start of an older level's mark, the mark is usable.
+  Options options = HeadMarkOptions();
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 3;
+  DestroyAndReopen(options);
+  MakeReverseQueue();
+  ASSERT_OK(Put(QKey(20), "v"));
+  // The mark ("q0009", "q0020") goes into the memtable that becomes
+  // immutable.
+  ASSERT_EQ(QKey(9), SeekToLastBelow(QKey(20)));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                             QKey(20), QKey(30)));
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(25)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, ConversionEndsAtMarkUsableEnd) {
+  // The first conversion uses the effective seek target as its exclusive
+  // upper end. In this test the active memtable's reverse mark moves each
+  // later seek, so each later conversion ends at that mark's usable end, the
+  // live key where the scan before stopped. The scan did not read the keys
+  // above it. The tombstone at the usable end stays a point tombstone, and
+  // the converted ranges of one queue stay apart and do not nest.
+  for (const bool seek_to_last : {false, true}) {
+    SCOPED_TRACE(seek_to_last ? "SeekToLast" : "SeekForPrev");
+    DestroyAndReopen(HeadMarkOptions());
+    MakeReverseQueue();
+    const std::string target = seek_to_last ? QKey(20) : QKey(19);
+    auto scan = [&]() {
+      return seek_to_last ? SeekToLastBelow(target) : SeekForPrevLast(target);
+    };
+    // No mark moved the first scan's seek, so the seek target is the
+    // exclusive upper end of its conversion.
+    const SequenceNumber s1 = db_->GetLatestSequenceNumber();
+    ASSERT_EQ(QKey(9), scan());
+    ASSERT_EQ(RangeDels({{QKey(10), target, s1}}), ActiveRangeDels());
+
+    for (int i = 6; i < 10; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+    const SequenceNumber s2 = db_->GetLatestSequenceNumber();
+    HeadMarkTracker tracker;
+    ASSERT_EQ(QKey(5), scan());
+    ASSERT_EQ(1, tracker.reverse_uses);
+    ASSERT_EQ(RangeDels({{QKey(6), QKey(9), s2}, {QKey(10), target, s1}}),
+              ActiveRangeDels());
+
+    for (int i = 2; i < 6; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+    const SequenceNumber s3 = db_->GetLatestSequenceNumber();
+    ASSERT_EQ(QKey(1), scan());
+    ASSERT_EQ(RangeDels({{QKey(2), QKey(5), s3},
+                         {QKey(6), QKey(9), s2},
+                         {QKey(10), target, s1}}),
+              ActiveRangeDels());
+  }
+}
+
+TEST_F(DBReverseHeadMarkTest, ConversionEndsAtUsableEndWithUserRangeDeletion) {
+  // A user range deletion starts below or at the mark's usable end "q0009".
+  // Either way, the conversion ends at "q0009".
+  for (const bool starts_at_usable_end : {false, true}) {
+    SCOPED_TRACE(starts_at_usable_end ? "starts at q0009" : "starts below");
+    DestroyAndReopen(HeadMarkOptions());
+    MakeReverseQueue();
+    const SequenceNumber s1 = db_->GetLatestSequenceNumber();
+    ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+    const int del_start = starts_at_usable_end ? 9 : 8;
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               QKey(del_start), QKey(11)));
+    const SequenceNumber d = db_->GetLatestSequenceNumber();
+    // Delete the 4 keys below the range deletion, so the run is long enough.
+    for (int i = del_start - 4; i < del_start; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+    const SequenceNumber s2 = db_->GetLatestSequenceNumber();
+    ASSERT_EQ(QKey(del_start - 5), SeekForPrevLast(QKey(19)));
+    RangeDels expected;
+    if (starts_at_usable_end) {
+      // The conversion is [q0005, q0009).
+      expected = {{QKey(5), QKey(9), s2},
+                  {QKey(9), QKey(10), d},
+                  {QKey(10), QKey(11), d},
+                  {QKey(10), QKey(11), s1},
+                  {QKey(11), QKey(19), s1}};
+    } else {
+      // The conversion is [q0004, q0009).
+      expected = {{QKey(4), QKey(8), s2},  {QKey(8), QKey(9), s2},
+                  {QKey(8), QKey(9), d},   {QKey(9), QKey(10), d},
+                  {QKey(10), QKey(11), d}, {QKey(10), QKey(11), s1},
+                  {QKey(11), QKey(19), s1}};
+    }
+    ASSERT_EQ(expected, ActiveRangeDels());
+  }
+}
+
+TEST_F(DBReverseHeadMarkTest, ConversionAfterLoweredMark) {
+  // A late put lowers the mark into the first scan's converted tombstone.
+  // The next conversion ends at the mark's usable end "q0015", so it
+  // overlaps the first scan's tombstone only in ["q0010", "q0015"). That is
+  // correct: both ranges are deleted at their seqnos.
+  DestroyAndReopen(HeadMarkOptions());
+  MakeReverseQueue();
+  const SequenceNumber s1 = db_->GetLatestSequenceNumber();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_OK(Put(QKey(15), "late"));
+  ASSERT_EQ(QKey(15), SeekForPrevLast(QKey(19)));
+  ASSERT_OK(Delete(QKey(15)));
+  for (int i = 6; i < 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  const SequenceNumber s3 = db_->GetLatestSequenceNumber();
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(5), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kExtended},
+      tracker.results);
+  ASSERT_EQ(RangeDels({{QKey(6), QKey(10), s3},
+                       {QKey(10), QKey(15), s3},
+                       {QKey(10), QKey(15), s1},
+                       {QKey(15), QKey(19), s1}}),
+            ActiveRangeDels());
+}
+
+TEST_F(DBReverseHeadMarkTest, ConversionLimitAppliesOnlyInSeekDirection) {
+  // An immutable memtable's reverse mark moves a SeekForPrev() down to q0030
+  // in that memtable and the older levels. The active memtable holds the live
+  // keys q0020 and q0040 and deletes q0025-q0035, from the largest down. The
+  // seek lands at q0040. Prev() crosses the run, but the scan did not read
+  // the older levels above q0030, so it converts only [q0025, q0030). Next()
+  // switches direction, which seeks every level again from q0020, so the run
+  // read forward converts all of [q0025, q0040). Its first tombstone q0025
+  // has the scan's own seqno, so the range from Prev() does not cover it.
+  Options options = HeadMarkOptions();
+  // Keep the first memtable in memory after the switch below.
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 2;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(QKey(30), "v"));
+  for (int i = 41; i < 50; ++i) {
+    ASSERT_OK(Put(QKey(i), "v"));
+  }
+  for (int i = 41; i < 50; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(30), SeekForPrevLast(QKey(49)));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(49), QKey(30), QKey(30), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(Put(QKey(20), "v"));
+  ASSERT_OK(Put(QKey(40), "v"));
+  for (int i = 35; i >= 25; --i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+
+  HeadMarkTracker tracker;
+  std::vector<std::pair<std::string, std::string>> ranges;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTable::AddLogicallyRedundantRangeTombstone:AddRange", [&](void* arg) {
+        const auto* range = static_cast<std::pair<Slice, Slice>*>(arg);
+        ranges.emplace_back(range->first.ToString(), range->second.ToString());
+      });
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  iter->SeekForPrev(QKey(49));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(QKey(40), iter->key().ToString());
+  ASSERT_EQ(1, tracker.reverse_uses);
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(QKey(20), iter->key().ToString());
+  std::vector<std::pair<std::string, std::string>> expected = {
+      {QKey(25), QKey(30)}};
+  ASSERT_EQ(expected, ranges);
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(QKey(40), iter->key().ToString());
+  ASSERT_OK(iter->status());
+  expected.emplace_back(QKey(25), QKey(40));
+  ASSERT_EQ(expected, ranges);
+}
+
+TEST_F(DBReverseHeadMarkTest, ImmutableMemtableMarkEndsConversion) {
+  // The mark that moves the seek is in an immutable memtable. It moved the
+  // seek of that memtable and of the older levels down to its usable end
+  // "q0009", so the scan did not read those levels above "q0009", and the
+  // active memtable's conversion ends there too.
+  Options options = HeadMarkOptions();
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 3;
+  DestroyAndReopen(options);
+  MakeReverseQueue();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                             QKey(12), QKey(13)));
+  const SequenceNumber d = db_->GetLatestSequenceNumber();
+  for (int i = 6; i < 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  const SequenceNumber s2 = db_->GetLatestSequenceNumber();
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(5), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(1, tracker.reverse_uses);
+  ASSERT_EQ(RangeDels({{QKey(6), QKey(9), s2}, {QKey(12), QKey(13), d}}),
+            ActiveRangeDels());
+}
+
+TEST_F(DBReverseHeadMarkTest, RefusedPublishStillEndsConversionAtMark) {
+  // While the scan seeks, a late put inside the claim lowers the mark that
+  // moved the seek, so the scan's publish is refused. The scan's snapshot
+  // does not see the put, and its conversion still ends at the usable end of
+  // the mark that moved its seek.
+  Options options = HeadMarkOptions();
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  MakeReverseQueue();
+  const SequenceNumber s1 = db_->GetLatestSequenceNumber();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  for (int i = 6; i < 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  const SequenceNumber s2 = db_->GetLatestSequenceNumber();
+  bool put_done = false;
+  std::vector<HeadMarkPublishResult> results;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MergingIterator::SeekForPrevOverHeadMark", [&](void*) {
+        if (!put_done) {
+          put_done = true;
+          EXPECT_OK(Put(QKey(18), "late"));
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBIter::MaybePublishHeadMark:Result", [&](void* arg) {
+        results.push_back(*static_cast<HeadMarkPublishResult*>(arg));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  {
+    // The callbacks use local variables, so this Defer turns them off even
+    // when the assertion fails.
+    Defer clear_callbacks([] {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+    ASSERT_EQ(QKey(5), SeekForPrevLast(QKey(19)));
+  }
+  ASSERT_TRUE(put_done);
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{
+          HeadMarkPublishResult::kRefusedChanged},
+      results);
+  // The reverse publish and the reverse refusal are counted.
+  ASSERT_EQ(1, TestGetTickerCount(options, READ_PATH_HEAD_MARKS_PUBLISHED));
+  ASSERT_EQ(1, TestGetTickerCount(options, READ_PATH_HEAD_MARKS_REFUSED));
+  ASSERT_EQ(RangeDels({{QKey(6), QKey(9), s2}, {QKey(10), QKey(19), s1}}),
+            ActiveRangeDels());
+  ASSERT_EQ(QKey(18), SeekForPrevLast(QKey(19)));
+}
+
+TEST_F(DBReverseHeadMarkTest, CompactionFilterSkipHidesKeyFromMarkedScan) {
+  // This test documents a known limitation (see the Limits paragraph of
+  // MemTableHeadMark). A compaction filter that returns kRemoveAndSkipUntil
+  // drops the entries that it skips, also a point tombstone. An older value of
+  // that key in a level below the compaction then becomes visible again, with
+  // no new sequence number. Compaction does not clear the marks. A reverse mark
+  // claims its seek key, which its converted range tombstone leaves out, so
+  // Get() returns the key while a SeekForPrev() that uses the mark skips it.
+  class SkipFilter : public CompactionFilter {
+   public:
+    Decision FilterV2(int /*level*/, const Slice& key, ValueType /*type*/,
+                      const Slice& /*existing_value*/,
+                      std::string* /*new_value*/,
+                      std::string* skip_until) const override {
+      if (enabled && key == "a0") {
+        *skip_until = "c";
+        return Decision::kRemoveAndSkipUntil;
+      }
+      return Decision::kKeep;
+    }
+    const char* Name() const override { return "SkipFilter"; }
+    // MoveFilesToLevel() also compacts, so the filter skips only when the
+    // test enables it.
+    std::atomic<bool> enabled{false};
+  };
+  SkipFilter filter;
+  Options options = HeadMarkOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.compaction_filter = &filter;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("b", "old"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(3);
+  ASSERT_OK(Put("a0", "input"));
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  ASSERT_OK(Delete("a0"));
+  ASSERT_OK(Put("0", "live"));
+  {
+    HeadMarkTracker tracker;
+    ASSERT_EQ("0", SeekForPrevLast("b"));
+    ASSERT_EQ(
+        std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+        tracker.results);
+  }
+  // The mark claims ("0", "b"]; the converted range ["a0", "b") leaves out b.
+  ASSERT_EQ(std::vector<HeadMarkView>({{"b", "0", "0", false}}),
+            ActiveMarks(kReverse));
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(1, meta.levels[1].files.size());
+  filter.enabled = true;
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(),
+                              {meta.levels[1].files[0].name}, 2));
+  ASSERT_EQ(0, NumTableFilesAtLevel(1));
+  ASSERT_EQ(1, NumTableFilesAtLevel(3));
+  ASSERT_EQ("old", Get("b"));
+  // The limitation: the mark still skips b.
+  HeadMarkTracker tracker;
+  ASSERT_EQ("0", SeekForPrevLast("b"));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, HeadMarksOffNeitherPublishesNorUsesMarks) {
+  // range_conversion_head_marks gates reverse marks as it gates forward
+  // marks, and the head mark tickers count reverse scans.
+  Options options = HeadMarkOptions();
+  options.statistics = CreateDBStatistics();
+  {
+    // Off when the memtable is created: the memtable keeps no marks, and the
+    // conversion still inserts its range tombstone.
+    options.range_conversion_head_marks = false;
+    DestroyAndReopen(options);
+    MakeReverseQueue();
+    HeadMarkTracker tracker;
+    ASSERT_FALSE(ActiveMemHeadMarksEnabled());
+    ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+    ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+    ASSERT_TRUE(tracker.results.empty());
+    ASSERT_EQ(0, tracker.reverse_uses);
+    ASSERT_TRUE(ActiveMarks(kReverse).empty());
+    ASSERT_EQ(1,
+              TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ(0, TestGetTickerCount(options, READ_PATH_HEAD_MARKS_PUBLISHED));
+    ASSERT_EQ(0, TestGetTickerCount(options, READ_PATH_HEAD_MARK_SEEKS));
+  }
+
+  // On when the memtable is created, then off: a new iterator neither uses
+  // the reverse mark that the memtable still holds nor publishes one.
+  options.range_conversion_head_marks = true;
+  DestroyAndReopen(options);
+  MakeReverseQueue();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(1, TestGetTickerCount(options, READ_PATH_HEAD_MARKS_PUBLISHED));
+  ASSERT_EQ(1, TestGetTickerCount(options, READ_PATH_HEAD_MARK_SEEKS));
+  ASSERT_OK(db_->SetOptions({{"range_conversion_head_marks", "false"}}));
+  ASSERT_TRUE(ActiveMemHeadMarksEnabled());
+  for (int i = 6; i < 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  const uint64_t inserted =
+      TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED);
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(5), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(0, tracker.reverse_uses);
+  ASSERT_TRUE(tracker.results.empty());
+  ASSERT_EQ(inserted + 1,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(9), QKey(9), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_EQ(1, TestGetTickerCount(options, READ_PATH_HEAD_MARKS_PUBLISHED));
+  ASSERT_EQ(1, TestGetTickerCount(options, READ_PATH_HEAD_MARK_SEEKS));
+}
+
+TEST_F(DBReverseHeadMarkTest, ExtensionPassesAbandonedClaim) {
+  // The extension of a reverse mark passes an abandoned claim, which it
+  // drops, and stops at the next live claim.
+  DestroyAndReopen(HeadMarkOptions());
+  MakeQueue(/*n=*/100, /*deleted=*/0);
+  for (int i = 70; i < 100; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(69), SeekForPrevLast("q1"));
+  // A second queue below: the live claim ("q0020", "q0030"].
+  for (int i = 21; i <= 30; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(20), SeekForPrevLast(QKey(30)));
+  // A reader at an old snapshot claims ("q0063", "q0069"], but its walk
+  // stops at a newer put of q0069, so it abandons the claim.
+  for (int i = 64; i < 70; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  const Snapshot* snap = db_->GetSnapshot();
+  ASSERT_OK(Put(QKey(69), "late"));
+  ReadOptions ro;
+  ro.snapshot = snap;
+  ASSERT_EQ(QKey(63), SeekForPrevLast(QKey(69), ro));
+  db_->ReleaseSnapshot(snap);
+  ASSERT_EQ(std::vector<HeadMarkView>({{"q1", QKey(69), QKey(69), false},
+                                       {QKey(69), QKey(63), QKey(69), false},
+                                       {QKey(30), QKey(20), QKey(20), false}}),
+            ActiveMarks(kReverse));
+
+  // The consumer deletes q0069 again and q0031 to q0063. The scan sent by
+  // the mark at "q1" extends it over the abandoned claim, which it drops, and
+  // stops at the start of the live claim.
+  ASSERT_OK(Delete(QKey(69)));
+  for (int i = 31; i < 64; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(20), SeekForPrevLast("q1"));
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kExtended},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{"q1", QKey(30), QKey(30), false},
+                                       {QKey(30), QKey(20), QKey(20), false}}),
+            ActiveMarks(kReverse));
+  tracker.Reset();
+  ASSERT_EQ(QKey(20), SeekForPrevLast("q1"));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, ConversionDoesNotCoverKeysThatAMarkSkipped) {
+  // The reverse form of the DBHeadMarkTest test of the same name. A reverse
+  // mark of an immutable memtable moves the seek of that memtable and of the
+  // older levels down to its usable end, while the active memtable is sought
+  // at the target. A run that starts at a tombstone of the active memtable
+  // inside the mark's usable range must not convert over the keys that only
+  // the mark skipped. A conversion over the skipped key q0015 would delete a
+  // key that Get() returns.
+  HeadMarkSkipFilter filter;
+  const Options options = WrongMarkOptions(&filter);
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(MakeReverseWrongMark(&filter));
+
+  // After a memtable switch, the mark is in an immutable memtable. The
+  // active memtable gets a deleted q0027 and deletes of q0010 to q0008. The
+  // next scan starts its run at q0027, but the mark moved the older levels to
+  // q0010, so the conversion must end at q0010.
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(Put(QKey(27), "late"));
+  ASSERT_OK(Delete(QKey(27)));
+  for (int i = 8; i <= 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  {
+    HeadMarkTracker tracker;
+    ASSERT_EQ(QKey(7), SeekForPrevLast("q1"));
+    ASSERT_EQ(1, tracker.reverse_uses);
+  }
+  ASSERT_EQ("old", Get(QKey(15)));
+  ASSERT_OK(Flush());
+  Reopen(options);
+  ASSERT_EQ("old", Get(QKey(15)));
+}
+
+TEST_F(DBReverseHeadMarkTest, NewClaimDoesNotCoverKeysThatAnOlderMarkSkipped) {
+  // The reverse form of the DBHeadMarkTest test of the same name. A reverse
+  // mark of an immutable memtable moves a seek, and the scan then publishes a
+  // new claim into the active memtable. The scan did not read the keys that
+  // the older mark skipped, so the new claim must start at that mark's usable
+  // end. Otherwise the wrong mark (here q0015, see MakeReverseWrongMark())
+  // would live on in the new claim after its memtable is flushed.
+  HeadMarkSkipFilter filter;
+  const Options options = WrongMarkOptions(&filter);
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(MakeReverseWrongMark(&filter));
+
+  // The switch leaves the new active memtable empty, so the flush below
+  // takes only the memtable with the wrong mark. A task that blocks the only
+  // flush thread keeps that memtable readable until the scan has published.
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  env_->SetBackgroundThreads(1, Env::HIGH);
+  test::SleepingBackgroundTask blocker;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker,
+                 Env::Priority::HIGH);
+  blocker.WaitUntilSleeping();
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+
+  // The new active memtable gets a deleted q0027 and deletes of q0010 to
+  // q0008, a run of 4 tombstones. The older mark moves the seek to q0010.
+  ASSERT_OK(Put(QKey(27), "late"));
+  ASSERT_OK(Delete(QKey(27)));
+  for (int i = 8; i <= 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  {
+    HeadMarkTracker tracker;
+    ASSERT_EQ(QKey(7), SeekForPrevLast("q1"));
+    ASSERT_EQ(1, tracker.reverse_uses);
+    ASSERT_EQ(
+        std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+        tracker.results);
+  }
+  // The claim is ("q0007", "q0010"]: it includes the usable end q0010, which
+  // the seek read in every level.
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(10), QKey(7), QKey(7), false}}),
+            ActiveMarks(kReverse));
+
+  blocker.WakeUp();
+  blocker.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  // Only the new claim is left, and it does not cover q0015.
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ("old", Get(QKey(15)));
+}
+
+TEST_F(DBReverseHeadMarkTest,
+       ExtensionAtMergedKeyDoesNotCoverKeysThatAnOlderMarkSkipped) {
+  // The reverse form of the DBHeadMarkTest test of the same name. A reverse
+  // mark of an immutable memtable moves a seek from "q1" to q0010, and the
+  // merged position q0010 is in the active memtable's claim
+  // ("q0006", "q0010"], so that claim moves the seek on to q0006. The scan
+  // extends that claim. Neither the extension nor the conversion may cover
+  // the keys that the older mark skipped (here q0015, see
+  // MakeReverseWrongMark()).
+  HeadMarkSkipFilter filter;
+  const Options options = WrongMarkOptions(&filter);
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(MakeReverseWrongMark(&filter));
+
+  // See the forward test.
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  env_->SetBackgroundThreads(1, Env::HIGH);
+  test::SleepingBackgroundTask blocker;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker,
+                 Env::Priority::HIGH);
+  blocker.WaitUntilSleeping();
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+  Defer wake_up([&]() {
+    blocker.WakeUp();
+    blocker.WaitUntilDone();
+  });
+
+  // The new active memtable gets the live keys q0000 to q0006 and deletes of
+  // q0010 to q0007. The older mark moves the seek to q0010, and the scan
+  // publishes the new claim ("q0006", "q0010"].
+  for (int i = 0; i <= 6; ++i) {
+    ASSERT_OK(Put(QKey(i), "v"));
+  }
+  for (int i = 7; i <= 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  {
+    HeadMarkTracker tracker;
+    ASSERT_EQ(QKey(6), SeekForPrevLast("q1"));
+    ASSERT_EQ(1, tracker.reverse_uses);
+    ASSERT_EQ(
+        std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+        tracker.results);
+  }
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(10), QKey(6), QKey(6), false}}),
+            ActiveMarks(kReverse));
+
+  // After deletes of q0006 to q0003, both marks move the next seek, and the
+  // scan extends the active memtable's claim, which keeps its start q0010.
+  for (int i = 3; i <= 6; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  {
+    HeadMarkTracker tracker;
+    ASSERT_EQ(QKey(2), SeekForPrevLast("q1"));
+    ASSERT_EQ(2, tracker.reverse_uses);
+    ASSERT_EQ(
+        std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kExtended},
+        tracker.results);
+  }
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(10), QKey(2), QKey(2), false}}),
+            ActiveMarks(kReverse));
+
+  blocker.WakeUp();
+  blocker.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  // Neither the claim nor a converted range tombstone covers q0015.
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ("old", Get(QKey(15)));
+}
+
+TEST_F(DBReverseHeadMarkTest,
+       ExtendedClaimDoesNotCoverKeysThatAnOlderMarkSkipped) {
+  // A reverse mark of an immutable memtable can move a seek after a mark E of
+  // the active memtable moved it first. The scan then extends a mark A of the
+  // active memtable only if A is usable at the immutable mark's usable end U,
+  // and its conversion ends at A's usable end. It must not extend E: the keys
+  // between E's usable end and U were skipped only by the immutable mark, so
+  // the scan did not read them. In this example the immutable mark is the
+  // wrong mark ("q0010", "q1"] of MakeReverseWrongMark(), so U is q0010, and
+  // it skips the live key q0015. E is ("q0020", "r"], and A is ("q0007",
+  // "q0010"]. If the scan used E, its conversion would delete q0015, and the
+  // extended E would skip q0015 after the immutable memtable is flushed.
+  HeadMarkSkipFilter filter;
+  const Options options = WrongMarkOptions(&filter);
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(MakeReverseWrongMark(&filter));
+
+  // The switch leaves the new active memtable empty, so the flush below
+  // takes only the memtable with the wrong mark. A task that blocks the only
+  // flush thread keeps that memtable readable until the scans are done.
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  env_->SetBackgroundThreads(1, Env::HIGH);
+  test::SleepingBackgroundTask blocker;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker,
+                 Env::Priority::HIGH);
+  blocker.WaitUntilSleeping();
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+
+  // A: the immutable mark moves a scan from "q1" to q0010, and the scan
+  // claims ("q0007", "q0010"], as in the test above.
+  ASSERT_OK(Put(QKey(27), "late"));
+  ASSERT_OK(Delete(QKey(27)));
+  for (int i = 8; i <= 10; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(7), SeekForPrevLast("q1"));
+  ASSERT_EQ(1, tracker.reverse_uses);
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+      tracker.results);
+
+  // E: the immutable mark starts at "q1", so it does not move a scan from
+  // "r" at the seek key. The active memtable deletes "q2" to "q5", so the
+  // merged position after that seek is "q5", which the immutable mark does
+  // not contain either. That scan reads every level and stops at the live key
+  // q0020 of the active memtable. It claims ("q0020", "r"].
+  for (const char* key : {"q2", "q3", "q4", "q5"}) {
+    ASSERT_OK(Put(key, "v"));
+    ASSERT_OK(Delete(key));
+  }
+  ASSERT_OK(Put(QKey(20), "v"));
+  tracker.Reset();
+  ASSERT_EQ(QKey(20), SeekForPrevLast("r"));
+  ASSERT_EQ(0, tracker.reverse_uses);
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{"r", QKey(20), QKey(20), false},
+                                       {QKey(10), QKey(7), QKey(7), false}}),
+            ActiveMarks(kReverse));
+
+  // The active memtable deletes q0020 to q0017. The next scan from "q1" is
+  // moved by E to q0020, and then by the immutable mark to q0010. The scan
+  // did not read the keys that the immutable mark skipped, so its claim and
+  // its conversion start at q0010, not at q0020. A is usable at q0010, so the
+  // scan picks A as the mark to extend. A does not move the seek at the
+  // merged position, because that position is the delete of q0020 in the
+  // active memtable, which A does not contain. A already reaches the stop key
+  // q0007, so the publish returns kNothingToExtend, A does not grow, and the
+  // conversion adds no new range.
+  for (int i = 17; i <= 20; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  tracker.Reset();
+  ASSERT_EQ(QKey(7), SeekForPrevLast("q1"));
+  // The wrong mark still skips q0015 in a seek while its memtable is
+  // readable, so Get() checks q0015 here. The two ranges are the conversions
+  // of the scans that claimed A and E.
+  ASSERT_EQ("old", Get(QKey(15)));
+  ASSERT_EQ(RangeDels({{QKey(8), QKey(10), 28}, {QKey(24), "r", 37}}),
+            ActiveRangeDels());
+  ASSERT_EQ(2, tracker.reverse_uses);
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{
+          HeadMarkPublishResult::kNothingToExtend},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{"r", QKey(20), QKey(20), false},
+                                       {QKey(10), QKey(7), QKey(7), false}}),
+            ActiveMarks(kReverse));
+
+  // After the flush, no mark skips q0015.
+  blocker.WakeUp();
+  blocker.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ("old", Get(QKey(15)));
+}
+
+TEST_F(DBReverseHeadMarkTest, ScanMovedByTwoMarksPublishesNewClaim) {
+  // A reverse mark of the active memtable moves the seek to q0034, and then a
+  // reverse mark of the immutable memtable moves it to q0019. The scan did
+  // not read q0020 to q0033 in the immutable memtable and the older levels,
+  // so it must not extend the active memtable's mark over them. It publishes
+  // a new claim that starts at q0019.
+  Options options = HeadMarkOptions();
+  // Keep the first memtable in memory after the switch below.
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 2;
+  DestroyAndReopen(options);
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_OK(Put(QKey(i), "v"));
+  }
+  for (int i = 20; i <= 34; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(19), SeekForPrevLast(QKey(34)));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(34), QKey(19), QKey(19), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+
+  // The new memtable gets the mark ("q0034", "q1"], which ends at a late put.
+  for (int i = 35; i < 40; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_OK(Put(QKey(34), "late"));
+  ASSERT_EQ(QKey(34), SeekForPrevLast("q1"));
+  ASSERT_EQ(std::vector<HeadMarkView>({{"q1", QKey(34), QKey(34), false}}),
+            ActiveMarks(kReverse));
+
+  // The run after the two marks is q0034 and q0019 to q0016.
+  ASSERT_OK(Delete(QKey(34)));
+  for (int i = 16; i < 20; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ(2, tracker.reverse_uses);
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{"q1", QKey(34), QKey(34), false},
+                                       {QKey(19), QKey(15), QKey(15), false}}),
+            ActiveMarks(kReverse));
+}
+
+TEST_F(DBReverseHeadMarkTest, ClaimFromQueueEndReplacesClaimInsideIt) {
+  // An immutable memtable's reverse mark ("q0029", "q1"] moves a seek, so the
+  // scan publishes ("q0019", "q0029"] into the active memtable. After the
+  // immutable memtable is flushed, a seek from "q1" no longer skips anything.
+  // Its claim ("q0015", "q1"] holds the claim ("q0019", "q0029"], and it must
+  // replace it, or the queue end would get no mark until the active memtable
+  // is flushed.
+  Options options = HeadMarkOptions();
+  // Keep the first memtable in memory after the switch below.
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 2;
+  DestroyAndReopen(options);
+  MakeQueue(/*n=*/40, /*deleted=*/0);
+  for (int i = 30; i < 40; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(29), SeekForPrevLast("q1"));
+
+  // The switch leaves the new active memtable empty, so the flush below
+  // takes only the memtable with the mark. A task that blocks the only flush
+  // thread keeps that memtable readable until the scan has published.
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  env_->SetBackgroundThreads(1, Env::HIGH);
+  test::SleepingBackgroundTask blocker;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker,
+                 Env::Priority::HIGH);
+  blocker.WaitUntilSleeping();
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+  for (int i = 20; i < 30; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(19), SeekForPrevLast("q1"));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(29), QKey(19), QKey(19), false}}),
+            ActiveMarks(kReverse));
+  blocker.WakeUp();
+  blocker.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+
+  // Both scans converted their runs, so the next scan counts only the point
+  // tombstone of q0029, which the second conversion left out (see
+  // ConversionEndsAtMarkUsableEnd), and the deletes of q0019 to q0016.
+  for (int i = 16; i < 20; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ(
+      std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kPublished},
+      tracker.results);
+  ASSERT_EQ(std::vector<HeadMarkView>({{"q1", QKey(15), QKey(15), false}}),
+            ActiveMarks(kReverse));
+  tracker.Reset();
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, ImmutableMarkThenActiveMarkMovesSeek) {
+  // The reverse form of DBHeadMarkTest.ImmutableMarkThenActiveMarkMovesSeek.
+  // While an immutable memtable's reverse mark moves a seek from "q1" to
+  // q0049, the active memtable's reverse mark starts at q0049, so it does not
+  // contain "q1". After the seek, the merged position is in the active
+  // memtable's mark, so the active memtable and the older levels seek again
+  // to that mark's usable end.
+  Options options = HeadMarkOptions();
+  // Keep the first memtable in memory after the switch below.
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 2;
+  DestroyAndReopen(options);
+  MakeQueue(/*n=*/60, /*deleted=*/0);
+  for (int i = 50; i < 60; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(49), SeekForPrevLast("q1"));
+
+  // The switch leaves the new active memtable empty, so the flush below
+  // takes only the memtable with the mark ("q0049", "q1"]. A task that blocks
+  // the only flush thread keeps that memtable readable during the scans.
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  env_->SetBackgroundThreads(1, Env::HIGH);
+  test::SleepingBackgroundTask blocker;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker,
+                 Env::Priority::HIGH);
+  blocker.WaitUntilSleeping();
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+  Defer wake_up([&]() {
+    blocker.WakeUp();
+    blocker.WaitUntilDone();
+  });
+
+  // The first batch of deletes gets the new claim ("q0039", "q0049"].
+  for (int i = 40; i < 50; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(39), SeekForPrevLast("q1"));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(49), QKey(39), QKey(39), false}}),
+            ActiveMarks(kReverse));
+
+  // Each later batch of 10 deletes extends that claim. The scan steps over
+  // only the 10 new point tombstones.
+  SetPerfLevel(kEnableCount);
+  Defer perf_off([]() { SetPerfLevel(kDisable); });
+  for (int batch = 2; batch <= 4; ++batch) {
+    SCOPED_TRACE("batch " + std::to_string(batch));
+    const int low = 50 - batch * 10;
+    for (int i = low; i < low + 10; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+    HeadMarkTracker tracker;
+    get_perf_context()->Reset();
+    ASSERT_EQ(QKey(low - 1), SeekForPrevLast("q1"));
+    ASSERT_EQ(10, get_perf_context()->internal_delete_skipped_count);
+    ASSERT_EQ(2, tracker.reverse_uses);
+    ASSERT_EQ(
+        std::vector<HeadMarkPublishResult>{HeadMarkPublishResult::kExtended},
+        tracker.results);
+    ASSERT_EQ(std::vector<HeadMarkView>(
+                  {{QKey(49), QKey(low - 1), QKey(low - 1), false}}),
+              ActiveMarks(kReverse));
+  }
+}
+
+TEST_F(DBReverseHeadMarkTest, ImmutableMarkConversionsDoNotNest) {
+  // Background: in a queue consumed from the largest key, a reverse mark of an
+  // immutable memtable moves every SeekForPrev() from the queue end, until
+  // that memtable is flushed. The first scan publishes a claim of the active
+  // memtable at the usable end of that mark, and each later scan extends it.
+  // Its conversion ends at the usable end of that claim (see
+  // DBIter::SeekInnerIterWithHeadMarks()). So
+  // each scan adds one range below the range of the scan before, and no
+  // fragment collects the seqnos of the earlier scans.
+  Options options = HeadMarkOptions();
+  // Keep the memtable with the mark in memory after the switch below: one
+  // immutable memtable is fewer than min_write_buffer_number_to_merge, so it
+  // is not flushed.
+  options.max_write_buffer_number = 4;
+  options.min_write_buffer_number_to_merge = 2;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  MakeQueue(/*n=*/300, /*deleted=*/0);
+  for (int i = 290; i < 300; ++i) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(289), SeekForPrevLast("q1"));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_TRUE(ActiveMarks(kReverse).empty());
+  const uint64_t inserted_before =
+      options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED);
+
+  // Each round deletes the 4 largest live items, which is
+  // min_tombstones_for_range_conversion, and scans from the queue end. For
+  // example, the first round deletes q0289 to q0286. Its scan claims
+  // ("q0285", "q0289"] and converts ["q0286", "q0289"). The second round
+  // deletes q0285 to q0282, extends the claim to ("q0281", "q0289"] and
+  // converts ["q0282", "q0285").
+  constexpr int kRounds = 50;
+  HeadMarkTracker tracker;
+  for (int round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    const int top = 289 - 4 * round;
+    for (int i = top - 3; i <= top; ++i) {
+      ASSERT_OK(Delete(QKey(i)));
+    }
+    ASSERT_EQ(QKey(top - 4), SeekForPrevLast("q1"));
+  }
+  std::string num_imm;
+  ASSERT_TRUE(db_->GetProperty("rocksdb.num-immutable-mem-table", &num_imm));
+  ASSERT_EQ("1", num_imm);
+  // Every scan converted one range, and the ranges do not overlap: there is
+  // one fragment per scan, each with one seqno.
+  ASSERT_EQ(
+      static_cast<uint64_t>(kRounds),
+      options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED) -
+          inserted_before);
+  const RangeDels dels = ActiveRangeDels();
+  ASSERT_EQ(static_cast<size_t>(kRounds), dels.size());
+  ASSERT_NO_FATAL_FAILURE(AssertOneSeqnoPerFragment());
+  ASSERT_EQ(QKey(90), std::get<0>(dels.front()));
+  ASSERT_EQ(QKey(289), std::get<1>(dels.back()));
+  // The immutable mark moved every scan. From the second scan on, the claim
+  // of the active memtable also moved it, at the merged position.
+  ASSERT_EQ(2 * kRounds - 1, tracker.reverse_uses);
+  // The first scan published the claim, and every later scan extended it.
+  ASSERT_EQ(HeadMarkPublishResult::kPublished, tracker.results.front());
+  ASSERT_EQ(std::vector<HeadMarkPublishResult>(
+                kRounds - 1, HeadMarkPublishResult::kExtended),
+            std::vector<HeadMarkPublishResult>(tracker.results.begin() + 1,
+                                               tracker.results.end()));
+  ASSERT_EQ(std::vector<HeadMarkView>(
+                {{QKey(289), QKey(89), QKey(89), false, false}}),
+            ActiveMarks(kReverse));
+}
+
+TEST_F(DBReverseHeadMarkTest, RandomReverseQueueConversionsDoNotNest) {
+  const uint32_t seed = static_cast<uint32_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
+  int claim_extensions = 0;
+  CheckRandomReverseQueueConversionsDoNotNest(seed, &claim_extensions);
+}
+
+TEST_F(DBReverseHeadMarkTest, ReverseQueueConversionsDoNotNestFixedSeeds) {
+  // With these seeds, some reverse seeks are moved last by a mark of an
+  // immutable memtable, not by a claim of the active memtable at the merged
+  // position. DBIter::SeekInnerIterWithHeadMarks() then extends the active
+  // memtable's claim at that mark's usable end. Without that step, a fragment
+  // of the active memtable gets the seqnos of two scans for each of these
+  // seeds. The randomized test above reaches this case only with some seeds.
+  for (const uint32_t seed : {3u, 5u, 14u}) {
+    SCOPED_TRACE("seed=" + std::to_string(seed));
+    int claim_extensions = 0;
+    CheckRandomReverseQueueConversionsDoNotNest(seed, &claim_extensions);
+    ASSERT_GT(claim_extensions, 0);
+  }
+}
+
+TEST_F(DBReverseHeadMarkTest, MergedKeyLookupDoesNotMoveOlderLevelsBack) {
+  // The reverse form of the forward test of the same name. The merged
+  // position is a range tombstone end of the immutable memtable that lies
+  // after the levels' seek keys. The operations come from a failing seed of
+  // RandomReverseQueueMatchesModel, reduced to the ones that the failure
+  // needs.
+  Options options = HeadMarkOptions();
+  options.max_write_buffer_number = 4;
+  DestroyAndReopen(options);
+  // Immutable memtable: the scans convert the point tombstones and make two
+  // claims, ("r", q9999) and [q9999, ...). The late put of q9999 lowers the
+  // first one, and the late puts of q9737 and q9951 lower the second one to
+  // [q9999, q9951).
+  for (int i : {9491, 9999, 9490, 9489}) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ("", SeekToLastBelow("r"));
+  ASSERT_OK(Put(QKey(9999), "late"));
+  ASSERT_OK(Delete(QKey(9999)));
+  ASSERT_OK(Delete(QKey(9252)));
+  ASSERT_OK(Delete(QKey(9237)));
+  ASSERT_EQ("", SeekForPrevLast(QKey(9999)));
+  ASSERT_OK(Put(QKey(9737), "late"));
+  ASSERT_OK(Put(QKey(9951), "late"));
+  ASSERT_EQ(std::vector<HeadMarkView>(
+                {{"r", QKey(9999), QKey(9999), true, true},
+                 {QKey(9999), QKey(9951), QKey(9951), true, false}}),
+            ActiveMarks(HeadMarkDirection::kReverse));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  // Active memtable: q9951 and two keys above it are deleted. A scan claims
+  // [q9999, q9737).
+  for (int i : {9991, 9964, 9951}) {
+    ASSERT_OK(Delete(QKey(i)));
+  }
+  ASSERT_EQ(QKey(9737), SeekToLastBelow("r"));
+  ASSERT_EQ(std::vector<HeadMarkView>(
+                {{QKey(9999), QKey(9737), QKey(9737), false, false}}),
+            ActiveMarks(HeadMarkDirection::kReverse));
+
+  // The active memtable's mark moves every level to q9737. A converted
+  // range of the immutable memtable ends at q9999, so the seek adds its end to
+  // the heap, and q9999 becomes the merged position. The immutable memtable's
+  // mark contains q9999. Seeking that memtable back to the mark's usable end
+  // q9951 would show the late put of q9951, whose deletion the active memtable
+  // has already skipped.
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(9737), SeekForPrevLast(QKey(9999)));
+  ASSERT_GT(tracker.reverse_uses, 0);
+  ASSERT_EQ("NOT_FOUND", Get(QKey(9951)));
+}
+
+TEST_F(DBReverseHeadMarkTest, MergedKeyLookupKeepsNewerLevels) {
+  // A mark found at the merged position claims deletion only for its own
+  // level and the older levels. So the lookup re-seeks from the mark's level,
+  // and a newer level keeps its position. In this test the immutable memtable
+  // has the mark ("q0009", "q0019"], and the active memtable, a newer level,
+  // has a live q0015 inside that claim.
+  Options options = HeadMarkOptions();
+  // Keep the first memtable in memory after the switch below.
+  options.max_write_buffer_number = 4;
+  DestroyAndReopen(options);
+  MakeReverseQueue();
+  ASSERT_EQ(QKey(9), SeekForPrevLast(QKey(19)));
+  ASSERT_EQ(std::vector<HeadMarkView>({{QKey(19), QKey(9), QKey(9), false}}),
+            ActiveMarks(kReverse));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(Put(QKey(15), "new"));
+
+  // The mark does not contain the seek target "q1", so the seek moves no
+  // level. The active memtable stops at q0015. The immutable memtable stops
+  // above it, at the delete of q0019, which the converted range tombstone
+  // [q0010, q0019) does not cover. The merged position q0019 is in the
+  // immutable memtable's mark, so only that memtable seeks to q0009.
+  // Re-seeking the active memtable too would skip q0015.
+  HeadMarkTracker tracker;
+  ASSERT_EQ(QKey(15), SeekForPrevLast("q1"));
+  ASSERT_EQ(1, tracker.reverse_uses);
+}
+
+TEST_F(DBReverseHeadMarkTest, RandomReverseQueueMatchesModel) {
+  // A consumer deletes the largest live items, a producer adds items below
+  // them, and late items arrive above them. Scans use SeekForPrev() or
+  // SeekToLast() with an upper bound, and must return the largest live item.
+  const uint32_t seed = static_cast<uint32_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random rnd(seed);
+  Options options = HeadMarkOptions();
+  // See RandomQueueMatchesModel.
+  options.max_write_buffer_number = 64;
+  options.disable_auto_compactions = false;
+  DestroyAndReopen(options);
+
+  std::set<int> live;
+  // Items are added downward from 9999.
+  int next = 9999;
+  HeadMarkTracker tracker;
+  for (int step = 0; step < 20000; ++step) {
+    const uint32_t op = rnd.Uniform(100);
+    if (op < 40) {
+      if (next >= 0) {
+        ASSERT_OK(Put(QKey(next), "v"));
+        live.insert(next--);
+      }
+    } else if (op < 75) {
+      if (!live.empty()) {
+        ASSERT_OK(Delete(QKey(*live.rbegin())));
+        live.erase(std::prev(live.end()));
+      }
+    } else if (op < 80) {
+      // A late item inside the dead top. One in four lands on "q9999", the
+      // excluded start of the marks that SeekToLastBelow("q9999") makes.
+      const int top = live.empty() ? next : *live.rbegin();
+      if (top < 9999) {
+        const int k = rnd.OneIn(4)
+                          ? 9999
+                          : top + 1 + static_cast<int>(rnd.Uniform(9999 - top));
+        ASSERT_OK(Put(QKey(k), "late"));
+        live.insert(k);
+      }
+    } else if (op < 81) {
+      ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    } else if (op < 82) {
+      ASSERT_OK(Flush());
+    } else {
+      const std::string expected = live.empty() ? "" : QKey(*live.rbegin());
+      if (op < 91) {
+        ASSERT_EQ(expected, SeekForPrevLast(QKey(9999)));
+      } else if (op < 95) {
+        // The upper bound "q9999" makes a mark whose start "q9999" is
+        // excluded, and items can be written at "q9999". The inclusive
+        // SeekForPrev("q9999") above must not use such a mark to skip a live
+        // "q9999".
+        auto below = live.lower_bound(9999);
+        const std::string expected_below =
+            below == live.begin() ? "" : QKey(*std::prev(below));
+        ASSERT_EQ(expected_below, SeekToLastBelow(QKey(9999)));
+      } else {
+        ASSERT_EQ(expected, SeekToLastBelow("r"));
+      }
+    }
+  }
+  ASSERT_GT(tracker.reverse_uses, 0);
+  ASSERT_FALSE(tracker.results.empty());
 }
 
 }  // namespace ROCKSDB_NAMESPACE

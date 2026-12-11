@@ -702,20 +702,21 @@ enum Tickers : uint32_t {
 
   // Head marks of read-path range tombstone conversion (see
   // ColumnFamilyOptions::range_conversion_head_marks). A head mark records that
-  // the keys right after a Seek() target are deleted, so a later Seek() can
-  // skip them.
+  // the keys right after a Seek() target, or right before a SeekForPrev()
+  // target, are deleted, so a later seek in the same direction can skip them.
   // # of times a scan made more keys usable in the head marks of the active
-  // memtable, either with a new mark or with a longer version of the mark that
-  // moved its seek. A scan that found nothing new to mark is not counted.
+  // memtable, either with a new mark or with a longer version of an existing
+  // mark. A scan that found nothing new to mark is not counted.
   READ_PATH_HEAD_MARKS_PUBLISHED,
   // # of head marks that scans could not record because of a limit or a race:
   // the ingestion lock was busy or a file was ingested after the scan started,
-  // the memtable became immutable, the mark that moved the seek changed, the
+  // the memtable became immutable, the mark that the scan extends changed, the
   // new mark overlaps another mark, the mark table is full, or the marks of the
   // memtable used up their memory budget. A run of tombstones that is too
   // short is not counted.
   READ_PATH_HEAD_MARKS_REFUSED,
-  // # of iterator Seek() calls that a head mark moved forward
+  // # of iterator Seek() and SeekForPrev() calls that a head mark moved, also
+  // SeekToLast() with iterate_upper_bound
   READ_PATH_HEAD_MARK_SEEKS,
 
   TICKER_ENUM_MAX
