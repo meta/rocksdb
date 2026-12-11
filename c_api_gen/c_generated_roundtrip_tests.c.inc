@@ -889,6 +889,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_preserve_internal_time_seconds(obj) == 1);
   rocksdb_options_set_preserve_internal_time_seconds(obj, 0);
   CheckCondition(rocksdb_options_get_preserve_internal_time_seconds(obj) == 0);
+  rocksdb_options_set_range_conversion_head_marks(obj, 1);
+  CheckCondition(rocksdb_options_get_range_conversion_head_marks(obj) == 1);
+  rocksdb_options_set_range_conversion_head_marks(obj, 0);
+  CheckCondition(rocksdb_options_get_range_conversion_head_marks(obj) == 0);
   rocksdb_options_set_range_tombstone_conversion_cache_invalidation_threshold(
       obj, 1);
   CheckCondition(
