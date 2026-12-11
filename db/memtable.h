@@ -960,10 +960,13 @@ class MemTable final : public ReadOnlyMemTable {
   void BumpIngestSeqnoBarrier(SequenceNumber y);
 
   // Monotonically raises ingest_version_barrier_ to `version_number`, the
-  // number of the Version that installed an ingestion.
+  // number of the Version that installed an ingestion or a file drop
+  // (DeleteFilesInRanges() or FIFO compaction). The caller holds
+  // ColumnFamilyData::ingest_sst_lock_ from before it changes the files until
+  // after this call.
   //
-  // REQUIRES: DB mutex held by the caller. Only IngestExternalFiles calls
-  // this.
+  // REQUIRES: DB mutex held by the caller. IngestExternalFiles() and
+  // DBImpl::RaiseVersionBarrierAfterFileDrop() call this.
   void BumpIngestVersionBarrier(uint64_t version_number);
 
   bool IsFragmentedRangeTombstonesConstructed() const override {
@@ -1042,7 +1045,8 @@ class MemTable final : public ReadOnlyMemTable {
   // ColumnFamilyData::ingest_sst_lock_.
   RelaxedAtomic<SequenceNumber> ingest_seqno_barrier_{0};
 
-  // Number of the latest Version that installed an ingestion. See also
+  // Number of the latest Version that installed an ingestion or a file drop
+  // (see DBImpl::RaiseVersionBarrierAfterFileDrop()). See also
   // ColumnFamilyData::ingest_sst_lock_.
   RelaxedAtomic<uint64_t> ingest_version_barrier_{0};
 
