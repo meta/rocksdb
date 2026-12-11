@@ -6537,7 +6537,8 @@ void DBImpl::InitSnapshotContext(JobContext* job_context) {
     // in snapshot_seqs and force compaction iterator to consider such
     // snapshots.
     const Snapshot* snapshot = GetSnapshotImpl(
-        /*is_write_conflict_boundary=*/false, SnapshotLockMode::kDBMutexHeld);
+        /*is_write_conflict_boundary=*/false, SnapshotLockMode::kDBMutexHeld,
+        /*ignored_by_ingestion=*/false);
     managed_snapshot.reset(new ManagedSnapshot(this, snapshot));
   }
   // The SnapshotChecker path above already adds a managed snapshot to

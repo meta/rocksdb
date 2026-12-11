@@ -92,7 +92,7 @@ bool ShardedSnapshotList::AnySnapshotWhileNewBlocked() const {
   for (uint32_t i = 0; i < kNumShards; ++i) {
     MutexLock l(&shards_[i].mu);
     assert(shards_[i].new_blocked > 0);
-    if (!shards_[i].list.empty()) {
+    if (shards_[i].list.count() > shards_[i].ignored_by_ingestion) {
       return true;
     }
   }

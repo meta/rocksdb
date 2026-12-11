@@ -237,7 +237,11 @@ class BatchedOpsStressTest : public StressTest {
       std::vector<PinnableSlice> values(num_prefixes);
       std::vector<Status> statuses(num_prefixes);
       ReadOptions readoptionscopy = readoptions;
-      readoptionscopy.snapshot = db_->GetSnapshot();
+      // On about half of the calls, read without an explicit snapshot. The
+      // values must still match, because a MultiGet without a snapshot reads
+      // all keys at one point in time.
+      const bool use_snapshot = thread->rand.OneIn(2);
+      readoptionscopy.snapshot = use_snapshot ? db_->GetSnapshot() : nullptr;
       readoptionscopy.rate_limiter_priority =
           FLAGS_rate_limit_user_ops ? Env::IO_USER : Env::IO_TOTAL;
       std::vector<std::string> key_str;
@@ -250,19 +254,41 @@ class BatchedOpsStressTest : public StressTest {
         key_str.emplace_back(keys[key] + Key(rand_keys[rand_key]));
         key_slices.emplace_back(key_str.back());
       }
-      MultiGetOutputMetadata output_metadata;
-      output_metadata.WantNewerVersionPresent();
-      db_->MultiGetWithMetadata(readoptionscopy, cfh, num_prefixes,
-                                key_slices.data(), values.data(),
-                                statuses.data(), &output_metadata);
-      const bool metadata_not_supported = std::all_of(
-          statuses.begin(), statuses.end(),
-          [](const Status& status) { return status.IsNotSupported(); });
-      if (metadata_not_supported) {
-        // Preserve compatibility with transaction DBs whose custom visibility
-        // callbacks make newer-version tracking unsupported.
+      if (use_snapshot) {
+        MultiGetOutputMetadata output_metadata;
+        output_metadata.WantNewerVersionPresent();
+        db_->MultiGetWithMetadata(readoptionscopy, cfh, num_prefixes,
+                                  key_slices.data(), values.data(),
+                                  statuses.data(), &output_metadata);
+        const bool metadata_not_supported = std::all_of(
+            statuses.begin(), statuses.end(),
+            [](const Status& status) { return status.IsNotSupported(); });
+        if (metadata_not_supported) {
+          // Preserve compatibility with transaction DBs whose custom
+          // visibility callbacks make newer-version tracking unsupported.
+          DbStressMultiGet(db_, readoptionscopy, cfh, num_prefixes,
+                           key_slices.data(), values.data(), statuses.data());
+        }
+      } else {
+        thread->stats.AddImplicitSnapshotMultiGets(1);
+        // Newer-version tracking needs a snapshot, so read through
+        // DbStressMultiGet, which also covers the async MultiGet when
+        // use_async_db_api is set.
         DbStressMultiGet(db_, readoptionscopy, cfh, num_prefixes,
                          key_slices.data(), values.data(), statuses.data());
+        const bool write_prepared_txn = FLAGS_use_txn &&
+                                        !FLAGS_use_optimistic_txn &&
+                                        FLAGS_txn_write_policy != 0;
+        if (write_prepared_txn && std::all_of(statuses.begin(), statuses.end(),
+                                              [](const Status& status) {
+                                                return status.IsTryAgain();
+                                              })) {
+          // A WritePrepared or WriteUnprepared MultiGet without a snapshot
+          // can return TryAgain for every key in a rare race with commit-cache
+          // eviction. Skip this batch.
+          thread->stats.AddImplicitSnapshotMultiGetsSkipped(1);
+          continue;
+        }
       }
       for (size_t i = 0; i < num_prefixes; i++) {
         const Status& s = statuses[i];
@@ -292,7 +318,9 @@ class BatchedOpsStressTest : public StressTest {
           thread->stats.AddGets(1, 1);
         }
       }
-      db_->ReleaseSnapshot(readoptionscopy.snapshot);
+      if (use_snapshot) {
+        db_->ReleaseSnapshot(readoptionscopy.snapshot);
+      }
 
       // Now that we retrieved all values, check that they all match
       for (size_t i = 1; i < num_prefixes; i++) {
@@ -305,6 +333,9 @@ class BatchedOpsStressTest : public StressTest {
           // we continue after error rather than exiting so that we can
           // find more errors if any
         }
+      }
+      if (!use_snapshot) {
+        thread->stats.AddImplicitSnapshotMultiGetsChecked(1);
       }
     }
 

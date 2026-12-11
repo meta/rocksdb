@@ -60,6 +60,17 @@ class SnapshotImpl : public Snapshot {
 
   // Will this snapshot be used by a Transaction to do write-conflict checking?
   bool is_write_conflict_boundary_ = false;
+
+  // If true, external file ingestion does not count this snapshot when it
+  // decides whether the ingested files need a global sequence number (see
+  // ShardedSnapshotList::AnySnapshotWhileNewBlocked()). Flush, compaction, the
+  // WritePrepared commit cache and every other snapshot user still see it.
+  // ShardedSnapshotList::TryNew() sets it under the shard lock when it adds
+  // the snapshot, and it never changes after that. Only a reader that detects
+  // a concurrent ingestion by itself may ask for it: the WritePrepared
+  // MultiGet() without a snapshot, which reads again when an ingestion
+  // installs files during its read.
+  bool ignored_by_ingestion_ = false;
 };
 
 class SnapshotList {
@@ -219,7 +230,13 @@ class ShardedSnapshotList {
   };
 
   ShardedSnapshotList() : shards_(new Shard[kNumShards]) {}
-  ~ShardedSnapshotList() = default;
+  ~ShardedSnapshotList() {
+#ifndef NDEBUG
+    for (uint32_t i = 0; i < kNumShards; ++i) {
+      assert(shards_[i].ignored_by_ingestion == 0);
+    }
+#endif  // !NDEBUG
+  }
   ShardedSnapshotList(const ShardedSnapshotList&) = delete;
   ShardedSnapshotList& operator=(const ShardedSnapshotList&) = delete;
   ShardedSnapshotList(ShardedSnapshotList&&) = delete;
@@ -228,19 +245,21 @@ class ShardedSnapshotList {
   uint32_t num_shards() const { return kNumShards; }
 
   // Tries to add `s` to the shard of the current CPU. The callbacks are called
-  // with the shard lock held. `should_create_fn` can leave `s` unlinked;
-  // `after_create_fn` runs after linking and before releasing the shard lock.
-  // If BlockNew() is in effect, a caller that does not hold the DB mutex must
-  // retry while holding it. This restores the serialization that the DB mutex
-  // provided before snapshot creation was sharded without blocking a thread
-  // called while LogAndApply has released the DB mutex.
+  // with the shard lock held. `ignored_by_ingestion` sets
+  // SnapshotImpl::ignored_by_ingestion_ when `s` is added. `should_create_fn`
+  // can leave `s` unlinked; `after_create_fn` runs after linking and before
+  // releasing the shard lock. If BlockNew() is in effect, a caller that does
+  // not hold the DB mutex must retry while holding it. This restores the
+  // serialization that the DB mutex provided before snapshot creation was
+  // sharded without blocking a thread called while LogAndApply has released the
+  // DB mutex.
   template <typename SeqFn, typename IsSupportedFn, typename ShouldCreateFn,
             typename AfterCreateFn>
   NewResult TryNew(SnapshotImpl* s, SeqFn seq_fn, IsSupportedFn is_supported_fn,
                    ShouldCreateFn should_create_fn,
                    AfterCreateFn after_create_fn, uint64_t unix_time,
                    bool is_write_conflict_boundary, uint64_t ts,
-                   bool db_mutex_held) {
+                   bool db_mutex_held, bool ignored_by_ingestion) {
     const int core = port::PhysicalCoreID();
     const uint32_t shard_key =
         core < 0 ? FallbackShard() : static_cast<uint32_t>(core);
@@ -262,6 +281,11 @@ class ShardedSnapshotList {
     }
     s->shard_ = idx;
     shard.list.New(s, seq, unix_time, is_write_conflict_boundary, ts);
+    s->ignored_by_ingestion_ = ignored_by_ingestion;
+    if (ignored_by_ingestion) {
+      ++shard.ignored_by_ingestion;
+    }
+    assert(shard.ignored_by_ingestion <= shard.list.count());
     after_create_fn(seq);
     return NewResult::kSuccess;
   }
@@ -271,6 +295,12 @@ class ShardedSnapshotList {
     Shard& shard = shards_[s->shard_];
     MutexLock l(&shard.mu);
     shard.list.Remove(s);
+    if (s->ignored_by_ingestion_) {
+      assert(shard.ignored_by_ingestion > 0);
+      --shard.ignored_by_ingestion;
+    }
+    assert(shard.ignored_by_ingestion <= shard.list.count());
+    assert(!shard.list.empty() || shard.ignored_by_ingestion == 0);
     ++shard.release_count;
   }
 
@@ -328,11 +358,13 @@ class ShardedSnapshotList {
   void UnblockNew();
 
   bool empty() const;
-  // Requires BlockNew() to be in effect and the caller to hold the DB mutex.
-  // Checks one shard at a time, avoiding an all-shard lock set for external
-  // ingestion, which can already hold many per-column-family locks. A
-  // concurrent release can make a true result conservative; the DB mutex
-  // prevents a creator that bypasses the gate from being missed.
+  // Returns true if a snapshot that is not marked ignored_by_ingestion_
+  // exists. Snapshots marked ignored_by_ingestion_ do not count, unlike in
+  // empty() and count(). Requires BlockNew() to be in effect and the caller to
+  // hold the DB mutex. Checks one shard at a time, avoiding an all-shard lock
+  // set for external ingestion, which can already hold many per-column-family
+  // locks. A concurrent release can make a true result conservative; the DB
+  // mutex prevents a creator that bypasses the gate from being missed.
   bool AnySnapshotWhileNewBlocked() const;
   uint64_t count() const;
   // Returns 0 when empty. Snapshot timestamps are read before taking a shard
@@ -349,6 +381,9 @@ class ShardedSnapshotList {
     int new_blocked = 0;
     // Number of snapshots removed from this shard. Protected by mu.
     uint64_t release_count = 0;
+    // Number of snapshots in list with ignored_by_ingestion_ set. Protected by
+    // mu.
+    uint64_t ignored_by_ingestion = 0;
   };
 
   // Locks all shards in index order.
