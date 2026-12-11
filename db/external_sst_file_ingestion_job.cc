@@ -19,6 +19,8 @@
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
 #include "options/options_helper.h"
+#include "table/embedded_blob_sst.h"
+#include "table/key_prefix_mapping.h"
 #include "table/merging_iterator.h"
 #include "table/prepared_file_info.h"
 #include "table/sst_file_writer_collectors.h"
@@ -246,6 +248,7 @@ Status ExternalSstFileIngestionJob::Prepare(
     const std::vector<std::string>& files_checksums,
     const std::vector<std::string>& files_checksum_func_names,
     const std::vector<const PreparedFileInfo*>& file_infos,
+    const std::vector<SstKeyPrefixMapping>& key_prefix_mappings,
     const std::optional<RangeOpt>& atomic_replace_range,
     const Temperature& file_temperature, uint64_t next_file_number,
     SuperVersion* sv) {
@@ -305,6 +308,52 @@ Status ExternalSstFileIngestionJob::Prepare(
       }
     }
 
+    if (!key_prefix_mappings.empty() &&
+        !key_prefix_mappings[i].source_prefix.empty()) {
+      const auto blob_free =
+          file_to_ingest.table_properties.user_collected_properties.find(
+              "rocksdb.prepared.no_external_blob_references");
+      if (prepared_file_info == nullptr ||
+          blob_free ==
+              file_to_ingest.table_properties.user_collected_properties.end() ||
+          blob_free->second != "1") {
+        return Status::NotSupported(
+            "Prefix mappings require prepared DB metadata without external "
+            "blob references");
+      }
+      if (file_to_ingest.table_properties.standard_index_is_stub != 0 ||
+          file_to_ingest.table_properties.user_collected_properties.count(
+              kEmbeddedBlobSstStatsPropertyName) != 0) {
+        return Status::NotSupported(
+            "Mapped SST cannot use a custom-only index or embedded blobs");
+      }
+      SstKeyPrefixMapping mapping = key_prefix_mappings[i];
+      if (mapping.bounded) {
+        mapping.source_file_smallest =
+            file_to_ingest.smallest_internal_key.Encode().ToString();
+        mapping.source_file_largest =
+            file_to_ingest.largest_internal_key.Encode().ToString();
+      }
+      status = MapSstFilePrefixBounds(mapping, ucmp_,
+                                      &file_to_ingest.smallest_internal_key,
+                                      &file_to_ingest.largest_internal_key);
+      if (!status.ok()) {
+        return status;
+      }
+      file_to_ingest.start_ukey =
+          file_to_ingest.smallest_internal_key.user_key().ToString();
+      file_to_ingest.limit_ukey =
+          file_to_ingest.largest_internal_key.user_key().ToString();
+      file_to_ingest.table_properties.column_family_id = cfd_->GetID();
+      file_to_ingest.table_properties
+          .user_collected_properties["rocksdb.key.prefix.mapping.source"] =
+          mapping.source_prefix;
+      file_to_ingest.table_properties
+          .user_collected_properties["rocksdb.key.prefix.mapping.target"] =
+          mapping.target_prefix;
+      file_to_ingest.key_prefix_mapping =
+          std::make_shared<const SstKeyPrefixMapping>(std::move(mapping));
+    }
     files_to_ingest_.emplace_back(std::move(file_to_ingest));
   }
 
@@ -1013,6 +1062,7 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
             : cfd_->NewEpochNumber(),  // orders files ingested to L0
         file->file_checksum, file->file_checksum_func_name, file->unique_id, 0,
         tail_size, file->user_defined_timestamps_persisted, "", "");
+    f_metadata.key_prefix_mapping = file->key_prefix_mapping;
     f_metadata.temperature = file->file_temperature;
     f_metadata.marked_for_compaction = marked_for_compaction;
     f_metadata.db_ownership_start_time = file->db_ownership_start_time;

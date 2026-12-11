@@ -57,7 +57,7 @@ DEFINE_SYNC_AND_ASYNC(Status, ReadAndParseBlockFromFile)(
 #endif
   }
   if (s.ok()) {
-    create_context.Create(result, std::move(contents));
+    s = create_context.CreateForRead(result, std::move(contents));
   }
   CO_RETURN s;
 }
@@ -1188,8 +1188,8 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
             async_handle.priority = GetCachePriority<Block_kData>();
             async_handle.stats = rep_->ioptions.statistics.get();
 
-            block_cache.StartAsyncLookupFull(
-                async_handle, rep_->ioptions.lowest_used_cache_tier);
+            block_cache.StartAsyncLookupFull(async_handle,
+                                             rep_->BlockCacheTier());
             ++cache_lookup_count;
             // TODO: stats?
           }

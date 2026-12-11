@@ -2462,6 +2462,7 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
           file->oldest_blob_file_number, file->TryGetOldestAncestorTime(),
           file->TryGetFileCreationTime(), file->epoch_number,
           file->file_checksum, file->file_checksum_func_name);
+      files.back().key_prefix_mapping = file->key_prefix_mapping;
       files.back().num_entries = file->num_entries;
       files.back().num_deletions = file->num_deletions;
       files.back().db_ownership_start_time = file->db_ownership_start_time;
@@ -2547,6 +2548,7 @@ void Version::GetColumnFamilyMetaData(
           file->oldest_blob_file_number, file->TryGetOldestAncestorTime(),
           file->TryGetFileCreationTime(), file->epoch_number,
           file->file_checksum, file->file_checksum_func_name);
+      files.back().key_prefix_mapping = file->key_prefix_mapping;
       files.back().num_entries = file->num_entries;
       files.back().num_deletions = file->num_deletions;
       files.back().db_ownership_start_time = file->db_ownership_start_time;
@@ -9091,6 +9093,7 @@ void VersionSet::GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) {
         filemetadata.relative_filename = filemetadata.name.substr(1);
         filemetadata.file_number = file_number;
         filemetadata.level = level;
+        filemetadata.key_prefix_mapping = file->key_prefix_mapping;
         filemetadata.size = file->fd.GetFileSize();
         filemetadata.smallestkey = file->smallest.user_key().ToString();
         filemetadata.largestkey = file->largest.user_key().ToString();

@@ -3487,6 +3487,26 @@ struct PreparedFileInfo;
 // be the same in three vectors and guaranteed by the caller.
 // Note that, we assume the temperatures of this batch of files to be
 // ingested are the same.
+// EXPERIMENTAL: describes an order-preserving change of one encoded key
+// prefix. Limits are exclusive bytewise successors of their respective
+// prefixes. Without bounded, the SST must contain only the source prefix;
+// in forward order a range tombstone may end at source_limit, which maps to
+// target_limit. With bounded, the view exposes [source_prefix, source_limit)
+// and clips overlapping range tombstones to that interval. Only bytewise
+// comparators without user-defined timestamps are supported, and bounded
+// views require forward bytewise order.
+struct SstKeyPrefixMapping {
+  std::string source_prefix;
+  std::string target_prefix;
+  std::string source_limit;
+  std::string target_limit;
+  bool bounded = false;
+  // Encoded internal bounds of the original physical SST. These are filled
+  // from prepared file metadata during bounded ingestion, not by the caller.
+  std::string source_file_smallest{};
+  std::string source_file_largest{};
+};
+
 struct IngestExternalFileArg {
   ColumnFamilyHandle* column_family = nullptr;
   std::vector<std::string> external_files;
@@ -3525,6 +3545,19 @@ struct IngestExternalFileArg {
   // Because the file is not opened, ingestion does not read its storage
   // temperature and trusts the caller-supplied `file_temperature` hint as-is.
   std::vector<const PreparedFileInfo*> file_infos;
+
+  // Optional one-to-one mappings for external_files; an empty source_prefix
+  // denotes an unchanged file. Only block-based SSTs are supported. For
+  // multiple bounded views of the same SST, repeat its path and prepared
+  // metadata, once per view. Each entry gets its own destination file identity.
+  // Mapped files must use allow_db_generated_files and snapshot_consistency,
+  // cannot replace existing ranges, and retain their sequence numbers. Mapped
+  // entries need prepared metadata obtained from the source DB. SSTs with
+  // external or embedded blob references or a custom-only index are
+  // unsupported. Existing snapshots or overlapping destination data cause
+  // ingestion to fail. The mapping is persisted with the file in MANIFEST;
+  // older engines cannot open a DB while mapped files remain.
+  std::vector<SstKeyPrefixMapping> key_prefix_mappings;
 };
 
 enum TraceFilterType : uint64_t {

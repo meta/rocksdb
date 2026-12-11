@@ -72,6 +72,7 @@
 #include "table/format.h"
 #include "table/get_context.h"
 #include "table/internal_iterator.h"
+#include "table/key_prefix_mapping.h"
 #include "table/meta_blocks.h"
 #include "table/multiget_context.h"
 #include "table/persistent_cache_helper.h"
@@ -743,6 +744,8 @@ Status BlockBasedTable::Open(
     std::unique_ptr<RandomAccessFileReader>&& file, uint64_t file_size,
     uint8_t block_protection_bytes_per_key,
     std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
+    const std::shared_ptr<const SstKeyPrefixMapping>& key_prefix_mapping,
+    uint32_t mapped_column_family_id,
     std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
     std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
@@ -836,6 +839,7 @@ Status BlockBasedTable::Open(
   rep->footer = footer;
   rep->blob_source_ = blob_source;
   rep->readahead_cache_res_mgr = std::move(readahead_cache_res_mgr);
+  rep->key_prefix_mapping = key_prefix_mapping;
 
   // For fully portable/stable cache keys, we need to read the properties
   // block before setting up cache keys. TODO: consider setting up a bootstrap
@@ -887,6 +891,32 @@ Status BlockBasedTable::Open(
         "user_defined_index_factory to read it");
   }
 
+  if (key_prefix_mapping) {
+    s = ValidateSstKeyPrefixMapping(*key_prefix_mapping,
+                                    internal_comparator.user_comparator());
+    if (!s.ok()) {
+      return s;
+    }
+    if (cur_db_session_id.empty() || cur_file_num == 0) {
+      return Status::InvalidArgument(
+          "Mapped SST needs a destination file identity");
+    }
+    if (requires_custom_reader || table_options.user_defined_index_factory ||
+        rep->has_embedded_blobs) {
+      return Status::NotSupported(
+          "Mapped SST cannot use a custom index or embedded blobs");
+    }
+    // Prefix extractors need not commute with replacement of a user-key prefix.
+    rep->prefix_filtering = false;
+    auto logical = std::make_shared<TableProperties>(*rep->table_properties);
+    logical->column_family_id = mapped_column_family_id;
+    logical->user_collected_properties["rocksdb.key.prefix.mapping.source"] =
+        key_prefix_mapping->source_prefix;
+    logical->user_collected_properties["rocksdb.key.prefix.mapping.target"] =
+        key_prefix_mapping->target_prefix;
+    rep->logical_table_properties = std::move(logical);
+  }
+
   // Read compression metadata and configure decompressor
   s = GetDecompressor(
       rep->table_properties ? rep->table_properties->compression_name
@@ -910,8 +940,12 @@ Status BlockBasedTable::Open(
   if (rep->internal_comparator.user_comparator() ==
       ReverseBytewiseComparator()) {
     rep->create_context.check_common_prefix = true;
-    rep->create_context.index_key_includes_seq = rep->index_key_includes_seq;
   }
+
+  rep->create_context.key_prefix_mapping = key_prefix_mapping.get();
+  rep->create_context.index_key_includes_seq = rep->index_key_includes_seq;
+  rep->create_context.separate_key_value_in_data_block =
+      rep->separate_key_value_in_data_block;
 
   // Check expected unique id if provided
   if (expected_unique_id != kNullUniqueId64x2) {
@@ -993,6 +1027,17 @@ Status BlockBasedTable::Open(
   rep->persistent_cache_options =
       PersistentCacheOptions(rep->table_options.persistent_cache,
                              rep->base_cache_key, rep->ioptions.stats);
+
+  if (key_prefix_mapping) {
+    // PersistentCache holds bytes fetched from storage; the block cache holds
+    // blocks re-encoded for this logical file. Do not reuse the backing SST's
+    // block-cache identity, even when the target prefix equals the source.
+    rep->base_cache_key = OffsetableCacheKey(
+        "rocksdb.logical_sst_prefix_mapping", cur_db_session_id, cur_file_num);
+    // Hash-prefix metadata names physical prefixes. The standard index
+    // underlying a hash index is readable using binary search instead.
+    rep->table_prefix_extractor.reset();
+  }
 
   s = new_table->ReadRangeDelBlock(ro, prefetch_buffer.get(),
                                    metaindex_iter.get(), internal_comparator,
@@ -2089,6 +2134,12 @@ void BlockBasedTable::SetupForCompaction() {}
 
 std::shared_ptr<const TableProperties> BlockBasedTable::GetTableProperties()
     const {
+  return rep_->logical_table_properties ? rep_->logical_table_properties
+                                        : rep_->table_properties;
+}
+
+std::shared_ptr<const TableProperties>
+BlockBasedTable::GetPhysicalTableProperties() const {
   return rep_->table_properties;
 }
 
@@ -2114,6 +2165,9 @@ size_t BlockBasedTable::ApproximateMemoryUsage() const {
   }
   if (rep_->table_properties) {
     usage += rep_->table_properties->ApproximateMemoryUsage();
+  }
+  if (rep_->logical_table_properties) {
+    usage += rep_->logical_table_properties->ApproximateMemoryUsage();
   }
   // Cached block memory is charged to the block cache. Count the retained raw
   // custom-index block here only when the table reader owns it directly.
@@ -2197,13 +2251,13 @@ WithBlocklikeCheck<Status, TBlocklike> BlockBasedTable::GetDataBlockFromCache(
       // (see TODO in block_cache.h)
       BlockCreateContext create_ctx = rep_->create_context;
       create_ctx.decompressor = decomp.get();
-      cache_handle = block_cache.LookupFull(
-          cache_key, &create_ctx, GetCachePriority<TBlocklike>(), statistics,
-          rep_->ioptions.lowest_used_cache_tier);
+      cache_handle = block_cache.LookupFull(cache_key, &create_ctx,
+                                            GetCachePriority<TBlocklike>(),
+                                            statistics, rep_->BlockCacheTier());
     } else {
-      cache_handle = block_cache.LookupFull(
-          cache_key, &rep_->create_context, GetCachePriority<TBlocklike>(),
-          statistics, rep_->ioptions.lowest_used_cache_tier);
+      cache_handle = block_cache.LookupFull(cache_key, &rep_->create_context,
+                                            GetCachePriority<TBlocklike>(),
+                                            statistics, rep_->BlockCacheTier());
     }
 
     // Avoid updating metrics here if the handle is not complete yet. This
@@ -2256,17 +2310,21 @@ WithBlocklikeCheck<Status, TBlocklike> BlockBasedTable::PutDataBlockToCache(
       return s;
     }
   }
-  rep_->create_context.Create(&block_holder,
-                              std::move(uncompressed_block_contents));
+  s = rep_->create_context.CreateForRead(
+      &block_holder, std::move(uncompressed_block_contents));
+  if (!s.ok()) {
+    return s;
+  }
 
   // insert into uncompressed block cache
   if (block_cache && block_holder->own_bytes()) {
     size_t charge = block_holder->ApproximateMemoryUsage();
     BlockCacheTypedHandle<TBlocklike>* cache_handle = nullptr;
-    s = block_cache.InsertFull(cache_key, block_holder.get(), charge,
-                               &cache_handle, GetCachePriority<TBlocklike>(),
-                               rep_->ioptions.lowest_used_cache_tier,
-                               compressed_block_contents.data, block_comp_type);
+    s = block_cache.InsertFull(
+        cache_key, block_holder.get(), charge, &cache_handle,
+        GetCachePriority<TBlocklike>(), rep_->BlockCacheTier(),
+        rep_->key_prefix_mapping ? Slice() : compressed_block_contents.data,
+        rep_->key_prefix_mapping ? kNoCompression : block_comp_type);
 
     if (s.ok()) {
       assert(cache_handle != nullptr);
@@ -2400,13 +2458,13 @@ Status BlockBasedTable::LookupAndPinBlocksInCache(
     // (see TODO in block_cache.h)
     BlockCreateContext create_ctx = rep_->create_context;
     create_ctx.decompressor = cached_dict.GetValue()->decompressor_.get();
-    cache_handle = block_cache.LookupFull(
-        key, &create_ctx, GetCachePriority<TBlocklike>(), statistics,
-        rep_->ioptions.lowest_used_cache_tier);
+    cache_handle =
+        block_cache.LookupFull(key, &create_ctx, GetCachePriority<TBlocklike>(),
+                               statistics, rep_->BlockCacheTier());
   } else {
-    cache_handle = block_cache.LookupFull(
-        key, &rep_->create_context, GetCachePriority<TBlocklike>(), statistics,
-        rep_->ioptions.lowest_used_cache_tier);
+    cache_handle = block_cache.LookupFull(key, &rep_->create_context,
+                                          GetCachePriority<TBlocklike>(),
+                                          statistics, rep_->BlockCacheTier());
   }
 
   if (!cache_handle) {
@@ -2473,8 +2531,11 @@ Status BlockBasedTable::CreateAndPinBlockInCache(
     }
     if (s.ok()) {
       std::unique_ptr<TBlocklike> block_holder;
-      rep_->create_context.Create(&block_holder, std::move(tmp_contents));
-      out_parsed_block->SetOwnedValue(std::move(block_holder));
+      s = rep_->create_context.CreateForRead(&block_holder,
+                                             std::move(tmp_contents));
+      if (s.ok()) {
+        out_parsed_block->SetOwnedValue(std::move(block_holder));
+      }
     }
   }
   return s;
@@ -2737,7 +2798,8 @@ bool BlockBasedTable::PrefixRangeMayMatch(
     const SliceTransform* options_prefix_extractor,
     const bool need_upper_bound_check, BlockCacheLookupContext* lookup_context,
     bool* filter_checked) const {
-  if (!rep_->filter_policy) {
+  if (!rep_->filter_policy || rep_->key_prefix_mapping) {
+    *filter_checked = false;
     return true;
   }
 
@@ -2945,7 +3007,8 @@ bool BlockBasedTable::FullFilterKeyMayMatch(
       RecordTick(rep_->ioptions.stats, BLOOM_FILTER_USEFUL);
       PERF_COUNTER_BY_LEVEL_ADD(bloom_filter_useful, 1, rep_->level);
     }
-  } else if (!PrefixExtractorChanged(prefix_extractor) &&
+  } else if (!rep_->key_prefix_mapping &&
+             !PrefixExtractorChanged(prefix_extractor) &&
              prefix_extractor->InDomain(user_key_without_ts)) {
     // FIXME ^^^: there should be no reason for Get() to depend on current
     // prefix_extractor at all. It should always use table_prefix_extractor.
@@ -2989,7 +3052,8 @@ void BlockBasedTable::FullFilterKeysMayMatch(
       PERF_COUNTER_BY_LEVEL_ADD(bloom_filter_useful, filtered_keys,
                                 rep_->level);
     }
-  } else if (!PrefixExtractorChanged(prefix_extractor)) {
+  } else if (!rep_->key_prefix_mapping &&
+             !PrefixExtractorChanged(prefix_extractor)) {
     // FIXME ^^^: there should be no reason for MultiGet() to depend on current
     // prefix_extractor at all. It should always use table_prefix_extractor.
     filter->PrefixesMayMatch(range, prefix_extractor, lookup_context,

@@ -199,6 +199,15 @@ Status TableCache::GetTableReader(
     // Route same-file ("embedded") blob reads through the CFD's BlobSource for
     // caching + stats. nullptr in non-DB contexts (e.g. repair).
     table_reader_options.blob_source = blob_source_;
+    if (file_meta.key_prefix_mapping &&
+        !mutable_cf_options.table_factory->IsInstanceOf(
+            TableFactory::kBlockBasedTableName())) {
+      return Status::NotSupported(
+          "Prefix mapping requires a block-based table");
+    }
+    table_reader_options.key_prefix_mapping = file_meta.key_prefix_mapping;
+    table_reader_options.mapped_column_family_id = column_family_id_;
+
     // Attribution deliberately excludes file initialization and open-time
     // preload; it does not account for every I/O needed by a cold request.
     std::optional<ReadOptions> table_open_options;
@@ -764,6 +773,30 @@ Status TableCache::GetTableProperties(
     return s;
   }
   *properties = table->GetTableProperties();
+  if (table_handle) {
+    cache_.Release(table_handle);
+  }
+  return s;
+}
+
+Status TableCache::GetPhysicalTableProperties(
+    const FileOptions& file_options, const ReadOptions& read_options,
+    const InternalKeyComparator& internal_comparator,
+    const FileMetaData& file_meta,
+    std::shared_ptr<const TableProperties>* properties,
+    const MutableCFOptions& mutable_cf_options, bool no_io, int level,
+    HistogramImpl* file_read_hist, bool prefetch_index_and_filter_in_cache) {
+  TypedHandle* table_handle = nullptr;
+  TableReader* table = nullptr;
+  Status s = FindTable(
+      read_options, file_options, internal_comparator, file_meta, &table_handle,
+      mutable_cf_options, &table, no_io, file_read_hist, /*skip_filters=*/false,
+      level, prefetch_index_and_filter_in_cache,
+      MaxFileSizeForL0MetaPin(mutable_cf_options), file_meta.temperature);
+  if (!s.ok()) {
+    return s;
+  }
+  *properties = table->GetPhysicalTableProperties();
   if (table_handle) {
     cache_.Release(table_handle);
   }

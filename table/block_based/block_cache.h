@@ -99,6 +99,8 @@ class Block_kUserDefinedIndex : public BlockContents {
   const Slice& ContentSlice() const { return data; }
 };
 
+struct SstKeyPrefixMapping;
+
 struct BlockCreateContext : public Cache::CreateContext {
   BlockCreateContext() {}
   BlockCreateContext(const BlockBasedTableOptions* _table_options,
@@ -132,10 +134,9 @@ struct BlockCreateContext : public Cache::CreateContext {
   bool index_has_first_key = false;
   // format_version >= 8 index value-delta escape codec (see IndexValue).
   bool index_value_delta_escape = false;
-  // Whether index keys are internal keys (vs. user keys). Only used to rule
-  // out index blocks whose last user key cannot be shorter than their common
-  // prefix (see Block::InitializeIndexBlockCommonPrefixCheck()). true is safe
-  // for correctness, but may cause false positives.
+  // Whether index keys are internal keys (vs. user keys). Used when decoding
+  // mapped indexes and checking whether the last user key can be shorter than
+  // the common prefix (see Block::InitializeIndexBlockCommonPrefixCheck()).
   bool index_key_includes_seq = true;
   // Whether to check whether the last user key of data and index blocks is
   // shorter than their common prefix (see
@@ -148,6 +149,29 @@ struct BlockCreateContext : public Cache::CreateContext {
   // Restart intervals from table properties (0 if not available)
   uint32_t data_block_restart_interval = 0;
   uint32_t index_block_restart_interval = 0;
+
+  // Non-null only for table readers presenting a logical view. The owning
+  // table reader outlives the context and all of its read operations.
+  const SstKeyPrefixMapping* key_prefix_mapping = nullptr;
+  bool separate_key_value_in_data_block = false;
+
+  template <typename TBlocklike>
+  Status CreateForRead(std::unique_ptr<TBlocklike>* parsed_out,
+                       BlockContents&& block) {
+    constexpr BlockType type = TBlocklike::kBlockType;
+    if constexpr (type == BlockType::kData || type == BlockType::kIndex ||
+                  type == BlockType::kFilterPartitionIndex ||
+                  type == BlockType::kRangeDeletion) {
+      if (key_prefix_mapping) {
+        Status s = Remap(type, &block);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+    }
+    Create(parsed_out, std::move(block));
+    return Status::OK();
+  }
 
   // For TypedCacheInterface
   template <typename TBlocklike>
@@ -186,6 +210,9 @@ struct BlockCreateContext : public Cache::CreateContext {
               BlockContents&& block);
   void Create(std::unique_ptr<DecompressorDict>* parsed_out,
               BlockContents&& block);
+
+ private:
+  Status Remap(BlockType type, BlockContents* block) const;
 };
 
 // Convenient cache interface to use for block_cache, with support for

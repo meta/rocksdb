@@ -233,6 +233,7 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "table/format.cc",
         "table/get_context.cc",
         "table/iterator.cc",
+        "table/key_prefix_mapping.cc",
         "table/merging_iterator.cc",
         "table/meta_blocks.cc",
         "table/persistent_cache_helper.cc",

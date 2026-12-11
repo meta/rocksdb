@@ -1453,6 +1453,15 @@ class VersionSet {
 
   virtual ~VersionSet();
 
+  // Sticky for this open DB: older workers replay historical required tags,
+  // even after the corresponding files have been compacted or deleted.
+  void MarkPrefixMappingHistory() {
+    prefix_mapping_history_.store(true, std::memory_order_release);
+  }
+  bool HasPrefixMappingHistory() const {
+    return prefix_mapping_history_.load(std::memory_order_acquire);
+  }
+
   virtual Status Close(FSDirectory* db_dir, InstrumentedMutex* mu);
 
   // Requires: already holding DB mutex `mu`, to ensure
@@ -2281,6 +2290,8 @@ class VersionSet {
   size_t manifest_preallocation_size_ = 0;
   // Saved copy from (Mutable)DBOptions
   bool verify_manifest_content_on_close_ = false;
+
+  std::atomic<bool> prefix_mapping_history_{false};
 
   // Obsolete files, or during DB shutdown any files not referenced by what's
   // left of the in-memory LSM state.
