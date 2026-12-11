@@ -531,9 +531,9 @@ TEST_F(DBBlobIndexTest, EmbeddedBlobIteratorWithFirstKeyIndex) {
 
 // Backward iteration (Prev / SeekForPrev) over an embedded-blob SST must work,
 // including for wide-column entities whose same-file blob columns are resolved
-// into an iterator-owned buffer. DBIter requires the underlying iterator's
-// value to be pinned for backward iteration; EmbeddedBlobResolvingIterator
-// therefore pins resolved values -- both whole-value blob payloads and rebuilt
+// into an iterator-owned buffer. In backward iteration, DBIter keeps a pinned
+// value instead of copying it; EmbeddedBlobResolvingIterator therefore pins
+// resolved values -- both whole-value blob payloads and rebuilt
 // wide-column values -- and hands their cleanup to the PinnedIteratorsManager
 // across repositioning. Before that, backward iteration over the wide-column
 // entity returned NotSupported (or tripped the IsValuePinned() assertion).

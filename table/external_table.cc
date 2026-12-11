@@ -12,6 +12,7 @@
 #include <unordered_map>
 
 #include "db/dbformat.h"
+#include "db/pinned_iterators_manager.h"
 #include "db/range_tombstone_fragmenter.h"
 #include "logging/logging.h"
 #include "rocksdb/file_checksum.h"
@@ -292,7 +293,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
   ExternalTableIteratorAdapter& operator=(ExternalTableIteratorAdapter&&) =
       delete;
 
-  ~ExternalTableIteratorAdapter() override {}
+  ~ExternalTableIteratorAdapter() override { ResetValuePin(); }
 
   bool Valid() const override { return valid_; }
 
@@ -400,6 +401,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
           result->key = key();
         }
       } else {
+        ResetValuePin();
         status_ = iterator_->status();
       }
     } else {
@@ -410,6 +412,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
 
   bool PrepareValue() override {
     if (iterator_ && !result_.value_prepared) {
+      ResetValuePin();
       valid_ = iterator_->PrepareValue();
       status_ = iterator_->status();
       if (!status_.ok()) {
@@ -443,9 +446,22 @@ class ExternalTableIteratorAdapter : public InternalIterator {
 
   Slice value() const override {
     if (iterator_) {
+      PinCurrentValue();
       return iterator_->value();
     }
     return Slice();
+  }
+
+  void SetPinnedItersMgr(PinnedIteratorsManager* pinned_iters_mgr) override {
+    if (pinned_iters_mgr_ != pinned_iters_mgr) {
+      ResetValuePin();
+      pinned_iters_mgr_ = pinned_iters_mgr;
+    }
+  }
+
+  bool IsValuePinned() const override {
+    assert(Valid());
+    return PinCurrentValue();
   }
 
   Status status() const override { return status_; }
@@ -454,6 +470,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
     if (!iterator_) {
       return;
     }
+    ResetValuePin();
     if constexpr (Mode == ExternalTableMode::kFull) {
       // TODO: Support full-mode MultiScan preparation.
       iterator_->Prepare(nullptr, 0);
@@ -468,12 +485,47 @@ class ExternalTableIteratorAdapter : public InternalIterator {
   std::unique_ptr<ExternalTableIteratorBase> iterator_;
   const InternalKeyComparator& internal_comparator_;
   const SequenceNumber global_seqno_;
+  PinnedIteratorsManager* pinned_iters_mgr_ = nullptr;
+  // The pin of the current value. PinValue() runs at most once per position
+  // (value_pin_attempted_), only while pinning is enabled, and each move hands
+  // its cleanups to pinned_iters_mgr_, or runs them once pinning has ended.
+  mutable Cleanable value_pin_;
   IterKey key_;
+  mutable bool value_pinned_ = false;
+  mutable bool value_pin_attempted_ = false;
   bool valid_;
   Status status_;
   IterateResult result_;
 
+  bool PinCurrentValue() const {
+    if (!pinned_iters_mgr_ || !pinned_iters_mgr_->PinningEnabled()) {
+      return false;
+    }
+    if (!value_pin_attempted_) {
+      value_pinned_ = iterator_->PinValue(value_pin_);
+      value_pin_attempted_ = true;
+    }
+    return value_pinned_;
+  }
+
+  void ResetValuePin() {
+    if (!value_pin_attempted_) {
+      return;
+    }
+    value_pin_attempted_ = false;
+    if (!value_pinned_) {
+      return;
+    }
+    if (pinned_iters_mgr_ && pinned_iters_mgr_->PinningEnabled()) {
+      value_pin_.DelegateCleanupsTo(pinned_iters_mgr_);
+    } else {
+      value_pin_.Reset();
+    }
+    value_pinned_ = false;
+  }
+
   void UpdateKey(OptSlice res = OptSlice()) {
+    ResetValuePin();
     if (iterator_) {
       valid_ = iterator_->Valid();
       status_ = iterator_->status();

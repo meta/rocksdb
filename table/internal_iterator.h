@@ -179,6 +179,10 @@ class InternalIteratorBase : public Cleanable {
   // REQUIRES: Same as for value().
   virtual bool IsValuePinned() const { return false; }
 
+  // Whether an in-place update can modify the current value concurrently.
+  // REQUIRES: Same as for value().
+  virtual bool IsValueMutable() const { return false; }
+
   // If true, no key() or value() slice this iterator has returned depends on
   // memory it owns or keeps alive (e.g. through cleanups); the slices stay
   // valid as long as the iterator's data source (e.g. the table reader) does,

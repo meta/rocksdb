@@ -1,0 +1,1 @@
+`rocksdb.iterator.is-value-pinned` now returns "1" only when the iterator returns a pinned record value directly. Values from tables that cannot pin them, such as PlainTable and CuckooTable, now report "0" with `ReadOptions::pin_data`.
