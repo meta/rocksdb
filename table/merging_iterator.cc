@@ -10,7 +10,9 @@
 #include "table/merging_iterator.h"
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/memtable.h"
 #include "monitoring/file_read_sample.h"
+#include "port/likely.h"
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -134,6 +136,10 @@ class MergingIterator : public InternalIterator {
   }
 
   ~MergingIterator() override {
+    if (head_marks_ != nullptr) {
+      // The arena frees the memory.
+      head_marks_->~HeadMarkSeekState();
+    }
     range_tombstone_iters_.clear();
 
     for (auto& child : children_) {
@@ -336,6 +342,76 @@ class MergingIterator : public InternalIterator {
       PERF_TIMER_GUARD(seek_min_heap_time);
       current_ = CurrentForward();
     }
+  }
+
+  ROCKSDB_COLD void SeekWithHeadMarks(
+      const Slice& target, SequenceNumber read_seq, uint64_t read_version,
+      const ReadOnlyMemTable* mark_mem, const MemTableHeadMark** used_mark,
+      const MemTableHeadMark** last_mark) override {
+    if (head_marks_ == nullptr) {
+      Seek(target);
+      *used_mark = nullptr;
+      *last_mark = nullptr;
+      return;
+    }
+    head_marks_->used = nullptr;
+    head_marks_->last = nullptr;
+    head_marks_->applied.clear();
+    head_marks_->seek = true;
+    head_marks_->read_seq = read_seq;
+    head_marks_->read_version = read_version;
+    head_marks_->mem = mark_mem;
+    // The body of Seek(), with the lookup at the merged position before
+    // FindNextVisibleKey(). Otherwise FindNextVisibleKey() could step one by
+    // one over keys that a converted range tombstone of the same memtable
+    // covers, up to the end of the mark that the lookup would have used.
+    status_ = Status::OK();
+    SeekImpl(target);
+    assert(!head_marks_->seek);
+    SeekOverHeadMarkAtMergedKey();
+    FindNextVisibleKey();
+    direction_ = kForward;
+    {
+      PERF_TIMER_GUARD(seek_min_heap_time);
+      current_ = CurrentForward();
+    }
+    *used_mark = head_marks_->used;
+    *last_mark = head_marks_->last;
+  }
+
+  ROCKSDB_COLD void SeekForPrevWithHeadMarks(
+      const Slice& target, SequenceNumber read_seq, uint64_t read_version,
+      const ReadOnlyMemTable* mark_mem, const MemTableHeadMark** used_mark,
+      const MemTableHeadMark** last_mark) override {
+    if (head_marks_ == nullptr) {
+      SeekForPrev(target);
+      *used_mark = nullptr;
+      *last_mark = nullptr;
+      return;
+    }
+    head_marks_->used = nullptr;
+    head_marks_->last = nullptr;
+    head_marks_->applied.clear();
+    head_marks_->seek = true;
+    head_marks_->read_seq = read_seq;
+    head_marks_->read_version = read_version;
+    head_marks_->mem = mark_mem;
+    // The body of SeekForPrev(), with the lookup at the merged position
+    // before FindPrevVisibleKey() (see SeekWithHeadMarks()).
+    assert(range_tombstone_iters_.empty() ||
+           range_tombstone_iters_.size() == children_.size());
+    status_ = Status::OK();
+    SeekForPrevImpl(target);
+    assert(!head_marks_->seek);
+    SeekForPrevOverHeadMarkAtMergedKey();
+    FindPrevVisibleKey();
+    direction_ = kReverse;
+    {
+      PERF_TIMER_GUARD(seek_max_heap_time);
+      current_ = CurrentReverse();
+    }
+    *used_mark = head_marks_->used;
+    *last_mark = head_marks_->last;
   }
 
   void SeekForPrev(const Slice& target) override {
@@ -651,6 +727,173 @@ class MergingIterator : public InternalIterator {
 
   bool SkipPrevDeleted();
 
+  // Head marks (see MemTableHeadMark). If memtable `mem` has a usable mark
+  // that contains the user key of *search_key, sets *search_key to (usable
+  // end, kMaxSequenceNumber), so that this level and every older level seek
+  // there. The mark says that every key of [user key, usable end) in this
+  // level and in older levels is deleted for this reader, so the result is
+  // the same as stepping over the range.
+  void SeekOverHeadMark(const ReadOnlyMemTable* mem, IterKey* search_key);
+
+  // Head marks. SeekImpl() and SeekForPrevImpl() call this at the start of a
+  // seek that uses marks. It clears head_marks_->seek and returns the index in
+  // head_marks_->mems of the first memtable at starting_level or an older
+  // level. It is out of line, so that the two functions stay small when marks
+  // are off.
+  size_t StartHeadMarkSeek(size_t starting_level);
+
+  // SeekImpl() and SeekForPrevImpl() call this when a child seek returns
+  // TryAgain, which happens with async reads (ReadOptions::async_io). It
+  // remembers the seek key of `level`, so that the child is sought there again
+  // at the end of the function. An empty string stands for `target`. It runs
+  // only when the seek key of a level may differ from `target`: when range
+  // tombstones exist or the seek uses head marks. It is out of line, so that
+  // the two functions stay small for seeks without async reads.
+  static void AddPrefetchedTarget(
+      size_t level, const Slice& search_key, const Slice& target,
+      autovector<std::pair<size_t, std::string>>* prefetched_target);
+
+  // Head marks. SeekWithHeadMarks() calls this right after SeekImpl() and
+  // before FindNextVisibleKey(), so the merged position can also be a covered
+  // key or a range tombstone start or end (see SeekWithHeadMarks() for why the
+  // order matters).
+  //
+  // Why: the seek looks up the mark of each memtable only at the seek key of
+  // that memtable's level. A mark can still contain the merged position, the
+  // smallest key in minHeap_. For example, a mark of an immutable memtable
+  // moves a seek from "q" to q0010, and the mark of the active memtable
+  // starts at q0010, so it does not contain "q".
+  //
+  // What: the function looks for a usable mark that contains the merged
+  // position, in the memtables at the level of the merged position or a newer
+  // level, newest first. If it finds a mark, it seeks the mark's level and
+  // every older level to the mark's usable end U. It does not look at
+  // memtables older than the merged position's level. This keeps the mark's
+  // level at or before the merged position's level, which the first case of
+  // "Safety" below needs. The mark of an older memtable is not safe: a newer
+  // level between the merged position's level and the mark's level can have
+  // been sought past U by its own mark. For example, the active memtable puts
+  // q0005, which is the merged position. An older immutable memtable A has
+  // the mark ["q", q0020), so A's level and every older level were sought to
+  // q0020. The oldest immutable memtable B has the mark [q0003, q0010), which
+  // contains q0005. Seeking B's level to q0010 would move it back from q0020
+  // and show B's keys q0010 to q0019, which A deletes.
+  //
+  // Safety: the mark says that every key of [merged position, U) in its level
+  // and in older levels is deleted for this reader. The newer levels keep
+  // their positions, so the seek is correct only if every newer level was
+  // sought at or before U. Otherwise a newer level could stay past a deletion
+  // that an older level shows again. For example, the active memtable's mark
+  // moves every level to q0500, and the active memtable deletes q0300. An
+  // older immutable memtable has a put of q0300 after its own mark, whose
+  // usable end is q0200. A seek of the immutable memtable to q0200 would show
+  // the put of q0300, because the active memtable stays at q0500.
+  //
+  // The seek keys of the levels grow from newer to older levels: inside one
+  // SeekImpl(), each level's seek starts from the key that the newer levels
+  // reached. A seek of this function starts at the mark's level, and the
+  // newer levels keep their seek keys. Both cases below put U at or past the
+  // seek key of every newer level, so the seek keys keep this order after
+  // each seek of this function. So two cases are safe:
+  // - The merged position is an entry (an ITERATOR item) of a level at or
+  //   after the mark's level. That level was sought at or before its entry,
+  //   so every newer level was sought at or before the merged position, which
+  //   is before U.
+  // - U is at or after head_marks_->seek_end, which is at or after the seek key
+  //   of every level.
+  // The merged position can be a range tombstone start that lies before the
+  // levels' seek keys: SeekImpl() adds a level's range tombstone as a start
+  // item when its start is after the original seek target, also when an
+  // earlier mark or range tombstone moved that level's seek key past the
+  // start. So for a range tombstone start or end, the function uses the mark
+  // only in the second case, and otherwise stops.
+  //
+  // Limits: the function repeats while it finds a mark, for at most
+  // head_marks_->mems.size() rounds. A round never moves the merged position
+  // backward: the newer levels keep their positions, and the other levels
+  // move to U or after it, which is after the merged position. So the limit
+  // only bounds the extra seeks.
+  void SeekOverHeadMarkAtMergedKey();
+
+  // The reverse form of SeekOverHeadMark(), for SeekForPrevImpl(). If memtable
+  // `mem` has a usable reverse mark that contains the user key of
+  // *search_key, sets *search_key to (usable end, 0,
+  // kValueTypeForSeekForPrev), so that this level and every older level
+  // position at the last entry at or before the usable end. A mark with
+  // start_exclusive does not contain its start, but a search that also
+  // excludes that key can use the mark there. Internal keys sort the versions
+  // of one user key by decreasing sequence number, so a reverse search key
+  // with sequence number 0 includes its user key, and one with
+  // kMaxSequenceNumber excludes it and positions below it. DBIter uses the
+  // exclusive form for a seek clamped to iterate_upper_bound, and the merge
+  // uses it when a covering range tombstone of a newer level moves the older
+  // levels to the tombstone's start.
+  void SeekForPrevOverHeadMark(const ReadOnlyMemTable* mem,
+                               IterKey* search_key);
+
+  // The reverse form of SeekOverHeadMarkAtMergedKey(), called by
+  // SeekForPrevWithHeadMarks() right after SeekForPrevImpl() and before
+  // FindPrevVisibleKey(). The merged position is the largest key in maxHeap_,
+  // and every level is at or before it. The function looks for a usable reverse
+  // mark that contains the merged position, in the memtables at the level of
+  // the merged position or a newer level. That mark moves its own level and
+  // every older level to the last entry at or before the mark's usable end U.
+  // It uses the mark under the safety rule of SeekOverHeadMarkAtMergedKey(),
+  // in reverse order: the merged position is an entry, or U is at or below
+  // head_marks_->seek_end (an equal or smaller internal key). SeekForPrevImpl()
+  // adds a level's range tombstone as an end item when its end is at or before
+  // the original seek target, so such an item can lie after the levels' seek
+  // keys.
+  void SeekForPrevOverHeadMarkAtMergedKey();
+
+  // The head mark state of the merging iterator. MergeIteratorBuilder
+  // allocates it from the arena for the first child that reads a memtable with
+  // head marks enabled (see MergeIteratorBuilder::AddHeadMarkMemTable()), so a
+  // merging iterator without such a child does not build or destroy it.
+  struct HeadMarkSeekState {
+    // (child index, memtable) of the children that read a memtable with head
+    // marks, in child order. Never empty.
+    autovector<std::pair<size_t, const ReadOnlyMemTable*>, 4> mems;
+    // Set by SeekWithHeadMarks() and SeekForPrevWithHeadMarks() for the first
+    // SeekImpl() or SeekForPrevImpl() of their seek, and by
+    // SeekOverHeadMarkAtMergedKey() and SeekForPrevOverHeadMarkAtMergedKey()
+    // for each of their seeks. The reseeks of a covering range tombstone do not
+    // use marks, because DBIter learns which marks moved a seek only from
+    // SeekWithHeadMarks() and SeekForPrevWithHeadMarks().
+    bool seek = false;
+    SequenceNumber read_seq = 0;
+    uint64_t read_version = 0;
+    const ReadOnlyMemTable* mem = nullptr;
+    const MemTableHeadMark* used = nullptr;
+    // The last mark, of any memtable, that moved the current seek.
+    const MemTableHeadMark* last = nullptr;
+    // The marks that already moved levels in the current seek. The lookup at
+    // the merged position skips them: their levels are already at or past the
+    // usable end, so a seek there again moves nothing. The merged position can
+    // still lie inside such a mark when it is a range tombstone start or end
+    // that is not an entry. Without this, such a seek would seek all of those
+    // levels again for nothing.
+    autovector<const MemTableHeadMark*, 4> applied;
+    // The search key after the oldest level of the last SeekImpl() or
+    // SeekForPrevImpl() that used marks. It is at or past that level's seek
+    // key, because that level's own range tombstone can move it further. The
+    // seek keys of the levels move in the seek's direction from newer to older
+    // levels, so this key is at or past the seek key of every level. See
+    // "Safety" of SeekOverHeadMarkAtMergedKey().
+    IterKey seek_end;
+  };
+  // nullptr when no child reads a memtable with head marks enabled.
+  HeadMarkSeekState* head_marks_ = nullptr;
+
+  bool IsAppliedHeadMark(const MemTableHeadMark* mark) const {
+    for (const MemTableHeadMark* m : head_marks_->applied) {
+      if (m == mark) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Invariant: at the end of each InternalIterator API,
   // current_ points to minHeap_.top().iter (maxHeap_ if backward scanning)
   // or nullptr if no child iterator is valid.
@@ -779,6 +1022,11 @@ class MergingIterator : public InternalIterator {
 // minHeap_.
 void MergingIterator::SeekImpl(const Slice& target, size_t starting_level,
                                bool range_tombstone_reseek) {
+  const bool use_head_marks = head_marks_ != nullptr && head_marks_->seek;
+  size_t next_head_mark_mem = 0;
+  if (use_head_marks) {
+    next_head_mark_mem = StartHeadMarkSeek(starting_level);
+  }
   // active range tombstones before `starting_level` remain active
   ClearHeaps(false /* clear_active */);
   ParsedInternalKey pik;
@@ -837,7 +1085,18 @@ void MergingIterator::SeekImpl(const Slice& target, size_t starting_level,
   // we need to remember them for async requests.
   // (level, target) pairs
   autovector<std::pair<size_t, std::string>> prefetched_target;
+  // Only a range tombstone or a head mark of a newer level can move the seek
+  // key of a level away from `target`. Without either, a child that returns
+  // TryAgain is sought again at `target` (see the end of this function).
+  const bool seek_key_may_move = !range_tombstone_iters_.empty() ||
+                                 (use_head_marks && !head_marks_->mems.empty());
   for (auto level = starting_level; level < children_.size(); ++level) {
+    if (use_head_marks && next_head_mark_mem < head_marks_->mems.size() &&
+        head_marks_->mems[next_head_mark_mem].first == level) {
+      SeekOverHeadMark(head_marks_->mems[next_head_mark_mem].second,
+                       &current_search_key);
+      ++next_head_mark_mem;
+    }
     {
       PERF_TIMER_GUARD(seek_child_seek_time);
       children_[level].iter.Seek(current_search_key.GetInternalKey());
@@ -845,15 +1104,18 @@ void MergingIterator::SeekImpl(const Slice& target, size_t starting_level,
 
     PERF_COUNTER_ADD(seek_child_seek_count, 1);
 
+    // The seek key of this level may differ from `target`, so remember it.
+    // Copy it only if it differs. An empty string stands for `target`,
+    // because an internal key is never empty.
+    if (seek_key_may_move && children_[level].iter.status().IsTryAgain()) {
+      AddPrefetchedTarget(level, current_search_key.GetInternalKey(), target,
+                          &prefetched_target);
+    }
     if (!range_tombstone_iters_.empty()) {
       if (range_tombstone_reseek) {
         // This seek is to some range tombstone end key.
         // Should only happen when there are range tombstones.
         PERF_COUNTER_ADD(internal_range_del_reseek_count, 1);
-      }
-      if (children_[level].iter.status().IsTryAgain()) {
-        prefetched_target.emplace_back(
-            level, current_search_key.GetInternalKey().ToString());
       }
       UnownedPtr<TruncatedRangeDelIterator> range_tombstone_iter =
           range_tombstone_iters_[level].get();
@@ -907,8 +1169,12 @@ void MergingIterator::SeekImpl(const Slice& target, size_t starting_level,
       AddToMinHeapOrCheckStatus(&children_[level]);
     }
   }
+  if (use_head_marks) {
+    // See head_marks_->seek_end.
+    head_marks_->seek_end.SetInternalKey(current_search_key.GetInternalKey());
+  }
 
-  if (range_tombstone_iters_.empty()) {
+  if (!seek_key_may_move) {
     for (auto& child : children_) {
       if (child.iter.status().IsTryAgain()) {
         child.iter.Seek(target);
@@ -922,7 +1188,8 @@ void MergingIterator::SeekImpl(const Slice& target, size_t starting_level,
   } else {
     for (auto& prefetch : prefetched_target) {
       // (level, target) pairs
-      children_[prefetch.first].iter.Seek(prefetch.second);
+      children_[prefetch.first].iter.Seek(
+          prefetch.second.empty() ? target : Slice(prefetch.second));
       {
         PERF_TIMER_GUARD(seek_min_heap_time);
         AddToMinHeapOrCheckStatus(&children_[prefetch.first]);
@@ -1085,9 +1352,179 @@ bool MergingIterator::SkipNextDeleted() {
   return false /* current key not deleted */;
 }
 
+ROCKSDB_COLD size_t MergingIterator::StartHeadMarkSeek(size_t starting_level) {
+  head_marks_->seek = false;
+  // Only the marks of the memtables at starting_level or older levels apply.
+  // SeekOverHeadMarkAtMergedKey() starts its seeks at the level of the mark
+  // that it found.
+  size_t next = 0;
+  while (next < head_marks_->mems.size() &&
+         head_marks_->mems[next].first < starting_level) {
+    ++next;
+  }
+  return next;
+}
+
+ROCKSDB_NOINLINE void MergingIterator::AddPrefetchedTarget(
+    size_t level, const Slice& search_key, const Slice& target,
+    autovector<std::pair<size_t, std::string>>* prefetched_target) {
+  prefetched_target->emplace_back(
+      level, search_key == target ? std::string() : search_key.ToString());
+}
+
+ROCKSDB_COLD void MergingIterator::SeekOverHeadMark(const ReadOnlyMemTable* mem,
+                                                    IterKey* search_key) {
+  const MemTableHeadMark* mark = mem->FindUsableHeadMark(
+      HeadMarkDirection::kForward, search_key->GetUserKey(),
+      /*key_included=*/true, head_marks_->read_seq, head_marks_->read_version);
+  if (mark == nullptr) {
+    return;
+  }
+  if (mem == head_marks_->mem) {
+    head_marks_->used = mark;
+  }
+  head_marks_->last = mark;
+  head_marks_->applied.push_back(mark);
+  TEST_SYNC_POINT_CALLBACK("MergingIterator::SeekOverHeadMark",
+                           const_cast<MemTableHeadMark*>(mark));
+  search_key->SetInternalKey(mark->usable_end, kMaxSequenceNumber,
+                             kValueTypeForSeek);
+}
+
+ROCKSDB_COLD void MergingIterator::SeekOverHeadMarkAtMergedKey() {
+  for (size_t round = 0; round < head_marks_->mems.size(); ++round) {
+    if (!status_.ok() || minHeap_.empty()) {
+      break;
+    }
+    const HeapItem* top = minHeap_.top();
+    const Slice user_key = top->type == HeapItem::Type::ITERATOR
+                               ? ExtractUserKey(top->iter.key())
+                               : top->tombstone_pik.user_key;
+    const MemTableHeadMark* mark = nullptr;
+    const ReadOnlyMemTable* mark_mem = nullptr;
+    size_t mark_level = 0;
+    for (const std::pair<size_t, const ReadOnlyMemTable*>& level_mem :
+         head_marks_->mems) {
+      if (level_mem.first > top->level) {
+        break;
+      }
+      mark = level_mem.second->FindUsableHeadMark(
+          HeadMarkDirection::kForward, user_key, /*key_included=*/true,
+          head_marks_->read_seq, head_marks_->read_version);
+      if (mark != nullptr && IsAppliedHeadMark(mark)) {
+        mark = nullptr;
+      }
+      if (mark != nullptr) {
+        mark_mem = level_mem.second;
+        mark_level = level_mem.first;
+        break;
+      }
+    }
+    if (mark == nullptr) {
+      break;
+    }
+    IterKey seek_key;
+    seek_key.SetInternalKey(mark->usable_end, kMaxSequenceNumber,
+                            kValueTypeForSeek);
+    // See "Safety" in the function comment.
+    if (top->type != HeapItem::Type::ITERATOR &&
+        comparator_->Compare(seek_key.GetInternalKey(),
+                             head_marks_->seek_end.GetInternalKey()) < 0) {
+      break;
+    }
+    if (mark_mem == head_marks_->mem) {
+      head_marks_->used = mark;
+    }
+    head_marks_->last = mark;
+    head_marks_->applied.push_back(mark);
+    TEST_SYNC_POINT_CALLBACK("MergingIterator::SeekOverHeadMark",
+                             const_cast<MemTableHeadMark*>(mark));
+    head_marks_->seek = true;
+    SeekImpl(seek_key.GetInternalKey(), mark_level);
+  }
+}
+
+ROCKSDB_COLD void MergingIterator::SeekForPrevOverHeadMark(
+    const ReadOnlyMemTable* mem, IterKey* search_key) {
+  const bool key_included =
+      ExtractInternalKeyFooter(search_key->GetInternalKey()) >> 8 !=
+      kMaxSequenceNumber;
+  const MemTableHeadMark* mark = mem->FindUsableHeadMark(
+      HeadMarkDirection::kReverse, search_key->GetUserKey(), key_included,
+      head_marks_->read_seq, head_marks_->read_version);
+  if (mark == nullptr) {
+    return;
+  }
+  if (mem == head_marks_->mem) {
+    head_marks_->used = mark;
+  }
+  head_marks_->last = mark;
+  head_marks_->applied.push_back(mark);
+  TEST_SYNC_POINT_CALLBACK("MergingIterator::SeekForPrevOverHeadMark",
+                           const_cast<MemTableHeadMark*>(mark));
+  search_key->SetInternalKey(mark->usable_end, 0, kValueTypeForSeekForPrev);
+}
+
+ROCKSDB_COLD void MergingIterator::SeekForPrevOverHeadMarkAtMergedKey() {
+  for (size_t round = 0; round < head_marks_->mems.size(); ++round) {
+    if (!status_.ok() || maxHeap_->empty()) {
+      break;
+    }
+    const HeapItem* top = maxHeap_->top();
+    const Slice user_key = top->type == HeapItem::Type::ITERATOR
+                               ? ExtractUserKey(top->iter.key())
+                               : top->tombstone_pik.user_key;
+    const MemTableHeadMark* mark = nullptr;
+    const ReadOnlyMemTable* mark_mem = nullptr;
+    size_t mark_level = 0;
+    for (const std::pair<size_t, const ReadOnlyMemTable*>& level_mem :
+         head_marks_->mems) {
+      if (level_mem.first > top->level) {
+        break;
+      }
+      mark = level_mem.second->FindUsableHeadMark(
+          HeadMarkDirection::kReverse, user_key, /*key_included=*/true,
+          head_marks_->read_seq, head_marks_->read_version);
+      if (mark != nullptr && IsAppliedHeadMark(mark)) {
+        mark = nullptr;
+      }
+      if (mark != nullptr) {
+        mark_mem = level_mem.second;
+        mark_level = level_mem.first;
+        break;
+      }
+    }
+    if (mark == nullptr) {
+      break;
+    }
+    IterKey seek_key;
+    seek_key.SetInternalKey(mark->usable_end, 0, kValueTypeForSeekForPrev);
+    // See the function comment.
+    if (top->type != HeapItem::Type::ITERATOR &&
+        comparator_->Compare(seek_key.GetInternalKey(),
+                             head_marks_->seek_end.GetInternalKey()) > 0) {
+      break;
+    }
+    if (mark_mem == head_marks_->mem) {
+      head_marks_->used = mark;
+    }
+    head_marks_->last = mark;
+    head_marks_->applied.push_back(mark);
+    TEST_SYNC_POINT_CALLBACK("MergingIterator::SeekForPrevOverHeadMark",
+                             const_cast<MemTableHeadMark*>(mark));
+    head_marks_->seek = true;
+    SeekForPrevImpl(seek_key.GetInternalKey(), mark_level);
+  }
+}
+
 void MergingIterator::SeekForPrevImpl(const Slice& target,
                                       size_t starting_level,
                                       bool range_tombstone_reseek) {
+  const bool use_head_marks = head_marks_ != nullptr && head_marks_->seek;
+  size_t next_head_mark_mem = 0;
+  if (use_head_marks) {
+    next_head_mark_mem = StartHeadMarkSeek(starting_level);
+  }
   // active range tombstones before `starting_level` remain active
   ClearHeaps(false /* clear_active */);
   InitMaxHeap();
@@ -1122,7 +1559,16 @@ void MergingIterator::SeekForPrevImpl(const Slice& target,
   // we need to remember them for async requests.
   // (level, target) pairs
   autovector<std::pair<size_t, std::string>> prefetched_target;
+  // See SeekImpl().
+  const bool seek_key_may_move = !range_tombstone_iters_.empty() ||
+                                 (use_head_marks && !head_marks_->mems.empty());
   for (auto level = starting_level; level < children_.size(); ++level) {
+    if (use_head_marks && next_head_mark_mem < head_marks_->mems.size() &&
+        head_marks_->mems[next_head_mark_mem].first == level) {
+      SeekForPrevOverHeadMark(head_marks_->mems[next_head_mark_mem].second,
+                              &current_search_key);
+      ++next_head_mark_mem;
+    }
     {
       PERF_TIMER_GUARD(seek_child_seek_time);
       children_[level].iter.SeekForPrev(current_search_key.GetInternalKey());
@@ -1130,15 +1576,17 @@ void MergingIterator::SeekForPrevImpl(const Slice& target,
 
     PERF_COUNTER_ADD(seek_child_seek_count, 1);
 
+    // The seek key of this level may differ from `target`, so remember it.
+    // Copy it only if it differs (see SeekImpl()).
+    if (seek_key_may_move && children_[level].iter.status().IsTryAgain()) {
+      AddPrefetchedTarget(level, current_search_key.GetInternalKey(), target,
+                          &prefetched_target);
+    }
     if (!range_tombstone_iters_.empty()) {
       if (range_tombstone_reseek) {
         // This seek is to some range tombstone end key.
         // Should only happen when there are range tombstones.
         PERF_COUNTER_ADD(internal_range_del_reseek_count, 1);
-      }
-      if (children_[level].iter.status().IsTryAgain()) {
-        prefetched_target.emplace_back(
-            level, current_search_key.GetInternalKey().ToString());
       }
       UnownedPtr<TruncatedRangeDelIterator> range_tombstone_iter =
           range_tombstone_iters_[level].get();
@@ -1176,8 +1624,12 @@ void MergingIterator::SeekForPrevImpl(const Slice& target,
       AddToMaxHeapOrCheckStatus(&children_[level]);
     }
   }
+  if (use_head_marks) {
+    // See head_marks_->seek_end.
+    head_marks_->seek_end.SetInternalKey(current_search_key.GetInternalKey());
+  }
 
-  if (range_tombstone_iters_.empty()) {
+  if (!seek_key_may_move) {
     for (auto& child : children_) {
       if (child.iter.status().IsTryAgain()) {
         child.iter.SeekForPrev(target);
@@ -1191,7 +1643,8 @@ void MergingIterator::SeekForPrevImpl(const Slice& target,
   } else {
     for (auto& prefetch : prefetched_target) {
       // (level, target) pairs
-      children_[prefetch.first].iter.SeekForPrev(prefetch.second);
+      children_[prefetch.first].iter.SeekForPrev(
+          prefetch.second.empty() ? target : Slice(prefetch.second));
       {
         PERF_TIMER_GUARD(seek_max_heap_time);
         AddToMaxHeapOrCheckStatus(&children_[prefetch.first]);
@@ -1695,6 +2148,7 @@ MergeIteratorBuilder::~MergeIteratorBuilder() {
 }
 
 void MergeIteratorBuilder::AddIterator(InternalIterator* iter) {
+  ++num_iters_;
   if (!use_merging_iter && first_iter != nullptr) {
     merge_iter->AddIterator(first_iter);
     use_merging_iter = true;
@@ -1711,6 +2165,7 @@ void MergeIteratorBuilder::AddPointAndTombstoneIterator(
     InternalIterator* point_iter,
     std::unique_ptr<TruncatedRangeDelIterator>&& tombstone_iter,
     std::unique_ptr<TruncatedRangeDelIterator>** tombstone_iter_ptr) {
+  ++num_iters_;
   // tombstone_iter_ptr != nullptr means point_iter is a LevelIterator.
   bool add_range_tombstone = tombstone_iter ||
                              !merge_iter->range_tombstone_iters_.empty() ||
@@ -1743,6 +2198,18 @@ void MergeIteratorBuilder::AddPointAndTombstoneIterator(
   } else {
     first_iter = point_iter;
   }
+}
+
+ROCKSDB_COLD void MergeIteratorBuilder::AddHeadMarkMemTable(
+    const ReadOnlyMemTable* mem) {
+  assert(num_iters_ > 0);
+  assert(mem->HeadMarksEnabled());
+  if (merge_iter->head_marks_ == nullptr) {
+    merge_iter->head_marks_ =
+        new (arena->AllocateAligned(sizeof(MergingIterator::HeadMarkSeekState)))
+            MergingIterator::HeadMarkSeekState();
+  }
+  merge_iter->head_marks_->mems.emplace_back(num_iters_ - 1, mem);
 }
 
 InternalIterator* MergeIteratorBuilder::Finish(ArenaWrappedDBIter* db_iter) {
