@@ -441,7 +441,7 @@ class LegacyLocalityBloomImpl {
     const uint32_t delta = (h >> 17) | (h << 15);
     for (int i = 0; i < num_probes; ++i) {
       // Mask to bit-within-cache-line address
-      const uint32_t bitpos = h & ((1 << log2_cache_line_bits) - 1);
+      const uint32_t bitpos = h & ((uint32_t{1} << log2_cache_line_bits) - 1);
       data_at_offset[bitpos / 8] |= (1 << (bitpos % 8));
       if (ExtraRotates) {
         h = (h >> log2_cache_line_bits) | (h << (32 - log2_cache_line_bits));
@@ -456,8 +456,8 @@ class LegacyLocalityBloomImpl {
                                          int log2_cache_line_bytes) {
     uint32_t b = GetLine(h, num_lines) << log2_cache_line_bytes;
     PREFETCH(data + b, 0 /* rw */, 1 /* locality */);
-    PREFETCH(data + b + ((1 << log2_cache_line_bytes) - 1), 0 /* rw */,
-             1 /* locality */);
+    PREFETCH(data + b + ((uint32_t{1} << log2_cache_line_bytes) - 1),
+             0 /* rw */, 1 /* locality */);
     *byte_offset = b;
   }
 
@@ -476,7 +476,7 @@ class LegacyLocalityBloomImpl {
     const uint32_t delta = (h >> 17) | (h << 15);
     for (int i = 0; i < num_probes; ++i) {
       // Mask to bit-within-cache-line address
-      const uint32_t bitpos = h & ((1 << log2_cache_line_bits) - 1);
+      const uint32_t bitpos = h & ((uint32_t{1} << log2_cache_line_bits) - 1);
       if (((data_at_offset[bitpos / 8]) & (1 << (bitpos % 8))) == 0) {
         return false;
       }

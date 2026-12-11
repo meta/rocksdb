@@ -1679,6 +1679,10 @@ FilterBitsBuilder* Standard128RibbonFilterPolicy::GetBuilderWithContext(
 
 BuiltinFilterBitsReader* BuiltinFilterPolicy::GetBuiltinFilterBitsReader(
     const Slice& contents) {
+  if (contents.size() > std::numeric_limits<uint32_t>::max()) {
+    // Exceeds 32-bit filter size supported by built-in filter formats.
+    return new AlwaysTrueFilter();
+  }
   uint32_t len_with_meta = static_cast<uint32_t>(contents.size());
   if (len_with_meta <= kMetadataLen) {
     // filter is empty or broken. Treat like zero keys added.
@@ -1742,14 +1746,18 @@ BuiltinFilterBitsReader* BuiltinFilterPolicy::GetBuiltinFilterBitsReader(
     // Treat as zero probes (always FP) for now.
     return new AlwaysTrueFilter();
   } else {
-    // Determine the non-native cache line size (from another system)
-    log2_cache_line_size = 0;
-    while ((num_lines << log2_cache_line_size) < len) {
-      ++log2_cache_line_size;
-    }
-    if ((num_lines << log2_cache_line_size) != len) {
+    // Determine the non-native cache line size (from another system).
+    // num_lines > 0 and len % num_lines == 0 hold here.
+    uint32_t cache_line_size = len / num_lines;
+    if ((cache_line_size & (cache_line_size - 1)) != 0) {
       // Invalid (block size not a power of two)
       // Treat as zero probes (always FP) for now.
+      return new AlwaysTrueFilter();
+    }
+    log2_cache_line_size = static_cast<uint32_t>(FloorLog2(cache_line_size));
+    if (log2_cache_line_size > 28) {
+      // LegacyLocalityBloomImpl addresses bits within a cache line using a
+      // 32-bit bitpos mask (log2_cache_line_size + 3 <= 31).
       return new AlwaysTrueFilter();
     }
   }
@@ -1840,6 +1848,14 @@ BuiltinFilterBitsReader* BuiltinFilterPolicy::GetBloomBitsReader(
 
   if (sub_impl_val == 0) {        // FastLocalBloom
     if (log2_block_bytes == 6) {  // Only block size supported for now
+      // FastLocalBloomImpl always accesses a full 64-byte block
+      // (FastRange32(h1, len >> 6) << 6), and FastLocalBloomBitsBuilder only
+      // emits non-zero multiples of 64 bytes. Reject truncated or unaligned
+      // filters (especially len < 64, where len >> 6 == 0 causes out-of-bounds
+      // reads past the filter buffer).
+      if (len < 64 || (len & 63) != 0) {
+        return new AlwaysTrueFilter();
+      }
       return new FastLocalBloomBitsReader(contents.data(), num_probes, len);
     }
   }
