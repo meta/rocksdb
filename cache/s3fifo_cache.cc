@@ -3,6 +3,25 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+// S3FifoCache implements S3-FIFO, from "FIFO Queues are All You Need for Cache
+// Eviction" (SOSP '23): https://jasony.me/publication/sosp23-s3fifo.pdf
+//
+// The policy (probation, resident and ghost queues; the 12% probation
+// budget; the differences from the paper) is described at S3FifoCacheShard in
+// s3fifo_cache.h.
+//
+// Expectation: entries read once, and scans, leave through probation without
+// touching resident, so hot entries survive. This should mean fewer misses than
+// LRU on skewed and scan-heavy workloads. Hits stay cheap: Lookup, Ref and a
+// Release that neither erases nor frees the entry take no lock (a Lookup costs
+// an epoch announcement with a seq_cst fence, a freq increment and a refcount
+// CAS on the entry's slot; a probation pin or unpin by a thread without a
+// ReaderSlot credits shard-wide atomics instead of its slot, still without the
+// lock). Inserts, erases, eviction and a Release that erases or frees the entry
+// take the shard mutex. So more shards spread the operations that take the
+// shard mutex, not hits; S3FifoCacheOptions in include/rocksdb/cache.h says how
+// to choose the count.
+
 #include "cache/s3fifo_cache.h"
 
 #include <algorithm>
@@ -335,6 +354,8 @@ void S3FifoCacheShard::UnlinkFromChain(S3FifoHandle* e) {
 
 void S3FifoCacheShard::GrowOneHome() {
   assert(used_length_ < max_length_);
+  // First, so a bad_alloc leaves the table and the ghost as they were.
+  GhostFitToTable(used_length_ + 1);
   // used_length_ == 2^shift + split: home split, still on shift bits,
   // splits into split and used_length_ on shift + 1 bits.
   const size_t used = used_length_;
@@ -434,12 +455,13 @@ bool S3FifoCacheShard::AtOccupancyLimit() const {
 S3FifoCacheShard::S3FifoCacheShard(
     size_t capacity, bool strict_capacity_limit, bool use_adaptive_mutex,
     CacheMetadataChargePolicy metadata_charge_policy,
-    MemoryAllocator* allocator,
+    bool charge_ghost_metadata, MemoryAllocator* allocator,
     const Cache::EvictionCallback* eviction_callback,
     std::shared_ptr<S3FifoHelperRegistry> helpers)
     : CacheShardBase(metadata_charge_policy),
       capacity_(0),
       strict_capacity_limit_(strict_capacity_limit),
+      charge_ghost_metadata_(charge_ghost_metadata),
       hash_seed_(0),
       epoch_(1),
       length_info_(0),
@@ -466,6 +488,13 @@ S3FifoCacheShard::S3FifoCacheShard(
       aside_entries_(0),
       aside_walk_left_(0),
       aside_unpinned_(false),
+      ghost_ring_length_(0),
+      ghost_head_seq_(0),
+      ghost_size_(0),
+      ghost_charge_(0),
+      ghost_index_changes_(0),
+      ghost_insert_hash_(0),
+      ghost_insert_recorded_(false),
       mutex_(use_adaptive_mutex),
       allocator_(allocator),
       eviction_callback_(*eviction_callback),
@@ -501,6 +530,7 @@ S3FifoCacheShard::S3FifoCacheShard(
   for (size_t i = used_length_; i > 0; --i) {
     PushFreeSlot(SlotIndexAt(i - 1));
   }
+  GhostFitToTable(used_length_);
   usage_ = GetTableMetaCharge();
   SetCapacity(capacity);
 }
@@ -620,10 +650,16 @@ void S3FifoCacheShard::ShrinkTableIfEmpty(
   if (length == used_length_) {
     return;
   }
+  // The ghost allocates first, so a bad_alloc leaves the table, the ghost and
+  // usage_ as they were (as in GrowOneHome); the charge depends only on the
+  // table's length, so the order does not change it. GhostTrim stays after
+  // the change, since its count bound reads used_length_.
+  GhostFitToTable(length);
   usage_ -= GetTableMetaCharge();
   used_length_ = length;
   length_info_.store(UsedLengthToLengthInfo(used_length_),
                      std::memory_order_release);
+  GhostTrim();
   usage_ += GetTableMetaCharge();
   RebuildFreeSlots();
 }
@@ -700,6 +736,34 @@ size_t S3FifoCacheShard::ProbationBudget() const {
   const size_t base = capacity > table ? capacity - table : 0;
   return base / 100 * kProbationPercent +
          (base % 100) * kProbationPercent / 100;
+}
+
+size_t S3FifoCacheShard::TEST_GetGhostSize() const {
+  DMutexLock l(mutex_);
+#ifndef NDEBUG
+  size_t charge = 0;
+  for (uint64_t seq = ghost_head_seq_; seq < ghost_head_seq_ + ghost_size_;
+       ++seq) {
+    charge += ghost_ring_[seq & (ghost_ring_length_ - 1)].charge;
+  }
+  assert(charge == ghost_charge_);
+#endif
+  return ghost_size_;
+}
+
+size_t S3FifoCacheShard::TEST_GetGhostCharge() const {
+  DMutexLock l(mutex_);
+  return ghost_charge_;
+}
+
+size_t S3FifoCacheShard::TEST_GetGhostBytes() const {
+  DMutexLock l(mutex_);
+  return ghost_ring_length_ * sizeof(GhostSlot) + ghost_index_.AllocatedBytes();
+}
+
+size_t S3FifoCacheShard::TEST_GhostHome(HashCref hash) const {
+  DMutexLock l(mutex_);
+  return ghost_index_.Home(GhostHash(hash));
 }
 
 void S3FifoCacheShard::TEST_GetProbationList(S3FifoHandle** fifo) {
@@ -1000,6 +1064,19 @@ size_t S3FifoCacheShard::ProbationUnpinnedEntries() {
   return UnpinnedPart(probation_entries_, ProbationPinned().entries);
 }
 
+bool S3FifoCacheShard::IsPlaceholder(const Cache::CacheItemHelper* helper,
+                                     size_t charge) {
+  return helper == &kNoopCacheItemHelper && charge == 0;
+}
+
+bool S3FifoCacheShard::IsPlaceholder(const S3FifoHandle* e) const {
+  // The helper first: the charge reads a heap key's header under
+  // kFullChargeCacheMetadata.
+  const Cache::CacheItemHelper* helper = e->GetHelper(*helpers_);
+  return helper == &kNoopCacheItemHelper &&
+         IsPlaceholder(helper, e->GetCharge(metadata_charge_policy_));
+}
+
 void S3FifoCacheShard::ReturnUnpinnedAsideChunk() {
   // Consumes the aside head each step, as ReturnUnpinnedAside does, so a
   // pinned entry moves to the aside tail, behind the entries the walk has
@@ -1074,17 +1151,19 @@ void S3FifoCacheShard::EvictFromQueues(EvictionData* data,
   // The budget selects the queue from the unpinned probation charge (see
   // ProbationUnpinnedUsage) plus the incoming entry's charge, so probation
   // pays for its own arrivals. The incoming entry is predicted before eviction
-  // and can miss, each time only for this insert's queue choice: an insert
-  // that then finds no slot is handed out standalone, counted; and an insert
-  // with a handle is linked pinned, so it adds no unpinned charge, yet is
-  // counted. The last also makes probation pay for long-held pins, such as
-  // CacheReservationManager's dummy entries, when they are inserted. The
-  // eviction by count at the occupancy limit (policy step 5, need_charge 0)
-  // compares the unpinned probation entries (ProbationUnpinnedEntries), with
-  // the incoming one, with 12% of the entries in the table instead; an
-  // eviction for charge compares charges there too. Either pass can free
-  // nothing (all pinned), so the
-  // other queue is always tried when need remains.
+  // and can miss, each time only for this insert's queue choice: the insert's
+  // own eviction can trim the key's ghost record (the entry then lands in
+  // probation uncounted) or record it (an overwrite; it then goes to
+  // resident, counted); an insert that then finds no slot is handed out
+  // standalone, counted; and an insert with a handle is linked pinned, so it
+  // adds no unpinned charge, yet is counted. The last also makes probation
+  // pay for long-held pins, such as CacheReservationManager's dummy entries,
+  // when they are inserted. The eviction by count at the occupancy limit
+  // (policy step 5, need_charge 0) compares the unpinned probation entries
+  // (ProbationUnpinnedEntries), with the incoming one, with 12% of the
+  // entries in the table instead; an eviction for charge compares charges
+  // there too. Either pass can free nothing (all pinned), so the other queue
+  // is always tried when need remains.
   bool probation_first = Next(resident()) == resident();
   if (!probation_first && data->need_charge == 0 && AtOccupancyLimit()) {
     const size_t entries =
@@ -1176,6 +1255,9 @@ bool S3FifoCacheShard::EvictFromProbation(EvictionData* data,
           ++stats_.evicted_without_hit;
         }
         FIFO_Remove(cur, /*in_probation=*/true);
+        if (!IsPlaceholder(cur)) {
+          GhostRecord(GhostHash(cur->GetHash()), cur->SlotCharge());
+        }
         EvictClaimed(cur, data, deleted);
       }
     }
@@ -1257,6 +1339,105 @@ void S3FifoCacheShard::EvictFromResident(EvictionData* data,
       rotated = 0;
     }
   }
+}
+
+void S3FifoCacheShard::GhostRecord(uint32_t hash, uint32_t charge) {
+  if (charge > capacity_.Get()) {
+    // Larger than the shard (admitted over capacity with a handle): the
+    // record could never fit the charge bound, and GhostTrim would drop every
+    // other record before it.
+    return;
+  }
+  ++ghost_index_changes_;
+  if (hash == ghost_insert_hash_) {
+    ghost_insert_recorded_ = true;
+  }
+  if (ghost_size_ == ghost_ring_length_) {
+    GhostDropOldest();
+  }
+  const uint64_t seq = ghost_head_seq_ + ghost_size_;
+  const uint32_t pos = static_cast<uint32_t>(seq & (ghost_ring_length_ - 1));
+  ghost_index_.Set(hash, pos);
+  ghost_ring_[pos] = GhostSlot{charge, hash};
+  ++ghost_size_;
+  ghost_charge_ += charge;
+  GhostTrim();
+}
+
+size_t S3FifoCacheShard::GhostCountBound() const {
+  const size_t table = used_length_ * kGrowNumerator / kGrowDenominator;
+  return std::min(std::max(table, occupancy_.Get()), ghost_ring_length_);
+}
+
+void S3FifoCacheShard::GhostDropOldest() {
+  assert(ghost_size_ > 0);
+  ++ghost_index_changes_;
+  const uint32_t pos =
+      static_cast<uint32_t>(ghost_head_seq_ & (ghost_ring_length_ - 1));
+  const GhostSlot& head = ghost_ring_[pos];
+  const size_t i = ghost_index_.Find(head.hash);
+  if (i != S3FifoGhostIndex::kNotFound && ghost_index_.PosAt(i) == pos) {
+    ghost_index_.EraseAt(i);
+  }
+  ghost_charge_ -= head.charge;
+  --ghost_size_;
+  ++ghost_head_seq_;
+}
+
+void S3FifoCacheShard::GhostTrim() {
+  const size_t count_bound = GhostCountBound();
+  while (ghost_size_ > count_bound || ghost_charge_ > capacity_.Get()) {
+    GhostDropOldest();
+  }
+}
+
+void S3FifoCacheShard::GhostFitToTable(size_t homes) {
+  const size_t new_length = GhostRingLengthFor(homes);
+  if (new_length == ghost_ring_length_) {
+    return;
+  }
+  // Both allocations come before any change.
+  std::unique_ptr<GhostSlot[]> new_ring(new GhostSlot[new_length]);
+  const int index_bits = S3FifoGhostIndex::BitsFor(new_length);
+  std::unique_ptr<S3FifoGhostIndex::Entry[]> new_index =
+      S3FifoGhostIndex::EmptyTable(index_bits);
+  while (ghost_size_ > new_length) {
+    GhostDropOldest();
+  }
+  for (uint64_t seq = ghost_head_seq_; seq < ghost_head_seq_ + ghost_size_;
+       ++seq) {
+    new_ring[seq & (new_length - 1)] =
+        ghost_ring_[seq & (ghost_ring_length_ - 1)];
+  }
+  // Every index entry names a live record; move it with its record.
+  const uint64_t head = ghost_head_seq_;
+  const size_t old_mask = ghost_ring_length_ - 1;
+  ghost_index_.Rehash(std::move(new_index), index_bits, [&](uint32_t pos) {
+    const uint64_t seq = head + ((pos - head) & old_mask);
+    return static_cast<uint32_t>(seq & (new_length - 1));
+  });
+  ghost_ring_ = std::move(new_ring);
+  ghost_ring_length_ = new_length;
+  ++ghost_index_changes_;
+}
+
+bool S3FifoCacheShard::GhostTake(uint32_t hash) {
+  const size_t i = ghost_index_.Find(hash);
+  if (i == S3FifoGhostIndex::kNotFound) {
+    return false;
+  }
+  GhostConsumeAt(i);
+  return true;
+}
+
+void S3FifoCacheShard::GhostConsumeAt(size_t i) {
+  GhostSlot& record = ghost_ring_[ghost_index_.PosAt(i)];
+  assert(ghost_charge_ >= record.charge);
+  ghost_charge_ -= record.charge;
+  record.charge = 0;
+  // EraseAt's backward shift can move other index entries.
+  ++ghost_index_changes_;
+  ghost_index_.EraseAt(i);
 }
 
 void S3FifoCacheShard::NotifyEvicted(
@@ -1559,6 +1740,7 @@ void S3FifoCacheShard::SetCapacity(size_t capacity) {
     // it already tracks the new capacity when eviction below runs.
     EvictToFit(0, IncomingProbation{}, &last_reference_list,
                /*aside_chunks*/ SIZE_MAX);
+    GhostTrim();
   }
 
   NotifyEvicted(last_reference_list);
@@ -1624,6 +1806,10 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
   Status s = Status::OK();
   autovector<S3FifoHandle*> last_reference_list;
   std::vector<S3FifoHandle::HeapKey*> heap_keys;
+  // total_charge includes the heap key's metadata charge, as an entry's does
+  // (see S3FifoHandle::GetCharge).
+  const bool placeholder = IsPlaceholder(
+      helper, total_charge - HeapKeyCharge(heap_key, metadata_charge_policy_));
   // A slot holds a one-byte helper index and a 32-bit charge; an entry that
   // needs more is slotless (see S3FifoCache). Registered before mutex_, as the
   // registry has its own lock.
@@ -1648,10 +1834,19 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
     // handle-less inserts that are slotless or that eviction cannot make room
     // for, and strict inserts that eviction cannot make room for (see
     // EvictionCannotMakeRoom). Otherwise evict for it (a strict slotless
-    // insert with a handle too, as in CreateStandalone). A slotless entry does
-    // not count against the probation budget; a zero-charge one adds a
-    // probation entry.
-    const IncomingProbation incoming{slotless ? 0 : total_charge, !slotless};
+    // insert with a handle too, as in CreateStandalone). A ghost hit, or a
+    // slotless entry, adds neither charge nor an entry to probation; a
+    // zero-charge entry adds an entry.
+    // Placeholders never use the ghost (see ghost_index_).
+    const size_t ghost = placeholder || slotless
+                             ? S3FifoGhostIndex::kNotFound
+                             : ghost_index_.Find(GhostHash(hash));
+    const bool remembered = ghost != S3FifoGhostIndex::kNotFound;
+    const uint64_t ghost_index_changes_before = ghost_index_changes_;
+    ghost_insert_hash_ = GhostHash(hash);
+    ghost_insert_recorded_ = false;
+    const IncomingProbation incoming{remembered || slotless ? 0 : total_charge,
+                                     !remembered && !slotless};
     // Step 2: evict by the policy for the charge.
     const bool skip_eviction =
         handle == nullptr
@@ -1693,30 +1888,38 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
          !AddOverflows(usage_.Get(), total_charge))) {
       // Insert into the cache. Note that the cache might get larger than its
       // capacity if not enough space was freed up.
-      // Eviction also makes room for a growth step's metadata charge (below).
-      // Under strict_capacity_limit the table only grows when the growth also
-      // fits, so an admitted insert never ends above capacity; without it,
-      // usage ends above capacity only when eviction cannot free enough (every
-      // remaining entry pinned, or every unpinned resident entry hit often
-      // enough to outlast the clock; see kMaxResidentIdlePasses), when the
-      // entry is larger than the whole shard, or when an overwrite finds no
-      // free slot and the table grows past capacity.
+      // A new key whose growth step does not fit also evicts one entry; a
+      // table out of slots evicts for a small growth step and one entry for
+      // a large one (step 6, below). Under strict_capacity_limit the table
+      // grows only when the growth also fits, so an admitted insert never ends
+      // above capacity. Without it, usage ends above capacity when eviction
+      // cannot free enough (every remaining entry pinned, or every unpinned
+      // resident entry hit often enough to outlast the clock; see
+      // kMaxResidentIdlePasses), when the entry is larger than the whole
+      // shard, or when a table out of slots takes a small growth step past
+      // capacity (step 6).
       S3FifoHandle* old = FindInTable(key, hash);
       // A slotless entry skips the table: growth, the occupancy eviction
       // and the slot itself.
       if (!slotless) {
         // Step 4: grow the table for a new key.
-        // A new key whose insert would grow the table also evicts for the
-        // growth's metadata charge. Strict: grow only if the growth then
-        // fits; skipping eviction here would turn away every insert into a
-        // full table while unpinned entries remain. Non-strict: evicting here
-        // keeps the growth from leaving usage over capacity.
+        // A new key whose insert would grow the table but whose growth's
+        // metadata charge does not fit evicts one entry, as at the table's
+        // limit (step 5), keeping the load factor so retired slots have time
+        // to be reclaimed. Strict: grow if the growth then fits; skipping
+        // eviction here would turn away every insert into a full table while
+        // unpinned entries remain. Non-strict: the step waits for room (the
+        // loop below). Neither evicts for the whole step: one that doubles the
+        // ghost ring costs 24 bytes per ring slot, and among small entries
+        // evicting for it would empty most of the shard, on every refill
+        // (non-strict, which does not grow here) or leaving the grown table
+        // fewer entries than it held (strict).
         if (old == nullptr && WouldGrowOnNewInsert()) {
           const size_t growth = TableGrowthChargeOnInsert(key, hash);
           const size_t needed = SaturatingAdd(total_charge, growth);
           if (!FitsIn(usage_.Get(), needed, capacity_.Get())) {
             EvictionData data;
-            data.need_charge = Excess(usage_.Get(), needed, capacity_.Get());
+            data.need_count = 1;
             EvictNeed(&data, incoming, &last_reference_list);
             // No WouldGrowOnNewInsert() recheck: EvictNeed changes neither
             // used_length_ nor max_length_, so GrowOneHome's precondition still
@@ -1771,23 +1974,47 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
           // Entries erased or overwritten while pinned keep their slots but
           // leave the load factor's count, and so do the entries this insert
           // just evicted when no Lookup holds back reclamation, so the table
-          // can run out of slots below it. Grow past them: under
-          // strict_capacity_limit only when the step fits, otherwise even past
-          // capacity, as long as usage_ cannot wrap. Retired slots waiting for
-          // in-flight Lookups are not grown past (HoldersExceedLoadFactor):
-          // they come back when those Lookups end, and a growth would stay for
-          // good. Such an insert takes the no-slot path below, counted as a
-          // reclaim wait.
-          const size_t needed = SaturatingAdd(total_charge, HomeCharge());
+          // can run out of slots below it. Grow past them. Retired slots
+          // waiting for in-flight Lookups are not grown past
+          // (HoldersExceedLoadFactor): they come back when those Lookups end,
+          // and a growth would stay for good. Such an insert takes the
+          // no-slot path below, counted as a reclaim wait.
+          // A small step (at most 1/16 of the capacity; always without
+          // metadata charge) evicts for the whole step if it does not fit and
+          // grows under strict_capacity_limit only when it then fits,
+          // otherwise even past capacity, as long as usage_ cannot wrap: a
+          // shard over capacity because its entries are pinned keeps caching.
+          // A large step, one that doubles the ghost ring for small entries,
+          // evicts one entry, not the whole step, as in step 4, and grows only
+          // if it then fits: it is charged for the whole new ring, and
+          // evicting for all of it would flush the shard. Without
+          // strict_capacity_limit, a large step whose one-entry eviction freed
+          // nothing (every entry it reached pinned or hot) grows as a small
+          // step does: it would flush nothing, and the table and ghost ring of
+          // a shard over capacity grow with its pinned entries, so a later
+          // doubling exceeds 1/16 of the capacity even for large entries. An
+          // overwrite runs no eviction here (it could pick old), so it frees
+          // nothing and takes the same rule. An insert that still finds no
+          // room is not cached (standalone or dropped), as at the table's
+          // limit.
+          const size_t step = HomeCharge();
+          const bool small_step = step <= capacity_.Get() / 16;
+          const size_t needed = SaturatingAdd(total_charge, step);
+          bool evicted_nothing = old != nullptr;
           if (old == nullptr &&
               !FitsIn(usage_.Get(), needed, capacity_.Get())) {
             EvictionData data;
-            data.need_charge = Excess(usage_.Get(), needed, capacity_.Get());
+            if (small_step) {
+              data.need_charge = Excess(usage_.Get(), needed, capacity_.Get());
+            } else {
+              data.need_count = 1;
+            }
             EvictNeed(&data, incoming, &last_reference_list);
+            evicted_nothing = data.freed_count == 0;
           }
-          if (strict_capacity_limit_
-                  ? FitsIn(usage_.Get(), needed, capacity_.Get())
-                  : !AddOverflows(usage_.Get(), needed)) {
+          if (!strict_capacity_limit_ && (small_step || evicted_nothing)
+                  ? !AddOverflows(usage_.Get(), needed)
+                  : FitsIn(usage_.Get(), needed, capacity_.Get())) {
             GrowOneHomeCharged();
             e = AllocateSlot(
                 HomeOf(length_info_.load(std::memory_order_relaxed), hash));
@@ -1796,6 +2023,25 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
       }
       // Step 7: fill and publish the entry; detach an overwritten one.
       if (e != nullptr) {
+        // One ghost probe: the index from above is still valid unless the
+        // index changed since (ghost_index_changes_): eviction recorded a
+        // ghost, a trim dropped records (which moves entries), or the table
+        // grew or shrank and resized the ring. Eviction may also have
+        // recorded the key itself (an overwrite whose old copy was a
+        // probation victim).
+        bool to_resident = false;
+        if (remembered && ghost_index_changes_ == ghost_index_changes_before) {
+          // Unchanged since Find: every index change bumps
+          // ghost_index_changes_, so the entry at ghost is still this key's.
+          assert(ghost_index_.table_[ghost].hash == GhostHash(hash));
+          GhostConsumeAt(ghost);
+          to_resident = true;
+        } else if (remembered || (ghost_insert_recorded_ && !placeholder)) {
+          to_resident = GhostTake(GhostHash(hash));
+        }
+        if (to_resident) {
+          ++stats_.ghost_readmissions;
+        }
         SetKey(e, hash, heap_key, S3FifoHandle::kOccupied);
         e->set_value(value);
         e->helper_index = helper_index;
@@ -1808,11 +2054,12 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
         // The final state, set before the chain publishes e to Lookup.
         // Release: GetPinnedUsage reads the charge after an acquire load
         // of state, without the chain.
-        e->state.store(static_cast<uint16_t>(S3FifoHandle::kInCache |
-                                             S3FifoHandle::kInProbation |
-                                             (handle != nullptr ? 1 : 0)),
+        e->state.store(static_cast<uint16_t>(
+                           S3FifoHandle::kInCache |
+                           (to_resident ? 0 : S3FifoHandle::kInProbation) |
+                           (handle != nullptr ? 1 : 0)),
                        std::memory_order_release);
-        if (handle != nullptr) {
+        if (handle != nullptr && !to_resident) {
           // Where the lock-free Release that usually ends this pin credits
           // its unpin, so the two cancel in one place. Credited to the
           // shared counter instead, the pin would stay visible to other
@@ -1840,7 +2087,7 @@ Status S3FifoCacheShard::InsertItem(const Slice& key, HashCref hash,
           }
         }
         usage_ += total_charge;
-        FIFO_Append(probation(), e);
+        FIFO_Append(to_resident ? resident() : probation(), e);
         if (handle != nullptr) {
           *handle = e;
         }
@@ -2305,10 +2552,10 @@ bool S3FifoCacheShard::EvictionCannotMakeRoom(
   if (metadata_charge_policy_ != kFullChargeCacheMetadata) {
     return true;  // The detached pinned entries alone leave no room.
   }
-  if (!FitsIn(TableChargeFor(std::min(kInitialLength, max_length_)) + pinned,
+  if (!FitsIn(MetaCharge(std::min(kInitialLength, max_length_)) + pinned,
               total_charge, capacity_.Get())) {
-    // Not even the smallest table leaves room: refuse before Reclaim, whose
-    // reader scan would hold mutex_ for nothing.
+    // Not even the smallest table and its ghost leave room: refuse before
+    // Reclaim, whose reader scan would hold mutex_ for nothing.
     return true;
   }
   // Only a table shrink after the eviction could make room. The slots this
@@ -2316,25 +2563,30 @@ bool S3FifoCacheShard::EvictionCannotMakeRoom(
   // stops at the highest slot occupied now, once Reclaim frees what it can.
   Reclaim(heap_keys);
   return !FitsIn(
-      TableChargeFor(LowestLengthKeepingOccupiedSlots(needs_slot)) + pinned,
+      MetaCharge(LowestLengthKeepingOccupiedSlots(needs_slot)) + pinned,
       total_charge, capacity_.Get());
 }
 
 bool S3FifoCacheShard::NeverFits(size_t total_charge) const {
-  // Even an empty shard keeps a table of kInitialLength homes, charged under
-  // kFullChargeCacheMetadata.
+  // Even an empty shard keeps a table of kInitialLength homes and its ghost,
+  // charged under kFullChargeCacheMetadata.
   const size_t min_table_charge =
       metadata_charge_policy_ == kFullChargeCacheMetadata
-          ? TableChargeFor(std::min(kInitialLength, max_length_))
+          ? MetaCharge(std::min(kInitialLength, max_length_))
           : 0;
   return !FitsIn(min_table_charge, total_charge, capacity_.Get());
+}
+
+size_t S3FifoCacheShard::GhostChargeFor(size_t homes) {
+  return GhostRingLengthFor(homes) *
+         (sizeof(GhostSlot) + S3FifoGhostIndex::kBytesPerEntry);
 }
 
 size_t S3FifoCacheShard::GetTableMetaCharge() const {
   if (metadata_charge_policy_ != kFullChargeCacheMetadata) {
     return 0;
   }
-  return TableChargeFor(used_length_);
+  return MetaCharge(used_length_);
 }
 
 size_t S3FifoCacheShard::TableGrowthChargeOnInsert(const Slice& key,
@@ -2351,7 +2603,7 @@ size_t S3FifoCacheShard::TableGrowthChargeOnInsert(const Slice& key,
 size_t S3FifoCacheShard::HomeCharge() const {
   // A growth step adds one home slot.
   return metadata_charge_policy_ == kFullChargeCacheMetadata
-             ? TableChargeFor(used_length_ + 1) - TableChargeFor(used_length_)
+             ? MetaCharge(used_length_ + 1) - MetaCharge(used_length_)
              : 0;
 }
 
@@ -2381,6 +2633,9 @@ void S3FifoCacheShard::AppendPrintableOptions(std::string& str) const {
   snprintf(buffer, sizeof(buffer), "    reserved_homes_per_shard: %zu\n",
            max_length_);
   str.append(buffer);
+  snprintf(buffer, sizeof(buffer), "    charge_ghost_metadata: %d\n",
+           static_cast<int>(charge_ghost_metadata_));
+  str.append(buffer);
 }
 
 S3FifoCache::S3FifoCache(const S3FifoCacheOptions& opts)
@@ -2390,7 +2645,8 @@ S3FifoCache::S3FifoCache(const S3FifoCacheOptions& opts)
   InitShards([&](S3FifoCacheShard* cs) {
     new (cs) S3FifoCacheShard(
         per_shard, opts.strict_capacity_limit, opts.use_adaptive_mutex,
-        opts.metadata_charge_policy, alloc, &eviction_callback_, helpers_);
+        opts.metadata_charge_policy, opts.charge_ghost_metadata, alloc,
+        &eviction_callback_, helpers_);
     cs->SetHashSeed(GetHashSeed());
   });
 }
@@ -2435,6 +2691,7 @@ S3FifoCacheShard::Stats S3FifoCache::GetStats() {
     total.pinned_rotations += s.pinned_rotations;
     total.set_aside += s.set_aside;
     total.evicted_without_hit += s.evicted_without_hit;
+    total.ghost_readmissions += s.ghost_readmissions;
     total.table_full_standalone += s.table_full_standalone;
     total.helper_overflow_standalone += s.helper_overflow_standalone;
     total.large_charge_standalone += s.large_charge_standalone;

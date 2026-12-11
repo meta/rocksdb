@@ -26,6 +26,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "port/port.h"
@@ -129,13 +130,15 @@ class S3FifoCacheTest : public testing::Test {
 
   void NewCache(size_t capacity, bool strict_capacity_limit = false,
                 CacheMetadataChargePolicy metadata_charge_policy =
-                    kDontChargeCacheMetadata) {
+                    kDontChargeCacheMetadata,
+                bool charge_ghost_metadata = true) {
     DeleteCache();
     cache_ = static_cast<S3FifoCacheShard*>(
         port::cacheline_aligned_alloc(sizeof(S3FifoCacheShard)));
     new (cache_) S3FifoCacheShard(
         capacity, strict_capacity_limit, kDefaultToAdaptiveMutex,
-        metadata_charge_policy, /*allocator*/ nullptr, &eviction_callback_,
+        metadata_charge_policy, charge_ghost_metadata, /*allocator*/ nullptr,
+        &eviction_callback_,
         std::make_shared<s3fifo_cache::S3FifoHelperRegistry>());
   }
 
@@ -726,11 +729,11 @@ TEST_F(S3FifoCacheTest, FullMetadataCharge) {
   EXPECT_EQ(1, h->GetCharge(kFullChargeCacheMetadata));
   EXPECT_GT(cache_->GetUsage(), 1);
   // Pinned usage includes the pinned entry's share of the table
-  // (TableChargeFor(1)), which the table's charge also covers.
+  // (TableChargeFor(1)), which the metadata charge also covers.
   EXPECT_EQ(
       cache_->GetUsage(),
       cache_->GetPinnedUsage() - S3FifoCacheShard::TableChargeFor(1) +
-          S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()));
+          S3FifoCacheShard::MetaChargeFor(cache_->GetTableAddressCount()));
   EXPECT_FALSE(cache_->Release(h, true, false));
   EXPECT_EQ(0, cache_->GetPinnedUsage());
   EXPECT_GT(cache_->GetUsage(), 1);
@@ -758,7 +761,7 @@ TEST_F(S3FifoCacheTest, StrictInsertDefersTableGrowth) {
   }
   ASSERT_EQ(4, cache_->GetTableAddressCount());
   const size_t growth =
-      S3FifoCacheShard::TableChargeFor(5) - S3FifoCacheShard::TableChargeFor(4);
+      S3FifoCacheShard::MetaChargeFor(5) - S3FifoCacheShard::MetaChargeFor(4);
 
   // Room for the 3rd entry but not for the growth: admitted without
   // growing, so usage lands exactly on capacity.
@@ -786,9 +789,9 @@ TEST_F(S3FifoCacheTest, StrictInsertDefersTableGrowth) {
 }
 
 // Under strict_capacity_limit, a full table whose growth does not fit
-// evicts unpinned entries for the growth instead of turning away every
-// insert: each capacity below keeps admitting new entries, with or without
-// a handle, and stays within capacity.
+// evicts an unpinned entry, and grows once the step fits, instead of turning
+// away every insert: each capacity below keeps admitting new entries, with
+// or without a handle, and stays within capacity.
 TEST_F(S3FifoCacheTest, StrictInsertEvictsForTableGrowth) {
   for (size_t capacity = 280; capacity <= 1200; capacity += 4) {
     NewCache(capacity, /*strict*/ true, kFullChargeCacheMetadata);
@@ -989,12 +992,12 @@ TEST_F(S3FifoCacheTest, OversizedInsertKeepsUnpinnedEntries) {
   }
 
   // Full metadata charge: the entry fits the capacity on its own, but not
-  // beside the 4-home table every shard keeps, so it can never fit.
+  // beside the 4-home table and ghost every shard keeps, so it can never fit.
   NewCache(/*capacity*/ 1000, /*strict*/ true, kFullChargeCacheMetadata);
   InsertN("k", 3);
   const size_t usage = cache_->GetUsage();
   EXPECT_OK(Insert("big",
-                   /*charge*/ 1000 - S3FifoCacheShard::TableChargeFor(4) + 1));
+                   /*charge*/ 1000 - S3FifoCacheShard::MetaChargeFor(4) + 1));
   expect_kept(usage);
 }
 
@@ -1215,12 +1218,12 @@ TEST_F(S3FifoCacheTest, SetCapacityJustAboveTableChargeShrinksTable) {
       ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 4000));
     }
     const size_t table_charge =
-        S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount());
+        S3FifoCacheShard::MetaChargeFor(cache_->GetTableAddressCount());
     // No entry fits beside the table's charge, so all are evicted, but the
     // table's charge alone is within the new capacity.
     cache_->SetCapacity(table_charge + 2000);
     EXPECT_EQ(0, cache_->GetOccupancyCount());
-    EXPECT_LT(S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()),
+    EXPECT_LT(S3FifoCacheShard::MetaChargeFor(cache_->GetTableAddressCount()),
               table_charge);
     S3FifoHandle* h = nullptr;
     ASSERT_OK(Insert("z", /*charge*/ 4000, &h));
@@ -1295,8 +1298,11 @@ TEST_F(S3FifoCacheTest, PinnedUsageCountsSlotShare) {
   }
 }
 
-// Without strict_capacity_limit, an insert whose table grows also evicts for
-// the growth's metadata charge, so usage stays within capacity.
+// Without strict_capacity_limit, load-factor growth (InsertItem step 4) takes a
+// step only when its metadata charge fits beside the entry (a step that does
+// not fit evicts one entry and waits for room), so usage stays within
+// capacity here. (A table out of free slots, step 6, may take a small step
+// past capacity: see NonStrictKeepsCachingPinnedInsertsPastCapacity.)
 TEST_F(S3FifoCacheTest, NonStrictGrowthStaysWithinCapacity) {
   const size_t kCapacity = 64 << 10;
   NewCache(kCapacity, /*strict*/ false, kFullChargeCacheMetadata);
@@ -2079,7 +2085,7 @@ TEST_F(S3FifoCacheTest, UseAdaptiveMutexBothValuesWork) {
     new (shard) S3FifoCacheShard(
         /*capacity*/ 10,
         /*strict_capacity_limit*/ false, adaptive, kDontChargeCacheMetadata,
-        /*allocator*/ nullptr, &no_cb,
+        /*charge_ghost_metadata*/ true, /*allocator*/ nullptr, &no_cb,
         std::make_shared<s3fifo_cache::S3FifoHelperRegistry>());
     EXPECT_OK(shard->Insert("a", kNullUniqueId64x2, nullptr,
                             &kNoopCacheItemHelper, 1, nullptr,
@@ -2715,8 +2721,8 @@ TEST_F(S3FifoCacheTest, ProbationBudgetBaseIsEntryCharge) {
   ASSERT_EQ(9830, cache_->GetOccupancyCount());
   EXPECT_EQ(below, cache_->TEST_GetProbationBudget());
 
-  // Under full metadata charging, an empty shard's usage is its table's
-  // charge, which the base leaves out.
+  // Under full metadata charging, an empty shard's usage is the charge of its
+  // table and ghost, which the base leaves out.
   NewCache(/*capacity*/ 1 << 20, /*strict_capacity_limit*/ false,
            kFullChargeCacheMetadata);
   const size_t table = cache_->GetUsage();
@@ -3112,6 +3118,805 @@ TEST_F(S3FifoCacheTest, SecondaryCacheWrapped) {
   }
 }
 
+// A probation victim re-inserted lands in resident, so the same
+// pressure that evicted it once no longer does. Resident holds only a, so
+// probation stays over budget and every eviction draws from probation.
+TEST_F(S3FifoCacheTest, GhostReadmitsProbationVictimToResident) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 99);
+  EXPECT_EQ(100, cache_->GetUsage());
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  // Evicts c0; a goes to resident.
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  // A full probation's worth of cold inserts: in probation, a would go.
+  InsertN("d", 100);
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_EQ(100, cache_->GetUsage());
+}
+
+// A resident victim is not remembered and re-enters probation, while a
+// probation victim from the same run is readmitted to resident.
+TEST_F(S3FifoCacheTest, GhostIgnoresResidentVictims) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 88));
+  HitNTimes("big", 2);
+  EXPECT_OK(Insert("a"));
+  HitNTimes("a", 2);
+  InsertN("p", 11);
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Promotes big and a, evicts p0 from probation.
+  EXPECT_OK(Insert("t"));
+  EXPECT_FALSE(ContainsForTest("p0"));
+  EXPECT_EQ(11, cache_->TEST_GetProbationUsage());
+  HitNTimes("big", 1);
+  // u lands probation at budget: resident first. big spends its hit; a is
+  // evicted.
+  EXPECT_OK(Insert("u"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(InProbationForTest("a"));
+  EXPECT_OK(Insert("p0"));
+  EXPECT_TRUE(ContainsForTest("p0"));
+  EXPECT_FALSE(InProbationForTest("p0"));
+}
+
+// Readmission consumes the ghost. After a is readmitted and then
+// evicted from resident, a third insert goes to probation.
+TEST_F(S3FifoCacheTest, GhostForgetsReadmittedKey) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 87));
+  HitNTimes("big", 2);
+  EXPECT_OK(Insert("a"));
+  InsertN("p", 12);
+  EXPECT_EQ(100, cache_->GetUsage());
+  // Promotes big, evicts a from probation.
+  EXPECT_OK(Insert("t"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  // Evicts p0; a is readmitted to resident.
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  EXPECT_EQ(12, cache_->TEST_GetProbationUsage());
+  HitNTimes("big", 1);
+  // p0 is readmitted to resident, so it does not count against the budget:
+  // resident first. big spends its hit; a is evicted.
+  EXPECT_OK(Insert("p0"));
+  EXPECT_FALSE(InProbationForTest("p0"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(InProbationForTest("a"));
+}
+
+// A record left stale by readmission must not drop a newer record of the same
+// key when it reaches the head of the ghost queue.
+TEST_F(S3FifoCacheTest, GhostStaleRecordKeepsNewerRecord) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 9);
+  // Evicts a. Ghost: [a].
+  EXPECT_OK(Insert("x"));
+  // Evicts c0, then readmits a. Ghost: [stale a, c0].
+  EXPECT_OK(Insert("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  Erase("a");
+  Erase("x");
+  for (int i = 1; i < 9; i++) {
+    Erase("c" + std::to_string(i));
+  }
+  EXPECT_EQ(0, cache_->GetUsage());
+  EXPECT_OK(Insert("a"));
+  // e9 evicts a from probation. Ghost: [stale a, c0, a].
+  InsertN("e", 10);
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_EQ(3, cache_->TEST_GetGhostSize());
+  for (int i = 3; i < 10; i++) {
+    Erase("e" + std::to_string(i));
+  }
+  // Evicts e0 with 3 entries in the table: the count bound drops the stale
+  // record, then the charge bound of 2 drops c0.
+  cache_->SetCapacity(2);
+  EXPECT_EQ(2, cache_->TEST_GetGhostSize());
+  cache_->SetCapacity(10);
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+}
+
+// Under a long unique-key workload the ghost queue holds exactly as
+// many keys as the shard holds entries, and follows the shard when it
+// shrinks.
+TEST_F(S3FifoCacheTest, GhostBoundedByOccupancy) {
+  NewCache(/*capacity*/ 100);
+  InsertN("k", 10000);
+  EXPECT_EQ(100, cache_->GetOccupancyCount());
+  EXPECT_EQ(100, cache_->TEST_GetGhostSize());
+  cache_->SetCapacity(50);
+  InsertN("j", 10000);
+  EXPECT_EQ(50, cache_->GetOccupancyCount());
+  EXPECT_EQ(50, cache_->TEST_GetGhostSize());
+}
+
+// The ghost queue keeps its bound after SetCapacity lowers capacity, even
+// when the shrink evicts nothing, not only when the next victim is recorded.
+// The count bound follows the table, which erases do not shrink while it
+// holds entries, so the charge bound (3 records of charge 1) is the one the
+// cut tightens.
+TEST_F(S3FifoCacheTest, GhostBoundHoldsAfterCapacityShrink) {
+  NewCache(/*capacity*/ 10);
+  InsertN("a", 10);
+  // Evicts a0..a5 from probation; their keys go to the ghost.
+  InsertN("b", 6);
+  ASSERT_EQ(6, cache_->TEST_GetGhostSize());
+  // Erasing adds no victims, so the ghost keeps its six keys.
+  for (int i = 6; i < 10; ++i) {
+    Erase("a" + std::to_string(i));
+  }
+  for (int i = 0; i < 4; ++i) {
+    Erase("b" + std::to_string(i));
+  }
+  ASSERT_EQ(2, cache_->GetOccupancyCount());
+  ASSERT_EQ(6, cache_->TEST_GetGhostSize());
+  // Usage 2 fits capacity 3, so nothing is evicted and no ghost recorded;
+  // the trim alone brings the ghost within the bound.
+  cache_->SetCapacity(3);
+  EXPECT_EQ(2, cache_->GetOccupancyCount());
+  EXPECT_EQ(3, cache_->TEST_GetGhostSize());
+}
+
+// One insert that evicts many entries keeps the older ghosts: the count bound
+// follows what the table holds, not the occupancy each victim lowers. 200
+// unit keys leave k0..k99 remembered; a charge-50 insert evicts k100..k149,
+// and the ghost keeps the newest 100 records, k50..k149.
+TEST_F(S3FifoCacheTest, GhostKeepsHistoryAcrossBulkEviction) {
+  NewCache(/*capacity*/ 100);
+  InsertN("k", 200);
+  ASSERT_EQ(100, cache_->TEST_GetGhostSize());
+  EXPECT_OK(Insert("big", /*charge*/ 50));
+  EXPECT_EQ(51, cache_->GetOccupancyCount());
+  EXPECT_EQ(100, cache_->TEST_GetGhostSize());
+  // k49 was dropped by the trim; its insert evicts k150, which drops k50.
+  EXPECT_OK(Insert("k49"));
+  EXPECT_TRUE(InProbationForTest("k49"));
+  EXPECT_OK(Insert("k98"));
+  EXPECT_TRUE(ContainsForTest("k98"));
+  EXPECT_FALSE(InProbationForTest("k98"));
+}
+
+// An overwrite whose own eviction takes the key's old copy from probation
+// remembers that key, and the new copy consumes the record as any re-insert
+// of a probation victim does: it goes to resident, and after an Erase the
+// key is forgotten, so the next insert goes to probation. A record left
+// behind would send a later insert of the key to resident.
+TEST_F(S3FifoCacheTest, GhostOverwriteTakesOwnVictimRecord) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 9);
+  // Full, a at the probation head: the overwrite evicts a's old copy.
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  Erase("a");
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(InProbationForTest("a"));
+}
+
+// Stats::ghost_readmissions counts the inserts the ghost queue sends to
+// resident, per shard and summed by S3FifoCache::GetStats.
+TEST_F(S3FifoCacheTest, StatsCountGhostReadmissions) {
+  NewCache(/*capacity*/ 10);
+  InsertN("a", 10);
+  // a0..a2 leave probation never hit, remembered by the ghost.
+  InsertN("b", 3);
+  ASSERT_FALSE(ContainsForTest("a0"));
+  EXPECT_EQ(0, cache_->GetStats().ghost_readmissions);
+  EXPECT_OK(Insert("a0"));
+  EXPECT_OK(Insert("a1"));
+  EXPECT_FALSE(InProbationForTest("a0"));
+  EXPECT_EQ(2, cache_->GetStats().ghost_readmissions);
+
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 10, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  for (int i = 0; i < 11; ++i) {
+    ASSERT_OK(cache->Insert("k" + std::to_string(i), nullptr,
+                            &kNoopCacheItemHelper, /*charge*/ 1));
+  }
+  ASSERT_OK(cache->Insert("k0", nullptr, &kNoopCacheItemHelper, /*charge*/ 1));
+  EXPECT_EQ(
+      1, static_cast<S3FifoCache*>(cache.get())->GetStats().ghost_readmissions);
+}
+
+// Under kFullChargeCacheMetadata the ghost ring and index count toward usage
+// with the slot table they are sized from: with every entry pinned, usage is
+// the pinned charge plus the table plus the bytes the ghost allocated. The
+// ghost grows with the table, so a strict cache never goes over capacity for
+// it.
+TEST_F(S3FifoCacheTest, GhostChargedAsTableMetadata) {
+  for (bool strict : {false, true}) {
+    SCOPED_TRACE(strict ? "strict" : "not strict");
+    NewCache(/*capacity*/ 1 << 20, strict, kFullChargeCacheMetadata);
+    // Pinned usage includes each pinned entry's share of the table
+    // (TableChargeFor(1)), which the table's charge also covers.
+    auto expect_usage_counts_ghost = [this](size_t pinned_entries) {
+      EXPECT_GT(cache_->TEST_GetGhostBytes(), 0);
+      EXPECT_EQ(
+          cache_->GetUsage(),
+          cache_->GetPinnedUsage() -
+              pinned_entries * S3FifoCacheShard::TableChargeFor(1) +
+              S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()) +
+              cache_->TEST_GetGhostBytes());
+    };
+    expect_usage_counts_ghost(0);
+    const size_t empty_ghost = cache_->TEST_GetGhostBytes();
+    std::vector<S3FifoHandle*> pinned;
+    for (int i = 0; i < 3000; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 100, &h));
+      pinned.push_back(h);
+      ASSERT_LE(cache_->GetUsage(), size_t{1} << 20);
+    }
+    expect_usage_counts_ghost(pinned.size());
+    EXPECT_GT(cache_->TEST_GetGhostBytes(), empty_ghost);
+    for (S3FifoHandle* h : pinned) {
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+    // Unpinned and evicting: still within capacity under the strict limit.
+    for (int i = 0; i < 20000; ++i) {
+      ASSERT_OK(Insert("m" + std::to_string(i), /*charge*/ 100));
+      if (strict) {
+        ASSERT_LE(cache_->GetUsage(), size_t{1} << 20);
+      }
+    }
+    EXPECT_GT(cache_->TEST_GetGhostSize(), 0);
+  }
+}
+
+// With charge_ghost_metadata off the ghost still records victims and is sized
+// from the table, but its bytes stay out of usage: usage is the entries'
+// charge plus the slot table alone, after inserts and after a clear.
+TEST_F(S3FifoCacheTest, GhostChargeOptionOffLeavesGhostOutOfUsage) {
+  for (bool charge_ghost : {false, true}) {
+    SCOPED_TRACE(charge_ghost ? "ghost charged" : "ghost not charged");
+    NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kFullChargeCacheMetadata,
+             charge_ghost);
+    auto expected_meta = [&] {
+      return S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()) +
+             (charge_ghost ? cache_->TEST_GetGhostBytes() : 0);
+    };
+    std::vector<S3FifoHandle*> pinned;
+    for (int i = 0; i < 3000; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 100, &h));
+      pinned.push_back(h);
+    }
+    ASSERT_GT(cache_->TEST_GetGhostBytes(), 0);
+    // Pinned usage includes each pinned entry's share of the table
+    // (TableChargeFor(1)), which expected_meta() also covers.
+    EXPECT_EQ(cache_->GetUsage(),
+              cache_->GetPinnedUsage() -
+                  pinned.size() * S3FifoCacheShard::TableChargeFor(1) +
+                  expected_meta());
+    for (S3FifoHandle* h : pinned) {
+      EXPECT_FALSE(cache_->Release(h, true, false));
+    }
+    for (int i = 0; i < 20000; ++i) {
+      ASSERT_OK(Insert("m" + std::to_string(i), /*charge*/ 100));
+    }
+    EXPECT_GT(cache_->TEST_GetGhostSize(), 0);
+    cache_->EraseUnRefEntries();
+    EXPECT_EQ(cache_->GetUsage(), expected_meta());
+  }
+}
+
+// A table out of free slots grows past slots that entries erased while pinned
+// still hold (InsertItem step 6). When that growth step is large (above 1/16
+// of the capacity, as a ghost ring doubling is for small entries) and does not
+// fit, the insert evicts one entry, as step 4 does, and grows only if the step
+// then fits (a small step evicts for the whole step; see
+// NonStrictKeepsCachingPinnedInsertsPastCapacity). A step that doubles the
+// ghost ring is charged for the whole new ring, so evicting for all of it
+// would flush the shard. Here a 130,000-byte shard
+// of 16-byte entries parks at such a step (step 4 cannot afford it); with 700
+// entries pinned and erased, a refill runs into step 6. No insert takes away
+// more than a few entries.
+TEST_F(S3FifoCacheTest, GrowthPastHeldSlotsEvictsOneEntry) {
+  auto key = [](const std::string& prefix, int i) {
+    std::string k = prefix + std::to_string(i);
+    k.resize(16, '_');
+    return k;
+  };
+  for (bool strict : {false, true}) {
+    SCOPED_TRACE(strict ? "strict" : "not strict");
+    NewCache(/*capacity*/ 130000, strict, kFullChargeCacheMetadata);
+    for (int i = 0; i < 5000; ++i) {
+      ASSERT_OK(Insert(key("f", i), /*charge*/ 16));
+    }
+    std::vector<S3FifoHandle*> pinned;
+    for (int i = 4999; i >= 0 && pinned.size() < 700; --i) {
+      S3FifoHandle* h = Lookup(key("f", i));
+      if (h != nullptr) {
+        pinned.push_back(h);
+        Erase(key("f", i));
+      }
+    }
+    ASSERT_EQ(700, pinned.size());
+    size_t largest_drop = 0;
+    for (int i = 0; i < 3000; ++i) {
+      const size_t before = cache_->GetOccupancyCount();
+      ASSERT_OK(Insert(key("r", i), /*charge*/ 16));
+      const size_t after = cache_->GetOccupancyCount();
+      if (after < before) {
+        largest_drop = std::max(largest_drop, before - after);
+      }
+    }
+    EXPECT_LE(largest_drop, 3);
+    EXPECT_GT(cache_->GetOccupancyCount(), 900);
+    for (S3FifoHandle* h : pinned) {
+      cache_->Release(h, true, false);
+    }
+  }
+}
+
+// Without strict_capacity_limit, a shard over capacity because its entries
+// are pinned keeps caching new pinned inserts: the table grows past capacity
+// (unless usage_ would wrap), since eviction cannot make room. Without
+// metadata charge a step costs nothing. Under kFullChargeCacheMetadata the
+// table, and the ghost ring with it, keeps growing with the pinned entries, so
+// a later ring doubling is charged more than 1/16 of the capacity even for
+// 400-byte entries: there the one-entry eviction frees nothing, and the table
+// grows as for a small step. 4,000 inserts pass the 1024-to-2048 and
+// 2048-to-4096 ring doublings and stay below the table's limit of 4,096.
+TEST_F(S3FifoCacheTest, NonStrictKeepsCachingPinnedInsertsPastCapacity) {
+  struct Case {
+    CacheMetadataChargePolicy policy;
+    size_t capacity;
+    size_t charge;
+    int inserts;
+  };
+  for (const Case& c : {Case{kDontChargeCacheMetadata, 100, 10, 1000},
+                        Case{kFullChargeCacheMetadata, 256 << 10, 400, 1000},
+                        Case{kFullChargeCacheMetadata, 256 << 10, 400, 4000},
+                        Case{kFullChargeCacheMetadata, 256 << 10, 16, 4000}}) {
+    SCOPED_TRACE((c.policy == kFullChargeCacheMetadata ? "full charge, "
+                                                       : "no charge, ") +
+                 std::to_string(c.charge) + " x " + std::to_string(c.inserts));
+    NewCache(c.capacity, /*strict*/ false, c.policy);
+    std::vector<S3FifoHandle*> handles;
+    for (int i = 0; i < c.inserts; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("p" + std::to_string(i), c.charge, &h));
+      ASSERT_NE(nullptr, h);
+      handles.push_back(h);
+    }
+    const S3FifoCacheShard::Stats stats = cache_->GetStats();
+    EXPECT_EQ(0, stats.table_full_standalone);
+    EXPECT_EQ(0, stats.reclaim_wait_standalone);
+    EXPECT_EQ(c.inserts, cache_->GetOccupancyCount());
+    EXPECT_GT(cache_->GetUsage(), c.capacity);
+    for (S3FifoHandle* h : handles) {
+      cache_->Release(h, true, false);
+    }
+  }
+}
+
+// The same holds for overwrites of a pinned entry: the old copy stays pinned
+// and keeps its slot, so repeated overwrites of one key with a handle take
+// the table through step 6 like new inserts. An overwrite runs no eviction
+// there (it could pick the old copy), which frees nothing, so at a large step
+// it grows as an insert whose one-entry eviction freed nothing does. 4,000
+// overwrites of charge 16 under kFullChargeCacheMetadata pass the ring
+// doublings whose steps exceed 1/16 of the 256 KiB capacity.
+TEST_F(S3FifoCacheTest, NonStrictKeepsCachingPinnedOverwritesPastCapacity) {
+  for (size_t charge : {size_t{16}, size_t{400}}) {
+    SCOPED_TRACE("charge " + std::to_string(charge));
+    NewCache(/*capacity*/ 256 << 10, /*strict*/ false,
+             kFullChargeCacheMetadata);
+    std::vector<S3FifoHandle*> handles;
+    for (int i = 0; i < 4000; ++i) {
+      S3FifoHandle* h = nullptr;
+      ASSERT_OK(Insert("k", charge, &h));
+      ASSERT_NE(nullptr, h);
+      handles.push_back(h);
+    }
+    const S3FifoCacheShard::Stats stats = cache_->GetStats();
+    EXPECT_EQ(0, stats.table_full_standalone);
+    EXPECT_EQ(0, stats.reclaim_wait_standalone);
+    EXPECT_EQ(1, cache_->GetOccupancyCount());
+    EXPECT_GT(cache_->GetUsage(), size_t{256 << 10});
+    for (S3FifoHandle* h : handles) {
+      cache_->Release(h, true, false);
+    }
+  }
+}
+
+// A small growth step in step 6 (at most 1/16 of the capacity) that does not
+// fit evicts for the whole step, so under strict_capacity_limit the table
+// grows and the insert is cached. Here 1,000-byte entries fill a 1,000,000-byte
+// shard, and then tiny entries are inserted with a handle and erased while
+// pinned, so they hold slots for almost no charge. The table runs out of slots
+// at the 1024-to-2048 ghost ring doubling, a step of about 49 KB: more than
+// one large entry's charge, less than 1/16 of the capacity. Evicting one entry
+// there would leave the step unaffordable and hand inserts out uncached.
+TEST_F(S3FifoCacheTest, SmallGrowthStepEvictsForWholeStep) {
+  NewCache(/*capacity*/ 1000000, /*strict*/ true, kFullChargeCacheMetadata);
+  auto key = [](const std::string& prefix, int i) {
+    std::string k = prefix + std::to_string(i);
+    k.resize(16, '_');
+    return k;
+  };
+  for (int i = 0; i < 3000; ++i) {
+    ASSERT_OK(Insert(key("b", i), /*charge*/ 1000));
+  }
+  std::vector<S3FifoHandle*> pinned;
+  for (int i = 0; i < 3000; ++i) {
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert(key("t", i), /*charge*/ 1, &h));
+    ASSERT_NE(nullptr, h);
+    pinned.push_back(h);
+    Erase(key("t", i));
+  }
+  const S3FifoCacheShard::Stats stats = cache_->GetStats();
+  EXPECT_EQ(0, stats.table_full_standalone);
+  EXPECT_LE(cache_->GetUsage(), 1000000);
+  for (S3FifoHandle* h : pinned) {
+    cache_->Release(h, true, false);
+  }
+}
+
+// Under strict_capacity_limit the table grows only when the growth step fits.
+// With the ghost not charged, room for the table's share of the step is
+// enough, even for a step that also doubles the ghost ring.
+TEST_F(S3FifoCacheTest, GhostChargeOptionOffStrictGrowthNeedsOnlyTableRoom) {
+  NewCache(/*capacity*/ 1 << 20, /*strict*/ true, kFullChargeCacheMetadata,
+           /*charge_ghost_metadata*/ false);
+  std::vector<S3FifoHandle*> handles;
+  size_t entry_charge = 0;
+  // 2 pinned entries: the 3rd takes the 4-home table past its 3/5 load
+  // factor and grows it by one home.
+  for (int i = 0; i < 2; ++i) {
+    const size_t before = cache_->GetUsage();
+    S3FifoHandle* h = nullptr;
+    ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 1, &h));
+    entry_charge = cache_->GetUsage() - before;
+    handles.push_back(h);
+  }
+  ASSERT_EQ(4, cache_->GetTableAddressCount());
+  ASSERT_GT(S3FifoCacheShard::GhostChargeFor(5),
+            S3FifoCacheShard::GhostChargeFor(4));
+  const size_t capacity = cache_->GetUsage() + entry_charge +
+                          S3FifoCacheShard::TableChargeFor(5) -
+                          S3FifoCacheShard::TableChargeFor(4);
+  cache_->SetCapacity(capacity);
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert("k2", /*charge*/ 1, &h));
+  handles.push_back(h);
+  EXPECT_EQ(5, cache_->GetTableAddressCount());
+  EXPECT_EQ(capacity, cache_->GetUsage());
+  for (S3FifoHandle* p : handles) {
+    EXPECT_FALSE(cache_->Release(p, true, false));
+  }
+}
+
+// An entry that fits beside the initial table but not beside the table and
+// ghost never fits when the ghost is charged: the insert evicts nothing for
+// it, so the cached entries stay and it is not cached. With the ghost not
+// charged it fits once they are evicted. The key is 16 bytes, so it is stored
+// in the slot and adds no heap-key charge.
+TEST_F(S3FifoCacheTest, GhostChargeOptionDecidesNeverFits) {
+  const std::string key = "big_entry_key_16";
+  ASSERT_EQ(16, key.size());
+  for (bool charge_ghost : {false, true}) {
+    SCOPED_TRACE(charge_ghost ? "ghost charged" : "ghost not charged");
+    NewCache(/*capacity*/ 1000, /*strict*/ true, kFullChargeCacheMetadata,
+             charge_ghost);
+    ASSERT_OK(Insert("s0"));
+    ASSERT_OK(Insert("s1"));
+    ASSERT_EQ(4, cache_->GetTableAddressCount());
+    ASSERT_GT(S3FifoCacheShard::GhostChargeFor(4), 0);
+    EXPECT_OK(
+        Insert(key, /*charge*/ 1000 - S3FifoCacheShard::TableChargeFor(4)));
+    EXPECT_EQ(!charge_ghost, ContainsForTest(key));
+    EXPECT_EQ(charge_ghost, ContainsForTest("s0"));
+    EXPECT_EQ(charge_ghost, ContainsForTest("s1"));
+  }
+}
+
+#ifndef NDEBUG
+// The early refusal before Reclaim counts the ghost: a strict insert that fits
+// beside the initial table but not beside the table and its charged ghost is
+// refused without scanning the process's readers, even with a retired slot
+// waiting for reclamation.
+TEST_F(S3FifoCacheTest, GhostChargedNeverFittingInsertScansNoReaders) {
+  const std::string key = "big_entry_key_16";
+  ASSERT_EQ(16, key.size());
+  NewCache(/*capacity*/ 1000, /*strict*/ true, kFullChargeCacheMetadata,
+           /*charge_ghost*/ true);
+  ASSERT_OK(Insert("s0"));
+  ASSERT_OK(Insert("s1"));
+  ASSERT_EQ(4, cache_->GetTableAddressCount());
+  // Retired slot waiting: an erased entry's slot is retired after the shard
+  // mutex is released.
+  Erase("s0");
+  std::atomic<int> scans{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "S3FifoCacheShard::OldestAnnouncedEpoch",
+      [&](void*) { scans.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  EXPECT_OK(Insert(key, /*charge*/ 1000 - S3FifoCacheShard::TableChargeFor(4)));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(0, scans.load());
+  EXPECT_FALSE(ContainsForTest(key));
+  EXPECT_TRUE(ContainsForTest("s1"));
+}
+#endif  // !NDEBUG
+
+// Without metadata charging nothing is charged for the table or the ghost,
+// whatever charge_ghost_metadata says.
+TEST_F(S3FifoCacheTest, GhostChargeOptionIgnoredWithoutMetadataCharge) {
+  for (bool charge_ghost : {false, true}) {
+    SCOPED_TRACE(charge_ghost ? "ghost charged" : "ghost not charged");
+    NewCache(/*capacity*/ 1 << 20, /*strict*/ false, kDontChargeCacheMetadata,
+             charge_ghost);
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_OK(Insert("k" + std::to_string(i), /*charge*/ 100));
+    }
+    EXPECT_EQ(100 * 100, cache_->GetUsage());
+  }
+}
+
+// S3FifoCacheOptions::charge_ghost_metadata reaches every shard: an empty
+// two-shard cache charges each shard's initial table, plus its initial ghost
+// only when the option is on.
+TEST_F(S3FifoCacheTest, GhostChargeOptionReachesShards) {
+  NewCache(/*capacity*/ 1 << 19);
+  const size_t initial_homes = cache_->GetTableAddressCount();
+  const size_t table = S3FifoCacheShard::TableChargeFor(initial_homes);
+  const size_t ghost = S3FifoCacheShard::GhostChargeFor(initial_homes);
+  for (bool charge_ghost : {false, true}) {
+    SCOPED_TRACE(charge_ghost ? "ghost charged" : "ghost not charged");
+    S3FifoCacheOptions opts = TestS3FifoOptions(
+        /*capacity*/ 1 << 20, /*num_shard_bits*/ 1,
+        /*strict_capacity_limit*/ false, kFullChargeCacheMetadata);
+    opts.charge_ghost_metadata = charge_ghost;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache);
+    EXPECT_EQ(2 * (table + (charge_ghost ? ghost : 0)), cache->GetUsage());
+  }
+}
+
+// GetPrintableOptions shows charge_ghost_metadata, which decides whether
+// the ghost counts toward usage.
+TEST_F(S3FifoCacheTest, PrintableOptionsShowChargeGhostMetadata) {
+  for (bool charge_ghost : {false, true}) {
+    S3FifoCacheOptions opts = TestS3FifoOptions(
+        /*capacity*/ 1 << 20, /*num_shard_bits*/ 1,
+        /*strict_capacity_limit*/ false, kFullChargeCacheMetadata);
+    opts.charge_ghost_metadata = charge_ghost;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+    ASSERT_NE(nullptr, cache);
+    const std::string expected = std::string("    charge_ghost_metadata: ") +
+                                 (charge_ghost ? "1" : "0") + "\n";
+    EXPECT_NE(std::string::npos, cache->GetPrintableOptions().find(expected))
+        << cache->GetPrintableOptions();
+  }
+}
+
+// The figures the charge_ghost_metadata comment quotes: 24 to under 48 bytes
+// of ghost per entry the table holds at its load factor, about 71 bytes of
+// table per entry, and at most 1.5 MiB of ghost per shard.
+TEST_F(S3FifoCacheTest, GhostChargeOptionCommentFigures) {
+  for (size_t homes = 4; homes <= S3FifoCacheShard::kMaxLength; ++homes) {
+    const size_t entries = homes * 3 / 5;
+    const size_t ghost = S3FifoCacheShard::GhostChargeFor(homes);
+    ASSERT_GE(ghost, 24 * entries) << homes;
+    ASSERT_LT(ghost, 48 * entries) << homes;
+  }
+  const size_t max_entries = S3FifoCacheShard::kMaxLength * 3 / 5;
+  EXPECT_EQ(71, S3FifoCacheShard::TableChargeFor(S3FifoCacheShard::kMaxLength) /
+                    max_entries);
+  EXPECT_EQ(size_t{3} << 19,
+            S3FifoCacheShard::GhostChargeFor(S3FifoCacheShard::kMaxLength));
+}
+
+// InsertItem reuses the ghost index position it found before evicting only
+// when the eviction recorded no ghost: a recorded ghost can trim the key's own
+// record, or drop another record whose removal moves the key's index entry.
+// Here the key's own eviction trims its record: the ghost is at its bound of
+// 10 records with a the oldest, so a goes to probation.
+TEST_F(S3FifoCacheTest, GhostRecheckSeesOwnRecordTrimmed) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 9);
+  // Victims a, c0..c8: the ghost holds 10 records, a the oldest.
+  InsertN("x", 10);
+  ASSERT_EQ(10, cache_->TEST_GetGhostSize());
+  // Evicts x0, whose record trims a's.
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(InProbationForTest("a"));
+  EXPECT_EQ(10, cache_->TEST_GetGhostSize());
+}
+
+// As above, but the trimmed record is y's, older than a's and in the same
+// index cluster: dropping it shifts a's entry back one bucket, so the
+// position found before the eviction no longer holds it. a is still
+// remembered and goes to resident.
+TEST_F(S3FifoCacheTest, GhostRecheckSeesOwnRecordMoved) {
+  NewCache(/*capacity*/ 10);
+  // Ghost index homes depend on the ring, which the table sizes; this one
+  // holds the 10 entries of the shard throughout.
+  InsertN("w", 10);
+  const auto home = [this](const std::string& key) {
+    return cache_->TEST_GhostHome(S3FifoCacheShard::ComputeHash(key, 0));
+  };
+  std::string y;
+  for (int i = 0; y.empty(); ++i) {
+    const std::string k = "y" + std::to_string(i);
+    if (home(k) == home("a")) {
+      y = k;
+    }
+  }
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert(y));
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 8);
+  // Victims y, a, c0..c7: y's index entry is at a's home, a's after it.
+  InsertN("x", 10);
+  ASSERT_EQ(10, cache_->TEST_GetGhostSize());
+  ASSERT_EQ(home(y), home("a"));
+  // Evicts x0, whose record trims y's and shifts a's back.
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  // a's record was taken: after an Erase, a goes to probation.
+  Erase("a");
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(InProbationForTest("a"));
+}
+
+// As above, but nothing is evicted: the remembered key's insert grows the
+// table across a ghost ring doubling, which rehashes the index. v9 is still
+// remembered and goes to resident.
+TEST_F(S3FifoCacheTest, GhostRecheckSeesRingResize) {
+  NewCache(/*capacity*/ 10);
+  InsertN("v", 10);
+  // Victims v0..v9; the raised capacity then evicts nothing.
+  InsertN("w", 10);
+  ASSERT_EQ(10, cache_->TEST_GetGhostSize());
+  cache_->SetCapacity(1000);
+  const auto next_insert_doubles_ring = [this] {
+    const size_t used = cache_->GetTableAddressCount();
+    const size_t occupancy = cache_->GetOccupancyCount();
+    return (occupancy + 1) * 5 > used * 3 &&
+           S3FifoCacheShard::GhostRingLengthFor(used + 1) !=
+               S3FifoCacheShard::GhostRingLengthFor(used);
+  };
+  for (int i = 0; !next_insert_doubles_ring(); ++i) {
+    ASSERT_LT(i, 1000);
+    ASSERT_OK(Insert("f" + std::to_string(i)));
+  }
+  const size_t ghost_bytes = cache_->TEST_GetGhostBytes();
+  EXPECT_OK(Insert("v9"));
+  EXPECT_GT(cache_->TEST_GetGhostBytes(), ghost_bytes);
+  EXPECT_TRUE(ContainsForTest("v9"));
+  EXPECT_FALSE(InProbationForTest("v9"));
+  Erase("v9");
+  EXPECT_OK(Insert("v9"));
+  EXPECT_TRUE(InProbationForTest("v9"));
+}
+
+// A key readmitted from the ghost with a handle joins resident, so its pin
+// is not counted as pinned probation charge, neither when inserted nor when
+// released lock-free.
+TEST_F(S3FifoCacheTest, GhostReadmissionWithHandleIsNotProbationPin) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 99);
+  EXPECT_OK(Insert("x"));
+  ASSERT_FALSE(ContainsForTest("a"));
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert("a", /*charge*/ 1, &h));
+  ASSERT_FALSE(InProbationForTest("a"));
+  EXPECT_EQ(cache_->TEST_GetProbationUsage(),
+            cache_->TEST_GetProbationUnpinnedUsage());
+  EXPECT_FALSE(
+      cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false));
+  EXPECT_EQ(cache_->TEST_GetProbationUsage(),
+            cache_->TEST_GetProbationUnpinnedUsage());
+}
+
+// A probation victim larger than the shard (admitted over capacity with a
+// handle, without strict_capacity_limit) is not remembered: its record could
+// never fit the ghost's charge bound, and recording it would drop every
+// other record first.
+TEST_F(S3FifoCacheTest, OversizedProbationVictimKeepsGhost) {
+  NewCache(/*capacity*/ 100);
+  InsertN("k", 100);
+  InsertN("m", 50);
+  S3FifoHandle* h = nullptr;
+  ASSERT_OK(Insert("big", /*charge*/ 150, &h));
+  EXPECT_FALSE(
+      cache_->Release(h, /*useful*/ true, /*erase_if_last_ref*/ false));
+  const size_t ghost = cache_->TEST_GetGhostSize();
+  ASSERT_GE(ghost, 50);
+  // Evicts "big" from probation. The emptied shard's table shrinks, and the
+  // ghost's count bound with it, so only the oldest records may go.
+  EXPECT_OK(Insert("z"));
+  ASSERT_FALSE(ContainsForTest("big"));
+  EXPECT_GT(cache_->TEST_GetGhostSize(), 0);
+  EXPECT_LE(cache_->TEST_GetGhostSize(), ghost);
+  EXPECT_OK(Insert("m49"));
+  EXPECT_FALSE(InProbationForTest("m49"));
+}
+
+// EraseUnRefEntries leaves no entry, so the table shrinks to its initial
+// homes and the ghost with it: keys evicted before the clear are forgotten
+// and come back through probation.
+TEST_F(S3FifoCacheTest, EraseUnRefEntriesShrinksGhostWithTable) {
+  NewCache(/*capacity*/ 100);
+  InsertN("k", 100);
+  // Evicts k0..k99 from probation, remembering them.
+  InsertN("m", 100);
+  ASSERT_GT(cache_->TEST_GetGhostSize(), 2);
+  cache_->EraseUnRefEntries();
+  EXPECT_EQ(0, cache_->GetOccupancyCount());
+  EXPECT_EQ(4, cache_->GetTableAddressCount());
+  EXPECT_LE(cache_->TEST_GetGhostSize(),
+            S3FifoCacheShard::GhostRingLengthFor(4));
+  EXPECT_OK(Insert("k0"));
+  EXPECT_TRUE(InProbationForTest("k0"));
+}
+
+// A readmitted key's record stops counting toward the ghost's charge bound
+// at once, not only when it reaches the ring head. 880 small entries in
+// resident; L0..L8 (charge 100) evicted in turn, L5 readmitted, then L9 and
+// L10 evicted: 11 records of which 10 are live, 1000 of charge, which fits
+// capacity, so L0 is still remembered.
+TEST_F(S3FifoCacheTest, GhostReadmissionReleasesCharge) {
+  NewCache(/*capacity*/ 1000);
+  for (int i = 0; i < 880; i++) {
+    const std::string r = "r" + std::to_string(i);
+    EXPECT_OK(Insert(r));
+    HitNTimes(r, 2);
+  }
+  // L1 promotes every r and evicts L0; each later L evicts the one before.
+  for (int i = 0; i < 10; i++) {
+    EXPECT_OK(Insert("L" + std::to_string(i), /*charge*/ 100));
+  }
+  ASSERT_EQ(9, cache_->TEST_GetGhostSize());
+  // A ghost hit: resident pays (r0..r79), L5 goes to resident.
+  EXPECT_OK(Insert("L5", /*charge*/ 100));
+  EXPECT_FALSE(InProbationForTest("L5"));
+  // Each evicts the L before it from probation: L9, then L10.
+  EXPECT_OK(Insert("L10", /*charge*/ 100));
+  EXPECT_OK(Insert("L11", /*charge*/ 100));
+  EXPECT_EQ(11, cache_->TEST_GetGhostSize());
+  EXPECT_OK(Insert("L0", /*charge*/ 100));
+  EXPECT_TRUE(ContainsForTest("L0"));
+  EXPECT_FALSE(InProbationForTest("L0"));
+
+  // The other readmission path: a's insert evicts c0 from probation, whose
+  // record makes InsertItem look a up again (GhostTake).
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 9);
+  EXPECT_OK(Insert("x"));
+  ASSERT_EQ(1, cache_->TEST_GetGhostCharge());
+  EXPECT_OK(Insert("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  // Records: a (consumed) and c0.
+  EXPECT_EQ(2, cache_->TEST_GetGhostSize());
+  EXPECT_EQ(1, cache_->TEST_GetGhostCharge());
+}
+
 // A slotless insert (a charge of 4 GiB or more, handed out standalone) adds
 // nothing to probation, so it does not count toward the queue choice: with
 // probation's small entries under budget, resident pays for it. Counting it
@@ -3226,6 +4031,305 @@ TEST_F(S3FifoCacheTest, OccupancyLimitChargeEvictionComparesCharge) {
   EXPECT_TRUE(ContainsForTest("big"));
 }
 
+// As above, but the remembered key's own insert finds the table emptied, so
+// step 3 shrinks it, here only down to a slot still held by an erased pinned
+// entry: the ring keeps its length (no resize), while the smaller table's
+// count bound trims the oldest records, k0's among them. k0 goes to
+// probation.
+TEST_F(S3FifoCacheTest, GhostRecheckSeesShrinkTrim) {
+  NewCache(/*capacity*/ 100);
+  // Victims k0..k99: 100 records in a 128-slot ring, k0 the oldest.
+  InsertN("k", 200);
+  ASSERT_EQ(100, cache_->TEST_GetGhostSize());
+  // Pin an entry whose slot keeps 111 to 149 homes, whose ring is still 128
+  // slots but whose count bound is under 100.
+  S3FifoHandle* pinned = nullptr;
+  std::string pinned_key;
+  for (int i = 100; i < 200 && pinned == nullptr; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    S3FifoHandle* h = Lookup(key);
+    ASSERT_NE(nullptr, h);
+    const size_t slot = cache_->TEST_IndexOf(h);
+    if (slot >= 112 && slot <= 150) {
+      pinned = h;
+      pinned_key = key;
+    } else {
+      cache_->Release(h, true, false);
+    }
+  }
+  ASSERT_NE(nullptr, pinned);
+  for (int i = 100; i < 200; ++i) {
+    Erase("k" + std::to_string(i));
+  }
+  ASSERT_EQ(0, cache_->GetOccupancyCount());
+  const size_t ghost_bytes = cache_->TEST_GetGhostBytes();
+  EXPECT_OK(Insert("k0"));
+  EXPECT_LT(cache_->GetTableAddressCount(), 160);
+  EXPECT_EQ(ghost_bytes, cache_->TEST_GetGhostBytes());
+  EXPECT_LT(cache_->TEST_GetGhostSize(), 100);
+  EXPECT_TRUE(InProbationForTest("k0"));
+  EXPECT_TRUE(cache_->Release(pinned, true, false));
+}
+
+// The ghost ring keeps the newest records across growth and a wrap of the
+// ring: after 100 probation victims with room for 40, the newest victim is
+// readmitted to resident and one dropped earlier is not.
+TEST_F(S3FifoCacheTest, GhostRingWrapsKeepingNewestRecords) {
+  NewCache(/*capacity*/ 40);
+  InsertN("k", 40);
+  InsertN("m", 100);
+  // Victims k0..k39 then m0..m59; the ghost remembers m20..m59.
+  EXPECT_EQ(40, cache_->TEST_GetGhostSize());
+  EXPECT_OK(Insert("m59"));
+  EXPECT_TRUE(ContainsForTest("m59"));
+  EXPECT_FALSE(InProbationForTest("m59"));
+  EXPECT_OK(Insert("m19"));
+  EXPECT_TRUE(InProbationForTest("m19"));
+}
+
+// The ghost is keyed on 32 bits of the key's hash (GhostHash), so a different
+// key with a remembered hash is readmitted to resident, at freq 0.
+TEST_F(S3FifoCacheTest, GhostHashCollisionAdmitsToResident) {
+  NewCache(/*capacity*/ 10);
+  constexpr UniqueId64x2 kHash = {12345, 0};
+  auto insert_with_hash = [&](const std::string& key) {
+    return cache_->Insert(key, kHash, nullptr, &kNoopCacheItemHelper, 1,
+                          nullptr, Cache::Priority::LOW);
+  };
+  EXPECT_OK(insert_with_hash("a"));
+  InsertN("c", 9);
+  // Evicts a, remembering kHash.
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_OK(insert_with_hash("b"));
+  EXPECT_TRUE(ContainsForTest("b"));
+  EXPECT_FALSE(InProbationForTest("b"));
+}
+
+// A placeholder insert (zero charge, kNoopCacheItemHelper), as
+// CacheWithSecondaryAdapter uses to record recent use, neither takes nor
+// leaves a ghost: readmission credit waits for the real entry.
+TEST_F(S3FifoCacheTest, GhostIgnoresPlaceholderInserts) {
+  NewCache(/*capacity*/ 10);
+  EXPECT_OK(Insert("a"));
+  InsertN("c", 9);
+  // Evicts a, remembering it.
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_OK(Insert("a", /*charge*/ 0));
+  EXPECT_TRUE(InProbationForTest("a"));
+  Erase("a");
+  EXPECT_OK(Insert("a"));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+}
+
+// Under kFullChargeCacheMetadata a key that is not 16 bytes is charged as
+// metadata, so a placeholder's total charge is not 0. Insert and probation
+// eviction must still both treat it as a placeholder: it neither takes nor
+// leaves a ghost.
+TEST_F(S3FifoCacheTest, GhostIgnoresPlaceholderWithChargedHeapKey) {
+  NewCache(/*capacity*/ 8192, /*strict*/ false, kFullChargeCacheMetadata);
+  int filler = 0;
+  // Inserts charge-100 entries until key is evicted; returns whether it was.
+  auto fill_until_evicted = [&](const std::string& key) {
+    for (int i = 0; i < 1000 && ContainsForTest(key); ++i) {
+      EXPECT_OK(Insert("f" + std::to_string(filler++), /*charge*/ 100));
+    }
+    return !ContainsForTest(key);
+  };
+  // Insert side: a remembered key inserted as a placeholder stays in
+  // probation and leaves the ghost for the real entry.
+  EXPECT_OK(Insert("a", /*charge*/ 100));
+  ASSERT_TRUE(fill_until_evicted("a"));
+  EXPECT_OK(Insert("a", /*charge*/ 0));
+  EXPECT_TRUE(InProbationForTest("a"));
+  Erase("a");
+  EXPECT_OK(Insert("a", /*charge*/ 100));
+  EXPECT_TRUE(ContainsForTest("a"));
+  EXPECT_FALSE(InProbationForTest("a"));
+  // Eviction side: a placeholder evicted from probation leaves no ghost, so
+  // the real entry starts in probation.
+  EXPECT_OK(Insert("p", /*charge*/ 0));
+  ASSERT_TRUE(fill_until_evicted("p"));
+  EXPECT_OK(Insert("p", /*charge*/ 100));
+  EXPECT_TRUE(InProbationForTest("p"));
+}
+
+// End to end through the Cache interface: a key read once per scan longer
+// than the cache misses forever without the ghost queue. With it, the
+// second miss lands in resident and every later read hits despite scans.
+TEST_F(S3FifoCacheTest, GhostKeepsSlowReuseKeyAcrossScans) {
+  S3FifoCacheOptions opts = TestS3FifoOptions(
+      /*capacity*/ 100, /*num_shard_bits*/ 0, /*strict_capacity_limit*/ false,
+      kDontChargeCacheMetadata);
+  std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+  ASSERT_NE(nullptr, cache);
+  auto access = [&](const std::string& key) {
+    Cache::Handle* h = cache->Lookup(key);
+    if (h != nullptr) {
+      cache->Release(h);
+      return true;
+    }
+    EXPECT_OK(cache->Insert(key, nullptr, &kNoopCacheItemHelper, 1));
+    return false;
+  };
+  int hits = 0;
+  int scanned = 0;
+  for (int round = 0; round < 5; round++) {
+    if (access("hot")) {
+      hits++;
+    }
+    for (int i = 0; i < 150; i++) {
+      EXPECT_FALSE(access("s" + std::to_string(scanned++)));
+    }
+  }
+  // Misses in rounds 0 and 1, hits in rounds 2 to 4.
+  EXPECT_EQ(3, hits);
+}
+
+// Friend of S3FifoGhostIndex: forwards its test-only members.
+class S3FifoGhostIndexTest : public testing::Test {
+ protected:
+  using S3FifoGhostIndex = s3fifo_cache::S3FifoGhostIndex;
+  static void Reset(S3FifoGhostIndex* index, size_t max_entries) {
+    index->Reset(max_entries);
+  }
+  static size_t Home(const S3FifoGhostIndex& index, uint32_t hash) {
+    return index.Home(hash);
+  }
+  static bool Erase(S3FifoGhostIndex* index, uint32_t hash) {
+    return index->Erase(hash);
+  }
+  // Sizes the index for max_entries as a shard's ring resize does.
+  template <typename Remap>
+  static void Resize(S3FifoGhostIndex* index, size_t max_entries, Remap remap) {
+    const int bits = S3FifoGhostIndex::BitsFor(max_entries);
+    index->Rehash(S3FifoGhostIndex::EmptyTable(bits), bits, remap);
+  }
+};
+
+// The ghost index (open addressing, backward-shift deletion) agrees with a
+// map under random sets, erases and resizes, including overwrites and
+// clusters, with every position it reports the last one set for its hash.
+TEST_F(S3FifoGhostIndexTest, MatchesReferenceMap) {
+  const uint64_t seed = static_cast<uint64_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
+  SCOPED_TRACE("seed " + std::to_string(seed));
+  Random64 rnd(seed);
+  for (uint32_t universe : {uint32_t{40}, uint32_t{0}}) {
+    S3FifoGhostIndex index;
+    std::unordered_map<uint32_t, uint32_t> ref;
+    size_t max_entries = 16;
+    Reset(&index, max_entries);
+    for (int op = 0; op < 200000; op++) {
+      const uint32_t hash = universe
+                                ? static_cast<uint32_t>(rnd.Uniform(universe))
+                                : static_cast<uint32_t>(rnd.Next());
+      const uint64_t kind = rnd.Uniform(10);
+      if (kind < 5) {
+        if (ref.size() < max_entries || ref.count(hash) > 0) {
+          const uint32_t pos = static_cast<uint32_t>(rnd.Uniform(1u << 20));
+          index.Set(hash, pos);
+          ref[hash] = pos;
+        }
+      } else if (kind < 8) {
+        EXPECT_EQ(ref.erase(hash) > 0, Erase(&index, hash));
+      } else if (kind < 9) {
+        const size_t i = index.Find(hash);
+        auto it = ref.find(hash);
+        ASSERT_EQ(it != ref.end(), i != S3FifoGhostIndex::kNotFound);
+        if (i != S3FifoGhostIndex::kNotFound) {
+          EXPECT_EQ(it->second, index.PosAt(i));
+          if (rnd.OneIn(2)) {
+            index.EraseAt(i);
+            ref.erase(it);
+          }
+        }
+      } else if (max_entries < 1024 && rnd.OneIn(500)) {
+        // Grow, remapping every position as a ring doubling does.
+        max_entries *= 2;
+        Resize(&index, max_entries, [](uint32_t pos) { return pos ^ 1u; });
+        for (auto& kv : ref) {
+          kv.second ^= 1u;
+        }
+      }
+      ASSERT_EQ(ref.size(), index.size());
+    }
+    for (const auto& kv : ref) {
+      const size_t i = index.Find(kv.first);
+      ASSERT_NE(S3FifoGhostIndex::kNotFound, i);
+      EXPECT_EQ(kv.second, index.PosAt(i));
+    }
+  }
+}
+
+// Erasing from the middle of a cluster keeps every entry behind it, from
+// the same home and from the next one, findable.
+TEST_F(S3FifoGhostIndexTest, EraseKeepsClusterFindable) {
+  S3FifoGhostIndex index;
+  Reset(&index, 16);
+  std::vector<uint32_t> same_home;
+  std::vector<uint32_t> next_home;
+  const size_t home = Home(index, 0);
+  for (uint32_t h = 1; same_home.size() < 4 || next_home.size() < 2; h++) {
+    if (Home(index, h) == home && same_home.size() < 4) {
+      same_home.push_back(h);
+    } else if (Home(index, h) == home + 1 && next_home.size() < 2) {
+      next_home.push_back(h);
+    }
+  }
+  uint32_t pos = 0;
+  for (uint32_t h : same_home) {
+    index.Set(h, pos++);
+  }
+  for (uint32_t h : next_home) {
+    index.Set(h, pos++);
+  }
+  EXPECT_TRUE(Erase(&index, same_home[1]));
+  EXPECT_TRUE(Erase(&index, same_home[0]));
+  EXPECT_EQ(S3FifoGhostIndex::kNotFound, index.Find(same_home[0]));
+  EXPECT_EQ(S3FifoGhostIndex::kNotFound, index.Find(same_home[1]));
+  pos = 0;
+  for (uint32_t h : same_home) {
+    if (h != same_home[0] && h != same_home[1]) {
+      ASSERT_NE(S3FifoGhostIndex::kNotFound, index.Find(h));
+      EXPECT_EQ(pos, index.PosAt(index.Find(h)));
+    }
+    pos++;
+  }
+  for (uint32_t h : next_home) {
+    ASSERT_NE(S3FifoGhostIndex::kNotFound, index.Find(h));
+    EXPECT_EQ(pos++, index.PosAt(index.Find(h)));
+  }
+  EXPECT_EQ(4u, index.size());
+}
+
+// The ghost ring can grow after its head has wrapped, once a raised capacity
+// lets the shard, and so the ghost bound, grow. Index entries must move with
+// their records: keys trimmed after the growth are forgotten, and the newest
+// victim is still remembered.
+TEST_F(S3FifoCacheTest, GhostRingGrowthAfterWrapKeepsPositions) {
+  NewCache(/*capacity*/ 20);
+  InsertN("a", 20);
+  // Victims a0..a19 and b0..b39; the ghost remembers b20..b39, and its head
+  // (sequence 40) has wrapped the 32-record ring (position 8).
+  InsertN("b", 60);
+  ASSERT_EQ(20, cache_->TEST_GetGhostSize());
+  cache_->SetCapacity(200);
+  InsertN("c", 180);
+  // Victims b40..b59 and c0..c179 grow the ghost to 200 records (the ring
+  // doubles three times, first with its head at sequence 40), and the trim
+  // then drops b20..b39.
+  InsertN("d", 200);
+  ASSERT_EQ(200, cache_->TEST_GetGhostSize());
+  EXPECT_OK(Insert("b30"));
+  EXPECT_TRUE(InProbationForTest("b30"));
+  EXPECT_OK(Insert("c179"));
+  EXPECT_TRUE(ContainsForTest("c179"));
+  EXPECT_FALSE(InProbationForTest("c179"));
+}
+
 // An entry larger than the whole probation budget inserts when the
 // shard has room, takes its room from probation first and from resident
 // only for the remainder, then waits in probation over budget and is
@@ -3289,6 +4393,152 @@ TEST_F(S3FifoCacheTest, ZeroBudgetMixedChargesKeepPromotion) {
   EXPECT_FALSE(ContainsForTest("d"));
   EXPECT_TRUE(ContainsForTest("f"));
   EXPECT_EQ(7, cache_->GetUsage());
+}
+
+// Readmission under mixed charges: a probation victim much larger than the
+// other entries (but within the shard) is remembered and readmitted, then
+// survives a mixed-charge cold stream.
+TEST_F(S3FifoCacheTest, GhostReadmitsLargeVictim) {
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("a", /*charge*/ 20));
+  InsertN("c", 80);
+  EXPECT_OK(Insert("x"));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_OK(Insert("a", /*charge*/ 20));
+  EXPECT_FALSE(InProbationForTest("a"));
+  for (int i = 0; i < 200; i++) {
+    EXPECT_OK(Insert("d" + std::to_string(i), (i % 2) ? 15 : 1));
+    ASSERT_LE(cache_->GetUsage(), 100);
+  }
+  EXPECT_TRUE(ContainsForTest("a"));
+}
+
+// The ghost queue is bounded by charge (one shard's worth of victims)
+// and by record count (the table size), whichever is tighter.
+TEST_F(S3FifoCacheTest, GhostBoundedByChargeAndCount) {
+  // Many small resident entries, large victims: the charge bound binds.
+  // An occupancy-only bound (881 records) would keep all 49 victims here.
+  NewCache(/*capacity*/ 1000);
+  for (int i = 0; i < 880; i++) {
+    std::string r = "r" + std::to_string(i);
+    EXPECT_OK(Insert(r));
+    HitNTimes(r, 2);
+  }
+  for (int i = 0; i < 50; i++) {
+    EXPECT_OK(Insert("L" + std::to_string(i), /*charge*/ 100));
+  }
+  EXPECT_EQ(881, cache_->GetOccupancyCount());
+  EXPECT_EQ(10, cache_->TEST_GetGhostSize());
+  // L0 is 49 large victims back, far beyond one shard of charge: not
+  // readmitted. L45 is within it: readmitted.
+  EXPECT_OK(Insert("L0", /*charge*/ 100));
+  EXPECT_TRUE(InProbationForTest("L0"));
+  EXPECT_OK(Insert("L45", /*charge*/ 100));
+  EXPECT_TRUE(ContainsForTest("L45"));
+  EXPECT_FALSE(InProbationForTest("L45"));
+
+  // One large resident entry, small victims: the count bound binds. A
+  // charge-only bound would keep 100 records here.
+  NewCache(/*capacity*/ 100);
+  EXPECT_OK(Insert("big", /*charge*/ 80));
+  HitNTimes("big", 2);
+  InsertN("c", 1000);
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_EQ(21, cache_->GetOccupancyCount());
+  EXPECT_EQ(21, cache_->TEST_GetGhostSize());
+}
+
+// A growth step that doubles the ghost ring costs 24 bytes per ring slot. With
+// tiny entries, evicting for it would empty most of the shard: on every refill
+// (non-strict, which then does not grow) or for good (strict, left holding
+// fewer entries than before). The insert evicts one entry instead, as at the
+// table's limit, and the table stays put at its load factor until there is
+// room for the step.
+TEST_F(S3FifoCacheTest, UnaffordableGhostDoublingDoesNotFlushShard) {
+  // At each capacity the table stops at 1708 homes, where the next step would
+  // double the ring from 1024 to 2048 slots (+24,576 bytes). At 120,000 bytes
+  // the step can never fit; from 122,086 it fits once 16-byte entries are
+  // evicted for it (all 1024 of them at 122,100).
+  for (size_t capacity : {120000, 122100, 123500, 130000}) {
+    for (bool strict : {false, true}) {
+      S3FifoCacheOptions opts = TestS3FifoOptions(
+          capacity, /*num_shard_bits*/ 0, strict, kFullChargeCacheMetadata);
+      std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+      ASSERT_NE(nullptr, cache);
+      size_t min_occupancy = std::numeric_limits<size_t>::max();
+      for (int i = 0; i < 5000; ++i) {
+        char key[17];
+        snprintf(key, sizeof(key), "%016d", i);
+        ASSERT_OK(cache->Insert(Slice(key, 16), nullptr, &kNoopCacheItemHelper,
+                                /*charge*/ 16));
+        if (i >= 2000) {
+          min_occupancy = std::min(min_occupancy, cache->GetOccupancyCount());
+        }
+        ASSERT_LE(cache->GetUsage(), cache->GetCapacity());
+      }
+      EXPECT_GE(min_occupancy, 1000)
+          << "capacity " << capacity << " strict " << strict;
+    }
+  }
+}
+
+// A victim with the largest charge a slot holds (UINT32_MAX; anything larger
+// is standalone and never a victim) is remembered at that charge, so it
+// still fits the charge bound next to another such victim and is readmitted
+// to resident.
+TEST_F(S3FifoCacheTest, GhostKeepsMaxSlotChargeVictim) {
+  if (sizeof(size_t) < 8) {
+    ROCKSDB_GTEST_BYPASS("charges over 4 GiB need a 64-bit size_t");
+    return;
+  }
+  constexpr size_t kMaxSlotCharge = std::numeric_limits<uint32_t>::max();
+  // Raised by SetCapacity, which reserves nothing, so the test does not
+  // map a large table (Windows commits the whole reservation).
+  NewCache(/*capacity*/ 1 << 20);
+  cache_->SetCapacity(2 * kMaxSlotCharge);
+  EXPECT_OK(Insert("r"));
+  HitNTimes("r", 2);
+  EXPECT_OK(Insert("big", kMaxSlotCharge));
+  // Promotes r and evicts big, remembering it.
+  EXPECT_OK(Insert("filler", kMaxSlotCharge));
+  EXPECT_FALSE(ContainsForTest("big"));
+  EXPECT_EQ(1, cache_->TEST_GetGhostSize());
+  // Evicts filler, remembering it too: the two records stay within capacity,
+  // so big is still remembered.
+  EXPECT_OK(Insert("big", kMaxSlotCharge));
+  EXPECT_TRUE(ContainsForTest("big"));
+  EXPECT_FALSE(InProbationForTest("big"));
+}
+
+// A victim with the largest charge a slot holds (UINT32_MAX) counts in full
+// toward the ghost's charge bound: two of them exceed a 6 GiB capacity, so
+// the older is dropped and is not readmitted to resident.
+TEST_F(S3FifoCacheTest, GhostChargeBoundCountsMaxSlotCharge) {
+  if (sizeof(size_t) < 8) {
+    ROCKSDB_GTEST_BYPASS("charges over 4 GiB need a 64-bit size_t");
+    return;
+  }
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kMaxSlotCharge = std::numeric_limits<uint32_t>::max();
+  NewCache(/*capacity*/ 1 << 20);
+  cache_->SetCapacity(6 * kGiB);
+  // Small hot entries keep occupancy, the ghost's count bound, above its
+  // record count, so only the charge bound drops records.
+  for (int i = 0; i < 3; ++i) {
+    const std::string key = "r" + std::to_string(i);
+    EXPECT_OK(Insert(key));
+    HitNTimes(key, 2);
+  }
+  EXPECT_OK(Insert("a", kMaxSlotCharge));
+  // Evicts a, remembering it.
+  EXPECT_OK(Insert("b", kMaxSlotCharge));
+  EXPECT_FALSE(ContainsForTest("a"));
+  EXPECT_EQ(1, cache_->TEST_GetGhostSize());
+  // Evicts b. a and b together are over capacity, so a is dropped.
+  EXPECT_OK(Insert("c", kMaxSlotCharge));
+  EXPECT_EQ(1, cache_->TEST_GetGhostSize());
+  EXPECT_OK(Insert("a", kMaxSlotCharge));
+  EXPECT_TRUE(InProbationForTest("a"));
 }
 
 // Under a workload whose charges span 4 to 20000 (beyond three orders
@@ -5168,11 +6418,11 @@ TEST_F(S3FifoCacheTest, EraseUnRefEntriesShrinksEmptyTable) {
   EXPECT_EQ(highest - 1, cache_->GetTableAddressCount());
   EXPECT_TRUE(cache_->TEST_FreeListMatchesTable());
   // Pinned usage includes the detached entry's share of the table
-  // (TableChargeFor(1)), which the table's charge also covers.
+  // (TableChargeFor(1)), which the metadata charge also covers.
   EXPECT_EQ(
       cache_->GetUsage(),
       cache_->GetPinnedUsage() - S3FifoCacheShard::TableChargeFor(1) +
-          S3FifoCacheShard::TableChargeFor(cache_->GetTableAddressCount()));
+          S3FifoCacheShard::MetaChargeFor(cache_->GetTableAddressCount()));
 
   EXPECT_TRUE(cache_->Release(pinned, true, false));
   cache_->EraseUnRefEntries();
