@@ -746,8 +746,9 @@ class ColumnFamilyData {
     return ioptions_.cf_allow_ingest_behind || ioptions_.allow_ingest_behind;
   }
 
-  // Per-CF reader-writer lock that serializes IngestExternalFiles with range
-  // tombstone conversion.
+  // Per-CF reader-writer lock that serializes IngestExternalFiles and file
+  // drops (DeleteFilesInRanges, FIFO compaction) with range tombstone
+  // conversion.
   port::RWMutex& GetIngestSstLock() { return ingest_sst_lock_; }
 
  private:
@@ -891,8 +892,10 @@ class ColumnFamilyData {
 
   std::atomic<uint64_t> next_epoch_number_;
 
-  // Used to synchronize IngestExternalFile with range tombstone conversion. See
-  // also Memtable::ingest_seqno_barrier_.
+  // Taken in read mode by IngestExternalFiles() and by file drops
+  // (DeleteFilesInRanges(), FIFO compaction), and tried in write mode by range
+  // tombstone conversion. See also MemTable::ingest_seqno_barrier_ and
+  // MemTable::ingest_version_barrier_.
   port::RWMutex ingest_sst_lock_;
 };
 
