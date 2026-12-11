@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -16,6 +18,7 @@
 #include "db/db_test_util.h"
 #include "db/memtable.h"
 #include "db/range_del_aggregator.h"
+#include "db/write_batch_internal.h"
 #include "memory/arena.h"
 #include "port/stack_trace.h"
 #include "rocksdb/memtablerep.h"
@@ -1161,6 +1164,761 @@ TEST_F(DBMemTableTest, VectorConcurrentInsert) {
   ASSERT_OK(Flush(0));
   ASSERT_OK(Flush(1));
 }
+
+// A minimal key-owning MemTableRep, backed by a std::map keyed by internal
+// key, to exercise the OwnsKeys() interface (AllocateWithKey / GetEntries /
+// EntryView / Iterator::entry / IsKeyPinned) and the MemTable plumbing for
+// key-owning reps without depending on a production rep. Like a rep that
+// rebuilds keys, it hands out keys that stay valid only until its iterator
+// moves or the GetEntries() callback returns, so a reader that keeps a key
+// longer reads overwritten bytes.
+namespace {
+// Test-only counter: how many times the owning read path (GetEntries) ran.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_owning_get_entries_calls{0};
+// Test-only counter: how many entries the owning write path (AllocateWithKey)
+// allocated. Stays 0 when the memtable falls back to a skip list.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_owning_allocate_with_key_calls{0};
+// Test-only counter: how many inserts used an insert hint.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_owning_insert_with_hint_calls{0};
+
+class OwningMapRep;
+// Test-only: the most recently created OwningMapRep, so a test can corrupt its
+// stored entries.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<OwningMapRep*> g_last_owning_rep{nullptr};
+
+class OwningMapRep : public MemTableRep {
+ public:
+  // The test always uses the default bytewise comparator, so order internal
+  // keys with it directly (user key ascending, then sequence number and type
+  // descending) rather than through the passed-in comparator.
+  // With use_default_get_entries, GetEntries() is the MemTableRep default,
+  // which reads through Iterator::entry().
+  OwningMapRep(const MemTableRep::KeyComparator& /*cmp*/, Allocator* allocator,
+               bool use_default_get_entries)
+      : MemTableRep(allocator),
+        ikc_(BytewiseComparator()),
+        entries_(KeyCmp{&ikc_}),
+        use_default_get_entries_(use_default_get_entries) {
+    g_last_owning_rep.store(this);
+  }
+
+  ~OwningMapRep() override {
+    OwningMapRep* self = this;
+    g_last_owning_rep.compare_exchange_strong(self, nullptr);
+  }
+
+  bool OwnsKeys() const override { return true; }
+
+  size_t NumEntriesForTesting() const { return entries_.size(); }
+
+  // Flips the first value byte of every stored entry (after the one-byte
+  // varint32 value length), so the entry checksums no longer match.
+  void CorruptStoredValuesForTesting() {
+    for (auto& entry : entries_) {
+      entry.second[1] ^= 0x01;
+    }
+  }
+
+  KeyHandle AllocateWithKey(const Slice& user_key, uint64_t packed_seq_type,
+                            size_t value_part_len, char** value_part) override {
+    g_owning_allocate_with_key_calls.fetch_add(1);
+    pending_key_.assign(user_key.data(), user_key.size());
+    PutFixed64(&pending_key_, packed_seq_type);
+    char* buf = allocator_->Allocate(value_part_len);
+    pending_value_part_ = buf;
+    pending_value_part_len_ = value_part_len;
+    *value_part = buf;
+    return static_cast<KeyHandle>(buf);
+  }
+
+  void Insert(KeyHandle handle) override { InsertKey(handle); }
+
+  bool InsertKeyWithHint(KeyHandle handle, void** /*hint*/) override {
+    g_owning_insert_with_hint_calls.fetch_add(1);
+    return InsertKey(handle);
+  }
+
+  bool InsertKey(KeyHandle handle) override {
+    assert(static_cast<char*>(handle) == pending_value_part_);
+    (void)handle;
+    entries_[pending_key_] =
+        std::string(pending_value_part_, pending_value_part_len_);
+    return true;
+  }
+
+  bool Contains(const char* key) const override {
+    return entries_.count(GetLengthPrefixedSlice(key).ToString()) > 0;
+  }
+
+  void Get(const LookupKey& /*k*/, void* /*callback_args*/,
+           bool (* /*callback_func*/)(void* arg, const char* entry)) override {
+    assert(false);  // key-owning reps are read through GetEntries().
+  }
+
+  void GetEntries(const LookupKey& k, void* callback_args,
+                  bool (*callback_func)(void* arg,
+                                        const EntryView& entry)) override {
+    g_owning_get_entries_calls.fetch_add(1);
+    if (use_default_get_entries_) {
+      MemTableRep::GetEntries(k, callback_args, callback_func);
+      return;
+    }
+    const Slice user_key = k.user_key();
+    std::string key_copy;
+    for (Map::const_iterator it =
+             entries_.lower_bound(k.internal_key().ToString());
+         it != entries_.end() && ExtractUserKey(it->first) == user_key; ++it) {
+      key_copy = it->first;
+      const bool keep_going = callback_func(
+          callback_args, EntryView{Slice(key_copy), it->second.data()});
+      // The key is valid only during the callback.
+      std::fill(key_copy.begin(), key_copy.end(), 'x');
+      if (!keep_going) {
+        break;
+      }
+    }
+  }
+
+  size_t ApproximateMemoryUsage() override { return 0; }
+
+  MemTableRep::Iterator* GetIterator(Arena* arena) override {
+    if (arena != nullptr) {
+      void* mem = arena->AllocateAligned(sizeof(Iter));
+      return new (mem) Iter(&entries_);
+    }
+    return new Iter(&entries_);
+  }
+
+ private:
+  struct KeyCmp {
+    const InternalKeyComparator* ikc;
+    bool operator()(const std::string& a, const std::string& b) const {
+      return ikc->Compare(a, b) < 0;
+    }
+  };
+  using Map = std::map<std::string, std::string, KeyCmp>;
+
+  class Iter : public MemTableRep::Iterator {
+   public:
+    explicit Iter(const Map* m) : map_(m), it_(m->end()) {}
+    bool Valid() const override { return it_ != map_->end(); }
+    const char* key() const override { return key_buf_.data(); }
+    EntryView entry() const override {
+      return EntryView{Slice(key_buf_), it_->second.data()};
+    }
+    bool IsKeyPinned() const override { return false; }
+    void Next() override {
+      ++it_;
+      RebuildKey();
+    }
+    void Prev() override {
+      if (it_ == map_->begin()) {
+        it_ = map_->end();
+      } else {
+        --it_;
+      }
+      RebuildKey();
+    }
+    void Seek(const Slice& internal_key, const char* memtable_key) override {
+      const Slice target = memtable_key != nullptr
+                               ? GetLengthPrefixedSlice(memtable_key)
+                               : internal_key;
+      it_ = map_->lower_bound(target.ToString());
+      RebuildKey();
+    }
+    void SeekForPrev(const Slice& internal_key,
+                     const char* memtable_key) override {
+      const Slice target = memtable_key != nullptr
+                               ? GetLengthPrefixedSlice(memtable_key)
+                               : internal_key;
+      it_ = map_->lower_bound(target.ToString());
+      if (!Valid()) {
+        SeekToLast();
+      } else if (it_->first != target.ToString()) {
+        Prev();
+      } else {
+        RebuildKey();
+      }
+    }
+    void SeekToFirst() override {
+      it_ = map_->begin();
+      RebuildKey();
+    }
+    void SeekToLast() override {
+      it_ = map_->empty() ? map_->end() : std::prev(map_->end());
+      RebuildKey();
+    }
+
+   private:
+    // Overwrites the previous key in place, so a key from an earlier position
+    // that a reader kept now reads the current key's bytes.
+    void RebuildKey() {
+      if (Valid()) {
+        key_buf_.assign(it_->first);
+      } else {
+        key_buf_.clear();
+      }
+    }
+
+    const Map* map_;
+    Map::const_iterator it_;
+    std::string key_buf_;
+  };
+
+  InternalKeyComparator ikc_;
+  Map entries_;
+  std::string pending_key_;
+  char* pending_value_part_ = nullptr;
+  size_t pending_value_part_len_ = 0;
+  bool use_default_get_entries_;
+};
+
+class OwningMapRepFactory : public MemTableRepFactory {
+ public:
+  using MemTableRepFactory::CreateMemTableRep;
+  MemTableRep* CreateMemTableRep(const MemTableRep::KeyComparator& cmp,
+                                 Allocator* allocator,
+                                 const SliceTransform* /*transform*/,
+                                 Logger* /*logger*/) override {
+    return new OwningMapRep(cmp, allocator, use_default_get_entries_);
+  }
+  const char* Name() const override { return "OwningMapRepFactory"; }
+  bool IsInsertConcurrentlySupported() const override { return false; }
+  bool OwnsKeys() const override { return true; }
+
+ protected:
+  bool use_default_get_entries_ = false;
+};
+
+// Its reps use the default MemTableRep::GetEntries().
+class OwningMapRepFactoryWithDefaultGetEntries : public OwningMapRepFactory {
+ public:
+  OwningMapRepFactoryWithDefaultGetEntries() {
+    use_default_get_entries_ = true;
+  }
+  const char* Name() const override {
+    return "OwningMapRepFactoryWithDefaultGetEntries";
+  }
+};
+
+// Builds key-owning reps but reports MemTableRepFactory::OwnsKeys() as false,
+// like a factory that forgot to override it.
+class OwningMapRepFactoryNotReportingOwnsKeys : public OwningMapRepFactory {
+ public:
+  const char* Name() const override {
+    return "OwningMapRepFactoryNotReportingOwnsKeys";
+  }
+  bool OwnsKeys() const override { return false; }
+};
+
+// Claims concurrent insert support, so DB::Open accepts
+// allow_concurrent_memtable_write = true and MemTable's own fallback decides.
+template <class Base>
+class ClaimsConcurrentInserts : public Base {
+ public:
+  const char* Name() const override { return "ClaimsConcurrentInserts"; }
+  bool IsInsertConcurrentlySupported() const override { return true; }
+};
+
+// Options whose memtables use `factory`, single-writer as key-owning reps
+// require, with the test rep's call counters reset.
+Options OwningRepOptions(Options options,
+                         std::shared_ptr<MemTableRepFactory> factory) {
+  options.memtable_factory = std::move(factory);
+  options.allow_concurrent_memtable_write = false;
+  g_owning_get_entries_calls.store(0);
+  g_owning_allocate_with_key_calls.store(0);
+  g_owning_insert_with_hint_calls.store(0);
+  return options;
+}
+}  // namespace
+
+TEST_F(DBMemTableTest, OwnsKeysRoundTrip) {
+  // Also with the default MemTableRep::GetEntries().
+  const std::shared_ptr<MemTableRepFactory> factories[] = {
+      std::make_shared<OwningMapRepFactory>(),
+      std::make_shared<OwningMapRepFactoryWithDefaultGetEntries>()};
+  for (const auto& factory : factories) {
+    SCOPED_TRACE(factory->Name());
+    Options options = OwningRepOptions(CurrentOptions(), factory);
+    // Exercise VerifyEntryChecksum(EntryView) on the owning read path.
+    options.memtable_protection_bytes_per_key = 8;
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("b", "vb1"));
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Put("c", "vc"));
+    ASSERT_OK(Put("b", "vb2"));  // overwrite; newest version wins
+    // A point read of "b" must go past the Merge to the Put below it.
+    ASSERT_OK(Merge("b", "m"));
+
+    ASSERT_EQ("va", Get("a"));
+    ASSERT_EQ("vb2,m", Get("b"));
+    ASSERT_EQ("vc", Get("c"));
+    // The key-owning write and read paths were actually used.
+    ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+    ASSERT_GT(g_owning_get_entries_calls.load(), 0);
+
+    // Forward iteration returns keys in order through the EntryView path.
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    std::string order;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      order += it->key().ToString() + "=" + it->value().ToString() + ";";
+    }
+    ASSERT_OK(it->status());
+    ASSERT_EQ("a=va;b=vb2,m;c=vc;", order);
+
+    // So does reverse iteration. DB-level SeekForPrev() reaches the rep as
+    // Seek() then Prev(), so the rep's own SeekForPrev() is not exercised.
+    order.clear();
+    for (it->SeekToLast(); it->Valid(); it->Prev()) {
+      order += it->key().ToString() + "=" + it->value().ToString() + ";";
+    }
+    ASSERT_OK(it->status());
+    ASSERT_EQ("c=vc;b=vb2,m;a=va;", order);
+    it->SeekForPrev("bb");
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("b", it->key().ToString());
+    it.reset();
+
+    // Flush reads the memtable through unpinned keys (IsKeyPinned()==false).
+    ASSERT_OK(Flush());
+    ASSERT_EQ("vb2,m", Get("b"));
+  }
+}
+
+TEST_F(DBMemTableTest, OwnsKeysRangeDeletion) {
+  // Range deletions go to range_del_table_, a skip list, even when the
+  // point-key rep owns its keys; reads combine the two.
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb1"));
+  ASSERT_OK(Put("c", "vc"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "a", "c"));
+  ASSERT_OK(Put("b", "vb2"));
+  ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+
+  auto check = [&]() {
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ("vb2", Get("b"));
+    ASSERT_EQ("vc", Get("c"));
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    std::string order;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      order += it->key().ToString() + "=" + it->value().ToString() + ";";
+    }
+    ASSERT_OK(it->status());
+    ASSERT_EQ("b=vb2;c=vc;", order);
+  };
+  check();
+  ASSERT_OK(Flush());
+  check();
+}
+
+TEST_F(DBMemTableTest, OwnsKeysPinDataCopiesUnpinnedKeys) {
+  // The rep's keys stay valid only until its iterator moves, and it reports
+  // them as not pinned, so with pin_data DBIter must still copy each key
+  // rather than keep a pointer to it.
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  DestroyAndReopen(options);
+
+  std::vector<std::string> expected;
+  for (int i = 0; i < 50; ++i) {
+    expected.push_back(Key(i));
+    ASSERT_OK(Put(expected.back(), "v"));
+  }
+
+  ReadOptions read_options;
+  read_options.pin_data = true;
+  std::unique_ptr<Iterator> it(db_->NewIterator(read_options));
+  std::vector<std::string> keys;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    std::string pinned;
+    ASSERT_OK(it->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+    ASSERT_EQ("0", pinned);
+    keys.push_back(it->key().ToString());
+  }
+  ASSERT_OK(it->status());
+  ASSERT_EQ(expected, keys);
+}
+
+TEST_F(DBMemTableTest, OwnsKeysDetectsCorruptionThroughEntryView) {
+  // With memtable_protection_bytes_per_key, MemTable verifies each entry's
+  // checksum against the rep's stored key and value part (the EntryView
+  // overload of VerifyEntryChecksum), on point reads and when an iterator
+  // moves.
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  options.memtable_protection_bytes_per_key = 8;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb"));
+  OwningMapRep* rep = g_last_owning_rep.load();
+  ASSERT_NE(nullptr, rep);
+  rep->CorruptStoredValuesForTesting();
+
+  std::string value;
+  ASSERT_EQ(Status::kCorruption, db_->Get(ReadOptions(), "a", &value).code());
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  it->SeekToFirst();
+  ASSERT_FALSE(it->Valid());
+  ASSERT_EQ(Status::kCorruption, it->status().code());
+}
+
+TEST_F(DBMemTableTest, OwnsKeysReadsMergeOnBlobDirectWriteValue) {
+  // With blob direct write, the memtable holds a blob reference as the base
+  // value of a merge until a flush. Reads fetch the base value from the blob
+  // file, taking the reference from the entry's value part, which a key-owning
+  // rep stores apart from the key.
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.min_blob_size = 32;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  // At least min_blob_size, so direct write stores it in a blob file.
+  const std::string base_value(96, 'b');
+  ASSERT_OK(Put("key", base_value));
+  ASSERT_OK(Merge("key", "op"));
+  ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+
+  ASSERT_EQ(base_value + ",op", Get("key"));
+
+  std::vector<PinnableSlice> operands(2);
+  GetMergeOperandsOptions merge_operands_options;
+  merge_operands_options.expected_max_number_of_operands = 2;
+  int number_of_operands = 0;
+  ASSERT_OK(db_->GetMergeOperands(
+      ReadOptions(), db_->DefaultColumnFamily(), "key", operands.data(),
+      &merge_operands_options, &number_of_operands));
+  ASSERT_EQ(2, number_of_operands);
+  ASSERT_EQ(base_value, operands[0].ToString());
+  ASSERT_EQ("op", operands[1].ToString());
+}
+
+TEST_F(DBMemTableTest, OwnsKeysFallsBackForIncompatibleOptions) {
+  // Each option needs the encoded-entry layout, so a key-owning rep must fall
+  // back to a skip list at creation (see CreateMemTableRepWithFallback), also
+  // when its factory does not report OwnsKeys().
+  const std::shared_ptr<MemTableRepFactory> factories[] = {
+      std::make_shared<OwningMapRepFactory>(),
+      std::make_shared<OwningMapRepFactoryNotReportingOwnsKeys>()};
+  struct Case {
+    const char* name;
+    void (*set)(Options&);
+  };
+  static const Case kCases[] = {
+      {"inplace_update_support",
+       [](Options& o) { o.inplace_update_support = true; }},
+      {"paranoid_memory_checks",
+       [](Options& o) {
+         o.memtable_protection_bytes_per_key = 8;
+         o.paranoid_memory_checks = true;
+       }},
+      {"memtable_verify_per_key_checksum_on_seek",
+       [](Options& o) {
+         o.memtable_protection_bytes_per_key = 8;
+         o.memtable_verify_per_key_checksum_on_seek = true;
+       }},
+  };
+  for (const auto& factory : factories) {
+    for (const auto& c : kCases) {
+      SCOPED_TRACE(std::string(factory->Name()) + " / " + c.name);
+      Options options = OwningRepOptions(CurrentOptions(), factory);
+      c.set(options);
+      DestroyAndReopen(options);
+
+      ASSERT_OK(Put("k", "v1"));
+      ASSERT_OK(Put("k", "v2"));
+      ASSERT_EQ("v2", Get("k"));
+      ASSERT_OK(Flush());
+      ASSERT_EQ("v2", Get("k"));
+      // Fallback: the owning rep's write and read paths are never exercised (a
+      // positive signal, not just the absence of an ASan report).
+      ASSERT_EQ(0, g_owning_allocate_with_key_calls.load());
+      ASSERT_EQ(0, g_owning_get_entries_calls.load());
+    }
+  }
+
+  // allow_concurrent_memtable_write also falls back, for a factory that claims
+  // concurrent insert support (DB::Open rejects the option for one that does
+  // not).
+  const std::shared_ptr<MemTableRepFactory> concurrent_factories[] = {
+      std::make_shared<ClaimsConcurrentInserts<OwningMapRepFactory>>(),
+      std::make_shared<
+          ClaimsConcurrentInserts<OwningMapRepFactoryNotReportingOwnsKeys>>()};
+  for (size_t i = 0; i < std::size(concurrent_factories); ++i) {
+    SCOPED_TRACE("allow_concurrent_memtable_write, factory " +
+                 std::to_string(i));
+    Options options = CurrentOptions();
+    options.memtable_factory = concurrent_factories[i];
+    options.allow_concurrent_memtable_write = true;
+    g_owning_get_entries_calls.store(0);
+    g_owning_allocate_with_key_calls.store(0);
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("k", "v"));
+    ASSERT_EQ("v", Get("k"));
+    ASSERT_EQ(0, g_owning_allocate_with_key_calls.load());
+    ASSERT_EQ(0, g_owning_get_entries_calls.load());
+  }
+
+  // Without such an option, the rep is used even though its factory does not
+  // report OwnsKeys().
+  Options options = OwningRepOptions(
+      CurrentOptions(),
+      std::make_shared<OwningMapRepFactoryNotReportingOwnsKeys>());
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  ASSERT_EQ("v", Get("k"));
+  ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+}
+
+TEST_F(DBMemTableTest, OwnsKeysFallsBackForUserTimestamp) {
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  // A user comparator with timestamps forces the skip-list fallback. Without
+  // it, the key-owning write path makes MaybeUpdateNewestUDT store a pointer
+  // into the caller's WriteBatch key buffer, which is freed when the write
+  // returns; the next write's MaybeUpdateNewestUDT() (and, with
+  // persist_user_defined_timestamps = false, GetNewestUDT() at flush) then
+  // reads freed memory (heap-use-after-free under ASan).
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  auto encode_ts = [](uint64_t v) {
+    std::string ts;
+    PutFixed64(&ts, v);
+    return ts;
+  };
+  // Two separate writes, so the first WriteBatch buffer is freed before the
+  // second write reads the newest-UDT pointer.
+  ASSERT_OK(db_->Put(WriteOptions(), "k1", encode_ts(10), "v1"));
+  ASSERT_OK(db_->Put(WriteOptions(), "k2", encode_ts(11), "v2"));
+  ASSERT_OK(Flush());
+
+  // The rep owns keys, but the timestamp comparator forced a skip-list
+  // fallback, so the owning write and read paths are never used.
+  ASSERT_EQ(0, g_owning_allocate_with_key_calls.load());
+  ASSERT_EQ(0, g_owning_get_entries_calls.load());
+}
+
+TEST_F(DBMemTableTest, OwnsKeysSkipsMemPurge) {
+  // Counts flushes started because a memtable filled up, the only reason for
+  // which FlushJob::Run tries MemPurge.
+  class WriteBufferFullFlushCounter : public EventListener {
+   public:
+    void OnFlushBegin(DB* /*db*/, const FlushJobInfo& info) override {
+      if (info.flush_reason == FlushReason::kWriteBufferFull) {
+        count.fetch_add(1);
+      }
+    }
+    std::atomic<int> count{0};
+  };
+  // MemPurge does not make a key-owning rep fall back. With a threshold of 1.0
+  // and one flushed memtable, FlushJob::MemPurgeDecider would sample the
+  // memtable through UniqueRandomSample(), which parses encoded entries, so
+  // FlushJob::Run must skip MemPurge for it. Cover MemPurge enabled at open
+  // and enabled later with SetOptions() (the threshold is mutable).
+  for (const bool set_at_open : {true, false}) {
+    SCOPED_TRACE(set_at_open ? "set at open" : "set with SetOptions()");
+    std::shared_ptr<WriteBufferFullFlushCounter> listener =
+        std::make_shared<WriteBufferFullFlushCounter>();
+    Options options = OwningRepOptions(CurrentOptions(),
+                                       std::make_shared<OwningMapRepFactory>());
+    options.write_buffer_size = 64 << 10;
+    options.listeners.push_back(listener);
+    options.experimental_mempurge_threshold = set_at_open ? 1.0 : 0.0;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put(Key(0), "v"));
+    // The active memtable really does own its keys.
+    ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+
+    std::atomic<int> mempurge_runs{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::FlushJob:MemPurgeSuccessful",
+        [&](void*) { mempurge_runs.fetch_add(1); });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::FlushJob:MemPurgeUnsuccessful",
+        [&](void*) { mempurge_runs.fetch_add(1); });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    if (!set_at_open) {
+      ASSERT_OK(db_->SetOptions({{"experimental_mempurge_threshold", "1.0"}}));
+    }
+    // Fill the memtable so it is flushed as full (a manual Flush() never tries
+    // MemPurge), and stop before the next memtable fills up too.
+    const std::string value(1024, 'v');
+    for (int i = 1; i < 100; ++i) {
+      ASSERT_OK(Put(Key(i), value));
+    }
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    // The key-owning memtable reached FlushJob::Run's MemPurge check, and its
+    // OwnsKeys() guard skipped MemPurge.
+    ASSERT_EQ(1, listener->count.load());
+    ASSERT_EQ(0, mempurge_runs.load());
+    ASSERT_EQ("v", Get(Key(0)));
+    ASSERT_EQ(value, Get(Key(99)));
+  }
+}
+
+TEST_F(DBMemTableTest, OwnsKeysSkipsBatchedMultiGet) {
+  // The batched memtable lookup reads encoded entries, so MemTable::MultiGet
+  // must look up keys of a key-owning rep one at a time (through GetEntries).
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  options.memtable_batch_lookup_optimization = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb1"));
+  ASSERT_OK(Put("b", "vb2"));
+  ASSERT_OK(Put("c", "vc"));
+  g_owning_get_entries_calls.store(0);
+  ASSERT_EQ(MultiGet({"a", "b", "c", "d"}),
+            std::vector<std::string>({"va", "vb2", "vc", "NOT_FOUND"}));
+  ASSERT_GT(g_owning_get_entries_calls.load(), 0);
+}
+
+TEST_F(DBMemTableTest, OwnsKeysSkipsInsertHints) {
+  // A key-owning rep's key_slice aliases the caller's key buffer, so MemTable
+  // must not store its prefix in insert_hints_ (it would dangle after the
+  // write): with an insert-hint prefix extractor, every insert goes through
+  // InsertKey().
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  options.memtable_insert_with_hint_prefix_extractor.reset(
+      NewFixedPrefixTransform(1));
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a1", "v1"));
+  ASSERT_OK(Put("a2", "v2"));
+  ASSERT_OK(Put("b1", "v3"));
+  ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+  ASSERT_EQ(0, g_owning_insert_with_hint_calls.load());
+  ASSERT_EQ("v1", Get("a1"));
+  ASSERT_EQ("v2", Get("a2"));
+  ASSERT_EQ("v3", Get("b1"));
+}
+
+TEST_F(DBMemTableTest, OwnsKeysAbandonsHandleOnProtectionFailure) {
+  // When the write's protection check fails, MemTable::Add returns before
+  // Insert*(), abandoning the handle from AllocateWithKey(): the entry never
+  // becomes visible. (The DB then stops accepting writes, as for any
+  // corruption detected during a write.)
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  DestroyAndReopen(options);
+
+  WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                   /*protection_bytes_per_key=*/8, /*default_cf_ts_sz=*/0);
+  ASSERT_OK(batch.Put("k", "value"));
+  // Corrupt the last byte of the value (the last byte of the batch) after the
+  // protection info was computed.
+  const Slice contents = WriteBatchInternal::Contents(&batch);
+  ASSERT_FALSE(contents.empty());
+  const_cast<char*>(contents.data())[contents.size() - 1] ^= 0x01;
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  ASSERT_EQ(Status::kCorruption, db_->Write(write_options, &batch).code());
+  // The owning write path ran (AllocateWithKey) before the check failed, and
+  // the handle never reached the rep.
+  ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+  OwningMapRep* rep = g_last_owning_rep.load();
+  ASSERT_NE(nullptr, rep);
+  ASSERT_EQ(0, rep->NumEntriesForTesting());
+
+  ASSERT_EQ("NOT_FOUND", Get("k"));
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  it->SeekToFirst();
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+}
+
+TEST_F(DBMemTableTest, OwnsKeysCountsSuccessiveMerges) {
+  // With max_successive_merges = 2, the third Merge finds two merge operands
+  // in the memtable (MemTable::CountSuccessiveMergeEntries, which reads keys
+  // through Iterator::entry() for a key-owning rep) and writes the merged
+  // value instead of another operand.
+  Options options = OwningRepOptions(CurrentOptions(),
+                                     std::make_shared<OwningMapRepFactory>());
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.max_successive_merges = 2;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Merge("k", "a"));
+  ASSERT_OK(Merge("k", "b"));
+  ASSERT_OK(Merge("k", "c"));
+  ASSERT_GT(g_owning_allocate_with_key_calls.load(), 0);
+  ASSERT_EQ("a,b,c", Get("k"));
+  // Newest first: the merged value, then the two earlier operands.
+  ASSERT_EQ("[ a,b,c, b, a ]", AllEntriesFor("k"));
+}
+
+TEST_F(DBMemTableTest, DefaultGetEntriesDecodesEncodedEntries) {
+  // The default GetEntries() reads through the default Iterator::entry(),
+  // which decodes the encoded entry that key() points to, and offers every
+  // version of the key while the callback returns true.
+  InternalKeyComparator ikc(BytewiseComparator());
+  MemTable::KeyComparator cmp(ikc);
+  Arena arena;
+  std::unique_ptr<MemTableRep> rep(SkipListFactory().CreateMemTableRep(
+      cmp, &arena, /*transform=*/nullptr, /*logger=*/nullptr));
+  using Entries = std::vector<std::pair<std::string, std::string>>;
+  Entries expected;
+  for (const SequenceNumber seq : {SequenceNumber{5}, SequenceNumber{6}}) {
+    const std::string internal_key =
+        InternalKey("k", seq, kTypeValue).Encode().ToString();
+    const std::string value = "v" + std::to_string(seq);
+    std::string encoded;
+    PutLengthPrefixedSlice(&encoded, internal_key);
+    PutLengthPrefixedSlice(&encoded, value);
+    char* buf = nullptr;
+    KeyHandle handle = rep->Allocate(encoded.size(), &buf);
+    memcpy(buf, encoded.data(), encoded.size());
+    rep->Insert(handle);
+    // Newest first.
+    expected.insert(expected.begin(), {internal_key, value});
+  }
+
+  Entries seen;
+  rep->GetEntries(LookupKey("k", kMaxSequenceNumber), &seen,
+                  [](void* arg, const MemTableRep::EntryView& entry) {
+                    static_cast<Entries*>(arg)->emplace_back(
+                        entry.internal_key.ToString(),
+                        GetLengthPrefixedSlice(entry.value_part).ToString());
+                    return true;
+                  });
+  ASSERT_EQ(expected, seen);
+}
+
+// The MemTableRep key comparator exposes the wrapped user comparator so a rep
+// can check it was given a comparator it supports.
+TEST_F(DBMemTableTest, KeyComparatorExposesUserComparator) {
+  InternalKeyComparator ikc(BytewiseComparator());
+  MemTable::KeyComparator cmp(ikc);
+  const MemTableRep::KeyComparator& base = cmp;
+  ASSERT_EQ(base.user_comparator(), BytewiseComparator());
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

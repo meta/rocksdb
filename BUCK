@@ -162,6 +162,7 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "memtable/hash_skiplist_rep.cc",
         "memtable/skiplistrep.cc",
         "memtable/sorted_hash_rep.cc",
+        "memtable/trie_rep.cc",
         "memtable/vectorrep.cc",
         "memtable/wbwi_memtable.cc",
         "memtable/write_buffer_manager.cc",
@@ -5791,6 +5792,12 @@ cpp_unittest_wrapper(name="trie_index_db_test",
 
 cpp_unittest_wrapper(name="trie_index_test",
             srcs=["utilities/trie_index/trie_index_test.cc"],
+            deps=[":rocksdb_test_lib"],
+            extra_compiler_flags=[])
+
+
+cpp_unittest_wrapper(name="trie_rep_test",
+            srcs=["memtable/trie_rep_test.cc"],
             deps=[":rocksdb_test_lib"],
             extra_compiler_flags=[])
 
