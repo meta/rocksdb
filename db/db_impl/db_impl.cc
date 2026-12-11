@@ -3500,6 +3500,9 @@ InternalIterator* DBImpl::NewInternalIterator(
       }
       merge_iter_builder.AddPointAndTombstoneIterator(
           mem_iter, std::move(mem_tombstone_iter));
+      if (super_version->mem->HeadMarksEnabled()) {
+        merge_iter_builder.AddHeadMarkMemTable(super_version->mem);
+      }
     } else {
       merge_iter_builder.AddIterator(mem_iter);
     }
@@ -7490,6 +7493,11 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
+void DBImpl::RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  cfd->mem()->BumpIngestVersionBarrier(cfd->current()->GetVersionNumber());
+}
+
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
@@ -7523,6 +7531,16 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
   std::set<FileMetaData*> deleted_files;
   JobContext job_context(next_job_id_.fetch_add(1), true);
   {
+    // Like a file ingestion, the drop takes ingest_sst_lock before the DB
+    // mutex. It holds the lock until it raises the Version barrier below (see
+    // RaiseVersionBarrierAfterFileDrop()). A dropped range tombstone can make
+    // older keys visible again, so the head marks of the memtables are
+    // cleared and the new Version is recorded as for a file ingestion (see
+    // MemTableHeadMark). No scan publishes a mark while the lock is held. A
+    // read unlock never waits, so the drop releases the lock with the DB mutex
+    // held, before the cleanup that follows.
+    port::RWMutex& ingest_sst_lock = cfd->GetIngestSstLock();
+    ingest_sst_lock.ReadLock();
     InstrumentedMutexLock l(&mutex_);
     Version* input_version = cfd->current();
 
@@ -7583,17 +7601,23 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                        cfd->GetFullHistoryTsLow());
     }
     if (edit.GetDeletedFiles().empty()) {
+      ingest_sst_lock.ReadUnlock();
       job_context.Clean();
       return status;
     }
     input_version->Ref();
+    cfd->ClearHeadMarks();
     status = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                     &mutex_, directories_.GetDbDir());
     if (status.ok()) {
+      cfd->RecordFileChangeForHeadMarks(cfd->current()->GetVersionNumber(),
+                                        /*seqno=*/0);
       InstallSuperVersionAndScheduleWork(
           cfd, job_context.superversion_contexts.data(),
           /*defer_snapshot_refresh=*/false);
+      RaiseVersionBarrierAfterFileDrop(cfd);
     }
+    ingest_sst_lock.ReadUnlock();
     for (auto* deleted_file : deleted_files) {
       deleted_file->being_compacted = false;
     }
@@ -9252,6 +9276,13 @@ Status DBImpl::CommitFileIngestionHandles(
         if (barrier > 0) {
           cfd->mem()->BumpIngestSeqnoBarrier(barrier);
         }
+        // The ingested keys go to older levels, possibly at sequence number
+        // 0, and skip the memtable write path that shortens a mark covering
+        // them. A mark moves the seek in older levels past every key in its
+        // usable range, so it would hide them (see MemTableHeadMark). The
+        // ingest_sst_lock read lock stays held until the ingestion state is
+        // recorded below, so no scan publishes a mark before that.
+        cfd->ClearHeadMarks();
       }
     }
     if (status.ok()) {
@@ -9366,6 +9397,8 @@ Status DBImpl::CommitFileIngestionHandles(
           auto* cfd = job->GetColumnFamilyData();
           cfd->mem()->BumpIngestVersionBarrier(
               cfd->current()->GetVersionNumber());
+          cfd->RecordFileChangeForHeadMarks(cfd->current()->GetVersionNumber(),
+                                            job->MaxAssignedSequenceNumber());
         }
       }
     }

@@ -349,6 +349,9 @@ const std::vector<std::pair<Tickers, std::string>> TickersNameMap = {
     {REMOTE_COMPACT_BLOB_RESULT_DECLINED_COUNT,
      "rocksdb.remote.compact.blob.result.declined.count"},
     {BLOB_DB_DROPPED_BLOB_READ_COUNT, "rocksdb.blobdb.dropped.blob.read.count"},
+    {READ_PATH_HEAD_MARKS_PUBLISHED, "rocksdb.read.path.head.marks.published"},
+    {READ_PATH_HEAD_MARKS_REFUSED, "rocksdb.read.path.head.marks.refused"},
+    {READ_PATH_HEAD_MARK_SEEKS, "rocksdb.read.path.head.mark.seeks"},
 };
 
 const std::vector<std::pair<Histograms, std::string>> HistogramsNameMap = {

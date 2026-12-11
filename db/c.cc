@@ -11060,6 +11060,16 @@ rocksdb_options_get_range_tombstone_conversion_cache_invalidation_threshold(
   return opt->rep.range_tombstone_conversion_cache_invalidation_threshold;
 }
 
+void rocksdb_options_set_range_conversion_head_marks(rocksdb_options_t* opt,
+                                                     unsigned char v) {
+  opt->rep.range_conversion_head_marks = v;
+}
+
+unsigned char rocksdb_options_get_range_conversion_head_marks(
+    rocksdb_options_t* opt) {
+  return opt->rep.range_conversion_head_marks;
+}
+
 void rocksdb_options_set_cf_allow_ingest_behind(rocksdb_options_t* opt,
                                                 unsigned char v) {
   opt->rep.cf_allow_ingest_behind = v;

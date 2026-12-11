@@ -342,6 +342,9 @@ void MemTableListVersion::AddIterators(
       }
       merge_iter_builder->AddPointAndTombstoneIterator(
           mem_iter_guard.release(), std::move(mem_tombstone_iter));
+      if (m->HeadMarksEnabled()) {
+        merge_iter_builder->AddHeadMarkMemTable(m);
+      }
     }
   }
 }

@@ -159,6 +159,9 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
   // prefix_seek_opt_in_only should force total_order_seek whereever the caller
   // is duplicating the original ReadOptions
   assert(!ioptions.prefix_seek_opt_in_only || read_options.total_order_seek);
+  if (mutable_cf_options.range_conversion_head_marks) {
+    InitHeadMarks(read_options, cfd);
+  }
   if (active_mem_) {
     // FIXME: GetEarliestSequenceNumber() may return a seqno that is one smaller
     // than the smallest seqno in the memtable. This violates its comment and
@@ -240,6 +243,7 @@ void DBIter::Next() {
   local_stats_.skip_count_--;
   num_internal_keys_skipped_ = 0;
   iter_step_since_seek_++;
+  head_mark_candidate_ = false;
   bool ok = true;
   if (direction_ == kReverse) {
     is_key_seqnum_zero_ = false;
@@ -1279,11 +1283,18 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
 
     if (timestamp_lb_ != nullptr) {
       saved_key_.SetInternalKey(ikey);
-    } else if (user_comparator_.Compare(ikey.user_key,
-                                        saved_key_.GetUserKey()) < 0) {
-      saved_key_.SetUserKey(
-          ikey.user_key,
-          !pin_thru_lifetime_ || !iter_.iter()->IsKeyPinned() /* copy */);
+    } else {
+      // This is user_comparator_.Compare(), written out. It runs for each entry
+      // that a reverse scan reads. Optimized GCC builds do not inline the
+      // wrapper here, likely because this function is large, and the call adds
+      // work to each entry.
+      PERF_COUNTER_ADD(user_key_comparison_count, 1);
+      if (user_comparator_.user_comparator()->Compare(
+              ikey.user_key, saved_key_.GetUserKey()) < 0) {
+        saved_key_.SetUserKey(
+            ikey.user_key,
+            !pin_thru_lifetime_ || !iter_.iter()->IsKeyPinned() /* copy */);
+      }
     }
 
     // Ensure ikey_ is only set to VISIBLE keys.
@@ -1889,9 +1900,114 @@ void DBIter::FlushPendingTombstoneRun(const Slice& end_key,
   ResetContiguousTombstoneTracking();
 }
 
+ROCKSDB_COLD void DBIter::InitHeadMarks(const ReadOptions& read_options,
+                                        ColumnFamilyData* cfd) {
+  use_head_marks_ = read_callback_ == nullptr && timestamp_size_ == 0 &&
+                    !read_options.ignore_range_deletions &&
+                    !HasTableFilter(read_options) &&
+                    (expect_total_order_inner_iter_ || prefix_same_as_start_);
+  publish_head_marks_ =
+      use_head_marks_ && min_tombstones_for_range_conversion_ > 0 &&
+      active_mem_ != nullptr && active_mem_->HeadMarksEnabled() &&
+      cfd != nullptr && version_number_ != 0;
+  if (use_head_marks_) {
+    head_mark_state_ = std::make_unique<HeadMarkScanState>();
+    if (publish_head_marks_) {
+      head_mark_state_->ingest = &cfd->GetHeadMarkIngestState();
+    }
+  }
+}
+
+ROCKSDB_COLD void DBIter::SeekInnerIterWithHeadMarks() {
+  if (!use_head_marks_ || scan_opts_.has_value()) {
+    iter_.Seek(saved_key_.GetInternalKey());
+    return;
+  }
+  head_mark_state_->sender = nullptr;
+  const MemTableHeadMark* last_mark = nullptr;
+  iter_.SeekWithHeadMarks(saved_key_.GetInternalKey(), sequence_,
+                          version_number_,
+                          publish_head_marks_ ? active_mem_ : nullptr,
+                          &head_mark_state_->sender, &last_mark);
+  if (last_mark != nullptr) {
+    RecordTick(statistics_, READ_PATH_HEAD_MARK_SEEKS);
+    head_mark_state_->skip_end.SetUserKey(last_mark->usable_end,
+                                          true /* copy */);
+  }
+  if (publish_head_marks_) {
+    head_mark_candidate_ = true;
+    if (last_mark == nullptr || last_mark == head_mark_state_->sender) {
+      head_mark_state_->start.SetUserKey(saved_key_.GetUserKey(),
+                                         true /* copy */);
+    } else {
+      // A mark of an immutable memtable moved the seek last. The scan did not
+      // read the keys below its usable end in that memtable and the older
+      // levels, so the scan's claim starts there, as a conversion does (see
+      // MaybeInsertRangeTombstone()). Then a wrong mark (see the Limits
+      // paragraph of MemTableHeadMark) does not pass into the active
+      // memtable's marks. The claim is a new one even if a mark of the active
+      // memtable moved the seek first: an extension of that mark would also
+      // cover the keys between the two usable ends.
+      head_mark_state_->sender = nullptr;
+      head_mark_state_->start.SetUserKey(last_mark->usable_end,
+                                         true /* copy */);
+    }
+  }
+}
+
+ROCKSDB_COLD void DBIter::MaybePublishHeadMark(const Slice& end_key) {
+  head_mark_candidate_ = false;
+  assert(publish_head_marks_);
+  // Older levels must hold no entry above sequence_, so sequence_ must be at or
+  // above the active memtable's earliest sequence number. Conversion also
+  // refuses the equal case (see MaybeInsertRangeTombstone()), because a range
+  // tombstone in the memtable must have a larger sequence number than every
+  // entry of an older sorted run. A mark is not an entry of a sorted run and
+  // takes no part in MergingIterator's ordering, so it needs no such rule.
+  if (contiguous_tombstone_count_ == 0 || unbounded_prefix_scan_ ||
+      sequence_ < active_mem_->GetEarliestSequenceNumber()) {
+    return;
+  }
+  const Slice start = head_mark_state_->start.GetUserKey();
+  if (user_comparator_.Compare(start, end_key) >= 0) {
+    return;
+  }
+  HeadMarkPublishResult result = active_mem_->PublishHeadMark(
+      start, end_key, sequence_, head_mark_state_->sender,
+      contiguous_tombstone_count_ >= min_tombstones_for_range_conversion_,
+      version_number_, *head_mark_state_->ingest, *ingest_sst_lock_);
+  TEST_SYNC_POINT_CALLBACK("DBIter::MaybePublishHeadMark:Result", &result);
+  // Only a publish that made more keys usable counts as published. A short run
+  // (kRefusedShort), a run that adds nothing to the sender mark
+  // (kNothingToExtend), and a walk that did not get past the usable end
+  // (kNoProgress) are not counted as refused either: no limit stopped them.
+  switch (result) {
+    case HeadMarkPublishResult::kPublished:
+    case HeadMarkPublishResult::kExtended:
+      RecordTick(statistics_, READ_PATH_HEAD_MARKS_PUBLISHED);
+      break;
+    case HeadMarkPublishResult::kRefusedIngest:
+    case HeadMarkPublishResult::kRefusedImmutable:
+    case HeadMarkPublishResult::kRefusedChanged:
+    case HeadMarkPublishResult::kRefusedOverlap:
+    case HeadMarkPublishResult::kRefusedFull:
+    case HeadMarkPublishResult::kRefusedBudget:
+      RecordTick(statistics_, READ_PATH_HEAD_MARKS_REFUSED);
+      break;
+    case HeadMarkPublishResult::kDisabled:
+    case HeadMarkPublishResult::kNothingToExtend:
+    case HeadMarkPublishResult::kNoProgress:
+    case HeadMarkPublishResult::kRefusedShort:
+      break;
+  }
+}
+
 void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   // Conversion is off with user-defined timestamps (see the constructor).
   assert(timestamp_size_ == 0 || min_tombstones_for_range_conversion_ == 0);
+  if (head_mark_candidate_) {
+    MaybePublishHeadMark(end_key);
+  }
   if (contiguous_tombstone_count_ < min_tombstones_for_range_conversion_ ||
       unbounded_prefix_scan_) {
     return;
@@ -1918,6 +2034,26 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   if (user_comparator_.Compare(range_tomb_first_key_.GetUserKey(), end_key) >=
       0) {
     return;
+  }
+
+  // A conversion restates only deletions that this scan read. When a head
+  // mark moved the seek, the levels that the mark moved were not read below
+  // head_mark_state_->skip_end: the mark proves those keys deleted, but the
+  // scan did not see their tombstones. A run can still start below it at a
+  // tombstone of a newer level, for example the active memtable when the mark
+  // is in an immutable memtable. So the range starts at
+  // head_mark_state_->skip_end at the earliest. Then a wrong mark (see the
+  // Limits paragraph of MemTableHeadMark) stays a read miss and never becomes a
+  // stored deletion.
+  Slice range_start = range_tomb_first_key_.GetUserKey();
+  if (direction_ == kForward && head_mark_state_ != nullptr &&
+      head_mark_state_->skip_end.Size() > 0 &&
+      user_comparator_.Compare(range_start,
+                               head_mark_state_->skip_end.GetUserKey()) < 0) {
+    range_start = head_mark_state_->skip_end.GetUserKey();
+    if (user_comparator_.Compare(range_start, end_key) >= 0) {
+      return;
+    }
   }
 
   auto earliest_seq = active_mem_->GetEarliestSequenceNumber();
@@ -1947,14 +2083,14 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   }
 
   assert(ingest_sst_lock_ != nullptr);
-  if (active_mem_->AddLogicallyRedundantRangeTombstone(
-          insert_seq, range_tomb_first_key_.GetUserKey(), end_key,
-          version_number_, *ingest_sst_lock_)) {
+  if (active_mem_->AddLogicallyRedundantRangeTombstone(insert_seq, range_start,
+                                                       end_key, version_number_,
+                                                       *ingest_sst_lock_)) {
     RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_INSERTED);
     ROCKS_LOG_DEBUG(logger_,
                     "Inserted range tombstone [%s, %s) @ seq %" PRIu64
                     " (count=%" PRIu32 ", snapshot=%" PRIu64 ")",
-                    range_tomb_first_key_.GetUserKey().ToString(true).c_str(),
+                    range_start.ToString(true).c_str(),
                     end_key.ToString(true).c_str(), insert_seq,
                     contiguous_tombstone_count_, sequence_);
   } else {
@@ -2226,7 +2362,11 @@ void DBIter::Seek(const Slice& target) {
     PERF_TIMER_GUARD(seek_internal_seek_time);
 
     SetSavedKeyToSeekTarget(target);
-    iter_.Seek(saved_key_.GetInternalKey());
+    if (!use_head_marks_) {
+      iter_.Seek(saved_key_.GetInternalKey());
+    } else {
+      SeekInnerIterWithHeadMarks();
+    }
 
     RecordTick(statistics_, NUMBER_DB_SEEK);
   }
