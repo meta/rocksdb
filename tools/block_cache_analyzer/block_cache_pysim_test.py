@@ -28,6 +28,7 @@ from block_cache_pysim import (
     PolicyStats,
     report_stats,
     run,
+    S3FIFOCache,
     ThompsonSamplingCache,
     TraceCache,
     TraceRecord,
@@ -410,6 +411,7 @@ def test_end_to_end():
         "gdsize",
         "pyccbt",
         "pycctbbt",
+        "s3fifo",
     ]:
         cache = create_cache(cache_type, cache_size, downsample_size)
         run(trace_file_path, cache_type, cache, 0, -1, "all")
@@ -856,6 +858,308 @@ def test_trace_cache():
     print("Test trace cache: Success")
 
 
+def test_s3fifo_cache():
+    print("Test S3-FIFO cache")
+    test_cache(
+        S3FIFOCache(3, enable_cache_row_key=0),
+        [3, 7, 4, [2, 3, 4], []],
+        custom_hashtable=False,
+    )
+
+    hot = s3fifo_record(1, access_time=0)
+    cold = s3fifo_record(2, access_time=1)
+    scan = s3fifo_record(3, access_time=2)
+    reread = s3fifo_record(2, access_time=3)
+
+    cache = S3FIFOCache(2, enable_cache_row_key=0)
+    # One miss plus two hits: the hot block reaches move_to_main_threshold.
+    cache.access(hot)
+    cache.access(hot)
+    cache.access(hot)
+    cache.access(cold)
+    cache.access(scan)
+    assert "b1" in cache.table
+    cache.access(reread)
+    assert "b2" in cache.table
+    print("Test S3-FIFO cache: Success")
+
+
+def s3fifo_record(block_id, access_time=None):
+    return s3fifo_sized_record(block_id, 1, access_time)
+
+
+def test_s3fifo_promotes_at_threshold():
+    print("Test S3-FIFO small-queue promotion")
+    cache = S3FIFOCache(2, enable_cache_row_key=0)
+    for _ in range(3):  # b1: one miss, two hits (num_hits == 2)
+        cache.access(s3fifo_record(1))
+    for _ in range(2):  # b2: one miss, one hit (num_hits == 1)
+        cache.access(s3fifo_record(2))
+    cache.access(s3fifo_record(3))  # full: evicts from the small queue
+    # Hits >= move_to_main_threshold (2): moved to main, counter reset.
+    assert "b1" in cache.main and "b1" not in cache.small
+    assert cache.table["b1"].num_hits == 0
+    # Below the threshold: evicted from small and remembered in ghost.
+    assert "b2" not in cache.table and "b2" in cache.ghost
+    assert cache.used_size == 2
+    print("Test S3-FIFO small-queue promotion: Success")
+
+
+def test_s3fifo_main_clock_eviction():
+    print("Test S3-FIFO main-queue CLOCK eviction")
+    cache = S3FIFOCache(4, enable_cache_row_key=0)
+    for block in (1, 2, 3):  # two hits each: all promote on the next eviction
+        for _ in range(3):
+            cache.access(s3fifo_record(block))
+    cache.access(s3fifo_record(4))
+    cache.access(s3fifo_record(5))  # promotes b1, b2, b3; evicts b4 to ghost
+    assert list(cache.main) == ["b3", "b2", "b1"]  # newest first
+    cache.access(s3fifo_record(1))  # b1 in main: two hits, num_hits == 2
+    cache.access(s3fifo_record(1))
+    for _ in range(3):  # b5: three hits, so the small pass only promotes it
+        cache.access(s3fifo_record(5))
+    cache.access(s3fifo_record(6))  # small frees nothing: main must evict
+    # Main head b1 had num_hits 2: decremented by one, to 1, and rotated to the
+    # tail (a reset to 0, or a decrement by 2, would leave 0). Next head b2 had
+    # num_hits 0: evicted.
+    assert "b2" not in cache.table
+    assert cache.table["b1"].num_hits == 1
+    assert list(cache.main) == ["b1", "b5", "b3"]  # newest first
+    assert cache.used_size == 4
+    print("Test S3-FIFO main-queue CLOCK eviction: Success")
+
+
+def s3fifo_sized_record(block_id, block_size, access_time=None):
+    # The access time defaults to the block id.
+    return TraceRecord(
+        block_id if access_time is None else access_time,
+        block_id,
+        1,
+        block_size,
+        0,
+        "",
+        0,
+        0,
+        1,
+        0,
+        1,
+        1,
+        5,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+
+
+def test_s3fifo_ghost_bounded():
+    print("Test S3-FIFO ghost bound")
+    cache = S3FIFOCache(4, enable_cache_row_key=0)
+    for block in range(1, 13):  # one-hit blocks: b1..b8 become victims
+        cache.access(s3fifo_record(block))
+    # At most cache_size bytes of one-byte victims: as many keys as entries.
+    assert len(cache.ghost) <= len(cache.table)
+    assert cache.ghost_used_size <= cache.cache_size
+    assert "b8" in cache.ghost and "b1" not in cache.ghost
+    cache.access(s3fifo_record(1))  # forgotten: back to small, not main
+    assert "b1" in cache.small and "b1" not in cache.main
+    print("Test S3-FIFO ghost bound: Success")
+
+
+def test_s3fifo_ghost_stale_slots():
+    print("Test S3-FIFO ghost stale slots")
+    cache = S3FIFOCache(4, enable_cache_row_key=0)
+    # 1..7 evict 1, 2, 3 to the ghost; re-reading 3 and 4 readmits them to
+    # main and leaves their slots stale; 8 evicts more victims.
+    for block in (1, 2, 3, 4, 5, 6, 7, 3, 4, 8):
+        cache.access(s3fifo_record(block))
+    # Stale slots for 3 and 4 still count toward the bound of 4 slots, so
+    # the live keys 1 and 2 were dropped, as in C++.
+    assert "b3" not in cache.ghost and "b4" not in cache.ghost
+    assert "b1" not in cache.ghost and "b2" not in cache.ghost
+    assert len(cache.ghost_ring) <= len(cache.table)
+    assert cache.ghost_used_size == sum(slot[1] for slot in cache.ghost_ring)
+    cache.access(s3fifo_record(2))  # no longer remembered: small, not main
+    assert "b2" in cache.small and "b2" not in cache.main
+    print("Test S3-FIFO ghost stale slots: Success")
+
+
+def test_s3fifo_ghost_size_bound():
+    print("Test S3-FIFO ghost size bound")
+    cache = S3FIFOCache(100, enable_cache_row_key=0)
+    for block in range(100, 110):  # ten 2-byte entries, two hits each
+        for _ in range(3):
+            cache.access(s3fifo_sized_record(block, 2))
+    for block in range(1, 7):  # one-hit 35-byte blocks
+        cache.access(s3fifo_sized_record(block, 35))
+    # The ring has slots to spare, so the size bound alone trimmed b1 and b2.
+    assert len(cache.ghost_ring) < len(cache.table)
+    assert "b1" not in cache.ghost and "b4" in cache.ghost
+    print("Test S3-FIFO ghost size bound: Success")
+
+
+def test_s3fifo_ghost_count_bound():
+    print("Test S3-FIFO ghost count bound")
+    cache = S3FIFOCache(100, enable_cache_row_key=0)
+    for _ in range(3):  # one 80-byte entry, two hits
+        cache.access(s3fifo_sized_record(100, 80))
+    for block in range(1, 11):  # one-hit 5-byte blocks
+        cache.access(s3fifo_sized_record(block, 5))
+    # Bytes to spare, so the count bound alone trimmed b1: the table grew to 9
+    # homes, whose 3/5 load factor bounds the ghost to 5 records.
+    assert cache.ghost_used_size < cache.cache_size
+    assert len(cache.ghost_ring) == len(cache.table) == 5
+    assert "b1" not in cache.ghost and "b2" in cache.ghost
+    print("Test S3-FIFO ghost count bound: Success")
+
+
+def test_s3fifo_ghost_count_bound_follows_whole_cache():
+    print("Test S3-FIFO ghost count bound follows the whole cache")
+    # The model is one shard for the whole cache, so its table is not capped
+    # at a C++ shard's 65,532 homes: the count bound follows all the cached
+    # entries, as the sum of the C++ shards' bounds does.
+    # 512 MiB of 4 KiB blocks: 131,072 entries, where C++'s default 64 shards
+    # of 8 MiB hold about 2,048 each and never reach the cap.
+    cache_size = 512 << 20
+    cache = S3FIFOCache(cache_size, enable_cache_row_key=0)
+    entries = cache_size // 4096
+    for block in range(2 * entries):  # one-hit 4 KiB blocks
+        cache.access(s3fifo_sized_record(block, 4096))
+    assert len(cache.table) == entries
+    # Both bounds allow one record per cached entry; 65,536 would be the
+    # 65,532-home table's ring.
+    assert len(cache.ghost_ring) == entries > 65536
+    print("Test S3-FIFO ghost count bound follows the whole cache: Success")
+
+
+def test_s3fifo_counter_saturates():
+    print("Test S3-FIFO frequency counter saturation")
+    cache = S3FIFOCache(4, enable_cache_row_key=0)
+    for block in (1, 2, 3, 4):
+        cache.access(s3fifo_record(block))
+    for _ in range(10):
+        cache.access(s3fifo_record(1))
+    assert cache.table["b1"].num_hits == cache.max_freq == 3
+    print("Test S3-FIFO frequency counter saturation: Success")
+
+
+def test_s3fifo_main_first_and_readmit_budget():
+    print("Test S3-FIFO main-first eviction and readmission budget")
+    cache = S3FIFOCache(1000, enable_cache_row_key=0)  # small budget 120
+    for block in range(10, 19):  # m: 9 x 100, two hits each
+        for _ in range(3):
+            cache.access(s3fifo_sized_record(block, 100))
+    cache.access(s3fifo_sized_record(1, 30))  # g: cold
+    # x needs 30: the small pass promotes every m and evicts g to the ghost.
+    cache.access(s3fifo_sized_record(2, 100))
+    assert "b1" in cache.ghost and cache.ghost["b1"][1] == 30
+    assert cache.small_used_size == 100 and cache.used_size == 1000
+    # Re-inserting g lands in main, so small stays within budget (100 <= 120)
+    # and main pays: its oldest entry (counter reset on promotion) goes.
+    cache.access(s3fifo_sized_record(1, 30))
+    assert "b1" in cache.main
+    assert "b2" in cache.table
+    assert "b10" not in cache.table
+    assert cache.used_size == 930
+    print("Test S3-FIFO main-first eviction and readmission budget: Success")
+
+
+def test_s3fifo_table_shrinks_when_insert_empties_cache():
+    print("Test S3-FIFO table shrinks when an insert empties the cache")
+    cache = S3FIFOCache(100, enable_cache_row_key=0)
+    for block_id in (1, 2, 3):
+        cache.access(s3fifo_sized_record(block_id, 1))
+    assert cache.used_length > 4
+    # b4 evicts b1, b2 and b3 into the ghost. The emptied table shrinks back
+    # to 4 homes before b4 is linked, trimming the ghost to that table's 2
+    # records; C++ defers this shrink to the next insert (see the class
+    # docstring).
+    cache.access(s3fifo_sized_record(4, 100))
+    assert cache.used_length == 4
+    assert "b1" not in cache.ghost
+    assert "b2" in cache.ghost and "b3" in cache.ghost
+    print("Test S3-FIFO table shrinks when an insert empties the cache: Success")
+
+
+def test_s3fifo_ghost_recheck_after_eviction():
+    print("Test S3-FIFO ghost re-check after eviction")
+    cache = S3FIFOCache(5, enable_cache_row_key=0)
+    cache.access(s3fifo_sized_record(4, 5))
+    cache.access(s3fifo_sized_record(3, 3))  # evicts b4 to the ghost
+    assert "b4" in cache.ghost
+    # b4 is remembered when its re-read starts evicting, but recording the
+    # victim b3 pushes the ghost past its bounds and drops b4's own slot. As
+    # in C++, where GhostTake then fails, b4 enters small, not main.
+    cache.access(s3fifo_sized_record(4, 5))
+    assert "b3" in cache.ghost and "b4" not in cache.ghost
+    assert "b4" in cache.small and "b4" not in cache.main
+    print("Test S3-FIFO ghost re-check after eviction: Success")
+
+
+def s3fifo_small_at(incoming_size):
+    """A 1000-byte cache (small budget 120) with 800 bytes in main, a cold
+    100-byte b2 in small, and b3 of incoming_size inserted into it."""
+    cache = S3FIFOCache(1000, enable_cache_row_key=0)
+    for block in range(10, 19):  # 9 x 100, two hits each
+        for _ in range(3):
+            cache.access(s3fifo_sized_record(block, 100))
+    cache.access(s3fifo_sized_record(1, 100))  # cold
+    cache.access(s3fifo_sized_record(2, 100))  # promotes every m, evicts b1
+    assert cache.small_used_size == 100 and cache.used_size == 1000
+    cache.access(s3fifo_sized_record(3, incoming_size))
+    return cache
+
+
+def test_s3fifo_small_budget_boundary():
+    print("Test S3-FIFO small budget boundary")
+    # 100 + 20 = 120 is within the 12% budget: main pays (its oldest, b10).
+    cache = s3fifo_small_at(20)
+    assert "b10" not in cache.table and "b2" in cache.small
+    # 100 + 21 = 121 is over it: small pays (b2).
+    cache = s3fifo_small_at(21)
+    assert "b2" not in cache.table and "b10" in cache.main
+    print("Test S3-FIFO small budget boundary: Success")
+
+
+def test_s3fifo_ghost_keeps_history_across_bulk_eviction():
+    print("Test S3-FIFO ghost history across a bulk eviction")
+    cache = S3FIFOCache(100, enable_cache_row_key=0)
+    for block in range(200):  # victims b0..b99
+        cache.access(s3fifo_record(block))
+    assert len(cache.ghost_ring) == 100
+    # One 50-byte insert evicts b100..b149. The count bound follows the
+    # table, not the shrinking entry count, so b50..b149 stay remembered.
+    cache.access(s3fifo_sized_record(1000, 50))
+    assert len(cache.table) == 51 and len(cache.ghost_ring) == 100
+    assert "b49" not in cache.ghost and "b50" in cache.ghost
+    print("Test S3-FIFO ghost history across a bulk eviction: Success")
+
+
+def test_s3fifo_ghost_readmission_releases_size():
+    print("Test S3-FIFO ghost readmission releases size")
+    cache = S3FIFOCache(1000, enable_cache_row_key=0)
+    for block in range(2000, 2880):  # 880 one-byte entries, two hits each
+        for _ in range(3):
+            cache.access(s3fifo_record(block))
+    for block in range(10):  # b1 promotes every r and evicts b0, and so on
+        cache.access(s3fifo_sized_record(block, 100))
+    assert len(cache.ghost_ring) == 9
+    cache.access(s3fifo_sized_record(5, 100))  # readmitted to main
+    assert "b5" in cache.main
+    cache.access(s3fifo_sized_record(10, 100))  # evicts b9
+    cache.access(s3fifo_sized_record(11, 100))  # evicts b10
+    # 11 slots, b5's at size 0: 1000 bytes fit the bound, b0 is remembered.
+    assert len(cache.ghost_ring) == 11 and cache.ghost_used_size == 1000
+    cache.access(s3fifo_sized_record(0, 100))
+    assert "b0" in cache.main
+    print("Test S3-FIFO ghost readmission releases size: Success")
+
+
 if __name__ == "__main__":
     test_hash_table()
     test_trace_cache()
@@ -864,6 +1168,21 @@ if __name__ == "__main__":
     test_stats_timelines_use_integer_time_units()
     test_report_stats_timelines_include_last_record()
     test_report_stats_policy_timelines_include_last_record()
+    test_s3fifo_cache()
+    test_s3fifo_promotes_at_threshold()
+    test_s3fifo_main_clock_eviction()
+    test_s3fifo_ghost_bounded()
+    test_s3fifo_ghost_stale_slots()
+    test_s3fifo_ghost_size_bound()
+    test_s3fifo_ghost_count_bound()
+    test_s3fifo_ghost_count_bound_follows_whole_cache()
+    test_s3fifo_counter_saturates()
+    test_s3fifo_main_first_and_readmit_budget()
+    test_s3fifo_ghost_recheck_after_eviction()
+    test_s3fifo_table_shrinks_when_insert_empties_cache()
+    test_s3fifo_small_budget_boundary()
+    test_s3fifo_ghost_keeps_history_across_bulk_eviction()
+    test_s3fifo_ghost_readmission_releases_size()
     test_opt_cache()
     test_lru_cache(
         ThompsonSamplingCache(
@@ -894,6 +1213,7 @@ if __name__ == "__main__":
         "ts",
         "opt",
         "arc",
+        "s3fifo",
         "pylfu",
         "pymru",
         "trace",
