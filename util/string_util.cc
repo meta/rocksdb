@@ -189,7 +189,8 @@ bool ConsumeDecimalNumber(Slice* in, uint64_t* val) {
 }
 
 bool isSpecialChar(const char c) {
-  if (c == '\\' || c == '#' || c == ':' || c == '\r' || c == '\n') {
+  if (c == '\\' || c == '#' || c == ':' || c == '\r' || c == '\n' ||
+      c == '\t') {
     return true;
   }
   return false;
@@ -200,7 +201,7 @@ using CharMap = std::pair<char, char>;
 }
 
 char UnescapeChar(const char c) {
-  static const CharMap convert_map[] = {{'r', '\r'}, {'n', '\n'}};
+  static const CharMap convert_map[] = {{'r', '\r'}, {'n', '\n'}, {'t', '\t'}};
 
   auto iter = std::find_if(std::begin(convert_map), std::end(convert_map),
                            [c](const CharMap& p) { return p.first == c; });
@@ -212,7 +213,7 @@ char UnescapeChar(const char c) {
 }
 
 char EscapeChar(const char c) {
-  static const CharMap convert_map[] = {{'\n', 'n'}, {'\r', 'r'}};
+  static const CharMap convert_map[] = {{'\n', 'n'}, {'\r', 'r'}, {'\t', 't'}};
 
   auto iter = std::find_if(std::begin(convert_map), std::end(convert_map),
                            [c](const CharMap& p) { return p.first == c; });

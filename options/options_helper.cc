@@ -1249,6 +1249,42 @@ Status OptionTypeInfo::NextToken(const std::string& opts, char delimiter,
   return Status::OK();
 }
 
+namespace {
+bool HasBalancedBraces(const std::string& value) {
+  if (value.empty() || value.front() != '{') {
+    return false;
+  }
+  int depth = 0;
+  for (char c : value) {
+    if (c == '{') {
+      ++depth;
+    } else if (c == '}') {
+      --depth;
+      if (depth < 0) {
+        return false;
+      }
+    }
+  }
+  return depth == 0;
+}
+
+// Wrap escaped kString values in `{...}` when StringToMap / option-file
+// trimming, `;` splitting, or StripOuterBraces() would alter them on parse.
+void WrapOptionStringIfNeeded(std::string* value) {
+  assert(value != nullptr);
+  if (value->empty()) {
+    return;
+  }
+  const bool has_edge_whitespace =
+      isspace(static_cast<unsigned char>(value->front())) ||
+      isspace(static_cast<unsigned char>(value->back()));
+  const bool has_semicolon = value->find(';') != std::string::npos;
+  if (has_edge_whitespace || has_semicolon || HasBalancedBraces(*value)) {
+    *value = "{" + *value + "}";
+  }
+}
+}  // namespace
+
 std::string OptionTypeInfo::StripOuterBraces(const std::string& value) {
   if (value.size() < 2 || value.front() != '{' || value.back() != '}') {
     return value;
@@ -1282,9 +1318,21 @@ Status OptionTypeInfo::Parse(const ConfigOptions& config_options,
     return Status::OK();
   }
   try {
-    const std::string& opt_value = config_options.input_strings_escaped
-                                       ? UnescapeOptionString(value)
-                                       : value;
+    // Compound option types delegate nested tokens/properties back through
+    // OptionTypeInfo::Parse; unescaping here would both corrupt delimiters like
+    // `\n` before StringToMap/trim and double-unescape backslashes in leaves.
+    const bool is_compound =
+        type_ == OptionType::kStruct || type_ == OptionType::kVector ||
+        type_ == OptionType::kArray || type_ == OptionType::kStringMap ||
+        type_ == OptionType::kConfigurable ||
+        type_ == OptionType::kCustomizable ||
+        (type_ == OptionType::kUnknown &&
+         value.find('=') != std::string::npos);
+    std::string unescaped_value;
+    const std::string& opt_value =
+        (config_options.input_strings_escaped && !is_compound)
+            ? (unescaped_value = UnescapeOptionString(value))
+            : value;
 
     if (opt_ptr == nullptr) {
       return Status::NotFound("Nullptr option", opt_name);
@@ -1467,6 +1515,9 @@ Status OptionTypeInfo::Serialize(const ConfigOptions& config_options,
     return Status::OK();
   } else if (SerializeSingleOptionHelper(GetOffset(opt_ptr), type_,
                                          opt_value)) {
+    if (type_ == OptionType::kString) {
+      WrapOptionStringIfNeeded(opt_value);
+    }
     return Status::OK();
   } else {
     return Status::InvalidArgument("Cannot serialize option: ", opt_name);
