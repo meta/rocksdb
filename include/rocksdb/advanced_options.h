@@ -1504,6 +1504,21 @@ struct AdvancedColumnFamilyOptions {
   // dropped files. So with this option, a read that runs during such a drop
   // can see part of the drop.
   //
+  // A memtable created while this option is > 0 and range_conversion_head_marks
+  // is true also keeps head marks. When a scan that starts with Seek() sees
+  // such a run of point tombstones right after its seek, in its merged view of
+  // the memtables and SST files, it records the deleted range as a head mark in
+  // the active memtable. A later Seek() into the range then skips the range in
+  // one step, in that memtable and in every older memtable and SST file. Head
+  // marks live only in memory and change no data. They are not used with
+  // user-defined timestamps, inplace_update_support, unordered_write,
+  // two_write_queues, FIFO compaction, MemPurge (a memtable created while
+  // experimental_mempurge_threshold > 0), memtables that are not skip lists, or
+  // iterators with a read callback, table_filter or ignore_range_deletions.
+  // After a compaction filter returns kRemoveAndSkipUntil, a scan that uses a
+  // head mark can miss a key that Get() returns. A scan that cannot use a mark
+  // works as it does without one.
+  //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
   // comments.
@@ -1529,6 +1544,35 @@ struct AdvancedColumnFamilyOptions {
   // Set to 0 to let every conversion invalidate the cache.
   // Dynamically changeable through the SetOptions() API.
   uint32_t range_tombstone_conversion_cache_invalidation_threshold = 300;
+
+  // EXPERIMENTAL
+  //
+  // Turns head marks on or off. Head marks are part of read-path range
+  // tombstone conversion and are used only when
+  // min_tombstones_for_range_conversion > 0 (see the head mark paragraph of
+  // that option). They help queue workloads, where a consumer seeks to the
+  // oldest item, reads it and deletes it, so that each scan from the queue
+  // start steps over more deleted items. Head marks also cost some CPU when
+  // there is no such workload: each write to a memtable that keeps marks
+  // checks them, and each Seek() looks for a mark. So head marks are off by
+  // default: a user of min_tombstones_for_range_conversion gets the conversion
+  // without head marks, and without their cost, until the user sets this
+  // option to true.
+  //
+  // When false, memtables created after that point keep no head marks, and
+  // iterators created after that point neither use nor record head marks. The
+  // conversion still inserts range tombstones as set by
+  // min_tombstones_for_range_conversion.
+  //
+  // Dynamically changeable through SetOptions() API. A change does not affect
+  // iterators that already exist. The current active memtable keeps the value
+  // it was created with until it becomes immutable. So after a change to
+  // false, writes to that memtable still check its marks until the next
+  // memtable switch, and after a change to true, only the next memtable keeps
+  // marks.
+  //
+  // Default: false
+  bool range_conversion_head_marks = false;
 
   // If either DBOptions::allow_ingest_behind or this option is set to true,
   // this column family will prepare for ingesting files to the last level

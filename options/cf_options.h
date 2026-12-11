@@ -227,7 +227,8 @@ struct MutableCFOptions {
         min_tombstones_for_range_conversion(
             options.min_tombstones_for_range_conversion),
         range_tombstone_conversion_cache_invalidation_threshold(
-            options.range_tombstone_conversion_cache_invalidation_threshold) {
+            options.range_tombstone_conversion_cache_invalidation_threshold),
+        range_conversion_head_marks(options.range_conversion_head_marks) {
     RefreshDerivedOptions(options.num_levels, options.compaction_style);
   }
 
@@ -292,7 +293,8 @@ struct MutableCFOptions {
         memtable_op_scan_flush_trigger(0),
         memtable_avg_op_scan_flush_trigger(0),
         min_tombstones_for_range_conversion(0),
-        range_tombstone_conversion_cache_invalidation_threshold(0) {}
+        range_tombstone_conversion_cache_invalidation_threshold(0),
+        range_conversion_head_marks(false) {}
 
   explicit MutableCFOptions(const Options& options);
 
@@ -409,6 +411,7 @@ struct MutableCFOptions {
   uint32_t memtable_avg_op_scan_flush_trigger;
   uint32_t min_tombstones_for_range_conversion;
   uint32_t range_tombstone_conversion_cache_invalidation_threshold;
+  bool range_conversion_head_marks;
 
   // Derived options
   // Per-level target file size.
