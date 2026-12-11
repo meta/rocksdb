@@ -3302,6 +3302,16 @@ struct IngestExternalFileOptions {
   bool move_files = false;
   // Same as move_files except that input files will NOT be unlinked.
   // Only one of `move_files` and `link_files` can be set at the same time.
+  //
+  // For both options: after a failed ingestion, delete or rename the input
+  // file before you write a new file at the same path. Do not rewrite it in
+  // place. When the MANIFEST write of the ingestion failed, the DB can keep
+  // the ingested file (see IngestExternalFiles()). If that file was hard
+  // linked (not copied, see failed_move_fall_back_to_copy), it is still a
+  // hard link to the input file, so rewriting the input file in place would
+  // change the file that the DB needs. With link_files, a hard-linked file in
+  // the DB directory also stays linked to the input file after a successful
+  // ingestion, so never rewrite a linked input file in place.
   bool link_files = false;
   // If set to true, ingestion falls back to copy when hard linking fails.
   // This applies to both `move_files` and `link_files`.

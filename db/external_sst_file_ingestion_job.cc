@@ -1240,7 +1240,7 @@ void ExternalSstFileIngestionJob::Cleanup(const Status& status) {
   if (!status.ok()) {
     // We failed to add the files to the database
     // remove all the files we copied
-    DeleteInternalFiles();
+    DeleteInternalFiles(/*files_to_keep=*/{});
     files_overlap_ = false;
   } else {
     if (atomic_replace_range_tombstone_.has_value()) {
@@ -1275,18 +1275,40 @@ void ExternalSstFileIngestionJob::Cleanup(const Status& status) {
   }
 }
 
-void ExternalSstFileIngestionJob::DeleteInternalFiles() {
+void ExternalSstFileIngestionJob::RollBack(
+    const UnorderedSet<uint64_t>& files_to_keep) {
+  for (const IngestedFileInfo& f : files_to_ingest_) {
+    if (!f.internal_file_path.empty() &&
+        files_to_keep.count(f.fd.GetNumber()) != 0) {
+      ROCKS_LOG_INFO(db_options_.info_log,
+                     "AddFile() clean up keeps quarantined file %s",
+                     f.internal_file_path.c_str());
+    }
+  }
+  DeleteInternalFiles(files_to_keep);
+  files_overlap_ = false;
+}
+
+void ExternalSstFileIngestionJob::DeleteInternalFiles(
+    const UnorderedSet<uint64_t>& files_to_keep) {
   IOOptions io_opts;
   for (IngestedFileInfo& f : files_to_ingest_) {
     if (f.internal_file_path.empty()) {
       continue;
     }
+    if (files_to_keep.count(f.fd.GetNumber()) > 0) {
+      continue;
+    }
     Status s = fs_->DeleteFile(f.internal_file_path, io_opts, nullptr);
-    if (!s.ok()) {
+    // A purge with a full directory scan can delete a kept file first, after
+    // its number left the quarantine. A missing file can be reported as
+    // NotFound or as PathNotFound, as in the delete scheduler.
+    if (!s.ok() && !s.IsNotFound() && !s.IsPathNotFound()) {
       ROCKS_LOG_WARN(db_options_.info_log,
                      "AddFile() clean up for file %s failed : %s",
                      f.internal_file_path.c_str(), s.ToString().c_str());
     }
+    f.internal_file_path.clear();
   }
   if (atomic_replace_range_tombstone_.has_value() &&
       !atomic_replace_range_tombstone_->internal_file_path.empty()) {

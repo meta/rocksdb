@@ -8761,13 +8761,58 @@ FileIngestionHandleImpl::~FileIngestionHandleImpl() {
 void DBImpl::RollbackPreparedFileIngestion(FileIngestionHandleImpl* const h) {
   // Delete the staged internal files and release the reserved file numbers /
   // pending-output protection, leaving the DB unchanged.
-  const Status rollback_status = Status::Incomplete("file ingestion aborted");
-  for (auto& job : h->jobs_) {
-    job->Cleanup(rollback_status);
+  //
+  // A commit whose MANIFEST write failed after the record reached the
+  // MANIFEST quarantines the new file numbers, because CURRENT can still name
+  // that MANIFEST and a reopen then needs the files. Keep those files while
+  // they are quarantined. The quarantine ends when a new MANIFEST is written;
+  // it never names these files, because the failed commit installed them in
+  // no Version. From then on the files are garbage for good.
+  UnorderedSet<uint64_t> quarantined_files;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    const autovector<uint64_t>& files = error_handler_.GetFilesToQuarantine();
+    quarantined_files.insert(files.begin(), files.end());
   }
+  for (auto& job : h->jobs_) {
+    job->RollBack(quarantined_files);
+  }
+  TEST_SYNC_POINT("DBImpl::RollbackPreparedFileIngestion:AfterRollBack");
+  TEST_SYNC_POINT("DBImpl::RollbackPreparedFileIngestion:BeforeRelease");
+  UnorderedSet<uint64_t> still_quarantined;
   {
     InstrumentedMutexLock l(&mutex_);
     pending_ingestion_outputs_.erase(h->first_file_number_);
+    // Check the quarantine again in the same mutex hold as the release of the
+    // reservation. A recovery writes a new MANIFEST, which clears the
+    // quarantine, and then takes the snapshot for its full-scan purge under
+    // the mutex. If the quarantine was cleared before this point, that purge
+    // may have seen the reservation and skipped the kept files, so delete
+    // them below. If it is cleared later, the purge snapshot comes after the
+    // release, so the purge deletes them, except in the cases below. In these
+    // cases the files wait for the next full scan:
+    // - A new MANIFEST that is written for another reason (for example, the
+    //   next flush or compaction result that is written before a recovery)
+    //   clears the quarantine without a full-scan purge.
+    // - A full-scan purge also keeps every file whose number is at or above
+    //   the smallest file number that a running job still protects (see
+    //   MinObsoleteSstNumberToKeep()). So a running flush, compaction or
+    //   import with a smaller file number makes the purge skip the kept
+    //   files.
+    // - A commit that merged several handles for one column family moves the
+    //   files of a later handle into the job of the first handle. This check
+    //   runs for them while the reservation of the later handle can still
+    //   make a purge skip them.
+    // Deleting a file here cannot race with a purge or a MANIFEST write that
+    // needs it, because the file is garbage once its number is not
+    // quarantined.
+    if (!quarantined_files.empty()) {
+      const autovector<uint64_t>& files = error_handler_.GetFilesToQuarantine();
+      still_quarantined.insert(files.begin(), files.end());
+    }
+  }
+  for (auto& job : h->jobs_) {
+    job->DeleteInternalFiles(still_quarantined);
   }
   h->consumed_ = true;
   num_outstanding_prepared_ingestions_.fetch_sub(1);

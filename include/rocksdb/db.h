@@ -2725,8 +2725,13 @@ class DB {
   // IngestExternalFiles() will ingest files for multiple column families, and
   // record the result atomically to the MANIFEST.
   // If this function returns OK, all column families' ingestion must succeed.
-  // If this function returns NOK, or the process crashes, then non-of the
-  // files will be ingested into the database after recovery.
+  // If this function returns NOK, the running DB shows none of the files.
+  // After a reopen, the result is all or none of the files: in most cases
+  // none, but when the MANIFEST write fails (an IOError), the record can
+  // already be in the MANIFEST, and then DB::Open() recovers all of the files,
+  // unless a new MANIFEST was written before the reopen (for example, by the
+  // automatic error recovery). A crash during this function also gives all or
+  // none of the files after recovery.
   // Note that it is possible for application to observe a mixed state during
   // the execution of this function. If the user performs range scan over the
   // column families with iterators, iterator on one column family may return
@@ -2780,7 +2785,9 @@ class DB {
   // passed to a single IngestExternalFiles() call, in the order the handles
   // appear in `handles` (so for overlapping keys a later handle's data wins).
   // Handles that target the same column family must have been prepared with the
-  // same IngestExternalFileOptions. On failure all handles are rolled back.
+  // same IngestExternalFileOptions. On failure all handles are rolled back and
+  // the running DB shows none of their files. As with IngestExternalFiles(),
+  // a failed MANIFEST write can still let DB::Open() recover all of them.
   virtual Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) = 0;
 
