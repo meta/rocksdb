@@ -54,6 +54,13 @@ ASSERT_FEATURE_COMPAT_HEADER();
 #endif
 
 #if defined(HAVE_ARM64_CRC)
+// True when the CPU has the PMULL (64-bit polynomial multiply) instruction.
+// If the build also has HAVE_ARM64_CRYPTO, crc32c_arm64() then uses the
+// 3-way parallel path for each full 1024-byte block. Set at most once by
+// Choose_Extend() while this file's globals are initialized at load time,
+// before any thread computes a CRC. crc32c_arm64() reads it without a lock,
+// so nothing else may write it: IsFastCrc32Supported() runs on every DB open,
+// and DB opens can run concurrently.
 bool pmull_runtime_flag = false;
 #endif
 
@@ -379,7 +386,6 @@ std::string IsFastCrc32Supported() {
   if (crc32c_runtime_check()) {
     has_fast_crc = true;
     arch = "Arm64";
-    pmull_runtime_flag = crc32c_pmull_runtime_check();
   } else {
     has_fast_crc = false;
     arch = "Arm64";
