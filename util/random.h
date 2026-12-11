@@ -9,6 +9,7 @@
 
 #pragma once
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <random>
 
@@ -185,5 +186,85 @@ template <class RandomIt>
 void RandomShuffle(RandomIt first, RandomIt last) {
   RandomShuffle(first, last, std::random_device{}());
 }
+
+// A seeded pseudorandom permutation of [0, n), computed on demand in O(1)
+// space. Unlike shuffling a materialized vector, this works for any n (e.g.
+// trillions of elements) with no memory proportional to n.
+//
+// Implemented as a balanced Feistel network over the smallest even number of
+// bits covering n, with cycle-walking to stay within [0, n). Each Feistel
+// application is a bijection on [0, 2^bits), and 2^bits < 4 * n, so Map()
+// takes fewer than 4 Feistel applications on average.
+//
+// Quality is intended for test and benchmark key ordering, not cryptography.
+// Thread-safe for concurrent Map() calls (no mutable state).
+class RandomPermutation {
+ public:
+  RandomPermutation(uint64_t n, uint64_t seed) : n_(n) {
+    int bits = 0;
+    while (bits < 64 && (uint64_t{1} << bits) < n) {
+      ++bits;
+    }
+    // Round up to an even width with at least one bit per half.
+    bits += bits & 1;
+    if (bits < 2) {
+      bits = 2;
+    }
+    half_bits_ = bits / 2;
+    half_mask_ = (uint64_t{1} << half_bits_) - 1;
+    for (uint64_t& key : round_keys_) {
+      key = SplitMix64(&seed);
+    }
+  }
+
+  uint64_t size() const { return n_; }
+
+  // Returns the image of `i` under the permutation.
+  // REQUIRES: i < size()
+  uint64_t Map(uint64_t i) const {
+    assert(i < n_);
+    uint64_t x = i;
+    do {
+      x = Feistel(x);
+    } while (x >= n_);
+    return x;
+  }
+
+ private:
+  static constexpr int kRounds = 4;
+
+  static uint64_t SplitMix64(uint64_t* state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  }
+
+  // MurmurHash3 64-bit finalizer
+  static uint64_t Mix(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return k;
+  }
+
+  uint64_t Feistel(uint64_t x) const {
+    uint64_t left = x >> half_bits_;
+    uint64_t right = x & half_mask_;
+    for (uint64_t key : round_keys_) {
+      uint64_t new_right = left ^ (Mix(right ^ key) & half_mask_);
+      left = right;
+      right = new_right;
+    }
+    return (left << half_bits_) | right;
+  }
+
+  uint64_t n_;
+  uint64_t half_mask_;
+  uint64_t round_keys_[kRounds];
+  int half_bits_;
+};
 
 }  // namespace ROCKSDB_NAMESPACE

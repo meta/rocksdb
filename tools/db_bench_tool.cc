@@ -7163,20 +7163,13 @@ class Benchmark {
    public:
     KeyGenerator(Random64* rand, WriteMode mode, uint64_t num,
                  uint64_t /*num_per_set*/ = 64 * 1024)
-        : rand_(rand), mode_(mode), num_(num), next_(0) {
-      if (mode_ == UNIQUE_RANDOM) {
-        // NOTE: if memory consumption of this approach becomes a concern,
-        // we can either break it into pieces and only random shuffle a section
-        // each time. Alternatively, use a bit map implementation
-        // (https://reviews.facebook.net/differential/diff/54627/)
-        values_.resize(num_);
-        for (uint64_t i = 0; i < num_; ++i) {
-          values_[i] = i;
-        }
-        RandomShuffle(values_.begin(), values_.end(),
-                      static_cast<uint32_t>(*seed_base));
-      }
-    }
+        : rand_(rand),
+          mode_(mode),
+          num_(num),
+          next_(0),
+          // Computed on demand so that memory does not grow with num (a
+          // materialized shuffle would need 8 bytes per key).
+          permutation_(num, *seed_base) {}
 
     uint64_t Next() {
       switch (mode_) {
@@ -7186,17 +7179,16 @@ class Benchmark {
           return rand_->Next() % num_;
         case UNIQUE_RANDOM:
           assert(next_ < num_);
-          return values_[next_++];
+          return permutation_.Map(next_++);
       }
       assert(false);
       return std::numeric_limits<uint64_t>::max();
     }
 
     // Only available for UNIQUE_RANDOM mode.
-    uint64_t Fetch(uint64_t index) {
+    uint64_t Fetch(uint64_t index) const {
       assert(mode_ == UNIQUE_RANDOM);
-      assert(index < values_.size());
-      return values_[index];
+      return permutation_.Map(index);
     }
 
    private:
@@ -7204,7 +7196,7 @@ class Benchmark {
     WriteMode mode_;
     const uint64_t num_;
     uint64_t next_;
-    std::vector<uint64_t> values_;
+    const RandomPermutation permutation_;
   };
 
   DB* SelectDB(ThreadState* thread) { return SelectDBWithCfh(thread)->db; }
