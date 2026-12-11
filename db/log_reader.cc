@@ -579,7 +579,15 @@ uint8_t Reader::ReadPhysicalRecord(Slice* result, size_t* drop_size,
     if (is_recyclable_type) {
       header_size = kRecyclableHeaderSize;
       if (first_record_read_ && !recycled_) {
-        // A recycled log should have started with a recycled record
+        // A recycled log should have started with a recycled record, so this
+        // header is corrupt and its length cannot be trusted. Drop the rest
+        // of the buffer like a checksum mismatch does. Returning without
+        // consuming anything would make the caller re-read the same header
+        // forever.
+        *drop_size = buffer_.size();
+        buffer_.clear();
+        ReportCorruption(*drop_size,
+                         "recyclable record type in non-recycled log");
         return kBadRecord;
       }
       recycled_ = true;
@@ -994,7 +1002,13 @@ bool FragmentBufferedReader::TryReadFragment(Slice* fragment, size_t* drop_size,
       type == kRecyclableUserDefinedTimestampSizeType ||
       type == kRecyclePredecessorWALInfoType) {
     if (first_record_read_ && !recycled_) {
-      // A recycled log should have started with a recycled record
+      // A recycled log should have started with a recycled record, so this
+      // header is corrupt and its length cannot be trusted. Drop the rest of
+      // the buffer so the caller cannot spin on the same header.
+      *drop_size = buffer_.size();
+      buffer_.clear();
+      ReportCorruption(*drop_size,
+                       "recyclable record type in non-recycled log");
       *fragment_type_or_err = kBadRecord;
       return true;
     }

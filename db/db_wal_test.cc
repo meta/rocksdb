@@ -134,11 +134,11 @@ class DBWALTestBase : public DBTestBase {
     VerifyWalFilesToRecycle();
   }
 
-  // Overwrites the log number in the header of the `record_index`-th (0-based)
-  // record of WAL `wal_number`, written with recycle_log_file_num > 0, so that
-  // recovery reads the record as one left over from a previous incarnation of
-  // the file.
-  void CorruptRecycledWalRecord(uint64_t wal_number, int record_index) {
+  // Overwrites the bytes at `offset_in_header` in the header of the
+  // `record_index`-th (0-based) record that log::Reader returns from WAL
+  // `wal_number` (its first fragment, if it has several) with `data`.
+  void OverwriteWalRecordHeader(uint64_t wal_number, int record_index,
+                                uint64_t offset_in_header, const Slice& data) {
     const std::string fname = LogFileName(dbname_, wal_number);
     const std::shared_ptr<FileSystem> fs = env_->GetFileSystem();
     uint64_t record_offset = 0;
@@ -160,13 +160,31 @@ class DBWALTestBase : public DBTestBase {
     }
     std::unique_ptr<FSRandomRWFile> file;
     ASSERT_OK(fs->NewRandomRWFile(fname, FileOptions(), &file, nullptr));
+    ASSERT_OK(file->Write(record_offset + offset_in_header, data, IOOptions(),
+                          nullptr));
+    ASSERT_OK(file->Close(IOOptions(), nullptr));
+  }
+
+  // Overwrites the log number in the header of the `record_index`-th (0-based)
+  // record of WAL `wal_number`, written with recycle_log_file_num > 0, so that
+  // recovery reads the record as one left over from a previous incarnation of
+  // the file.
+  void CorruptRecycledWalRecord(uint64_t wal_number, int record_index) {
     char wrong_log_number[sizeof(uint32_t)];
     EncodeFixed32(wrong_log_number, std::numeric_limits<uint32_t>::max());
     // The log number follows the checksum, length, and type in the header
-    ASSERT_OK(file->Write(record_offset + 7,
-                          Slice(wrong_log_number, sizeof(wrong_log_number)),
-                          IOOptions(), nullptr));
-    ASSERT_OK(file->Close(IOOptions(), nullptr));
+    OverwriteWalRecordHeader(wal_number, record_index, /*offset_in_header=*/7,
+                             Slice(wrong_log_number, sizeof(wrong_log_number)));
+  }
+
+  // Overwrites the type of the `record_index`-th (0-based) record of WAL
+  // `wal_number`, as counted by OverwriteWalRecordHeader().
+  void SetWalRecordType(uint64_t wal_number, int record_index,
+                        log::RecordType type) {
+    const char type_byte = static_cast<char>(type);
+    // The type follows the checksum and length in the header
+    OverwriteWalRecordHeader(wal_number, record_index, /*offset_in_header=*/6,
+                             Slice(&type_byte, 1));
   }
 
 #if defined(ROCKSDB_PLATFORM_POSIX)
@@ -2040,6 +2058,63 @@ TEST_F(DBWALTest, RecycleWalsWithUnloggedWriteAfterLoggedCommit) {
       Close();
       SyncPoint::GetInstance()->DisableProcessing();
       SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  }
+}
+
+TEST_F(DBWALTest, RecyclableRecordTypeInNonRecycledWal) {
+  // A WAL that did not start with a recyclable record cannot contain one
+  // later, so such a record header is corrupt. log::Reader used to return
+  // without consuming it, and recovery read the same header forever.
+  if (mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mem or non-encrypted environment");
+    return;
+  }
+  for (bool paranoid_checks : {true, false}) {
+    for (WALRecoveryMode mode : {WALRecoveryMode::kTolerateCorruptedTailRecords,
+                                 WALRecoveryMode::kAbsoluteConsistency,
+                                 WALRecoveryMode::kPointInTimeRecovery,
+                                 WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+      SCOPED_TRACE(
+          "paranoid_checks=" + std::to_string(paranoid_checks) +
+          " wal_recovery_mode=" + std::to_string(static_cast<int>(mode)));
+      Options options = CurrentOptions();
+      options.paranoid_checks = paranoid_checks;
+      options.wal_recovery_mode = mode;
+      DestroyAndReopen(options);
+      std::unique_ptr<LogFile> wal;
+      ASSERT_OK(dbfull()->GetCurrentWalFile(&wal));
+      ASSERT_OK(Put("k1", "v1"));
+      ASSERT_OK(Put("k2", "v2"));
+      // Crosses into the next WAL block, so that k4 is in a later block than
+      // k2
+      const std::string large(log::kBlockSize, 'v');
+      ASSERT_OK(Put("k3", large));
+      ASSERT_OK(Put("k4", "v4"));
+      Close();
+
+      SetWalRecordType(wal->LogNumber(), /*record_index=*/1,
+                       log::kRecyclableFullType);
+      Status s = TryReopen(options);
+      if (paranoid_checks &&
+          (mode == WALRecoveryMode::kTolerateCorruptedTailRecords ||
+           mode == WALRecoveryMode::kAbsoluteConsistency)) {
+        ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+        continue;
+      }
+      ASSERT_OK(s);
+      ASSERT_EQ("v1", Get("k1"));
+      ASSERT_EQ("NOT_FOUND", Get("k2"));
+      // k3 began in the part of the block that was dropped with k2
+      ASSERT_EQ("NOT_FOUND", Get("k3"));
+      if (paranoid_checks && mode == WALRecoveryMode::kPointInTimeRecovery) {
+        // Recovery stops at the corruption
+        ASSERT_EQ("NOT_FOUND", Get("k4"));
+      } else {
+        // Recovery continues with the next block
+        ASSERT_EQ("v4", Get("k4"));
+      }
+      Close();
     }
   }
 }
