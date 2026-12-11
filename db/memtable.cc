@@ -1133,10 +1133,7 @@ bool MemTable::AddLogicallyRedundantRangeTombstone(
     }
   }
 
-  const uint32_t invalidation_threshold =
-      range_tombstone_conversion_cache_invalidation_threshold_.LoadRelaxed();
-  const bool invalidate_cache = invalidation_threshold == 0 ||
-                                NumRangeDeletion() < invalidation_threshold;
+  const bool invalidate_cache = ConversionInvalidatesRangeTombstoneCache();
 
   MemTablePostProcessInfo post_process_info;
   Status s = Add(seq, kTypeRangeDeletion, start_key, end_key,

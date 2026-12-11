@@ -440,7 +440,8 @@ struct MemTableHeadMark {
   // new mark with lowered false. A scan sent by a lowered mark may extend it
   // with fewer tombstones than min_tombstones_for_range_conversion, because the
   // keys after the lowered end are often covered by a converted range
-  // tombstone, and DBIter does not count covered keys. A writer that shortens
+  // tombstone, and DBIter does not count keys that a range tombstone of the
+  // active memtable, or of a newer sorted run, covers. A writer that shortens
   // the claim to its start leaves the usable range empty, so the mark moves no
   // seek.
   bool lowered;
@@ -771,6 +772,16 @@ class ReadOnlyMemTable {
       SequenceNumber /*seq*/, const Slice& /*start_key*/,
       const Slice& /*end_key*/, uint64_t /*version_number*/,
       port::RWMutex& /*ingest_sst_lock*/) {
+    return false;
+  }
+
+  // Returns true if a range tombstone that
+  // AddLogicallyRedundantRangeTombstone() inserts now would invalidate the
+  // cached fragmented range tombstones, so that later reads of this memtable
+  // see it. See the option
+  // range_tombstone_conversion_cache_invalidation_threshold. The default is
+  // for memtables that never insert such a range tombstone.
+  virtual bool ConversionInvalidatesRangeTombstoneCache() const {
     return false;
   }
 
@@ -1284,6 +1295,12 @@ class MemTable final : public ReadOnlyMemTable {
         new_write_buffer_size < write_buffer_size_.LoadRelaxed()) {
       write_buffer_size_.StoreRelaxed(new_write_buffer_size);
     }
+  }
+
+  bool ConversionInvalidatesRangeTombstoneCache() const override {
+    const uint32_t threshold =
+        range_tombstone_conversion_cache_invalidation_threshold_.LoadRelaxed();
+    return threshold == 0 || NumRangeDeletion() < threshold;
   }
 
   void SetRangeTombstoneConversionCacheInvalidationThreshold(

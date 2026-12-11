@@ -1454,6 +1454,18 @@ struct AdvancedColumnFamilyOptions {
   // of the run can stay a point tombstone. This is a logically redundant entry
   // that does not change any data, but optimizes future iterators by
   // potentially skipping a large number of tombstone scans.
+  // The count also includes point entries of any type (values as well as
+  // deletes) in an immutable memtable or SST file that the read stepped over
+  // because a range tombstone in the same memtable or file covers them. Each
+  // such entry (one version of a key) counts once, so a key with several
+  // versions under such a range tombstone counts several times, while a visible
+  // point tombstone counts once per key. The inserted range can start at such
+  // an entry. So a range tombstone can be inserted when the run has fewer
+  // visible point tombstones than this value, or none at all, for example when
+  // every counted entry is a value hidden by such a range tombstone. Counting
+  // entries keeps scans cheaper than counting keys and fits queue workloads,
+  // where a key rarely has several versions. At a small threshold, such as 2,
+  // one key with several such versions can trigger a conversion.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
@@ -1506,14 +1518,14 @@ struct AdvancedColumnFamilyOptions {
   //
   // A memtable created while this option is > 0 and range_conversion_head_marks
   // is true also keeps head marks. When a scan that starts with Seek(),
-  // SeekForPrev(), or SeekToLast() with iterate_upper_bound sees such a run of
-  // point tombstones right after its seek, in its merged view of the memtables
-  // and SST files, it records the deleted range as a head mark in the active
-  // memtable. A later seek in the same direction into the range then skips the
-  // range in one step, in that memtable and in every older memtable and SST
-  // file. Head marks live only in memory and change no data. They are not used
-  // with user-defined timestamps, inplace_update_support, unordered_write,
-  // two_write_queues, FIFO compaction, MemPurge (a memtable created while
+  // SeekForPrev(), or SeekToLast() with iterate_upper_bound sees such a run
+  // right after its seek, in its merged view of the memtables and SST files, it
+  // records the deleted range as a head mark in the active memtable. A later
+  // seek in the same direction into the range then skips the range in one step,
+  // in that memtable and in every older memtable and SST file. Head marks live
+  // only in memory and change no data. They are not used with user-defined
+  // timestamps, inplace_update_support, unordered_write, two_write_queues, FIFO
+  // compaction, MemPurge (a memtable created while
   // experimental_mempurge_threshold > 0), memtables that are not skip lists, or
   // iterators with a read callback, table_filter or ignore_range_deletions.
   // After a compaction filter returns kRemoveAndSkipUntil, a scan that uses a

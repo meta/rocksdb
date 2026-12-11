@@ -192,6 +192,7 @@ class DBIter final : public Iterator {
     assert(iter_.iter() == nullptr);
     iter_.Set(iter);
     iter_.iter()->SetPinnedItersMgr(&pinned_iters_mgr_);
+    RegisterDroppedKeyInfo();
   }
 
   bool Valid() const override {
@@ -269,6 +270,8 @@ class DBIter final : public Iterator {
       read_callback_->Refresh(s);
     }
     iter_.SetRangeDelReadSeqno(s);
+    UpdateDroppedKeysUsable();
+    UpdateDroppedKeyWant();
   }
   void set_valid(bool v) { valid_ = v; }
   void set_status(Status s) { status_ = std::move(s); }
@@ -616,11 +619,192 @@ class DBIter final : public Iterator {
   // tombstone [first_key, end_key) into the mutable memtable.
   // end_key is the exclusive upper bound -- typically the next live key.
   void MaybeInsertRangeTombstone(const Slice& end_key);
+
+  // Dropped keys in a conversion run. MergingIterator records the point
+  // entries it drops (see DroppedKeyInfo), and DBIter adds them to the run
+  // count. A run can also start at a dropped key. Forward:
+  // MaybeAddDroppedKeysToRun(). Backward: TakeReverseDroppedKeys() and
+  // ExtendRunStartToDroppedKey(), called from PrevInternal(). Why starting the
+  // run at the first dropped key D is safe:
+  // 1. MergingIterator drops a key only when a range tombstone covers it.
+  //    That tombstone is visible at the sequence number that the child
+  //    iterators were built with. Point 3 shows that it is also visible at
+  //    sequence_ whenever an insert happens. So every dropped version is
+  //    deleted at sequence_.
+  // 2. Every internal key between the last key returned to DBIter and the
+  //    current key was dropped (by the same sorted run or by a cascading
+  //    seek), was skipped by a seek that a head mark moved, or was skipped
+  //    by a DBIter reseek. A scan uses a head mark only when every key that
+  //    the mark skips is deleted at sequence_, except after a compaction
+  //    filter returns kRemoveAndSkipUntil (see the limits of MemTableHeadMark
+  //    in db/memtable.h). All keys skipped by a reseek have user key
+  //    saved_key_, which MaybeAddDroppedKeysToRun() excludes. If D's user key
+  //    is greater than saved_key_ (the last user key that DBIter processed),
+  //    every version of D is in that gap, so D is deleted at sequence_. If D's
+  //    user key equals saved_key_, D can be an older version of a live key
+  //    that DBIter just returned, so the run must not start there. DBIter may
+  //    also have received newer versions of D that are not visible at
+  //    sequence_. Their sequence numbers are above sequence_, so the new
+  //    tombstone does not cover them. If such a version is uncommitted and
+  //    has a smaller sequence number, MaybeInsertRangeTombstone() refuses the
+  //    insert (the min_uncommitted check).
+  // 3. MergingIterator does not record drops in the mutable memtable (see
+  //    MergeIteratorBuilder::AddMutableMemtableIterator()). A range built
+  //    from such drops would go into that same memtable, where it is not
+  //    newer than the dropped keys, so later scans would still step over
+  //    them one by one. So every dropped key and its covering tombstone come
+  //    from an immutable memtable or an SST file. Whenever an insert happens,
+  //    the covering tombstone is visible at sequence_, even after
+  //    Refresh(snapshot) lowered sequence_ without rebuilding those
+  //    iterators. Two guards make sure of this:
+  //    - MaybeInsertRangeTombstone() refuses to insert when sequence_ is at
+  //      or below the mutable memtable's earliest sequence number.
+  //      Tombstones in immutable memtables and in SST files written by flush
+  //      or compaction have sequence numbers at or below it, so they are
+  //      visible at sequence_.
+  //    - A file ingested while this memtable is mutable, or a file imported
+  //      by CreateColumnFamilyWithImport() after this memtable was created,
+  //      can hold a tombstone with a sequence number at or above the
+  //      earliest one. IngestExternalFiles() and
+  //      CreateColumnFamilyWithImport() raise the memtable's ingest seqno
+  //      barrier to the largest sequence number of those files, and
+  //      MemTable::AddLogicallyRedundantRangeTombstone() refuses any insert
+  //      at or below the barrier.
+  // 4. Backward scans use the same facts (see PrevInternal()). The smallest
+  //    dropped user key D of one loop step must be below the user key K
+  //    handled by the previous step and above the current user key J. Every
+  //    internal key between J and K was dropped, skipped by a cascading
+  //    seek, skipped by a seek that a reverse head mark moved (point 2), or
+  //    skipped by a DBIter reseek, which skips only versions of K
+  //    (FindUserKeyBeforeSavedKey()) or of J (FindValueForCurrentKey...()).
+  //    So every version of every user key in (J, K) is deleted at
+  //    sequence_, and the run can start at D.
+  // 5. A forward run ends at a live key, or at saved_key_ at the end of the
+  //    scan and at a prefix boundary. There saved_key_ is a point tombstone
+  //    or a key with no version visible at sequence_. A run that starts at a
+  //    dropped key D starts while DBIter handles a key C greater than D. If C
+  //    is live, the run ends at C. Otherwise handling C sets saved_key_ to C,
+  //    and saved_key_ only grows after that. So saved_key_ is above D, and a
+  //    run made only of dropped keys can end there, the same as a run of
+  //    point tombstones. Every key in [D, saved_key_) is dropped, a point
+  //    tombstone, in a gap of point 2, or has no version visible at
+  //    sequence_. The new tombstone does not cover versions above sequence_,
+  //    and MaybeInsertRangeTombstone() refuses the insert when such a key has
+  //    an uncommitted version (the min_uncommitted check).
+
+  // Forward scans: adds the point keys that the internal iterator dropped
+  // right before the current key (see InternalIterator::GetDroppedKeyInfo())
+  // to the conversion run. current_user_key is the user key of the current
+  // internal key. saved_key_ holds the last user key that this DBIter
+  // processed. When the run is empty, it can start at a dropped user key D,
+  // which is chosen as follows:
+  // 1. D is the smallest dropped user key of the record if that key is greater
+  //    than saved_key_.
+  // 2. Otherwise D is the next larger dropped user key, and the drops of the
+  //    smallest user key do not count (smallest_key_count is subtracted),
+  //    because the range does not cover them. Older versions of the key that
+  //    DBIter just handled can be dropped right after it, which is why the
+  //    smallest dropped user key can equal saved_key_.
+  // The run starts at D only if D exists, is greater than saved_key_, is less
+  // than current_user_key, and passes PrefixCheck(). Otherwise the dropped
+  // keys are ignored. When the run is not empty, all dropped keys count.
+  // REQUIRES: dropped_key_info_ != nullptr && dropped_key_info_->count > 0.
+  void MaybeAddDroppedKeysToRun(const Slice& current_user_key);
+
+  // Adds `dropped_count` dropped keys to the conversion run.
+  void AddDroppedCountToRun(uint64_t dropped_count);
+
+  // Backward scans: takes the internal iterator's dropped-key record and
+  // clears it. D is the smallest dropped user key above current_user_key (the
+  // smallest or the next larger one of the record). Returns the record's count
+  // if D exists, is below *prev_user_key (the user key handled by the
+  // previous loop step) and passes PrefixCheck(), and then copies D into
+  // dropped_key_info_->caller_key_buffer. Returns 0 otherwise, or when
+  // prev_user_key is nullptr.
+  // REQUIRES: dropped_key_info_ != nullptr.
+  uint64_t TakeReverseDroppedKeys(const Slice* prev_user_key,
+                                  const Slice& current_user_key);
+
+  // Backward scans: moves the run start down to the dropped key D that
+  // TakeReverseDroppedKeys() kept in dropped_key_info_->caller_key_buffer (or
+  // starts the run at D) and adds `dropped_count` to the run. The record's
+  // buffer holds D, and not a DBIter member, so that a DBIter without
+  // dropped-key tracking does not carry an unused key buffer.
+  // REQUIRES: dropped_key_info_ != nullptr.
+  void ExtendRunStartToDroppedKey(uint64_t dropped_count);
+
+  // Compares two user keys without their timestamps and counts the compare in
+  // PerfContext::user_key_comparison_count, like the inline
+  // UserComparatorWrapper::CompareWithoutTimestamp(). The dropped-key
+  // functions above call this function, defined in db_iter.cc, instead of the
+  // wrapper, so that this file has few call sites of the wrapper. The intent is
+  // to keep the wrapper inlined in FindUserKeyBeforeSavedKey(), which every
+  // Prev() runs, also when conversion is off. In a GCC build with more call
+  // sites here, the generated code of FindUserKeyBeforeSavedKey() called the
+  // wrapper instead of inlining it.
+  int CompareDroppedUserKeys(const Slice& a, const Slice& b) const;
+
+  // The internal iterator copies the dropped key only while the caller can
+  // use it (see DroppedKeyInfo::want_key). First, the scan must be able to
+  // use dropped keys at all (see dropped_keys_usable_). Then, forward, only
+  // while no run is open, because only the run start uses the key; backward,
+  // always, because the run start can move down to a dropped key whenever a
+  // live key ends the run.
+  void UpdateDroppedKeyWant() {
+    if (dropped_key_info_ != nullptr) {
+      dropped_key_info_->want_key =
+          dropped_keys_usable_ &&
+          (direction_ == kReverse || contiguous_tombstone_count_ == 0);
+    }
+  }
+
+  // A run of dropped keys is used only by a conversion, which needs sequence_
+  // above the active memtable's earliest sequence number, or by a head mark,
+  // which needs sequence_ at or above it (see MaybeInsertRangeTombstone() and
+  // MaybePublishHeadMark()). A scan below that, such as a read at an older
+  // snapshot, can use neither, so the internal iterator does not copy dropped
+  // keys for it. The drop count is still kept, which is cheap.
+  //
+  // A scan that does not publish head marks also does not copy dropped keys
+  // while the active memtable holds at least
+  // range_tombstone_conversion_cache_invalidation_threshold range deletions.
+  // A conversion there does not invalidate the memtable's range tombstone
+  // cache, so later scans of that memtable do not see it, and they try the
+  // same conversion again, which the duplicate check refuses. Such a scan
+  // then starts runs only at visible point tombstones. This is decided when
+  // the scan starts and at each Refresh(), so a scan that is running when the
+  // memtable reaches the threshold keeps copying keys until its next
+  // Refresh().
+  void UpdateDroppedKeysUsable() {
+    dropped_keys_usable_ =
+        active_mem_ != nullptr &&
+        sequence_ >= active_mem_->GetEarliestSequenceNumber() &&
+        (publish_head_marks_ ||
+         active_mem_->ConversionInvalidatesRangeTombstoneCache());
+  }
+
+  // Keeps the internal iterator's dropped-key record when conversion is
+  // enabled, so that the forward and reverse scans can read it after each move
+  // with one load instead of a virtual call per key. The internal iterator can
+  // track drops even when this DBIter disables conversion (for example, a
+  // prefix seek without total_order_seek or prefix_same_as_start). Then no
+  // one reads the record, and its key copies stay off (DroppedKeyInfo::want_key
+  // is false by default), so only the count is kept.
+  void RegisterDroppedKeyInfo() {
+    dropped_key_info_ = min_tombstones_for_range_conversion_ > 0
+                            ? iter_.GetDroppedKeyInfo()
+                            : nullptr;
+    dropped_count_info_ =
+        dropped_key_info_ != nullptr ? dropped_key_info_ : &kNoDroppedKeys;
+    UpdateDroppedKeysUsable();
+    UpdateDroppedKeyWant();
+  }
   void ResetContiguousTombstoneTracking() {
     contiguous_tombstone_count_ = 0;
     range_tomb_first_key_.Clear();
     range_tomb_end_key_.Clear();
     head_mark_candidate_ = false;
+    UpdateDroppedKeyWant();
   }
 
   // Head marks (see MemTableHeadMark in db/memtable.h). The constructor calls
@@ -841,6 +1025,35 @@ class DBIter final : public Iterator {
   uint32_t avg_op_scan_flush_trigger_;
   uint32_t iter_step_since_seek_;
   uint32_t mem_hidden_op_scanned_since_seek_;
+  // The number of entries in the current conversion run that count toward
+  // min_tombstones_for_range_conversion_: the visible point tombstones, plus
+  // the count of each accepted dropped-key record (see
+  // MaybeAddDroppedKeysToRun() and TakeReverseDroppedKeys()). Each dropped
+  // internal entry counts once, including each dropped version of one user key.
+  // When the run starts at a dropped key, the drops of a smaller user key do
+  // not count. For example, when a dropped older version of the live key
+  // "k0010" comes right before a dropped "k0011", the range starts at "k0011",
+  // and the version of "k0010" does not count. In some cases the count still
+  // includes entries that the converted range does not cover:
+  // - In the first step of a reverse scan after SeekForPrev(T) with T below
+  //   iterate_upper_bound, dropped versions of T count, although the range
+  //   ends at T.
+  // - To merge the operands of a user key K, DBIter reads them forward, so
+  //   iter_ can end past K: in a forward scan that returns a merged K before
+  //   Prev(), and in FindValueForCurrentKeyUsingSeek() in a reverse scan. When
+  //   the reverse scan then steps back, the internal iterator drops the older
+  //   versions of K and the keys between K and the next key again. The next
+  //   reverse step counts them, although the range ends at K.
+  // - Forward, the entries below the usable end of a head mark that moved the
+  //   seek count, both dropped keys and point tombstones, although the range
+  //   starts at that usable end at the earliest (see
+  //   MaybeInsertRangeTombstone()).
+  // - Reverse, MaybeInsertRangeTombstone() checks the threshold before a head
+  //   mark lowers the end of the range to the usable end of the mark. So the
+  //   dropped keys from a newer level and the point tombstones above that
+  //   usable end count, although the range does not cover them.
+  // These cases change only when the threshold is reached, not which keys the
+  // range covers. The count stops growing at the uint32_t maximum.
   uint32_t contiguous_tombstone_count_;
   Direction direction_;
   bool valid_;
@@ -952,5 +1165,17 @@ class DBIter final : public Iterator {
     HeadMarkDirection skip_dir = HeadMarkDirection::kForward;
   };
   std::unique_ptr<HeadMarkScanState> head_mark_state_;
+
+  // The internal iterator's record of the keys it dropped (see
+  // DroppedKeyInfo), or nullptr when it does not track them or conversion is
+  // disabled. See RegisterDroppedKeyInfo().
+  DroppedKeyInfo* dropped_key_info_ = nullptr;
+  // dropped_key_info_, or kNoDroppedKeys (an empty record that never changes)
+  // when dropped_key_info_ is nullptr. Forward and reverse scans read the drop
+  // count through it once per key, so that they need no null test.
+  const DroppedKeyInfo* dropped_count_info_ = &kNoDroppedKeys;
+  static const DroppedKeyInfo kNoDroppedKeys;
+  // True if this scan can use dropped keys. See UpdateDroppedKeysUsable().
+  bool dropped_keys_usable_ = false;
 };
 }  // namespace ROCKSDB_NAMESPACE

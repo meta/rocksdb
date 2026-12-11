@@ -3475,6 +3475,34 @@ InternalIterator* DBImpl::NewInternalIterator(
       // here, and no unit test cares about the value provided here.
       !read_options.total_order_seek && prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
+  // Read-path range tombstone conversion in DBIter also counts the point keys
+  // that the merging iterator drops because a range tombstone from the same
+  // sorted run covers them. Recording is on for every read that honors range
+  // deletions, reads all tiers and has a positive conversion threshold, in a
+  // column family without user-defined timestamps (where DBIter never
+  // converts). That is a superset of the reads that can convert: the DBIter
+  // constructor has more gates (unordered_write, table filters, prefix mode),
+  // and DBIter uses the records only when its own conversion threshold is
+  // positive. A read that cannot convert still counts the drops, but makes no
+  // key copies (see DBIter::RegisterDroppedKeyInfo()).
+  //
+  // Recording is also off while the active memtable has head marks disabled
+  // and holds at least range_tombstone_conversion_cache_invalidation_threshold
+  // range deletions. A conversion there would not invalidate the memtable's
+  // range tombstone cache, so later scans would not see it and would only try
+  // it again (see DBIter::UpdateDroppedKeysUsable(), which also stops the key
+  // copies when the memtable reaches that count after this iterator is built).
+  // With head marks enabled, a run of dropped keys can still publish a mark,
+  // so recording stays on.
+  if (!read_options.ignore_range_deletions &&
+      read_options.read_tier == kReadAllTier &&
+      super_version->mutable_cf_options.min_tombstones_for_range_conversion >
+          0 &&
+      cfd->user_comparator()->timestamp_size() == 0 &&
+      (super_version->mem->HeadMarksEnabled() ||
+       super_version->mem->ConversionInvalidatesRangeTombstoneCache())) {
+    merge_iter_builder.EnableDroppedKeyTracking();
+  }
   Status s;
   const Comparator* user_comparator = cfd->user_comparator();
   const bool mem_intersects =
@@ -3498,7 +3526,7 @@ InternalIterator* DBImpl::NewInternalIterator(
             std::move(range_del_iter), &cfd->ioptions().internal_comparator,
             nullptr /* smallest */, nullptr /* largest */);
       }
-      merge_iter_builder.AddPointAndTombstoneIterator(
+      merge_iter_builder.AddMutableMemtableIterator(
           mem_iter, std::move(mem_tombstone_iter));
       if (super_version->mem->HeadMarksEnabled()) {
         merge_iter_builder.AddHeadMarkMemTable(super_version->mem);
@@ -3521,6 +3549,10 @@ InternalIterator* DBImpl::NewInternalIterator(
         &merge_iter_builder, !read_options.ignore_range_deletions, sequence,
         scan_opts, user_comparator);
   }
+  // Only memtable children are added so far. Their keys stay in the memtable
+  // arena while this iterator holds the SuperVersion. SST children are added
+  // after the mark, so dropped-key tracking always copies their keys.
+  merge_iter_builder.MarkStableKeyChildren();
   TEST_SYNC_POINT_CALLBACK("DBImpl::NewInternalIterator:StatusCallback", &s);
   if (s.ok()) {
     // Collect iterators for files in L0 - Ln
