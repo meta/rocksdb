@@ -923,6 +923,10 @@ DEFINE_int64(target_file_size_base,
 DEFINE_int32(target_file_size_multiplier, 1,
              "A multiplier to compute target level-N file size (N >= 2)");
 
+DEFINE_uint64(last_level_target_file_size, 0,
+              "Optional target SST file size for the last level in "
+              "leveled compaction (0 = disabled)");
+
 DEFINE_uint64(max_bytes_for_level_base,
               ROCKSDB_NAMESPACE::Options().max_bytes_for_level_base,
               "Max bytes for level-1");

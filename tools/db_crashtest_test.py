@@ -795,6 +795,7 @@ class DBCrashTestTest(unittest.TestCase):
             "open_files": 100,
             "target_file_size_base": 1024 * 1024,
             "target_file_size_multiplier": 1,
+            "last_level_target_file_size": 0,
             "write_buffer_size": 1024 * 1024,
             "delpercent": 4,
             "delrangepercent": 1,

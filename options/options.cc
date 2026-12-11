@@ -67,6 +67,7 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
       level0_slowdown_writes_trigger(options.level0_slowdown_writes_trigger),
       level0_stop_writes_trigger(options.level0_stop_writes_trigger),
       target_file_size_base(options.target_file_size_base),
+      last_level_target_file_size(options.last_level_target_file_size),
       target_file_size_multiplier(options.target_file_size_multiplier),
       target_file_size_is_upper_bound(options.target_file_size_is_upper_bound),
       level_compaction_dynamic_level_bytes(
@@ -284,6 +285,9 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
                    target_file_size_base);
   ROCKS_LOG_HEADER(log, "            Options.target_file_size_multiplier: %d",
                    target_file_size_multiplier);
+  ROCKS_LOG_HEADER(log,
+                   "            Options.last_level_target_file_size: %" PRIu64,
+                   last_level_target_file_size);
   ROCKS_LOG_HEADER(log,
                    "           Options.target_file_size_is_upper_bound: %d",
                    target_file_size_is_upper_bound);

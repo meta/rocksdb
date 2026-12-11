@@ -2957,6 +2957,7 @@ void ChangeCompactionStyleCommand::OverrideBaseCFOptions(
     // need to compact all data into a single file and move it to level 0.
     cf_opts->disable_auto_compactions = true;
     cf_opts->target_file_size_base = INT_MAX;
+    cf_opts->last_level_target_file_size = 0;
     cf_opts->target_file_size_multiplier = 1;
     cf_opts->max_bytes_for_level_base = INT_MAX;
     cf_opts->max_bytes_for_level_multiplier = 1;

@@ -411,6 +411,9 @@ default_params = {
     "subcompactions": lambda: random.randint(1, 4),
     "target_file_size_base": lambda: random.choice([512 * 1024, 2048 * 1024]),
     "target_file_size_multiplier": 2,
+    "last_level_target_file_size": lambda: random.choice(
+        [0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024]
+    ),
     "test_batches_snapshots": random.randint(0, 1),
     "top_level_index_pinning": lambda: random.randint(0, 3),
     "unpartitioned_pinning": lambda: random.randint(0, 3),
@@ -1061,6 +1064,7 @@ simple_default_params = {
     "memtablerep": "skip_list",
     "target_file_size_base": 16777216,
     "target_file_size_multiplier": 1,
+    "last_level_target_file_size": 0,
     "test_batches_snapshots": 0,
     "write_buffer_size": 32 * 1024 * 1024,
     "level_compaction_dynamic_level_bytes": lambda: random.randint(0, 1),
@@ -1087,6 +1091,7 @@ full_external_table_params = {
     "open_files": 100,
     "target_file_size_base": 1024 * 1024,
     "target_file_size_multiplier": 1,
+    "last_level_target_file_size": 0,
     "write_buffer_size": 1024 * 1024,
     # Exercise range deletions while keeping the workload at 100%.
     "delpercent": 4,

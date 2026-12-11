@@ -14709,6 +14709,104 @@ TEST_F(DBCompactionTest, CompactionFilterLargeValueRejected) {
   ASSERT_TRUE(s.ToString().find("4GB") != std::string::npos) << s.ToString();
 }
 
+TEST_F(DBCompactionTest, LastLevelTargetFileSizeTopDown) {
+  // Verify top-down level file sizing under dynamic_level_bytes:
+  // base=32KB, mult=2, last_level=128KB -> L6=128KB, L5=64KB, L4..L0=32KB.
+  // Load enough data to push base_level <= 2, where legacy bottom-up sizing
+  // would raise the L6 target to 256KB (base_level=2) or 512KB (base_level=1).
+  const uint64_t kFloor = 32 << 10;
+  const uint64_t kLast = 128 << 10;
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.level_compaction_dynamic_level_bytes = true;
+  options.num_levels = 7;
+  options.write_buffer_size = 64 << 10;
+  options.max_bytes_for_level_base = 64 << 10;
+  options.max_bytes_for_level_multiplier = 3;
+  options.target_file_size_base = kFloor;
+  options.target_file_size_multiplier = 2;
+  options.last_level_target_file_size = kLast;
+  DestroyAndReopen(options);
+
+  auto get_mcf = [&]() -> const MutableCFOptions& {
+    auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
+        dbfull()->DefaultColumnFamily());
+    return cfh->cfd()->GetLatestMutableCFOptions();
+  };
+
+  Random rnd(777);
+  std::string val = rnd.RandomString(400);
+  const int kNumKeys = 9000;
+  for (int i = 0; i < kNumKeys * 2; ++i) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "k%010u", rnd.Uniform(kNumKeys));
+    ASSERT_OK(Put(buf, val));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  uint64_t base_level = 0;
+  ASSERT_TRUE(db_->GetIntProperty("rocksdb.base-level", &base_level));
+  // Ensure base_level reached <= 2 so legacy L6 target (>= 256KB) would exceed
+  // kLast (128KB).
+  ASSERT_LE(base_level, 2U);
+
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  const auto& l6_files = cf_meta.levels.back().files;
+  ASSERT_GT(l6_files.size(), 10U);
+  uint64_t max_l6_size = 0;
+  size_t large_l6_files = 0;
+  for (const SstFileMetaData& f : l6_files) {
+    max_l6_size = std::max(max_l6_size, f.size);
+    if (f.size >= kLast / 2) {
+      ++large_l6_files;
+    }
+  }
+  // L6 files should reach ~128KB (capped below 256KB even at base_level <= 2).
+  ASSERT_GT(large_l6_files, l6_files.size() / 2);
+  ASSERT_LE(max_l6_size, kLast + kLast / 4);
+  const size_t initial_l6_count = l6_files.size();
+
+  // Dynamically lower last_level_target_file_size via SetOptions() and check
+  // derived sizes at base_level=1 (where legacy L6 target is 512KB) as well as
+  // actual compaction output file sizes.
+  const uint64_t kUpdatedLast = 64 << 10;
+  ASSERT_OK(dbfull()->SetOptions(
+      {{"last_level_target_file_size", std::to_string(kUpdatedLast)}}));
+  ASSERT_EQ(dbfull()->GetOptions().last_level_target_file_size, kUpdatedLast);
+  ASSERT_EQ(MaxFileSizeForLevel(get_mcf(), 6, kCompactionStyleLevel,
+                                /*base_level=*/1,
+                                /*level_compaction_dynamic_level_bytes=*/true),
+            kUpdatedLast);
+  ASSERT_EQ(MaxFileSizeForLevel(get_mcf(), 5, kCompactionStyleLevel,
+                                /*base_level=*/1,
+                                /*level_compaction_dynamic_level_bytes=*/true),
+            kFloor);
+
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ColumnFamilyMetaData after_meta;
+  db_->GetColumnFamilyMetaData(&after_meta);
+  const auto& after_l6_files = after_meta.levels.back().files;
+  ASSERT_GT(after_l6_files.size(), initial_l6_count);
+  uint64_t after_max_l6_size = 0;
+  for (const SstFileMetaData& f : after_l6_files) {
+    after_max_l6_size = std::max(after_max_l6_size, f.size);
+  }
+  ASSERT_LE(after_max_l6_size, kUpdatedLast + kUpdatedLast / 4);
+
+  // Disabling (0) restores legacy bottom-up sizing (at base_level=1, L6 uses
+  // index 5 -> kFloor * 2^4 = 512KB).
+  ASSERT_OK(dbfull()->SetOptions({{"last_level_target_file_size", "0"}}));
+  ASSERT_EQ(dbfull()->GetOptions().last_level_target_file_size, 0U);
+  ASSERT_EQ(MaxFileSizeForLevel(get_mcf(), 6, kCompactionStyleLevel,
+                                /*base_level=*/1,
+                                /*level_compaction_dynamic_level_bytes=*/true),
+            kFloor * 16);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

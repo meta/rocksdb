@@ -1681,6 +1681,12 @@ bool StressTest::BuildOptionsTable() {
            "1",
            "2",
        }},
+      {"last_level_target_file_size",
+       {
+           "0",
+           std::to_string(options_.last_level_target_file_size),
+           std::to_string(options_.target_file_size_base * 4),
+       }},
       {"max_bytes_for_level_base",
        {
            std::to_string(options_.max_bytes_for_level_base / 2),
@@ -7261,6 +7267,7 @@ void InitializeOptionsFromFlags(
       static_cast<size_t>(FLAGS_recycle_log_file_num);
   options.target_file_size_base = FLAGS_target_file_size_base;
   options.target_file_size_multiplier = FLAGS_target_file_size_multiplier;
+  options.last_level_target_file_size = FLAGS_last_level_target_file_size;
   options.max_bytes_for_level_base = FLAGS_max_bytes_for_level_base;
   options.max_bytes_for_level_multiplier = FLAGS_max_bytes_for_level_multiplier;
   options.level0_stop_writes_trigger = FLAGS_level0_stop_writes_trigger;

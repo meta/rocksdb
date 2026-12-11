@@ -5493,6 +5493,12 @@ extern ROCKSDB_LIBRARY_API unsigned char rocksdb_options_get_fast_sst_open(
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_options_get_memtable_whole_key_filtering(rocksdb_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_last_level_target_file_size(
+    rocksdb_options_t* opt, uint64_t v);
+
+extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_options_get_last_level_target_file_size(rocksdb_options_t* opt);
+
 extern ROCKSDB_LIBRARY_API void
 rocksdb_options_set_target_file_size_is_upper_bound(rocksdb_options_t* opt,
                                                     unsigned char v);
