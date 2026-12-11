@@ -14,6 +14,7 @@
 #include <unordered_map>
 
 #include "cache/lru_cache.h"
+#include "cache/s3fifo_cache.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/secondary_cache.h"
@@ -152,7 +153,42 @@ Status Cache::CreateFromString(const ConfigOptions& config_options,
       result->swap(cache);
     }
   } else {
-    status = LoadSharedObject<Cache>(config_options, value, result);
+    // The s3fifo_cache:// form is trimmed inside and outside every brace
+    // layer, as StringToMap does for the LRU form, so a braced or padded value
+    // is not silently passed to the object registry instead.
+    std::string trimmed = trim(value);
+    for (std::string inner = trim(OptionTypeInfo::StripOuterBraces(trimmed));
+         inner != trimmed;
+         inner = trim(OptionTypeInfo::StripOuterBraces(trimmed))) {
+      trimmed = inner;
+    }
+    if (StartsWith(trimmed, "s3fifo_cache://")) {
+      S3FifoCacheOptions cache_opts;
+      status = OptionTypeInfo::ParseStruct(
+          config_options, "s3fifo_cache", &S3FifoCacheOptionsTypeInfo(),
+          "s3fifo_cache", trimmed.substr(std::strlen("s3fifo_cache://")),
+          &cache_opts);
+      if (status.ok() && cache_opts.capacity == 0) {
+        status = Status::InvalidArgument("s3fifo_cache.capacity",
+                                         "must be set and non-zero");
+      }
+      if (status.ok()) {
+        status = ValidateS3FifoCacheOptions(cache_opts);
+      }
+      if (status.ok()) {
+        cache = cache_opts.MakeSharedCache();
+        if (cache == nullptr) {
+          // The options are valid, so a shard could not reserve its table.
+          status = Status::InvalidArgument(
+              "s3fifo_cache",
+              "could not reserve address space for slot tables");
+        } else {
+          result->swap(cache);
+        }
+      }
+    } else {
+      status = LoadSharedObject<Cache>(config_options, value, result);
+    }
   }
   return status;
 }

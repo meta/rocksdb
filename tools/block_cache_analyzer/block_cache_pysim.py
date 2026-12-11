@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 
+import functools
 import gc
 import heapq
 import random
 import sys
 import time
-from collections import OrderedDict
-from os import path
+from collections import deque, OrderedDict
 
 import numpy as np
 
@@ -317,7 +317,7 @@ class MissRatioStats:
         self.time_accesses = {}
 
     def update_metrics(self, access_time, is_hit, miss_bytes):
-        access_time /= kMicrosInSecond * self.time_unit
+        access_time //= kMicrosInSecond * self.time_unit
         self.num_accesses += 1
         if access_time not in self.time_accesses:
             self.time_accesses[access_time] = 0
@@ -357,17 +357,17 @@ class MissRatioStats:
     def write_miss_timeline(
         self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-miss-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-miss-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -380,17 +380,17 @@ class MissRatioStats:
     def write_miss_ratio_timeline(
         self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-miss-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-miss-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -417,7 +417,7 @@ class PolicyStats:
             self.policy_names[i] = policies[i].policy_name()
 
     def update_metrics(self, access_time, selected_policy):
-        access_time /= kMicrosInSecond * self.time_unit
+        access_time //= kMicrosInSecond * self.time_unit
         if access_time not in self.time_accesses:
             self.time_accesses[access_time] = 0
         self.time_accesses[access_time] += 1
@@ -431,17 +431,17 @@ class PolicyStats:
     def write_policy_timeline(
         self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-policy-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-policy-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -458,19 +458,19 @@ class PolicyStats:
                 file.write(row + "\n")
 
     def write_policy_ratio_timeline(
-        self, cache_type, cache_size, target_cf_name, file_path, start, end
+        self, cache_type, cache_size, target_cf_name, result_dir, start, end
     ):
-        start /= kMicrosInSecond * self.time_unit
-        end /= kMicrosInSecond * self.time_unit
+        start //= kMicrosInSecond * self.time_unit
+        end //= kMicrosInSecond * self.time_unit
         header_file_path = "{}/header-ml-policy-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
-        if not path.exists(header_file_path):
-            with open(header_file_path, "w+") as header_file:
-                header = "time"
-                for trace_time in range(start, end):
-                    header += f",{trace_time}"
-                header_file.write(header + "\n")
+        # Rewritten on every run, from the same range as the data below.
+        with open(header_file_path, "w+") as header_file:
+            header = "time"
+            for trace_time in range(start, end):
+                header += f",{trace_time}"
+            header_file.write(header + "\n")
         file_path = "{}/data-ml-policy-ratio-timeline-{}-{}-{}-{}".format(
             result_dir, self.time_unit, cache_type, cache_size, target_cf_name
         )
@@ -524,8 +524,10 @@ class LRUPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
         return sorted(
             samples,
-            cmp=lambda e1, e2: e1.value.last_access_number
-            - e2.value.last_access_number,
+            key=functools.cmp_to_key(
+                lambda e1, e2: e1.value.last_access_number
+                - e2.value.last_access_number
+            ),
         )
 
     def policy_name(self):
@@ -536,8 +538,10 @@ class MRUPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
         return sorted(
             samples,
-            cmp=lambda e1, e2: e2.value.last_access_number
-            - e1.value.last_access_number,
+            key=functools.cmp_to_key(
+                lambda e1, e2: e2.value.last_access_number
+                - e1.value.last_access_number
+            ),
         )
 
     def policy_name(self):
@@ -546,7 +550,12 @@ class MRUPolicy(Policy):
 
 class LFUPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
-        return sorted(samples, cmp=lambda e1, e2: e1.value.num_hits - e2.value.num_hits)
+        return sorted(
+            samples,
+            key=functools.cmp_to_key(
+                lambda e1, e2: e1.value.num_hits - e2.value.num_hits
+            ),
+        )
 
     def policy_name(self):
         return "lfu"
@@ -571,10 +580,12 @@ class HyperbolicPolicy(Policy):
         )
         if e1_duration == e2_duration:
             return e1.value.num_hits - e2.value.num_hits
+        # Antisymmetric, as cmp_to_key needs: an entry with zero duration
+        # (just inserted) orders after any other.
         if e1_duration == 0:
             return 1
         if e2_duration == 0:
-            return 1
+            return -1
         diff = (float(e1.value.num_hits) / (float(e1_duration))) - (
             float(e2.value.num_hits) / float(e2_duration)
         )
@@ -588,7 +599,10 @@ class HyperbolicPolicy(Policy):
     def prioritize_samples(self, samples, auxilliary_info):
         assert len(auxilliary_info) == 3
         now = auxilliary_info[0]
-        return sorted(samples, cmp=lambda e1, e2: self.compare(e1, e2, now))
+        return sorted(
+            samples,
+            key=functools.cmp_to_key(lambda e1, e2: self.compare(e1, e2, now)),
+        )
 
     def policy_name(self):
         return "hb"
@@ -645,8 +659,10 @@ class CostClassPolicy(Policy):
         cost_class_label = auxilliary_info[2]
         return sorted(
             samples,
-            cmp=lambda e1, e2: self.compare(
-                e1, e2, now, cost_classes, cost_class_label
+            key=functools.cmp_to_key(
+                lambda e1, e2: self.compare(
+                    e1, e2, now, cost_classes, cost_class_label
+                )
             ),
         )
 
@@ -1122,6 +1138,10 @@ class OPTCacheEntry:
             return other.next_access_seq_no - self.next_access_seq_no
         return self.value_size - other.value_size
 
+    # heapq orders entries with <; Python 3 ignores __cmp__.
+    def __lt__(self, other):
+        return self.__cmp__(other) < 0
+
     def __repr__(self):
         return "({} {} {} {})".format(
             self.key, self.next_access_seq_no, self.value_size, self.is_removed
@@ -1252,9 +1272,13 @@ class GDSizeEntry:
             return self.priority - other.priority
         return self.value_size - other.value_size
 
+    # heapq orders entries with <; Python 3 ignores __cmp__.
+    def __lt__(self, other):
+        return self.__cmp__(other) < 0
+
     def __repr__(self):
         return "({} {} {} {})".format(
-            self.key, self.next_access_seq_no, self.value_size, self.is_removed
+            self.key, self.priority, self.value_size, self.is_removed
         )
 
 
@@ -1341,6 +1365,218 @@ class Deque:
 
     def __repr__(self):
         return "Deque({!r})".format(list(self))
+
+
+class S3FIFOCache(Cache):
+    """
+    An implementation of S3-FIFO with a small probationary queue, a main
+    queue, and a ghost queue of recently evicted probation entries.
+
+    This follows the policy of the C++ S3FifoCache (cache/s3fifo_cache.cc):
+    - new entries enter the small queue unless their key is remembered in the
+      ghost queue, in which case they go directly to the main queue;
+    - hits increment a per-entry frequency counter, saturating at max_freq
+      (3), but do not reorder entries;
+    - small-queue evictions promote entries whose frequency reached the
+      promotion threshold, otherwise they are evicted and remembered in ghost;
+    - main-queue eviction is CLOCK-like: entries with non-zero frequency are
+      demoted by one and rotated, otherwise they are evicted;
+    - the small queue's budget is 12% of the cache by size, and the queue
+      that pays for an insert is chosen from the small queue's size plus the
+      incoming size, which is 0 for a key in the ghost when eviction starts
+      (eviction can drop that record; the key then enters the small queue
+      uncounted, as in C++);
+    - the ghost is a ring of victim slots, oldest dropped first while their
+      total size exceeds the cache size or they outnumber the entries the
+      shard's slot table holds at its 3/5 load factor (the table grows with
+      the entries, as in C++, and shrinks back when the cache empties);
+      readmitting a key zeroes its slot's size and leaves the slot to count
+      toward the count bound until it ages out, and re-recording a key leaves
+      its old slot stale, counting toward both bounds, as GhostConsumeAt and
+      GhostRecord do in C++.
+
+    It models the whole cache as one shard without metadata charge. Its
+    table has no 65,532-home cap, so the ghost's count bound follows all the
+    cached entries, as the sum of the C++ shards' bounds does with default
+    sharding. It does not model S3FifoCache's per-shard entry limit
+    (eviction by count once a slot table fills), the metadata charge,
+    sharding, pinned entries, or entries larger than a shard, so its miss
+    ratios diverge from the real cache when entries are small or a shard
+    holds many entries.
+
+    It shrinks the table at once when an insert's own evictions empty the
+    cache, where C++ may shrink it only partway (its evicted slots are
+    retired after the shard mutex is released).
+    """
+
+    def __init__(
+        self,
+        cache_size,
+        enable_cache_row_key,
+        small_size_ratio=0.12,
+        ghost_size_ratio=1.0,
+        move_to_main_threshold=2,
+        max_freq=3,
+    ):
+        super().__init__(cache_size, enable_cache_row_key)
+        self.table = {}
+        self.small = Deque()
+        self.main = Deque()
+        self.small_size_ratio = small_size_ratio
+        self.ghost_size_ratio = ghost_size_ratio
+        self.move_to_main_threshold = move_to_main_threshold
+        self.max_freq = max_freq
+        self.small_used_size = 0
+        # Ghost ring, oldest first: one [key, size] slot per probation victim.
+        # self.ghost maps each remembered key to its live slot.
+        # ghost_used_size sums every slot's size in the ring (a readmitted
+        # key's slot counts 0, a superseded one its size).
+        self.ghost_ring = deque()
+        self.ghost = {}
+        self.ghost_used_size = 0
+        # Homes of the C++ shard's slot table (kInitialLength, MaxLengthFor),
+        # which sets the ghost's count bound. MaxLengthFor's 65,532-home cap
+        # is left out: the model is one shard for the whole cache, so its
+        # count bound follows all the cached entries, as the sum of the C++
+        # shards' bounds does with default sharding.
+        self.max_length = max(2048, cache_size // 64)
+        self.used_length = min(4, self.max_length)
+
+    def cache_name(self):
+        if self.enable_cache_row_key:
+            return "Hybrid S3-FIFO (s3fifo_hybrid)"
+        return "S3-FIFO (s3fifo)"
+
+    def _small_budget(self):
+        return self.cache_size * self.small_size_ratio
+
+    def _ghost_count_bound(self):
+        # GhostCountBound in C++: the entries the table holds at its load
+        # factor, or the cached entries if more, capped by the ring length.
+        table_entries = self.used_length * 3 // 5
+        ring_length = 1
+        while ring_length < max(1, table_entries):
+            ring_length *= 2
+        return min(max(table_entries, len(self.table)), ring_length)
+
+    def _trim_ghost(self):
+        count_bound = self._ghost_count_bound()
+        while len(self.ghost_ring) > 0 and (
+            self.ghost_used_size > self.cache_size * self.ghost_size_ratio
+            or len(self.ghost_ring) > count_bound
+        ):
+            oldest = self.ghost_ring.popleft()
+            if self.ghost.get(oldest[0]) is oldest:
+                del self.ghost[oldest[0]]
+            self.ghost_used_size -= oldest[1]
+
+    def _forget_ghost(self, key):
+        # Readmission drops the key's index entry and zeroes its slot's size;
+        # the slot stays in the ring and counts toward the count bound until
+        # it ages out, as GhostConsumeAt leaves it in C++.
+        slot = self.ghost.pop(key)
+        self.ghost_used_size -= slot[1]
+        slot[1] = 0
+
+    def _remember_ghost(self, key, value_size):
+        # Called while the victim is still in the table, as GhostRecord is in
+        # C++. A key that is already remembered gets a new slot; the old one
+        # turns stale and keeps its size.
+        slot = [key, value_size]
+        self.ghost_ring.append(slot)
+        self.ghost[key] = slot
+        self.ghost_used_size += value_size
+        self._trim_ghost()
+
+    def _fit_table(self):
+        # Before linking a new entry: the C++ table grows a home at a time
+        # while the entry would take it past its 3/5 load factor, and an
+        # emptied table shrinks back to its initial length, trimming the
+        # ghost to the smaller bound (C++ defers this when the insert's own
+        # evictions emptied it; see the class docstring).
+        if len(self.table) == 0 and self.used_length > min(4, self.max_length):
+            self.used_length = min(4, self.max_length)
+            self._trim_ghost()
+        while (
+            self.used_length < self.max_length
+            and (len(self.table) + 1) * 5 > self.used_length * 3
+        ):
+            self.used_length += 1
+
+    def _lookup(self, trace_record, key, hash):
+        if key not in self.table:
+            return False
+        entry = self.table[key]
+        entry.num_hits = min(entry.num_hits + 1, self.max_freq)
+        return True
+
+    def _evict_from_small(self, value_size):
+        while self.used_size + value_size > self.cache_size and len(self.small) > 0:
+            victim = self.small.pop()
+            entry = self.table[victim]
+            if entry.num_hits >= self.move_to_main_threshold:
+                entry.num_hits = 0
+                self.main.appendleft(victim)
+                self.small_used_size -= entry.value_size
+                continue
+            self._remember_ghost(victim, entry.value_size)
+            self.small_used_size -= entry.value_size
+            self.used_size -= entry.value_size
+            del self.table[victim]
+
+    def _evict_from_main(self, value_size):
+        while self.used_size + value_size > self.cache_size and len(self.main) > 0:
+            victim = self.main.pop()
+            entry = self.table[victim]
+            if entry.num_hits > 0:
+                entry.num_hits -= 1
+                self.main.appendleft(victim)
+                continue
+            self.used_size -= entry.value_size
+            del self.table[victim]
+
+    def _evict(self, trace_record, key, hash, value_size):
+        # A key the ghost readmits lands in main, so it does not count
+        # against the small queue's budget.
+        incoming_small = 0 if key in self.ghost else value_size
+        while self.used_size + value_size > self.cache_size:
+            small_first = (
+                self.small_used_size + incoming_small > self._small_budget()
+                or len(self.main) == 0
+            )
+            before = self.used_size
+            if small_first:
+                self._evict_from_small(value_size)
+                if self.used_size + value_size > self.cache_size:
+                    self._evict_from_main(value_size)
+            else:
+                self._evict_from_main(value_size)
+                if self.used_size + value_size > self.cache_size:
+                    self._evict_from_small(value_size)
+            if self.used_size == before:
+                break
+
+    def _insert(self, trace_record, key, hash, value_size):
+        entry = CacheEntry(
+            value_size,
+            trace_record.cf_id,
+            trace_record.level,
+            trace_record.block_type,
+            trace_record.table_id,
+            0,
+            trace_record.access_time,
+        )
+        self._fit_table()
+        self.table[key] = entry
+        if key in self.ghost:
+            self._forget_ghost(key)
+            self.main.appendleft(key)
+        else:
+            self.small.appendleft(key)
+            self.small_used_size += value_size
+
+    def _should_admit(self, trace_record, key, hash, value_size):
+        return True
 
 
 class ARCCache(Cache):
@@ -1626,6 +1862,8 @@ def create_cache(cache_type, cache_size, downsample_size):
         return LRUCache(cache_size, enable_cache_row_key)
     elif cache_type == "arc":
         return ARCCache(cache_size, enable_cache_row_key)
+    elif cache_type == "s3fifo":
+        return S3FIFOCache(cache_size, enable_cache_row_key)
     elif cache_type == "gdsize":
         return GDSizeCache(cache_size, enable_cache_row_key)
     else:
@@ -1872,6 +2110,14 @@ def report_stats(
     trace_end_time,
 ):
     cache_label = f"{cache_type}-{cache_size}-{target_cf_name}"
+
+    def end_after_last_record(time_unit):
+        # trace_end_time is the last record's time. The timeline writers span
+        # [start, end), so pass the start of the next bucket in their unit:
+        # the bucket that holds the last record is written too.
+        unit = kMicrosInSecond * time_unit
+        return (trace_end_time // unit + 1) * unit
+
     with open(f"{result_dir}/data-ml-mrc-{cache_label}", "w+") as mrc_file:
         mrc_file.write(
             "{},0,0,{},{},{}\n".format(
@@ -1916,7 +2162,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(cache_stats[i].time_unit),
         )
         cache_stats[i].write_miss_ratio_timeline(
             cache_type,
@@ -1924,7 +2170,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(cache_stats[i].time_unit),
         )
 
     if not cache.is_ml_cache():
@@ -1938,7 +2184,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(policy_stats[i].time_unit),
         )
         policy_stats[i].write_policy_ratio_timeline(
             cache_type,
@@ -1946,7 +2192,7 @@ def report_stats(
             target_cf_name,
             result_dir,
             trace_start_time,
-            trace_end_time,
+            end_after_last_record(policy_stats[i].time_unit),
         )
 
 
@@ -1955,7 +2201,8 @@ if __name__ == "__main__":
         print(
             "Must provide 8 arguments.\n"
             "1) Cache type (ts, linucb, arc, lru, opt, pylru, pymru, pylfu, "
-            "pyhb, gdsize, trace). One may evaluate the hybrid row_block cache "
+            "pyhb, gdsize, s3fifo, trace). One may evaluate the hybrid "
+            "row_block cache "
             "by appending '_hybrid' to a cache_type, e.g., ts_hybrid. "
             "Note that hybrid is not supported with opt and trace. \n"
             "2) Cache size (xM, xG, xT).\n"
