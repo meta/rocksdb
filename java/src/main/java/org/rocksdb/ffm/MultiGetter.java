@@ -31,8 +31,8 @@ public class MultiGetter extends DBContext {
    * @param keys
    * @return
    */
-  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
-      String[] keys, boolean sortedInputs) {
+  public Result get(ReadOptions readoptions, ColumnFamilyHandle columnFamilyHandle, String[] keys,
+      boolean sortedInputs) {
     return get(readoptions, columnFamilyHandle, keys.length, Slice.keysSegment(allocator, keys),
         sortedInputs);
   }
@@ -45,8 +45,8 @@ public class MultiGetter extends DBContext {
    * @param keys as an array of byte arrays
    * @return
    */
-  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
-      byte[][] keys, boolean sortedInputs) {
+  public Result get(ReadOptions readoptions, ColumnFamilyHandle columnFamilyHandle, byte[][] keys,
+      boolean sortedInputs) {
     return get(readoptions, columnFamilyHandle, keys.length, Slice.keysSegment(allocator, keys),
         sortedInputs);
   }
@@ -60,7 +60,7 @@ public class MultiGetter extends DBContext {
    * @param sortedInputs
    * @return
    */
-  public Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
+  public Result get(ReadOptions readoptions, ColumnFamilyHandle columnFamilyHandle,
       Collection<String> keys, boolean sortedInputs) {
     return get(readoptions, columnFamilyHandle, keys.toArray(new String[0]), sortedInputs);
   }
@@ -75,8 +75,8 @@ public class MultiGetter extends DBContext {
    * @param sortedInputs
    * @return
    */
-  private Result get(RocksdbReadoptions readoptions, ColumnFamilyHandle columnFamilyHandle,
-      int count, MemorySegment keysSlice, boolean sortedInputs) {
+  private Result get(ReadOptions readoptions, ColumnFamilyHandle columnFamilyHandle, int count,
+      MemorySegment keysSlice, boolean sortedInputs) {
     MemorySegment values = allocator.allocate(AddressLayout.ADDRESS, count);
     MemorySegment errors = allocator.allocate(AddressLayout.ADDRESS, count);
     rocksdb_c_api.rocksdb_batched_multi_get_cf_slice(db, readoptions.nativeSegment(),

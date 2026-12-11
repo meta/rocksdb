@@ -13,5 +13,5 @@ public interface WriteBatch extends AutoCloseable {
 
   @Override void close();
 
-  void write(RocksdbWriteoptions writeoptions) throws RocksFFMException;
+  void write(WriteOptions writeoptions) throws RocksFFMException;
 }

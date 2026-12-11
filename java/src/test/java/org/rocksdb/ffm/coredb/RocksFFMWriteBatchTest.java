@@ -25,10 +25,10 @@ public class RocksFFMWriteBatchTest {
   @Test
   public void readWriteRead() throws RocksFFMException {
     try (Arena arena = Arena.ofConfined()) {
-      try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
+      try (DBOptions rocksdbOptions = new DBOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
-          try (RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
+          try (WriteOptions writeoptions = new WriteOptions()) {
             var putter = db.put();
             putter.put(writeoptions, segmentOf(arena, "key2"), segmentOf(arena, "value2"));
             putter.put(writeoptions, segmentOf(arena, "key4"), segmentOf(arena, "value4"));
@@ -40,13 +40,13 @@ public class RocksFFMWriteBatchTest {
           }
 
           try (WriteBatch writeBatch = db.writeBatch();
-              RocksdbWriteoptions writeoptions = new RocksdbWriteoptions()) {
+              WriteOptions writeoptions = new WriteOptions()) {
             writeBatch.put(segmentOf(arena, "key7"), segmentOf(arena, "value7"));
             writeBatch.put(segmentOf(arena, "key9"), segmentOf(arena, "value9"));
             writeBatch.write(writeoptions);
           }
 
-          try (RocksdbReadoptions readOptions = new RocksdbReadoptions()) {
+          try (ReadOptions readOptions = new ReadOptions()) {
             var getter = db.get();
             assertThat(stringOf(getter.get(readOptions, segmentOf(arena, "key2"))))
                 .isEqualTo("value2");

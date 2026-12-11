@@ -20,7 +20,7 @@ public class ColumnFamilyImpl extends DBContext implements ColumnFamily {
 
   @Override
   public ColumnFamilyHandle createColumnFamily(
-      String columnFamilyName, RocksdbOptions columnFamilyOptions) throws RocksFFMException {
+      String columnFamilyName, ColumnFamilyOptions columnFamilyOptions) throws RocksFFMException {
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     MemorySegment segment = rocksdb_c_api.rocksdb_create_column_family(
         db, columnFamilyOptions.nativeSegment(), segmentOf(allocator, columnFamilyName), error);

@@ -188,25 +188,23 @@ class JSONOutputRenderer:
         self.prefix = prefix
         self.lines = []
  
-    def render(self, fn: dict):
+    def render_next(self, obj):
         if len(self.lines) > 0:
             self.lines.append(",")
-        self.lines.extend(render_json(dict([("fn", fn)])))
+        self.lines.extend(render_json(obj))
+
+    def render(self, fn: dict):
+        self.render_next(dict([("fn", fn)]))
 
     def render_record(self, comments: dict[str,list[list[str]]]):
-        empty = True
         trimmed_comments = dict([])
         for k,v in comments.items():
             if v:
                 trimmed_comments[k] = v
-                empty = False
-        if not empty:
-            if len(self.lines) > 0:
-                        self.lines.append(",")
-            self.lines.extend(render_json(dict([("records", trimmed_comments)])))
+        self.render_next(dict([("records", comments)]))
 
     def comment(self, s: str):
-        self.lines.extend(render_json(dict([("comment", s)])))
+        self.render_next(dict([("comment", s)]))
 
     def output(self):
         result = self.prefix.copy()

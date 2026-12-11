@@ -44,7 +44,7 @@ public final class WriteBatchImpl extends DBContext implements WriteBatch {
   }
 
   @Override
-  public void write(RocksdbWriteoptions writeoptions) throws RocksFFMException {
+  public void write(WriteOptions writeoptions) throws RocksFFMException {
     MemorySegment errptr = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     rocksdb_c_api.rocksdb_write(db, writeoptions.nativeSegment(), wb, errptr);
     throwOnError(errptr);

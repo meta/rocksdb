@@ -12,13 +12,13 @@ import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.rocksdb.RocksDB;
+import org.rocksdb.ffm.DBOptions;
 import org.rocksdb.ffm.Getter;
 import org.rocksdb.ffm.Putter;
+import org.rocksdb.ffm.ReadOptions;
 import org.rocksdb.ffm.RocksFFM;
 import org.rocksdb.ffm.RocksFFMException;
-import org.rocksdb.ffm.RocksdbOptions;
-import org.rocksdb.ffm.RocksdbReadoptions;
-import org.rocksdb.ffm.RocksdbWriteoptions;
+import org.rocksdb.ffm.WriteOptions;
 
 public class RocksFFMSample {
   static {
@@ -37,11 +37,11 @@ public class RocksFFMSample {
     }
 
     try (Arena arena = Arena.ofConfined()) {
-      try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
+      try (DBOptions rocksdbOptions = new DBOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         System.err.println("Open DB (FFM) (create_if)");
         try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, args[0])) {
-          try (RocksdbReadoptions readOptions = new RocksdbReadoptions()) {
+          try (ReadOptions readOptions = new ReadOptions()) {
             Getter getter = db.get();
             MemorySegment value2 = getter.get(readOptions, segmentOf(arena, "key2"));
             if (value2 == null) {
@@ -51,12 +51,12 @@ public class RocksFFMSample {
             }
           }
 
-          try (RocksdbWriteoptions writeOptions = new RocksdbWriteoptions()) {
+          try (WriteOptions writeOptions = new WriteOptions()) {
             Putter putter = db.put();
             putter.put(writeOptions, segmentOf(arena, "key4"), segmentOf(arena, "wroteValue4"));
           }
 
-          try (RocksdbReadoptions readOptions = new RocksdbReadoptions()) {
+          try (ReadOptions readOptions = new ReadOptions()) {
             Getter getter = db.get();
             MemorySegment value4 = getter.get(readOptions, segmentOf(arena, "key4"));
             if (value4 == null) {

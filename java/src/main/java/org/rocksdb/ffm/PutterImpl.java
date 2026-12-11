@@ -13,7 +13,7 @@ final class PutterImpl extends DBContext implements Putter {
   }
 
   @Override
-  public void put(RocksdbWriteoptions writeOptions, MemorySegment key, MemorySegment value)
+  public void put(WriteOptions writeOptions, MemorySegment key, MemorySegment value)
       throws RocksFFMException {
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     rocksdb_c_api.rocksdb_put(
@@ -22,7 +22,7 @@ final class PutterImpl extends DBContext implements Putter {
   }
 
   @Override
-  public void put(RocksdbWriteoptions writeoptions, ColumnFamilyHandle columnFamilyHandle,
+  public void put(WriteOptions writeoptions, ColumnFamilyHandle columnFamilyHandle,
       MemorySegment key, MemorySegment value) throws RocksFFMException {
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);
     rocksdb_c_api.rocksdb_put_cf(db, writeoptions.nativeSegment(),

@@ -893,8 +893,14 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "CompactionJobStats"
+      },
+      {
+        "records": {
+          "CompactionJobStats": null
+        }
       },
       {
         "fn": {
@@ -1425,8 +1431,14 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "CompactionFileInfo"
+      },
+      {
+        "records": {
+          "CompactionFileInfo": null
+        }
       },
       {
         "fn": {
@@ -1472,8 +1484,15 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "BlobFileAdditionInfo"
+      },
+      {
+        "records": {
+          "BlobFileInfo": null,
+          "BlobFileAdditionInfo": null
+        }
       },
       {
         "fn": {
@@ -1519,8 +1538,15 @@
           "expr": "info->rep.total_blob_bytes",
           "comments": null
         }
-      } {
+      },
+      {
         "comment": "BlobFileGarbageInfo"
+      },
+      {
+        "records": {
+          "BlobFileInfo": null,
+          "BlobFileGarbageInfo": null
+        }
       },
       {
         "fn": {

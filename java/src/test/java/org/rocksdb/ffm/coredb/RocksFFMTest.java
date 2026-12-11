@@ -37,10 +37,10 @@ public class RocksFFMTest {
   @Test
   public void read() throws RocksFFMException {
     try (Arena arena = Arena.ofConfined()) {
-      try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
+      try (DBOptions rocksdbOptions = new DBOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
-          try (var readOptions = new RocksdbReadoptions()) {
+          try (var readOptions = new ReadOptions()) {
             var getter = db.get();
             MemorySegment value2 = getter.get(readOptions, segmentOf(arena, "key2"));
             assertThat(value2).isNull();
@@ -57,23 +57,23 @@ public class RocksFFMTest {
   @Test
   public void readWriteRead() throws RocksFFMException {
     try (Arena arena = Arena.ofConfined()) {
-      try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
+      try (DBOptions rocksdbOptions = new DBOptions()) {
         rocksdbOptions.setCreateIfMissing((byte) 1);
         try (var db = RocksFFM.configureDB(arena).open(rocksdbOptions, dbPath)) {
-          try (var readOptions = new RocksdbReadoptions()) {
+          try (var readOptions = new ReadOptions()) {
             // value doesn't exist
             var getter = db.get();
             MemorySegment value2 = getter.get(readOptions, segmentOf(arena, "key2"));
             assertThat(value2).isNull();
           }
 
-          try (var writeOptions = new RocksdbWriteoptions()) {
+          try (var writeOptions = new WriteOptions()) {
             // write value
             var putter = db.put();
             putter.put(writeOptions, segmentOf(arena, "key4"), segmentOf(arena, "value4"));
           }
 
-          try (var readOptions = new RocksdbReadoptions()) {
+          try (var readOptions = new ReadOptions()) {
             // value now exists
             var getter = db.get();
             MemorySegment value4 = getter.get(readOptions, segmentOf(arena, "key4"));
@@ -87,7 +87,7 @@ public class RocksFFMTest {
   @Test
   public void walDir() {
     try (Arena arena = Arena.ofConfined()) {
-      try (RocksdbOptions rocksdbOptions = new RocksdbOptions()) {
+      try (DBOptions rocksdbOptions = new DBOptions()) {
         String walDir = rocksdbOptions.getWalDir();
         assertThat(walDir).isEqualTo("");
       }

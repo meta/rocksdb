@@ -17,13 +17,13 @@ final class DBSpecImpl implements DBSpec {
 
   @Override
   public DB open(String path) throws RocksFFMException {
-    try (RocksdbOptions dbOptions = new RocksdbOptions()) {
+    try (DBOptions dbOptions = new DBOptions()) {
       return open(dbOptions, path);
     }
   }
 
   @Override
-  public DB open(RocksdbOptions dbOptions, String path) throws RocksFFMException {
+  public DB open(DBOptions dbOptions, String path) throws RocksFFMException {
     // See RocksDB rules on options structs
     MemorySegment pathName = allocator.allocateFrom(path, UTF_8);
     MemorySegment errptr = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);

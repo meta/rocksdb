@@ -6,14 +6,25 @@ import org.rocksdb.japigen.function.AnalysedFunction;
 import org.rocksdb.japigen.function.Receiver;
 
 public class AnalysedClass {
-  protected final String canonicalType;
-  protected final String cAPIFunctionPrefix;
+  private final String canonicalType;
+  private final String cAPIFunctionPrefix;
   private final List<Receiver> receivers = new ArrayList<>();
   private final Lazy<String> receiverName = lazyReceiver(AnalysedFunction::receiverName);
+  private final List<List<String>> classRecord;
 
-  private AnalysedClass(String canonicalType, String cAPIFunctionPrefix) {
+  private AnalysedClass(
+      String canonicalType, String cAPIFunctionPrefix, List<List<String>> classRecord) {
     this.canonicalType = canonicalType;
     this.cAPIFunctionPrefix = cAPIFunctionPrefix;
+    this.classRecord = classRecord == null ? List.of() : classRecord;
+  }
+
+  public String getCanonicalType() {
+    return canonicalType;
+  }
+
+  public String getcAPIFunctionPrefix() {
+    return cAPIFunctionPrefix;
   }
 
   public void addReceiver(Receiver receiver) {
@@ -56,6 +67,7 @@ public class AnalysedClass {
       sb.append("\n");
     }
 
+    Comments.format(sb, canonicalType, classRecord);
     if (createConstructor) {
       sb.append(String.format("public class %s implements AutoCloseable {\n", canonicalType));
       // memory segment
@@ -88,8 +100,9 @@ public class AnalysedClass {
     sb.append("}\n");
   }
 
-  public static AnalysedClass of(String canonicalType, String cAPIFunctionPrefix) {
-    return new AnalysedClass(canonicalType, cAPIFunctionPrefix);
+  public static AnalysedClass of(
+      String canonicalType, String cAPIFunctionPrefix, List<List<String>> classRecord) {
+    return new AnalysedClass(canonicalType, cAPIFunctionPrefix, classRecord);
   }
 
   private <T> Lazy<T> lazyReceiver(Function<Receiver, T> getFromReceiver) {
@@ -100,4 +113,6 @@ public class AnalysedClass {
       return getFromReceiver.apply(receivers.getFirst());
     });
   }
+
+  public void setClassRecord(List<List<String>> matchingRecord) {}
 }

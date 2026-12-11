@@ -14,13 +14,12 @@ final class GetterImpl extends DBContext implements Getter {
   }
 
   @Override
-  public MemorySegment get(RocksdbReadoptions readOptions, MemorySegment key)
-      throws RocksFFMException {
+  public MemorySegment get(ReadOptions readOptions, MemorySegment key) throws RocksFFMException {
     return get(readOptions, ColumnFamily.defaultFamilyHandle(db), key);
   }
 
   @Override
-  public MemorySegment get(RocksdbReadoptions readOptions, ColumnFamilyHandle columnFamilyHandle,
+  public MemorySegment get(ReadOptions readOptions, ColumnFamilyHandle columnFamilyHandle,
       MemorySegment key) throws RocksFFMException {
     MemorySegment valueLength = allocator.allocateFrom(ValueLayout.JAVA_LONG, 0L);
     MemorySegment error = allocator.allocateFrom(ValueLayout.ADDRESS, NULL);

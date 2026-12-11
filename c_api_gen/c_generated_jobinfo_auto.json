@@ -23,6 +23,11 @@
         "comment": "FlushJobInfo"
       },
       {
+        "records": {
+          "FlushJobInfo": null
+        }
+      },
+      {
         "fn": {
           "kind": "field_getter",
           "name": "rocksdb_flushjobinfo_cf_id",
@@ -220,8 +225,14 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "CompactionJobInfo"
+      },
+      {
+        "records": {
+          "CompactionJobInfo": null
+        }
       },
       {
         "fn": {
@@ -419,8 +430,14 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "SubcompactionJobInfo"
+      },
+      {
+        "records": {
+          "SubcompactionJobInfo": null
+        }
       },
       {
         "fn": {
@@ -604,8 +621,14 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "ExternalFileIngestionInfo"
+      },
+      {
+        "records": {
+          "ExternalFileIngestionInfo": null
+        }
       },
       {
         "fn": {
@@ -669,8 +692,14 @@
             ]
           ]
         }
-      } {
+      },
+      {
         "comment": "MemTableInfo"
+      },
+      {
+        "records": {
+          "MemTableInfo": null
+        }
       },
       {
         "fn": {

@@ -8,7 +8,6 @@ public class AllFunctions {
   private final List<AnalysedFunction> analysedFunctions = new ArrayList<>();
 
   private final Map<String, AllClasses> analysedClasses = new HashMap<>();
-
   public List<AnalysedFunction> all() {
     return new ArrayList<>(analysedFunctions);
   }

@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Optional;
 import org.apache.commons.text.StringEscapeUtils;
 import org.rocksdb.japigen.CFunction;
+import org.rocksdb.japigen.Comments;
 
 public class Receiver extends AnalysedFunction {
   protected final String canonicalType;
@@ -26,10 +27,10 @@ public class Receiver extends AnalysedFunction {
         () -> new RuntimeException(String.format("Receiver has no method %s", cFunction)));
   }
 
-  @Override
-  public Optional<String> canonicalType() {
-    return Optional.of(canonicalType);
-  }
+  //@Override
+  // public Optional<String> canonicalType() {
+  //  return Optional.of(canonicalType);
+  //}
 
   @Override
   public Optional<String> cAPIFunctionPrefix() {
@@ -70,21 +71,7 @@ public class Receiver extends AnalysedFunction {
   }
 
   void formatComment(StringBuilder sb, String commentType) {
-    sb.append("/**\n").append(" * ").append(commentType).append("\n");
-    var comments = cFunction.comments();
-    int count = comments == null ? 0 : comments.stream().mapToInt(List::size).sum();
-    if (count > 0) {
-      for (List<String> block : comments) {
-        if (!block.isEmpty()) {
-          sb.append(" *\n");
-        }
-        for (String text : block) {
-          // expect text to come with its own spacing
-          sb.append(" *").append(StringEscapeUtils.escapeHtml4(text)).append("\n");
-        }
-      }
-    }
-    sb.append(" */\n");
+    Comments.format(sb, commentType, cFunction.comments());
   }
 
   static class Getter extends Receiver {

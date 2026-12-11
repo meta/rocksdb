@@ -990,6 +990,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1000,6 +1001,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1014,6 +1016,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,                               
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1024,6 +1027,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1037,6 +1041,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1047,6 +1052,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
             },
             {
                 "kind": "string_field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1061,6 +1067,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1072,6 +1079,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1085,6 +1093,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1096,6 +1105,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, co
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,

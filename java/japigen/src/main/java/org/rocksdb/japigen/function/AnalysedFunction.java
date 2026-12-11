@@ -31,7 +31,7 @@ public class AnalysedFunction {
    * @return the canonical type
    */
   public Optional<String> canonicalType() {
-    return Optional.empty();
+    return Optional.ofNullable(cFunction.struct());
   }
 
   public Optional<String> cAPIFunctionPrefix() {
