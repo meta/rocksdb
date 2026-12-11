@@ -2878,6 +2878,23 @@ extern ROCKSDB_LIBRARY_API void rocksdb_try_catch_up_with_primary(
 
 /* SliceTransform */
 
+/* in_domain may be NULL, in which case every key is treated as in the domain.
+   Then transform must accept any key (including zero-length keys, seek targets
+   and iterator bounds), and it must meet the requirements on prefix_extractor
+   in include/rocksdb/options.h: all keys with the same prefix must form one
+   contiguous group in comparator order.
+
+   Each SST file records the extractor's name. For block-based tables, when
+   the current extractor has the same name, RocksDB uses the file's prefix
+   filter as if the extractor still had the domain and prefixes it had when the
+   file was written, so keep a name only if the domain and every key's prefix
+   are unchanged. For example, NULL can replace an in_domain that returns 1 for
+   every key under the same name, but replacing one that returns 0 for some
+   keys needs a new name: under the old name, a lookup of such a key can skip a
+   file that holds it, because that file's prefix filter has no entry for it.
+   A PlainTable file built with a prefix extractor fails to open when the
+   extractor name changes (unless full_scan_mode is set), so renaming the
+   extractor to change its domain does not work for PlainTable. */
 extern ROCKSDB_LIBRARY_API rocksdb_slicetransform_t*
 rocksdb_slicetransform_create(void* state, void (*destructor)(void*),
                               char* (*transform)(void*, const char* key,

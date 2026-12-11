@@ -521,6 +521,306 @@ static const char* CmpName(void* arg) {
   return "foo";
 }
 
+// Custom slice transform: the prefix is the key up to and including its first
+// ':', or the whole key if it has none.
+typedef struct {
+  const char* name;
+  int in_domain_calls;
+  int destructor_calls;
+} ColonPrefixState;
+
+static void ColonPrefixDestroy(void* arg) {
+  ((ColonPrefixState*)arg)->destructor_calls++;
+}
+
+static char* ColonPrefixTransform(void* arg, const char* key, size_t length,
+                                  size_t* dst_length) {
+  (void)arg;
+  const char* colon = length == 0 ? NULL : memchr(key, ':', length);
+  *dst_length = colon == NULL ? length : (size_t)(colon - key) + 1;
+  return (char*)key;
+}
+
+static unsigned char ColonPrefixInDomainAll(void* arg, const char* key,
+                                            size_t length) {
+  (void)key;
+  (void)length;
+  ((ColonPrefixState*)arg)->in_domain_calls++;
+  return 1;
+}
+
+static unsigned char ColonPrefixInDomainOnlyColon(void* arg, const char* key,
+                                                  size_t length) {
+  ((ColonPrefixState*)arg)->in_domain_calls++;
+  return length != 0 && memchr(key, ':', length) != NULL;
+}
+
+static const char* ColonPrefixName(void* arg) {
+  return ((ColonPrefixState*)arg)->name;
+}
+
+// Returns options whose prefix extractor uses ColonPrefixTransform with the
+// given in_domain callback, which may be NULL, and the given state. With a
+// memtable prefix bloom and a prefix-only SST Bloom filter, writes and lookups
+// check keys against the extractor's domain.
+static rocksdb_options_t* CreateColonPrefixOptions(
+    unsigned char (*in_domain)(void*, const char*, size_t),
+    ColonPrefixState* state) {
+  rocksdb_options_t* options = rocksdb_options_create();
+  rocksdb_options_set_create_if_missing(options, 1);
+  // Disable auto-compactions and wait on explicit flushes so callbacks do not
+  // run concurrently with the test thread updating state.
+  rocksdb_options_set_disable_auto_compactions(options, 1);
+  rocksdb_options_set_prefix_extractor(
+      options, rocksdb_slicetransform_create(state, ColonPrefixDestroy,
+                                             ColonPrefixTransform, in_domain,
+                                             ColonPrefixName));
+  rocksdb_options_set_memtable_prefix_bloom_size_ratio(options, 0.1);
+  rocksdb_block_based_table_options_t* table_options =
+      rocksdb_block_based_options_create();
+  rocksdb_block_based_options_set_filter_policy(
+      table_options, rocksdb_filterpolicy_create_bloom_full(10));
+  rocksdb_block_based_options_set_whole_key_filtering(table_options, 0);
+  rocksdb_options_set_block_based_table_factory(options, table_options);
+  rocksdb_block_based_options_destroy(table_options);
+  return options;
+}
+
+// Writes each key with value "v", then flushes them to an SST file.
+static void PutAndFlush(rocksdb_t* db, const char* const* keys,
+                        size_t num_keys) {
+  char* err = NULL;
+  rocksdb_writeoptions_t* woptions = rocksdb_writeoptions_create();
+  for (size_t i = 0; i < num_keys; i++) {
+    rocksdb_put(db, woptions, keys[i], strlen(keys[i]), "v", 1, &err);
+    CheckNoError(err);
+  }
+  rocksdb_writeoptions_destroy(woptions);
+  rocksdb_flushoptions_t* flush_options = rocksdb_flushoptions_create();
+  rocksdb_flushoptions_set_wait(flush_options, 1);
+  rocksdb_flush(db, flush_options, &err);
+  CheckNoError(err);
+  rocksdb_flushoptions_destroy(flush_options);
+}
+
+// Checks that iter is positioned at key, with value "v".
+static void CheckIterAt(rocksdb_iterator_t* iter, const char* key) {
+  CheckCondition(rocksdb_iter_valid(iter));
+  CheckIter(iter, key, "v");
+}
+
+// Checks that iter is !Valid() with an OK status, so that an error is not
+// mistaken for the end of a prefix. Call it before the next seek, which resets
+// the status.
+static void CheckIterDone(rocksdb_iterator_t* iter) {
+  char* err = NULL;
+  CheckCondition(!rocksdb_iter_valid(iter));
+  rocksdb_iter_get_error(iter, &err);
+  CheckNoError(err);
+}
+
+// Opens a DB with CreateColonPrefixOptions(in_domain, state) and checks point
+// lookups and prefix_same_as_start seeks over keys in an SST file and in the
+// memtable. If all_keys_in_domain is non-zero, every seek is expected to stop
+// at the end of the target's prefix, including for empty and colon-less
+// targets. Otherwise "" is outside the domain, and without
+// prefix_seek_opt_in_only, Seek("") sets no prefix bound, so Next() moves on
+// to "a:1". That is what this DB returns, not a guarantee: an out-of-domain
+// prefix_same_as_start seek is not a total-order scan and can skip keys.
+static void CheckColonPrefixSeeks(unsigned char (*in_domain)(void*, const char*,
+                                                             size_t),
+                                  ColonPrefixState* state,
+                                  int all_keys_in_domain) {
+  char* err = NULL;
+  rocksdb_options_t* options = CreateColonPrefixOptions(in_domain, state);
+  rocksdb_destroy_db(options, dbname, &err);
+  CheckNoError(err);
+  rocksdb_t* db = rocksdb_open(options, dbname, &err);
+  CheckNoError(err);
+
+  // "zz" has a different prefix from "z", so a seek to "z" that stops after
+  // "z" shows the prefix bound rather than the end of the DB.
+  const char* sst_keys[] = {"", "a:1", "a:2", "b:1", "z", "zz"};
+  PutAndFlush(db, sst_keys, sizeof(sst_keys) / sizeof(sst_keys[0]));
+  rocksdb_writeoptions_t* woptions = rocksdb_writeoptions_create();
+  rocksdb_put(db, woptions, "a:3", 3, "v", 1, &err);
+  CheckNoError(err);
+  rocksdb_writeoptions_destroy(woptions);
+
+  // Check point lookups through both memtable and SST prefix filters.
+  rocksdb_readoptions_t* get_roptions = rocksdb_readoptions_create();
+  CheckGet(db, get_roptions, "", "v");
+  CheckGet(db, get_roptions, "a:1", "v");
+  CheckGet(db, get_roptions, "a:3", "v");
+  CheckGet(db, get_roptions, "b:1", "v");
+  CheckGet(db, get_roptions, "z", "v");
+  CheckGet(db, get_roptions, "zz", "v");
+  CheckGet(db, get_roptions, "c:1", NULL);
+  rocksdb_readoptions_destroy(get_roptions);
+
+  rocksdb_readoptions_t* roptions = rocksdb_readoptions_create();
+  rocksdb_readoptions_set_prefix_same_as_start(roptions, 1);
+  rocksdb_iterator_t* iter = rocksdb_create_iterator(db, roptions);
+  rocksdb_iter_seek(iter, "a:", 2);
+  CheckIterAt(iter, "a:1");
+  rocksdb_iter_next(iter);
+  CheckIterAt(iter, "a:2");
+  rocksdb_iter_next(iter);
+  CheckIterAt(iter, "a:3");
+  rocksdb_iter_next(iter);
+  CheckIterDone(iter);
+  rocksdb_iter_seek(iter, "b:", 2);
+  CheckIterAt(iter, "b:1");
+  rocksdb_iter_next(iter);
+  CheckIterDone(iter);
+  rocksdb_iter_seek(iter, "c:", 2);
+  CheckIterDone(iter);
+  rocksdb_iter_seek(iter, "", 0);
+  CheckIterAt(iter, "");
+  rocksdb_iter_next(iter);
+  if (all_keys_in_domain) {
+    CheckIterDone(iter);
+    rocksdb_iter_seek(iter, "z", 1);
+    CheckIterAt(iter, "z");
+    rocksdb_iter_next(iter);
+    CheckIterDone(iter);
+  } else {
+    // Seek("") had no prefix bound, so Next() left the "" prefix.
+    CheckIterAt(iter, "a:1");
+  }
+  rocksdb_iter_get_error(iter, &err);
+  CheckNoError(err);
+
+  rocksdb_iter_destroy(iter);
+  rocksdb_readoptions_destroy(roptions);
+  rocksdb_close(db);
+  rocksdb_destroy_db(options, dbname, &err);
+  CheckNoError(err);
+  rocksdb_options_destroy(options);
+}
+
+// Replaces the table factory of options with PlainTable (variable-length
+// keys, prefix hash index and Bloom filter), which needs mmap reads.
+static void UsePlainTable(rocksdb_options_t* options) {
+  rocksdb_options_set_allow_mmap_reads(options, 1);
+  rocksdb_options_set_plain_table_factory(options, 0, 10, 0.75, 16, 0, 0, 0, 0);
+}
+
+// Creates a DB at dbname whose only SST file, written with in_domain under the
+// extractor name "colon_prefix", holds "a:1", "b:1" and the colon-less key "z".
+// If plain_table is non-zero, the file is a PlainTable; otherwise it is a
+// block-based table.
+static void CreateColonPrefixDB(unsigned char (*in_domain)(void*, const char*,
+                                                           size_t),
+                                int plain_table) {
+  char* err = NULL;
+  ColonPrefixState state = {"colon_prefix", 0, 0};
+  rocksdb_options_t* options = CreateColonPrefixOptions(in_domain, &state);
+  if (plain_table) {
+    UsePlainTable(options);
+  }
+  rocksdb_destroy_db(options, dbname, &err);
+  CheckNoError(err);
+  rocksdb_t* db = rocksdb_open(options, dbname, &err);
+  CheckNoError(err);
+  const char* keys[] = {"a:1", "b:1", "z"};
+  PutAndFlush(db, keys, sizeof(keys) / sizeof(keys[0]));
+  rocksdb_close(db);
+  rocksdb_options_destroy(options);
+  CheckCondition(state.destructor_calls == 1);
+}
+
+// Opens the DB from CreateColonPrefixDB() with a NULL in_domain under the
+// extractor name `name`, and checks lookups. Get() and a prefix_same_as_start
+// Seek() find "z" only if z_found is non-zero. A Get() of the absent key "c:1"
+// is rejected by the SST file's prefix filter only if filter_used is non-zero.
+static void CheckNullInDomainLookups(const char* name, int plain_table,
+                                     int z_found, int filter_used) {
+  char* err = NULL;
+  ColonPrefixState state = {name, 0, 0};
+  rocksdb_options_t* options = CreateColonPrefixOptions(NULL, &state);
+  if (plain_table) {
+    UsePlainTable(options);
+  }
+  rocksdb_t* db = rocksdb_open(options, dbname, &err);
+  CheckNoError(err);
+  rocksdb_readoptions_t* roptions = rocksdb_readoptions_create();
+  CheckGet(db, roptions, "z", z_found ? "v" : NULL);
+  CheckGet(db, roptions, "a:1", "v");
+  rocksdb_perfcontext_t* perf = rocksdb_perfcontext_create();
+  rocksdb_perfcontext_reset(perf);
+  CheckGet(db, roptions, "c:1", NULL);
+  CheckCondition(
+      (rocksdb_perfcontext_metric(perf, rocksdb_bloom_sst_miss_count) > 0) ==
+      (filter_used != 0));
+  rocksdb_perfcontext_destroy(perf);
+  rocksdb_readoptions_set_prefix_same_as_start(roptions, 1);
+  rocksdb_iterator_t* iter = rocksdb_create_iterator(db, roptions);
+  rocksdb_iter_seek(iter, "z", 1);
+  if (z_found) {
+    CheckIterAt(iter, "z");
+    rocksdb_iter_next(iter);
+  }
+  CheckIterDone(iter);
+  rocksdb_iter_destroy(iter);
+  rocksdb_readoptions_destroy(roptions);
+  rocksdb_close(db);
+  rocksdb_destroy_db(options, dbname, &err);
+  CheckNoError(err);
+  rocksdb_options_destroy(options);
+  CheckCondition(state.destructor_calls == 1);
+}
+
+// Replaces ColonPrefixInDomainAll with a NULL in_domain under the same
+// extractor name. Both put every key in the domain, so for both table formats
+// lookups still find "z" and the SST file's prefix filter stays in use.
+static void CheckNullReplacesAlwaysTrueInDomain(void) {
+  CreateColonPrefixDB(ColonPrefixInDomainAll, /*plain_table=*/0);
+  CheckNullInDomainLookups("colon_prefix", /*plain_table=*/0, /*z_found=*/1,
+                           /*filter_used=*/1);
+  CreateColonPrefixDB(ColonPrefixInDomainAll, /*plain_table=*/1);
+  CheckNullInDomainLookups("colon_prefix", /*plain_table=*/1, /*z_found=*/1,
+                           /*filter_used=*/1);
+}
+
+// Replaces ColonPrefixInDomainOnlyColon with a NULL in_domain, which puts "z"
+// in the domain. The block-based table's prefix filter has no entry for "z".
+// Under the old extractor name, lookups trust that filter and miss "z"; under
+// a new name, they skip the filter and find it. A Bloom false positive for "z"
+// would make the old-name lookups find it, but the filter holds only "a:" and
+// "b:" and its hash is deterministic, so the result does not vary between
+// runs.
+static void CheckColonPrefixDomainWidened(void) {
+  CreateColonPrefixDB(ColonPrefixInDomainOnlyColon, /*plain_table=*/0);
+  CheckNullInDomainLookups("colon_prefix", /*plain_table=*/0, /*z_found=*/0,
+                           /*filter_used=*/1);
+  CreateColonPrefixDB(ColonPrefixInDomainOnlyColon, /*plain_table=*/0);
+  CheckNullInDomainLookups("colon_prefix_all_keys", /*plain_table=*/0,
+                           /*z_found=*/1, /*filter_used=*/0);
+}
+
+// A PlainTable file built with a prefix extractor fails to open under a
+// different extractor name, so the rename that widens the domain of a
+// block-based table does not work for PlainTable.
+static void CheckPlainTableExtractorRenameFails(void) {
+  char* err = NULL;
+  CreateColonPrefixDB(ColonPrefixInDomainOnlyColon, /*plain_table=*/1);
+  ColonPrefixState state = {"colon_prefix_all_keys", 0, 0};
+  rocksdb_options_t* options = CreateColonPrefixOptions(NULL, &state);
+  UsePlainTable(options);
+  rocksdb_t* db = rocksdb_open(options, dbname, &err);
+  CheckCondition(db == NULL);
+  CheckCondition(err != NULL);
+  CheckCondition(strstr(err,
+                        "Prefix extractor given doesn't match the one "
+                        "used to build PlainTable") != NULL);
+  Free(&err);
+  rocksdb_destroy_db(options, dbname, &err);
+  CheckNoError(err);
+  rocksdb_options_destroy(options);
+  CheckCondition(state.destructor_calls == 1);
+}
+
 // Custom compaction filter
 static void CFilterDestroy(void* arg) { (void)arg; }
 static const char* CFilterName(void* arg) {
@@ -3657,6 +3957,37 @@ int main(int argc, char** argv) {
     }
     rocksdb_destroy_db(options, dbname, &err);
   }
+
+  StartPhase("prefix_extractor_callbacks");
+  {
+    // A NULL in_domain puts every key in the extractor's domain.
+    ColonPrefixState null_state = {"colon_prefix", 0, 0};
+    CheckColonPrefixSeeks(NULL, &null_state, 1);
+    CheckCondition(null_state.destructor_calls == 1);
+
+    // Non-NULL in_domain returning 1 for all keys behaves the same and is
+    // called by RocksDB.
+    ColonPrefixState all_state = {"colon_prefix", 0, 0};
+    CheckColonPrefixSeeks(ColonPrefixInDomainAll, &all_state, 1);
+    CheckCondition(all_state.in_domain_calls > 0);
+    CheckCondition(all_state.destructor_calls == 1);
+
+    // Non-NULL in_domain returning 0 for keys without ':' still treats those
+    // keys as out of domain.
+    ColonPrefixState colon_only_state = {"colon_prefix", 0, 0};
+    CheckColonPrefixSeeks(ColonPrefixInDomainOnlyColon, &colon_only_state, 0);
+    CheckCondition(colon_only_state.in_domain_calls > 0);
+    CheckCondition(colon_only_state.destructor_calls == 1);
+  }
+
+  StartPhase("prefix_extractor_null_same_name");
+  CheckNullReplacesAlwaysTrueInDomain();
+
+  StartPhase("prefix_extractor_domain_widened");
+  CheckColonPrefixDomainWidened();
+
+  StartPhase("prefix_extractor_renamed_plain_table");
+  CheckPlainTableExtractorRenameFails();
 
   // Check memory usage stats
   StartPhase("approximate_memory_usage");
