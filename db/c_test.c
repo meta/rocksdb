@@ -1404,6 +1404,17 @@ int main(int argc, char** argv) {
   snprintf(dbpathname, sizeof(dbpathname),
            "%s/rocksdb_c_test-%" PRIu64 "-dbpath", GetTempDir(), GetTestId());
 
+  StartPhase("version");
+  {
+    const char* version = rocksdb_version_string();
+    CheckCondition(version != NULL);
+    int major = -1, minor = -1, patch = -1;
+    CheckCondition(sscanf(version, "%d.%d.%d", &major, &minor, &patch) == 3);
+    CheckCondition(major > 0 && minor >= 0 && patch >= 0);
+    // Same static string on every call: nothing to free.
+    CheckCondition(rocksdb_version_string() == version);
+  }
+
   StartPhase("create_objects");
   cmp = rocksdb_comparator_create(NULL, CmpDestroy, CmpCompare, CmpName);
   dbpath = rocksdb_dbpath_create(dbpathname, 1024 * 1024);
