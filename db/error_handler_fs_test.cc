@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <limits>
@@ -19,6 +21,7 @@
 #include <utility>
 
 #include "db/db_test_util.h"
+#include "db/seqno_to_time_mapping.h"
 #include "file/sst_file_manager_impl.h"
 #include "port/stack_trace.h"
 #include "rocksdb/experimental.h"
@@ -2684,16 +2687,27 @@ class DBManifestErrorQuarantineTest : public DBErrorHandlingFSTest {
   // The caller must enable sync point processing, and must not arm the
   // MANIFEST error injection itself.
   void FailDropColumnFamilyThenSetOptions() {
+    FailDropColumnFamilyThenSetOptions(NonRetryableManifestError());
+  }
+
+  // A non-retryable IOError for a MANIFEST write.
+  static IOStatus NonRetryableManifestError() {
+    IOStatus error = IOStatus::IOError("injected MANIFEST error");
+    error.SetRetryable(false);
+    return error;
+  }
+
+  // Same, with the given error for the DropColumnFamily() MANIFEST write.
+  void FailDropColumnFamilyThenSetOptions(const IOStatus& old_error) {
     std::atomic<bool> fail_manifest{true};
-    InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/false);
+    InjectManifestErrorAfterSync(&fail_manifest, old_error);
     // The callback points to fail_manifest on this stack, so remove it on
     // every return, also when an ASSERT fails.
     Defer clear_callback([]() {
       SyncPoint::GetInstance()->ClearCallBack(
           "VersionSet::ProcessManifestWrites:AfterSyncManifest");
     });
-    ASSERT_EQ(Status::Code::kIOError,
-              db_->DropColumnFamily(handles_[1]).code());
+    ASSERT_EQ(old_error.code(), db_->DropColumnFamily(handles_[1]).code());
     ASSERT_FALSE(fail_manifest.load());
     ASSERT_OK(dbfull()->TEST_GetBGError());
     ASSERT_OK(
@@ -2753,6 +2767,48 @@ class DBManifestErrorQuarantineTest : public DBErrorHandlingFSTest {
   void CheckDirectClearWritesNewManifest(bool set_options_between);
   void CheckRecoveryReportsOwnManifestWriteError(bool automatic);
   void CheckCompactionCommitReportsOwnError(bool compact_files);
+
+  // The DBImpl::BackgroundCompaction() paths that commit without a
+  // CompactionJob.
+  enum class CommitWithoutJob { kTrivialMove, kFIFODeletion, kTrivialCopy };
+  void CheckCommitWithoutJobReportsOwnError(CommitWithoutJob path,
+                                            const IOStatus& old_error);
+  void CheckCompactionCommitReportsNonIOError(bool trivial_move,
+                                              bool compact_files);
+
+  // Calls that write the MANIFEST and are not a flush or compaction.
+  enum class ManifestWriter {
+    // DB::SyncWAL() records the synced WALs (ApplyWALToManifest()).
+    kSyncWAL,
+    // A write with WriteOptions::sync records the synced WAL
+    // (ApplyWALToManifestAfterWALWrite()).
+    kSyncWrite,
+    // SetOptions() records the new OPTIONS file number (WriteOptionsFile()).
+    kSetOptions,
+    // A file ingestion commits its files.
+    kIngestion,
+  };
+  void CheckManifestWriterReportsOwnError(ManifestWriter writer);
+  void OpenWithFailedSeqnoTimeCommit(const Options& options,
+                                     const std::vector<std::string>& cf_names,
+                                     const IOStatus& error,
+                                     const IOStatus& later_error,
+                                     Status* open_status);
+
+  // Prepares a DB with WAL tracking in which the next memtable switch of the
+  // default column family records the WALs that are no longer needed
+  // (DeleteWalsBefore()) in the MANIFEST. The DB must have the column families
+  // handles_[1] and handles_[2]. The steps are:
+  // 1. A write to handles_[2] keeps the current WAL needed.
+  // 2. The default column family is flushed, which starts a new WAL. The
+  //    MANIFEST still records the older WAL as needed, because of step 1.
+  // 3. handles_[2] is dropped. Nothing records in the MANIFEST that the older
+  //    WAL is no longer needed.
+  // 4. A write to the default column family. The next switch then finds that
+  //    the older WAL is no longer needed and writes the edit.
+  // The caller can add steps between 3 and 4 with `before_last_write`.
+  void PrepareWALDeletionAtNextSwitch(
+      const std::function<void()>& before_last_write);
 
   // Runs DB::Close() on another thread. While the close runs, this function
   // calls while_closing() on the calling thread, and then waits for the close
@@ -4251,6 +4307,1059 @@ TEST_F(DBManifestErrorQuarantineTest, CompactRangeCommitReportsOwnError) {
 
 TEST_F(DBManifestErrorQuarantineTest, CompactFilesCommitReportsOwnError) {
   CheckCompactionCommitReportsOwnError(/*compact_files=*/true);
+}
+
+// A trivial move, a FIFO deletion compaction and a FIFO trivial copy commit in
+// DBImpl::BackgroundCompaction() without a CompactionJob. Like the regular
+// compaction in CheckCompactionCommitReportsOwnError(), each must report the
+// error of its own commit, not the older error that io_status() keeps. The
+// test leaves an old MANIFEST write error `old_error` in io_status(), with no
+// background error, and a SetOptions() call after it. Then the MANIFEST write
+// of the compaction commit on `path` fails with a retryable error, with
+// automatic recovery off. The test checks that the background error is a hard
+// error and that Resume() succeeds and writes a new MANIFEST. If the commit
+// reported the old error, the background error would be fatal, and Resume()
+// would fail. Resume() must also write a new MANIFEST when `old_error` is not
+// an IOError: otherwise its recovery flush fails on the old error.
+void DBManifestErrorQuarantineTest::CheckCommitWithoutJobReportsOwnError(
+    CommitWithoutJob path, const IOStatus& old_error) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  // See LaterManifestErrorQuarantinesItsFiles.
+  options.track_and_verify_wals_in_manifest = false;
+  // The sync point where the compaction on `path` starts, before its commit.
+  const char* start_point = nullptr;
+  switch (path) {
+    case CommitWithoutJob::kTrivialMove:
+      options.disable_auto_compactions = true;
+      start_point = "DBImpl::BackgroundCompaction:TrivialMove";
+      break;
+    case CommitWithoutJob::kFIFODeletion:
+      options.compaction_style = kCompactionStyleFIFO;
+      options.num_levels = 1;
+      // FIFO compaction needs all files open.
+      options.max_open_files = -1;
+      options.disable_auto_compactions = true;
+      // Two files of any size are more than this limit, so a manual compaction
+      // deletes the older file.
+      options.compaction_options_fifo.max_table_files_size = 1;
+      start_point = "DBImpl::BackgroundCompaction:BeforeCompaction";
+      break;
+    case CommitWithoutJob::kTrivialCopy:
+      options.compaction_style = kCompactionStyleFIFO;
+      options.num_levels = 1;
+      // FIFO compaction needs all files open.
+      options.max_open_files = -1;
+      options.compaction_options_fifo.file_temperature_age_thresholds = {
+          {Temperature::kCold, 1000}};
+      options.compaction_options_fifo.max_table_files_size = 100000000;
+      options.compaction_options_fifo
+          .allow_trivial_copy_when_change_temperature = true;
+      env_->SetMockSleep();
+      start_point = "DBImpl::BackgroundCompaction:TriviaCopyBeforeCompaction";
+      break;
+  }
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  if (path == CommitWithoutJob::kFIFODeletion) {
+    ASSERT_OK(Put(Key(2), "val2"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  std::atomic<bool> started{false};
+  SyncPoint::GetInstance()->SetCallBack(start_point,
+                                        [&](void*) { started.store(true); });
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    // The flush below writes a new MANIFEST, which would clear the old error.
+    // So the copy waits before it copies its file until the old error is
+    // there.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"CommitWithoutJob:OldErrorReady",
+          "DBImpl::CopyTrivialCompactionFiles:BeforeCopyFile"}});
+  }
+  SyncPoint::GetInstance()->EnableProcessing();
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    // The first file becomes old enough to be copied cold. The flush of the
+    // second file schedules the copy.
+    env_->MockSleepForSeconds(1200);
+    ASSERT_OK(Put(Key(2), "val2"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_NO_FATAL_FAILURE(FailDropColumnFamilyThenSetOptions(old_error));
+  // Nothing else writes the MANIFEST before the commit on `path`.
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/true);
+  Status s;
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    TEST_SYNC_POINT("CommitWithoutJob:OldErrorReady");
+    s = dbfull()->TEST_WaitForCompact();
+  } else {
+    s = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->LoadDependency({});
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(started.load());
+  ASSERT_FALSE(fail_manifest.load());
+  EXPECT_EQ(Status::Code::kIOError, s.code());
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code());
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
+  ASSERT_OK(dbfull()->Resume());
+  // Resume() wrote a new MANIFEST, and CURRENT names it.
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  EXPECT_NE(current_before, current_after);
+  EXPECT_TRUE(GetQuarantine().empty());
+  EXPECT_EQ("val1", Get(Key(1)));
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    EXPECT_EQ("val2", Get(Key(2)));
+  }
+  ASSERT_OK(Put(Key(3), "val3"));
+  ASSERT_OK(Flush());
+
+  // Resume() wrote a new MANIFEST from the in-memory state, in which the
+  // failed drop did not happen. So the column family still exists.
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"},
+                                        options));
+  EXPECT_EQ("val3", Get(Key(3)));
+  Close();
+  Destroy(options);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, TrivialMoveCommitReportsOwnError) {
+  CheckCommitWithoutJobReportsOwnError(CommitWithoutJob::kTrivialMove,
+                                       NonRetryableManifestError());
+}
+
+TEST_F(DBManifestErrorQuarantineTest, FIFODeletionCommitReportsOwnError) {
+  CheckCommitWithoutJobReportsOwnError(CommitWithoutJob::kFIFODeletion,
+                                       NonRetryableManifestError());
+}
+
+TEST_F(DBManifestErrorQuarantineTest, TrivialCopyCommitReportsOwnError) {
+  CheckCommitWithoutJobReportsOwnError(CommitWithoutJob::kTrivialCopy,
+                                       NonRetryableManifestError());
+}
+
+TEST_F(DBManifestErrorQuarantineTest,
+       TrivialMoveCommitAfterOldCorruptionResumes) {
+  CheckCommitWithoutJobReportsOwnError(
+      CommitWithoutJob::kTrivialMove,
+      IOStatus::Corruption("injected old MANIFEST corruption"));
+}
+
+// A call that writes the MANIFEST and is not a flush or compaction must report
+// the error of its own failed MANIFEST write, not the older error that
+// io_status() keeps. The test leaves an old non-retryable MANIFEST write error
+// in io_status(), with no background error, from a failed DropColumnFamily().
+// Then the MANIFEST write of `writer` fails with a retryable error, with
+// automatic recovery off. The test checks that the background error is a hard
+// error and that Resume() succeeds. If the call reported the old error, the
+// background error would be fatal, and Resume() would fail.
+void DBManifestErrorQuarantineTest::CheckManifestWriterReportsOwnError(
+    ManifestWriter writer) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  // Only the calls under test write the MANIFEST between the two errors.
+  options.disable_auto_compactions = true;
+  options.track_and_verify_wals_in_manifest =
+      writer == ManifestWriter::kSyncWAL ||
+      writer == ManifestWriter::kSyncWrite;
+  options.track_options_file_number_in_manifest =
+      writer == ManifestWriter::kSetOptions;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  const std::string sst_file = dbname_ + "_manifest_writer.sst";
+  if (writer == ManifestWriter::kIngestion) {
+    SstFileWriter sst_writer(EnvOptions(), options);
+    ASSERT_OK(sst_writer.Open(sst_file));
+    ASSERT_OK(sst_writer.Put(Key(5), "val5"));
+    ASSERT_OK(sst_writer.Finish());
+  }
+  if (writer == ManifestWriter::kSyncWAL ||
+      writer == ManifestWriter::kSyncWrite) {
+    // The WAL sync records only inactive WALs in the MANIFEST. Make the WAL
+    // that holds Key(2) inactive without a flush.
+    ASSERT_OK(Put(Key(2), "val2"));
+    ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  }
+
+  // A DropColumnFamily() MANIFEST write fails with a non-retryable error. It
+  // sets no background error, and nothing writes a new MANIFEST after it.
+  auto fail_drop_column_family = [&]() {
+    std::atomic<bool> fail_drop{true};
+    InjectManifestErrorAfterSync(&fail_drop, /*retryable=*/false);
+    Defer clear_callback([]() {
+      SyncPoint::GetInstance()->ClearCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest");
+    });
+    ASSERT_EQ(Status::Code::kIOError,
+              db_->DropColumnFamily(handles_[1]).code());
+    ASSERT_FALSE(fail_drop.load());
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+  };
+  std::atomic<bool> fail_manifest{true};
+  Status s;
+  if (writer == ManifestWriter::kIngestion) {
+    // The ingestion first writes the MANIFEST to reserve its file numbers.
+    // That write starts a new MANIFEST and would clear the old error, so the
+    // ingestion waits before its commit until the old error is there.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBImpl::IngestExternalFiles:BeforeJobsRun:0",
+          "ManifestWriter:IngestionWaits"},
+         {"ManifestWriter:OldErrorReady",
+          "DBImpl::IngestExternalFiles:BeforeJobsRun:1"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    port::Thread ingestion([&]() {
+      s = db_->IngestExternalFile({sst_file}, IngestExternalFileOptions());
+    });
+    TEST_SYNC_POINT("ManifestWriter:IngestionWaits");
+    // Not ASSERT: the ingestion thread must still be released and joined.
+    EXPECT_NO_FATAL_FAILURE(fail_drop_column_family());
+    InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/true);
+    TEST_SYNC_POINT("ManifestWriter:OldErrorReady");
+    ingestion.join();
+  } else {
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_NO_FATAL_FAILURE(fail_drop_column_family());
+    InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/true);
+    switch (writer) {
+      case ManifestWriter::kSyncWAL:
+        s = db_->SyncWAL();
+        break;
+      case ManifestWriter::kSyncWrite: {
+        WriteOptions write_options;
+        write_options.sync = true;
+        s = db_->Put(write_options, Key(3), "val3");
+        break;
+      }
+      case ManifestWriter::kSetOptions:
+        s = db_->SetOptions({{"level0_file_num_compaction_trigger", "20"}});
+        break;
+      case ManifestWriter::kIngestion:
+        break;
+    }
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->LoadDependency({});
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(fail_manifest.load());
+  EXPECT_EQ(Status::Code::kIOError, s.code());
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code());
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+
+  ASSERT_OK(dbfull()->Resume());
+  EXPECT_TRUE(GetQuarantine().empty());
+  ASSERT_OK(Put(Key(3), "val3"));
+  ASSERT_OK(Flush());
+
+  // Resume() wrote a new MANIFEST from the in-memory state, in which the
+  // failed drop did not happen. So the column family still exists.
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"},
+                                        options));
+  EXPECT_EQ("val1", Get(Key(1)));
+  EXPECT_EQ("val3", Get(Key(3)));
+  Close();
+  Destroy(options);
+  if (writer == ManifestWriter::kIngestion) {
+    EXPECT_OK(env_->DeleteFile(sst_file));
+  }
+}
+
+// A MANIFEST write can fail with a code other than IOError, for example a
+// Corruption from a checksum check of the write. The record may be on disk, so
+// the outcome is unknown, and the DB must stop with the error of that write.
+// The test leaves an old non-retryable IOError in io_status() from a failed
+// DropColumnFamily(), with no background error. Then the MANIFEST write of
+// SetOptions() with OPTIONS file number tracking fails with a Corruption. The
+// background error must be that Corruption, not the old error.
+TEST_F(DBManifestErrorQuarantineTest, SetOptionsReportsOwnNonIOManifestError) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  options.disable_auto_compactions = true;
+  options.track_options_file_number_in_manifest = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  {
+    std::atomic<bool> fail_drop{true};
+    InjectManifestErrorAfterSync(&fail_drop, /*retryable=*/false);
+    Defer clear_callback([]() {
+      SyncPoint::GetInstance()->ClearCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest");
+    });
+    ASSERT_EQ(Status::Code::kIOError,
+              db_->DropColumnFamily(handles_[1]).code());
+    ASSERT_FALSE(fail_drop.load());
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+  }
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(
+      &fail_manifest, IOStatus::Corruption("injected MANIFEST corruption"));
+  Status s = db_->SetOptions({{"level0_file_num_compaction_trigger", "20"}});
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(fail_manifest.load());
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kCorruption, bg_error.code()) << bg_error.ToString();
+  EXPECT_GE(bg_error.severity(), Status::Severity::kFatalError);
+  Close();
+  Destroy(options);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, SyncWALReportsOwnManifestError) {
+  CheckManifestWriterReportsOwnError(ManifestWriter::kSyncWAL);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, SyncWriteReportsOwnManifestError) {
+  CheckManifestWriterReportsOwnError(ManifestWriter::kSyncWrite);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, SetOptionsReportsOwnManifestError) {
+  CheckManifestWriterReportsOwnError(ManifestWriter::kSetOptions);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, IngestionReportsOwnManifestError) {
+  CheckManifestWriterReportsOwnError(ManifestWriter::kIngestion);
+}
+
+void DBManifestErrorQuarantineTest::PrepareWALDeletionAtNextSwitch(
+    const std::function<void()>& before_last_write) {
+  ASSERT_OK(Put(2, Key(9), "val9"));
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(db_->DropColumnFamily(handles_[2]));
+  before_last_write();
+  ASSERT_OK(Put(Key(2), "val2"));
+}
+
+// The MANIFEST record of the WALs that are no longer needed, written by a
+// memtable switch, must report the error of its own failed MANIFEST write. The
+// test leaves an old non-retryable MANIFEST write error in io_status(), with
+// no background error, from a failed DropColumnFamily(). Then the record of
+// the next switch fails with a retryable error. The switch is called directly,
+// so no other MANIFEST writer runs.
+TEST_F(DBManifestErrorQuarantineTest, SwitchMemtableReportsOwnManifestError) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  options.disable_auto_compactions = true;
+  options.track_and_verify_wals_in_manifest = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu", "third"}, options);
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NO_FATAL_FAILURE(PrepareWALDeletionAtNextSwitch([&]() {
+    std::atomic<bool> fail_drop{true};
+    InjectManifestErrorAfterSync(&fail_drop, /*retryable=*/false);
+    Defer clear_callback([]() {
+      SyncPoint::GetInstance()->ClearCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest");
+    });
+    ASSERT_EQ(Status::Code::kIOError,
+              db_->DropColumnFamily(handles_[1]).code());
+    ASSERT_FALSE(fail_drop.load());
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+  }));
+
+  // The switch writes only the WAL record to the MANIFEST, so the injected
+  // error hits that record.
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/true);
+  Status s = dbfull()->TEST_SwitchMemtable();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(fail_manifest.load());
+  EXPECT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code()) << bg_error.ToString();
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+
+  ASSERT_OK(dbfull()->Resume());
+  EXPECT_TRUE(GetQuarantine().empty());
+  ASSERT_OK(Put(Key(3), "val3"));
+  ASSERT_OK(Flush());
+
+  // Resume() wrote a new MANIFEST from the in-memory state, in which the
+  // failed drop did not happen. The successful drop is in it.
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"},
+                                        options));
+  EXPECT_EQ("val1", Get(Key(1)));
+  EXPECT_EQ("val2", Get(Key(2)));
+  EXPECT_EQ("val3", Get(Key(3)));
+  Close();
+  Destroy(options);
+}
+
+// A memtable switch marks the active memtable immutable before it writes the
+// WAL record to the MANIFEST, and it does not replace the memtable if that
+// commit fails. So the DB must stop also when the commit fails before any
+// MANIFEST I/O, which marks no edit. The test replaces the returned status of
+// the commit with a Corruption, as a commit that failed before its MANIFEST
+// write would return. The edit itself is written and applied, so the test
+// checks only the background error, that writes fail, and the reopen.
+TEST_F(DBManifestErrorQuarantineTest,
+       SwitchMemtableCommitFailureBeforeManifestWriteStopsWrites) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  options.disable_auto_compactions = true;
+  options.track_and_verify_wals_in_manifest = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu", "third"}, options);
+  ASSERT_NO_FATAL_FAILURE(PrepareWALDeletionAtNextSwitch([]() {}));
+
+  std::atomic<int> commits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SwitchMemtable:AfterWALDeletionCommit", [&](void* arg) {
+        commits.fetch_add(1);
+        *static_cast<Status*>(arg) =
+            Status::Corruption("injected failure before the MANIFEST write");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = dbfull()->TEST_SwitchMemtable();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(1, commits.load());
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kCorruption, bg_error.code()) << bg_error.ToString();
+  EXPECT_GE(bg_error.severity(), Status::Severity::kHardError);
+  EXPECT_EQ(Status::Code::kCorruption, Put(Key(3), "val3").code());
+
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"},
+                                        options));
+  EXPECT_EQ("val1", Get(Key(1)));
+  EXPECT_EQ("val2", Get(Key(2)));
+  EXPECT_EQ("NOT_FOUND", Get(Key(3)));
+  Close();
+  Destroy(options);
+}
+
+// An atomic flush that is building its files when another call stops the DB
+// must not report the saved MANIFEST error as a new background error. The
+// test starts an atomic flush and holds it after it built its first file. The
+// flush has written the MANIFEST before (for the synced WALs), so a failed
+// DropColumnFamily() after that leaves an old non-retryable MANIFEST write
+// error in io_status(). Then SetOptions() fails its MANIFEST write with a
+// retryable error, which stops the DB with a hard error. The flush then finds
+// the saved error and the stopped DB, and gives up. The background error must
+// stay the hard error, and Resume() must flush the data again.
+TEST_F(DBManifestErrorQuarantineTest,
+       AtomicFlushDoesNotReportSavedManifestErrorOfStoppedDB) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  options.disable_auto_compactions = true;
+  options.atomic_flush = true;
+  options.track_options_file_number_in_manifest = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu", "third"}, options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  // The flush stops after it built its first file, with the DB mutex
+  // released.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"FlushJob::Start", "AtomicFlushSavedError:FlushStarted"},
+       {"AtomicFlushSavedError:DBStopped", "FlushJob::WriteLevel0Table"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put(Key(2), "val2"));
+  ASSERT_OK(Put(2, Key(2), "third2"));
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options, {handles_[0], handles_[2]}));
+  TEST_SYNC_POINT("AtomicFlushSavedError:FlushStarted");
+  {
+    std::atomic<bool> fail_drop{true};
+    InjectManifestErrorAfterSync(&fail_drop, /*retryable=*/false);
+    Defer clear_callback([]() {
+      SyncPoint::GetInstance()->ClearCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest");
+    });
+    // Not ASSERT: the flush must still be released.
+    EXPECT_EQ(Status::Code::kIOError,
+              db_->DropColumnFamily(handles_[1]).code());
+    EXPECT_FALSE(fail_drop.load());
+  }
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/true);
+  EXPECT_EQ(
+      Status::Code::kIOError,
+      db_->SetOptions({{"level0_file_num_compaction_trigger", "20"}}).code());
+  EXPECT_FALSE(fail_manifest.load());
+  TEST_SYNC_POINT("AtomicFlushSavedError:DBStopped");
+  // Returns the background error after the flush ended.
+  Status bg_error = dbfull()->TEST_WaitForBackgroundWork();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->LoadDependency({});
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code()) << bg_error.ToString();
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+
+  // The flush rolled back its memtables, and the recovery flush writes them.
+  ASSERT_OK(dbfull()->Resume());
+  EXPECT_TRUE(GetQuarantine().empty());
+  std::string num_imm;
+  for (int cf : {0, 2}) {
+    ASSERT_TRUE(db_->GetProperty(handles_[cf],
+                                 "rocksdb.num-immutable-mem-table", &num_imm));
+    EXPECT_EQ("0", num_imm);
+  }
+  EXPECT_EQ("val2", Get(Key(2)));
+  EXPECT_EQ("third2", Get(2, Key(2)));
+
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies(
+      {kDefaultColumnFamilyName, "pikachu", "third"}, options));
+  EXPECT_EQ("val1", Get(Key(1)));
+  EXPECT_EQ("val2", Get(Key(2)));
+  EXPECT_EQ("third2", Get(2, Key(2)));
+  Close();
+  Destroy(options);
+}
+
+// A MANIFEST write of another call can fail while the recovery flush of
+// Resume() builds its files. The flush then finds the new saved error in
+// io_status() and the stopped DB, and gives up. It must not report that error
+// as a new background error, which could make the hard error fatal. But
+// Resume() waits for the flush, so the flush must give the error to the
+// recovery, and Resume() must fail instead of waiting forever. The test stops
+// the DB with a retryable MANIFEST error of SetOptions(), runs Resume() on
+// another thread, and holds its recovery flush after it built its first file.
+// Then a DropColumnFamily() fails on a non-retryable MANIFEST write error. A
+// second Resume() must then succeed and keep the data.
+TEST_F(DBManifestErrorQuarantineTest,
+       ManifestErrorDuringRecoveryFlushFailsResume) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  options.disable_auto_compactions = true;
+  options.track_options_file_number_in_manifest = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(Put(Key(2), "val2"));
+
+  // The two injected errors have different messages, so the test can tell
+  // which one Resume() returns.
+  IOStatus set_options_error =
+      IOStatus::IOError("injected SetOptions() MANIFEST error");
+  set_options_error.SetRetryable(true);
+  IOStatus drop_error =
+      IOStatus::IOError("injected DropColumnFamily() MANIFEST error");
+  drop_error.SetRetryable(false);
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  {
+    std::atomic<bool> fail_manifest{true};
+    InjectManifestErrorAfterSync(&fail_manifest, set_options_error);
+    Defer clear_callback([]() {
+      SyncPoint::GetInstance()->ClearCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest");
+    });
+    ASSERT_EQ(
+        Status::Code::kIOError,
+        db_->SetOptions({{"level0_file_num_compaction_trigger", "20"}}).code());
+    ASSERT_FALSE(fail_manifest.load());
+  }
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  // The recovery flush is the only flush. It stops after it built its first
+  // file, with the DB mutex released.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"FlushJob::Start", "RecoveryFlushManifestError:FlushStarted"},
+       {"RecoveryFlushManifestError:DropFailed",
+        "FlushJob::WriteLevel0Table"}});
+  TestEvent resumed;
+  Status resume_status;
+  port::Thread resume_thread([&]() {
+    resume_status = db_->Resume();
+    resumed.Set();
+  });
+  TEST_SYNC_POINT("RecoveryFlushManifestError:FlushStarted");
+  {
+    std::atomic<bool> fail_drop{true};
+    InjectManifestErrorAfterSync(&fail_drop, drop_error);
+    Defer clear_callback([]() {
+      SyncPoint::GetInstance()->ClearCallBack(
+          "VersionSet::ProcessManifestWrites:AfterSyncManifest");
+    });
+    // Not ASSERT: the recovery flush must still be released.
+    EXPECT_EQ(Status::Code::kIOError,
+              db_->DropColumnFamily(handles_[1]).code());
+    EXPECT_FALSE(fail_drop.load());
+  }
+  TEST_SYNC_POINT("RecoveryFlushManifestError:DropFailed");
+  const bool resumed_in_time = resumed.Wait();
+  if (!resumed_in_time) {
+    // Let the waiting Resume() return, so the test fails instead of hanging.
+    CancelAllBackgroundWork(db_.get(), /*wait=*/false);
+    dbfull()->TEST_SignalAllBgCv();
+  }
+  resume_thread.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->LoadDependency({});
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(resumed_in_time) << "Resume() waited for the recovery flush";
+
+  // Resume() failed with the error of the failed drop. The background error
+  // is still the hard error of SetOptions().
+  EXPECT_EQ(Status(drop_error).ToString(), resume_status.ToString());
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status(set_options_error).ToString(), bg_error.ToString());
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+
+  // The next Resume() writes a new MANIFEST, and its recovery flush writes the
+  // memtables that the first one rolled back.
+  ASSERT_OK(dbfull()->Resume());
+  EXPECT_TRUE(GetQuarantine().empty());
+  std::string num_imm;
+  ASSERT_TRUE(db_->GetProperty("rocksdb.num-immutable-mem-table", &num_imm));
+  EXPECT_EQ("0", num_imm);
+  EXPECT_EQ("val2", Get(Key(2)));
+
+  // The new MANIFEST comes from the in-memory state, in which the failed drop
+  // did not happen.
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"},
+                                        options));
+  EXPECT_EQ("val1", Get(Key(1)));
+  EXPECT_EQ("val2", Get(Key(2)));
+  Close();
+  Destroy(options);
+}
+
+// Counts the background errors and the automatic recoveries of a DB, and lets
+// a test wait until a recovery ends.
+class RecoveryCountingListener : public EventListener {
+ public:
+  void OnBackgroundError(BackgroundErrorReason /*reason*/,
+                         Status* /*bg_error*/) override {
+    background_errors_.fetch_add(1);
+  }
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* /*auto_recovery*/) override {
+    bg_error.PermitUncheckedError();
+    recoveries_.fetch_add(1);
+  }
+  void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+    if (info.new_bg_error.ok()) {
+      recovered_.Set();
+    }
+  }
+  int background_errors() const { return background_errors_.load(); }
+  int recoveries() const { return recoveries_.load(); }
+  // Returns false if no recovery succeeded before TestEvent::kTimeoutMicros.
+  bool WaitForRecovery() { return recovered_.Wait(); }
+
+ private:
+  std::atomic<int> background_errors_{0};
+  std::atomic<int> recoveries_{0};
+  TestEvent recovered_;
+};
+
+// DB::Open() of a new DB with seqno-to-time tracking reserves the first
+// sequence numbers and records them in the MANIFEST
+// (DBImpl::PrepopulateSeqnoToTimeMapping()). This opens a new DB with
+// `options` and the column families `cf_names` (with the default column
+// family first), and that MANIFEST write fails with `error` after its record
+// is synced. If `later_error` is not OK, the next MANIFEST write of the open
+// fails with it too. *open_status gets the status of the open, and db_ and
+// handles_ the DB if the open succeeded.
+// The open runs on another thread. If it does not return before
+// TestEvent::kTimeoutMicros, the test process ends: the stuck open uses this
+// fixture, so the test can neither go on nor leave that thread running.
+void DBManifestErrorQuarantineTest::OpenWithFailedSeqnoTimeCommit(
+    const Options& options, const std::vector<std::string>& cf_names,
+    const IOStatus& error, const IOStatus& later_error, Status* open_status) {
+  Close();
+  Destroy(options);
+  EXPECT_FALSE(error.ok());
+  const bool has_later_error = !later_error.ok();
+  // The number of failed MANIFEST writes, counted from the commit of the
+  // first sequence numbers.
+  std::atomic<int> failed_writes{0};
+  std::atomic<bool> armed{false};
+  std::atomic<int> commits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::PrepopulateSeqnoToTimeMapping:BeforeCommit", [&](void*) {
+        commits.fetch_add(1);
+        armed.store(true);
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (!armed.load()) {
+          return;
+        }
+        const int failed = failed_writes.fetch_add(1);
+        if (failed == 0) {
+          *static_cast<IOStatus*>(arg) = error;
+        } else if (failed == 1 && has_later_error) {
+          *static_cast<IOStatus*>(arg) = later_error;
+        }
+      });
+  // The callbacks point to this stack frame, so also remove them when an
+  // ASSERT returns early.
+  Defer clear_callbacks([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<ColumnFamilyDescriptor> cfs;
+  cfs.reserve(cf_names.size());
+  for (const std::string& name : cf_names) {
+    cfs.emplace_back(name, options);
+  }
+  TestEvent opened;
+  Status status;
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> db;
+  port::Thread open_thread([&]() {
+    status = DB::Open(options, dbname_, cfs, &handles, &db);
+    opened.Set();
+  });
+  if (!opened.Wait()) {
+    fprintf(stderr, "DB::Open() did not return in time\n");
+    std::abort();
+  }
+  open_thread.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(1, commits.load());
+  EXPECT_LE(1, failed_writes.load());
+  db_ = std::move(db);
+  handles_ = handles;
+  *open_status = status;
+}
+
+// A retryable MANIFEST write error of the reservation lets the open succeed.
+// The open reports the error after its last step that can fail, so the DB is
+// stopped with a hard error when the open returns, and the automatic recovery
+// runs on the opened DB. The reservation stays in memory, and the first flush
+// makes it durable, because the flushed file has larger sequence numbers.
+TEST_F(DBManifestErrorQuarantineTest,
+       OpenRecoversFromRetryableSeqnoTimeCommitError) {
+  auto listener = std::make_shared<RecoveryCountingListener>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.preserve_internal_time_seconds = 10000;
+  options.max_bgerror_resume_count = 100;
+  options.bgerror_resume_retry_interval = 1000;  // 1 ms
+  options.listeners.emplace_back(listener);
+  IOStatus error = IOStatus::IOError("injected MANIFEST error");
+  error.SetRetryable(true);
+  Status s;
+  ASSERT_NO_FATAL_FAILURE(OpenWithFailedSeqnoTimeCommit(
+      options, {kDefaultColumnFamilyName}, error, IOStatus::OK(), &s));
+  ASSERT_OK(s);
+  EXPECT_EQ(1, listener->background_errors());
+  ASSERT_TRUE(listener->WaitForRecovery());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  EXPECT_EQ(kMaxSeqnoTimePairsPerSST, db_->GetLatestSequenceNumber());
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+
+  Close();
+  ASSERT_OK(TryReopen(options));
+  EXPECT_EQ(kMaxSeqnoTimePairsPerSST + 1, db_->GetLatestSequenceNumber());
+  EXPECT_EQ("val1", Get(Key(1)));
+  Close();
+  Destroy(options);
+}
+
+// With automatic recovery off, a retryable MANIFEST write error of the
+// reservation also lets the open succeed, with writes stopped until
+// DB::Resume().
+TEST_F(DBManifestErrorQuarantineTest,
+       OpenWithRetryableSeqnoTimeCommitErrorWaitsForResume) {
+  auto listener = std::make_shared<RecoveryCountingListener>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.preserve_internal_time_seconds = 10000;
+  options.max_bgerror_resume_count = 0;
+  options.listeners.emplace_back(listener);
+  IOStatus error = IOStatus::IOError("injected MANIFEST error");
+  error.SetRetryable(true);
+  Status s;
+  ASSERT_NO_FATAL_FAILURE(OpenWithFailedSeqnoTimeCommit(
+      options, {kDefaultColumnFamilyName}, error, IOStatus::OK(), &s));
+  ASSERT_OK(s);
+  EXPECT_EQ(1, listener->background_errors());
+  EXPECT_EQ(0, listener->recoveries());
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code()) << bg_error.ToString();
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+  EXPECT_EQ(Status::Code::kIOError, Put(Key(1), "val1").code());
+
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(Put(Key(1), "val1"));
+  EXPECT_EQ("val1", Get(Key(1)));
+  Close();
+  Destroy(options);
+}
+
+// A NoSpace MANIFEST write error of the reservation is a hard error, which the
+// SstFileManager recovers once there is free space. The open succeeds, and the
+// recovery runs on the opened DB.
+TEST_F(DBManifestErrorQuarantineTest, OpenRecoversFromNoSpaceSeqnoTimeCommit) {
+  if (mem_env_ != nullptr) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mock environment");
+    return;
+  }
+  auto listener = std::make_shared<RecoveryCountingListener>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.preserve_internal_time_seconds = 10000;
+  options.sst_file_manager.reset(NewSstFileManager(fault_env_.get()));
+  options.listeners.emplace_back(listener);
+  Status s;
+  ASSERT_NO_FATAL_FAILURE(OpenWithFailedSeqnoTimeCommit(
+      options, {kDefaultColumnFamilyName},
+      IOStatus::NoSpace("injected NoSpace"), IOStatus::OK(), &s));
+  ASSERT_OK(s);
+  EXPECT_EQ(1, listener->background_errors());
+  ASSERT_TRUE(listener->WaitForRecovery());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_OK(Put(Key(1), "val1"));
+  EXPECT_EQ("val1", Get(Key(1)));
+  Close();
+  Destroy(options);
+}
+
+// A retryable MANIFEST write error of the reservation does not start a
+// recovery while the open can still fail. Here the open fails later, when it
+// creates a missing column family, and throws the instance away. No listener
+// gets a background error or a recovery, and the open returns.
+TEST_F(DBManifestErrorQuarantineTest,
+       OpenFailingAfterRetryableSeqnoTimeCommitErrorStartsNoRecovery) {
+  auto listener = std::make_shared<RecoveryCountingListener>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.create_missing_column_families = true;
+  options.preserve_internal_time_seconds = 10000;
+  options.max_bgerror_resume_count = 100;
+  options.listeners.emplace_back(listener);
+  IOStatus error = IOStatus::IOError("injected MANIFEST error");
+  error.SetRetryable(true);
+  IOStatus later_error = IOStatus::IOError("injected column family error");
+  later_error.SetRetryable(false);
+  Status s;
+  ASSERT_NO_FATAL_FAILURE(OpenWithFailedSeqnoTimeCommit(
+      options, {kDefaultColumnFamilyName, "pikachu"}, error, later_error, &s));
+  EXPECT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  EXPECT_NE(std::string::npos, s.ToString().find("injected column family"))
+      << s.ToString();
+  EXPECT_EQ(nullptr, db_.get());
+  EXPECT_EQ(0, listener->background_errors());
+  EXPECT_EQ(0, listener->recoveries());
+}
+
+// An error of the reservation that no recovery can clear makes the open fail
+// with it. The open sets no background error and starts no recovery on the
+// instance that it throws away, also with automatic recovery on. A later open
+// finds the DB that the failed open left, and succeeds without the reservation
+// (see DBImpl::PrepopulateSeqnoToTimeMapping()).
+TEST_F(DBManifestErrorQuarantineTest, OpenFailsWhenSeqnoTimeCommitFails) {
+  auto listener = std::make_shared<RecoveryCountingListener>();
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.preserve_internal_time_seconds = 10000;
+  options.max_bgerror_resume_count = 100;
+  options.listeners.emplace_back(listener);
+  Status s;
+  ASSERT_NO_FATAL_FAILURE(OpenWithFailedSeqnoTimeCommit(
+      options, {kDefaultColumnFamilyName},
+      IOStatus::Corruption("injected MANIFEST corruption"), IOStatus::OK(),
+      &s));
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  EXPECT_EQ(nullptr, db_.get());
+  EXPECT_EQ(0, listener->background_errors());
+  EXPECT_EQ(0, listener->recoveries());
+
+  ASSERT_OK(TryReopen(options));
+  ASSERT_OK(Put(Key(1), "val1"));
+  EXPECT_EQ("val1", Get(Key(1)));
+  Close();
+  Destroy(options);
+}
+
+// A MANIFEST write can fail with a code other than IOError, for example a
+// Corruption from a checksum check of the write. The record may be on disk, so
+// the outcome of the commit is unknown, and the DB must stop. With
+// paranoid_checks off, a Corruption reported as a compaction error sets no
+// background error, so a compaction commit must report it as a MANIFEST write
+// error. The commit runs as a trivial move, or as a regular compaction when
+// trivial_move is false. The compaction runs in DB::CompactFiles() when
+// compact_files is true, and in a background job of DB::CompactRange()
+// otherwise.
+void DBManifestErrorQuarantineTest::CheckCompactionCommitReportsNonIOError(
+    bool trivial_move, bool compact_files) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "old"));
+  ASSERT_OK(Flush());
+  if (!trivial_move) {
+    // A second file that overlaps the first, so the compaction is not a
+    // trivial move.
+    ASSERT_OK(Put(Key(1), "val1"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  std::vector<std::string> l0_files;
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  for (const SstFileMetaData& file : meta.levels[0].files) {
+    l0_files.push_back(file.name);
+  }
+  ASSERT_EQ(trivial_move ? 1U : 2U, l0_files.size());
+
+  // Whether CompactFiles() committed the compaction as a trivial move.
+  std::atomic<bool> compact_files_trivial_move{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CompactFilesImpl:TrivialMove",
+      [&](void*) { compact_files_trivial_move.store(true); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(
+      &fail_manifest, IOStatus::Corruption("injected MANIFEST corruption"));
+  Status s;
+  if (compact_files) {
+    CompactionOptions compact_options;
+    compact_options.allow_trivial_move = trivial_move;
+    s = db_->CompactFiles(compact_options, l0_files, /*output_level=*/1);
+  } else {
+    s = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(fail_manifest.load());
+  if (compact_files) {
+    EXPECT_EQ(trivial_move, compact_files_trivial_move.load());
+  }
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kCorruption, bg_error.code()) << bg_error.ToString();
+  EXPECT_GE(bg_error.severity(), Status::Severity::kFatalError);
+  Close();
+  Destroy(options);
+}
+
+// A compaction commit that fails before any MANIFEST I/O is a compaction
+// error, also while an older MANIFEST write error is in io_status(). The test
+// leaves an old non-retryable MANIFEST write error with no background error,
+// then fails the commit of a regular compaction with a Corruption before
+// LogAndApply(). With paranoid_checks off, a Corruption reported as a
+// compaction error sets no background error. Reported as a MANIFEST write
+// error, it would stop the DB.
+TEST_F(DBManifestErrorQuarantineTest,
+       CompactionCommitFailureBeforeManifestWriteIsCompactionError) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.paranoid_checks = false;
+  options.max_bgerror_resume_count = 0;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "old"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  // Move the files to the bottommost level first. That move writes the
+  // MANIFEST, which would clear the old error if it ran after it.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NO_FATAL_FAILURE(FailDropColumnFamilyThenSetOptions());
+  std::atomic<int> injected{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::InstallCompactionResults:BeforeLogAndApply",
+      [&](void* arg) {
+        injected.fetch_add(1);
+        *static_cast<Status*>(arg) = Status::Corruption("injected");
+      });
+  // Forcing the bottommost level makes the compaction rewrite the files there,
+  // so it commits through CompactionJob::Install(), and no other MANIFEST
+  // write runs before that commit.
+  CompactRangeOptions compact_options;
+  compact_options.bottommost_level_compaction =
+      BottommostLevelCompaction::kForce;
+  Status s = db_->CompactRange(compact_options, nullptr, nullptr);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_GE(injected.load(), 1);
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  EXPECT_OK(dbfull()->TEST_GetBGError());
+  Close();
+  Destroy(options);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, TrivialMoveCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/true,
+                                         /*compact_files=*/false);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, CompactionCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/false,
+                                         /*compact_files=*/false);
+}
+
+TEST_F(DBManifestErrorQuarantineTest,
+       CompactFilesTrivialMoveCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/true,
+                                         /*compact_files=*/true);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, CompactFilesCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/false,
+                                         /*compact_files=*/true);
 }
 
 TEST_F(DBErrorHandlingFSTest, ManualResumePreservesStrongerRecoveryContext) {

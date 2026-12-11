@@ -511,9 +511,7 @@ void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
     return;
   }
 
-  if (bg_io_err.subcode() != IOStatus::SubCode::kNoSpace &&
-      (bg_io_err.GetScope() == IOStatus::IOErrorScope::kIOErrorScopeFile ||
-       bg_io_err.GetRetryable())) {
+  if (IsRetryableIOError(bg_io_err)) {
     // Second, check if the error is a retryable IO error (file scope IO error
     // is also treated as retryable IO error in RocksDB write path). if it is
     // retryable error and its severity is higher than bg_error_, overwrite the
@@ -882,6 +880,14 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
     recovery_in_prog_ = false;
   }
   return s;
+}
+
+void ErrorHandler::SetRecoveryError(const IOStatus& error) {
+  db_mutex_->AssertHeld();
+  assert(!error.ok());
+  if (recovery_in_prog_ && recovery_error_.ok()) {
+    recovery_error_ = error;
+  }
 }
 
 void ErrorHandler::StartRecoverFromRetryableBGIOError(

@@ -1746,9 +1746,13 @@ class DBImpl : public DB
   // bound. REQUIRES: DB mutex held
   bool MaybeUpdatePreserveTimeMinSeqno(ColumnFamilyData* cfd);
 
-  // Only called during open
-  void PrepopulateSeqnoToTimeMapping(
-      const MinAndMaxPreserveSeconds& preserve_secs);
+  // Only called during open. If its MANIFEST commit failed with an IOError
+  // that a recovery can clear
+  // (ErrorHandler::IsRecoverableManifestWriteError()), *deferred_bg_error gets
+  // that error, and DB::Open() reports it as the background error when the open
+  // can no longer fail. Returns any other error of the commit.
+  Status PrepopulateSeqnoToTimeMapping(
+      const MinAndMaxPreserveSeconds& preserve_secs, Status* deferred_bg_error);
 
   // Interface to block and signal the DB in case of stalling writes by
   // WriteBufferManager. Each DBImpl object contains ptr to WBMStallInterface.
@@ -3390,6 +3394,19 @@ class DBImpl : public DB
   // write error.
   // REQUIRES: mutex held
   void SetCompactionBGError(const Status& status, const IOStatus& io_s);
+
+  // Sets the background error for a failed MANIFEST commit (LogAndApply())
+  // of a call that is not a flush or compaction, if the MANIFEST or CURRENT
+  // write of the commit failed (`manifest_write_failed`, from
+  // VersionEdit::ManifestWriteFailed() of the committed edit). Reports the
+  // status of the commit, whatever its code, not versions_->io_status(),
+  // which keeps the first MANIFEST write error until a new MANIFEST is written
+  // and so can be from an older, unrelated call. A commit that failed before
+  // any MANIFEST I/O sets no background error. Returns whether it set the
+  // background error.
+  // REQUIRES: mutex held
+  bool MaybeSetManifestCommitBGError(const Status& commit_status,
+                                     bool manifest_write_failed);
 
   // REQUIRES: mutex unlocked
   void TrackOrUntrackFiles(const std::vector<std::string>& existing_data_files,

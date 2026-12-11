@@ -2260,16 +2260,14 @@ Status DBImpl::ApplyWALToManifestAfterWALWrite(
   // comes back. Otherwise the DB stays stopped until it is reopened, and the
   // reopen replays the whole failed write.
   //
-  // Report the MANIFEST IO error when there is one, as ApplyWALToManifest()
-  // does. Otherwise report the commit status, for example when another edit
-  // in the same MANIFEST group commit failed before the MANIFEST write and
-  // io_status() stayed OK. This function does not call ApplyWALToManifest(),
-  // so that one failure sets the background error only once.
-  const IOStatus manifest_io_status = versions_->io_status();
-  if (manifest_io_status.IsIOError()) {
-    error_handler_.SetBGError(manifest_io_status,
-                              BackgroundErrorReason::kManifestWrite);
-  } else {
+  // Report the commit status as a MANIFEST write error, as
+  // ApplyWALToManifest() does (see MaybeSetManifestCommitBGError()), also when
+  // the commit failed before any MANIFEST I/O, for example when another edit
+  // in the same MANIFEST group commit failed to load a table. This function
+  // does not call ApplyWALToManifest(), so that one failure sets the
+  // background error only once.
+  if (!MaybeSetManifestCommitBGError(status,
+                                     synced_wals->ManifestWriteFailed())) {
     error_handler_.SetBGError(status, BackgroundErrorReason::kManifestWrite);
   }
   // A WAL iterator from GetUpdatesSince() stops before the failed record, as
@@ -3720,11 +3718,22 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
       s = versions_->LogAndApplyToDefaultColumnFamily(
           read_options, write_options, &wal_deletion, &mutex_,
           directories_.GetDbDir());
-      if (!s.ok() && versions_->io_status().IsIOError()) {
-        error_handler_.SetBGError(versions_->io_status(),
-                                  BackgroundErrorReason::kManifestWrite);
-      }
+      TEST_SYNC_POINT_CALLBACK("DBImpl::SwitchMemtable:AfterWALDeletionCommit",
+                               &s);
       if (!s.ok()) {
+        // MarkImmutable() above has marked the active memtable immutable, and
+        // it is not replaced, so only a stopped DB keeps writes out of it. If
+        // the MANIFEST write of this commit failed, the helper stops the DB
+        // with that error. Otherwise the commit failed before any MANIFEST
+        // I/O, for example because another edit in the same MANIFEST group
+        // commit could not be applied. Then report this failure as a memtable
+        // error, as the other failures after MarkImmutable() are reported.
+        if (!MaybeSetManifestCommitBGError(
+                s, wal_deletion.ManifestWriteFailed())) {
+          error_handler_.SetBGError(s, BackgroundErrorReason::kMemTable);
+        }
+        delete new_mem;
+        context->superversion_context.new_superversion.reset();
         UpdateWBMAccountingAfterMemtableSwitch(refresh_wbm_accounting);
         return s;
       }
