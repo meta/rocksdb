@@ -3732,6 +3732,27 @@ Status StressTest::TestMultiScan(ThreadState* thread,
   return Status::OK();
 }
 
+namespace {
+// TestIterateImpl() compares the test iterator with a control iterator by
+// their positions only. If both iterators stop with the same error (for
+// example, Corruption from a failed merge), their positions match and the
+// error would go unnoticed. The caller handles injected errors before this
+// check. Returns the first error of either iterator and prints it with the
+// operations that led to it, so the caller reports a failure.
+template <typename IterType>
+Status CheckIteratorStatus(IterType* iter, Iterator* cmp_iter,
+                           const std::string& op_logs) {
+  for (const Status& s : {iter->status(), cmp_iter->status()}) {
+    if (!s.ok()) {
+      fprintf(stderr, "Iterator error: %s, op_logs: %s\n", s.ToString().c_str(),
+              op_logs.c_str());
+      return s;
+    }
+  }
+  return Status::OK();
+}
+}  // namespace
+
 template <typename IterType, typename NewIterFunc, typename VerifyFunc>
 Status StressTest::TestIterateImpl(ThreadState* thread,
                                    const ReadOptions& read_opts,
@@ -3955,6 +3976,13 @@ Status StressTest::TestIterateImpl(ThreadState* thread,
                IsErrorInjectedAndRetryable(cmp_iter->status())) {
       return cmp_iter->status();
     }
+    {
+      const Status iter_status =
+          CheckIteratorStatus(iter.get(), cmp_iter.get(), op_logs);
+      if (!iter_status.ok()) {
+        return iter_status;
+      }
+    }
 
     VerifyIterator(thread, cmp_cfh, ro, iter.get(), cmp_iter.get(), last_op,
                    key, rand_column_families, op_logs, verify_func, &diverged);
@@ -3995,6 +4023,11 @@ Status StressTest::TestIterateImpl(ThreadState* thread,
       } else if (!cmp_iter->status().ok() &&
                  IsErrorInjectedAndRetryable(cmp_iter->status())) {
         return cmp_iter->status();
+      }
+      const Status iter_status =
+          CheckIteratorStatus(iter.get(), cmp_iter.get(), op_logs);
+      if (!iter_status.ok()) {
+        return iter_status;
       }
 
       VerifyIterator(thread, cmp_cfh, ro, iter.get(), cmp_iter.get(), last_op,
