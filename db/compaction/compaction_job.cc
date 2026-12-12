@@ -1096,11 +1096,16 @@ Status CompactionJob::VerifyOutputFiles() {
       // after we finish the table building No matter whether
       // use_direct_io_for_flush_and_compaction is true, we will regard this
       // verification as user reads since the goal is to cache it here for
-      // further user reads
+      // further user reads. The verify_output_fill_cache option decides
+      // whether these reads fill the block cache. With either value, this
+      // open inserts the new table reader into the table cache, where later
+      // reads of the file can use it.
       ReadOptions verification_read_options(Env::IOActivity::kCompaction);
       verification_read_options.verify_checksums = true;
       verification_read_options.readahead_size =
           file_options_for_read_.compaction_readahead_size;
+      verification_read_options.fill_cache =
+          compact_->compaction->mutable_cf_options().verify_output_fill_cache;
 
       std::unique_ptr<TableReader> table_reader_guard;
       TableReader* table_reader_ptr = table_reader_guard.get();
@@ -1110,6 +1115,14 @@ Status CompactionJob::VerifyOutputFiles() {
       std::string* file_open_metadata_ptr =
           mutable_db_options_copy_.fast_sst_open ? &file_open_metadata
                                                  : nullptr;
+      // With fill_cache=false, a table open does not load or checksum the
+      // index and filter partitions that are not in the block cache, so it
+      // would not verify them. Ask the open to verify them anyway. A
+      // fill_cache=true open does not need the flag, because it reads and
+      // verifies every partition that is not already in the block cache.
+      TableCacheOpenOptions open_options;
+      open_options.verify_uncached_partition_checksums =
+          !verification_read_options.fill_cache;
       InternalIterator* iter = cfd->table_cache()->NewIterator(
           verification_read_options, file_options_, cfd->internal_comparator(),
           output_file.meta,
@@ -1126,7 +1139,8 @@ Status CompactionJob::VerifyOutputFiles() {
           /*prefix_filtered_table=*/nullptr,
           /*range_del_read_seqno=*/nullptr,
           /*range_del_iter=*/nullptr,
-          /*maybe_pin_table_handle=*/false, file_open_metadata_ptr);
+          /*maybe_pin_table_handle=*/false, file_open_metadata_ptr,
+          open_options);
       auto s = iter->status();
       if (s.ok()) {
         // Check for remote/local compaction and verify_output_flags flags

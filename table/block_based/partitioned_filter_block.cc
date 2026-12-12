@@ -821,12 +821,18 @@ Status PartitionedFilterBlockReader::CacheDependencies(
     CachableEntry<ParsedFullFilterBlock> block;
     // TODO: Support counter batch update for partitioned index and
     // filter blocks
+    FilePrefetchBuffer* const partition_prefetch_buffer =
+        prefetch_buffer ? prefetch_buffer.get() : tail_prefetch_buffer;
     s = table()->MaybeReadBlockAndLoadToCache(
-        prefetch_buffer ? prefetch_buffer.get() : tail_prefetch_buffer, ro,
-        handle, /* dict */ nullptr,
+        partition_prefetch_buffer, ro, handle, /* dict */ nullptr,
         /* for_compaction */ false, &block, nullptr /* get_context */,
         &lookup_context, nullptr /* contents */, false,
         /* use_block_cache_for_lookup */ true);
+    if (s.ok()) {
+      s = table()->MaybeVerifyUncachedPartitionChecksum(
+          partition_prefetch_buffer, ro, handle, BlockType::kFilter,
+          /*block_loaded=*/block.GetValue() != nullptr);
+    }
     if (!s.ok()) {
       return s;
     }
