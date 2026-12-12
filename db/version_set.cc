@@ -1507,7 +1507,7 @@ class LevelIterator final : public InternalIterator {
     sample_file_read_inc(meta);
     ValueType type = ExtractValueType(file_iter_.key());
     if (type == kTypeDeletion || type == kTypeSingleDeletion ||
-        type == kTypeDeletionWithTimestamp || type == kTypeMerge) {
+        type == kTypeDeletionWithTimestamp || IsMergeOperandType(type)) {
       sample_collapsible_entry_file_read_inc(meta);
     }
   }
@@ -9025,7 +9025,8 @@ InternalIterator* VersionSet::MakeInputIterator(
   assert(num <= space);
   InternalIterator* result = NewCompactionMergingIterator(
       &c->column_family_data()->internal_comparator(), list,
-      static_cast<int>(num), range_tombstones, /*arena=*/nullptr,
+      static_cast<int>(num), range_tombstones,
+      /*skip_cut_off_start_keys=*/!c->bottommost_level(), /*arena=*/nullptr,
       c->column_family_data()->internal_stats());
   delete[] list;
   return result;

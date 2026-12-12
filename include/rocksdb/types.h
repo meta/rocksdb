@@ -72,6 +72,11 @@ enum EntryType {
   kEntryWideColumnEntity,
   kEntryTimedPut,  // That hasn't yet converted to a standard Put entry
   kEntryOther,
+  // An entity merge operand: a merge operand whose value is a wide-column
+  // entity.
+  // It is after kEntryOther because the order of the earlier entries must not
+  // change.
+  kEntryMergeEntity,
 };
 
 // Structured user-oriented representation of an internal key. It includes user

@@ -1110,6 +1110,9 @@ struct BlockBasedTableBuilder::Rep {
         break;
       case kTypeBlobIndex:
       case kTypeWideColumnEntity:
+      // An entity merge operand holds a serialized entity, not the bytes of a
+      // plain merge operand, so it is reported like an entity.
+      case kTypeMergeEntity:
         vt = IndexFactoryBuilder::ValueType::kOther;
         break;
       default:
@@ -2350,7 +2353,7 @@ void BlockBasedTableBuilder::Add(const Slice& ikey, const Slice& value) {
   } else if (value_type == kTypeRangeDeletion) {
     r->props.num_deletions++;
     r->props.num_range_deletions++;
-  } else if (value_type == kTypeMerge) {
+  } else if (IsMergeOperandType(value_type)) {
     r->props.num_merge_operands++;
   }
 }
