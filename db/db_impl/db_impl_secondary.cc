@@ -1242,7 +1242,8 @@ Status DBImplSecondary::OpenAsSecondaryImpl(
     std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr,
     bool recover_wal, bool trust_manifest_recovery) {
   *dbptr = nullptr;
-  Status style_status = CheckBlobIndirectionCompactionStyle(column_families);
+  Status style_status = CheckBlobIndirectionCompactionStyle(
+      db_options.allow_ingest_behind, column_families);
   if (!style_status.ok()) {
     return style_status;
   }
