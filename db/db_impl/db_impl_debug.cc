@@ -260,7 +260,8 @@ Status DBImpl::TEST_RunIndirectBlobGCBatch(
   InstrumentedMutexLock l(&mutex_);
   Status status = RunIndirectBlobGCBatch(
       cfd, candidate_physical_file_numbers, &made_progress, &sfm_reserved_bytes,
-      &retryable_stale_input, &commit_io_status, &log_buffer, /*job_id=*/0);
+      &retryable_stale_input, &commit_io_status, &log_buffer, /*job_id=*/0,
+      /*empty_files_only=*/false);
   // The test caller reads only the returned status.
   commit_io_status.PermitUncheckedError();
   if (sfm_reserved_bytes != 0) {
