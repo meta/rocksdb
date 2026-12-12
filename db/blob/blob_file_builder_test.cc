@@ -154,7 +154,8 @@ TEST_F(BlobFileBuilderTest, BuildAndCheckOneFile) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   std::vector<std::pair<std::string, std::string>> expected_key_value_pairs(
       number_of_blobs);
@@ -225,7 +226,8 @@ TEST_F(BlobFileBuilderTest, StableIdentityIndex) {
       /*job_id=*/1, /*column_family_id=*/123, "foobar", Env::WLTH_MEDIUM,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   const std::string value = "logical uncompressed value";
   std::string encoded;
@@ -300,7 +302,8 @@ TEST_F(BlobFileBuilderTest, StableChecksumsComputedOnceMatchDirectValues) {
         /*job_id=*/1, /*column_family_id=*/123, "foobar", Env::WLTH_MEDIUM,
         nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
         BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-        &blob_file_paths, &blob_file_additions);
+        &blob_file_paths, &blob_file_additions,
+        /*blob_source=*/nullptr);
     const std::vector<std::pair<std::string, std::string>> key_values{
         {"k1", std::string(100, 'x')},
         {"key2", "a short value"},
@@ -378,7 +381,8 @@ TEST_F(BlobFileBuilderTest, BuildAndCheckMultipleFiles) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   std::vector<std::pair<std::string, std::string>> expected_key_value_pairs(
       number_of_blobs);
@@ -466,7 +470,8 @@ TEST_F(BlobFileBuilderTest, InlinedValues) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   for (size_t i = 0; i < number_of_blobs; ++i) {
     const std::string key = std::to_string(i);
@@ -521,7 +526,8 @@ TEST_F(BlobFileBuilderTest, Compression) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   const std::string key("1");
   const std::string uncompressed_value(value_size, 'x');
@@ -601,7 +607,8 @@ TEST_F(BlobFileBuilderTest, CompressionError) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   SyncPoint::GetInstance()->SetCallBack(
       "LegacyForceBuiltinCompression:TamperWithStatus", [](void* arg) {
@@ -682,7 +689,8 @@ TEST_F(BlobFileBuilderTest, Checksum) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   const std::string key("1");
   const std::string value("deadbeef");
@@ -782,7 +790,8 @@ TEST_P(BlobFileBuilderIOErrorTest, IOError) {
       job_id, column_family_id, column_family_name, write_hint,
       nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
       BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
-      &blob_file_paths, &blob_file_additions);
+      &blob_file_paths, &blob_file_additions,
+      /*blob_source=*/nullptr);
 
   SyncPoint::GetInstance()->SetCallBack(sync_point_, [this](void* arg) {
     Status* const s = static_cast<Status*>(arg);
