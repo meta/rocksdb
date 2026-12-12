@@ -544,12 +544,22 @@ class DBIter final : public Iterator {
   bool SetValueAndColumnsFromEntity(Slice slice);
   bool MaterializeLazyEntityColumns() const;
 
+  // Sets the value and columns from the result of a merge. `*result_type` is
+  // read only when `merge_status` is OK, because a failed merge may leave it
+  // unset.
   bool SetValueAndColumnsFromMergeResult(const Status& merge_status,
-                                         ValueType result_type);
+                                         const ValueType* result_type);
 
   void ResetValueAndColumns() { value_columns_state_.Reset(); }
 
   void ResetBlobData() { blob_state_.Reset(); }
+
+  // The reverse scan calls this before it merges the operands of a key. A
+  // column family without a merge operator can still have merge operands, for
+  // example from file ingestion or from a DB that was reopened without its
+  // merge operator. Then this sets InvalidArgument, as the forward scan does
+  // (MergeValuesNewToOld()), and returns false. Otherwise it returns true.
+  bool CheckMergeOperatorForReverseScan();
 
   // The following methods perform the actual merge operation for the
   // no/plain/blob/wide-column base value cases.
@@ -696,6 +706,10 @@ class DBIter final : public Iterator {
   Logger* logger_;
   UserComparatorWrapper user_comparator_;
   const MergeOperator* const merge_operator_;
+  // Caches merge_operator_->SupportsEntityOperands(). It is false when
+  // merge_operator_ is null. The constructor computes it once, because each
+  // merge passes it to MergeHelper::TimedFullMerge().
+  const bool merge_operator_supports_entity_operands_;
   IteratorWrapper iter_;
   // TODO: blob_state_'s BlobReader (whole-value blob reads + the merge entity
   // path) and value_columns_state_'s ReadPathBlobResolver (lazy per-column

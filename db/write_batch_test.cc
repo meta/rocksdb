@@ -124,6 +124,19 @@ static std::string PrintContents(WriteBatch* b,
           count++;
           merge_count++;
           break;
+        case kTypeMergeEntity: {
+          std::ostringstream oss;
+          EXPECT_OK(WideColumnsHelper::DumpSliceAsWideColumns(iter->value(),
+                                                              oss, false));
+          state.append("MergeEntity(");
+          state.append(ikey.user_key.ToString());
+          state.append(", ");
+          state.append(oss.str());
+          state.append(")");
+          count++;
+          merge_count++;
+          break;
+        }
         case kTypeValuePreferredSeqno: {
           state.append("TimedPut(");
           state.append(ikey.user_key.ToString());
@@ -365,6 +378,21 @@ struct TestHandler : public WriteBatch::Handler {
     } else {
       seen += "MergeCF(" + std::to_string(column_family_id) + ", " +
               key.ToString() + ", " + value.ToString() + ")";
+    }
+    return Status::OK();
+  }
+  Status MergeEntityCF(uint32_t column_family_id, const Slice& key,
+                       const Slice& entity) override {
+    std::ostringstream oss;
+    Status s = WideColumnsHelper::DumpSliceAsWideColumns(entity, oss, false);
+    if (!s.ok()) {
+      return s;
+    }
+    if (column_family_id == 0) {
+      seen += "MergeEntity(" + key.ToString() + ", " + oss.str() + ")";
+    } else {
+      seen += "MergeEntityCF(" + std::to_string(column_family_id) + ", " +
+              key.ToString() + ", " + oss.str() + ")";
     }
     return Status::OK();
   }
@@ -993,6 +1021,84 @@ TEST_F(WriteBatchTest, IterateCanRebuildSerializedV2Entity) {
   ASSERT_OK(batch.Iterate(&handler));
   ASSERT_EQ(handler.rebuilt.Count(), batch.Count());
   ASSERT_EQ(handler.rebuilt.Data(), batch.Data());
+}
+
+// WriteBatch::MergeEntity() adds an entity merge operand with sorted columns.
+// The record is a merge (HasMerge()), is covered by the protection info, can
+// be copied with MergeEntitySerialized(), and is removed by a save point
+// rollback. Column families with user-defined timestamps are rejected.
+TEST_F(WriteBatchTest, MergeEntity) {
+  ColumnFamilyHandleImplDummy zero(0);
+  ColumnFamilyHandleImplDummy two(2);
+  WriteBatch batch(/* reserved_bytes */ 0, /* max_bytes */ 0,
+                   /* protection_bytes_per_key */ 8,
+                   /* default_cf_ts_sz */ 0);
+  ASSERT_OK(batch.MergeEntity(&zero, "foo", {{"b", "2"}, {"a", "1"}}));
+  ASSERT_OK(batch.MergeEntity(&two, "bar", {{"c", "3"}}));
+  ASSERT_EQ(2U, batch.Count());
+  ASSERT_TRUE(batch.HasMerge());
+  ASSERT_FALSE(batch.HasPutEntity());
+  ASSERT_OK(batch.VerifyChecksum());
+
+  TestHandler handler;
+  ASSERT_OK(batch.Iterate(&handler));
+  ASSERT_EQ("MergeEntity(foo, a:1 b:2)MergeEntityCF(2, bar, c:3)",
+            handler.seen);
+
+  // A handler can copy the records without decoding them.
+  struct CopyHandler : public WriteBatch::Handler {
+    WriteBatch copy;
+    Status MergeEntityCF(uint32_t cf, const Slice& key,
+                         const Slice& entity) override {
+      return WriteBatchInternal::MergeEntitySerialized(&copy, cf, key, entity);
+    }
+  } copy_handler;
+  ASSERT_OK(batch.Iterate(&copy_handler));
+  ASSERT_EQ(batch.Data(), copy_handler.copy.Data());
+  ASSERT_TRUE(copy_handler.copy.HasMerge());
+
+  // A handler without MergeEntityCF() fails.
+  struct PlainHandler : public WriteBatch::Handler {
+  } plain_handler;
+  ASSERT_EQ(Status::Code::kNotSupported, batch.Iterate(&plain_handler).code());
+
+  batch.SetSavePoint();
+  ASSERT_OK(batch.MergeEntity(&zero, "baz", {{"d", "4"}}));
+  ASSERT_EQ(3U, batch.Count());
+  ASSERT_OK(batch.RollbackToSavePoint());
+  ASSERT_EQ(2U, batch.Count());
+  ASSERT_OK(batch.VerifyChecksum());
+
+  // Two columns with the same name cannot be serialized; the batch does not
+  // change.
+  const std::string data = batch.Data();
+  ASSERT_NOK(batch.MergeEntity(&zero, "dup", {{"a", "1"}, {"a", "2"}}));
+  ASSERT_EQ(data, batch.Data());
+
+  ColumnFamilyHandleImplDummy with_ts(
+      3, test::BytewiseComparatorWithU64TsWrapper());
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            batch.MergeEntity(&with_ts, "foo", {{"a", "1"}}).code());
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            batch.MergeEntity(nullptr, "foo", {{"a", "1"}}).code());
+  ASSERT_EQ(data, batch.Data());
+}
+
+// Without a DB, as in RepairDB, the memtable insert keeps an entity merge
+// operand even if the merge operator does not support entity operands, so
+// the operand is not lost. Without a merge operator, the insert fails, as for
+// a plain merge operand.
+TEST_F(WriteBatchTest, MergeEntityInsertWithoutDb) {
+  ColumnFamilyHandleImplDummy zero(0);
+  WriteBatch batch;
+  ASSERT_OK(batch.MergeEntity(&zero, "foo", {{"a", "1"}}));
+  // PrintContents() uses TestPutOperator, which does not support entity
+  // operands.
+  ASSERT_EQ("MergeEntity(foo, a:1)@0", PrintContents(&batch));
+  const std::string invalid_argument =
+      PrintContents(&batch, false /* merge_operator_supported */);
+  ASSERT_EQ(0, invalid_argument.rfind("Invalid argument: ", 0))
+      << invalid_argument;
 }
 
 TEST_F(WriteBatchTest, ColumnFamiliesBatchTest) {

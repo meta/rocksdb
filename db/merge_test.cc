@@ -954,7 +954,9 @@ TEST_F(MergeTest, LargeMergeResultRejected) {
 
   ConcatOperator concat_op;
   Status s = MergeHelper::TimedFullMerge(
-      &concat_op, "key", MergeHelper::kNoBaseValue, operands, nullptr, nullptr,
+      &concat_op, concat_op.SupportsEntityOperands(), "key",
+      MergeHelper::kNoBaseValue, operands,
+      /* operand_types */ nullptr, nullptr, nullptr,
       SystemClock::Default().get(), false, nullptr, &result, &result_operand,
       &result_type);
   ASSERT_TRUE(s.IsCorruption());
@@ -964,10 +966,11 @@ TEST_F(MergeTest, LargeMergeResultRejected) {
   result.clear();
   result.shrink_to_fit();
   operands = {mm1.AsSlice(), Slice(mm2.AsSlice().data(), kHalfSize - 1)};
-  s = MergeHelper::TimedFullMerge(&concat_op, "key", MergeHelper::kNoBaseValue,
-                                  operands, nullptr, nullptr,
-                                  SystemClock::Default().get(), false, nullptr,
-                                  &result, &result_operand, &result_type);
+  s = MergeHelper::TimedFullMerge(
+      &concat_op, concat_op.SupportsEntityOperands(), "key",
+      MergeHelper::kNoBaseValue, operands, /* operand_types */ nullptr, nullptr,
+      nullptr, SystemClock::Default().get(), false, nullptr, &result,
+      &result_operand, &result_type);
   ASSERT_OK(s);
   ASSERT_EQ(result.size(), size_t{std::numeric_limits<uint32_t>::max()});
 }

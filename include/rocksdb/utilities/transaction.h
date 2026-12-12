@@ -570,6 +570,66 @@ class Transaction {
                            const WideColumns& columns,
                            bool assume_tracked = false) = 0;
 
+  // Adds an entity merge operand for "key" (see DB::MergeEntity()), with the
+  // same conflict checking as Merge(). See above for `assume_tracked`.
+  // `columns` is a non-owning view, so the backing storage for each column
+  // name and value must remain valid until this method returns.
+  //
+  // Supported in WriteCommitted and optimistic transactions. WritePrepared
+  // and WriteUnprepared transactions return NotSupported.
+  //
+  // This returns NotSupported at once, before it locks or tracks the key, if
+  // the column family has no merge operator or its merge operator does not
+  // support entity operands. If GetWriteBatch() or RebuildFromWriteBatch()
+  // was called, the batch can hold entity operands that did not go through
+  // this check. In that case, Prepare() and a commit without prepare check
+  // each entity operand in the batch before the transaction state changes:
+  // its column family must have a merge operator that supports entity
+  // operands, or they return NotSupported. So a failed check
+  // leaves the transaction able to roll back.
+  //
+  // A recovered prepared transaction with entity operands, after a reopen
+  // with a merge operator without that support (or without a merge
+  // operator), cannot commit: Commit() fails with NotSupported, and the
+  // transaction stays prepared, although the prepare is durable. It can only
+  // be rolled back, unless the DB is reopened again with a merge operator
+  // that supports entity operands.
+  //
+  // On a column family with user-defined timestamps, this returns
+  // InvalidArgument at once, as for PutEntity(). A WriteCommitted transaction
+  // with entity merge operands in its batch that also writes to a column
+  // family with user-defined timestamps fails Prepare() and a commit without
+  // prepare with NotSupported, before the transaction state changes, because
+  // setting the commit timestamp does not handle entity operands. The
+  // transaction can be rolled back. This also holds after a write to such a
+  // column family was undone by RollbackToSavePoint(): the batch keeps the
+  // fact that it had a key with a timestamp.
+  //
+  // In a WriteCommitted transaction, an entity operand in the commit-time
+  // batch (GetCommitTimeWriteBatch()) is checked only when that batch is
+  // written, at Commit() of the prepared transaction. If the check fails,
+  // the transaction goes back to PREPARED. Only Rollback() is supported
+  // then, because the commit-time batch already holds the commit marker.
+  //
+  // In WritePrepared and WriteUnprepared transactions, an entity operand
+  // written to the commit-time batch (GetCommitTimeWriteBatch()) makes
+  // Commit() fail after Prepare() is durable: with InvalidArgument by default,
+  // because these transactions accept a non-empty commit-time batch only with
+  // use_only_the_last_commit_time_batch_for_recovery, and with NotSupported
+  // when that option is set.
+  //
+  // With secondary indices (TransactionDBOptions::secondary_indices), this
+  // returns NotSupported, as Merge() does.
+  //
+  // The default implementation returns NotSupported, so that Transaction
+  // subclasses outside RocksDB still compile.
+  virtual Status MergeEntity(ColumnFamilyHandle* /* column_family */,
+                             const Slice& /* key */,
+                             const WideColumns& /* columns */,
+                             bool /* assume_tracked */ = false) {
+    return Status::NotSupported("MergeEntity not supported");
+  }
+
   virtual Status Merge(ColumnFamilyHandle* column_family, const Slice& key,
                        const Slice& value,
                        const bool assume_tracked = false) = 0;
@@ -612,6 +672,15 @@ class Transaction {
   virtual Status PutEntityUntracked(ColumnFamilyHandle* column_family,
                                     const Slice& key,
                                     const WideColumns& columns) = 0;
+
+  // Like MergeEntity(), but without conflict checking, as for
+  // MergeUntracked(). The default implementation returns NotSupported, as
+  // for MergeEntity().
+  virtual Status MergeEntityUntracked(ColumnFamilyHandle* /* column_family */,
+                                      const Slice& /* key */,
+                                      const WideColumns& /* columns */) {
+    return Status::NotSupported("MergeEntityUntracked not supported");
+  }
 
   virtual Status MergeUntracked(ColumnFamilyHandle* column_family,
                                 const Slice& key, const Slice& value) = 0;

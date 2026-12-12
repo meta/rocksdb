@@ -417,6 +417,25 @@ void CompactionOutputs::PrepareNewOutputForFirstKey(
   }
 }
 
+namespace {
+void SetMaxSeqAndTs(InternalKey& internal_key, const Slice& user_key,
+                    const size_t ts_sz) {
+  if (ts_sz) {
+    static constexpr char kTsMax[] = "\xff\xff\xff\xff\xff\xff\xff\xff\xff";
+    if (ts_sz <= strlen(kTsMax)) {
+      internal_key = InternalKey(user_key, kMaxSequenceNumber,
+                                 kTypeRangeDeletion, Slice(kTsMax, ts_sz));
+    } else {
+      internal_key =
+          InternalKey(user_key, kMaxSequenceNumber, kTypeRangeDeletion,
+                      std::string(ts_sz, '\xff'));
+    }
+  } else {
+    internal_key.Set(user_key, kMaxSequenceNumber, kTypeRangeDeletion);
+  }
+}
+}  // namespace
+
 Status CompactionOutputs::AddToOutput(
     CompactionIterator& c_iter, const CompactionFileOpenFunc& open_file_func,
     const CompactionFileCloseFunc& close_file_func,
@@ -455,7 +474,33 @@ Status CompactionOutputs::AddToOutput(
     if (UNLIKELY(is_range_del)) {
       // lower bound for this new output file, this is needed as the lower bound
       // does not come from the smallest point key in this case.
-      range_tombstone_lower_bound_.DecodeFrom(next_table_min_key);
+      if (c_iter.ikey().type == kTypeMaxValid) {
+        // The current key is a range tombstone start key that was cut off at
+        // the smallest key of an input file. Only a bottommost compaction
+        // outputs such a key (see
+        // NewCompactionMergingIterator()), and it cuts there only for an
+        // SstPartitioner boundary. Its type kTypeMaxValid must not be stored,
+        // because its value changes when a new type is added. So the lower
+        // bound is the user key with kMaxSequenceNumber and
+        // kTypeRangeDeletion, the same as at a subcompaction boundary (see
+        // AddRangeDels()):
+        // - AddRangeDels() then gives each tombstone start in this file the
+        //   tombstone's own sequence number. The smallest key of this file is
+        //   such a tombstone start or a point key. Both are after the lower
+        //   bound.
+        // - The previous file does not hold this user key
+        //   (LargestUserKeyEquals() above). So AddRangeDels() caps the
+        //   previous file's tombstones at the user key with kMaxSequenceNumber
+        //   and kTypeRangeDeletion (SetMaxSeqAndTs()), and the two files do
+        //   not overlap.
+        assert(compaction_->bottommost_level());
+        SetMaxSeqAndTs(range_tombstone_lower_bound_, c_iter.user_key(),
+                       compaction_->column_family_data()
+                           ->user_comparator()
+                           ->timestamp_size());
+      } else {
+        range_tombstone_lower_bound_.DecodeFrom(next_table_min_key);
+      }
     } else {
       range_tombstone_lower_bound_.Clear();
     }
@@ -610,25 +655,6 @@ Status CompactionOutputs::AddToOutput(
   return s;
 }
 
-namespace {
-void SetMaxSeqAndTs(InternalKey& internal_key, const Slice& user_key,
-                    const size_t ts_sz) {
-  if (ts_sz) {
-    static constexpr char kTsMax[] = "\xff\xff\xff\xff\xff\xff\xff\xff\xff";
-    if (ts_sz <= strlen(kTsMax)) {
-      internal_key = InternalKey(user_key, kMaxSequenceNumber,
-                                 kTypeRangeDeletion, Slice(kTsMax, ts_sz));
-    } else {
-      internal_key =
-          InternalKey(user_key, kMaxSequenceNumber, kTypeRangeDeletion,
-                      std::string(ts_sz, '\xff'));
-    }
-  } else {
-    internal_key.Set(user_key, kMaxSequenceNumber, kTypeRangeDeletion);
-  }
-}
-}  // namespace
-
 Status CompactionOutputs::AddRangeDels(
     CompactionRangeDelAggregator& range_del_agg,
     const Slice* comp_start_user_key, const Slice* comp_end_user_key,
@@ -719,10 +745,18 @@ Status CompactionOutputs::AddRangeDels(
     // `next_table_min_key`. The current file needs to extend range tombstone
     // coverage through its own keys (through `meta.largest`) and through user
     // keys preceding `next_table_min_key`'s user key.
+    //
+    // Only the user key is used, and an assert checks the sequence number.
+    // They are decoded directly, because in a bottommost compaction
+    // `next_table_min_key` can be a cut-off range tombstone start key with the
+    // in-memory type kTypeMaxValid, which ParseInternalKey() rejects (see
+    // AddToOutput()).
     ParsedInternalKey next_table_min_key_parsed;
-    ParseInternalKey(next_table_min_key, &next_table_min_key_parsed,
-                     false /* log_err_key */)
-        .PermitUncheckedError();
+    assert(next_table_min_key.size() >= kNumInternalBytes);
+    UnPackSequenceAndType(ExtractInternalKeyFooter(next_table_min_key),
+                          &next_table_min_key_parsed.sequence,
+                          &next_table_min_key_parsed.type);
+    next_table_min_key_parsed.user_key = ExtractUserKey(next_table_min_key);
     assert(next_table_min_key_parsed.sequence < kMaxSequenceNumber);
     assert(meta.largest.size() == 0 ||
            icmp.Compare(meta.largest.Encode(), next_table_min_key) < 0);
@@ -899,6 +933,8 @@ Status CompactionOutputs::AddRangeDels(
 
     // Range tombstone is not supported by output validator yet.
     builder_->Add(kv.first.Encode(), kv.second);
+    TEST_SYNC_POINT_CALLBACK("CompactionOutputs::AddRangeDels:TombstoneStart",
+                             &tombstone_start);
     assert(icmp.Compare(tombstone_start, tombstone_end) <= 0);
     meta.UpdateBoundariesForRange(tombstone_start, tombstone_end,
                                   tombstone.seq_, icmp);

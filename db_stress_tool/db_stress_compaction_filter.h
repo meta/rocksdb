@@ -19,6 +19,7 @@
 
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_shared_state.h"
+#include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "port/port.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/rocksdb_namespace.h"
@@ -35,19 +36,24 @@ struct DbStressMergeFilterCounters {
   static constexpr const char* kKindNames[kNumKinds] = {"keep", "change",
                                                         "remove", "skip"};
   // Index 0 is kValue (including full merge results), 1 is kMergeOperand
-  // (partial merge results and uncombined operands).
-  std::atomic<uint64_t> counts[2][kNumKinds] = {};
+  // (partial merge results and uncombined operands), and 2 is
+  // kMergeOperandEntity (the same for entity merge operands).
+  static constexpr int kNumTypes = 3;
+  static constexpr const char* kTypeNames[kNumTypes] = {"value", "operand",
+                                                        "entity operand"};
+  std::atomic<uint64_t> counts[kNumTypes][kNumKinds] = {};
 
   void Record(CompactionFilter::ValueType value_type, Kind kind) {
     const int type =
-        value_type == CompactionFilter::ValueType::kMergeOperand ? 1 : 0;
+        value_type == CompactionFilter::ValueType::kMergeOperand         ? 1
+        : value_type == CompactionFilter::ValueType::kMergeOperandEntity ? 2
+                                                                         : 0;
     counts[type][kind].fetch_add(1, std::memory_order_relaxed);
   }
 
   void Print() const {
-    for (int type = 0; type < 2; ++type) {
-      fprintf(stdout, "Merge-before-filter %s decisions:",
-              type == 0 ? "value" : "operand");
+    for (int type = 0; type < kNumTypes; ++type) {
+      fprintf(stdout, "Merge-before-filter %s decisions:", kTypeNames[type]);
       for (int kind = 0; kind < kNumKinds; ++kind) {
         fprintf(stdout, " %s=%" PRIu64, kKindNames[kind],
                 counts[type][kind].load(std::memory_order_relaxed));
@@ -76,8 +82,8 @@ inline DbStressMergeFilterCounters& GetDbStressMergeFilterCounters() {
 // every value it sees is a well-formed stress value for its key.
 // TODO: add follow-up stress coverage for wide-column blob entities through
 // both FilterV3 compatibility and FilterV4 lazy-resolution paths, including
-// blob direct write configurations. The current stress filter only exercises
-// FilterV2 behavior.
+// blob direct write configurations. The current stress filter exercises only
+// FilterV2 behavior for values and plain merge operands.
 class DbStressCompactionFilter : public CompactionFilter {
  public:
   DbStressCompactionFilter(SharedState* state, int cf_id,
@@ -116,6 +122,69 @@ class DbStressCompactionFilter : public CompactionFilter {
     return Decision::kKeep;
   }
 
+  // Entity merge operands (--use_merge_entity) reach only FilterV3. Other
+  // value types go to the default FilterV3(), which keeps entities and calls
+  // FilterV2() for the rest. An entity operand gets the same keep and remove
+  // decisions as a plain operand, decided on its default column. The filter
+  // never returns kChangeValue for it: that would turn it into a plain
+  // operand, and GetEntity() would then return a plain value where the
+  // expected state says entity.
+  Decision FilterV3(
+      int level, const Slice& key, ValueType value_type,
+      const Slice* existing_value, const WideColumns* existing_columns,
+      std::string* new_value,
+      std::vector<std::pair<std::string, std::string>>* new_columns,
+      std::string* skip_until) const override {
+    if (value_type != ValueType::kMergeOperandEntity) {
+      return CompactionFilter::FilterV3(level, key, value_type, existing_value,
+                                        existing_columns, new_value,
+                                        new_columns, skip_until);
+    }
+    assert(existing_columns);
+    // Check the operand before any decision, because a remove decision could
+    // drop a malformed operand before a merge sees it.
+    if (!IsWellFormedStressEntity(key, *existing_columns)) {
+      fprintf(stderr,
+              "Compaction filter got a malformed entity operand for "
+              "key %s: %s\n",
+              key.ToString(true).c_str(),
+              WideColumnsToHex(*existing_columns).c_str());
+      std::abort();
+    }
+    DbStressEntityMergeCounters& counters = GetDbStressEntityMergeCounters();
+    DbStressEntityMergeCounters::Add(counters.filter_entity_operands);
+
+    const Slice& value_of_default =
+        WideColumnsHelper::GetDefaultColumn(*existing_columns);
+    if (merge_order_ == MergeOrder::kMergeBeforeFilter) {
+      // kChangeWideColumnEntity on an operand fails the compaction with
+      // kMergeBeforeFilter, so only keep and remove decisions are used.
+      return FilterMergeBeforeFilter(key, value_type, value_of_default,
+                                     new_value, skip_until);
+    }
+
+    const Decision decision = FilterV2(level, key, ValueType::kMergeOperand,
+                                       value_of_default, new_value, skip_until);
+    uint64_t key_num = 0;
+    if (decision != Decision::kKeep || !ParseKey(key, &key_num)) {
+      return decision;
+    }
+    // Sometimes replace the operand with an entity of the same columns. This
+    // covers the path that re-serializes a changed entity operand and leaves
+    // the expected state unchanged. The choice depends only on the key and
+    // the value, so a repeated compaction takes the same decision.
+    if ((GetValueBase(value_of_default) + key_num) % 8 == 0) {
+      new_columns->clear();
+      for (const auto& column : *existing_columns) {
+        new_columns->emplace_back(column.name().ToString(),
+                                  column.value().ToString());
+      }
+      DbStressEntityMergeCounters::Add(counters.filter_entity_operand_changes);
+      return Decision::kChangeWideColumnEntity;
+    }
+    return Decision::kKeep;
+  }
+
   const char* Name() const override { return "DbStressCompactionFilter"; }
 
  private:
@@ -150,24 +219,6 @@ class DbStressCompactionFilter : public CompactionFilter {
     return true;
   }
 
-  // Values are GenerateValue() output: a 4-byte value base followed by bytes
-  // derived from it. Merge results and partial merge results keep this format
-  // because the stress merge operators return the newest operand.
-  static bool IsWellFormedValue(const Slice& value) {
-    if (value.empty()) {
-      // test_ingest_standalone_range_deletion ingests empty values that a
-      // range deletion in the same ingestion always covers.
-      return true;
-    }
-    if (value.size() < sizeof(uint32_t)) {
-      return false;
-    }
-    char expected[kValueMaxLen];
-    const size_t expected_size =
-        GenerateValue(GetValueBase(value), expected, sizeof(expected));
-    return value == Slice(expected, expected_size);
-  }
-
   Decision FilterMergeBeforeFilter(const Slice& key, ValueType value_type,
                                    const Slice& existing_value,
                                    std::string* new_value,
@@ -178,9 +229,15 @@ class DbStressCompactionFilter : public CompactionFilter {
       counters.Record(value_type, DbStressMergeFilterCounters::kKeep);
       return Decision::kKeep;
     }
-    if (!IsWellFormedValue(existing_value)) {
+    // Merge results and partial merge results keep the stress value format,
+    // because the stress merge operators return the newest operand. Empty
+    // values come from test_ingest_standalone_range_deletion, which ingests
+    // them together with a range deletion that always covers them.
+    if (!existing_value.empty() && !IsWellFormedStressValue(existing_value)) {
       fprintf(stderr, "Merge-before-filter got a malformed %s for key %s: %s\n",
-              value_type == ValueType::kMergeOperand ? "operand" : "value",
+              value_type == ValueType::kMergeOperand         ? "operand"
+              : value_type == ValueType::kMergeOperandEntity ? "entity operand"
+                                                             : "value",
               key.ToString(true).c_str(),
               existing_value.ToString(true).c_str());
       std::abort();
@@ -207,7 +264,9 @@ class DbStressCompactionFilter : public CompactionFilter {
         }
       }
     }
+    // An entity operand is never changed (see FilterV3()).
     if (FLAGS_merge_before_filter_change_one_in > 0 &&
+        value_type != ValueType::kMergeOperandEntity &&
         !existing_value.empty() &&
         (GetValueBase(existing_value) + key_num) %
                 FLAGS_merge_before_filter_change_one_in ==

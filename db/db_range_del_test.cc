@@ -4908,6 +4908,572 @@ TEST_F(DBRangeDelTest, SeekForPrevTest) {
   iter2.reset();
 }
 
+// Checks that no file in the DB stores the in-memory type kTypeMaxValid, or
+// any other type that is not valid, in its boundaries. It also checks that no
+// smallest key has the legacy type kTypeLegacyTruncatedRangeDelBoundary.
+static void AssertStoredBoundaryTypes(DBImpl* db, ColumnFamilyHandle* cfh) {
+  std::vector<std::vector<FileMetaData>> files;
+  db->TEST_GetFilesMetaData(cfh, &files);
+  for (const auto& level : files) {
+    for (const auto& file : level) {
+      ASSERT_TRUE(IsExtendedValueType(ExtractValueType(file.smallest.Encode())))
+          << file.smallest.DebugString(true);
+      ASSERT_TRUE(IsExtendedValueType(ExtractValueType(file.largest.Encode())))
+          << file.largest.DebugString(true);
+      ASSERT_NE(kTypeLegacyTruncatedRangeDelBoundary,
+                ExtractValueType(file.smallest.Encode()));
+      ASSERT_NE(kTypeMaxValid, ExtractValueType(file.smallest.Encode()));
+      ASSERT_NE(kTypeMaxValid, ExtractValueType(file.largest.Encode()));
+    }
+  }
+}
+
+TEST_F(DBRangeDelTest, FileCutWithTruncatedRangeDelKey) {
+  // Older releases stored kTypeMaxValid as the type of meta.smallest in this
+  // case. Setup:
+  // - Write Key(2), Key(3) and DeleteRange(Key(1), Key(4)), with snapshots
+  //   that keep the point keys, and flush to L0.
+  // - An SST partitioner puts each user key in its own file. Compacting L0 to
+  //   L1 gives three files, and the range tombstone is cut off at the bounds
+  //   of each file:
+  //   File[0]: smallest=key000001@4 (range deletion), largest=key000002@max
+  //   File[1]: smallest=key000002@2 (value),          largest=key000003@max
+  //   File[2]: smallest=key000003@3 (value),          largest=key000004@max
+  // - Compact these files into L2. In File[1] and File[2], the tombstone
+  //   start key is cut off at meta.smallest. TruncatedRangeDelIterator gives
+  //   such a key the type kTypeMaxValid. Without the skip in
+  //   CompactionMergingIterator, compaction would cut an output file at it
+  //   and store it as the new file's smallest key, for example key000002@2
+  //   with type kTypeMaxValid.
+  // - Check that the L1 and L2 files store only valid types.
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Key(x) has 9 bytes. A fixed prefix of 10 bytes cuts before every new user
+  // key.
+  options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(10);
+  DestroyAndReopen(options);
+
+  Random rnd(301);
+  // Create a file in a lower level so the compactions below are not
+  // bottommost compactions. Bottommost compactions cut at range tombstone start
+  // keys only when the SstPartitioner requires it, and they can drop the
+  // tombstone.
+  ASSERT_OK(Put(Key(3), rnd.RandomString(100)));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+  ASSERT_EQ(1, NumTableFilesAtLevel(6));
+
+  ASSERT_OK(Put(Key(2), rnd.RandomString(100)));
+  ManagedSnapshot snapshot1(db_.get());
+  ASSERT_OK(Put(Key(3), rnd.RandomString(100)));
+  ManagedSnapshot snapshot2(db_.get());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(1),
+                             Key(4)));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(1, NumTableFilesAtLevel(0));
+
+  int skipped = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionMergingIterator::SkipCutOffStartKey",
+      [&](void* /*arg*/) { skipped++; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  std::vector<std::string> input_files;
+  for (const auto& file : cf_meta.levels[0].files) {
+    input_files.push_back(file.name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files, 1));
+  ASSERT_EQ(3, NumTableFilesAtLevel(1));
+  AssertStoredBoundaryTypes(dbfull(), db_->DefaultColumnFamily());
+
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  input_files.clear();
+  for (const auto& file : cf_meta.levels[1].files) {
+    input_files.push_back(file.name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files, 2));
+  AssertStoredBoundaryTypes(dbfull(), db_->DefaultColumnFamily());
+  // The L1 to L2 compaction saw the cut-off start keys of File[1] and File[2].
+  ASSERT_GE(skipped, 2);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  std::unique_ptr<Iterator> iter{db_->NewIterator(ReadOptions())};
+  iter->SeekToFirst();
+  ASSERT_OK(iter->status());
+  ASSERT_FALSE(iter->Valid());
+}
+
+// A bottommost compaction keeps a range tombstone start key that was cut off
+// at the smallest key of an input file, so that it can still cut an output
+// file there for an SstPartitioner boundary. The next output file must not
+// store the in-memory type kTypeMaxValid as its smallest key. Key(i) sorts in
+// the order of i. Below, [Key(a), Key(b)) means a file with the keys from
+// Key(a) up to, but not including, Key(b). Setup:
+// - Lmax holds Key(1).
+// - DeleteRange(Key(3), Key(9)) is newer than Key(3) and Key(4), and a
+//   snapshot keeps them. Key(6) is newer than the tombstone. An SST
+//   partitioner puts each user key in its own file, so a compaction to Lmax
+//   gives the files [Key(3), Key(4)), [Key(4), Key(6)) and [Key(6), Key(9)).
+//   In the second and third files, the tombstone start is cut off at the
+//   smallest key of the file.
+// - The test deletes the file [Key(3), Key(4)). This removes the uncut
+//   tombstone start at Key(3), so only cut-off start keys remain. It also
+//   releases the snapshot that keeps Key(3) and Key(4). An older snapshot
+//   still keeps the tombstone.
+// - Compacting all Lmax files drops Key(4). The cut-off start key at Key(4)
+//   is then the only place to cut between Key(1) and the tombstone. With the
+//   cut, Key(2) can be ingested into Lmax. Without it, the first output file
+//   spans Key(1) to Key(6), and the ingestion returns TryAgain.
+TEST_F(DBRangeDelTest, BottommostCutAtCutOffTombstoneStart) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Key(x) has 9 bytes. A fixed prefix of 10 bytes cuts before every new user
+  // key.
+  options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(10);
+  DestroyAndReopen(options);
+  const int kMaxLevel = options.num_levels - 1;
+
+  ASSERT_OK(Put(Key(1), "v1"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(kMaxLevel);
+
+  // old_snapshot sees only Key(1). It keeps the tombstone in bottommost
+  // compactions.
+  const Snapshot* old_snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put(Key(3), "v3"));
+  ASSERT_OK(Put(Key(4), "v4"));
+  const Snapshot* point_snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(3),
+                             Key(9)));
+  const SequenceNumber tombstone_seq = db_->GetLatestSequenceNumber();
+  // Key(6) is newer than the tombstone, so it stays visible.
+  ASSERT_OK(Put(Key(6), "v6"));
+  ASSERT_OK(Flush());
+
+  auto compact_level_files = [&](int input_level, int output_level) {
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    std::vector<std::string> input_files;
+    for (const auto& file : cf_meta.levels[input_level].files) {
+      input_files.push_back(file.name);
+    }
+    ASSERT_OK(
+        db_->CompactFiles(CompactionOptions(), input_files, output_level));
+  };
+  ASSERT_NO_FATAL_FAILURE(compact_level_files(0, kMaxLevel));
+  ASSERT_EQ(4, NumTableFilesAtLevel(kMaxLevel));
+  {
+    // The Slices point into these strings, so the strings must live through
+    // the call.
+    const std::string begin_key = Key(3);
+    const std::string end_key = Key(4);
+    Slice begin = begin_key;
+    Slice end = end_key;
+    ASSERT_OK(DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(), &begin,
+                                 &end, true /* include_end */));
+  }
+  // Only the file [Key(3), Key(4)) was deleted.
+  {
+    std::vector<std::vector<FileMetaData>> lmax_files;
+    dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &lmax_files);
+    std::vector<std::string> smallest_user_keys;
+    for (const auto& file : lmax_files[kMaxLevel]) {
+      smallest_user_keys.push_back(file.smallest.user_key().ToString());
+    }
+    ASSERT_EQ((std::vector<std::string>{Key(1), Key(4), Key(6)}),
+              smallest_user_keys);
+  }
+  db_->ReleaseSnapshot(point_snapshot);
+
+  ASSERT_NO_FATAL_FAILURE(compact_level_files(kMaxLevel, kMaxLevel));
+
+  // The output is cut at Key(4), and Key(4) was dropped. The second file
+  // begins at Key(4) with type kTypeRangeDeletion and the tombstone's
+  // sequence number.
+  std::vector<std::vector<FileMetaData>> files;
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files);
+  ASSERT_GE(files[kMaxLevel].size(), 2);
+  ASSERT_EQ(Key(1), files[kMaxLevel][0].largest.user_key().ToString());
+  const InternalKey& smallest = files[kMaxLevel][1].smallest;
+  ASSERT_EQ(Key(4), smallest.user_key().ToString());
+  ASSERT_EQ(kTypeRangeDeletion, ExtractValueType(smallest.Encode()));
+  // The sequence number is the tombstone's own, not that of the dropped point
+  // key at Key(4) and not kMaxSequenceNumber.
+  ParsedInternalKey parsed_smallest;
+  ASSERT_OK(ParseInternalKey(smallest.Encode(), &parsed_smallest,
+                             false /* log_err_key */));
+  ASSERT_EQ(tombstone_seq, parsed_smallest.sequence);
+  AssertStoredBoundaryTypes(dbfull(), db_->DefaultColumnFamily());
+
+  // Checks Get() for Key(0) to Key(9), full scans in both directions, and
+  // Seek() and SeekForPrev() at Key(4).
+  auto verify = [&](const Snapshot* snapshot) {
+    SCOPED_TRACE(snapshot ? "old snapshot" : "latest");
+    ReadOptions ro;
+    ro.snapshot = snapshot;
+    std::vector<std::pair<std::string, std::string>> expected{{Key(1), "v1"}};
+    if (snapshot == nullptr) {
+      expected.emplace_back(Key(6), "v6");
+    }
+    for (int i = 0; i < 10; i++) {
+      std::string value;
+      Status s = db_->Get(ro, Key(i), &value);
+      auto it =
+          std::find_if(expected.begin(), expected.end(),
+                       [&](const auto& kv) { return kv.first == Key(i); });
+      if (it == expected.end()) {
+        ASSERT_TRUE(s.IsNotFound()) << Key(i) << " " << s.ToString();
+      } else {
+        ASSERT_OK(s);
+        ASSERT_EQ(it->second, value);
+      }
+    }
+    std::unique_ptr<Iterator> iter{db_->NewIterator(ro)};
+    size_t n = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next(), n++) {
+      ASSERT_LT(n, expected.size());
+      ASSERT_EQ(expected[n].first, iter->key().ToString());
+      ASSERT_EQ(expected[n].second, iter->value().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(expected.size(), n);
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      ASSERT_GT(n, 0);
+      n--;
+      ASSERT_EQ(expected[n].first, iter->key().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(0, n);
+    iter->Seek(Key(4));
+    if (snapshot == nullptr) {
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(Key(6), iter->key().ToString());
+    } else {
+      ASSERT_FALSE(iter->Valid());
+    }
+    iter->SeekForPrev(Key(4));
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(Key(1), iter->key().ToString());
+    ASSERT_OK(iter->status());
+  };
+  verify(nullptr);
+  verify(old_snapshot);
+
+  // Key(2) fits into Lmax between the file that ends at Key(1) and the file
+  // that begins at Key(4).
+  const std::string file = dbname_ + "/ingest_key2.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put(Key(2), "v2"));
+  ASSERT_OK(writer.Finish());
+  IngestExternalFileOptions ifo;
+  ifo.fail_if_not_bottommost_level = true;
+  const int num_files = NumTableFilesAtLevel(kMaxLevel);
+  ASSERT_OK(db_->IngestExternalFile({file}, ifo));
+  ASSERT_EQ(num_files + 1, NumTableFilesAtLevel(kMaxLevel));
+  ASSERT_EQ("v2", Get(Key(2)));
+  verify(old_snapshot);
+  db_->ReleaseSnapshot(old_snapshot);
+}
+
+class DBRangeDelSkippedCutTest
+    : public DBRangeDelTest,
+      public ::testing::WithParamInterface<uint32_t> {};
+
+// Compaction does not cut an output file at a range tombstone start key that
+// was cut off at an input file boundary. This test checks that a tombstone
+// that spans such a skipped cut still deletes exactly the keys it covers,
+// after two compactions, with and without subcompactions.
+TEST_P(DBRangeDelSkippedCutTest, TombstoneSpansSkippedCut) {
+  const uint32_t max_subcompactions = GetParam();
+  SCOPED_TRACE("max_subcompactions=" + std::to_string(max_subcompactions));
+  constexpr int kNumKeys = 40;
+  // The tombstone deletes keys [kDelBegin, kDelEnd).
+  constexpr int kDelBegin = 5;
+  constexpr int kDelEnd = 35;
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // One file per user key, so that the range tombstone is cut off at the
+  // smallest key of many L1 files.
+  options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(10);
+  // Small files so that the L1 to L2 compaction plans several subcompactions.
+  options.target_file_size_base = 1024;
+  options.max_subcompactions = max_subcompactions;
+  DestroyAndReopen(options);
+
+  Random rnd(301);
+  // Lmax holds an old version of every key. The compactions below are then
+  // not bottommost, and the tombstone must keep hiding these old versions.
+  for (int i = 0; i < kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), "old" + std::to_string(i)));
+  }
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+
+  // expected_snap: values seen by the snapshot taken before the tombstone.
+  // expected_latest: values seen without a snapshot.
+  std::vector<std::string> expected_snap(kNumKeys);
+  std::vector<std::string> expected_latest(kNumKeys);
+  for (int i = 0; i < kNumKeys; i++) {
+    expected_snap[i] = rnd.RandomString(500);
+    ASSERT_OK(Put(Key(i), expected_snap[i]));
+    expected_latest[i] = expected_snap[i];
+  }
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                             Key(kDelBegin), Key(kDelEnd)));
+  for (int i = kDelBegin; i < kDelEnd; i++) {
+    expected_latest[i].clear();
+  }
+  // Some keys in the range get a newer value after the tombstone.
+  for (int i = kDelBegin + 3; i < kDelEnd; i += 7) {
+    expected_latest[i] = rnd.RandomString(500);
+    ASSERT_OK(Put(Key(i), expected_latest[i]));
+  }
+  ASSERT_OK(Flush());
+
+  auto verify = [&]() {
+    for (int i = 0; i < kNumKeys; i++) {
+      SCOPED_TRACE("key " + std::to_string(i));
+      std::string value;
+      Status s = db_->Get(ReadOptions(), Key(i), &value);
+      if (expected_latest[i].empty()) {
+        ASSERT_TRUE(s.IsNotFound()) << s.ToString();
+      } else {
+        ASSERT_OK(s);
+        ASSERT_EQ(expected_latest[i], value);
+      }
+      ReadOptions snap_ro;
+      snap_ro.snapshot = snapshot;
+      ASSERT_OK(db_->Get(snap_ro, Key(i), &value));
+      ASSERT_EQ(expected_snap[i], value);
+    }
+    // Forward and backward scans see the same keys as Get(), with and
+    // without the snapshot.
+    for (const Snapshot* scan_snapshot :
+         {static_cast<const Snapshot*>(nullptr), snapshot}) {
+      SCOPED_TRACE(scan_snapshot ? "scan with snapshot" : "scan latest");
+      const std::vector<std::string>& expected =
+          scan_snapshot ? expected_snap : expected_latest;
+      ReadOptions scan_ro;
+      scan_ro.snapshot = scan_snapshot;
+      std::unique_ptr<Iterator> iter{db_->NewIterator(scan_ro)};
+      int i = 0;
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next(), i++) {
+        while (i < kNumKeys && expected[i].empty()) {
+          i++;
+        }
+        ASSERT_LT(i, kNumKeys);
+        ASSERT_EQ(Key(i), iter->key().ToString());
+        ASSERT_EQ(expected[i], iter->value().ToString());
+      }
+      ASSERT_OK(iter->status());
+      while (i < kNumKeys && expected[i].empty()) {
+        i++;
+      }
+      ASSERT_EQ(kNumKeys, i);
+      i = kNumKeys - 1;
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev(), i--) {
+        while (i >= 0 && expected[i].empty()) {
+          i--;
+        }
+        ASSERT_GE(i, 0);
+        ASSERT_EQ(Key(i), iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+      while (i >= 0 && expected[i].empty()) {
+        i--;
+      }
+      ASSERT_EQ(-1, i);
+    }
+    AssertStoredBoundaryTypes(dbfull(), db_->DefaultColumnFamily());
+  };
+
+  // The subcompactions of one compaction run at the same time, so the
+  // counter is atomic. Both values are reset before each compaction.
+  std::atomic<int> skipped{0};
+  uint64_t num_subcompactions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionMergingIterator::SkipCutOffStartKey",
+      [&](void* /*arg*/) { skipped.fetch_add(1, std::memory_order_relaxed); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::GenSubcompactionBoundaries:1",
+      [&](void* arg) { num_subcompactions = *static_cast<uint64_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  CompactionOptions compact_options;
+  compact_options.max_subcompactions = max_subcompactions;
+  for (int output_level : {1, 2}) {
+    SCOPED_TRACE("output level " + std::to_string(output_level));
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    std::vector<std::string> input_files;
+    for (const auto& file : cf_meta.levels[output_level - 1].files) {
+      input_files.push_back(file.name);
+    }
+    ASSERT_FALSE(input_files.empty());
+    skipped.store(0, std::memory_order_relaxed);
+    num_subcompactions = 0;
+    ASSERT_OK(db_->CompactFiles(compact_options, input_files, output_level));
+    ASSERT_EQ(0, NumTableFilesAtLevel(output_level - 1));
+    verify();
+  }
+  // The L1 to L2 compaction saw cut-off start keys, and it ran several
+  // subcompactions if they were allowed.
+  ASSERT_GT(skipped.load(std::memory_order_relaxed), 0);
+  if (max_subcompactions > 1) {
+    ASSERT_GT(num_subcompactions, 1);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  for (int i = 0; i < kNumKeys; i++) {
+    std::string value;
+    Status s = db_->Get(ReadOptions(), Key(i), &value);
+    if (expected_latest[i].empty()) {
+      ASSERT_TRUE(s.IsNotFound()) << s.ToString();
+    } else {
+      ASSERT_OK(s);
+      ASSERT_EQ(expected_latest[i], value);
+    }
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(DBRangeDelSkippedCutTest, DBRangeDelSkippedCutTest,
+                        ::testing::Values(1, 4));
+
+class DBRangeDelLegacyBoundaryTest
+    : public DBRangeDelTest,
+      public ::testing::WithParamInterface<ValueType> {};
+
+// Older releases could store their kTypeMaxValid as the type of
+// meta.smallest: 0x1A (now kTypeLegacyTruncatedRangeDelBoundary) or, before
+// kTypeValuePreferredSeqno was added, 0x18 (now kTypeValuePreferredSeqno).
+// This test writes such a MANIFEST and checks that the DB still opens, that
+// reads give the right results, and that a later compaction does not store
+// the old type again.
+TEST_P(DBRangeDelLegacyBoundaryTest, OpenAndCompact) {
+  const ValueType legacy_type = GetParam();
+  SCOPED_TRACE("legacy_type=" + std::to_string(legacy_type));
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(10);
+  DestroyAndReopen(options);
+
+  // Key(3) in Lmax is older than the tombstone, so it stays deleted. Key(5)
+  // is outside the tombstone.
+  ASSERT_OK(Put(Key(3), "old3"));
+  ASSERT_OK(Put(Key(5), "v5"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+  ASSERT_OK(Put(Key(2), "v2"));
+  const Snapshot* snapshot1 = db_->GetSnapshot();
+  ASSERT_OK(Put(Key(3), "v3"));
+  const Snapshot* snapshot2 = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(1),
+                             Key(4)));
+  ASSERT_OK(Flush());
+
+  // When the L0 to L1 compaction stores a tombstone start that was clamped to
+  // the smallest point key of the file (key000002@2 or key000003@3), give it
+  // the old type. Old releases stored the same user key and sequence number
+  // with their kTypeMaxValid.
+  int changed = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionOutputs::AddRangeDels:TombstoneStart", [&](void* arg) {
+        auto* start = static_cast<InternalKey*>(arg);
+        ParsedInternalKey parsed;
+        ASSERT_OK(ParseInternalKey(start->Encode(), &parsed,
+                                   false /* log_err_key */));
+        if (parsed.type != kTypeRangeDeletion) {
+          // parsed.user_key points into *start, so copy it first.
+          const std::string user_key = parsed.user_key.ToString();
+          *start = InternalKey(user_key, parsed.sequence, legacy_type);
+          changed++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  std::vector<std::string> input_files;
+  for (const auto& file : cf_meta.levels[0].files) {
+    input_files.push_back(file.name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files, 1));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(2, changed);
+  db_->ReleaseSnapshot(snapshot1);
+  db_->ReleaseSnapshot(snapshot2);
+
+  // Reopen to decode the old type from the MANIFEST.
+  ASSERT_OK(TryReopen(options));
+  std::vector<std::vector<FileMetaData>> files;
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files);
+  int num_legacy = 0;
+  for (const auto& file : files[1]) {
+    if (ExtractValueType(file.smallest.Encode()) == legacy_type) {
+      num_legacy++;
+    }
+  }
+  ASSERT_EQ(2, num_legacy);
+
+  auto verify = [&]() {
+    ASSERT_EQ("NOT_FOUND", Get(Key(2)));
+    ASSERT_EQ("NOT_FOUND", Get(Key(3)));
+    ASSERT_EQ("v5", Get(Key(5)));
+    std::unique_ptr<Iterator> iter{db_->NewIterator(ReadOptions())};
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(Key(5), iter->key().ToString());
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    for (int i = 0; i <= 5; i++) {
+      iter->SeekForPrev(Key(i));
+      if (i < 5) {
+        ASSERT_FALSE(iter->Valid());
+      } else {
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(Key(5), iter->key().ToString());
+      }
+      iter->Seek(Key(i));
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(Key(5), iter->key().ToString());
+    }
+    ASSERT_OK(iter->status());
+  };
+  verify();
+
+  // Compacting L1 into L2 reads the old boundaries and writes new ones.
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  input_files.clear();
+  for (const auto& file : cf_meta.levels[1].files) {
+    input_files.push_back(file.name);
+  }
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), input_files, 2));
+  ASSERT_EQ(0, NumTableFilesAtLevel(1));
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files);
+  for (const auto& level : files) {
+    for (const auto& file : level) {
+      ASSERT_NE(legacy_type, ExtractValueType(file.smallest.Encode()));
+    }
+  }
+  AssertStoredBoundaryTypes(dbfull(), db_->DefaultColumnFamily());
+  verify();
+  ASSERT_OK(TryReopen(options));
+  verify();
+}
+
+INSTANTIATE_TEST_CASE_P(DBRangeDelLegacyBoundaryTest,
+                        DBRangeDelLegacyBoundaryTest,
+                        ::testing::Values(kTypeLegacyTruncatedRangeDelBoundary,
+                                          kTypeValuePreferredSeqno));
+
 // A converted range tombstone must get a larger sequence number than every
 // entry of an older sorted run, because MergingIterator relies on that. This
 // test builds the case where a conversion right after a flush would get the
