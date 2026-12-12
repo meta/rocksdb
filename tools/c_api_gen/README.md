@@ -168,9 +168,11 @@ fails rather than guessing when a name is found through more than one base
 (including one virtual base reached along two paths, which C++ accepts) or an
 overload is ref-qualified (`&` / `&&`).
 
-Generated calls pass every argument by reference or as a `Slice`; string
-results are returned borrowed (`result: borrow` / `slice`, no copy) unless the
-shipped signature hands the caller a `malloc()`ed buffer (`result: copy`).
+The wrapper passes a pointer and length as a `Slice` without copying the
+bytes. For a C++ `std::string` parameter, it copies the C string into a
+temporary. The `borrow` and `slice` result policies return a view into
+existing storage. The `copy` policy returns a buffer that the caller frees
+with `rocksdb_free()`. A `std::string` result by value requires `copy`.
 
 In practice:
 

@@ -973,6 +973,7 @@ extern ROCKSDB_LIBRARY_API void rocksdb_writebatch_wi_update_timestamps(
 /* Options utils */
 
 // Load the latest rocksdb options from the specified db_path.
+// Pass NULL for cache to keep the default block cache.
 //
 // On success, num_column_families will be updated with a non-zero
 // number indicating the number of column families.
@@ -1368,6 +1369,7 @@ extern ROCKSDB_LIBRARY_API int rocksdb_options_get_statistics_level(
     rocksdb_options_t*);
 /* Blob Options Settings */
 
+/* A NULL blob_cache clears the blob cache. */
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_blob_cache(
     rocksdb_options_t* opt, rocksdb_cache_t* blob_cache);
 
@@ -1810,6 +1812,8 @@ extern ROCKSDB_LIBRARY_API rocksdb_write_buffer_manager_t*
 rocksdb_write_buffer_manager_create_with_policy(size_t buffer_size,
                                                 bool allow_stall,
                                                 int flush_policy);
+/* Both constructors below accept a NULL cache. In that case the manager
+   does not charge memory to a cache. */
 extern ROCKSDB_LIBRARY_API rocksdb_write_buffer_manager_t*
 rocksdb_write_buffer_manager_create_with_cache(size_t buffer_size,
                                                const rocksdb_cache_t* cache,
@@ -2520,6 +2524,7 @@ extern ROCKSDB_LIBRARY_API rocksdb_memory_consumers_t*
 rocksdb_memory_consumers_create(void);
 extern ROCKSDB_LIBRARY_API void rocksdb_memory_consumers_add_db(
     rocksdb_memory_consumers_t* consumers, rocksdb_t* db);
+/* A NULL cache contributes no memory usage and is ignored. */
 extern ROCKSDB_LIBRARY_API void rocksdb_memory_consumers_add_cache(
     rocksdb_memory_consumers_t* consumers, rocksdb_cache_t* cache);
 extern ROCKSDB_LIBRARY_API void rocksdb_memory_consumers_destroy(

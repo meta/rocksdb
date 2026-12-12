@@ -426,7 +426,7 @@ extern ROCKSDB_LIBRARY_API uint64_t rocksdb_statistics_histogram_data_get_sum(
 extern ROCKSDB_LIBRARY_API double rocksdb_statistics_histogram_data_get_min(
     rocksdb_statistics_histogram_data_t* data);
 
-/* CompactionFilter::Context */
+/* CompactionFilter::Context (valid only during create_compaction_filter) */
 
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_compactionfiltercontext_is_full_compaction(

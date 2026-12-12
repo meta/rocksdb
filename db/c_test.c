@@ -1189,6 +1189,41 @@ static void CheckTxnDBPinGetCF(rocksdb_transactiondb_t* txn_db,
   rocksdb_pinnableslice_destroy(p);
 }
 
+// Before the cache constructors returned NULL, a rejected configuration
+// produced a handle with no cache. Optional cache arguments still work.
+static void CheckRejectedCache(rocksdb_cache_t* cache) {
+  CheckCondition(cache == NULL);
+  rocksdb_options_t* opt = rocksdb_options_create();
+  rocksdb_options_set_blob_cache(opt, cache);
+  rocksdb_options_destroy(opt);
+
+  rocksdb_write_buffer_manager_t* manager =
+      rocksdb_write_buffer_manager_create_with_cache(200, cache, false);
+  CheckCondition(manager != NULL);
+  CheckCondition(!rocksdb_write_buffer_manager_cost_to_cache(manager));
+  rocksdb_write_buffer_manager_destroy(manager);
+
+  manager = rocksdb_write_buffer_manager_create_with_cache_and_policy(
+      200, cache, true, rocksdb_write_buffer_manager_flush_policy_largest);
+  CheckCondition(manager != NULL);
+  CheckCondition(!rocksdb_write_buffer_manager_cost_to_cache(manager));
+  CheckCondition(rocksdb_write_buffer_manager_flush_policy(manager) ==
+                 rocksdb_write_buffer_manager_flush_policy_largest);
+  rocksdb_write_buffer_manager_destroy(manager);
+
+  char* err = NULL;
+  rocksdb_memory_consumers_t* consumers = rocksdb_memory_consumers_create();
+  rocksdb_memory_consumers_add_cache(consumers, cache);
+  rocksdb_memory_usage_t* usage =
+      rocksdb_approximate_memory_usage_create(consumers, &err);
+  CheckNoError(err);
+  CheckCondition(usage != NULL);
+  CheckCondition(rocksdb_approximate_memory_usage_get_cache_total(usage) == 0);
+  rocksdb_approximate_memory_usage_destroy(usage);
+  rocksdb_memory_consumers_destroy(consumers);
+  rocksdb_cache_destroy(cache);
+}
+
 static void LoadAndCheckLatestOptions(const char* db_name, rocksdb_env_t* env,
                                       bool ignore_unknown_options,
                                       rocksdb_cache_t* cache,
@@ -2857,6 +2892,8 @@ int main(int argc, char** argv) {
     {
       const char* expected_cf_names[1] = {"default"};
       LoadAndCheckLatestOptions(dbname, env, false, cache, NULL, 1,
+                                expected_cf_names, NULL);
+      LoadAndCheckLatestOptions(dbname, env, false, NULL, NULL, 1,
                                 expected_cf_names, NULL);
     }
 
@@ -5271,7 +5308,7 @@ int main(int argc, char** argv) {
     CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
     rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, 0.5);
     rocksdb_lru_cache_options_set_num_shard_bits(lru, 20);
-    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    CheckRejectedCache(rocksdb_cache_create_lru_opts(lru));
     rocksdb_lru_cache_options_set_num_shard_bits(lru, 1);
     co = rocksdb_cache_create_lru_opts(lru);
     CheckCondition(co != NULL);
@@ -7093,6 +7130,8 @@ int main(int argc, char** argv) {
             200, lru, true,
             rocksdb_write_buffer_manager_flush_policy_largest_across_dbs);
     CheckCondition(write_buffer_manager != NULL);
+    CheckCondition(
+        rocksdb_write_buffer_manager_cost_to_cache(write_buffer_manager));
     rocksdb_write_buffer_manager_destroy(write_buffer_manager);
 
     write_buffer_manager =

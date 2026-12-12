@@ -596,7 +596,7 @@ double rocksdb_statistics_histogram_data_get_min(
   return data->rep.min;
 }
 
-/* CompactionFilter::Context */
+/* CompactionFilter::Context (valid only during create_compaction_filter) */
 
 unsigned char rocksdb_compactionfiltercontext_is_full_compaction(
     rocksdb_compactionfiltercontext_t* context) {

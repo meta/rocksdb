@@ -605,6 +605,7 @@ METADATA_VIEW_GROUP = OutputGroup(
         ),
         FamilyConfig(
             struct_name="CompactionFilter::Context",
+            section_name="CompactionFilter::Context (valid only during create_compaction_filter)",
             header=INCLUDE_ROOT / "compaction_filter.h",
             c_receiver_type="rocksdb_compactionfiltercontext_t*",
             c_receiver_name="context",

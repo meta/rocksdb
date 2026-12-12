@@ -3669,7 +3669,7 @@ void rocksdb_load_latest_options(
   config_opts.input_strings_escaped = true;
   config_opts.env = env->rep;
   Status s = LoadLatestOptions(config_opts, std::string(db_path), &db_opt,
-                               &cf_descs, &cache->rep);
+                               &cf_descs, cache ? &cache->rep : nullptr);
   if (s.ok()) {
     char** cf_names = (char**)malloc(cf_descs.size() * sizeof(char*));
     rocksdb_options_t** cf_options = (rocksdb_options_t**)malloc(
@@ -4550,7 +4550,7 @@ int rocksdb_options_get_statistics_level(rocksdb_options_t* opt) {
 
 void rocksdb_options_set_blob_cache(rocksdb_options_t* opt,
                                     rocksdb_cache_t* blob_cache) {
-  opt->rep.blob_cache = blob_cache->rep;
+  opt->rep.blob_cache = blob_cache ? blob_cache->rep : nullptr;
 }
 
 void rocksdb_options_set_prefix_extractor(
@@ -5483,10 +5483,8 @@ rocksdb_cache_t* rocksdb_cache_create_hyper_clock_opts(
 
 rocksdb_write_buffer_manager_t* rocksdb_write_buffer_manager_create(
     size_t buffer_size, bool allow_stall) {
-  rocksdb_write_buffer_manager_t* wbm = new rocksdb_write_buffer_manager_t;
-  wbm->rep = std::make_shared<WriteBufferManager>(
-      buffer_size, std::shared_ptr<Cache>{}, allow_stall);
-  return wbm;
+  return rocksdb_write_buffer_manager_create_with_cache(buffer_size, nullptr,
+                                                        allow_stall);
 }
 
 static bool rocksdb_write_buffer_manager_parse_flush_policy(
@@ -5508,21 +5506,15 @@ static bool rocksdb_write_buffer_manager_parse_flush_policy(
 
 rocksdb_write_buffer_manager_t* rocksdb_write_buffer_manager_create_with_policy(
     size_t buffer_size, bool allow_stall, int flush_policy) {
-  WriteBufferFlushPolicy policy;
-  if (!rocksdb_write_buffer_manager_parse_flush_policy(flush_policy, &policy)) {
-    return nullptr;
-  }
-  rocksdb_write_buffer_manager_t* wbm = new rocksdb_write_buffer_manager_t;
-  wbm->rep = std::make_shared<WriteBufferManager>(
-      buffer_size, std::shared_ptr<Cache>{}, allow_stall, policy);
-  return wbm;
+  return rocksdb_write_buffer_manager_create_with_cache_and_policy(
+      buffer_size, nullptr, allow_stall, flush_policy);
 }
 
 rocksdb_write_buffer_manager_t* rocksdb_write_buffer_manager_create_with_cache(
     size_t buffer_size, const rocksdb_cache_t* cache, bool allow_stall) {
   rocksdb_write_buffer_manager_t* wbm = new rocksdb_write_buffer_manager_t;
-  wbm->rep = std::make_shared<WriteBufferManager>(buffer_size, cache->rep,
-                                                  allow_stall);
+  wbm->rep = std::make_shared<WriteBufferManager>(
+      buffer_size, cache ? cache->rep : nullptr, allow_stall);
   return wbm;
 }
 
@@ -5535,8 +5527,8 @@ rocksdb_write_buffer_manager_create_with_cache_and_policy(
     return nullptr;
   }
   rocksdb_write_buffer_manager_t* wbm = new rocksdb_write_buffer_manager_t;
-  wbm->rep = std::make_shared<WriteBufferManager>(buffer_size, cache->rep,
-                                                  allow_stall, policy);
+  wbm->rep = std::make_shared<WriteBufferManager>(
+      buffer_size, cache ? cache->rep : nullptr, allow_stall, policy);
   return wbm;
 }
 
@@ -7378,7 +7370,9 @@ void rocksdb_memory_consumers_add_db(rocksdb_memory_consumers_t* consumers,
 // adds cache to the container of memory consumers
 void rocksdb_memory_consumers_add_cache(rocksdb_memory_consumers_t* consumers,
                                         rocksdb_cache_t* cache) {
-  consumers->caches.insert(cache);
+  if (cache) {
+    consumers->caches.insert(cache);
+  }
 }
 
 // deletes container with memory consumers

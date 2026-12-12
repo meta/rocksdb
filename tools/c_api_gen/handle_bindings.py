@@ -41,10 +41,9 @@ The C signature of a method is derived from the C++ declaration
 
 Everything the conventions cannot decide is explicit in the entry: which
 overload, parameters bound to fixed values, whether a string result is
-borrowed or copied, and C types pinned for ABI compatibility. Generated code
-passes every argument by reference or as a Slice (no copies) except where the
-C++ API itself takes a std::string, and returns string results without copying
-unless the C signature hands the caller a malloc()ed buffer (`result: copy`).
+borrowed or copied, and C types pinned for ABI compatibility. A Slice wraps the
+input bytes without copying them. A std::string parameter needs a temporary
+copy. Only `result: copy` allocates a buffer for the caller.
 
 Like the auto-discovered field bindings, every function named here is owned by
 this generator: a declaration or definition of the same name in c_base.h /
