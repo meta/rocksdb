@@ -1913,6 +1913,7 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
           rep_->file->file_name() +
           " -- cannot serve reads in the configured index_mode");
     }
+    bool unsupported_format = false;
     if (udi_block_handle.size() > 0) {
       // Read the block, and allocate on heap or pin in cache. The UDI block is
       // not compressed. RetrieveBlock will verify the checksum.
@@ -1946,6 +1947,7 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         udi_option.comparator = rep_->internal_comparator.user_comparator();
         s = table_options.user_defined_index_factory->NewReader(
             udi_option, rep_->udi_index_contents, udi_reader);
+        unsupported_format = s.IsNotSupported();
         if (s.ok()) {
           if (udi_reader) {
             // Primary UDI mode is purely config-driven. The
@@ -2004,18 +2006,18 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         s = Status::OK();
       } else {
         if (unusable_block) {
-          // Whether another index_mode can read this SST is decided here, not
-          // by the factory, so the way out is added to its error here too.
-          // Only NotSupported says the factory does not read this block's
-          // format; a Corruption can be damage that no release reads past.
+          // Only the table reader knows whether the SST has a fallback.
+          // An unsupported format comes from NewReader(). A failure to
+          // read the block itself says nothing about its format.
           const char* way_out =
               "this SST has no standard index to fall back to";
           if (!requires_custom_reader) {
             way_out =
                 "index_mode=kStandardDefault reads this SST through its "
-                "standard index, and a compaction in that mode rewrites the "
-                "custom index block";
-          } else if (s.IsNotSupported()) {
+                "standard index. For leveled compaction, run CompactRange() "
+                "in that mode with bottommost_level_compaction=kForce to "
+                "rewrite the custom index block";
+          } else if (unsupported_format) {
             way_out =
                 "this SST has no standard index to fall back to, so only a "
                 "release whose factory reads this block can open it";

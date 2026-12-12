@@ -121,17 +121,16 @@ before reading any index or data block:
 - A stub file opened with no factory, or with `index_mode=kStandardOnly` ->
   `InvalidArgument`.
 
-After that, a custom block that is present but unusable is treated like a
-missing one: in `kStandardDefault` the reader logs an ERROR, drops the block,
-and serves the file from its standard index. Otherwise the open fails with the
-factory's error, to which the table reader adds whether another mode can read
-the file: `kStandardDefault` when the file has a standard index. A stub file has
-none, so the reader says so, and for `NotSupported` adds that only a release
-whose factory reads the block can open the file.
-Only `Corruption` / `NotSupported` / `InvalidArgument` qualify for the
-fallback; an `IOError` or a block-cache limit is transient or environmental and
-propagates so the normal table-cache retry can re-attempt the open rather than
-baking a degraded reader into a long-lived `Rep`.
+If the reader cannot load a custom block, the open fails with the status
+from the block read or the factory. The reader can fall back for
+`Corruption`, `NotSupported`, and `InvalidArgument`. In `kStandardDefault`
+with a full standard index, the reader logs an ERROR and uses that index.
+Otherwise the reader adds whether `kStandardDefault` can use a standard
+index. A stub file has none. If `NewReader()` returns `NotSupported` for a
+stub file, the message also points to a release that reads the format.
+
+Other errors, such as an `IOError` or a block cache limit, propagate to the
+caller. The table cache can retry the open after a transient failure.
 
 ## Factory limitations
 
@@ -143,9 +142,9 @@ Custom factories cannot be combined with user-defined timestamps unless
 `CreateColumnFamily()` run that validation; `SetOptions()` and `SstFileWriter`
 do not, and the table builder does not repeat it. A factory that cannot build
 with some option should therefore also fail `NewBuilder()`. The built-in trie
-rejects comparators other than `BytewiseComparator` in both places, so
-`DB::Open()` and `CreateColumnFamily()` fail up front, and the other paths fail
-at the first table build.
+returns `InvalidArgument` for comparators other than `BytewiseComparator`
+in `ValidateOptions()`, `NewBuilder()`, and `NewReader()`. This also covers
+`SstFileReader::Open()`, which skips option validation.
 
 ## Cache and memory accounting
 
@@ -194,18 +193,29 @@ opens, though. Lowering `index_mode` through `SetOptions()` reaches only SSTs
 opened afterwards; SSTs already open keep their routing until they are
 reopened, e.g. by reopening the DB.
 
-`kCustomOnly` is effectively a one-way door. Those SSTs have no usable standard
-index, so before dropping the factory you must move to `kCustomDefault` and
-compact every file, with the factory still attached.
+`kCustomOnly` files have no usable standard index. Before you remove the
+factory or upgrade to a release that cannot read the format, rewrite these
+files with the original release. Keep the factory and use `kCustomDefault`
+to write both indexes.
 
-The same applies when a factory stops reading the blocks an older release of it
-wrote, as the built-in trie did when its format changed. Files that carry a
-standard index fall back to it in `kStandardDefault`, each one counted by
-`SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT` when it is opened, and compacting
-there rewrites them. Opening the DB in `kStandardRequired` with
-`max_open_files = -1` fails while any such file is left, so it confirms the
-rewrite is complete. Stub files have nothing to fall back to: rewrite them in
-another mode with the release that wrote them.
+If an SST has a full standard index and an old trie block, open it in
+`kStandardDefault` with the new factory. The reader uses the standard index
+and increments `SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT` on each table open.
+
+With leveled compaction, a default `CompactRange()` skips the bottommost
+level when there is no compaction filter. It can also move a file to
+another level without rewriting it. For either rewrite above, compact the
+full key range of each affected column family in the indicated mode.
+
+```cpp
+CompactRangeOptions options;
+options.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+Status s = db->CompactRange(options, column_family, nullptr, nullptr);
+```
+
+Stop if the compaction fails. After the upgrade, reopen in
+`kStandardRequired` with `max_open_files = -1` before you switch reads to the
+trie. The open fails if any SST still has an unreadable trie block.
 
 ### Gotchas
 

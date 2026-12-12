@@ -3838,7 +3838,7 @@ TEST_P(TrieIndexDBTest, OnlyEmptyUserKey) {
 
 TEST_P(TrieIndexDBTest, OpenRejectsNonBytewiseComparator) {
   options_.comparator = ReverseBytewiseComparator();
-  ASSERT_EQ(OpenDB().code(), Status::Code::kNotSupported);
+  ASSERT_EQ(OpenDB().code(), Status::Code::kInvalidArgument);
 }
 
 TEST_P(TrieIndexDBTest, CreateColumnFamilyRejectsNonBytewiseComparator) {
@@ -3847,7 +3847,7 @@ TEST_P(TrieIndexDBTest, CreateColumnFamilyRejectsNonBytewiseComparator) {
   cf_options.comparator = ReverseBytewiseComparator();
   ColumnFamilyHandle* handle = nullptr;
   ASSERT_EQ(db_->CreateColumnFamily(cf_options, "reverse", &handle).code(),
-            Status::Code::kNotSupported);
+            Status::Code::kInvalidArgument);
   ASSERT_EQ(handle, nullptr);
 }
 
@@ -4991,10 +4991,17 @@ TEST_F(TrieIndexDBTest, OtherTrieVersionFallsBackOrFails) {
   };
 
   using IndexMode = BlockBasedTableOptions::IndexMode;
+  options_.max_open_files = -1;
   trie_factory_ = std::make_shared<OldVersionFactory>();
   ASSERT_OK(OpenDBImpl(/*block_size=*/128, IndexMode::kStandardDefault));
   WriteSequentialKeys(0, 30);
   ASSERT_OK(db_->Flush(FlushOptions()));
+  // Put an old block at the bottom level before the upgrade.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(files.size(), 1u);
+  ASSERT_GT(files.front().level, 0);
   ASSERT_OK(db_->Close());
   db_.reset();
 
@@ -5007,6 +5014,8 @@ TEST_F(TrieIndexDBTest, OtherTrieVersionFallsBackOrFails) {
   ASSERT_EQ(options_.statistics->getTickerCount(
                 SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT),
             1u);
+  // With no compaction filter, the default skips this bottommost file.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
   ASSERT_OK(db_->Close());
   db_.reset();
 
@@ -5020,7 +5029,24 @@ TEST_F(TrieIndexDBTest, OtherTrieVersionFallsBackOrFails) {
     ASSERT_NE(s.ToString().find("index_mode=kStandardDefault"),
               std::string::npos)
         << s.ToString();
+    EXPECT_NE(s.ToString().find("bottommost_level_compaction=kForce"),
+              std::string::npos)
+        << s.ToString();
   }
+
+  ASSERT_OK(OpenDBImpl(/*block_size=*/128, IndexMode::kStandardDefault));
+  CompactRangeOptions rewrite;
+  rewrite.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(rewrite, nullptr, nullptr));
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  ASSERT_OK(OpenDBImpl(/*block_size=*/128, IndexMode::kStandardRequired));
+  ReadOptions ro;
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
+  ASSERT_OK(db_->Get(ro, "key_0015", &value));
+  ASSERT_EQ(value, "val_0015");
+  ASSERT_OK(db_->Close());
+  db_.reset();
 
   ASSERT_OK(DestroyDB(dbname_, options_));
   trie_factory_ = std::make_shared<OldVersionFactory>();
@@ -5085,8 +5111,9 @@ TEST_F(TrieIndexDBTest, ReaderErrorWithoutMessageFailsOpen) {
   ASSERT_EQ(
       OpenDBImpl(/*block_size=*/128, IndexMode::kStandardRequired).ToString(),
       "Not implemented: index_mode=kStandardDefault reads this SST "
-      "through its standard index, and a compaction in that mode "
-      "rewrites the custom index block");
+      "through its standard index. For leveled compaction, run CompactRange() "
+      "in that mode with bottommost_level_compaction=kForce to rewrite the "
+      "custom index block");
 }
 
 TEST_P(TrieIndexDBTest, RollbackFromPrimaryWithoutCompactSucceeds) {

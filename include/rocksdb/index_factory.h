@@ -388,6 +388,10 @@ class IndexFactory : public Customizable {
   }
 
   // Create a reader for an existing serialized index block.
+  // Return NotSupported for a block format this factory cannot read. The
+  // table reader uses that status to suggest a compatible release when the
+  // SST has no standard index. Return InvalidArgument for incompatible
+  // options, such as a comparator that the index does not support.
   // @param options         Configuration (comparator, etc.)
   // @param index_contents  Raw bytes of the serialized index. This Slice and
   //                        the bytes it references remain valid for the

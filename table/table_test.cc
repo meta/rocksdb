@@ -12663,8 +12663,9 @@ TEST_P(UserDefinedIndexTest, UnreadableUdiErrorSaysWhetherAnotherModeCanRead) {
   };
 
   const std::string has_standard =
-      "index_mode=kStandardDefault reads this SST through its standard index, "
-      "and a compaction in that mode rewrites the custom index block";
+      "index_mode=kStandardDefault reads this SST through its standard index. "
+      "For leveled compaction, run CompactRange() in that mode with "
+      "bottommost_level_compaction=kForce to rewrite the custom index block";
   const std::string stub = "this SST has no standard index to fall back to";
   const std::string stub_format =
       stub + ", so only a release whose factory reads this block can open it";

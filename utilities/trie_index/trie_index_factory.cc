@@ -28,8 +28,8 @@ constexpr uint32_t kTrieBucketSize = 8;
 // comparator. Null means the default, BytewiseComparator.
 Status RequireBytewiseComparator(const Comparator* comparator) {
   if (comparator != nullptr && comparator != BytewiseComparator()) {
-    return Status::NotSupported(
-        "TrieIndexFactory requires BytewiseComparator; got: ",
+    return Status::InvalidArgument(
+        "TrieIndexFactory requires BytewiseComparator; got",
         comparator->Name());
   }
   return Status::OK();

@@ -860,14 +860,14 @@ TEST_F(TrieIndexFactoryTest, RejectsNonBytewiseComparator) {
   option.comparator = ReverseBytewiseComparator();
   std::unique_ptr<IndexFactoryBuilder> builder;
   Status s = factory_->NewBuilder(option, builder);
-  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_EQ(s.code(), Status::Code::kInvalidArgument) << s.ToString();
   ASSERT_EQ(builder, nullptr);
 
   // NewReader should also reject non-bytewise comparators.
   Slice dummy_data;
   std::unique_ptr<IndexFactoryReader> reader;
   s = factory_->NewReader(option, dummy_data, reader);
-  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_EQ(s.code(), Status::Code::kInvalidArgument) << s.ToString();
   ASSERT_EQ(reader, nullptr);
 
   // BytewiseComparator should be accepted.
@@ -2431,6 +2431,31 @@ class TrieIndexSSTTest : public testing::Test {
   std::shared_ptr<TrieIndexFactory> trie_factory_;
   std::string sst_path_;
 };
+
+// SstFileReader opens the table directly, without DB::Open's option
+// validation. A comparator mismatch is still a configuration error, even
+// when the file has no standard index.
+TEST_F(TrieIndexSSTTest, StubWithWrongComparatorReportsInvalidArgument) {
+  BlockBasedTableOptions table_options;
+  table_options.user_defined_index_factory = trie_factory_;
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kCustomOnly;
+  Options options;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(sst_path_));
+    ASSERT_OK(writer.Put("key", "value"));
+    ASSERT_OK(writer.Finish());
+  }
+
+  options.comparator = ReverseBytewiseComparator();
+  SstFileReader reader(options);
+  const Status s = reader.Open(sst_path_);
+  EXPECT_EQ(s.code(), Status::Code::kInvalidArgument) << s.ToString();
+  EXPECT_NE(s.ToString().find("requires BytewiseComparator"),
+            std::string::npos);
+  EXPECT_EQ(s.ToString().find("release"), std::string::npos) << s.ToString();
+}
 
 TEST_F(TrieIndexSSTTest, WriteAndReadWithTrieUDI) {
   // Write SST with trie UDI.
