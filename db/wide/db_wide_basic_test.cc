@@ -9,8 +9,11 @@
 
 #include "db/db_test_util.h"
 #include "db/wide/wide_column_test_util.h"
+#include "db/wide/wide_columns_helper.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/stackable_db.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/testutil.h"
 #include "util/defer.h"
 #include "util/overload.h"
@@ -4256,6 +4259,213 @@ TEST_F(DBWideBasicTest, MultiGetEntityWithMetadataThroughStackableDB) {
   ASSERT_OK(attribute_groups[0].status());
   ASSERT_EQ(attribute_groups[0].columns(), old_columns);
   ASSERT_EQ(*output_metadata.newer_version_present, std::vector<uint8_t>{1});
+}
+
+// Tests of entity merge operands: merge operands whose value is a wide-column
+// entity. Most tests use test::ColumnUpsertMergeOperator: the newest write of
+// each column wins, and a plain value or plain operand sets the default
+// column.
+class DBMergeEntityTest : public DBWideBasicTest {
+ protected:
+  Options GetMergeEntityOptions(std::shared_ptr<MergeOperator> merge_operator) {
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.merge_operator = std::move(merge_operator);
+    return options;
+  }
+
+  // Checks that the DB holds exactly `expected` (key and columns, sorted by
+  // key), through Get(), GetEntity(), MultiGet(), MultiGetEntity(), and
+  // forward and reverse iteration. A plain-value read returns the value of
+  // the default column, or an empty value if there is none.
+  void VerifyKeys(
+      const ReadOptions& read_options,
+      const std::vector<std::pair<std::string, WideColumns>>& expected) {
+    ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+    std::vector<Slice> keys;
+    for (const auto& [key, columns] : expected) {
+      SCOPED_TRACE("key=" + key);
+      keys.emplace_back(key);
+      const std::string value =
+          WideColumnsHelper::HasDefaultColumn(columns)
+              ? WideColumnsHelper::GetDefaultColumn(columns).ToString()
+              : std::string();
+
+      PinnableSlice get_value;
+      ASSERT_OK(db_->Get(read_options, cfh, key, &get_value));
+      ASSERT_EQ(value, get_value);
+
+      PinnableWideColumns get_columns;
+      ASSERT_OK(db_->GetEntity(read_options, cfh, key, &get_columns));
+      ASSERT_EQ(columns, get_columns.columns());
+    }
+
+    const size_t num_keys = keys.size();
+    std::vector<PinnableSlice> values(num_keys);
+    std::vector<Status> statuses(num_keys);
+    db_->MultiGet(read_options, cfh, num_keys, keys.data(), values.data(),
+                  statuses.data());
+    std::vector<PinnableWideColumns> results(num_keys);
+    std::vector<Status> entity_statuses(num_keys);
+    db_->MultiGetEntity(read_options, cfh, num_keys, keys.data(),
+                        results.data(), entity_statuses.data());
+    for (size_t i = 0; i < num_keys; ++i) {
+      SCOPED_TRACE("multiget key=" + expected[i].first);
+      const WideColumns& columns = expected[i].second;
+      ASSERT_OK(statuses[i]);
+      ASSERT_EQ(WideColumnsHelper::HasDefaultColumn(columns)
+                    ? WideColumnsHelper::GetDefaultColumn(columns)
+                    : Slice(),
+                values[i]);
+      ASSERT_OK(entity_statuses[i]);
+      ASSERT_EQ(columns, results[i].columns());
+    }
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options, cfh));
+    size_t i = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++i) {
+      ASSERT_LT(i, num_keys);
+      ASSERT_EQ(expected[i].first, iter->key());
+      ASSERT_EQ(expected[i].second, iter->columns());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(num_keys, i);
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      ASSERT_GT(i, 0U);
+      --i;
+      ASSERT_EQ(expected[i].first, iter->key());
+      ASSERT_EQ(expected[i].second, iter->columns());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(0U, i);
+  }
+
+  // Compacts all files into the bottom level and rewrites that level, so
+  // the compaction runs the merges (a trivial move would not).
+  void CompactAll() {
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  }
+
+  // Returns the sum of num_merge_operands over all SST files.
+  uint64_t NumMergeOperandsInFiles() {
+    TablePropertiesCollection props;
+    EXPECT_OK(db_->GetPropertiesOfAllTables(&props));
+    uint64_t num = 0;
+    for (const auto& file_props : props) {
+      num += file_props.second->num_merge_operands;
+    }
+    return num;
+  }
+};
+
+// A merge operator whose partial merge always gives an entity operand, even
+// for plain operands, so a flush stores entity operands without any write
+// API that writes them. A plain operand goes to the column "partial" of the
+// partial result, so a test can tell the entity operand from a plain one.
+// Optionally, ShouldMerge() always returns true.
+class EntityPartialMergeOperator : public test::ColumnUpsertMergeOperator {
+ public:
+  explicit EntityPartialMergeOperator(bool should_merge)
+      : should_merge_(should_merge) {}
+
+  bool PartialMergeMultiV2(
+      const Slice& /* key */, const std::vector<MergeOperand>& operand_list,
+      std::variant<std::string, MergeOperationOutputV4::NewColumns>* new_value,
+      Logger* /* logger */) const override {
+    std::map<std::string, std::string> columns;
+    for (const auto& operand : operand_list) {
+      if (const Slice* plain = std::get_if<Slice>(&operand)) {
+        columns["partial"] = plain->ToString();
+      } else {
+        for (const auto& column : std::get<WideColumns>(operand)) {
+          columns[column.name().ToString()] = column.value().ToString();
+        }
+      }
+    }
+    *new_value =
+        MergeOperationOutputV4::NewColumns(columns.begin(), columns.end());
+    return true;
+  }
+
+  bool ShouldMerge(const std::vector<Slice>& /* operands */) const override {
+    return should_merge_;
+  }
+
+ private:
+  const bool should_merge_;
+};
+
+// Entity merge operands made by a flush (a partial merge of plain operands)
+// are read correctly with base values in a lower level: through Get(),
+// MultiGet(), GetEntity(), MultiGetEntity() and iteration in both directions,
+// also with the reverse-iteration reseek path
+// (max_sequential_skip_in_iterations=1) and with a newer plain operand in the
+// memtable. GetMergeOperands() returns
+// NotSupported. A ShouldMerge() that always returns true is not called once
+// an entity operand is collected, so the base value is still merged in.
+TEST_F(DBMergeEntityTest, ReadEntityOperandsFromPartialMerge) {
+  for (bool should_merge : {false, true}) {
+    for (uint64_t max_skip : {uint64_t{8}, uint64_t{1}}) {
+      SCOPED_TRACE("should_merge=" + std::to_string(should_merge) +
+                   " max_skip=" + std::to_string(max_skip));
+      Options options = GetMergeEntityOptions(
+          std::make_shared<EntityPartialMergeOperator>(should_merge));
+      options.max_sequential_skip_in_iterations = max_skip;
+      DestroyAndReopen(options);
+      const WriteOptions wo;
+      ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+      ASSERT_OK(db_->PutEntity(wo, cfh, "a", {{"b", "base"}}));
+      ASSERT_OK(db_->Put(wo, "c", "cbase"));
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+      ASSERT_OK(db_->Merge(wo, "a", "p1"));
+      ASSERT_OK(db_->Merge(wo, "a", "p2"));
+      ASSERT_OK(db_->Merge(wo, "c", "q1"));
+      ASSERT_OK(db_->Merge(wo, "c", "q2"));
+      ASSERT_OK(Flush());
+
+      std::vector<KeyVersion> versions;
+      ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                                  std::numeric_limits<size_t>::max(),
+                                  &versions));
+      ASSERT_EQ(4U, versions.size());
+      ASSERT_EQ(kTypeMergeEntity, versions[0].type);
+      ASSERT_EQ(kTypeMergeEntity, versions[2].type);
+      ASSERT_EQ(2U, NumMergeOperandsInFiles());
+
+      // Without ShouldMerge(), a newer plain operand in the memtable gives
+      // each key two operands, so iteration collects the entity operand after
+      // the first operand. With ShouldMerge() returning true, a newer plain
+      // operand would be collected first and stop the lookup.
+      std::vector<std::pair<std::string, WideColumns>> expected{
+          {"a", {{"b", "base"}, {"partial", "p2"}}},
+          {"c", {{"", "cbase"}, {"partial", "q2"}}},
+      };
+      if (!should_merge) {
+        ASSERT_OK(db_->Merge(wo, "a", "p3"));
+        ASSERT_OK(db_->Merge(wo, "c", "q3"));
+        expected = {{"a", {{"", "p3"}, {"b", "base"}, {"partial", "p2"}}},
+                    {"c", {{"", "q3"}, {"partial", "q2"}}}};
+      }
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+
+      GetMergeOperandsOptions merge_operands_options;
+      merge_operands_options.expected_max_number_of_operands = 4;
+      std::vector<PinnableSlice> operands(4);
+      int num_operands = 0;
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db_->GetMergeOperands(ReadOptions(), cfh, "a", operands.data(),
+                                      &merge_operands_options, &num_operands)
+                    .code());
+
+      ASSERT_OK(Flush());
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+      ASSERT_EQ(0U, NumMergeOperandsInFiles());
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+    }
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

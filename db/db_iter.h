@@ -696,6 +696,10 @@ class DBIter final : public Iterator {
   Logger* logger_;
   UserComparatorWrapper user_comparator_;
   const MergeOperator* const merge_operator_;
+  // Caches merge_operator_->SupportsEntityOperands(). It is false when
+  // merge_operator_ is null. The constructor computes it once, because each
+  // merge passes it to MergeHelper::TimedFullMerge().
+  const bool merge_operator_supports_entity_operands_;
   IteratorWrapper iter_;
   // TODO: blob_state_'s BlobReader (whole-value blob reads + the merge entity
   // path) and value_columns_state_'s ReadPathBlobResolver (lazy per-column
