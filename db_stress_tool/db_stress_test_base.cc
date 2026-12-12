@@ -3381,7 +3381,10 @@ Status StressTest::TestMultiScan(ThreadState* thread,
   if (reverse_multiscan) {
     ro.iterate_lower_bound = &lb;
   }
-  ro.iterate_upper_bound = &ub;
+  // With an upper bound SeekToLast() calls SeekForPrev(), which a forward
+  // MultiScan rejects. Occasionally abandon the scan without that bound.
+  const bool leave_forward_scan = !reverse_multiscan && thread->rand.OneIn(16);
+  ro.iterate_upper_bound = leave_forward_scan ? nullptr : &ub;
   for (size_t i = 0; i < num_scans * 2; i += 2) {
     assert(rand_keys[i] <= rand_keys[i + 1]);
     start_key_strs.emplace_back(Key(rand_keys[i]));
@@ -3429,6 +3432,14 @@ Status StressTest::TestMultiScan(ThreadState* thread,
 
   std::unique_ptr<Iterator> iter;
   iter.reset(db_->NewIterator(ro, column_families_[rand_column_families[0]]));
+  if (leave_forward_scan) {
+    // Initialize all levels before Prepare() can prune files outside the
+    // ranges. A plain iterator over the same snapshot is then a valid control.
+    iter->SeekToLast();
+    if (!iter->status().ok()) {
+      return iter->status();
+    }
+  }
   iter->Prepare(scan_opts);
   witness.AddIteratorState("Prepare", "multi_scan", *iter,
                            !ro.allow_unprepared_value);
@@ -3511,7 +3522,12 @@ Status StressTest::TestMultiScan(ThreadState* thread,
     Slice key = reverse_multiscan ? ub : lb;
 
     LastIterateOp last_op;
-    if (reverse_multiscan) {
+    if (leave_forward_scan) {
+      iter->SeekToLast();
+      cmp_iter->SeekToLast();
+      last_op = kLastOpSeekToLast;
+      op_logs += "STL ";
+    } else if (reverse_multiscan) {
       iter->SeekForPrev(key);
       cmp_iter->SeekForPrev(key);
       while (cmp_iter->Valid() && options_.comparator->CompareWithoutTimestamp(
@@ -3640,8 +3656,15 @@ Status StressTest::TestMultiScan(ThreadState* thread,
     }
 
     uint64_t range_iterations = 0;
+    // After leaving a forward scan, move back a few keys and then forward
+    // again. Only forward steps expose an old upper bound on the index.
+    constexpr uint64_t kStepsBack = 3;
     while (iter->Valid()) {
-      if (early_exit && range_iterations >= FLAGS_num_iterations) {
+      if (leave_forward_scan && range_iterations == 2 * kStepsBack) {
+        break;
+      }
+      if (!leave_forward_scan && early_exit &&
+          range_iterations >= FLAGS_num_iterations) {
         if (abandon_scan_after_early_exit) {
           op_logs += "E";
           abandon_prepared_scan = true;
@@ -3651,7 +3674,10 @@ Status StressTest::TestMultiScan(ThreadState* thread,
         break;
       }
 
-      if (reverse_multiscan) {
+      const bool step_back =
+          reverse_multiscan ||
+          (leave_forward_scan && range_iterations < kStepsBack);
+      if (step_back) {
         iter->Prev();
         if (!diverged) {
           assert(cmp_iter->Valid());
@@ -3669,9 +3695,9 @@ Status StressTest::TestMultiScan(ThreadState* thread,
       ++range_iterations;
       last_op = kLastOpNextOrPrev;
       iter_value_prepared = !ro.allow_unprepared_value;
-      witness.AddIteratorState(reverse_multiscan ? "Prev" : "Next",
-                               "multi_scan", *iter, !ro.allow_unprepared_value);
-      witness.AddIteratorState(reverse_multiscan ? "Prev" : "Next", "control",
+      witness.AddIteratorState(step_back ? "Prev" : "Next", "multi_scan", *iter,
+                               !ro.allow_unprepared_value);
+      witness.AddIteratorState(step_back ? "Prev" : "Next", "control",
                                *cmp_iter, true);
 
       if (iter->Valid() && ro.allow_unprepared_value) {
@@ -3724,7 +3750,7 @@ Status StressTest::TestMultiScan(ThreadState* thread,
     thread->stats.AddIterations(1);
 
     op_logs += "; ";
-    if (diverged || abandon_prepared_scan) {
+    if (diverged || abandon_prepared_scan || leave_forward_scan) {
       break;
     }
   }

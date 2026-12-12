@@ -10526,6 +10526,7 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
       return Status::OK();
     }
 
+    mutable std::atomic<int> discarded_ranges{0};
     uint64_t seek_error_count_ = 0;
     uint64_t next_error_count_ = 0;
 
@@ -10670,6 +10671,7 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
               scan_opts_(nullptr),
               num_opts_(0),
               target_num_keys_(0),
+              discarded_ranges_(factory->discarded_ranges),
               seek_error_count_(factory->seek_error_count_),
               next_error_count_(factory->next_error_count_),
               comparator_(comparator) {}
@@ -10847,6 +10849,13 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
         }
 
         void Prepare(const ScanOptions scan_opts[], size_t num_opts) override {
+          if (num_opts == 0) {
+            ++discarded_ranges_;
+            scan_opts_ = nullptr;
+            num_opts_ = 0;
+            scan_idx_ = 0;
+            return;
+          }
           // Prepare should only be called once
           EXPECT_EQ(scan_opts_, nullptr);
           scan_opts_ = scan_opts;
@@ -10864,6 +10873,7 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
         size_t num_opts_{};
         size_t scan_idx_{};
         uint32_t target_num_keys_;
+        std::atomic<int>& discarded_ranges_;
         uint64_t seek_error_count_;
         uint64_t next_error_count_;
         const Comparator* comparator_;
@@ -11272,6 +11282,34 @@ void UserDefinedIndexTestBase::BasicTest(bool use_partitioned_index) {
   // The index may undercount by 2 blocks
   ASSERT_EQ(key_count, 29);
   ASSERT_OK(iter->status());
+  iter.reset();
+  // A scan that never returns to normal iteration needs no second Prepare.
+  EXPECT_EQ(user_defined_index_factory->discarded_ranges.load(), 0);
+
+  // A backward seek restores the unbounded index, even if collecting
+  // block handles failed before the MultiScan iterator was installed.
+  ro.iterate_upper_bound = nullptr;
+  for (int fail_seek : {0, 1}) {
+    SCOPED_TRACE(fail_seek);
+    user_defined_index_factory->seek_error_count_ = fail_seek;
+    user_defined_index_factory->discarded_ranges = 0;
+    iter.reset(reader->NewIterator(ro));
+    iter->Prepare(scan_opts);
+    ASSERT_EQ(iter->status().code(),
+              fail_seek ? Status::Code::kIOError : Status::Code::kOk);
+    EXPECT_EQ(user_defined_index_factory->discarded_ranges.load(), 0);
+    iter->SeekToLast();
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->key(), kvs.back().first);
+    ASSERT_EQ(user_defined_index_factory->discarded_ranges.load(), 1);
+    key_count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ++key_count;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(key_count, 100);
+  }
 }
 
 TEST_P(UserDefinedIndexTest, BasicTestWithPartitionedIndex) {
