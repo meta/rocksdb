@@ -143,6 +143,47 @@ class SubcompactionCompletion {
   size_t remaining_ = 0;
 };
 
+// Chooses the output level of each user key when a compaction places output by
+// user key (see CompactionFilter::OutputPlacementMode). It calls the filter
+// once per user key and keeps the answer while the compaction iterator returns
+// more entries of the same key. So all entries of one user key go to the same
+// level, even if the filter would answer differently in a second call.
+class UserKeyOutputPlacement {
+ public:
+  UserKeyOutputPlacement(const CompactionFilter* filter,
+                         const Compaction* compaction)
+      : filter_(filter),
+        compaction_(compaction),
+        ucmp_(compaction->column_family_data()->user_comparator()) {}
+
+  bool UseProximalOutput(const Slice& user_key) {
+    if (has_last_user_key_ && ucmp_->Equal(user_key, last_user_key_)) {
+      return last_use_proximal_output_;
+    }
+    CompactionFilter::OutputDecision decision;
+    filter_->GetOutputDecision(user_key, &decision);
+    // A key may go to the proximal level only inside the key range that the
+    // compaction reserved for proximal output. Outside it, the key could
+    // overlap proximal files that are not part of this compaction.
+    last_use_proximal_output_ =
+        decision.placement ==
+            CompactionFilter::OutputPlacement::kProximalLevel &&
+        compaction_->OverlapProximalLevelOutputRange(
+            user_key, user_key, /*range_limit_exclusive=*/false);
+    last_user_key_.assign(user_key.data(), user_key.size());
+    has_last_user_key_ = true;
+    return last_use_proximal_output_;
+  }
+
+ private:
+  const CompactionFilter* const filter_;
+  const Compaction* const compaction_;
+  const Comparator* const ucmp_;
+  std::string last_user_key_;
+  bool has_last_user_key_ = false;
+  bool last_use_proximal_output_ = false;
+};
+
 bool HasSubcompactionProgressToResume(const SubcompactionProgress& progress) {
   return progress.output_level_progress.GetNumProcessedOutputRecords() > 0 ||
          progress.proximal_output_level_progress
@@ -535,6 +576,19 @@ void CompactionJob::Prepare(
   // seqno threshold.)
   proximal_after_seqno_ = std::max(preclude_last_level_min_seqno,
                                    c->GetKeepInLastLevelThroughSeqno());
+  if (c->PlacesOutputByUserKey()) {
+    // Placement by user key does not use sequence numbers. This value sends
+    // every range tombstone to the last level (see
+    // FinishCompactionOutputFile()) and keeps table properties collectors that
+    // split by sequence number inactive. Point entries are placed by
+    // UserKeyOutputPlacement, and only when RunSubcompactions() turns placement
+    // on. Placement by user key also ignores the limit from
+    // GetKeepInLastLevelThroughSeqno(), so hot entries that are already on the
+    // last level can move up to the proximal level inside its reserved output
+    // key range. That is safe because RunSubcompactions() turns placement off
+    // when any input has a range deletion.
+    proximal_after_seqno_ = kMaxSequenceNumber;
+  }
 
   options_file_number_ = versions_->options_file_number();
 
@@ -857,6 +911,16 @@ void CompactionJob::RunSubcompactions() {
   const size_t num_threads = compact_->sub_compact_states.size();
   assert(num_threads > 0);
   compact_->compaction->GetOrInitInputTableProperties();
+  // Range tombstones are not split between levels by user key, and only the
+  // last-level output counts blob garbage. So a compaction with any range
+  // deletion, with inputs that reference blob files, or that repairs missing
+  // blob references (CompactRangeOptions::skip_missing_blob_files) writes
+  // everything to the last level.
+  user_key_placement_active_ =
+      compact_->compaction->PlacesOutputByUserKey() &&
+      !compact_->compaction->InputsMayHaveRangeDeletions() &&
+      !compact_->compaction->DoesInputReferenceBlobFiles() &&
+      !compact_->compaction->RepairsMissingBlobReferences();
 
   if (remote_compaction_executor_) {
     const auto run_subcompaction = [this](SubcompactionState* sub_compact) {
@@ -1607,6 +1671,16 @@ bool CompactionJob::ShouldUseLocalCompaction(SubcompactionState* sub_compact) {
     sub_compact->compaction_job_stats.is_remote_compaction = false;
     return true;
   }
+  if (db_options_.compaction_service &&
+      sub_compact->compaction->PlacesOutputByUserKey()) {
+    // Remote workers do not place output by user key: a worker would decline
+    // the job or write every key to the last level. So compactions that can
+    // write to the proximal level run locally.
+    TEST_SYNC_POINT(
+        "CompactionJob::ShouldUseLocalCompaction:PlaceOutputByUserKeyLocal");
+    sub_compact->compaction_job_stats.is_remote_compaction = false;
+    return true;
+  }
   if (db_options_.compaction_service) {
     const ImmutableCFOptions& options =
         sub_compact->compaction->column_family_data()->ioptions();
@@ -1928,7 +2002,8 @@ CompactionJob::CreateFileHandlers(SubcompactionState* sub_compact,
 
 Status CompactionJob::ProcessKeyValue(
     SubcompactionState* sub_compact, ColumnFamilyData* cfd,
-    CompactionIterator* c_iter, const CompactionFileOpenFunc& open_file_func,
+    CompactionIterator* c_iter, const CompactionFilter* placement_filter,
+    const CompactionFileOpenFunc& open_file_func,
     const CompactionFileCloseFunc& close_file_func,
     bool defer_blob_output_preparation, uint64_t& prev_cpu_micros) {
   // Cron interval for periodic operations: stats update, abort check,
@@ -1948,6 +2023,10 @@ Status CompactionJob::ProcessKeyValue(
   Status status;
   IterKey prev_iter_output_key;
   ParsedInternalKey prev_iter_output_internal_key;
+  std::optional<UserKeyOutputPlacement> user_key_placement;
+  if (placement_filter != nullptr) {
+    user_key_placement.emplace(placement_filter, sub_compact->compaction);
+  }
 
   TEST_SYNC_POINT_CALLBACK(
       "CompactionJob::ProcessKeyValueCompaction()::Processing",
@@ -1975,7 +2054,10 @@ Status CompactionJob::ProcessKeyValue(
     }
 
     const auto& ikey = c_iter->ikey();
-    bool use_proximal_output = ikey.sequence > proximal_after_seqno_;
+    bool use_proximal_output =
+        user_key_placement.has_value()
+            ? user_key_placement->UseProximalOutput(c_iter->user_key())
+            : ikey.sequence > proximal_after_seqno_;
 
 #ifndef NDEBUG
     if (sub_compact->compaction->SupportsPerKeyPlacement()) {
@@ -2237,6 +2319,15 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
     sub_compact->status = filter_status;
     return;
   }
+  // A factory can return no filter, or a filter that does not place output by
+  // user key. Then this subcompaction writes all of its output to the last
+  // level. This is safe because subcompaction boundaries are user keys.
+  const CompactionFilter* placement_filter = nullptr;
+  if (user_key_placement_active_ && compaction_filter != nullptr &&
+      compaction_filter->GetOutputPlacementMode() ==
+          CompactionFilter::OutputPlacementMode::kByUserKey) {
+    placement_filter = compaction_filter;
+  }
 
   NotifyOnSubcompactionBegin(sub_compact);
 
@@ -2298,8 +2389,8 @@ void CompactionJob::ProcessLocalKeyValueCompaction(
                          iterators.blob_counter.get());
 
   Status status = ProcessKeyValue(
-      sub_compact, cfd, c_iter.get(), open_file_func, close_file_func,
-      defer_blob_output_preparation, prev_cpu_micros);
+      sub_compact, cfd, c_iter.get(), placement_filter, open_file_func,
+      close_file_func, defer_blob_output_preparation, prev_cpu_micros);
 
   status = FinalizeProcessKeyValueStatus(cfd, input_iter, c_iter.get(), status);
 

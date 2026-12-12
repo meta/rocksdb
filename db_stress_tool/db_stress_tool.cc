@@ -748,6 +748,13 @@ int db_stress_tool(int argc, char** argv) {
         "merge_before_compaction_filter requires enable_compaction_filter, "
         "no transactions, and no user-defined timestamps");
   }
+  if (FLAGS_compaction_filter_placement_by_key > 4 ||
+      (FLAGS_compaction_filter_placement_by_key > 0 &&
+       !FLAGS_enable_compaction_filter)) {
+    return ReturnValidationError(
+        "compaction_filter_placement_by_key must be in [0, 4] and requires "
+        "enable_compaction_filter");
+  }
   if ((FLAGS_merge_before_filter_change_one_in > 0 ||
        FLAGS_merge_before_filter_remove_deleted) &&
       !FLAGS_merge_before_compaction_filter) {

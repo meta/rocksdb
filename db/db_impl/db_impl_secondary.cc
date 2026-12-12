@@ -2037,23 +2037,43 @@ Status DBImplSecondary::CompactWithoutInstallation(
            input.proximal_output_range_type ||
        c->GetKeepInLastLevelThroughSeqno() !=
            input.keep_in_last_level_through_seqno);
+  // A worker whose compaction filter or factory reports kByUserKey declines
+  // every job for which its own options give a proximal level. It declines such
+  // a job even when the primary does not place output. Remote jobs do not place
+  // output by user key, so this worker would write every key to the last level,
+  // for example when the primary places output by age. A primary that places
+  // output by user key runs such jobs locally anyway.
+  const bool worker_places_by_user_key = c->PlacesOutputByUserKey();
+  if (worker_places_by_user_key) {
+    placement_mismatch = true;
+  }
   TEST_SYNC_POINT_CALLBACK(
       "DBImplSecondary::CompactWithoutInstallation:PerKeyPlacementCheck",
       &placement_mismatch);
   if (placement_mismatch) {
-    ROCKS_LOG_WARN(
-        immutable_db_options_.info_log,
-        "[%s] Remote compaction per-key placement differs from the "
-        "primary's (proximal level %d vs %d, range type %d vs %d, "
-        "keep in last level through seqno %" PRIu64 " vs %" PRIu64
-        "); declining so the job can fall back to local compaction.",
-        cfd->GetName().c_str(), c->GetProximalLevel(), input.proximal_level,
-        static_cast<int>(c->GetProximalOutputRangeType()),
-        input.proximal_output_range_type, c->GetKeepInLastLevelThroughSeqno(),
-        input.keep_in_last_level_through_seqno);
-    s = Status::Incomplete(
-        "Remote compaction worker's per-key placement differs from the "
-        "primary's");
+    if (worker_places_by_user_key) {
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "[%s] Remote compaction worker places output by user "
+                     "key, which remote jobs do not support; declining so the "
+                     "job can fall back to local compaction.",
+                     cfd->GetName().c_str());
+      s = Status::Incomplete(
+          "Remote compaction worker places output by user key");
+    } else {
+      ROCKS_LOG_WARN(
+          immutable_db_options_.info_log,
+          "[%s] Remote compaction per-key placement differs from the "
+          "primary's (proximal level %d vs %d, range type %d vs %d, "
+          "keep in last level through seqno %" PRIu64 " vs %" PRIu64
+          "); declining so the job can fall back to local compaction.",
+          cfd->GetName().c_str(), c->GetProximalLevel(), input.proximal_level,
+          static_cast<int>(c->GetProximalOutputRangeType()),
+          input.proximal_output_range_type, c->GetKeepInLastLevelThroughSeqno(),
+          input.keep_in_last_level_through_seqno);
+      s = Status::Incomplete(
+          "Remote compaction worker's per-key placement differs from the "
+          "primary's");
+    }
     c->ReleaseCompactionFiles(s);
     result->status = s;
     result->per_key_placement_mismatch = true;

@@ -125,11 +125,37 @@ class DBCrashTestTest(unittest.TestCase):
             "enable_ts": False,
             "test_multiops_txn": False,
             "test_tiered_storage": False,
+            "test_placement_by_key": False,
             "test_full_external_table": False,
             "print_stderr_separately": False,
         }
         args.update(overrides)
         return SimpleNamespace(**args)
+
+    def test_placement_by_key_profile_keeps_required_options(self):
+        # The profile must keep the options that placement by user key needs
+        # after other profiles and sanitizing. Otherwise db_stress rejects its
+        # flags, or the DB open returns NotSupported.
+        db_crashtest = self.load_db_crashtest()
+        for test_type in ("blackbox", "whitebox"):
+            for seed in range(16):
+                with self.subTest(test_type=test_type, seed=seed):
+                    db_crashtest.random.seed(seed)
+                    params = db_crashtest.gen_cmd_params(
+                        self.build_mode_args(test_type, test_placement_by_key=True)
+                    )
+                    finalized = db_crashtest.finalize_and_sanitize(
+                        self.build_params(params)
+                    )
+                    self.assertIn(
+                        finalized["compaction_filter_placement_by_key"], (1, 2, 3, 4)
+                    )
+                    self.assertEqual(1, finalized["enable_compaction_filter"])
+                    self.assertEqual(1, finalized["compaction_style"])
+                    self.assertEqual(0, finalized["preclude_last_level_data_seconds"])
+                    self.assertGreaterEqual(finalized["num_levels"], 3)
+                    self.assertEqual(0, finalized["enable_blob_files"])
+                    self.assertEqual(0, finalized["user_timestamp_size"])
 
     def test_merge_before_filter_profile_selection_and_snapshots(self):
         db_crashtest = self.load_db_crashtest()

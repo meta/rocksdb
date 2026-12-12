@@ -8,6 +8,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -17,8 +18,10 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -42,6 +45,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_filter.h"
 #include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
@@ -55,6 +59,7 @@
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/snapshot.h"
+#include "rocksdb/sst_file_reader.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
@@ -66,6 +71,7 @@
 #include "test_util/mock_time_env.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "test_util/testutil.h"
 #include "util/coding.h"
 #include "util/defer.h"
 #include "util/mutexlock.h"
@@ -3829,6 +3835,981 @@ TEST_P(IteratorWriteTimeTest, MergeReturnsBaseValueWriteTime) {
 
 INSTANTIATE_TEST_CASE_P(IteratorWriteTimeTest, IteratorWriteTimeTest,
                         testing::Combine(testing::Bool(), testing::Bool()));
+
+// Tests of output placement by user key (CompactionFilter::OutputPlacementMode
+// kByUserKey). The filters below keep every entry and mark some user keys as
+// hot. A hot key goes to the proximal level when a compaction writes to the
+// last level and the key is inside the reserved proximal key range.
+namespace {
+using OutputPlacementMode = CompactionFilter::OutputPlacementMode;
+
+class HotKeyPlacementFilter : public CompactionFilter {
+ public:
+  // `calls`, when not null, counts the GetOutputDecision() calls. It can be
+  // shared by the filters of one factory.
+  HotKeyPlacementFilter(OutputPlacementMode mode,
+                        std::function<bool(const Slice&)> is_hot,
+                        std::atomic<int>* calls = nullptr)
+      : mode_(mode), is_hot_(std::move(is_hot)), calls_(calls) {}
+
+  const char* Name() const override { return "HotKeyPlacementFilter"; }
+
+  OutputPlacementMode GetOutputPlacementMode() const override { return mode_; }
+
+  void GetOutputDecision(const Slice& user_key,
+                         OutputDecision* decision) const override {
+    if (calls_ != nullptr) {
+      calls_->fetch_add(1, std::memory_order_relaxed);
+    }
+    if (is_hot_(user_key)) {
+      decision->placement = OutputPlacement::kProximalLevel;
+    }
+  }
+
+ private:
+  const OutputPlacementMode mode_;
+  const std::function<bool(const Slice&)> is_hot_;
+  std::atomic<int>* const calls_;
+};
+
+// Creates HotKeyPlacementFilter objects. A test can turn the creation off and
+// on: with creation off, the factory returns no filter, so compactions write
+// all output to the last level.
+class HotKeyPlacementFilterFactory : public CompactionFilterFactory {
+ public:
+  HotKeyPlacementFilterFactory(OutputPlacementMode factory_mode,
+                               OutputPlacementMode filter_mode,
+                               std::function<bool(const Slice&)> is_hot)
+      : factory_mode_(factory_mode),
+        filter_mode_(filter_mode),
+        is_hot_(std::move(is_hot)) {}
+
+  const char* Name() const override { return "HotKeyPlacementFilterFactory"; }
+
+  OutputPlacementMode GetOutputPlacementMode() const override {
+    return factory_mode_;
+  }
+
+  bool ShouldFilterTableFileCreation(
+      TableFileCreationReason reason) const override {
+    return filter_compaction_ && reason == TableFileCreationReason::kCompaction;
+  }
+
+  std::unique_ptr<CompactionFilter> CreateCompactionFilter(
+      const CompactionFilter::Context& /*context*/) override {
+    if (!create_filter_.load()) {
+      return nullptr;
+    }
+    return std::make_unique<HotKeyPlacementFilter>(filter_mode_, is_hot_,
+                                                   &calls_);
+  }
+
+  void SetCreateFilter(bool create_filter) { create_filter_ = create_filter; }
+  void SetFilterCompaction(bool filter_compaction) {
+    filter_compaction_ = filter_compaction;
+  }
+  int calls() const { return calls_.load(); }
+
+ private:
+  const OutputPlacementMode factory_mode_;
+  const OutputPlacementMode filter_mode_;
+  const std::function<bool(const Slice&)> is_hot_;
+  std::atomic<bool> create_filter_{true};
+  bool filter_compaction_ = true;
+  std::atomic<int> calls_{0};
+};
+
+std::function<bool(const Slice&)> HotKeys(std::set<std::string> hot_keys) {
+  return [hot_keys = std::move(hot_keys)](const Slice& user_key) {
+    return hot_keys.count(user_key.ToString()) > 0;
+  };
+}
+
+std::function<bool(const Slice&)> HotPrefix() {
+  return [](const Slice& user_key) { return user_key.starts_with("hot"); };
+}
+}  // namespace
+
+class OutputPlacementByUserKeyTest : public DBTestBase {
+ public:
+  OutputPlacementByUserKeyTest()
+      : DBTestBase("output_placement_by_user_key_test",
+                   /*env_do_fsync=*/false) {}
+
+ protected:
+  static constexpr int kNumLevels = 7;
+  static constexpr int kProximalLevel = kNumLevels - 2;
+  static constexpr int kLastLevel = kNumLevels - 1;
+
+  // Universal compaction with a cold last level and no automatic
+  // compactions. Placement by user key is on when the filter reports
+  // kByUserKey.
+  Options PlacementOptions(const CompactionFilter* filter) {
+    Options options = CurrentOptions();
+    options.compaction_style = kCompactionStyleUniversal;
+    options.num_levels = kNumLevels;
+    options.disable_auto_compactions = true;
+    options.last_level_temperature = Temperature::kCold;
+    options.compaction_filter = filter;
+    return options;
+  }
+
+  void CompactAll() {
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  }
+
+  // Returns the user keys that each level shows to a reader: for every SST
+  // file, the keys whose newest entry in that file is a value.
+  std::vector<std::set<std::string>> KeysPerLevel() {
+    std::vector<std::set<std::string>> keys(kNumLevels);
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(&meta);
+    for (const auto& level : meta.levels) {
+      for (const auto& file : level.files) {
+        SstFileReader reader(last_options_);
+        EXPECT_OK(reader.Open(file.db_path + "/" + file.name));
+        std::unique_ptr<Iterator> iter(reader.NewIterator(ReadOptions()));
+        for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+          keys[level.level].insert(iter->key().ToString());
+        }
+        EXPECT_OK(iter->status());
+      }
+    }
+    return keys;
+  }
+
+  // Checks that proximal level files keep the default temperature and last
+  // level files are cold.
+  void VerifyTemperatures() {
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(&meta);
+    for (const auto& file : meta.levels[kProximalLevel].files) {
+      ASSERT_EQ(Temperature::kUnknown, file.temperature);
+    }
+    for (const auto& file : meta.levels[kLastLevel].files) {
+      ASSERT_EQ(Temperature::kCold, file.temperature);
+    }
+  }
+
+  // Checks Get() and a full iterator scan against `expected`, which maps
+  // every user key that the test wrote to its value ("NOT_FOUND" when
+  // deleted).
+  void VerifyReads(const std::map<std::string, std::string>& expected,
+                   const Snapshot* snapshot = nullptr) {
+    std::map<std::string, std::string> expected_live;
+    for (const auto& [key, value] : expected) {
+      ASSERT_EQ(value, Get(key, snapshot)) << key;
+      if (value != "NOT_FOUND") {
+        expected_live.emplace(key, value);
+      }
+    }
+    ReadOptions read_options;
+    read_options.snapshot = snapshot;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    std::map<std::string, std::string> scanned;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      scanned.emplace(iter->key().ToString(), iter->value().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(expected_live, scanned);
+  }
+
+  // Returns "<level>/<file name>" paths for CompactFiles().
+  std::vector<std::string> FileNames(const std::vector<int>& levels,
+                                     const std::vector<size_t>& indexes) {
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(&meta);
+    std::vector<std::string> names;
+    for (size_t i = 0; i < levels.size(); ++i) {
+      const auto& file = meta.levels[levels[i]].files[indexes[i]];
+      names.push_back(file.db_path + "/" + file.name);
+    }
+    return names;
+  }
+};
+
+// Placement by user key does not depend on write time: old hot keys go to
+// the proximal level and new cold keys go to the last level, with
+// preclude_last_level_data_seconds = 0. Both versions of a hot key that a
+// snapshot keeps go up together, and the filter is called once per user key.
+TEST_F(OutputPlacementByUserKeyTest, OldHotKeysUpNewColdKeysLast) {
+  std::atomic<int> calls{0};
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey,
+                               HotKeys({"hot1", "hot2"}), &calls);
+  Options options = PlacementOptions(&filter);
+  ASSERT_EQ(0, options.preclude_last_level_data_seconds);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("hot1", "old"));
+  ASSERT_OK(Put("hot2", "old"));
+  ASSERT_OK(Put("cold1", "old"));
+  ASSERT_OK(Flush());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put("hot1", "new"));
+  ASSERT_OK(Put("cold2", "new"));
+  ASSERT_OK(Put("cold3", "new"));
+  ASSERT_OK(Flush());
+  CompactAll();
+
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+  const std::vector<std::set<std::string>> keys = KeysPerLevel();
+  ASSERT_EQ((std::set<std::string>{"hot1", "hot2"}), keys[kProximalLevel]);
+  ASSERT_EQ((std::set<std::string>{"cold1", "cold2", "cold3"}),
+            keys[kLastLevel]);
+  VerifyTemperatures();
+  // Five user keys, although hot1 has two entries.
+  ASSERT_EQ(5, calls.load());
+
+  VerifyReads({{"hot1", "new"},
+               {"hot2", "old"},
+               {"cold1", "old"},
+               {"cold2", "new"},
+               {"cold3", "new"}});
+  VerifyReads({{"hot1", "old"},
+               {"hot2", "old"},
+               {"cold1", "old"},
+               {"cold2", "NOT_FOUND"},
+               {"cold3", "NOT_FOUND"}},
+              snapshot);
+  db_->ReleaseSnapshot(snapshot);
+}
+
+// A compaction that leaves out a proximal level file reserves only part of
+// the key range for proximal output. Layout before the compaction (keys "a"
+// to "z", hot keys "b", "d", "h" and "x"):
+//   L5: P1 [a-f] (no "b")   P2 [m-r]
+//   L6: [a-z], sequence numbers zeroed
+// Compacting P1 + L6 reserves [a-f]. Hot "b" (only on L6, sequence number
+// zero) and hot "d" (both versions) move up. Hot "h" and "x" are outside
+// [a-f] and stay on L6, so the new L5 file cannot overlap P2. Test cases:
+// * kPoints: P1 has only point entries.
+// * kRangeDeletion: P1 has a range deletion, so everything goes to L6,
+//   including the range tombstone.
+// * kDeleteTriggered: P1 has point deletions and is marked for compaction by
+//   CompactOnDeletionCollector. An automatic delete-triggered compaction picks
+//   P1 and the L6 files that overlap it. L6 is split into [a-j] and [k-z] so
+//   that this compaction does not need P2.
+enum class PartialRangeCase { kPoints, kRangeDeletion, kDeleteTriggered };
+
+class OutputPlacementPartialRangeTest
+    : public OutputPlacementByUserKeyTest,
+      public testing::WithParamInterface<PartialRangeCase> {};
+
+TEST_P(OutputPlacementPartialRangeTest, CompactP1AndLastLevel) {
+  const PartialRangeCase test_case = GetParam();
+  const bool with_range_deletion =
+      test_case == PartialRangeCase::kRangeDeletion;
+  auto factory = std::make_shared<HotKeyPlacementFilterFactory>(
+      OutputPlacementMode::kByUserKey, OutputPlacementMode::kByUserKey,
+      HotKeys({"b", "d", "h", "x"}));
+  Options options = PlacementOptions(nullptr);
+  options.compaction_filter_factory = factory;
+  if (test_case == PartialRangeCase::kDeleteTriggered) {
+    // Marks a file with at least 2 deletions among 4 consecutive entries.
+    options.table_properties_collector_factories.emplace_back(
+        NewCompactOnDeletionCollectorFactory(/*sliding_window_size=*/4,
+                                             /*deletion_trigger=*/2));
+    // P1 and P2 form one sorted run, so with L6 there are 2 sorted runs,
+    // fewer than this trigger. Only the marked file causes a compaction.
+    options.level0_file_num_compaction_trigger = 4;
+  }
+  DestroyAndReopen(options);
+
+  // Build the layout with no filter, so every compaction to L6 writes only
+  // to L6.
+  factory->SetCreateFilter(false);
+  std::map<std::string, std::string> expected;
+  const char last_key_of_first_file =
+      test_case == PartialRangeCase::kDeleteTriggered ? 'j' : 'z';
+  for (char c = 'a'; c <= 'z'; ++c) {
+    expected[std::string(1, c)] = "l";
+    ASSERT_OK(Put(std::string(1, c), "l"));
+    if (c == last_key_of_first_file || c == 'z') {
+      ASSERT_OK(Flush());
+      ASSERT_OK(db_->CompactFiles(CompactionOptions(), FileNames({0}, {0}),
+                                  kLastLevel));
+    }
+  }
+  ASSERT_EQ(test_case == PartialRangeCase::kDeleteTriggered ? "0,0,0,0,0,0,2"
+                                                            : "0,0,0,0,0,0,1",
+            FilesPerLevel());
+  // The snapshot keeps the L6 versions of the keys that P1 changes.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  const std::map<std::string, std::string> expected_at_snapshot = expected;
+
+  if (with_range_deletion) {
+    ASSERT_OK(Put("a", "p1"));
+    ASSERT_OK(Put("f", "p1"));
+    // Deletes "c" and "d".
+    ASSERT_OK(
+        db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "c", "e"));
+    expected["a"] = expected["f"] = "p1";
+    expected["c"] = expected["d"] = "NOT_FOUND";
+  } else if (test_case == PartialRangeCase::kDeleteTriggered) {
+    for (const char* key : {"a", "d", "f"}) {
+      ASSERT_OK(Put(key, "p1"));
+      expected[key] = "p1";
+    }
+    for (const char* key : {"c", "e"}) {
+      ASSERT_OK(Delete(key));
+      expected[key] = "NOT_FOUND";
+    }
+  } else {
+    for (const char* key : {"a", "c", "d", "e", "f"}) {
+      ASSERT_OK(Put(key, "p1"));
+      expected[key] = "p1";
+    }
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), FileNames({0}, {0}),
+                              kProximalLevel));
+  for (char c = 'm'; c <= 'r'; ++c) {
+    ASSERT_OK(Put(std::string(1, c), "p2"));
+    expected[std::string(1, c)] = "p2";
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), FileNames({0}, {0}),
+                              kProximalLevel));
+  const std::string last_level_files =
+      test_case == PartialRangeCase::kDeleteTriggered ? "2" : "1";
+  ASSERT_EQ("0,0,0,0,0,2," + last_level_files, FilesPerLevel());
+
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  const std::string p2_name = meta.levels[kProximalLevel].files[1].name;
+
+  factory->SetCreateFilter(true);
+  if (test_case == PartialRangeCase::kDeleteTriggered) {
+    ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  } else {
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(),
+                                FileNames({kProximalLevel, kLastLevel}, {0, 0}),
+                                kLastLevel));
+  }
+  // P2 was not part of the compaction.
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(1, std::count_if(meta.levels[kProximalLevel].files.begin(),
+                             meta.levels[kProximalLevel].files.end(),
+                             [&](const SstFileMetaData& file) {
+                               return file.name == p2_name;
+                             }));
+
+  std::set<std::string> expected_proximal = {"m", "n", "o", "p", "q", "r"};
+  if (!with_range_deletion) {
+    expected_proximal.insert({"b", "d"});
+  }
+  const std::vector<std::set<std::string>> keys = KeysPerLevel();
+  ASSERT_EQ(expected_proximal, keys[kProximalLevel]);
+  ASSERT_EQ(1, keys[kLastLevel].count("h"));
+  ASSERT_EQ(1, keys[kLastLevel].count("x"));
+  ASSERT_EQ(with_range_deletion ? 1 : 0, keys[kLastLevel].count("b"));
+  ASSERT_EQ((with_range_deletion ? "0,0,0,0,0,1," : "0,0,0,0,0,2,") +
+                last_level_files,
+            FilesPerLevel());
+  VerifyTemperatures();
+  // A compaction with a range deletion does not call GetOutputDecision().
+  if (with_range_deletion) {
+    ASSERT_EQ(0, factory->calls());
+  } else {
+    ASSERT_GT(factory->calls(), 0);
+  }
+
+  VerifyReads(expected);
+  VerifyReads(expected_at_snapshot, snapshot);
+  db_->ReleaseSnapshot(snapshot);
+  Reopen(options);
+  VerifyReads(expected);
+}
+
+INSTANTIATE_TEST_CASE_P(OutputPlacementPartialRangeTest,
+                        OutputPlacementPartialRangeTest,
+                        testing::Values(PartialRangeCase::kPoints,
+                                        PartialRangeCase::kRangeDeletion,
+                                        PartialRangeCase::kDeleteTriggered));
+
+// A hot key whose sequence number was zeroed on the proximal level, followed
+// by a newer write of the key: reads return the newer value before and after
+// the next full compaction.
+TEST_F(OutputPlacementByUserKeyTest, ZeroSequenceHotKeyThenNewerWrite) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  Options options = PlacementOptions(&filter);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("hot", "v1"));
+  ASSERT_OK(Put("cold", "v1"));
+  ASSERT_OK(Flush());
+  CompactAll();
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(2, files.size());
+  for (const auto& file : files) {
+    ASSERT_EQ(0, file.largest_seqno);
+  }
+  ASSERT_EQ((std::set<std::string>{"hot"}), KeysPerLevel()[kProximalLevel]);
+
+  ASSERT_OK(Put("hot", "v2"));
+  ASSERT_OK(Flush());
+  VerifyReads({{"hot", "v2"}, {"cold", "v1"}});
+  CompactAll();
+  ASSERT_EQ((std::set<std::string>{"hot"}), KeysPerLevel()[kProximalLevel]);
+  VerifyReads({{"hot", "v2"}, {"cold", "v1"}});
+  Reopen(options);
+  VerifyReads({{"hot", "v2"}, {"cold", "v1"}});
+}
+
+// Placement by user key ignores the sequence number cutoff that per-key
+// placement by age computes. That cutoff can be low even with
+// preclude_last_level_data_seconds = 0, for example when
+// preserve_internal_time_seconds > 0 and reading the clock fails. The test
+// sets the cutoff to 0 with a sync point. Placement by user key must not fall
+// back to placement by age: a compaction with a range deletion writes the
+// range tombstone and every entry to the last level.
+TEST_F(OutputPlacementByUserKeyTest, IgnoresAgeCutoffForRangeTombstones) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  Options options = PlacementOptions(&filter);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("hot_a", "v1"));
+  ASSERT_OK(Put("hot_b", "v1"));
+  ASSERT_OK(Put("hot_c", "v1"));
+  ASSERT_OK(Flush());
+  // The snapshot keeps the entries that the range deletion covers.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                             "hot_a", "hot_c"));
+  ASSERT_OK(Flush());
+
+  std::atomic<int> cutoff_calls{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) {
+        *static_cast<SequenceNumber*>(arg) = 0;
+        cutoff_calls.fetch_add(1);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  CompactAll();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_GT(cutoff_calls.load(), 0);
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+  VerifyReads(
+      {{"hot_a", "NOT_FOUND"}, {"hot_b", "NOT_FOUND"}, {"hot_c", "v1"}});
+  VerifyReads({{"hot_a", "v1"}, {"hot_b", "v1"}, {"hot_c", "v1"}}, snapshot);
+  db_->ReleaseSnapshot(snapshot);
+}
+
+// Only the last-level output counts blob garbage, so a compaction whose
+// inputs reference blob files writes everything to the last level. Such
+// references remain when a column family used enable_blob_files = true and
+// then turned it off to use placement by user key. Worked example (the file
+// numbers are examples):
+//   1. With blob files on, flush "c1" and "h0" (blob file B1), then flush
+//      "h1", "h2" and "h3" (blob file B2), and compact both into one L6 file.
+//      The file metadata records only its oldest referenced blob file, B1.
+//   2. Reopen with blob files off and a filter that marks keys starting with
+//      "h" as hot. Write the cold key "z9" and run a full compaction. A
+//      compaction records blob garbage only from the output that receives its
+//      last key, so "z9" sorts last to make that the last-level output.
+// If hot keys went to L5, their blob references would not be counted as
+// still used. B2 would then look like all garbage and would be deleted while
+// the new L5 file still references it, so reads of "h1" to "h3" would fail.
+// A second full compaction must then also succeed: RocksDB rejects a
+// compaction result in which the blob garbage of a file is larger than its
+// totals.
+TEST_F(OutputPlacementByUserKeyTest, OldBlobReferencesStayOnLastLevel) {
+  Options options = PlacementOptions(/*filter=*/nullptr);
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("c1", "c1_value"));
+  ASSERT_OK(Put("h0", "h0_value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("h1", "h1_value"));
+  ASSERT_OK(Put("h2", "h2_value"));
+  ASSERT_OK(Put("h3", "h3_value"));
+  ASSERT_OK(Flush());
+  CompactAll();
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+  ASSERT_EQ(2U, GetBlobFileNumbers().size());
+
+  HotKeyPlacementFilter filter(
+      OutputPlacementMode::kByUserKey,
+      [](const Slice& user_key) { return user_key.starts_with("h"); });
+  options = PlacementOptions(&filter);
+  options.enable_blob_files = false;
+  Reopen(options);
+
+  ASSERT_OK(Put("z9", "z9_value"));
+  ASSERT_OK(Flush());
+  const std::map<std::string, std::string> expected = {
+      {"c1", "c1_value"}, {"h0", "h0_value"}, {"h1", "h1_value"},
+      {"h2", "h2_value"}, {"h3", "h3_value"}, {"z9", "z9_value"}};
+  CompactAll();
+  VerifyReads(expected);
+  ASSERT_EQ(2U, GetBlobFileNumbers().size());
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+
+  CompactAll();
+  VerifyReads(expected);
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+}
+
+// A manual compaction with CompactRangeOptions::skip_missing_blob_files = true
+// can rewrite blob references, and only the last-level output counts blob
+// garbage. So it writes every key to the last level and does not call
+// GetOutputDecision(). The check does not look at the inputs, to keep this rare
+// repair path simple, so this also happens when no input references a blob
+// file.
+TEST_F(OutputPlacementByUserKeyTest, SkipMissingBlobFilesWritesAllToLastLevel) {
+  std::atomic<int> calls{0};
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix(),
+                               &calls);
+  DestroyAndReopen(PlacementOptions(&filter));
+
+  ASSERT_OK(Put("hot1", "v1"));
+  ASSERT_OK(Put("cold1", "v1"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  cro.skip_missing_blob_files = true;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+  ASSERT_EQ(0, calls.load());
+  VerifyReads({{"hot1", "v1"}, {"cold1", "v1"}});
+}
+
+// Deletions and merge operands are placed with their user key. The filter is
+// not called for them through FilterV2/V3, so a placement made on that path
+// would split the versions of a key between levels.
+TEST_F(OutputPlacementByUserKeyTest, DeletionsAndMergesFollowTheirKey) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  Options options = PlacementOptions(&filter);
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("hot_deleted", "v1"));
+  ASSERT_OK(Put("hot_single_deleted", "v1"));
+  ASSERT_OK(Put("hot_merged", "base"));
+  ASSERT_OK(Put("cold", "v1"));
+  ASSERT_OK(Flush());
+  // The snapshot keeps the older entries, so the compaction writes both
+  // entries of each hot key.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(Delete("hot_deleted"));
+  ASSERT_OK(SingleDelete("hot_single_deleted"));
+  ASSERT_OK(Merge("hot_merged", "m1"));
+  ASSERT_OK(Flush());
+  CompactAll();
+
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+  ASSERT_EQ((std::set<std::string>{"cold"}), KeysPerLevel()[kLastLevel]);
+  VerifyReads({{"hot_deleted", "NOT_FOUND"},
+               {"hot_single_deleted", "NOT_FOUND"},
+               {"hot_merged", "base,m1"},
+               {"cold", "v1"}});
+  VerifyReads({{"hot_deleted", "v1"},
+               {"hot_single_deleted", "v1"},
+               {"hot_merged", "base"},
+               {"cold", "v1"}},
+              snapshot);
+  db_->ReleaseSnapshot(snapshot);
+}
+
+// A filter given in `compaction_filter` is shared by the subcompactions of a
+// compaction, which call it from several threads. Each user key is still
+// placed once and by its own answer.
+TEST_F(OutputPlacementByUserKeyTest, SharedFilterWithSubcompactions) {
+  class SubcompactionCounter : public EventListener {
+   public:
+    void OnSubcompactionCompleted(
+        const SubcompactionJobInfo& /*info*/) override {
+      count.fetch_add(1);
+    }
+    std::atomic<int> count{0};
+  };
+  constexpr int kNumKeys = 2000;
+  std::set<std::string> hot_keys;
+  std::set<std::string> cold_keys;
+  for (int i = 0; i < kNumKeys; ++i) {
+    (i % 3 == 0 ? hot_keys : cold_keys).insert(Key(i));
+  }
+  std::atomic<int> calls{0};
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey,
+                               HotKeys(hot_keys), &calls);
+  auto listener = std::make_shared<SubcompactionCounter>();
+  Options options = PlacementOptions(&filter);
+  options.max_subcompactions = 2;
+  options.target_file_size_base = 32 << 10;
+  options.compression = kNoCompression;
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  Random rnd(301);
+  std::map<std::string, std::string> expected;
+  // Two L0 files with the even and the odd keys, so that their key anchors
+  // differ and the compaction can be split.
+  for (int file = 0; file < 2; ++file) {
+    for (int i = file; i < kNumKeys; i += 2) {
+      expected[Key(i)] = rnd.RandomString(1000);
+      ASSERT_OK(Put(Key(i), expected[Key(i)]));
+    }
+    ASSERT_OK(Flush());
+  }
+  CompactionOptions compact_options;
+  compact_options.max_subcompactions = 2;
+  ASSERT_OK(db_->CompactFiles(compact_options, FileNames({0, 0}, {0, 1}),
+                              kLastLevel));
+
+  ASSERT_GT(listener->count.load(), 1);
+  const std::vector<std::set<std::string>> keys = KeysPerLevel();
+  ASSERT_EQ(hot_keys, keys[kProximalLevel]);
+  ASSERT_EQ(cold_keys, keys[kLastLevel]);
+  ASSERT_EQ(kNumKeys, calls.load());
+  VerifyReads(expected);
+}
+
+// Without a filter that places by user key, compactions write everything to
+// the last level: a factory that returns no filter, a factory filter that
+// reports kDefault, and a column family with a kDefault filter.
+TEST_F(OutputPlacementByUserKeyTest, NoPlacementFilterWritesAllToLastLevel) {
+  for (int test_case = 0; test_case < 3; ++test_case) {
+    SCOPED_TRACE("test_case=" + std::to_string(test_case));
+    std::atomic<int> calls{0};
+    HotKeyPlacementFilter default_filter(OutputPlacementMode::kDefault,
+                                         HotPrefix(), &calls);
+    auto factory = std::make_shared<HotKeyPlacementFilterFactory>(
+        OutputPlacementMode::kByUserKey,
+        test_case == 1 ? OutputPlacementMode::kDefault
+                       : OutputPlacementMode::kByUserKey,
+        HotPrefix());
+    factory->SetCreateFilter(test_case != 0);
+    Options options = PlacementOptions(nullptr);
+    if (test_case == 2) {
+      options.compaction_filter = &default_filter;
+    } else {
+      options.compaction_filter_factory = factory;
+    }
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("hot", "v1"));
+    ASSERT_OK(Put("cold", "v1"));
+    ASSERT_OK(Flush());
+    CompactAll();
+    ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+    ASSERT_EQ(0, calls.load());
+    ASSERT_EQ(0, factory->calls());
+    VerifyReads({{"hot", "v1"}, {"cold", "v1"}});
+    // Close the DB before default_filter goes out of scope: in test case 2,
+    // options.compaction_filter points to it.
+    Close();
+  }
+}
+
+// Turning placement by user key off later is safe: the next full compaction
+// writes the hot keys from the proximal level to the last level.
+TEST_F(OutputPlacementByUserKeyTest, TurnOffPlacement) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  Options options = PlacementOptions(&filter);
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("hot", "v1"));
+  ASSERT_OK(Put("cold", "v1"));
+  ASSERT_OK(Flush());
+  CompactAll();
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  HotKeyPlacementFilter default_filter(OutputPlacementMode::kDefault,
+                                       HotPrefix());
+  options.compaction_filter = &default_filter;
+  Reopen(options);
+  VerifyReads({{"hot", "v1"}, {"cold", "v1"}});
+  CompactAll();
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+  VerifyTemperatures();
+  VerifyReads({{"hot", "v1"}, {"cold", "v1"}});
+}
+
+// Universal trivial moves into the last level are disabled in this mode,
+// because the moved file would keep its hot keys on the last level. The
+// first loop round (no placement filter) checks that the same writes do
+// cause a trivial move.
+TEST_F(OutputPlacementByUserKeyTest, TrivialMoveIntoLastLevelDisabled) {
+  for (bool place_by_key : {false, true}) {
+    SCOPED_TRACE("place_by_key=" + std::to_string(place_by_key));
+    HotKeyPlacementFilter filter(place_by_key ? OutputPlacementMode::kByUserKey
+                                              : OutputPlacementMode::kDefault,
+                                 HotKeys({"b_hot", "d_hot"}));
+    Options options = PlacementOptions(&filter);
+    options.disable_auto_compactions = false;
+    options.level0_file_num_compaction_trigger = 2;
+    options.compaction_options_universal.allow_trivial_move = true;
+    // Declared before `close_db`, so it outlives the background compactions
+    // that Close() waits for.
+    std::atomic<int> trivial_moves{0};
+    DestroyAndReopen(options);
+    // Stop background compactions before `filter` goes out of scope.
+    Defer close_db([&] { Close(); });
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::BackgroundCompaction:TrivialMove",
+        [&](void*) { trivial_moves.fetch_add(1); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Two L0 files with key ranges that do not overlap.
+    ASSERT_OK(Put("a_cold", "v1"));
+    ASSERT_OK(Put("b_hot", "v1"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("c_cold", "v1"));
+    ASSERT_OK(Put("d_hot", "v1"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    if (place_by_key) {
+      ASSERT_EQ(0, trivial_moves.load());
+      ASSERT_EQ((std::set<std::string>{"b_hot", "d_hot"}),
+                KeysPerLevel()[kProximalLevel]);
+      VerifyTemperatures();
+    } else {
+      ASSERT_GT(trivial_moves.load(), 0);
+    }
+    VerifyReads(
+        {{"a_cold", "v1"}, {"b_hot", "v1"}, {"c_cold", "v1"}, {"d_hot", "v1"}});
+  }
+}
+
+// Counts the compactions that read a last level file.
+class LastLevelInputListener : public EventListener {
+ public:
+  explicit LastLevelInputListener(int last_level) : last_level_(last_level) {}
+  void OnCompactionBegin(DB* /*db*/, const CompactionJobInfo& info) override {
+    for (const auto& file : info.input_file_infos) {
+      if (file.level == last_level_) {
+        count.fetch_add(1);
+        break;
+      }
+    }
+  }
+  std::atomic<int> count{0};
+
+ private:
+  const int last_level_;
+};
+
+// After a compaction to the last level, the proximal run holds the hot keys
+// and the last run holds the cold keys. The tests below keep much more hot
+// data than cold data, so the size ratio rule would pick the proximal run and
+// the last run together, and size amplification counting the last run would
+// pick a full compaction. Either compaction only splits the keys into the
+// same two runs again. Neither may happen; WaitForCompact() would time out if
+// the picker picked them again and again.
+TEST_F(OutputPlacementByUserKeyTest, NoRewriteOfProximalAndLastRunTrigger2) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  auto listener = std::make_shared<LastLevelInputListener>(kLastLevel);
+  Options options = PlacementOptions(&filter);
+  options.level0_file_num_compaction_trigger = 2;
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+  // Stop background compactions before `filter` goes out of scope.
+  Defer close_db([&] { Close(); });
+
+  Random rnd(301);
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(Put("hot" + std::to_string(i), rnd.RandomString(1000)));
+  }
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Put("cold" + std::to_string(i), rnd.RandomString(100)));
+  }
+  ASSERT_OK(Flush());
+  CompactAll();
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+  const int initial_count = listener->count.load();
+
+  // Two sorted runs already meet the trigger of 2.
+  ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+  WaitForCompactOptions wait_options;
+  wait_options.timeout = std::chrono::seconds(50);
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  // Each new L0 file is merged into the proximal run only.
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < 5; ++i) {
+      ASSERT_OK(Put("hot" + std::to_string(i), rnd.RandomString(1000)));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  }
+  ASSERT_EQ(initial_count, listener->count.load());
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+}
+
+// Same rule with the default trigger of 4 and this shape of sorted runs:
+//   L0: small   L4: larger   L5: hot, largest   L6: cold, small
+// The size ratio rule cannot start a candidate at L0 or L4 (each is much
+// smaller than the next run), so without the rule it would pick L5 + L6 and
+// leave four sorted runs, again and again.
+TEST_F(OutputPlacementByUserKeyTest, NoRewriteOfProximalAndLastRunTrigger4) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  auto listener = std::make_shared<LastLevelInputListener>(kLastLevel);
+  Options options = PlacementOptions(&filter);
+  options.level0_file_num_compaction_trigger = 4;
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+  // Stop background compactions before `filter` goes out of scope.
+  Defer close_db([&] { Close(); });
+
+  Random rnd(301);
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_OK(Put("hot" + std::to_string(i), rnd.RandomString(1000)));
+  }
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Put("cold" + std::to_string(i), rnd.RandomString(100)));
+  }
+  ASSERT_OK(Flush());
+  CompactAll();
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_OK(Put("warm" + std::to_string(i), rnd.RandomString(1000)));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), FileNames({0}, {0}), 4));
+  ASSERT_OK(Put("new", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("1,0,0,0,1,1,1", FilesPerLevel());
+  const int initial_count = listener->count.load();
+
+  ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+  WaitForCompactOptions wait_options;
+  wait_options.timeout = std::chrono::seconds(50);
+  ASSERT_OK(dbfull()->WaitForCompact(wait_options));
+  ASSERT_EQ(initial_count, listener->count.load());
+  ASSERT_EQ("v1", Get("new"));
+}
+
+// Combinations that this mode does not support are rejected at DB open,
+// column family creation and SetOptions().
+TEST_F(OutputPlacementByUserKeyTest, RejectsUnsupportedOptions) {
+  HotKeyPlacementFilter filter(OutputPlacementMode::kByUserKey, HotPrefix());
+  HotKeyPlacementFilter default_filter(OutputPlacementMode::kDefault,
+                                       HotPrefix());
+  struct TestCase {
+    std::string name;
+    std::function<void(Options*)> change;
+    bool not_supported;
+    // A part of the error message that states why the options are rejected.
+    std::string reason;
+  };
+  const std::vector<TestCase> test_cases = {
+      {"preclude", [](Options* o) { o->preclude_last_level_data_seconds = 60; },
+       true, "combined rule"},
+      {"leveled",
+       [](Options* o) { o->compaction_style = kCompactionStyleLevel; }, true,
+       "designed and tested"},
+      {"fifo",
+       [](Options* o) {
+         o->compaction_style = kCompactionStyleFIFO;
+         o->num_levels = 1;
+         o->max_open_files = -1;
+       },
+       true, "designed and tested"},
+      {"num_levels", [](Options* o) { o->num_levels = 2; }, true,
+       "would not exist"},
+      {"incremental",
+       [](Options* o) { o->compaction_options_universal.incremental = true; },
+       true, "again and again"},
+      {"allow_ingest_behind", [](Options* o) { o->allow_ingest_behind = true; },
+       true, "reserved for ingested files"},
+      {"cf_allow_ingest_behind",
+       [](Options* o) { o->cf_allow_ingest_behind = true; }, true,
+       "reserved for ingested files"},
+      {"blob_files", [](Options* o) { o->enable_blob_files = true; }, true,
+       "counts blob garbage"},
+      {"timestamps",
+       [](Options* o) {
+         o->comparator = test::BytewiseComparatorWithU64TsWrapper();
+       },
+       true, "separate decisions"},
+      {"mode_mismatch",
+       [](Options* o) {
+         o->compaction_filter_factory =
+             std::make_shared<HotKeyPlacementFilterFactory>(
+                 OutputPlacementMode::kDefault, OutputPlacementMode::kDefault,
+                 HotPrefix());
+       },
+       false, "same mode"},
+      {"mode_mismatch_default_filter",
+       [&](Options* o) {
+         o->compaction_filter = &default_filter;
+         o->compaction_filter_factory =
+             std::make_shared<HotKeyPlacementFilterFactory>(
+                 OutputPlacementMode::kByUserKey,
+                 OutputPlacementMode::kByUserKey, HotPrefix());
+       },
+       false, "same mode"},
+      {"factory_skips_compaction",
+       [](Options* o) {
+         auto factory = std::make_shared<HotKeyPlacementFilterFactory>(
+             OutputPlacementMode::kByUserKey, OutputPlacementMode::kByUserKey,
+             HotPrefix());
+         factory->SetFilterCompaction(false);
+         o->compaction_filter = nullptr;
+         o->compaction_filter_factory = factory;
+       },
+       false, "could ever be placed"},
+  };
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.name);
+    Options options = PlacementOptions(&filter);
+    test_case.change(&options);
+    Destroy(options);
+    Status s = TryReopen(options);
+    ASSERT_EQ(test_case.not_supported, s.IsNotSupported()) << s.ToString();
+    ASSERT_EQ(!test_case.not_supported, s.IsInvalidArgument()) << s.ToString();
+    ASSERT_NE(std::string::npos, s.ToString().find(test_case.reason))
+        << s.ToString();
+
+    // The same options are rejected for a new column family. FIFO needs
+    // max_open_files = -1 in the DB options, or its own check fails first.
+    Options db_options = PlacementOptions(nullptr);
+    db_options.max_open_files = -1;
+    DestroyAndReopen(db_options);
+    ColumnFamilyHandle* handle = nullptr;
+    s = db_->CreateColumnFamily(options, "placement_cf", &handle);
+    if (test_case.name == "allow_ingest_behind") {
+      // A DB option, checked with the options of the open DB.
+      ASSERT_OK(s);
+      ASSERT_OK(db_->DropColumnFamily(handle));
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(handle));
+    } else {
+      ASSERT_EQ(nullptr, handle);
+      ASSERT_EQ(test_case.not_supported, s.IsNotSupported()) << s.ToString();
+      ASSERT_EQ(!test_case.not_supported, s.IsInvalidArgument())
+          << s.ToString();
+      ASSERT_NE(std::string::npos, s.ToString().find(test_case.reason))
+          << s.ToString();
+    }
+  }
+
+  // SetOptions() cannot turn on an unsupported option.
+  Options options = PlacementOptions(&filter);
+  DestroyAndReopen(options);
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      db_->SetOptions({{"preclude_last_level_data_seconds", "60"}}).code());
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->SetOptions({{"enable_blob_files", "true"}}).code());
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      db_->SetOptions({{"compaction_options_universal", "{incremental=true;}"}})
+          .code());
+  ASSERT_EQ(0, db_->GetOptions().preclude_last_level_data_seconds);
+  ASSERT_FALSE(db_->GetOptions().enable_blob_files);
+  ASSERT_FALSE(db_->GetOptions().compaction_options_universal.incremental);
+  ASSERT_OK(db_->SetOptions({{"preserve_internal_time_seconds", "60"}}));
+}
 
 }  // namespace ROCKSDB_NAMESPACE
 

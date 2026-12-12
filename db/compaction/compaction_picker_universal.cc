@@ -356,9 +356,16 @@ class UniversalCompactionBuilder {
   // because some files are being compacted.
   Compaction* PickPeriodicCompaction();
 
+  // Returns true when size amplification leaves out the last sorted run,
+  // because hot data is kept out of the last level (by age or by user key).
+  // Then the last level is typically cold storage that is not size
+  // constrained. Counting it could also trigger full compactions again and
+  // again while hot data larger than max_size_amplification_percent of the
+  // cold data stays on the proximal level.
   bool ShouldSkipLastSortedRunForSizeAmpCompaction() const {
     assert(!sorted_runs_.empty());
-    return mutable_cf_options_.preclude_last_level_data_seconds > 0 &&
+    return (mutable_cf_options_.preclude_last_level_data_seconds > 0 ||
+            Compaction::OutputPlacementByUserKeyConfigured(ioptions_)) &&
            ioptions_.num_levels > 2 &&
            sorted_runs_.back().level == ioptions_.num_levels - 1 &&
            sorted_runs_.size() > 1;
@@ -1052,6 +1059,21 @@ Compaction* UniversalCompactionBuilder::PickCompactionToReduceSortedRuns(
     return nullptr;
   }
   size_t first_index_after = start_index + candidate_count;
+  if (candidate_count == 2 && first_index_after == sorted_runs_.size() &&
+      sorted_runs_[start_index].level == ioptions_.num_levels - 2 &&
+      sorted_runs_.back().level == ioptions_.num_levels - 1 &&
+      Compaction::OutputPlacementByUserKeyConfigured(ioptions_)) {
+    // With output placement by user key, compacting only the proximal run and
+    // the last run writes the hot keys back to the proximal run, so the
+    // picker would pick the same two runs again and again. Cold keys that
+    // newer runs merged into the proximal run then wait for one of the
+    // compactions listed in CompactionFilter::OutputPlacementMode.
+    ROCKS_LOG_BUFFER(log_buffer_,
+                     "[%s] Universal: skipping compaction of only the "
+                     "proximal and last sorted runs",
+                     cf_name_.c_str());
+    return nullptr;
+  }
   // Compression is enabled if files compacted earlier already reached
   // size ratio of compression.
   bool enable_compression = true;

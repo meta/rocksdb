@@ -1364,6 +1364,140 @@ TEST_F(CompactionServiceTest, MergeBeforeFilterRemoteWireVersions) {
   ASSERT_FALSE(decoded.per_key_placement_mismatch);
 }
 
+// With output placement by user key, compactions that can write to the
+// proximal level run locally, because remote workers do not place output by
+// user key: a worker would decline the job or write every key to the last
+// level.
+TEST_F(CompactionServiceTest, OutputPlacementByUserKeyRunsLocally) {
+  class HotKeyFilter : public CompactionFilter {
+   public:
+    const char* Name() const override { return "HotKeyFilter"; }
+    OutputPlacementMode GetOutputPlacementMode() const override {
+      return OutputPlacementMode::kByUserKey;
+    }
+    void GetOutputDecision(const Slice& user_key,
+                           OutputDecision* decision) const override {
+      if (user_key.starts_with("hot")) {
+        decision->placement = OutputPlacement::kProximalLevel;
+      }
+    }
+  };
+  HotKeyFilter filter;
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.num_levels = 7;
+  options.disable_auto_compactions = true;
+  options.last_level_temperature = Temperature::kCold;
+  options.compaction_filter = &filter;
+  ReopenWithCompactionService(&options);
+
+  std::atomic<int> local_routes{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::ShouldUseLocalCompaction:PlaceOutputByUserKeyLocal",
+      [&](void*) { local_routes.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("cold", "v1"));
+  ASSERT_OK(Put("hot", "v1"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+  ASSERT_GT(local_routes.load(), 0);
+  ASSERT_EQ(0, GetCompactionService()->GetCompactionNum());
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(1, meta.levels[5].files.size());
+  ASSERT_EQ("hot", meta.levels[5].files[0].smallestkey);
+  ASSERT_EQ("hot", meta.levels[5].files[0].largestkey);
+  ASSERT_EQ(1, meta.levels[6].files.size());
+  ASSERT_EQ("cold", meta.levels[6].files[0].smallestkey);
+  ASSERT_EQ("cold", meta.levels[6].files[0].largestkey);
+  ASSERT_EQ(Temperature::kCold, meta.levels[6].files[0].temperature);
+  ASSERT_EQ("v1", Get("hot"));
+  ASSERT_EQ("v1", Get("cold"));
+
+  // A compaction that cannot write to the proximal level still runs
+  // remotely. This one compacts a new L0 file into L4, so its output level is
+  // not the last level and it has no proximal level.
+  ASSERT_OK(Put("new", "v1"));
+  ASSERT_OK(Flush());
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(1, meta.levels[0].files.size());
+  const int local_routes_before = local_routes.load();
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(),
+                              {meta.levels[0].files[0].name},
+                              /*output_level=*/4));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(local_routes_before, local_routes.load());
+  ASSERT_EQ(1, GetCompactionService()->GetCompactionNum());
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(0, meta.levels[0].files.size());
+  ASSERT_EQ(1, meta.levels[4].files.size());
+  ASSERT_EQ("v1", Get("new"));
+}
+
+// A worker whose compaction filter places output by user key declines a job
+// with a proximal level from a primary that places output by age. Without the
+// decline, the worker would write every key to the last level. The primary
+// then runs the job locally and keeps the young keys on the proximal level.
+TEST_F(CompactionServiceTest, OutputPlacementByUserKeyWorkerDeclinesAgeJob) {
+  class HotKeyFilter : public CompactionFilter {
+   public:
+    const char* Name() const override { return "HotKeyFilter"; }
+    OutputPlacementMode GetOutputPlacementMode() const override {
+      return OutputPlacementMode::kByUserKey;
+    }
+    void GetOutputDecision(const Slice& /*user_key*/,
+                           OutputDecision* /*decision*/) const override {}
+  };
+  HotKeyFilter worker_filter;
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.num_levels = 7;
+  options.disable_auto_compactions = true;
+  options.last_level_temperature = Temperature::kCold;
+  options.preclude_last_level_data_seconds = 10000;
+  ReopenWithCompactionService(&options);
+  GetCompactionService()->SetWorkerCompactionFilter(&worker_filter, nullptr);
+
+  std::atomic<int> mismatches{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::CompactWithoutInstallation:PerKeyPlacementCheck",
+      [&](void* arg) {
+        if (*static_cast<bool*>(arg)) {
+          mismatches++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("a", "v1"));
+  ASSERT_OK(Put("b", "v1"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(1, mismatches.load());
+  // The job went to the worker, and its result was not installed.
+  MyTestCompactionService* const my_cs = GetCompactionService();
+  ASSERT_EQ(1, my_cs->GetCompactionNum());
+  ASSERT_EQ(0, my_cs->GetOnInstallationCount());
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_TRUE(result.status.IsIncomplete()) << result.status.ToString();
+  ASSERT_TRUE(result.per_key_placement_mismatch);
+  // The keys are younger than preclude_last_level_data_seconds, so the local
+  // run keeps them on the proximal level.
+  ASSERT_EQ("0,0,0,0,0,1", FilesPerLevel());
+  ASSERT_EQ(0, GetSstSizeHelper(Temperature::kCold));
+  ASSERT_EQ("v1", Get("a"));
+  ASSERT_EQ("v1", Get("b"));
+}
+
 TEST_F(CompactionServiceTest, MergeBeforeFilterLocalSubcompactions) {
   class CompletionCounter : public EventListener {
    public:

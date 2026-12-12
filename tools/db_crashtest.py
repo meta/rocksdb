@@ -1413,6 +1413,57 @@ tiered_params = {
     "default_write_temperature": lambda: random.choice(["kUnknown", "kHot", "kWarm"]),
 }
 
+# Output placement by user key (CompactionFilter::OutputPlacementMode) for
+# universal compaction. The stress compaction filter classifies keys by
+# compaction_filter_placement_by_key. RocksDB rejects the feature with the
+# options turned off below (preclude_last_level_data_seconds > 0, blob files,
+# user-defined timestamps), and test_batches_snapshots turns the filter off.
+placement_by_key_params = {
+    "compaction_style": 1,
+    "enable_compaction_filter": 1,
+    "compaction_filter_placement_by_key": lambda: random.choice([1, 1, 2, 3, 4]),
+    "preclude_last_level_data_seconds": 0,
+    "last_level_temperature": lambda: random.choice(["kCold", "kIce"]),
+    "default_write_temperature": lambda: random.choice(["kUnknown", "kHot", "kWarm"]),
+    "enable_blob_files": 0,
+    "use_blob_db": 0,
+    "enable_blob_direct_write": 0,
+    "allow_setting_blob_options_dynamically": 0,
+    "user_timestamp_size": 0,
+    "test_batches_snapshots": 0,
+    # Placement bugs that split the versions of one key need snapshots to show
+    # up. Snapshots stay on only with merge-before-filter, no removal and no
+    # atomic replace ingestion (see finalize_and_sanitize()).
+    "merge_before_compaction_filter": lambda: random.choice([0, 1, 1]),
+    "merge_before_filter_remove_deleted": lambda: random.choice([0, 0, 0, 1]),
+}
+
+
+def sanitize_placement_by_key(dest_params):
+    # Keeps a run with placement by user key valid after other profiles and
+    # command line options are merged.
+    if dest_params.get("compaction_filter_placement_by_key", 0) == 0:
+        return
+    randomized_keys = (
+        "compaction_filter_placement_by_key",
+        "last_level_temperature",
+        "default_write_temperature",
+        "merge_before_compaction_filter",
+        "merge_before_filter_remove_deleted",
+    )
+    for k, v in placement_by_key_params.items():
+        if k not in randomized_keys:
+            dest_params[k] = v
+    if dest_params.get("num_levels", 7) < 3:
+        dest_params["num_levels"] = 3
+    # Each of these turns enable_compaction_filter off later in
+    # finalize_and_sanitize(), and placement by user key needs the filter.
+    dest_params["sync_fault_injection"] = 0
+    dest_params["disable_wal"] = 0
+    dest_params["manual_wal_flush_one_in"] = 0
+    dest_params["best_efforts_recovery"] = 0
+
+
 multiops_txn_params = {
     "test_cf_consistency": 0,
     "test_batches_snapshots": 0,
@@ -1570,6 +1621,7 @@ def resolve_atomic_replace_on_close(params, args, unknown_params):
 def finalize_and_sanitize(src_params):
     dest_params = {k: v() if callable(v) else v for (k, v) in src_params.items()}
     apply_cache_and_write_buffer_size_multiplier(dest_params)
+    sanitize_placement_by_key(dest_params)
     # inplace_update_support is fixed for the whole series, so turn off the
     # features incompatible with it in every run rather than turning it off in
     # some runs. Profiles that cannot be turned off here must have been ruled
@@ -2383,6 +2435,22 @@ def finalize_and_sanitize(src_params):
         if dest_params.get("read_index", -1) > 0:
             dest_params["read_index"] = -1
 
+    if (
+        dest_params.get("compaction_filter_placement_by_key", 0) > 0
+        and dest_params.get("enable_compaction_filter", 0) != 1
+    ):
+        raise ValueError("placement by key lost enable_compaction_filter")
+    if (
+        dest_params.get("compaction_filter_placement_by_key", 0) > 0
+        and dest_params.get("remote_compaction_worker_threads", 0) > 0
+    ):
+        # Remote compaction with standalone range deletion file filtering can
+        # fail VerifyInputRecordCount(). This is an existing bug, not specific
+        # to placement by user key, but these runs hit it often in local
+        # testing, so keep it out of them.
+        # TODO: remove after that bug is fixed.
+        dest_params["test_ingest_standalone_range_deletion_one_in"] = 0
+
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on
     # after `skip_verifydb` was decided.
@@ -2425,6 +2493,14 @@ def gen_cmd_params(args, unknown_params=None):
         params.update(multiops_txn_params)
     if args.test_tiered_storage:
         params.update(tiered_params)
+    if args.test_placement_by_key:
+        params.update(placement_by_key_params)
+        # Fixed for the series, so every run of the series uses the same
+        # levels and the same hot keys.
+        params["num_levels"] = random.choice([3, 4, 5, 7])
+        params["compaction_filter_placement_by_key"] = random.choice(
+            [1, 1, 2, 3, 4]
+        )
     if args.test_full_external_table:
         params.update(full_external_table_params)
 
@@ -2433,6 +2509,7 @@ def gen_cmd_params(args, unknown_params=None):
     if (
         not args.test_best_efforts_recovery
         and not args.test_tiered_storage
+        and not args.test_placement_by_key
         and not args.test_full_external_table
         and args.test_type != "liveness"
         and not args.cf_lifecycle
@@ -2479,6 +2556,7 @@ def gen_cmd_params(args, unknown_params=None):
     if (
         params["compaction_style"] == 1
         and not args.test_tiered_storage
+        and not args.test_placement_by_key
         and random.randint(0, 1) == 1
     ):
         # Single-level universal has a lot of special logic. num_levels must
@@ -2619,6 +2697,7 @@ def gen_cmd(params, unknown_params):
                 "test_multiops_txn",
                 "stress_cmd",
                 "test_tiered_storage",
+                "test_placement_by_key",
                 "test_full_external_table",
                 "cleanup_cmd",
                 "print_stderr_separately",
@@ -3387,7 +3466,11 @@ def whitebox_crash_main(args, unknown_args):
             }
             # Single level universal has a lot of special logic. Ensure we cover
             # it sometimes.
-            if not args.test_tiered_storage and random.randint(0, 1) == 1:
+            if (
+                not args.test_tiered_storage
+                and not args.test_placement_by_key
+                and random.randint(0, 1) == 1
+            ):
                 additional_opts["num_levels"] = 1
         elif check_mode == 2:
             # normal run with FIFO compaction mode
@@ -3404,6 +3487,9 @@ def whitebox_crash_main(args, unknown_args):
             # requires num_levels == 1 and non-tiered operates that way.
             if args.test_tiered_storage:
                 additional_opts["num_levels"] = 1
+            if args.test_placement_by_key:
+                # FIFO is rejected with placement by user key.
+                additional_opts["compaction_style"] = 1
         else:
             # normal run
             additional_opts = {
@@ -3508,6 +3594,7 @@ def main():
     parser.add_argument("--test_multiops_txn", action="store_true")
     parser.add_argument("--stress_cmd")
     parser.add_argument("--test_tiered_storage", action="store_true")
+    parser.add_argument("--test_placement_by_key", action="store_true")
     parser.add_argument("--test_full_external_table", action="store_true")
     parser.add_argument("--cleanup_cmd")  # ignore old option for now
     parser.add_argument("--print_stderr_separately", action="store_true", default=False)
@@ -3535,6 +3622,7 @@ def main():
         + list(cf_consistency_params.items())
         + list(cf_lifecycle_params.items())
         + list(tiered_params.items())
+        + [("compaction_filter_placement_by_key", 1)]
         + list(full_external_table_params.items())
         + list(txn_params.items())
         + list(optimistic_txn_params.items())

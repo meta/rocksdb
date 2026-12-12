@@ -365,7 +365,10 @@ Compaction::Compaction(
               ? Compaction::kInvalidLevel
               : EvaluateProximalLevel(vstorage, mutable_cf_options_,
                                       immutable_options_, start_level_,
-                                      output_level_)) {
+                                      output_level_)),
+      places_output_by_user_key_(
+          proximal_level_ != kInvalidLevel &&
+          OutputPlacementByUserKeyConfigured(immutable_options_)) {
   MarkFilesBeingCompacted(true);
   if (max_subcompactions_ == 0) {
     max_subcompactions_ = _mutable_db_options.max_subcompactions;
@@ -609,6 +612,12 @@ bool Compaction::IsTrivialMove() const {
 
   if (compaction_reason_ == CompactionReason::kChangeTemperature) {
     // Changing temperature usually requires rewriting the file.
+    return false;
+  }
+
+  if (places_output_by_user_key_) {
+    // A moved file would keep its hot keys on the last level. Rewrite it so
+    // that GetOutputDecision() can move them to the proximal level.
     return false;
   }
 
@@ -1110,7 +1119,8 @@ int Compaction::EvaluateProximalLevel(
   }
 
   bool supports_per_key_placement =
-      mutable_cf_options.preclude_last_level_data_seconds > 0;
+      mutable_cf_options.preclude_last_level_data_seconds > 0 ||
+      OutputPlacementByUserKeyConfigured(immutable_options);
 
   // it could be overridden by unittest
   TEST_SYNC_POINT_CALLBACK("Compaction::SupportsPerKeyPlacement:Enabled",
@@ -1120,6 +1130,45 @@ int Compaction::EvaluateProximalLevel(
   }
 
   return proximal_level;
+}
+
+CompactionFilter::OutputPlacementMode
+Compaction::GetConfiguredOutputPlacementMode(
+    const CompactionFilter* compaction_filter,
+    const CompactionFilterFactory* compaction_filter_factory) {
+  if (compaction_filter != nullptr) {
+    return compaction_filter->GetOutputPlacementMode();
+  }
+  if (compaction_filter_factory != nullptr) {
+    return compaction_filter_factory->GetOutputPlacementMode();
+  }
+  return CompactionFilter::OutputPlacementMode::kDefault;
+}
+
+bool Compaction::OutputPlacementByUserKeyConfigured(
+    const ImmutableOptions& immutable_options) {
+  return immutable_options.compaction_style == kCompactionStyleUniversal &&
+         GetConfiguredOutputPlacementMode(
+             immutable_options.compaction_filter,
+             immutable_options.compaction_filter_factory.get()) ==
+             CompactionFilter::OutputPlacementMode::kByUserKey;
+}
+
+bool Compaction::InputsMayHaveRangeDeletions() const {
+  size_t num_input_files = 0;
+  for (const auto& input_level : inputs_) {
+    num_input_files += input_level.files.size();
+  }
+  if (input_table_properties_.size() != num_input_files) {
+    return true;
+  }
+  for (const auto& file_and_props : input_table_properties_) {
+    if (file_and_props.second == nullptr ||
+        file_and_props.second->num_range_deletions > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void Compaction::FilterInputsForCompactionIterator() {

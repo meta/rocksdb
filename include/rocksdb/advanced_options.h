@@ -1058,6 +1058,11 @@ struct AdvancedColumnFamilyOptions {
   //  and a typical setting is the last level is cold tier which is likely not
   //  size constrained, the size amp is going to be only for non-last levels.
   //
+  // Note: must be 0 when the compaction filter or its factory places output
+  //  by user key (CompactionFilter::OutputPlacementMode::kByUserKey), which
+  //  is a separate way to keep data out of the last level. DB open, column
+  //  family creation and SetOptions() return NotSupported otherwise.
+  //
   // Default: 0 (disable the feature)
   //
   // Dynamically changeable through the SetOptions() API
