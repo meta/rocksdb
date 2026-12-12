@@ -57,6 +57,24 @@ struct DbStressMergeFilterCounters {
   }
 };
 
+// Returns true when output placement by user key keeps `key_num` out of the
+// last level (see FLAGS_compaction_filter_placement_by_key). The answer depends
+// only on the key number, so every compaction gives a key the same answer.
+// Mode 1 mixes hot and cold keys in every small key range. Mode 2 makes hot
+// ranges of 64 keys between cold ranges of 128 keys, so the files on each
+// level hold runs of one kind of key, as when hot data is a key range. The
+// size of 64 keys is an arbitrary choice.
+inline bool DbStressIsHotKeyNum(uint64_t key_num, uint32_t mode) {
+  switch (mode) {
+    case 2:
+      return (key_num / 64) % 3 == 0;
+    case 3:
+      return true;
+    default:
+      return key_num % 3 == 0;
+  }
+}
+
 inline DbStressMergeFilterCounters& GetDbStressMergeFilterCounters() {
   static DbStressMergeFilterCounters counters;
   return counters;
@@ -81,15 +99,33 @@ inline DbStressMergeFilterCounters& GetDbStressMergeFilterCounters() {
 class DbStressCompactionFilter : public CompactionFilter {
  public:
   DbStressCompactionFilter(SharedState* state, int cf_id,
-                           bool is_full_compaction)
+                           bool is_full_compaction, bool place_by_key)
       : state_(state),
         cf_id_(cf_id),
         is_full_compaction_(is_full_compaction),
+        place_by_key_(place_by_key),
         merge_order_(FLAGS_merge_before_compaction_filter
                          ? MergeOrder::kMergeBeforeFilter
                          : MergeOrder::kFilterBeforeMerge) {}
 
   MergeOrder GetMergeOrder() const override { return merge_order_; }
+
+  OutputPlacementMode GetOutputPlacementMode() const override {
+    return place_by_key_ ? OutputPlacementMode::kByUserKey
+                         : OutputPlacementMode::kDefault;
+  }
+
+  void GetOutputDecision(const Slice& user_key,
+                         OutputDecision* decision) const override {
+    uint64_t key_num = 0;
+    if (!ParseKey(user_key, &key_num)) {
+      return;
+    }
+    if (DbStressIsHotKeyNum(key_num,
+                            FLAGS_compaction_filter_placement_by_key)) {
+      decision->placement = OutputPlacement::kProximalLevel;
+    }
+  }
 
   Decision FilterV2(int /*level*/, const Slice& key, ValueType value_type,
                     const Slice& existing_value, std::string* new_value,
@@ -223,6 +259,7 @@ class DbStressCompactionFilter : public CompactionFilter {
   SharedState* const state_;
   const int cf_id_;
   const bool is_full_compaction_;
+  const bool place_by_key_;
   const MergeOrder merge_order_;
 };
 
@@ -236,6 +273,13 @@ class DbStressCompactionFilterFactory : public CompactionFilterFactory {
 
   CompactionFilter::MergeOrder GetMergeOrder() const override {
     return merge_order_;
+  }
+
+  CompactionFilter::OutputPlacementMode GetOutputPlacementMode()
+      const override {
+    return FLAGS_compaction_filter_placement_by_key > 0
+               ? CompactionFilter::OutputPlacementMode::kByUserKey
+               : CompactionFilter::OutputPlacementMode::kDefault;
   }
 
   void SetSharedState(SharedState* state) {
@@ -253,8 +297,15 @@ class DbStressCompactionFilterFactory : public CompactionFilterFactory {
               "table file creation\n");
       std::abort();
     }
-    return std::unique_ptr<CompactionFilter>(new DbStressCompactionFilter(
-        state_, context.column_family_id, context.is_full_compaction));
+    // Mode 4 makes every 10th filter report kDefault. This covers the case
+    // where a factory filter does not place by user key, so the compaction or
+    // subcompaction that uses it writes every key to the last level.
+    const bool place_by_key = FLAGS_compaction_filter_placement_by_key > 0 &&
+                              !(FLAGS_compaction_filter_placement_by_key == 4 &&
+                                ++num_created_filters_ % 10 == 0);
+    return std::unique_ptr<CompactionFilter>(
+        new DbStressCompactionFilter(state_, context.column_family_id,
+                                     context.is_full_compaction, place_by_key));
   }
 
   const char* Name() const override {
@@ -264,6 +315,7 @@ class DbStressCompactionFilterFactory : public CompactionFilterFactory {
  private:
   port::Mutex state_mutex_;
   SharedState* state_;
+  uint64_t num_created_filters_ = 0;
   const CompactionFilter::MergeOrder merge_order_;
 };
 

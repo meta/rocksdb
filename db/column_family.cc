@@ -1558,6 +1558,100 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
   }
 }
 
+namespace {
+// Checks the options of a column family whose compaction filter or factory
+// places compaction output by user key. See
+// CompactionFilter::OutputPlacementMode for why each combination is rejected.
+Status ValidateOutputPlacementByUserKey(const DBOptions& db_options,
+                                        const ColumnFamilyOptions& cf_options) {
+  using Mode = CompactionFilter::OutputPlacementMode;
+  const CompactionFilter* filter = cf_options.compaction_filter;
+  const CompactionFilterFactory* factory =
+      cf_options.compaction_filter_factory.get();
+  const Mode mode =
+      Compaction::GetConfiguredOutputPlacementMode(filter, factory);
+  if (filter != nullptr && factory != nullptr &&
+      filter->GetOutputPlacementMode() != factory->GetOutputPlacementMode()) {
+    return Status::InvalidArgument(
+        "Compaction filter and factory report different output placement "
+        "modes, but they must report the same mode");
+  }
+  if (mode != Mode::kByUserKey) {
+    return Status::OK();
+  }
+  if (filter == nullptr && !factory->ShouldFilterTableFileCreation(
+                               TableFileCreationReason::kCompaction)) {
+    // The factory would never create a filter for compaction, so no key could
+    // ever be placed by user key.
+    return Status::InvalidArgument(
+        "Output placement by user key needs a factory that creates filters "
+        "for compaction, because otherwise no key could ever be placed by "
+        "user key");
+  }
+  // Placement by age and by user key would need a combined rule.
+  if (cf_options.preclude_last_level_data_seconds > 0) {
+    return Status::NotSupported(
+        "Output placement by user key does not support "
+        "preclude_last_level_data_seconds > 0, because placement by age and "
+        "by user key would need a combined rule");
+  }
+  // The mode is designed and tested only for universal compaction, and its
+  // picker changes are universal only.
+  if (cf_options.compaction_style != kCompactionStyleUniversal) {
+    return Status::NotSupported(
+        "Output placement by user key supports only universal compaction, "
+        "because the mode and its picker changes are designed and tested "
+        "only for universal compaction");
+  }
+  // Incremental size amplification compacts proximal files into the last
+  // level without the newer sorted runs. Placement writes the hot keys back
+  // to the proximal level, so the size amplification stays the same and the
+  // same files would be picked again and again.
+  if (cf_options.compaction_options_universal.incremental) {
+    return Status::NotSupported(
+        "Output placement by user key does not support "
+        "compaction_options_universal.incremental, because placement writes "
+        "the hot keys back to the proximal level, so incremental size "
+        "amplification would pick the same proximal level files again and "
+        "again");
+  }
+  // With fewer levels, the proximal level would be L0 or would not exist,
+  // and placement never uses L0 as the proximal level.
+  if (cf_options.num_levels < 3) {
+    return Status::NotSupported(
+        "Output placement by user key requires num_levels >= 3, because "
+        "with fewer levels the proximal level would be L0 or would not "
+        "exist");
+  }
+  // Ingest behind reserves the last level for ingested files, so compactions
+  // never write to the last level.
+  if (db_options.allow_ingest_behind || cf_options.cf_allow_ingest_behind) {
+    return Status::NotSupported(
+        "Output placement by user key does not support ingest behind, "
+        "because the last level is reserved for ingested files");
+  }
+  // Only the last-level output writes blob files and counts blob garbage, so
+  // blob values of keys placed on the proximal level would not be tracked.
+  if (cf_options.enable_blob_files) {
+    return Status::NotSupported(
+        "Output placement by user key does not support blob files, because "
+        "only the last-level output writes blob files and counts blob "
+        "garbage");
+  }
+  // With user-defined timestamps, the user key that a compaction passes
+  // includes the timestamp, so the entries of one key could get separate
+  // decisions.
+  if (cf_options.comparator->timestamp_size() > 0) {
+    return Status::NotSupported(
+        "Output placement by user key does not support user-defined "
+        "timestamps, because the user key that a compaction passes includes "
+        "the timestamp, so the entries of one key could get separate "
+        "decisions");
+  }
+  return Status::OK();
+}
+}  // namespace
+
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
   Status s;
@@ -1737,6 +1831,11 @@ Status ColumnFamilyData::ValidateOptions(
         }
       }
     }
+  }
+
+  s = ValidateOutputPlacementByUserKey(db_options, cf_options);
+  if (!s.ok()) {
+    return s;
   }
 
   if (cf_options.compaction_style == kCompactionStyleUniversal) {

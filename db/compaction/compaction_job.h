@@ -459,8 +459,12 @@ class CompactionJob {
       SubcompactionState* sub_compact, SubcompactionKeyBoundaries& boundaries,
       BlobFileBuilder* blob_file_builder,
       const BlobCountingIterator* blob_counter);
+
+  // `placement_filter` is the compaction filter that chooses the output level
+  // of each user key, or null when the level is chosen by sequence number.
   Status ProcessKeyValue(SubcompactionState* sub_compact, ColumnFamilyData* cfd,
                          CompactionIterator* c_iter,
+                         const CompactionFilter* placement_filter,
                          const CompactionFileOpenFunc& open_file_func,
                          const CompactionFileCloseFunc& close_file_func,
                          bool defer_blob_output_preparation,
@@ -588,6 +592,11 @@ class CompactionJob {
   // key has bigger (newer) sequence number than this, it will be precluded from
   // the last level (output to proximal level).
   SequenceNumber proximal_after_seqno_ = kMaxSequenceNumber;
+
+  // True when subcompactions place point entries by user key.
+  // RunSubcompactions() sets it before the subcompactions start, from
+  // PlacesOutputByUserKey() and the range deletion and blob checks there.
+  bool user_key_placement_active_ = false;
 
   // Options File Number used for Remote Compaction
   // Setting this requires DBMutex.

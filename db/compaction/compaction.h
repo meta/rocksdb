@@ -25,6 +25,7 @@
 #include "options/cf_options.h"
 #include "options/db_options.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_filter.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/db.h"
@@ -444,6 +445,22 @@ class Compaction {
   // Return true if the compaction supports per_key_placement
   bool SupportsPerKeyPlacement() const;
 
+  // Returns true when this compaction can write to the proximal level and
+  // chooses the level of each user key with the compaction filter's
+  // GetOutputDecision() (see CompactionFilter::OutputPlacementMode). It is
+  // fixed when the compaction is created. The compaction can still write
+  // every key to the last level: when an input has a range deletion or
+  // references blob files, or the compaction repairs missing blob references
+  // (see CompactionJob::RunSubcompactions()), or when a subcompaction's filter
+  // does not place output by user key.
+  bool PlacesOutputByUserKey() const { return places_output_by_user_key_; }
+
+  // Returns true when any input file may contain a range deletion: its table
+  // properties count one, or the input table properties could not be loaded.
+  // Reads only the cached input table properties, so call it after
+  // GetOrInitInputTableProperties().
+  bool InputsMayHaveRangeDeletions() const;
+
   // Get per_key_placement proximal output level, which is `last_level - 1`
   // if per_key_placement feature is supported. Otherwise, return -1.
   int GetProximalLevel() const;
@@ -539,6 +556,21 @@ class Compaction {
                                    const ImmutableOptions& immutable_options,
                                    const int start_level,
                                    const int output_level);
+
+  // Returns the output placement mode that a column family configures with
+  // its compaction filter or factory. The compaction filter takes precedence
+  // over the factory, as it does for filtering.
+  static CompactionFilter::OutputPlacementMode GetConfiguredOutputPlacementMode(
+      const CompactionFilter* compaction_filter,
+      const CompactionFilterFactory* compaction_filter_factory);
+
+  // Returns true when compactions of the column family place output by user
+  // key: universal compaction with a compaction filter or factory that
+  // reports CompactionFilter::OutputPlacementMode::kByUserKey. It calls
+  // GetOutputPlacementMode(), which the API requires to be cheap and
+  // non-blocking, so callers may hold the DB mutex.
+  static bool OutputPlacementByUserKeyConfigured(
+      const ImmutableOptions& immutable_options);
 
   static bool OutputToNonZeroMaxOutputLevel(int output_level,
                                             int max_output_level) {
@@ -722,6 +754,9 @@ class Compaction {
   // only set when per_key_placement feature is enabled, -1 (kInvalidLevel)
   // means not supported.
   const int proximal_level_;
+
+  // See PlacesOutputByUserKey().
+  const bool places_output_by_user_key_;
 
   // Key range for proximal level output
   // includes timestamp if user-defined timestamp is enabled.
