@@ -182,6 +182,19 @@ class TransactionBaseImpl : public Transaction {
     return Merge(nullptr, key, value);
   }
 
+  Status MergeEntity(ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns,
+                     bool assume_tracked = false) override {
+    Status s = CheckMergeEntityColumnFamily(column_family);
+    if (!s.ok()) {
+      return s;
+    }
+    const bool do_validate = !assume_tracked;
+
+    return MergeEntityImpl(column_family, key, columns, do_validate,
+                           assume_tracked);
+  }
+
   Status Delete(ColumnFamilyHandle* column_family, const Slice& key,
                 const bool assume_tracked = false) override;
   Status Delete(const Slice& key) override { return Delete(nullptr, key); }
@@ -225,6 +238,20 @@ class TransactionBaseImpl : public Transaction {
                         const Slice& value) override;
   Status MergeUntracked(const Slice& key, const Slice& value) override {
     return MergeUntracked(nullptr, key, value);
+  }
+
+  Status MergeEntityUntracked(ColumnFamilyHandle* column_family,
+                              const Slice& key,
+                              const WideColumns& columns) override {
+    Status s = CheckMergeEntityColumnFamily(column_family);
+    if (!s.ok()) {
+      return s;
+    }
+    constexpr bool do_validate = false;
+    constexpr bool assume_tracked = false;
+
+    return MergeEntityImpl(column_family, key, columns, do_validate,
+                           assume_tracked);
   }
 
   Status DeleteUntracked(ColumnFamilyHandle* column_family,
@@ -358,6 +385,17 @@ class TransactionBaseImpl : public Transaction {
                          const WideColumns& columns, bool do_validate,
                          bool assume_tracked);
 
+  // Checks that `column_family` (the default column family if nullptr) can
+  // take an entity merge operand: it must have no user-defined timestamps
+  // (InvalidArgument otherwise, as WriteBatch::MergeEntity() returns) and a
+  // merge operator that supports entity operands (NotSupported otherwise).
+  // MergeEntity() and MergeEntityUntracked() call it before they lock or
+  // track the key, so a misconfigured column family fails at once and leaves
+  // the transaction unchanged. Recovery of a prepared transaction does not
+  // call it (it calls MergeEntityImpl() directly), so a reopen with a merge
+  // operator without support still recovers the transaction.
+  Status CheckMergeEntityColumnFamily(ColumnFamilyHandle* column_family) const;
+
   // Add a key to the list of tracked keys.
   //
   // seqno is the earliest seqno this key was involved with this transaction.
@@ -438,6 +476,14 @@ class TransactionBaseImpl : public Transaction {
 
   // Records writes pending in this transaction
   WriteBatchWithIndex write_batch_;
+  // True once the batch can hold writes that did not go through the
+  // transaction APIs: after GetWriteBatch() or RebuildFromWriteBatch() (also
+  // used to recover a prepared transaction). It stays true for the life of
+  // this object, because the caller can keep the pointer from
+  // GetWriteBatch(). WriteCommittedTxn checks the column families of entity
+  // merge operands again at Prepare() and at a commit without prepare, only
+  // when it is true.
+  bool batch_accessed_directly_ = false;
 
   // For Pessimistic Transactions this is the set of acquired locks.
   // Optimistic Transactions will keep note the requested locks (not actually

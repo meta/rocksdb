@@ -581,6 +581,28 @@ Status TransactionBaseImpl::PutEntityImpl(ColumnFamilyHandle* column_family,
   return Status::OK();
 }
 
+Status TransactionBaseImpl::CheckMergeEntityColumnFamily(
+    ColumnFamilyHandle* column_family) const {
+  ColumnFamilyHandle* const cfh =
+      column_family ? column_family : db_->DefaultColumnFamily();
+  if (cfh->GetComparator()->timestamp_size() > 0) {
+    return Status::InvalidArgument(
+        "Cannot call this method on column family enabling timestamp");
+  }
+  const MergeOperator* const merge_operator =
+      static_cast_with_check<ColumnFamilyHandleImpl>(cfh)
+          ->cfd()
+          ->ioptions()
+          .merge_operator.get();
+  if (merge_operator == nullptr || !merge_operator->SupportsEntityOperands()) {
+    return Status::NotSupported(
+        "MergeEntity requires a merge operator that supports entity "
+        "operands, column family: " +
+        cfh->GetName());
+  }
+  return Status::OK();
+}
+
 Status TransactionBaseImpl::MergeEntityImpl(ColumnFamilyHandle* column_family,
                                             const Slice& key,
                                             const WideColumns& columns,
@@ -826,6 +848,7 @@ void TransactionBaseImpl::PutLogData(const Slice& blob) {
 }
 
 WriteBatchWithIndex* TransactionBaseImpl::GetWriteBatch() {
+  batch_accessed_directly_ = true;
   return &write_batch_;
 }
 
@@ -919,6 +942,7 @@ void TransactionBaseImpl::UndoGetForUpdate(ColumnFamilyHandle* column_family,
 }
 
 Status TransactionBaseImpl::RebuildFromWriteBatch(WriteBatch* src_batch) {
+  batch_accessed_directly_ = true;
   struct IndexedWriteBatchBuilder : public WriteBatch::Handler {
     Transaction* txn_;
     DBImpl* db_;

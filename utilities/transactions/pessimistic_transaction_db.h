@@ -77,16 +77,13 @@ class PessimisticTransactionDB : public TransactionDB {
   Status Merge(const WriteOptions& options, ColumnFamilyHandle* column_family,
                const Slice& key, const Slice& value) override;
 
-  // Forwarding to the base DB would skip the key locks of this DB, so
-  // DB::MergeEntity() is not supported in a pessimistic transaction DB.
+  // Writes the entity merge operand in an internal transaction, as Merge()
+  // does. WritePrepared and WriteUnprepared transaction DBs return
+  // NotSupported (see WritePreparedTxn::MergeEntityUntracked()).
   using StackableDB::MergeEntity;
-  Status MergeEntity(const WriteOptions& /* options */,
-                     ColumnFamilyHandle* /* column_family */,
-                     const Slice& /* key */,
-                     const WideColumns& /* columns */) override {
-    return Status::NotSupported(
-        "MergeEntity is not supported by PessimisticTransactionDB");
-  }
+  Status MergeEntity(const WriteOptions& options,
+                     ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
 
   using TransactionDB::Write;
   Status Write(const WriteOptions& opts, WriteBatch* updates) override;

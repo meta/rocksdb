@@ -749,9 +749,10 @@ class DB {
   // returns.
   //
   // On a column family with user-defined timestamps, this returns
-  // InvalidArgument, like PutEntity(). In TTL DBs and in pessimistic
-  // transaction DBs (WriteCommitted, WritePrepared and WriteUnprepared), it
-  // returns NotSupported.
+  // InvalidArgument, like PutEntity() (a TransactionDB returns NotSupported,
+  // as for its other writes to such a column family). In TTL DBs, the stacked
+  // BlobDB, read-only, secondary and compacted DBs, and WritePrepared and
+  // WriteUnprepared transaction DBs, it returns NotSupported.
   //
   // Returns OK on success, and a non-OK status on error.
   virtual Status MergeEntity(const WriteOptions& options,
