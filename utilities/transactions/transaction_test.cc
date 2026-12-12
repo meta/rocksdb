@@ -25,6 +25,7 @@
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "table/mock_table.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -7740,6 +7741,219 @@ TEST_P(TransactionTest, PutEntityRecovery) {
         db->GetEntity(ReadOptions(), db->DefaultColumnFamily(), foo, &columns));
     ASSERT_EQ(columns.columns(), foo_columns);
   }
+}
+
+// WritePrepared and WriteUnprepared transactions do not support entity merge
+// operands. An entity operand written directly to the batch of a transaction
+// makes Prepare() fail before the transaction state changes and before the
+// WAL write, so Rollback() works, and the DB can still be reopened and holds
+// nothing of the transaction.
+TEST_P(TransactionTest, MergeEntityRejectedByWritePreparedPrepare) {
+  const TxnDBWritePolicy write_policy = std::get<2>(GetParam());
+  if (write_policy == TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test only WritePrepared and WriteUnprepared");
+    return;
+  }
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpen());
+  ColumnFamilyHandle* const cfh = db->DefaultColumnFamily();
+  {
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName("xid"));
+    ASSERT_OK(txn->Put(cfh, "x", "v"));
+    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(cfh, "a",
+                                                                 {{"c", "1"}}));
+    ASSERT_EQ(Status::Code::kNotSupported, txn->Prepare().code());
+    ASSERT_EQ(Transaction::STARTED, txn->GetState());
+    ASSERT_OK(txn->Rollback());
+  }
+  ASSERT_OK(ReOpenNoDelete());
+  std::string value;
+  ASSERT_TRUE(db->Get(ReadOptions(), "x", &value).IsNotFound());
+  ASSERT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+}
+
+// A WriteCommitted transaction with an entity merge operand written directly
+// to its batch, for a column family whose merge operator does not support
+// entity operands, fails Prepare() and a commit without prepare with
+// NotSupported before its state changes. So a retry gets the same error, and
+// Rollback() works. The other errors of Prepare() and Commit() come first.
+TEST_P(TransactionTest, MergeEntityRawRecordFailsWriteCommittedPrepare) {
+  const TxnDBWritePolicy write_policy = std::get<2>(GetParam());
+  if (write_policy != TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test only WriteCommitted");
+    return;
+  }
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(ReOpen());
+  ColumnFamilyHandle* const cfh = db->DefaultColumnFamily();
+  for (const bool prepare : {true, false}) {
+    SCOPED_TRACE("prepare=" + std::to_string(prepare));
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->Put(cfh, "x", "v"));
+    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(cfh, "a",
+                                                                 {{"c", "1"}}));
+    // The other errors of Prepare() and Commit() come before the check of
+    // the entity operand: a missing name, and a non-empty commit-time batch in
+    // a commit without prepare.
+    if (prepare) {
+      ASSERT_TRUE(txn->Prepare().IsInvalidArgument());
+    } else {
+      ASSERT_OK(txn->GetCommitTimeWriteBatch()->Put(cfh, "y", "v"));
+      ASSERT_TRUE(txn->Commit().IsInvalidArgument());
+      txn->GetCommitTimeWriteBatch()->Clear();
+    }
+    ASSERT_OK(txn->SetName("xid"));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const Status s = prepare ? txn->Prepare() : txn->Commit();
+      ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+      ASSERT_EQ(Transaction::STARTED, txn->GetState());
+    }
+    ASSERT_OK(txn->Rollback());
+  }
+  std::string value;
+  ASSERT_TRUE(db->Get(ReadOptions(), cfh, "x", &value).IsNotFound());
+  ASSERT_TRUE(db->Get(ReadOptions(), cfh, "a", &value).IsNotFound());
+}
+
+// In WritePrepared and WriteUnprepared DBs, an entity merge operand written
+// directly to the batch of a transaction after Prepare() is never written to
+// the DB: Commit() writes only the commit marker, and Rollback() works. The
+// fixture sets rollback_merge_operands. With this option, Rollback() restores
+// the key of each plain merge operand by reading it and writing it back,
+// which would drop the non-default columns of an entity. The test checks that
+// Rollback() leaves the columns of the existing entity at the key of the
+// entity operand unchanged.
+TEST_P(TransactionTest, MergeEntityRawRecordAfterWritePreparedPrepare) {
+  const TxnDBWritePolicy write_policy = std::get<2>(GetParam());
+  if (write_policy == TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test only WritePrepared and WriteUnprepared");
+    return;
+  }
+  ASSERT_TRUE(txn_db_options.rollback_merge_operands);
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpen());
+  ColumnFamilyHandle* const cfh = db->DefaultColumnFamily();
+  const WideColumns existing{{kDefaultWideColumnName, "d"}, {"c", "0"}};
+  ASSERT_OK(db->PutEntity(WriteOptions(), cfh, "a", existing));
+  for (const bool commit : {true, false}) {
+    SCOPED_TRACE("commit=" + std::to_string(commit));
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName(commit ? "xid1" : "xid2"));
+    ASSERT_OK(txn->Put(cfh, commit ? "x1" : "x2", "v"));
+    ASSERT_OK(txn->Prepare());
+    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(cfh, "a",
+                                                                 {{"c", "1"}}));
+    if (commit) {
+      ASSERT_OK(txn->Commit());
+    } else {
+      ASSERT_OK(txn->Rollback());
+    }
+  }
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), cfh, "x1", &value));
+  ASSERT_EQ("v", value);
+  ASSERT_TRUE(db->Get(ReadOptions(), cfh, "x2", &value).IsNotFound());
+  PinnableWideColumns columns;
+  ASSERT_OK(db->GetEntity(ReadOptions(), cfh, "a", &columns));
+  ASSERT_EQ(existing, columns.columns());
+}
+
+// A WriteCommitted transaction with commit_bypass_memtable commits normally,
+// without ingesting its batch as a memtable, when its indexed batch
+// (WriteBatchWithIndex::MergeEntity()) or its commit-time batch holds an
+// entity merge operand. The operand is read back.
+TEST_P(TransactionTest, MergeEntityDisablesCommitBypassMemtable) {
+  const TxnDBWritePolicy write_policy = std::get<2>(GetParam());
+  if (write_policy != TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("commit_bypass_memtable is WriteCommitted only");
+    return;
+  }
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpen());
+  ColumnFamilyHandle* const cfh = db->DefaultColumnFamily();
+  ASSERT_OK(db->Put(WriteOptions(), "a", "base"));
+
+  bool bypass_memtable = true;
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteCommittedTxn::CommitInternal:bypass_memtable",
+      [&](void* arg) { bypass_memtable = *static_cast<bool*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (const bool in_commit_time_batch : {false, true}) {
+    SCOPED_TRACE("in_commit_time_batch=" +
+                 std::to_string(in_commit_time_batch));
+    const std::string column = in_commit_time_batch ? "c2" : "c1";
+    TransactionOptions txn_options;
+    txn_options.commit_bypass_memtable = true;
+    std::unique_ptr<Transaction> txn(
+        db->BeginTransaction(WriteOptions(), txn_options));
+    ASSERT_OK(txn->SetName("xid"));
+    ASSERT_OK(txn->Put(cfh, "x", "v"));
+    if (in_commit_time_batch) {
+      ASSERT_OK(txn->GetCommitTimeWriteBatch()->MergeEntity(cfh, "a",
+                                                            {{column, "1"}}));
+    } else {
+      ASSERT_OK(txn->GetWriteBatch()->MergeEntity(cfh, "a", {{column, "1"}}));
+    }
+    ASSERT_OK(txn->Prepare());
+    bypass_memtable = true;
+    ASSERT_OK(txn->Commit());
+    ASSERT_FALSE(bypass_memtable);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), cfh, "x", &value));
+  ASSERT_EQ("v", value);
+  PinnableWideColumns columns;
+  ASSERT_OK(db->GetEntity(ReadOptions(), cfh, "a", &columns));
+  ASSERT_EQ((WideColumns{{"", "base"}, {"c1", "1"}, {"c2", "1"}}),
+            columns.columns());
+}
+
+// A WriteCommitted transaction can hold an entity merge operand that the
+// caller wrote directly to its batch (GetWriteBatch()->GetWriteBatch()). After
+// a reopen, the recovered prepared transaction holds the operand in its
+// indexed batch, and its commit writes the operand.
+TEST_P(TransactionTest, MergeEntityRawRecordInRecoveredPreparedTxn) {
+  const TxnDBWritePolicy write_policy = std::get<2>(GetParam());
+  if (write_policy != TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Entity merge operands are WriteCommitted only");
+    return;
+  }
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "base"));
+  {
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName("xid"));
+    ASSERT_OK(txn->Put(db->DefaultColumnFamily(), "x", "v"));
+    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+        db->DefaultColumnFamily(), "a", {{"c", "1"}}));
+    ASSERT_OK(txn->Prepare());
+  }
+
+  ASSERT_OK(ReOpenNoDelete());
+  ColumnFamilyHandle* const cfh = db->DefaultColumnFamily();
+  std::unique_ptr<Transaction> txn(db->GetTransactionByName("xid"));
+  ASSERT_NE(txn, nullptr);
+  const WideColumns expected{{"", "base"}, {"c", "1"}};
+  {
+    // The recovered transaction reads its own operand.
+    PinnableWideColumns columns;
+    ASSERT_OK(txn->GetEntity(ReadOptions(), cfh, "a", &columns));
+    ASSERT_EQ(expected, columns.columns());
+  }
+  ASSERT_OK(txn->Commit());
+  txn.reset();
+
+  PinnableWideColumns columns;
+  ASSERT_OK(db->GetEntity(ReadOptions(), cfh, "a", &columns));
+  ASSERT_EQ(expected, columns.columns());
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), cfh, "x", &value));
+  ASSERT_EQ("v", value);
 }
 
 TEST_P(TransactionTest, CoalescingIterator) {

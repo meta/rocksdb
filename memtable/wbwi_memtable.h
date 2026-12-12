@@ -352,8 +352,10 @@ class WBWIMemTableIterator final : public InternalIterator {
     assert(Valid());
     if (emit_overwritten_single_del_) {
       if (it_->HasOverWrittenSingleDel() && !at_overwritten_single_del_) {
-        // Merge and SingleDelete on the same key is undefined behavior.
-        assert(it_->Entry().type != kMergeRecord);
+        // Merge and SingleDelete on the same key is undefined behavior. A
+        // WBWI with entity merge operands is never ingested.
+        assert(it_->Entry().type != kMergeRecord &&
+               it_->Entry().type != kMergeEntityRecord);
         UpdateSingleDeleteKey();
         return;
       }

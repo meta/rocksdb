@@ -3097,6 +3097,22 @@ class InMemoryHandler : public WriteBatch::Handler {
     return Status::OK();
   }
 
+  Status MergeEntityCF(uint32_t cf, const Slice& key,
+                       const Slice& value) override {
+    row_ << "MERGE_ENTITY(" << cf << ") : " << PrintKey(cf, key);
+    if (print_values_) {
+      row_ << " : ";
+      const Status s =
+          WideColumnsHelper::DumpSliceAsWideColumns(value, row_, true);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+
+    row_ << ' ';
+    return Status::OK();
+  }
+
   Status MarkNoop(bool) override {
     row_ << "NOOP ";
     return Status::OK();
