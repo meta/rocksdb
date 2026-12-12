@@ -581,6 +581,33 @@ Status TransactionBaseImpl::PutEntityImpl(ColumnFamilyHandle* column_family,
   return Status::OK();
 }
 
+Status TransactionBaseImpl::MergeEntityImpl(ColumnFamilyHandle* column_family,
+                                            const Slice& key,
+                                            const WideColumns& columns,
+                                            bool do_validate,
+                                            bool assume_tracked) {
+  {
+    constexpr bool read_only = false;
+    constexpr bool exclusive = true;
+    const Status s = TryLock(column_family, key, read_only, exclusive,
+                             do_validate, assume_tracked);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
+  {
+    const Status s =
+        GetBatchForWrite()->MergeEntity(column_family, key, columns);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
+  ++num_merges_;
+  return Status::OK();
+}
+
 Status TransactionBaseImpl::Put(ColumnFamilyHandle* column_family,
                                 const Slice& key, const Slice& value,
                                 const bool assume_tracked) {
@@ -932,6 +959,29 @@ Status TransactionBaseImpl::RebuildFromWriteBatch(WriteBatch* src_batch) {
     Status MergeCF(uint32_t cf, const Slice& key, const Slice& val) override {
       Slice user_key = GetUserKey(cf, key);
       return txn_->Merge(db_->GetColumnFamilyHandle(cf), user_key, val);
+    }
+
+    // Recovery of a prepared transaction rebuilds its indexed batch from the
+    // WAL. The WAL can hold entity merge operands, written through
+    // WriteBatchWithIndex::MergeEntity() or directly to the underlying
+    // WriteBatch. Re-add each one to the indexed batch, the same way Merge()
+    // is re-added above.
+    Status MergeEntityCF(uint32_t cf, const Slice& key,
+                         const Slice& entity) override {
+      Slice user_key = GetUserKey(cf, key);
+      Slice entity_copy = entity;
+      WideColumns columns;
+      Status s =
+          WideColumnSerialization::DeserializeSimple(entity_copy, columns);
+      if (!s.ok()) {
+        return s;
+      }
+
+      constexpr bool do_validate = true;
+      constexpr bool assume_tracked = false;
+      return static_cast_with_check<TransactionBaseImpl>(txn_)->MergeEntityImpl(
+          db_->GetColumnFamilyHandle(cf), user_key, columns, do_validate,
+          assume_tracked);
     }
 
     // this is used for reconstructing prepared transactions upon

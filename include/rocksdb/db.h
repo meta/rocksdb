@@ -740,6 +740,28 @@ class DB {
                        const Slice& /*key*/, const Slice& /*ts*/,
                        const Slice& /*value*/);
 
+  // Merges the wide-column entity defined by "columns" into the entry for
+  // "key", as an entity merge operand. The merge operator of the column
+  // family decides the result, as for Merge(). It must support entity
+  // operands (MergeOperator::SupportsEntityOperands()); otherwise this
+  // returns NotSupported. `columns` is a non-owning view. The backing storage
+  // for each column name and value must remain valid until this method
+  // returns.
+  //
+  // On a column family with user-defined timestamps, this returns
+  // InvalidArgument, like PutEntity(). In TTL DBs and in pessimistic
+  // transaction DBs (WriteCommitted, WritePrepared and WriteUnprepared), it
+  // returns NotSupported.
+  //
+  // Returns OK on success, and a non-OK status on error.
+  virtual Status MergeEntity(const WriteOptions& options,
+                             ColumnFamilyHandle* column_family,
+                             const Slice& key, const WideColumns& columns);
+  virtual Status MergeEntity(const WriteOptions& options, const Slice& key,
+                             const WideColumns& columns) {
+    return MergeEntity(options, DefaultColumnFamily(), key, columns);
+  }
+
   // Apply the specified updates atomically to the database.
   // If `updates` contains no update, WAL will still be synced if
   // options.sync=true.

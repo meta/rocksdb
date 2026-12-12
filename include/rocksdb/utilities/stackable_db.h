@@ -361,6 +361,13 @@ class StackableDB : public DB {
     return db_->Merge(options, column_family, key, ts, value);
   }
 
+  using DB::MergeEntity;
+  Status MergeEntity(const WriteOptions& options,
+                     ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override {
+    return db_->MergeEntity(options, column_family, key, columns);
+  }
+
   Status Write(const WriteOptions& opts, WriteBatch* updates) override {
     return db_->Write(opts, updates);
   }

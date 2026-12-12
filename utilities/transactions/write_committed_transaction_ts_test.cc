@@ -7,6 +7,7 @@
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/testutil.h"
 #include "utilities/merge_operators.h"
 #include "utilities/transactions/transaction_test.h"
@@ -113,6 +114,97 @@ void CheckKeyValueTsWithIterator(
     ASSERT_EQ(iter->key(), key);
     ASSERT_EQ(iter->value(), value);
     ASSERT_EQ(iter->timestamp(), timestamp);
+  }
+}
+
+// Entity merge operands with a column family that has user-defined
+// timestamps. A transaction writes an entity operand directly to its batch, in
+// a column family without timestamps. It also writes to a column family with
+// user-defined timestamps. Setting the commit timestamp does not handle entity
+// operands. So Prepare() and a commit without prepare fail with NotSupported,
+// and the transaction state stays STARTED. The transaction can then be rolled
+// back.
+TEST_P(WriteCommittedTxnWithTsTest, MergeEntityWithTimestampColumnFamily) {
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpenNoDelete());
+  ColumnFamilyOptions cf_opts(options);
+  cf_opts.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  const std::string test_cf_name = "test_cf";
+  ColumnFamilyHandle* cfh = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_opts, test_cf_name, &cfh));
+  delete cfh;
+  std::vector<ColumnFamilyDescriptor> cf_descs;
+  cf_descs.emplace_back(kDefaultColumnFamilyName, options);
+  cf_descs.emplace_back(test_cf_name, cf_opts);
+  ASSERT_OK(ReOpenNoDelete(cf_descs, &handles_));
+
+  for (const bool prepare : {true, false}) {
+    SCOPED_TRACE("prepare=" + std::to_string(prepare));
+    std::unique_ptr<Transaction> txn(
+        NewTxn(WriteOptions(), TransactionOptions()));
+    if (prepare) {
+      ASSERT_OK(txn->SetName("xid"));
+    }
+    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+        handles_[0], "a", {{"c", "1"}}));
+    ASSERT_OK(txn->Put(handles_[1], "foo", "v"));
+    ASSERT_OK(txn->SetCommitTimestamp(20));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      ASSERT_TRUE(prepare ? txn->Prepare().IsNotSupported()
+                          : txn->Commit().IsNotSupported());
+      ASSERT_EQ(Transaction::STARTED, txn->GetState());
+    }
+    ASSERT_OK(txn->Rollback());
+  }
+
+  std::string value;
+  ASSERT_TRUE(db->Get(ReadOptions(), handles_[0], "a", &value).IsNotFound());
+
+  // A transaction reused after a commit with a timestamped key must not keep
+  // the flag that says its batch has timestamped keys (see
+  // WriteBatch::Clear()). With the flag, a commit of only an entity operand
+  // would fail with NotSupported.
+  std::unique_ptr<Transaction> txn(
+      NewTxn(WriteOptions(), TransactionOptions()));
+  ASSERT_OK(txn->Put(handles_[1], "foo", "v"));
+  ASSERT_OK(txn->SetCommitTimestamp(20));
+  ASSERT_OK(txn->Commit());
+  Transaction* const old_txn = txn.get();
+  ASSERT_EQ(old_txn, db->BeginTransaction(WriteOptions(), TransactionOptions(),
+                                          old_txn));
+  ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(handles_[0], "a",
+                                                               {{"c", "1"}}));
+  ASSERT_OK(txn->Commit());
+  PinnableWideColumns columns;
+  ASSERT_OK(db->GetEntity(ReadOptions(), handles_[0], "a", &columns));
+  ASSERT_EQ((WideColumns{{"c", "1"}}), columns.columns());
+
+  // The same check after a rollback. A Put() without a timestamp in a column
+  // family with user-defined timestamps marks the batch as needing
+  // timestamps. The rollback happens before the commit, so UpdateTimestamps()
+  // never clears that mark. If Clear() kept the mark, DBImpl::WriteImpl()
+  // would reject the next commit of the reused transaction.
+  for (const bool entity : {true, false}) {
+    SCOPED_TRACE("entity=" + std::to_string(entity));
+    ASSERT_EQ(old_txn, db->BeginTransaction(WriteOptions(),
+                                            TransactionOptions(), old_txn));
+    ASSERT_OK(txn->Put(handles_[1], "foo", "v2"));
+    ASSERT_OK(txn->Rollback());
+    ASSERT_EQ(old_txn, db->BeginTransaction(WriteOptions(),
+                                            TransactionOptions(), old_txn));
+    if (entity) {
+      ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+          handles_[0], "b", {{"c", "2"}}));
+    } else {
+      ASSERT_OK(txn->Put(handles_[0], "b", "v"));
+    }
+    ASSERT_OK(txn->Commit());
+    ASSERT_EQ(Transaction::COMMITTED, txn->GetState());
+    ASSERT_OK(db->GetEntity(ReadOptions(), handles_[0], "b", &columns));
+    const WideColumns expected =
+        entity ? WideColumns{{"c", "2"}}
+               : WideColumns{{kDefaultWideColumnName, "v"}};
+    ASSERT_EQ(expected, columns.columns());
   }
 }
 
