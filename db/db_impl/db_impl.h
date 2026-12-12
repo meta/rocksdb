@@ -1336,6 +1336,35 @@ class DBImpl : public DB
   SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
                                                     SuperVersion* sv);
 
+  // DeleteFilesInRanges() and FIFO compaction drop SST files of `cfd` without
+  // a new sequence number. A dropped file can hold point tombstones that hide
+  // older keys in a lower level, and those keys come back after the drop. An
+  // iterator whose Version still has the dropped file sees the deletes. With
+  // min_tombstones_for_range_conversion, it could convert them into a range
+  // tombstone in the active memtable after the drop, which would delete the
+  // keys again for every later read.
+  //
+  // So a drop holds `cfd`'s ingest_sst_lock (read mode) from before its
+  // LogAndApply() until after it calls this function. This function raises
+  // the Version barrier of the active memtable to the current Version, and
+  // the memtable then refuses a conversion from an iterator with an older
+  // Version (see MemTable::AddLogicallyRedundantRangeTombstone()). A
+  // conversion takes the same lock (write mode, try only), so it runs either
+  // before the drop or after the barrier is raised. A conversion before the
+  // drop is fine: every read after the drop sees its range tombstone, so no
+  // read sees the keys come back and then go away again.
+  //
+  // The barrier goes to the memtable that is active now. A memtable switch
+  // while LogAndApply() released the DB mutex can have made a newer memtable
+  // active, and an iterator can pair that memtable with a Version from before
+  // the drop. Older memtables are immutable and take no conversion. The
+  // current Version can be newer than the one with the drop, which refuses a
+  // few more conversions than needed.
+  //
+  // REQUIRES: the DB mutex is held, the caller holds `cfd`'s ingest_sst_lock,
+  // and the SuperVersion with the drop is installed.
+  void RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd);
+
   // Un-reference the super version and return it to thread local cache if
   // needed. If it is the last reference of the super version. Clean it up
   // after un-referencing it.
