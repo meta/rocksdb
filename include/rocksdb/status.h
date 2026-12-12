@@ -154,6 +154,8 @@ class Status {
   Status(Code _code, SubCode _subcode, Severity _sev, const Slice& msg)
       : Status(_code, _subcode, msg, "", _sev) {}
 
+  // Keep the code, subcode and severity of s. Append delim and msg to the
+  // original message. If s.getState() is null, use msg alone.
   static Status CopyAppendMessage(const Status& s, const Slice& delim,
                                   const Slice& msg);
 
