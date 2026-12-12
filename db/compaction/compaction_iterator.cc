@@ -499,7 +499,7 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
 
   if (ikey_.type != kTypeValue && ikey_.type != kTypeBlobIndex &&
       ikey_.type != kTypeWideColumnEntity &&
-      !(merge_output && ikey_.type == kTypeMerge)) {
+      !(merge_output && IsMergeOperandType(ikey_.type))) {
     return true;
   }
 
@@ -508,6 +508,8 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
   CompactionFilter::ValueType value_type =
       ikey_.type == kTypeValue   ? CompactionFilter::ValueType::kValue
       : ikey_.type == kTypeMerge ? CompactionFilter::ValueType::kMergeOperand
+      : ikey_.type == kTypeMergeEntity
+          ? CompactionFilter::ValueType::kMergeOperandEntity
       : ikey_.type == kTypeBlobIndex
           ? CompactionFilter::ValueType::kBlobIndex
           : CompactionFilter::ValueType::kWideColumnEntity;
@@ -599,7 +601,8 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
       // these buffers.
       autovector<PinnableSlice, 4> resolved_blobs_storage;
 
-      if (ikey_.type != kTypeWideColumnEntity) {
+      if (ikey_.type != kTypeWideColumnEntity &&
+          ikey_.type != kTypeMergeEntity) {
         if (!blob_value_.empty()) {
           existing_val = &blob_value_;
         } else {
@@ -616,6 +619,13 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
             validity_info_.Invalidate();
             return false;
           }
+        }
+        if (UNLIKELY(has_blob_columns && ikey_.type == kTypeMergeEntity)) {
+          // Entity merge operands are always written with inline values only.
+          status_ = Status::Corruption(
+              "Unexpected blob reference in entity merge operand");
+          validity_info_.Invalidate();
+          return false;
         }
         if (UNLIKELY(has_blob_columns)) {
           // Entity has blob columns. Deserialize() populates
@@ -747,7 +757,7 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
   }
 
   if (merge_order_ == CompactionFilter::MergeOrder::kMergeBeforeFilter) {
-    const bool operand = ikey_.type == kTypeMerge;
+    const bool operand = IsMergeOperandType(ikey_.type);
     switch (decision) {
       case CompactionFilter::Decision::kKeep:
       case CompactionFilter::Decision::kRemove:
@@ -770,6 +780,9 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
         // Partial results and untouched operands must remain valid merge
         // operands. Neither SingleDelete nor an entity replacement represents
         // an operand; kRemove drops its effect and kChangeValue replaces it.
+        // This also holds for an entity operand: kChangeWideColumnEntity
+        // below writes a wide-column value (kTypeWideColumnEntity), not an
+        // entity operand.
         [[fallthrough]];
       case CompactionFilter::Decision::kChangeBlobIndex:
       case CompactionFilter::Decision::kIOError:
@@ -794,7 +807,7 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
   }
 
   if (decision == CompactionFilter::Decision::kRemove) {
-    if (ikey_.type == kTypeMerge) {
+    if (IsMergeOperandType(ikey_.type)) {
       ++iter_stats_.num_record_drop_user;
       validity_info_.Invalidate();
       return true;
@@ -815,7 +828,11 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
     value_.clear();
     iter_stats_.num_record_drop_user++;
   } else if (decision == CompactionFilter::Decision::kChangeValue) {
-    if (ikey_.type != kTypeValue && ikey_.type != kTypeMerge) {
+    if (ikey_.type == kTypeMergeEntity) {
+      // The new value replaces an entity operand with a plain operand.
+      ikey_.type = kTypeMerge;
+      current_key_.UpdateInternalKey(ikey_.sequence, kTypeMerge);
+    } else if (ikey_.type != kTypeValue && ikey_.type != kTypeMerge) {
       ikey_.type = kTypeValue;
       current_key_.UpdateInternalKey(ikey_.sequence, kTypeValue);
     }
@@ -938,6 +955,9 @@ bool CompactionIterator::PrefilterUncombinedOutputs(uint8_t valid_context) {
       if (decision.keep && value_.data() == compaction_filter_value_.data()) {
         decision.changed = true;
         decision.value = compaction_filter_value_;
+        // InvokeFilterIfNeeded() already set ikey_.type to the type of the
+        // new value.
+        decision.type = ikey_.type;
       }
     }
     uncombined_decisions_.push_back(std::move(decision));
@@ -977,6 +997,12 @@ bool CompactionIterator::SelectMergeOutput(uint8_t valid_context) {
           validity_info_.Invalidate();
         } else if (decision.changed) {
           value_ = decision.value;
+          if (decision.type != ikey_.type) {
+            ikey_.type = decision.type;
+            current_key_.UpdateInternalKey(ikey_.sequence, ikey_.type);
+            key_ = current_key_.GetInternalKey();
+            ikey_.user_key = current_key_.GetUserKey();
+          }
         }
       }
       ++uncombined_index_;
@@ -1706,7 +1732,7 @@ void CompactionIterator::NextFromInput() {
           validity_info_.SetValid(ValidContext::kSwapPreferredSeqno);
         }
       }
-    } else if (ikey_.type == kTypeMerge) {
+    } else if (IsMergeOperandType(ikey_.type)) {
       if (!merge_helper_->HasOperator()) {
         status_ = Status::InvalidArgument(
             "merge_operator is not properly initialized.");
@@ -2367,7 +2393,8 @@ void CompactionIterator::PrepareOutput() {
     // KeyNotExistsBeyondOutputLevel() return true?
     if (Valid() && bottommost_level_ &&
         DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
-        ikey_.type != kTypeMerge && current_key_committed_ && !is_range_del_) {
+        !IsMergeOperandType(ikey_.type) && current_key_committed_ &&
+        !is_range_del_) {
       assert(compaction_ != nullptr && !compaction_->allow_ingest_behind());
       if (ikey_.type == kTypeDeletion ||
           (ikey_.type == kTypeSingleDeletion && timestamp_size_ == 0)) {

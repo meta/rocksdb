@@ -1507,7 +1507,7 @@ class LevelIterator final : public InternalIterator {
     sample_file_read_inc(meta);
     ValueType type = ExtractValueType(file_iter_.key());
     if (type == kTypeDeletion || type == kTypeSingleDeletion ||
-        type == kTypeDeletionWithTimestamp || type == kTypeMerge) {
+        type == kTypeDeletionWithTimestamp || IsMergeOperandType(type)) {
       sample_collapsible_entry_file_read_inc(meta);
     }
   }

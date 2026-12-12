@@ -204,7 +204,7 @@ void PlainTableBuilder::Add(const Slice& key, const Slice& value) {
     if (internal_key.type == kTypeDeletion ||
         internal_key.type == kTypeSingleDeletion) {
       properties_.num_deletions++;
-    } else if (internal_key.type == kTypeMerge) {
+    } else if (IsMergeOperandType(internal_key.type)) {
       properties_.num_merge_operands++;
     }
   }

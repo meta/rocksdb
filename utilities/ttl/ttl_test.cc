@@ -31,8 +31,10 @@
 #include "rocksdb/snapshot.h"
 #include "rocksdb/status.h"
 #include "rocksdb/utilities/db_ttl.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/write_batch.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/testharness.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators/bytesxor.h"
@@ -540,6 +542,103 @@ TEST_F(TtlTest, SnapshotNewerVersionMetadata) {
   ASSERT_TRUE((*multiget_output_metadata.newer_version_present)[0]);
 
   db_ttl_->ReleaseSnapshot(snapshot);
+}
+
+// A merge operator that implements only FullMergeV4() and
+// PartialMergeMultiV2() works in a TTL DB with plain operands: the TTL wrapper
+// calls its V4 APIs, in flush, compaction and reads.
+TEST_F(TtlTest, EntityOperandMergeOperatorWithPlainOperands) {
+  options_.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  OpenTtl();
+  const WriteOptions wo;
+  ASSERT_OK(db_ttl_->Put(wo, "a", "base"));
+  ASSERT_OK(db_ttl_->Merge(wo, "a", "p1"));
+  ASSERT_OK(db_ttl_->Merge(wo, "a", "p2"));
+  ASSERT_OK(db_ttl_->Merge(wo, "b", "q1"));
+  ASSERT_OK(db_ttl_->Merge(wo, "b", "q2"));
+  for (int round = 0; round < 3; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    if (round == 1) {
+      ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+    } else if (round == 2) {
+      ASSERT_OK(db_ttl_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    }
+    std::string value;
+    ASSERT_OK(db_ttl_->Get(ReadOptions(), "a", &value));
+    ASSERT_EQ("p2", value);
+    ASSERT_OK(db_ttl_->Get(ReadOptions(), "b", &value));
+    ASSERT_EQ("q2", value);
+  }
+  CloseTtl();
+}
+
+// FullMergeV4() of a user merge operator can return one of its operands
+// (ExistingOperand); the TTL wrapper stores it with a new timestamp.
+TEST_F(TtlTest, EntityOperandMergeOperatorExistingOperand) {
+  options_.merge_operator =
+      std::make_shared<test::PickOperandMergeOperator>(-1);
+  OpenTtl();
+  const WriteOptions wo;
+  ASSERT_OK(db_ttl_->Put(wo, "a", "base"));
+  ASSERT_OK(db_ttl_->Merge(wo, "a", "p1"));
+  ASSERT_OK(db_ttl_->Merge(wo, "a", "p2"));
+  for (bool flushed : {false, true}) {
+    SCOPED_TRACE("flushed=" + std::to_string(flushed));
+    if (flushed) {
+      ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+    }
+    std::string value;
+    ASSERT_OK(db_ttl_->Get(ReadOptions(), "a", &value));
+    ASSERT_EQ("p2", value);
+  }
+  CloseTtl();
+}
+
+// A TTL value cannot hold wide columns. When FullMergeV4() returns new
+// columns, reads of the key fail, flush and compaction keep the operands
+// without a background error, and the DB stays writable. A partial merge with
+// an entity result keeps the operands.
+TEST_F(TtlTest, EntityOperandMergeOperatorWideColumnResult) {
+  class WideColumnResultOperator : public test::ColumnUpsertMergeOperator {
+   public:
+    bool FullMergeV4(const MergeOperationInputV4& /* merge_in */,
+                     MergeOperationOutputV4* merge_out) const override {
+      merge_out->new_value = MergeOperationOutputV4::NewColumns{{"c", "x"}};
+      return true;
+    }
+    bool PartialMergeMultiV2(
+        const Slice& /* key */,
+        const std::vector<MergeOperand>& /* operand_list */,
+        std::variant<std::string, MergeOperationOutputV4::NewColumns>*
+            new_value,
+        Logger* /* logger */) const override {
+      *new_value = MergeOperationOutputV4::NewColumns{{"c", "y"}};
+      return true;
+    }
+  };
+  options_.merge_operator = std::make_shared<WideColumnResultOperator>();
+  options_.disable_auto_compactions = true;
+  OpenTtl();
+  const WriteOptions wo;
+  ASSERT_OK(db_ttl_->Put(wo, "a", "base"));
+  ASSERT_OK(db_ttl_->Merge(wo, "a", "p"));
+  ASSERT_OK(db_ttl_->Merge(wo, "b", "q1"));
+  ASSERT_OK(db_ttl_->Merge(wo, "b", "q2"));
+  std::string value;
+  ASSERT_NOK(db_ttl_->Get(ReadOptions(), "a", &value));
+  ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+  ASSERT_OK(db_ttl_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_OK(db_ttl_->Put(wo, "c", "v"));
+  ASSERT_NOK(db_ttl_->Get(ReadOptions(), "a", &value));
+  // The partial merge kept both operands of "b", and the full merge kept the
+  // operand of "a".
+  std::vector<KeyVersion> versions;
+  ASSERT_OK(GetAllKeyVersions(db_ttl_->GetRootDB(), "b", "b\xff",
+                              std::numeric_limits<size_t>::max(), &versions));
+  ASSERT_EQ(2U, versions.size());
+  ASSERT_EQ(kTypeMerge, versions[0].type);
+  ASSERT_EQ(kTypeMerge, versions[1].type);
+  CloseTtl();
 }
 
 // If TTL is non positive or not provided, the behaviour is TTL = infinity

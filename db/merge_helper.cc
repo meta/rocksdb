@@ -36,6 +36,26 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+
+// Serializes new columns from a merge operator or a compaction filter, which
+// need not be sorted, as a wide-column entity into `*output`. Clears
+// `*output` first. Fails if two columns have the same name.
+Status SerializeNewColumns(
+    const MergeOperator::MergeOperationOutputV3::NewColumns& new_columns,
+    std::string* output) {
+  WideColumns sorted_columns;
+  sorted_columns.reserve(new_columns.size());
+  for (const auto& column : new_columns) {
+    sorted_columns.emplace_back(column.first, column.second);
+  }
+  WideColumnsHelper::SortColumns(sorted_columns);
+  output->clear();
+  return WideColumnSerialization::Serialize(sorted_columns, *output);
+}
+
+}  // namespace
+
 MergeHelper::MergeHelper(Env* env, const Comparator* user_comparator,
                          const MergeOperator* user_merge_operator,
                          const CompactionFilter* compaction_filter,
@@ -49,6 +69,9 @@ MergeHelper::MergeHelper(Env* env, const Comparator* user_comparator,
       clock_(env->GetSystemClock().get()),
       user_comparator_(user_comparator),
       user_merge_operator_(user_merge_operator),
+      merge_operator_supports_entity_operands_(
+          user_merge_operator != nullptr &&
+          user_merge_operator->SupportsEntityOperands()),
       compaction_filter_(compaction_filter),
       merge_order_(merge_order),
       shutting_down_(shutting_down),
@@ -68,12 +91,42 @@ MergeHelper::MergeHelper(Env* env, const Comparator* user_comparator,
   }
 }
 
-template <typename Visitor>
+Status MergeHelper::DecodeOperands(
+    const std::vector<Slice>& operands,
+    const std::vector<ValueType>* operand_types,
+    std::vector<MergeOperator::MergeOperand>* decoded) {
+  assert(decoded);
+  assert(!operand_types || operand_types->size() == operands.size());
+
+  decoded->clear();
+  decoded->reserve(operands.size());
+  for (size_t i = 0; i < operands.size(); ++i) {
+    if (!operand_types || (*operand_types)[i] == kTypeMerge) {
+      decoded->emplace_back(operands[i]);
+      continue;
+    }
+    assert((*operand_types)[i] == kTypeMergeEntity);
+    // Entity operands are always written in version 1 format (inline values
+    // only), so the decoded columns point into the operand bytes.
+    Slice input = operands[i];
+    WideColumns columns;
+    Status s = WideColumnSerialization::DeserializeSimple(input, columns);
+    if (!s.ok()) {
+      return s;
+    }
+    decoded->emplace_back(std::move(columns));
+  }
+  return Status::OK();
+}
+
+template <bool kWithOperandTypes, typename Visitor>
 Status MergeHelper::TimedFullMergeCommonImpl(
-    const MergeOperator* merge_operator, const Slice& key,
+    const MergeOperator* merge_operator,
+    bool merge_operator_supports_entity_operands, const Slice& key,
     MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
-    const std::vector<Slice>& operands, Logger* logger, Statistics* statistics,
-    SystemClock* clock, bool update_num_ops_stats,
+    const std::vector<Slice>& operands,
+    const std::vector<ValueType>* operand_types, Logger* logger,
+    Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
     MergeOperator::OpFailureScope* op_failure_scope, Visitor&& visitor) {
   assert(merge_operator);
   assert(!operands.empty());
@@ -83,27 +136,37 @@ Status MergeHelper::TimedFullMergeCommonImpl(
                       static_cast<uint64_t>(operands.size()));
   }
 
-  const MergeOperator::MergeOperationInputV3 merge_in(
-      key, std::move(existing_value), operands, logger);
-  MergeOperator::MergeOperationOutputV3 merge_out;
-
-  bool success = false;
-
-  {
-    StopWatchNano timer(clock, statistics != nullptr);
-    PERF_TIMER_GUARD(merge_operator_time_nanos);
-
-    success = merge_operator->FullMergeV3(merge_in, &merge_out);
-
-    RecordTick(statistics, MERGE_OPERATION_TOTAL_TIME,
-               statistics ? timer.ElapsedNanos() : 0);
+  // kWithOperandTypes is false only when every operand is plain and the merge
+  // operator does not support entity operands (see TimedFullMergeCommonImpl()
+  // in merge_helper.h). The caller passes SupportsEntityOperands() as
+  // `merge_operator_supports_entity_operands`, so this function makes no
+  // virtual call for it in release builds. The assert below checks the value
+  // in debug builds.
+  assert(merge_operator_supports_entity_operands ==
+         merge_operator->SupportsEntityOperands());
+  assert(kWithOperandTypes || !operand_types);
+  assert(kWithOperandTypes || !merge_operator_supports_entity_operands);
+  const bool supports_entity_operands =
+      kWithOperandTypes && merge_operator_supports_entity_operands;
+  if (UNLIKELY(kWithOperandTypes && operand_types &&
+               !supports_entity_operands)) {
+    // The key has an entity operand but the merge operator cannot read it,
+    // for example after a reopen with a different merge operator. kMustMerge
+    // lets flush and compaction keep the operands.
+    RecordTick(statistics, NUMBER_MERGE_FAILURES);
+    if (op_failure_scope) {
+      *op_failure_scope = MergeOperator::OpFailureScope::kMustMerge;
+    }
+    return Status::NotSupported(
+        "Merge operator does not support entity merge operands");
   }
 
-  if (!success) {
+  // Records a failed merge and sets the failure scope for the caller.
+  auto fail = [&](MergeOperator::OpFailureScope failure_scope) -> Status {
     RecordTick(statistics, NUMBER_MERGE_FAILURES);
 
     if (op_failure_scope) {
-      *op_failure_scope = merge_out.op_failure_scope;
+      *op_failure_scope = failure_scope;
       // Apply default per merge_operator.h
       if (*op_failure_scope == MergeOperator::OpFailureScope::kDefault) {
         *op_failure_scope = MergeOperator::OpFailureScope::kTryMerge;
@@ -111,72 +174,171 @@ Status MergeHelper::TimedFullMergeCommonImpl(
     }
 
     return Status::Corruption(Status::SubCode::kMergeOperatorFailed);
+  };
+
+  if (!supports_entity_operands) {
+    // The V3 path, used by every merge operator that does not opt in. Its
+    // result variant holds a subset of the MergeResult alternatives, so the
+    // visitor takes it directly, without a MergeResult in between.
+    const MergeOperator::MergeOperationInputV3 merge_in(
+        key, std::move(existing_value), operands, logger);
+    MergeOperator::MergeOperationOutputV3 merge_out;
+
+    bool success = false;
+    {
+      StopWatchNano timer(clock, statistics != nullptr);
+      PERF_TIMER_GUARD(merge_operator_time_nanos);
+
+      success = merge_operator->FullMergeV3(merge_in, &merge_out);
+
+      RecordTick(statistics, MERGE_OPERATION_TOTAL_TIME,
+                 statistics ? timer.ElapsedNanos() : 0);
+    }
+
+    if (!success) {
+      return fail(merge_out.op_failure_scope);
+    }
+
+    return std::visit(std::forward<Visitor>(visitor),
+                      std::move(merge_out.new_value));
   }
 
-  return std::visit(std::forward<Visitor>(visitor),
-                    std::move(merge_out.new_value));
+  std::vector<MergeOperator::MergeOperand> decoded_operands;
+  {
+    Status s = DecodeOperands(operands, operand_types, &decoded_operands);
+    if (!s.ok()) {
+      // A corrupt entity operand fails the merge like a merge operator
+      // failure that leaves the scope at kDefault, which means kTryMerge (see
+      // OpFailureScope in merge_operator.h).
+      RecordTick(statistics, NUMBER_MERGE_FAILURES);
+      if (op_failure_scope) {
+        *op_failure_scope = MergeOperator::OpFailureScope::kTryMerge;
+      }
+      return s;
+    }
+  }
+
+  const MergeOperator::MergeOperationInputV4 merge_in(
+      key, std::move(existing_value), decoded_operands, logger);
+  MergeOperator::MergeOperationOutputV4 merge_out;
+
+  bool success = false;
+  {
+    StopWatchNano timer(clock, statistics != nullptr);
+    PERF_TIMER_GUARD(merge_operator_time_nanos);
+
+    success = merge_operator->FullMergeV4(merge_in, &merge_out);
+
+    RecordTick(statistics, MERGE_OPERATION_TOTAL_TIME,
+               statistics ? timer.ElapsedNanos() : 0);
+  }
+
+  if (!success) {
+    return fail(merge_out.op_failure_scope);
+  }
+
+  MergeResult result;
+  std::visit(
+      overload{
+          [&](std::string&& new_value) { result = std::move(new_value); },
+          [&](MergeOperator::MergeOperationOutputV4::NewColumns&& new_columns) {
+            result = std::move(new_columns);
+          },
+          [&](MergeOperator::MergeOperationOutputV4::ExistingOperand&&
+                  existing) {
+            if (existing.index >= operands.size()) {
+              // A merge operator bug; report it as a failed merge.
+              success = false;
+            } else if (operand_types &&
+                       (*operand_types)[existing.index] == kTypeMergeEntity) {
+              result = ExistingEntityOperand{operands[existing.index]};
+            } else {
+              result = operands[existing.index];
+            }
+          }},
+      std::move(merge_out.new_value));
+  if (!success) {
+    return fail(merge_out.op_failure_scope);
+  }
+
+  return std::visit(std::forward<Visitor>(visitor), std::move(result));
 }
 
+template <bool kWithOperandTypes>
 Status MergeHelper::TimedFullMergeImpl(
-    const MergeOperator* merge_operator, const Slice& key,
+    const MergeOperator* merge_operator,
+    bool merge_operator_supports_entity_operands, const Slice& key,
     MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
-    const std::vector<Slice>& operands, Logger* logger, Statistics* statistics,
-    SystemClock* clock, bool update_num_ops_stats,
+    const std::vector<Slice>& operands,
+    const std::vector<ValueType>* operand_types, Logger* logger,
+    Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
     MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
     Slice* result_operand, ValueType* result_type) {
   assert(result);
   assert(result_type);
 
-  auto visitor = overload{
-      [&](std::string&& new_value) -> Status {
-        *result_type = kTypeValue;
+  // Each visitor lambda captures one reference to this struct instead of one
+  // reference per output. The lambdas are smaller, so building the visitor
+  // takes fewer instructions.
+  struct {
+    std::string* result;
+    Slice* result_operand;
+    ValueType* result_type;
+  } out{result, result_operand, result_type};
 
-        if (result_operand) {
-          *result_operand = Slice(nullptr, 0);
+  auto visitor = overload{
+      [&out](std::string&& new_value) -> Status {
+        *out.result_type = kTypeValue;
+
+        if (out.result_operand) {
+          *out.result_operand = Slice(nullptr, 0);
         }
 
-        *result = std::move(new_value);
+        *out.result = std::move(new_value);
 
         return Status::OK();
       },
-      [&](MergeOperator::MergeOperationOutputV3::NewColumns&& new_columns)
+      [&out](MergeOperator::MergeOperationOutputV3::NewColumns&& new_columns)
           -> Status {
-        *result_type = kTypeWideColumnEntity;
+        *out.result_type = kTypeWideColumnEntity;
 
-        if (result_operand) {
-          *result_operand = Slice(nullptr, 0);
+        if (out.result_operand) {
+          *out.result_operand = Slice(nullptr, 0);
         }
 
-        result->clear();
-
-        WideColumns sorted_columns;
-        sorted_columns.reserve(new_columns.size());
-
-        for (const auto& column : new_columns) {
-          sorted_columns.emplace_back(column.first, column.second);
-        }
-
-        WideColumnsHelper::SortColumns(sorted_columns);
-
-        return WideColumnSerialization::Serialize(sorted_columns, *result);
+        return SerializeNewColumns(new_columns, out.result);
       },
-      [&](Slice&& operand) -> Status {
-        *result_type = kTypeValue;
+      [&out](Slice&& operand) -> Status {
+        *out.result_type = kTypeValue;
 
-        if (result_operand) {
-          *result_operand = operand;
-          result->clear();
+        if (out.result_operand) {
+          *out.result_operand = operand;
+          out.result->clear();
         } else {
-          result->assign(operand.data(), operand.size());
+          out.result->assign(operand.data(), operand.size());
+        }
+
+        return Status::OK();
+      },
+      [&out](ExistingEntityOperand&& operand) -> Status {
+        // An entity operand is already serialized in the entity format.
+        *out.result_type = kTypeWideColumnEntity;
+
+        if (out.result_operand) {
+          *out.result_operand = operand.serialized;
+          out.result->clear();
+        } else {
+          out.result->assign(operand.serialized.data(),
+                             operand.serialized.size());
         }
 
         return Status::OK();
       }};
 
-  Status s = TimedFullMergeCommonImpl(
-      merge_operator, key, std::move(existing_value), operands, logger,
-      statistics, clock, update_num_ops_stats, op_failure_scope,
-      std::move(visitor));
+  Status s = TimedFullMergeCommonImpl<kWithOperandTypes>(
+      merge_operator, merge_operator_supports_entity_operands, key,
+      std::move(existing_value), operands, operand_types, logger, statistics,
+      clock, update_num_ops_stats, op_failure_scope, std::move(visitor));
   if (s.ok()) {
     // Check merge result fits in uint32_t (a BlockBuilder assumption)
     size_t result_size = (result_operand && !result_operand->empty())
@@ -189,79 +351,104 @@ Status MergeHelper::TimedFullMergeImpl(
   return s;
 }
 
+template <bool kWithOperandTypes>
 Status MergeHelper::TimedFullMergeImpl(
-    const MergeOperator* merge_operator, const Slice& key,
+    const MergeOperator* merge_operator,
+    bool merge_operator_supports_entity_operands, const Slice& key,
     MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
-    const std::vector<Slice>& operands, Logger* logger, Statistics* statistics,
-    SystemClock* clock, bool update_num_ops_stats,
+    const std::vector<Slice>& operands,
+    const std::vector<ValueType>* operand_types, Logger* logger,
+    Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
     MergeOperator::OpFailureScope* op_failure_scope, std::string* result_value,
     PinnableWideColumns* result_entity) {
   assert(result_value || result_entity);
   assert(!result_value || !result_entity);
 
+  // Each visitor lambda captures one reference to this struct instead of one
+  // reference per output. The lambdas are smaller, so building the visitor
+  // takes fewer instructions.
+  struct {
+    std::string* result_value;
+    PinnableWideColumns* result_entity;
+  } out{result_value, result_entity};
+
   auto visitor = overload{
-      [&](std::string&& new_value) -> Status {
-        if (result_value) {
-          *result_value = std::move(new_value);
+      [&out](std::string&& new_value) -> Status {
+        if (out.result_value) {
+          *out.result_value = std::move(new_value);
 
           return Status::OK();
         }
 
-        assert(result_entity);
-        result_entity->SetPlainValue(std::move(new_value));
+        assert(out.result_entity);
+        out.result_entity->SetPlainValue(std::move(new_value));
 
         return Status::OK();
       },
-      [&](MergeOperator::MergeOperationOutputV3::NewColumns&& new_columns)
+      [&out](MergeOperator::MergeOperationOutputV3::NewColumns&& new_columns)
           -> Status {
-        if (result_value) {
+        if (out.result_value) {
           if (!new_columns.empty() &&
               new_columns.front().first == kDefaultWideColumnName) {
-            *result_value = std::move(new_columns.front().second);
+            *out.result_value = std::move(new_columns.front().second);
           } else {
-            result_value->clear();
+            out.result_value->clear();
           }
 
           return Status::OK();
         }
 
-        assert(result_entity);
-
-        WideColumns sorted_columns;
-        sorted_columns.reserve(new_columns.size());
-
-        for (const auto& column : new_columns) {
-          sorted_columns.emplace_back(column.first, column.second);
-        }
-
-        WideColumnsHelper::SortColumns(sorted_columns);
+        assert(out.result_entity);
 
         std::string result;
-        Status s = WideColumnSerialization::Serialize(sorted_columns, result);
+        Status s = SerializeNewColumns(new_columns, &result);
         if (!s.ok()) {
-          result_entity->Reset();
+          out.result_entity->Reset();
           return s;
         }
 
-        return result_entity->SetWideColumnValue(std::move(result));
+        return out.result_entity->SetWideColumnValue(std::move(result));
       },
-      [&](Slice&& operand) -> Status {
-        if (result_value) {
-          result_value->assign(operand.data(), operand.size());
+      [&out](Slice&& operand) -> Status {
+        if (out.result_value) {
+          out.result_value->assign(operand.data(), operand.size());
 
           return Status::OK();
         }
 
-        assert(result_entity);
-        result_entity->SetPlainValue(operand);
+        assert(out.result_entity);
+        out.result_entity->SetPlainValue(operand);
 
         return Status::OK();
+      },
+      [&out](ExistingEntityOperand&& operand) -> Status {
+        if (out.result_value) {
+          Slice value_of_default;
+          bool is_blob_reference = false;
+          const Status s = WideColumnSerialization::GetValueOfDefaultColumn(
+              operand.serialized, value_of_default, is_blob_reference);
+          if (!s.ok()) {
+            return s;
+          }
+          // Entity operands are always written with inline values only.
+          if (UNLIKELY(is_blob_reference)) {
+            return Status::Corruption(
+                "Unexpected blob reference in entity merge operand");
+          }
+          out.result_value->assign(value_of_default.data(),
+                                   value_of_default.size());
+
+          return Status::OK();
+        }
+
+        assert(out.result_entity);
+        return out.result_entity->SetWideColumnValue(operand.serialized);
       }};
 
-  Status s = TimedFullMergeCommonImpl(
-      merge_operator, key, std::move(existing_value), operands, logger,
-      statistics, clock, update_num_ops_stats, op_failure_scope,
-      std::move(visitor));
+  Status s = TimedFullMergeCommonImpl<kWithOperandTypes>(
+      merge_operator, merge_operator_supports_entity_operands, key,
+      std::move(existing_value), operands, operand_types, logger, statistics,
+      clock, update_num_ops_stats, op_failure_scope, std::move(visitor));
   if (s.ok()) {
     // Check merge result fits in uint32_t (a BlockBuilder assumption). For an
     // entity result this is the V1-serialized size that will actually be
@@ -275,6 +462,83 @@ Status MergeHelper::TimedFullMergeImpl(
     }
   }
   return s;
+}
+
+template Status MergeHelper::TimedFullMergeImpl<true>(
+    const MergeOperator* merge_operator,
+    bool merge_operator_supports_entity_operands, const Slice& key,
+    MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+    const std::vector<Slice>& operands,
+    const std::vector<ValueType>* operand_types, Logger* logger,
+    Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
+    MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
+    Slice* result_operand, ValueType* result_type);
+template Status MergeHelper::TimedFullMergeImpl<true>(
+    const MergeOperator* merge_operator,
+    bool merge_operator_supports_entity_operands, const Slice& key,
+    MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+    const std::vector<Slice>& operands,
+    const std::vector<ValueType>* operand_types, Logger* logger,
+    Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
+    MergeOperator::OpFailureScope* op_failure_scope, std::string* result_value,
+    PinnableWideColumns* result_entity);
+
+Status MergeHelper::TimedFullMergePlain(
+    const MergeOperator* merge_operator, const Slice& key,
+    MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+    const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+    SystemClock* clock, bool update_num_ops_stats,
+    MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
+    Slice* result_operand, ValueType* result_type) {
+  return TimedFullMergeImpl<false>(
+      merge_operator, false /* merge_operator_supports_entity_operands */, key,
+      std::move(existing_value), merge_context.GetOperands(),
+      nullptr /* operand_types */, logger, statistics, clock,
+      update_num_ops_stats, op_failure_scope, result, result_operand,
+      result_type);
+}
+
+Status MergeHelper::TimedFullMergePlain(
+    const MergeOperator* merge_operator, const Slice& key,
+    MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+    const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+    SystemClock* clock, bool update_num_ops_stats,
+    MergeOperator::OpFailureScope* op_failure_scope, std::string* result_value,
+    PinnableWideColumns* result_entity) {
+  return TimedFullMergeImpl<false>(
+      merge_operator, false /* merge_operator_supports_entity_operands */, key,
+      std::move(existing_value), merge_context.GetOperands(),
+      nullptr /* operand_types */, logger, statistics, clock,
+      update_num_ops_stats, op_failure_scope, result_value, result_entity);
+}
+
+Status MergeHelper::TimedFullMergeWithOperandTypes(
+    const MergeOperator* merge_operator, const Slice& key,
+    MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+    const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+    SystemClock* clock, bool update_num_ops_stats,
+    MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
+    Slice* result_operand, ValueType* result_type) {
+  return TimedFullMergeImpl<true>(
+      merge_operator, merge_operator->SupportsEntityOperands(), key,
+      std::move(existing_value), merge_context.GetOperands(),
+      merge_context.GetOperandTypes(), logger, statistics, clock,
+      update_num_ops_stats, op_failure_scope, result, result_operand,
+      result_type);
+}
+
+Status MergeHelper::TimedFullMergeWithOperandTypes(
+    const MergeOperator* merge_operator, const Slice& key,
+    MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+    const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+    SystemClock* clock, bool update_num_ops_stats,
+    MergeOperator::OpFailureScope* op_failure_scope, std::string* result_value,
+    PinnableWideColumns* result_entity) {
+  return TimedFullMergeImpl<true>(
+      merge_operator, merge_operator->SupportsEntityOperands(), key,
+      std::move(existing_value), merge_context.GetOperands(),
+      merge_context.GetOperandTypes(), logger, statistics, clock,
+      update_num_ops_stats, op_failure_scope, result_value, result_entity);
 }
 
 // PRE:  iter points to the first merge type entry
@@ -331,7 +595,7 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
     return s;
   }
 
-  assert(kTypeMerge == orig_ikey.type);
+  assert(IsMergeOperandType(orig_ikey.type));
 
   bool hit_the_next_user_key = false;
   // With user-defined timestamps, a version of a user key is eligible for GC
@@ -405,7 +669,7 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
     // At this point we are guaranteed that we need to process this key.
 
     assert(IsValueType(ikey.type));
-    if (ikey.type != kTypeMerge) {
+    if (!IsMergeOperandType(ikey.type)) {
       // hit a put/delete/single delete
       //   => merge the put value or a nullptr with operands_
       //   => store result in operands_.back() (and update keys_.back())
@@ -438,28 +702,30 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
           // kMustMerge below, so that CompactionIterator writes it separately.
           return Status::MergeInProgress();
         }
-        s = TimedFullMerge(user_merge_operator_, ikey.user_key, kNoBaseValue,
-                           merge_context_.GetOperands(), logger_, stats_,
-                           clock_, /* update_num_ops_stats */ false,
-                           &op_failure_scope, &merge_result,
-                           /* result_operand */ nullptr, &merge_result_type);
+        s = TimedFullMerge(
+            user_merge_operator_, merge_operator_supports_entity_operands_,
+            ikey.user_key, kNoBaseValue, merge_context_, logger_, stats_,
+            clock_,
+            /* update_num_ops_stats */ false, &op_failure_scope, &merge_result,
+            /* result_operand */ nullptr, &merge_result_type);
       } else if (ikey.type == kTypeValue) {
-        s = TimedFullMerge(user_merge_operator_, ikey.user_key, kPlainBaseValue,
-                           iter->value(), merge_context_.GetOperands(), logger_,
-                           stats_, clock_, /* update_num_ops_stats */ false,
-                           &op_failure_scope, &merge_result,
-                           /* result_operand */ nullptr, &merge_result_type);
+        s = TimedFullMerge(
+            user_merge_operator_, merge_operator_supports_entity_operands_,
+            ikey.user_key, kPlainBaseValue, iter->value(), merge_context_,
+            logger_, stats_, clock_,
+            /* update_num_ops_stats */ false, &op_failure_scope, &merge_result,
+            /* result_operand */ nullptr, &merge_result_type);
       } else if (ikey.type == kTypeValuePreferredSeqno) {
         // When a TimedPut is merged with some merge operands, its original
         // write time info is obsolete and removed, and the merge result is a
         // kTypeValue.
         Slice unpacked_value = ParsePackedValueForValue(iter->value());
-        s = TimedFullMerge(user_merge_operator_, ikey.user_key, kPlainBaseValue,
-                           unpacked_value, merge_context_.GetOperands(),
-                           logger_, stats_, clock_,
-                           /* update_num_ops_stats */ false, &op_failure_scope,
-                           &merge_result,
-                           /* result_operand */ nullptr, &merge_result_type);
+        s = TimedFullMerge(
+            user_merge_operator_, merge_operator_supports_entity_operands_,
+            ikey.user_key, kPlainBaseValue, unpacked_value, merge_context_,
+            logger_, stats_, clock_,
+            /* update_num_ops_stats */ false, &op_failure_scope, &merge_result,
+            /* result_operand */ nullptr, &merge_result_type);
 
       } else if (ikey.type == kTypeBlobIndex) {
         BlobIndex blob_index;
@@ -490,11 +756,12 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
           c_iter_stats->total_blob_bytes_read += bytes_read;
         }
 
-        s = TimedFullMerge(user_merge_operator_, ikey.user_key, kPlainBaseValue,
-                           blob_value, merge_context_.GetOperands(), logger_,
-                           stats_, clock_, /* update_num_ops_stats */ false,
-                           &op_failure_scope, &merge_result,
-                           /* result_operand */ nullptr, &merge_result_type);
+        s = TimedFullMerge(
+            user_merge_operator_, merge_operator_supports_entity_operands_,
+            ikey.user_key, kPlainBaseValue, blob_value, merge_context_, logger_,
+            stats_, clock_,
+            /* update_num_ops_stats */ false, &op_failure_scope, &merge_result,
+            /* result_operand */ nullptr, &merge_result_type);
       } else if (ikey.type == kTypeWideColumnEntity) {
         // Resolve V2 entity blob columns if present, since TimedFullMerge
         // only supports V1 format.
@@ -504,18 +771,21 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
             iter->value(), ikey.user_key, blob_fetcher, prefetch_buffers,
             resolved_entity, effective_entity);
         if (s.ok()) {
-          s = TimedFullMerge(
-              user_merge_operator_, ikey.user_key, kWideBaseValue,
-              effective_entity, merge_context_.GetOperands(), logger_, stats_,
-              clock_, /* update_num_ops_stats */ false, &op_failure_scope,
-              &merge_result, /* result_operand */ nullptr, &merge_result_type);
+          s = TimedFullMerge(user_merge_operator_,
+                             merge_operator_supports_entity_operands_,
+                             ikey.user_key, kWideBaseValue, effective_entity,
+                             merge_context_, logger_, stats_, clock_,
+                             /* update_num_ops_stats */ false,
+                             &op_failure_scope, &merge_result,
+                             /* result_operand */ nullptr, &merge_result_type);
         }
       } else {
-        s = TimedFullMerge(user_merge_operator_, ikey.user_key, kNoBaseValue,
-                           merge_context_.GetOperands(), logger_, stats_,
-                           clock_, /* update_num_ops_stats */ false,
-                           &op_failure_scope, &merge_result,
-                           /* result_operand */ nullptr, &merge_result_type);
+        s = TimedFullMerge(
+            user_merge_operator_, merge_operator_supports_entity_operands_,
+            ikey.user_key, kNoBaseValue, merge_context_, logger_, stats_,
+            clock_,
+            /* update_num_ops_stats */ false, &op_failure_scope, &merge_result,
+            /* result_operand */ nullptr, &merge_result_type);
       }
 
       // We store the result in keys_.back() and operands_.back()
@@ -561,11 +831,14 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
       // 1) it's included in one of the snapshots. in that case we *must* write
       // it out, no matter what compaction filter says
       // 2) it's not filtered by a compaction filter
-      CompactionFilter::Decision filter =
-          merge_order_ == CompactionFilter::MergeOrder::kMergeBeforeFilter ||
-                  ikey.sequence <= latest_snapshot_
-              ? CompactionFilter::Decision::kKeep
-              : FilterMerge(orig_ikey.user_key, value_slice);
+      CompactionFilter::Decision filter = CompactionFilter::Decision::kKeep;
+      if (merge_order_ != CompactionFilter::MergeOrder::kMergeBeforeFilter &&
+          ikey.sequence > latest_snapshot_) {
+        s = FilterMerge(orig_ikey.user_key, ikey.type, value_slice, &filter);
+        if (!s.ok()) {
+          return s;
+        }
+      }
       // FIXME: should also check for kRemove here
       // With user-defined timestamps, drop an operand covered by a range
       // tombstone only if it is below full_history_ts_low (eligible for GC), as
@@ -581,7 +854,8 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
         filter = CompactionFilter::Decision::kRemove;
       }
       if (filter == CompactionFilter::Decision::kKeep ||
-          filter == CompactionFilter::Decision::kChangeValue) {
+          filter == CompactionFilter::Decision::kChangeValue ||
+          filter == CompactionFilter::Decision::kChangeWideColumnEntity) {
         aggregate_eligible_ &= OperandEligible(ikey.sequence);
         if (original_key_is_iter) {
           // this is just an optimization that saves us one memcpy
@@ -603,12 +877,20 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
         }
         if (filter == CompactionFilter::Decision::kKeep) {
           merge_context_.PushOperand(
-              value_slice, iter->IsValuePinned() /* operand_pinned */);
+              ikey.type, value_slice,
+              iter->IsValuePinned() /* operand_pinned */);
         } else {
-          assert(filter == CompactionFilter::Decision::kChangeValue);
+          assert(filter == CompactionFilter::Decision::kChangeValue ||
+                 filter == CompactionFilter::Decision::kChangeWideColumnEntity);
           // Compaction filter asked us to change the operand from value_slice
-          // to compaction_filter_value_.
-          merge_context_.PushOperand(compaction_filter_value_, false);
+          // to compaction_filter_value_, which can also change its type.
+          if (compaction_filter_value_type_ != ikey.type) {
+            UpdateInternalKey(&keys_.front(), ikey.sequence,
+                              compaction_filter_value_type_);
+          }
+          merge_context_.PushOperand(compaction_filter_value_type_,
+                                     compaction_filter_value_,
+                                     false /* operand_pinned */);
         }
       } else if (filter == CompactionFilter::Decision::kRemoveAndSkipUntil) {
         // Compaction filter asked us to remove this key altogether
@@ -680,18 +962,19 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
   if (surely_seen_the_beginning) {
     // do a final merge with nullptr as the existing value and say
     // bye to the merge type (it's now converted to a Put)
-    assert(kTypeMerge == orig_ikey.type);
+    assert(IsMergeOperandType(orig_ikey.type));
     assert(merge_context_.GetNumOperands() >= 1);
     assert(merge_context_.GetNumOperands() == keys_.size());
     std::string merge_result;
     ValueType merge_result_type = kTypeValue;
     MergeOperator::OpFailureScope op_failure_scope =
         MergeOperator::OpFailureScope::kDefault;
-    s = TimedFullMerge(user_merge_operator_, orig_ikey.user_key, kNoBaseValue,
-                       merge_context_.GetOperands(), logger_, stats_, clock_,
-                       /* update_num_ops_stats */ false, &op_failure_scope,
-                       &merge_result,
-                       /* result_operand */ nullptr, &merge_result_type);
+    s = TimedFullMerge(
+        user_merge_operator_, merge_operator_supports_entity_operands_,
+        orig_ikey.user_key, kNoBaseValue, merge_context_, logger_, stats_,
+        clock_,
+        /* update_num_ops_stats */ false, &op_failure_scope, &merge_result,
+        /* result_operand */ nullptr, &merge_result_type);
     if (s.ok()) {
       outcome_ = Outcome::kFull;
       // The original key encountered
@@ -720,20 +1003,10 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
     s = Status::MergeInProgress();
     if (merge_context_.GetNumOperands() >= 2 ||
         (allow_single_operand_ && merge_context_.GetNumOperands() == 1)) {
-      bool merge_success = false;
       std::string merge_result;
-      {
-        StopWatchNano timer(clock_, stats_ != nullptr);
-        PERF_TIMER_GUARD(merge_operator_time_nanos);
-        merge_success = user_merge_operator_->PartialMergeMulti(
-            orig_ikey.user_key,
-            std::deque<Slice>(merge_context_.GetOperands().begin(),
-                              merge_context_.GetOperands().end()),
-            &merge_result, logger_);
-        RecordTick(stats_, MERGE_OPERATION_TOTAL_TIME,
-                   stats_ ? timer.ElapsedNanosSafe() : 0);
-      }
-      if (merge_success) {
+      ValueType merge_result_type = kTypeMerge;
+      if (PartialMergeOperands(orig_ikey.user_key, &merge_result,
+                               &merge_result_type)) {
         // Merging of operands (associative merge) was successful.
         // Replace operands with the merge result
         if (UNLIKELY(merge_result.size() >
@@ -743,13 +1016,82 @@ Status MergeHelper::MergeUntil(InternalIterator* iter,
         }
         outcome_ = Outcome::kPartial;
         merge_context_.Clear();
-        merge_context_.PushOperand(merge_result);
+        merge_context_.PushOperand(merge_result_type, merge_result,
+                                   false /* operand_pinned */);
         keys_.erase(keys_.begin(), keys_.end() - 1);
+        // The result keeps the newest operand's key. Its type follows the
+        // result, which can differ from the newest operand's type.
+        UpdateInternalKey(&keys_.back(), orig_ikey.sequence, merge_result_type);
       }
     }
   }
 
   return s;
+}
+
+bool MergeHelper::PartialMergeOperands(const Slice& user_key,
+                                       std::string* result,
+                                       ValueType* result_type) {
+  assert(result);
+  assert(result_type);
+
+  const std::vector<Slice>& operands = merge_context_.GetOperands();
+  const std::vector<ValueType>* operand_types =
+      merge_context_.GetOperandTypes();
+
+  bool merge_success = false;
+  StopWatchNano timer(clock_, stats_ != nullptr);
+  PERF_TIMER_GUARD(merge_operator_time_nanos);
+
+  if (!merge_operator_supports_entity_operands_) {
+    // A merge operator that cannot read entity operands keeps them unmerged.
+    if (operand_types == nullptr) {
+      merge_success = user_merge_operator_->PartialMergeMulti(
+          user_key, std::deque<Slice>(operands.begin(), operands.end()), result,
+          logger_);
+      *result_type = kTypeMerge;
+    }
+  } else {
+    std::vector<MergeOperator::MergeOperand> decoded_operands;
+    // A decode failure keeps the operands unmerged. The full merge that reads
+    // them later reports the corruption.
+    const Status decode_status =
+        DecodeOperands(operands, operand_types, &decoded_operands);
+    if (!decode_status.ok()) {
+      ROCKS_LOG_WARN(logger_, "Cannot decode entity merge operand: %s",
+                     decode_status.ToString().c_str());
+    } else {
+      std::variant<std::string,
+                   MergeOperator::MergeOperationOutputV4::NewColumns>
+          new_value;
+      merge_success = user_merge_operator_->PartialMergeMultiV2(
+          user_key, decoded_operands, &new_value, logger_);
+      if (merge_success) {
+        if (std::holds_alternative<std::string>(new_value)) {
+          *result = std::move(std::get<std::string>(new_value));
+          *result_type = kTypeMerge;
+        } else {
+          auto& new_columns =
+              std::get<MergeOperator::MergeOperationOutputV4::NewColumns>(
+                  new_value);
+          // A serialization failure (for example, two columns with the same
+          // name) keeps the operands unmerged.
+          const Status serialize_status =
+              SerializeNewColumns(new_columns, result);
+          if (!serialize_status.ok()) {
+            ROCKS_LOG_WARN(logger_, "Cannot serialize partial merge result: %s",
+                           serialize_status.ToString().c_str());
+            merge_success = false;
+          }
+          *result_type = kTypeMergeEntity;
+        }
+      }
+    }
+  }
+
+  RecordTick(stats_, MERGE_OPERATION_TOTAL_TIME,
+             stats_ ? timer.ElapsedNanosSafe() : 0);
+  return merge_success;
 }
 
 MergeOutputIterator::MergeOutputIterator(const MergeHelper* merge_helper)
@@ -771,21 +1113,53 @@ void MergeOutputIterator::Next() {
   ++it_values_;
 }
 
-CompactionFilter::Decision MergeHelper::FilterMerge(const Slice& user_key,
-                                                    const Slice& value_slice) {
+Status MergeHelper::FilterMerge(const Slice& user_key, ValueType type,
+                                const Slice& value_slice,
+                                CompactionFilter::Decision* decision) {
+  assert(decision);
+  assert(IsMergeOperandType(type));
   if (compaction_filter_ == nullptr) {
-    return CompactionFilter::Decision::kKeep;
+    *decision = CompactionFilter::Decision::kKeep;
+    return Status::OK();
   }
   if (stats_ != nullptr && ShouldReportDetailedTime(env_, stats_)) {
     filter_timer_.Start();
   }
   compaction_filter_value_.clear();
+  compaction_filter_value_type_ = kTypeMerge;
   compaction_filter_skip_until_.Clear();
-  auto ret = compaction_filter_->FilterV4(
-      level_, user_key, CompactionFilter::ValueType::kMergeOperand,
-      &value_slice, /* existing_columns */ nullptr, &compaction_filter_value_,
-      /* new_columns */ nullptr, compaction_filter_skip_until_.rep(),
-      /* blob_resolver */ nullptr);
+
+  Status s;
+  CompactionFilter::Decision ret = CompactionFilter::Decision::kKeep;
+  if (type == kTypeMerge) {
+    ret = compaction_filter_->FilterV4(
+        level_, user_key, CompactionFilter::ValueType::kMergeOperand,
+        &value_slice, /* existing_columns */ nullptr, &compaction_filter_value_,
+        /* new_columns */ nullptr, compaction_filter_skip_until_.rep(),
+        /* blob_resolver */ nullptr);
+    if (ret == CompactionFilter::Decision::kChangeWideColumnEntity) {
+      // A plain operand gets no new_columns output, so it cannot become an
+      // entity. The operand is dropped, as for kRemove.
+      ret = CompactionFilter::Decision::kRemove;
+    }
+  } else {
+    WideColumns existing_columns;
+    s = WideColumnSerialization::DeserializeSimple(value_slice,
+                                                   existing_columns);
+    if (s.ok()) {
+      std::vector<std::pair<std::string, std::string>> new_columns;
+      ret = compaction_filter_->FilterV4(
+          level_, user_key, CompactionFilter::ValueType::kMergeOperandEntity,
+          /* existing_value */ nullptr, &existing_columns,
+          &compaction_filter_value_, &new_columns,
+          compaction_filter_skip_until_.rep(), /* blob_resolver */ nullptr);
+      if (ret == CompactionFilter::Decision::kChangeWideColumnEntity) {
+        s = SerializeNewColumns(new_columns, &compaction_filter_value_);
+        compaction_filter_value_type_ = kTypeMergeEntity;
+      }
+    }
+  }
+
   if (ret == CompactionFilter::Decision::kRemoveAndSkipUntil) {
     if (user_comparator_->Compare(*compaction_filter_skip_until_.rep(),
                                   user_key) <= 0) {
@@ -800,7 +1174,8 @@ CompactionFilter::Decision MergeHelper::FilterMerge(const Slice& user_key,
   if (stats_ != nullptr && ShouldReportDetailedTime(env_, stats_)) {
     total_filter_time_ += filter_timer_.ElapsedNanosSafe();
   }
-  return ret;
+  *decision = ret;
+  return s;
 }
 
 }  // namespace ROCKSDB_NAMESPACE
