@@ -33,6 +33,7 @@
 #include "db/seqno_to_time_mapping.h"
 #include "db/version_edit.h"
 #include "file/writable_file_writer.h"
+#include "port/likely.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/rocksdb_namespace.h"
@@ -70,6 +71,11 @@ class CompactionOutputs {
     OutputValidator validator;
     bool finished;
     bool is_proximal_level;
+    // True when the output was closed because it already held
+    // blob_indirection_max_references_per_sst blob references when the next
+    // user key arrived (see CompactionOutputs::AddToOutput()). Used by the
+    // event log.
+    bool closed_by_blob_reference_limit = false;
     std::shared_ptr<const TableProperties> table_properties;
   };
 
@@ -157,10 +163,10 @@ class CompactionOutputs {
 
   // Update output table properties from already populated TableProperties.
   // Used for remote compaction
-  void UpdateTableProperties(const TableProperties& table_properties);
+  Status UpdateTableProperties(const TableProperties& table_properties);
 
   // Update output table properties from table builder
-  void UpdateTableProperties();
+  Status UpdateTableProperties();
 
   IOStatus WriterSyncClose(const Status& intput_status, SystemClock* clock,
                            Statistics* statistics, bool use_fsync);
@@ -209,6 +215,10 @@ class CompactionOutputs {
   }
 
   FileMetaData* GetMetaData() { return &current_output().meta; }
+
+  bool CurrentOutputClosedByBlobReferenceLimit() const {
+    return outputs_.back().closed_by_blob_reference_limit;
+  }
 
   bool HasOutput() const { return !outputs_.empty(); }
 
@@ -320,6 +330,10 @@ class CompactionOutputs {
   uint64_t GetCurrentKeyGrandparentOverlappedBytes(
       const Slice& internal_key) const;
 
+  // Counts and logs a cut of the current output by the blob reference limit
+  // before `next_key`, and marks the output for the event log.
+  ROCKSDB_COLD void NoteBlobReferenceLimitCut(const Slice& next_key);
+
   // Add current key from compaction_iterator to the output file. If needed
   // close and open new compaction output with the functions provided.
   Status AddToOutput(CompactionIterator& c_iter,
@@ -416,6 +430,11 @@ class CompactionOutputs {
   // A flag determines if this subcompaction has been split by the cursor
   // for RoundRobin compaction
   bool is_split_ = false;
+
+  // True when builder_ collects exact blob reference metadata, so it can
+  // reach the per-SST reference limit. Set by NewBuilder(). Other keys skip
+  // the limit check.
+  bool builder_collects_blob_references_ = false;
 
   // We also maintain the output split key for each subcompaction to avoid
   // repetitive comparison in ShouldStopBefore()
