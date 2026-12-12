@@ -9025,7 +9025,8 @@ InternalIterator* VersionSet::MakeInputIterator(
   assert(num <= space);
   InternalIterator* result = NewCompactionMergingIterator(
       &c->column_family_data()->internal_comparator(), list,
-      static_cast<int>(num), range_tombstones, /*arena=*/nullptr,
+      static_cast<int>(num), range_tombstones,
+      /*skip_cut_off_start_keys=*/!c->bottommost_level(), /*arena=*/nullptr,
       c->column_family_data()->internal_stats());
   delete[] list;
   return result;
