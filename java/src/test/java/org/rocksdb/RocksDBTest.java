@@ -4,16 +4,16 @@
 //  (found in the LICENSE.Apache file in the root directory).
 package org.rocksdb;
 
-import org.junit.*;
-import org.junit.rules.ExpectedException;
-import org.junit.rules.TemporaryFolder;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.fail;
 
 import java.nio.ByteBuffer;
 import java.util.*;
-
-import static java.nio.charset.StandardCharsets.UTF_8;
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.Assert.fail;
+import org.junit.*;
+import org.junit.rules.ExpectedException;
+import org.junit.rules.TemporaryFolder;
 
 public class RocksDBTest {
 
@@ -575,6 +575,92 @@ public class RocksDBTest {
 
       assertThat(db.get("key3".getBytes())).isNull();
       assertThat(db.get("key4".getBytes())).isNull();
+    }
+  }
+
+  @Test
+  public void deleteByteBufferRegions() throws RocksDBException {
+    try (final RocksDB db = RocksDB.open(dbFolder.getRoot().getAbsolutePath());
+        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions();
+        final ColumnFamilyHandle cf =
+            db.createColumnFamily(new ColumnFamilyDescriptor("other".getBytes(UTF_8), cfOptions));
+        final WriteOptions write = new WriteOptions();
+        final WriteOptions invalidWrite = new WriteOptions().setSync(true).setDisableWAL(true)) {
+      final byte[] keyBytes = {1, 0, 2};
+      final byte[] defaultValue = {3};
+      final byte[] namedValue = {4};
+      for (final boolean direct : new boolean[] {false, true}) {
+        for (final ColumnFamilyHandle target : new ColumnFamilyHandle[] {null, cf}) {
+          final String context =
+              "direct=" + direct + ", target=" + (target == null ? "default" : "named");
+          db.put(keyBytes, defaultValue);
+          db.put(cf, keyBytes, namedValue);
+          final byte[] backing = {9, 9, 9, 1, 0, 2, 9};
+          final ByteBuffer key;
+          if (direct) {
+            key = ByteBuffer.allocateDirect(6);
+            key.put(backing, 1, 6);
+          } else {
+            final ByteBuffer parent = ByteBuffer.wrap(backing);
+            parent.position(1);
+            key = parent.slice();
+          }
+          key.position(2);
+          key.limit(5);
+          try {
+            if (target == null) {
+              db.delete(invalidWrite, key);
+            } else {
+              db.delete(target, invalidWrite, key);
+            }
+            fail("Expected invalid write options: " + context);
+          } catch (final RocksDBException e) {
+            assertThat(e.getStatus().getCode()).as(context).isEqualTo(Status.Code.InvalidArgument);
+          }
+          assertThat(key.position()).as(context + ", failed position").isEqualTo(2);
+          assertThat(key.limit()).as(context + ", failed limit").isEqualTo(5);
+          assertThat(db.get(keyBytes))
+              .as(context + ", default before delete")
+              .isEqualTo(defaultValue);
+          assertThat(db.get(cf, keyBytes))
+              .as(context + ", named before delete")
+              .isEqualTo(namedValue);
+          if (target == null) {
+            db.delete(write, key);
+          } else {
+            db.delete(target, write, key);
+          }
+          assertThat(key.position()).as(context + ", position").isEqualTo(5);
+          assertThat(key.limit()).as(context + ", limit").isEqualTo(5);
+          if (!direct) {
+            assertThat(backing)
+                .as(context + ", backing")
+                .isEqualTo(new byte[] {9, 9, 9, 1, 0, 2, 9});
+          }
+          assertThat(db.get(keyBytes))
+              .as(context + ", default after delete")
+              .isEqualTo(target == null ? null : defaultValue);
+          assertThat(db.get(cf, keyBytes))
+              .as(context + ", named after delete")
+              .isEqualTo(target == null ? namedValue : null);
+        }
+      }
+      for (final ColumnFamilyHandle target : new ColumnFamilyHandle[] {null, cf}) {
+        final ByteBuffer key = ByteBuffer.wrap(new byte[] {9, 1, 0, 2, 9}).asReadOnlyBuffer();
+        key.position(1);
+        key.limit(4);
+        assertThatThrownBy(() -> {
+          if (target == null) {
+            db.delete(write, key);
+          } else {
+            db.delete(target, write, key);
+          }
+        })
+            .as("read-only heap, named=%s", target != null)
+            .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(key.position()).isEqualTo(1);
+        assertThat(key.limit()).isEqualTo(4);
+      }
     }
   }
 

@@ -306,6 +306,7 @@ set(JAVA_MAIN_CLASSES
   src/main/java/org/rocksdb/util/ReverseBytewiseComparator.java
   src/main/java/org/rocksdb/util/SizeUnit.java
   src/main/java/org/rocksdb/util/StdErrLogger.java
+  src/main/java/org/rocksdb/util/TimestampUtil.java
   src/test/java/org/rocksdb/NativeComparatorWrapperTest.java
   src/test/java/org/rocksdb/RocksDBExceptionTest.java
   src/test/java/org/rocksdb/RocksNativeLibraryResource.java
@@ -400,6 +401,7 @@ set(JAVA_TEST_CLASSES
   src/test/java/org/rocksdb/StatsCallbackMock.java
   src/test/java/org/rocksdb/TableFilterTest.java
   src/test/java/org/rocksdb/TimedEnvTest.java
+  src/test/java/org/rocksdb/TimestampedWriteTest.java
   src/test/java/org/rocksdb/TransactionDBOptionsTest.java
   src/test/java/org/rocksdb/TransactionDBTest.java
   src/test/java/org/rocksdb/TransactionOptionsTest.java
@@ -432,6 +434,7 @@ set(JAVA_TEST_CLASSES
   src/test/java/org/rocksdb/util/SizeUnitTest.java
   src/test/java/org/rocksdb/util/StdErrLoggerTest.java
   src/test/java/org/rocksdb/util/TestUtil.java
+  src/test/java/org/rocksdb/util/TimestampUtilTest.java
 )
 
 set(JAVA_TEST_RUNNING_CLASSES
@@ -518,6 +521,7 @@ set(JAVA_TEST_RUNNING_CLASSES
   org.rocksdb.StatisticsTest
   org.rocksdb.TableFilterTest
   org.rocksdb.TimedEnvTest
+  org.rocksdb.TimestampedWriteTest
   org.rocksdb.TransactionDBOptionsTest
   org.rocksdb.TransactionDBTest
   org.rocksdb.TransactionOptionsTest
@@ -540,6 +544,7 @@ set(JAVA_TEST_RUNNING_CLASSES
   org.rocksdb.util.ReverseBytewiseComparatorIntTest
   org.rocksdb.util.SizeUnitTest
   org.rocksdb.util.StdErrLoggerTest
+  org.rocksdb.util.TimestampUtilTest
 )
 
 include(FindJava)
