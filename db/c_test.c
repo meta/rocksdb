@@ -5328,6 +5328,31 @@ int main(int argc, char** argv) {
         rocksdb_cache_metadata_charge_policy_dont_charge);
     rocksdb_hyper_clock_cache_options_destroy(hcc);
 
+    // The fixed-size table also needs at least one slot per shard.
+    hcc = rocksdb_hyper_clock_cache_options_create(0, 4096);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    // At 0.7 * 1500000 bytes per slot, one byte per shard rounds
+    // to zero slots, but two bytes round to one.
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 1);
+    rocksdb_hyper_clock_cache_options_set_estimated_entry_charge(hcc, 1500000);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 2);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 1);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_destroy(hcc);
+
+    // The convenience constructor uses the same validation in both modes.
+    CheckCondition(rocksdb_cache_create_hyper_clock(0, 0) == NULL);
+    CheckCondition(rocksdb_cache_create_hyper_clock(0, 4096) == NULL);
+    CheckCondition(rocksdb_cache_create_hyper_clock(1, 1500000) == NULL);
+    co = rocksdb_cache_create_hyper_clock(1 << 20, 4096);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1 << 20);
+    rocksdb_cache_destroy(co);
+
     // Each shard of the automatically sized table gets shard capacity / slot
     // charge slots, rounded up unless that is below a millionth, where the
     // slot charge is 0.6 * min_avg_entry_charge, plus 64 bytes when metadata

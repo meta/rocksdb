@@ -5438,20 +5438,17 @@ void rocksdb_hyper_clock_cache_options_set_memory_allocator(
 
 rocksdb_cache_t* rocksdb_cache_create_hyper_clock(
     size_t capacity, size_t estimated_entry_charge) {
-  HyperClockCacheOptions opts(capacity, estimated_entry_charge);
-  rocksdb_cache_t* c = new rocksdb_cache_t;
-  c->rep = opts.MakeSharedCache();
-  return c;
+  const rocksdb_hyper_clock_cache_options_t opts{
+      HyperClockCacheOptions(capacity, estimated_entry_charge)};
+  return rocksdb_cache_create_hyper_clock_opts(&opts);
 }
 
-// Whether a shard of the automatically sized table would get no slots, which
-// makes MakeSharedCache() abort. Repeats its sizing: the default shard count
-// in HyperClockCacheOptions::MakeSharedCache(),
-// ShardedCacheBase::ComputePerShardCapacity() and
-// AutoHyperClockTable::CalcMaxUsableLength(). num_shard_bits must be below 20.
-static bool rocksdb_hyper_clock_cache_auto_table_is_empty(
+// Match the shard sizing in MakeSharedCache() and ComputePerShardCapacity().
+// Both table constructors require at least one slot per shard.
+static bool rocksdb_hyper_clock_cache_table_is_empty(
     const HyperClockCacheOptions& o) {
   using ROCKSDB_NAMESPACE::clock_cache::AutoHyperClockTable;
+  using ROCKSDB_NAMESPACE::clock_cache::FixedHyperClockTable;
   int num_shard_bits = o.num_shard_bits;
   if (num_shard_bits < 0) {
     num_shard_bits = ROCKSDB_NAMESPACE::GetDefaultCacheShardBits(
@@ -5459,23 +5456,22 @@ static bool rocksdb_hyper_clock_cache_auto_table_is_empty(
   }
   const size_t num_shards = size_t{1} << num_shard_bits;
   const size_t shard_capacity = (o.capacity + (num_shards - 1)) / num_shards;
-  double min_slot_charge =
-      o.min_avg_entry_charge * AutoHyperClockTable::kMaxLoadFactor;
+  // Match the charge and rounding in CalcMaxUsableLength() and CalcHashBits().
+  const bool automatic = o.estimated_entry_charge == 0;
+  double slot_charge =
+      automatic ? o.min_avg_entry_charge * AutoHyperClockTable::kMaxLoadFactor
+                : o.estimated_entry_charge * FixedHyperClockTable::kLoadFactor;
   if (o.metadata_charge_policy == kFullChargeCacheMetadata) {
-    min_slot_charge += sizeof(AutoHyperClockTable::HandleImpl);
+    slot_charge += automatic ? sizeof(AutoHyperClockTable::HandleImpl)
+                             : sizeof(FixedHyperClockTable::HandleImpl);
   }
-  // The slot count is shard_capacity / min_slot_charge + 0.999999, rounded
-  // down.
-  return min_slot_charge <= 0.0 ||
-         shard_capacity / min_slot_charge + 0.999999 < 1.0;
+  return slot_charge <= 0.0 || shard_capacity / slot_charge + 0.999999 < 1.0;
 }
 
 rocksdb_cache_t* rocksdb_cache_create_hyper_clock_opts(
     const rocksdb_hyper_clock_cache_options_t* opts) {
   const HyperClockCacheOptions& o = opts->rep;
-  // MakeSharedCache() returns nullptr itself for num_shard_bits >= 20.
-  if (o.estimated_entry_charge == 0 && o.num_shard_bits < 20 &&
-      rocksdb_hyper_clock_cache_auto_table_is_empty(o)) {
+  if (o.num_shard_bits >= 20 || rocksdb_hyper_clock_cache_table_is_empty(o)) {
     return nullptr;
   }
   std::shared_ptr<Cache> cache = o.MakeSharedCache();

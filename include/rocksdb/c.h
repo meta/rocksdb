@@ -2840,16 +2840,16 @@ extern ROCKSDB_LIBRARY_API void
 rocksdb_hyper_clock_cache_options_set_memory_allocator(
     rocksdb_hyper_clock_cache_options_t*, rocksdb_memory_allocator_t*);
 
+/* Both constructors return NULL if capacity is zero or a shard gets no
+   table slots. Each shard needs at least one millionth of a slot charge.
+   With estimated_entry_charge == 0, the charge is 0.6 * min_avg_entry_charge.
+   Otherwise it is 0.7 * estimated_entry_charge. Charging metadata adds 64
+   bytes to either charge. */
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t* rocksdb_cache_create_hyper_clock(
     size_t capacity, size_t estimated_entry_charge);
-/* Returns NULL if the options are invalid. num_shard_bits must be below 20.
-   With estimated_entry_charge 0 (the automatically sized table), the table
-   of each shard must get at least one slot: capacity, split evenly across
-   the shards, must be positive and at least a millionth of the slot charge,
-   which is 0.6 * min_avg_entry_charge plus 64 bytes when metadata is charged
-   (rocksdb_cache_metadata_charge_policy_full_charge). So min_avg_entry_charge
-   can be 0 only when metadata is charged. With estimated_entry_charge > 0, a
-   capacity of 0 still aborts. */
+/* Also returns NULL if num_shard_bits >= 20 or the slot charge is zero.
+   For automatic sizing, min_avg_entry_charge can be zero only if the
+   cache charges for metadata. */
 extern ROCKSDB_LIBRARY_API rocksdb_cache_t*
 rocksdb_cache_create_hyper_clock_opts(
     const rocksdb_hyper_clock_cache_options_t*);
