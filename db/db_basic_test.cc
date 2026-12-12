@@ -4074,9 +4074,8 @@ TEST_P(DBMultiGetTestWithParam, MultiGetBatchedSortedMultiFile) {
   } while (ChangeOptions());
 }
 
-// Version::MultiGet() builds a GetContext for each key the memtables leave
-// unresolved, in an autovector that holds 16 inline. It sizes the spill-over
-// once, so building the GetContexts never regrows it.
+// Version::MultiGet() reserves space only for keys the memtables leave
+// unresolved. Building the GetContexts must not grow the heap vector.
 TEST_P(DBMultiGetTestWithParam, MultiGetBatchedGetContextSpillSizedOnce) {
 #ifndef USE_COROUTINES
   if (std::get<1>(GetParam())) {
@@ -4098,37 +4097,35 @@ TEST_P(DBMultiGetTestWithParam, MultiGetBatchedGetContextSpillSizedOnce) {
   }
   ASSERT_OK(Flush());
 
-  // {size, capacity} of the GetContext autovector once all are built
+  // This type must match get_ctx in Version::MultiGet().
+  using GetContexts = autovector<GetContext, 16>;
+  std::vector<size_t> reserved;
   std::vector<std::pair<size_t, size_t>> built;
-  SyncPoint::GetInstance()->SetCallBack(
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "Version::MultiGet:AfterReserveGetContexts", [&](void* arg) {
+        const auto* get_ctx = static_cast<const GetContexts*>(arg);
+        EXPECT_TRUE(get_ctx->empty());
+        reserved.push_back(get_ctx->capacity());
+      });
+  sync_point->SetCallBack(
       "Version::MultiGet:AfterBuildGetContexts", [&](void* arg) {
-        auto* get_ctx = static_cast<autovector<GetContext, 16>*>(arg);
+        const auto* get_ctx = static_cast<const GetContexts*>(arg);
         built.emplace_back(get_ctx->size(), get_ctx->capacity());
       });
-  SyncPoint::GetInstance()->EnableProcessing();
+  sync_point->EnableProcessing();
 
-  auto multi_get = [&](size_t num_keys) {
-    std::vector<Slice> keys(key_strs.begin(), key_strs.begin() + num_keys);
-    std::vector<PinnableSlice> values(num_keys);
-    std::vector<Status> statuses(num_keys);
-    ReadOptions ro;
-    ro.async_io = std::get<1>(GetParam());
-    built.clear();
-    db_->MultiGet(ro, db_->DefaultColumnFamily(), num_keys, keys.data(),
-                  values.data(), statuses.data(), /*sorted_input=*/true);
-    std::vector<std::string> results;
-    for (size_t i = 0; i < num_keys; ++i) {
-      EXPECT_OK(statuses[i]);
-      results.push_back(values[i].ToString());
-    }
-    return results;
-  };
-
-  // 21 keys, all only in the SST file: 21 GetContexts, 5 of them in a
-  // spill-over of exactly 5. Growing it one key at a time would leave
-  // capacity for 8 (6 with 1.5x growth).
-  std::vector<std::string> results = multi_get(21);
-  ASSERT_EQ(built, (std::vector<std::pair<size_t, size_t>>{{21, 21}}));
+  // All 21 keys need SST lookups. The autovector must have room for all
+  // 21 GetContexts before the loop, and its capacity must not change.
+  const bool async = std::get<1>(GetParam());
+  const std::vector<std::string> keys(key_strs.begin(), key_strs.begin() + 21);
+  std::vector<std::string> results = MultiGet(keys, nullptr, async);
+  ASSERT_EQ(reserved.size(), 1U);
+  ASSERT_GE(reserved[0], keys.size());
+  ASSERT_EQ(built.size(), 1U);
+  ASSERT_EQ(built[0].first, keys.size());
+  ASSERT_EQ(built[0].second, reserved[0]);
+  ASSERT_EQ(results.size(), keys.size());
   for (size_t i = 0; i < results.size(); ++i) {
     ASSERT_EQ(results[i], "sst" + std::to_string(i));
   }
@@ -4138,14 +4135,18 @@ TEST_P(DBMultiGetTestWithParam, MultiGetBatchedGetContextSpillSizedOnce) {
   for (int i = 1; i < kNumKeys; i += 2) {
     ASSERT_OK(Put(key_strs[i], "mem" + std::to_string(i)));
   }
-  results = multi_get(kNumKeys);
+  reserved.clear();
+  built.clear();
+  results = MultiGet(key_strs, nullptr, async);
+  ASSERT_EQ(reserved, std::vector<size_t>{16});
   ASSERT_EQ(built, (std::vector<std::pair<size_t, size_t>>{{16, 16}}));
+  ASSERT_EQ(results.size(), key_strs.size());
   for (size_t i = 0; i < results.size(); ++i) {
     ASSERT_EQ(results[i], (i % 2 == 1 ? "mem" : "sst") + std::to_string(i));
   }
 
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
+  sync_point->DisableProcessing();
+  sync_point->ClearAllCallBacks();
 }
 
 TEST_P(DBMultiGetTestWithParam, MultiGetBatchedDuplicateKeys) {
