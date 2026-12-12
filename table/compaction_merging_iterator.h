@@ -32,7 +32,10 @@ namespace ROCKSDB_NAMESPACE {
  * level's range tombstone iterator, and for each range tombstone
  * [start,end)@seqno, the key will be start@seqno with op_type
  * kTypeRangeDeletion unless truncated at file boundary (see detail in
- * TruncatedRangeDelIterator::start_key()).
+ * TruncatedRangeDelIterator::start_key()). Such a start key, cut off at the
+ * smallest key of a file, has the in-memory type kTypeMaxValid. It is emitted
+ * only if `skip_cut_off_start_keys` is false (see
+ * NewCompactionMergingIterator()).
  *
  * Caller should use CompactionMergingIterator::IsDeleteRangeSentinelKey() to
  * check if the current key is a range tombstone key.
@@ -43,10 +46,18 @@ namespace ROCKSDB_NAMESPACE {
 class CompactionMergingIterator;
 class InternalStats;
 
+// `skip_cut_off_start_keys` is true for a compaction that is not bottommost.
+// Such a compaction may cut an output file at any range tombstone start key,
+// so a cut-off start key there would become the smallest key of the next
+// file. A bottommost compaction cuts at a range tombstone start key only for
+// an SstPartitioner boundary, and then does not store the cut-off key (see
+// CompactionOutputs::AddToOutput()). It keeps the cut-off start keys, so
+// that it can still cut at such a boundary.
 InternalIterator* NewCompactionMergingIterator(
     const InternalKeyComparator* comparator, InternalIterator** children, int n,
     std::vector<std::pair<std::unique_ptr<TruncatedRangeDelIterator>,
                           std::unique_ptr<TruncatedRangeDelIterator>**>>&
         range_tombstone_iters,
-    Arena* arena = nullptr, InternalStats* stats = nullptr);
+    bool skip_cut_off_start_keys, Arena* arena = nullptr,
+    InternalStats* stats = nullptr);
 }  // namespace ROCKSDB_NAMESPACE
