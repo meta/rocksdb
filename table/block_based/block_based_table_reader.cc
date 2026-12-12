@@ -745,6 +745,7 @@ Status BlockBasedTable::Open(
     std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
     std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
     std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
+    bool verify_uncached_partition_checksums,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     UnownedPtr<CompressionManager> compression_manager,
     const bool prefetch_index_and_filter_in_cache, const bool skip_filters,
@@ -836,6 +837,8 @@ Status BlockBasedTable::Open(
   rep->footer = footer;
   rep->blob_source_ = blob_source;
   rep->readahead_cache_res_mgr = std::move(readahead_cache_res_mgr);
+  rep->verify_uncached_partition_checksums =
+      verify_uncached_partition_checksums;
 
   // For fully portable/stable cache keys, we need to read the properties
   // block before setting up cache keys. TODO: consider setting up a bootstrap
@@ -3213,6 +3216,23 @@ Status BlockBasedTable::VerifyChecksum(const ReadOptions& read_options,
   }
   s = VerifyChecksumInBlocks(read_options, iiter);
   return s;
+}
+
+Status BlockBasedTable::MaybeVerifyUncachedPartitionChecksum(
+    FilePrefetchBuffer* prefetch_buffer, const ReadOptions& ro,
+    const BlockHandle& handle, BlockType block_type, bool block_loaded) const {
+  if (!rep_->verify_uncached_partition_checksums || block_loaded ||
+      ro.fill_cache || !ro.verify_checksums ||
+      ro.read_tier == kBlockCacheTier ||
+      rep_->table_options.block_cache == nullptr) {
+    return Status::OK();
+  }
+  BlockContents contents;
+  BlockFetcher block_fetcher(
+      rep_->file.get(), prefetch_buffer, rep_->footer, ro, handle, &contents,
+      rep_->ioptions, /*do_uncompress=*/false, /*maybe_compressed=*/false,
+      block_type, /*decompressor=*/nullptr, rep_->persistent_cache_options);
+  return block_fetcher.ReadBlockContents();
 }
 
 Status BlockBasedTable::VerifyChecksumInBlocks(

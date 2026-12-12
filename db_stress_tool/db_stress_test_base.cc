@@ -1801,6 +1801,8 @@ bool StressTest::BuildOptionsTable() {
   }
   options_tbl.emplace("preserve_internal_time_seconds",
                       std::vector<std::string>{"0", "5", "30", "5000"});
+  options_tbl.emplace("verify_output_fill_cache",
+                      std::vector<std::string>{"true", "false"});
 
   options_table_ = std::move(options_tbl);
 
@@ -7353,6 +7355,7 @@ void InitializeOptionsFromFlags(
   options.block_protection_bytes_per_key = FLAGS_block_protection_bytes_per_key;
   options.verify_output_flags =
       static_cast<VerifyOutputFlags>(FLAGS_verify_output_flags);
+  options.verify_output_fill_cache = FLAGS_verify_output_fill_cache;
   options.paranoid_memory_checks = FLAGS_paranoid_memory_checks;
   options.memtable_verify_per_key_checksum_on_seek =
       FLAGS_memtable_verify_per_key_checksum_on_seek;

@@ -660,6 +660,7 @@ default_params = {
     # enable (local compaction, remote compaction). 0x407 = all types +
     # local, 0xC07 = all types + local + remote, 0xFFFFFFFF = all.
     "verify_output_flags": lambda: random.choice([0] * 3 + [0x407, 0xC07, 0xFFFFFFFF]),
+    "verify_output_fill_cache": lambda: random.choice([0, 1]),
     "paranoid_memory_checks": lambda: random.choice([0] * 7 + [1]),
     "memtable_verify_per_key_checksum_on_seek": lambda: random.choice([0] * 7 + [1]),
     "memtable_batch_lookup_optimization": lambda: random.randint(0, 1),

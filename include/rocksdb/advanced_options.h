@@ -842,6 +842,95 @@ struct AdvancedColumnFamilyOptions {
   // Dynamically changeable (as a uint32_t) through SetOptions() API.
   VerifyOutputFlags verify_output_flags = VerifyOutputFlags::kVerifyNone;
 
+  // Whether the reads that check a new compaction output file fill the block
+  // cache.
+  //
+  // Background: after a compaction writes an SST file, RocksDB opens the file
+  // through the table cache before it installs the file. This open runs for
+  // every compaction output, even when verify_output_flags is kVerifyNone.
+  // The open reads the index and filter blocks, including all index and
+  // filter partitions. When verify_output_flags or paranoid_file_checks asks
+  // for more checks, RocksDB then verifies block checksums or reads all keys
+  // of the file. The open also creates the table reader that serves later
+  // reads of the file (see below).
+  //
+  // When true, these reads use ReadOptions::fill_cache=true. For example, the
+  // open inserts the index and filter partitions into the block cache, and
+  // the top-level index and filter blocks (or, without partitions, the whole
+  // index and filter blocks) when cache_index_and_filter_blocks is true. The
+  // pass that reads all keys inserts the data blocks. The block checksum pass
+  // reads data and meta blocks directly from the file and does not insert
+  // them.
+  //
+  // When false, these reads use fill_cache=false and do not add newly read
+  // blocks to the block cache. (A block found in a configured secondary
+  // cache may still be added to the block cache.)
+  // - When a block cache is configured, the open still reads and checksums
+  //   every index and filter partition that is not already in the block
+  //   cache. It does not insert or pin the partitions it reads from the
+  //   file. This check verifies only the checksum. It does not decompress
+  //   or parse the partition, so a partition that has a valid checksum but
+  //   fails to decompress is found only when a read uses it. Partitions
+  //   that are already in the block cache, for example from
+  //   prepopulate_block_cache, are used from the block cache, as with
+  //   fill_cache=true. Later reads load the other partitions through the
+  //   block cache as usual, and the table reader does not pin them.
+  // - With cache_index_and_filter_blocks=true, the top-level and
+  //   unpartitioned metadata blocks that the open reads from the file and
+  //   would pin in the block cache are kept in the table reader's own memory
+  //   instead. Examples are the top-level index and filter blocks of a
+  //   partitioned index or filter and, when unpartitioned pinning applies
+  //   (see MetadataCacheOptions), the index block of an unpartitioned index,
+  //   a full filter block and the compression dictionary. With
+  //   cache_index_and_filter_blocks=false, the table reader holds these
+  //   blocks with either value of this option. The table reader memory is
+  //   charged to the block cache only when the
+  //   CacheEntryRole::kBlockBasedTableReader charge is enabled, which is not
+  //   the default. So with the default charge settings, this memory is not
+  //   limited by the block cache capacity.
+  // - The table reader created by this open serves later reads of the
+  //   file. With max_open_files=-1, the file is installed with this reader
+  //   pinned, so the reader is kept until the file is deleted or the DB is
+  //   closed. With a finite table cache, the reader can be evicted from the
+  //   table cache at any time, also before the file is installed. Install
+  //   reuses this reader only if it is still in the table cache. Otherwise,
+  //   install may open the file again with its own read options, which
+  //   normally fill the block cache. Any open after an eviction uses the
+  //   read options of that open. Unless prepopulate_block_cache already put
+  //   the partitions in the block cache, the reader does not pin them, even
+  //   with partition_pinning=kAll.
+  // - With cache_index_and_filter_blocks=true, the open neither caches nor
+  //   keeps a compression dictionary that the table reader does not pin
+  //   (the default pinning options do not pin it). So the verification pass
+  //   that reads all keys, and later fill_cache=false reads of the file, may
+  //   read the compression dictionary from the file again (when it is not
+  //   already in the block cache, for example from prepopulate_block_cache),
+  //   which costs extra I/O and CPU.
+  // - Some verification reads try to insert a placeholder entry, with no
+  //   block data, that charges the memory of a block that is not in the
+  //   block cache to the block cache while the read uses the block. These
+  //   are the data blocks read by the pass that reads all keys, the index
+  //   partitions read by either pass, and the range deletion block read by
+  //   the open. The range deletion block normally stays in use, with its
+  //   placeholder, as long as the table reader. If the insert fails, for
+  //   example in a full cache with strict_capacity_limit, the read still
+  //   succeeds, without the charge. The other reads, for example the data
+  //   block reads of the block checksum pass and the partition checks at
+  //   open, insert no placeholder.
+  //
+  // This option does not change:
+  // - flush outputs;
+  // - blocks that prepopulate_block_cache inserts while the file is written;
+  // - the insert of the table reader into the table cache;
+  // - the index partitions of compaction input files that subcompaction
+  //   planning (max_subcompactions > 1, or kRoundRobin with leveled
+  //   compaction) loads into the block cache with fill_cache=true.
+  //
+  // Default: true, which warms the block cache for reads of the new file.
+  //
+  // Dynamically changeable through SetOptions() API
+  bool verify_output_fill_cache = true;
+
   // In debug mode, RocksDB runs consistency checks on the LSM every time the
   // LSM changes (Flush, Compaction, AddFile). When this option is true, these
   // checks are also enabled in release mode. These checks were historically
