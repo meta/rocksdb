@@ -654,6 +654,9 @@ class CompactionIterator {
     bool keep = true;
     bool changed = false;
     std::string value;
+    // The operand type after the change. kChangeValue turns an entity operand
+    // (kTypeMergeEntity) into a plain operand (kTypeMerge).
+    ValueType type = kTypeMerge;
   };
   std::vector<UncombinedDecision> uncombined_decisions_;
   size_t uncombined_index_ = 0;

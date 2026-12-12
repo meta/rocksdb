@@ -144,8 +144,10 @@ class CompactionFilter : public Customizable {
     //   compaction is bottommost and no older entries for the key remain,
     //   the full merge result is offered as kValue or kWideColumnEntity.
     // * Otherwise, the key's operands in the inputs are offered as
-    //   kMergeOperand: combined into one by PartialMergeMulti when possible,
-    //   or individually if partial merge declines or there is only one.
+    //   kMergeOperand (or kMergeOperandEntity for entity operands): combined
+    //   into one by PartialMergeMulti (PartialMergeMultiV2 for merge
+    //   operators that support entity operands) when possible, or
+    //   individually if partial merge declines or there is only one.
     //   The base and any older operands outside the compaction are not seen.
     // Results changed by the filter are not merged again in the same
     // compaction. Only applies to compaction (not flush or recovery).
@@ -167,7 +169,7 @@ class CompactionFilter : public Customizable {
   //   SingleDelete on affected keys, even after switching back to
   //   kFilterBeforeMerge.
   // * kPurge and kChangeWideColumnEntity are not supported for kMergeOperand
-  //   and fail the compaction.
+  //   or kMergeOperandEntity and fail the compaction.
   // * How operands are grouped into partial results can differ between
   //   compactions, and SST files keep no record of earlier groupings, so
   //   filter decisions must be correct for any grouping.
@@ -184,7 +186,10 @@ class CompactionFilter : public Customizable {
   enum ValueType {
     // Plain key-value
     kValue,
-    // Merge operand
+    // Merge operand. With kFilterBeforeMerge, kChangeWideColumnEntity on a
+    // plain operand drops the operand, the same as kRemove, because a plain
+    // operand gets no `new_columns` output to fill. See kMergeOperandEntity
+    // for a table of the decisions on merge operands.
     kMergeOperand,
     // Used internally by the old stacked BlobDB implementation; this value type
     // is never passed to application code. Note that when using the new
@@ -193,6 +198,29 @@ class CompactionFilter : public Customizable {
     kBlobIndex,
     // Wide-column entity
     kWideColumnEntity,
+    // Entity merge operand (a merge operand whose value is a wide-column
+    // entity). Passed to FilterV3/V4 with `existing_columns`.
+    //
+    // The decisions on merge operands depend on the merge order (see
+    // GetMergeOrder()) and on the operand form:
+    //
+    //   Decision                 kFilterBeforeMerge        kMergeBeforeFilter
+    //   kKeep, kRemove,          as for any entry          as for any entry
+    //   kRemoveAndSkipUntil
+    //   kChangeValue             new plain operand         new plain operand
+    //   kChangeWideColumnEntity  plain: operand dropped    fails the compaction
+    //                            entity: new entity
+    //                            operand
+    //   kPurge                   operand dropped, as for   fails the compaction
+    //                            kRemove
+    //
+    // So the same decision can work with one merge order and fail with the
+    // other. kChangeWideColumnEntity on an entity operand writes a new entity
+    // operand with kFilterBeforeMerge, but fails the compaction with
+    // NotSupported under kMergeBeforeFilter, which sets a background error.
+    // A filter that uses kMergeBeforeFilter and wants to change an entity
+    // operand must return kChangeValue (a plain operand) or keep it.
+    kMergeOperandEntity,
   };
 
   // Potential decisions that can be returned by the compaction filter's
@@ -397,19 +425,23 @@ class CompactionFilter : public Customizable {
   // key-value. When the key-value is a plain value or a merge operand, the
   // `existing_value` parameter contains the existing value and the
   // `existing_columns` parameter is invalid (nullptr). When the key-value is a
-  // wide-column entity, the `existing_columns` parameter contains the wide
-  // columns of the existing entity and the `existing_value` parameter is
-  // invalid (nullptr). The `new_value` output parameter can be used to set the
-  // updated value or merge operand when the kChangeValue decision is made by
-  // the filter. The `new_columns` output parameter can be used to specify
-  // the pairs of column names and column values when the
-  // kChangeWideColumnEntity decision is returned. See the description of
-  // kRemoveAndSkipUntil above for the semantics of the `skip_until` output
-  // parameter, and see Decision above for more information on the semantics of
-  // the potential return values.
+  // wide-column entity or an entity merge operand, the `existing_columns`
+  // parameter contains the wide columns of the existing entity and the
+  // `existing_value` parameter is invalid (nullptr). New value types can be
+  // added in later releases, so a filter must handle a `value_type` it does
+  // not know, for example by returning kKeep, and must not assume that
+  // `existing_value` is set for every type other than kWideColumnEntity. The
+  // `new_value` output parameter can be used to set the updated value or merge
+  // operand when the kChangeValue decision is made by the filter. The
+  // `new_columns` output parameter can be used to specify the pairs of column
+  // names and column values when the kChangeWideColumnEntity decision is
+  // returned. See the description of kRemoveAndSkipUntil above for the
+  // semantics of the `skip_until` output parameter, and see Decision above for
+  // more information on the semantics of the potential return values.
   //
   // For compatibility, the default implementation keeps all wide-column
-  // entities, and falls back to FilterV2 for plain values and merge operands.
+  // entities and entity merge operands, and falls back to FilterV2 for plain
+  // values and merge operands.
   // If you override this method, there is no need to override FilterV2 (or
   // Filter/FilterMergeOperand).
   //
@@ -423,11 +455,15 @@ class CompactionFilter : public Customizable {
       std::string* skip_until) const {
     (void)existing_columns;
 
+    const bool has_columns = value_type == ValueType::kWideColumnEntity ||
+                             value_type == ValueType::kMergeOperandEntity;
+    (void)has_columns;
     assert(!existing_value || !existing_columns);
-    assert(value_type == ValueType::kWideColumnEntity || existing_value);
-    assert(value_type != ValueType::kWideColumnEntity || existing_columns);
+    assert(has_columns || existing_value);
+    assert(!has_columns || existing_columns);
 
-    if (value_type == ValueType::kWideColumnEntity) {
+    if (value_type == ValueType::kWideColumnEntity ||
+        value_type == ValueType::kMergeOperandEntity) {
       return Decision::kKeep;
     }
 
@@ -436,7 +472,8 @@ class CompactionFilter : public Customizable {
   }
 
   // Extends FilterV3 with blob column lazy loading support. Called for plain
-  // values, merge operands, and wide-column entities.
+  // values, merge operands (plain and entity), and wide-column entities. See
+  // FilterV3() for which of `existing_value` and `existing_columns` is set.
   //
   // For `ValueType::kValue`, `existing_value` contains the user value. This
   // is true whether the value was stored inline or behind a BlobIndex; plain
