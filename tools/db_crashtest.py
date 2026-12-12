@@ -212,6 +212,8 @@ def early_argument_parsing_before_main():
 
     print(f"Start with random seed {init_random_seed}")
     random.seed(init_random_seed)
+    global initial_random_seed
+    initial_random_seed = init_random_seed
 
 
 def apply_random_seed_per_iteration():
@@ -260,6 +262,27 @@ _USE_TRIE_INDEX = random.choice([0] * 15 + [1])
 # only the standard index.
 _INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 1
 
+
+# use_merge_entity has to be the same across invocations, because the stress
+# merge operator accepts entity merge operands only when it is set and later
+# runs must read the operands of earlier runs; hence it is picked once here.
+# Entity merge operands are written only for value bases that are multiples
+# of use_put_entity_one_in, and a key's value base goes up by one per write,
+# so with the usual 5 or 10 a run over a large key space writes almost none.
+# A series that keeps entity merge operands therefore uses
+# use_put_entity_one_in=1 or 2 (see
+# maybe_set_put_entity_one_in_for_merge_entity()); 2 keeps plain base values
+# and plain operands next to the entity operands. With 2, a key gets its first
+# entity merge operand only at its second write, and over the large key space
+# (max_key=25000000) most keys get about one write in a run, so such a series
+# always uses 1 (see merge_entity_put_entity_one_in()). Both picks come from
+# their own random generator, seeded from the initial seed, so they are
+# reproducible and do not shift the picks of the global generator.
+_merge_entity_random = random.Random(f"merge_entity-{initial_random_seed}")
+_use_merge_entity = _merge_entity_random.choice([0, 0, 1])
+_merge_entity_put_entity_one_in = _merge_entity_random.choice([1, 2])
+# Names of the parameters given on the command line (set by gen_cmd_params()).
+_params_from_command_line = set()
 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
@@ -443,6 +466,7 @@ default_params = {
     "read_index": lambda: random.choice([-1, -1, 0, 1, 2]),
     # use_put_entity_one_in has to be the same across invocations for verification to work, hence no lambda
     "use_put_entity_one_in": random.choice([0] * 7 + [1, 5, 10]),
+    "use_merge_entity": _use_merge_entity,
     "use_attribute_group": lambda: random.randint(0, 1),
     "use_multi_cf_iterator": lambda: random.randint(0, 1),
     # 999 -> use Bloom API
@@ -1567,8 +1591,173 @@ def resolve_atomic_replace_on_close(params, args, unknown_params):
         params["atomic_replace_on_close"] = 0
 
 
+def merge_entity_blocker(params):
+    """Returns the reason that params rule out entity merge operands for the
+    series, or None if nothing rules them out.
+
+    Every condition depends only on params that are fixed for the whole run
+    series. use_full_merge_v1 is not listed: it is a per-run lambda, and
+    finalize_and_sanitize() sets it to 0 whenever use_put_entity_one_in is not
+    0. Transactions with commit_bypass_memtable_one_in > 0 turn wide-column
+    mode off (see finalize_and_sanitize()), so they rule it out too, and so
+    does the column family lifecycle test, which turns merges and wide
+    columns off.
+    """
+    if params.get("user_timestamp_size", 0) > 0:
+        return "user-defined timestamps (user_timestamp_size > 0)"
+    if params.get("test_multi_ops_txns", 0) == 1:
+        return "the multi-op transaction test (test_multi_ops_txns=1)"
+    if (
+        params.get("use_txn", 0) == 1
+        and params.get("use_optimistic_txn", 0) == 0
+        and params.get("txn_write_policy", 0) != 0
+    ):
+        return (
+            "WritePrepared or WriteUnprepared transactions "
+            "(txn_write_policy != 0)"
+        )
+    if (
+        params.get("use_txn", 0) == 1
+        and params.get("commit_bypass_memtable_one_in", 0) > 0
+    ):
+        return "transactions with commit_bypass_memtable_one_in > 0"
+    if params.get("ttl", -1) != -1:
+        return "ttl"
+    if params.get("use_blob_db", 0) == 1:
+        return "stacked BlobDB (use_blob_db=1)"
+    if params.get("test_cf_lifecycle", 0) == 1:
+        return "the column family lifecycle test (test_cf_lifecycle=1)"
+    return None
+
+
+# A series whose max_key is above this value uses use_put_entity_one_in=1 for
+# entity merge operands (see the comment at _use_merge_entity). max_key is
+# 100000 or 25000000 in default_params, and it is the same for every run of a
+# series.
+_MERGE_ENTITY_LARGE_MAX_KEY = 1000000
+
+
+def merge_entity_put_entity_one_in(params):
+    """Returns the use_put_entity_one_in of a series with entity operands."""
+    if params.get("max_key", 0) > _MERGE_ENTITY_LARGE_MAX_KEY:
+        return 1
+    return _merge_entity_put_entity_one_in
+
+
+def maybe_set_put_entity_one_in_for_merge_entity(params):
+    """Sets use_put_entity_one_in for a series that writes entity operands.
+
+    Applies only when use_merge_entity is 1, nothing rules it out, and
+    use_put_entity_one_in was not given on the command line. Then a series
+    whose use_put_entity_one_in is not 0 uses merge_entity_put_entity_one_in()
+    (1 or 2) instead (see the comment at _use_merge_entity). If
+    use_merge_entity=1 was given on the command line, use_put_entity_one_in is
+    set even when it is 0, so that this flag does not turn the feature off. A
+    series without entity merge operands keeps its use_put_entity_one_in
+    unchanged.
+
+    finalize_and_sanitize() calls this first, on the params as the series
+    defines them, before any sanitizer. Some later sanitizers read params that
+    are lambdas, which are picked again for each run, so deciding later could
+    change use_put_entity_one_in between runs of one series. Later sanitizers
+    only clear the conditions that merge_entity_blocker() checks, never set
+    one, so a series that gets a new value here keeps use_merge_entity=1. A
+    series whose blocking condition is cleared later (for example by the blob
+    direct write profile) keeps its original use_put_entity_one_in and still
+    writes entity operands, at a lower rate.
+    """
+    if (
+        params.get("use_merge_entity", 0) != 1
+        or "use_put_entity_one_in" in _params_from_command_line
+        or merge_entity_blocker(params) is not None
+    ):
+        return
+    if (
+        params.get("use_put_entity_one_in", 0) != 0
+        or "use_merge_entity" in _params_from_command_line
+    ):
+        params["use_put_entity_one_in"] = merge_entity_put_entity_one_in(params)
+
+
+def forwarded_flag_names(unknown_params):
+    """Returns the db_stress flag names among the arguments that this script
+    does not parse and passes to db_stress.
+
+    gflags accepts a flag with one or two leading dashes, with its value after
+    "=" or in the next argument, and stops at a "--" argument. For example,
+    "-use_merge_entity=1" and "--options_file X" give "use_merge_entity" and
+    "options_file".
+    """
+    names = set()
+    for arg in unknown_params or []:
+        if arg == "--":
+            break
+        if arg.startswith("-"):
+            names.add(arg.lstrip("-").split("=", 1)[0])
+    return names
+
+
+# Flags that resolve_merge_entity_command_line() decides from, so they must
+# not reach db_stress unparsed. The "no" forms are the gflags spelling of a
+# false boolean.
+_MERGE_ENTITY_WRAPPER_FLAGS = (
+    "use_merge_entity",
+    "nouse_merge_entity",
+    "use_full_merge_v1",
+    "nouse_full_merge_v1",
+)
+
+
+def resolve_merge_entity_command_line(params, unknown_params):
+    """Applies the command line rules for use_merge_entity, once per series.
+
+    gen_cmd_params() calls this after it merges the command line arguments
+    into params, before any per-run rule.
+    - use_merge_entity or use_full_merge_v1 in a spelling that this script
+      does not parse (for example "-use_merge_entity=1" with one dash) raises
+      ValueError. Such an argument would reach db_stress after the sanitized
+      flags and override them, so the rules below would not see it.
+    - An explicit --use_merge_entity=1 together with an explicit
+      --use_full_merge_v1=1 raises ValueError. The two requests contradict
+      each other. Entity merge operands need the stress merge operator
+      DBStressWideMergeOperator, which does not use the V1 merge interface.
+      Also, the rule in finalize_and_sanitize() that sets use_full_merge_v1=0
+      when use_put_entity_one_in is not 0 would drop the V1 request without a
+      message.
+    - Arguments that this script does not parse are passed to db_stress
+      without a check. If they include --options_file (gflags also accepts a
+      single dash), db_stress takes the merge operator from that file and
+      rejects use_merge_entity. So such a series does not pick
+      use_merge_entity at random. An explicit --use_merge_entity=1 is kept,
+      and db_stress reports the conflict.
+    """
+    forwarded = forwarded_flag_names(unknown_params)
+    unparsed = sorted(forwarded.intersection(_MERGE_ENTITY_WRAPPER_FLAGS))
+    if unparsed:
+        raise ValueError(
+            "Pass these flags as --<name>=<value>, so that db_crashtest.py "
+            "can check them: " + ", ".join(unparsed)
+        )
+    if (
+        "use_merge_entity" in _params_from_command_line
+        and params["use_merge_entity"] == 1
+        and "use_full_merge_v1" in _params_from_command_line
+        and params["use_full_merge_v1"] == 1
+    ):
+        raise ValueError(
+            "--use_merge_entity=1 is incompatible with --use_full_merge_v1=1"
+        )
+    if (
+        "use_merge_entity" not in _params_from_command_line
+        and "options_file" in forwarded
+    ):
+        params["use_merge_entity"] = 0
+
+
 def finalize_and_sanitize(src_params):
     dest_params = {k: v() if callable(v) else v for (k, v) in src_params.items()}
+    # Before the rules below, so they see the final use_put_entity_one_in.
+    maybe_set_put_entity_one_in_for_merge_entity(dest_params)
     apply_cache_and_write_buffer_size_multiplier(dest_params)
     # inplace_update_support is fixed for the whole series, so turn off the
     # features incompatible with it in every run rather than turning it off in
@@ -2374,6 +2563,37 @@ def finalize_and_sanitize(src_params):
         dest_params["cache_size"] = 65536
         dest_params["use_write_buffer_manager"] = 0
 
+    # Entity merge operands need wide-column stress (use_put_entity_one_in)
+    # and FullMergeV3+ merge operators, and are not supported in the cases
+    # that merge_entity_blocker() lists. Each condition depends only on params
+    # that are fixed for the whole run series, so use_merge_entity stays the
+    # same across invocations. use_full_merge_v1 is a per-run lambda, but the
+    # rule above sets it to 0 whenever use_put_entity_one_in is not 0, so that
+    # term never decides here; it is listed to match the db_stress check. The
+    # rule does not depend on use_merge (a per-run lambda): a run with
+    # use_merge=0 writes no entity operands but still reads the ones written
+    # before.
+    # When use_merge_entity=1 was given on the command line, a message names
+    # the condition that turns it off, so the feature is never dropped
+    # silently.
+    # merge_entity_blocker() is checked first, because some earlier rules set
+    # use_put_entity_one_in to 0 for the same conditions (for example
+    # WritePrepared transactions), and the message should name the condition.
+    if dest_params.get("use_merge_entity", 0) == 1:
+        merge_entity_off_reason = merge_entity_blocker(dest_params)
+        if merge_entity_off_reason is None:
+            if dest_params.get("use_put_entity_one_in", 0) == 0:
+                merge_entity_off_reason = "use_put_entity_one_in=0"
+            elif dest_params.get("use_full_merge_v1", 0) == 1:
+                merge_entity_off_reason = "use_full_merge_v1=1"
+        if merge_entity_off_reason is not None:
+            dest_params["use_merge_entity"] = 0
+            if "use_merge_entity" in _params_from_command_line:
+                print(
+                    "WARNING: --use_merge_entity=1 is turned off because of "
+                    + merge_entity_off_reason
+                )
+
     # Some sanitizers, such as user timestamps, can disable trie after the
     # UDI-specific rules above have run. Keep the final mode and per-read
     # selection valid without a custom factory.
@@ -2472,9 +2692,12 @@ def gen_cmd_params(args, unknown_params=None):
             # track.
             params["compaction_style"] = random.choice([0] * 14 + [1] * 5 + [2])
 
+    _params_from_command_line.clear()
     for k, v in vars(args).items():
         if v is not None:
             params[k] = v
+            _params_from_command_line.add(k)
+    resolve_merge_entity_command_line(params, unknown_params)
 
     if (
         params["compaction_style"] == 1
@@ -2625,6 +2848,14 @@ def gen_cmd(params, unknown_params):
                 "verify_timeout",
             }
             and v is not None
+            # Only pass the flag when it is set, so that this flag does not make
+            # a db_stress binary from before it (for example in compatibility
+            # runs with --stress_cmd) reject the commands of series that do not
+            # write entity merge operands. Such a binary must still accept every
+            # other generated flag. A series that writes entity merge operands
+            # fails at startup with such a binary, which could not read them
+            # anyway.
+            and not (k == "use_merge_entity" and not v)
         ]
         + unknown_params
     )

@@ -16,6 +16,7 @@
 
 #include "db/wide/wide_columns_helper.h"
 #include "db_stress_tool/db_stress_common.h"
+#include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "file/file_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -63,8 +64,17 @@ class CfConsistencyStressTest : public StressTest {
         ColumnFamilyHandle* const cfh = column_families_[cf];
         assert(cfh);
 
-        if (FLAGS_use_put_entity_one_in > 0 &&
-            (value_base % FLAGS_use_put_entity_one_in) == 0) {
+        const WideColumnMergeKind wide_merge =
+            GetWideColumnMergeKind(value_base, FLAGS_use_merge);
+        if (wide_merge == WideColumnMergeKind::kMergeEntity) {
+          debug_op = DebugOpKind::kMergeEntity;
+          status =
+              batch.MergeEntity(cfh, k, GenerateWideColumns(value_base, v));
+        } else if (wide_merge == WideColumnMergeKind::kMerge) {
+          debug_op = DebugOpKind::kMerge;
+          status = batch.Merge(cfh, k, v);
+        } else if (FLAGS_use_put_entity_one_in > 0 &&
+                   (value_base % FLAGS_use_put_entity_one_in) == 0) {
           debug_op = DebugOpKind::kPutEntity;
           status = batch.PutEntity(cfh, k, GenerateWideColumns(value_base, v));
         } else if (FLAGS_use_timed_put_one_in > 0 &&
@@ -109,6 +119,12 @@ class CfConsistencyStressTest : public StressTest {
     if (status.ok()) {
       auto num = static_cast<long>(rand_column_families.size());
       thread->stats.AddBytesForWrites(num, (sz + 1) * num);
+      if (debug_op == DebugOpKind::kMergeEntity ||
+          debug_op == DebugOpKind::kMerge) {
+        GetDbStressEntityMergeCounters().AddWrites(
+            GetWideColumnMergeKind(value_base, FLAGS_use_merge),
+            rand_column_families.size());
+      }
     } else if (!IsErrorInjectedAndRetryable(status)) {
       fprintf(stderr, "multi put or merge error: %s\n",
               status.ToString().c_str());
@@ -1366,6 +1382,7 @@ class CfConsistencyStressTest : public StressTest {
     kAttributeGroupPutEntity,
     kTimedPut,
     kMerge,
+    kMergeEntity,
     kDelete,
     kDeleteRange,
   };
@@ -1398,6 +1415,8 @@ class CfConsistencyStressTest : public StressTest {
         return "TimedPut";
       case DebugOpKind::kMerge:
         return "Merge";
+      case DebugOpKind::kMergeEntity:
+        return "MergeEntity";
       case DebugOpKind::kDelete:
         return "Delete";
       case DebugOpKind::kDeleteRange:

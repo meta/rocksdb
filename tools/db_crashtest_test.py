@@ -4,6 +4,7 @@
 #  and the Apache 2.0 License (found in the LICENSE.Apache file in the root directory).
 
 import importlib.util
+import itertools
 import io
 import os
 import random
@@ -232,6 +233,428 @@ class DBCrashTestTest(unittest.TestCase):
         params = self.build_params(base, {"use_merge": 1})
         finalized = db_crashtest.finalize_and_sanitize(params)
         self.assertEqual(1, finalized["use_merge"])
+
+    # Parameters that the merge entity tests fix, because they are random picks
+    # that conflict with the transaction overrides the tests add later:
+    # inplace_update_support=1 rejects use_txn, and the file-scoped WAL profile
+    # turns transactions off.
+    MERGE_ENTITY_FIXED_PARAMS = {
+        "test_best_efforts_recovery": 0,
+        "enable_blob_direct_write": 0,
+        "inplace_update_support": 0,
+        "file_scope_wal_write_faults": 0,
+    }
+
+    def merge_entity_base(self, db_crashtest):
+        base = dict(db_crashtest.default_params)
+        base.update(self.MERGE_ENTITY_FIXED_PARAMS)
+        base["use_merge_entity"] = 1
+        return base
+
+    def test_merge_entity_series_uses_its_put_entity_one_in(self):
+        # A series that keeps use_merge_entity=1 writes entity operands only
+        # for wide-column value bases, so it switches to its own
+        # use_put_entity_one_in pick (1 or 2), or 1 with the large key space.
+        # The result is the same on every call, as the repeated db_stress runs
+        # of one series need.
+        db_crashtest = self.load_db_crashtest()
+        base = self.merge_entity_base(db_crashtest)
+        for max_key, expected in (
+            (100000, db_crashtest._merge_entity_put_entity_one_in),
+            (25000000, 1),
+        ):
+            for put_entity_one_in in (1, 5, 10):
+                with self.subTest(
+                    max_key=max_key, put_entity_one_in=put_entity_one_in
+                ):
+                    for seed in range(4):
+                        db_crashtest.random.seed(seed)
+                        params = self.build_params(
+                            base,
+                            {
+                                "max_key": max_key,
+                                "use_put_entity_one_in": put_entity_one_in,
+                            },
+                        )
+                        finalized = db_crashtest.finalize_and_sanitize(params)
+                        self.assertEqual(1, finalized["use_merge_entity"])
+                        self.assertEqual(
+                            expected, finalized["use_put_entity_one_in"]
+                        )
+
+    def test_merge_entity_choice_stable_across_runs(self):
+        # The runs of one series call finalize_and_sanitize() again on the
+        # same gen_cmd_params() output, and each run draws the lambdas again.
+        # use_merge_entity and use_put_entity_one_in must stay the same, or a
+        # later run cannot read the entity operands of an earlier run.
+        # gen_cmd_params() picks the random profiles (blob, blob direct write,
+        # file-scoped WAL) once per series, so the seeds below vary them.
+        db_crashtest = self.load_db_crashtest()
+        series_with_feature = 0
+        for test_type, max_key, seed in itertools.product(
+            ("blackbox", "whitebox"), (100000, 25000000), range(10)
+        ):
+            with self.subTest(test_type=test_type, max_key=max_key, seed=seed):
+                db_crashtest.random.seed(seed)
+                params = db_crashtest.gen_cmd_params(
+                    self.build_mode_args(test_type)
+                )
+                # use_put_entity_one_in is picked once per process and is 0
+                # in most processes, which turns the feature off, so fix it.
+                params.update(
+                    {
+                        "use_merge_entity": 1,
+                        "use_put_entity_one_in": 5,
+                        "max_key": max_key,
+                        "db": self.test_tmpdir,
+                    }
+                )
+                seen = set()
+                for run in range(10):
+                    db_crashtest.random.seed(seed * 100 + run)
+                    finalized = db_crashtest.finalize_and_sanitize(params)
+                    seen.add(
+                        (
+                            finalized["use_merge_entity"],
+                            finalized["use_put_entity_one_in"],
+                        )
+                    )
+                self.assertEqual(1, len(seen), seen)
+                series_with_feature += next(iter(seen))[0]
+        # Most series keep the feature, so the check above is not vacuous.
+        self.assertGreater(series_with_feature, 20)
+
+    def test_merge_entity_keeps_put_entity_one_in_without_the_feature(self):
+        # Series without entity merge operands keep use_put_entity_one_in:
+        # the flag is off, wide-column mode is off, or a fixed parameter rules
+        # entity merge operands out.
+        db_crashtest = self.load_db_crashtest()
+        base = self.merge_entity_base(db_crashtest)
+        cases = [
+            ({"use_merge_entity": 0, "use_put_entity_one_in": 5}, 5),
+            ({"use_put_entity_one_in": 0}, 0),
+            ({"use_put_entity_one_in": 5, "ttl": 100}, 5),
+            ({"use_put_entity_one_in": 5, "test_cf_lifecycle": 1}, 5),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                params = self.build_params(base, overrides)
+                finalized = db_crashtest.finalize_and_sanitize(params)
+                self.assertEqual(0, finalized["use_merge_entity"])
+                self.assertEqual(expected, finalized["use_put_entity_one_in"])
+
+    def test_merge_entity_blockers(self):
+        # Each fixed parameter that rules entity merge operands out has its own
+        # reason, and finalize_and_sanitize() turns the feature off for it.
+        db_crashtest = self.load_db_crashtest()
+        base = self.merge_entity_base(db_crashtest)
+        base["use_put_entity_one_in"] = 1
+        self.assertIsNone(db_crashtest.merge_entity_blocker(base))
+        cases = [
+            (
+                {
+                    "user_timestamp_size": 8,
+                    "persist_user_defined_timestamps": 1,
+                },
+                "user_timestamp_size",
+            ),
+            ({"test_multi_ops_txns": 1}, "test_multi_ops_txns"),
+            ({"use_txn": 1, "txn_write_policy": 1}, "txn_write_policy"),
+            ({"use_txn": 1, "txn_write_policy": 2}, "txn_write_policy"),
+            (
+                {"use_txn": 1, "commit_bypass_memtable_one_in": 10},
+                "commit_bypass_memtable_one_in",
+            ),
+            ({"ttl": 100}, "ttl"),
+            ({"use_blob_db": 1}, "use_blob_db"),
+            ({"test_cf_lifecycle": 1}, "test_cf_lifecycle"),
+        ]
+        for overrides, reason in cases:
+            with self.subTest(overrides=overrides):
+                params = self.build_params(base, overrides)
+                self.assertIn(reason, db_crashtest.merge_entity_blocker(params))
+                finalized = db_crashtest.finalize_and_sanitize(params)
+                self.assertEqual(0, finalized["use_merge_entity"])
+        # Optimistic transactions do not rule the feature out.
+        params = self.build_params(
+            base, {"use_txn": 1, "use_optimistic_txn": 1, "txn_write_policy": 1}
+        )
+        self.assertIsNone(db_crashtest.merge_entity_blocker(params))
+
+    def merge_entity_cmd_params(self, db_crashtest, **kwargs):
+        # Returns gen_cmd_params() output for a blackbox series with the given
+        # command line flags, with the parameters these tests need fixed.
+        params = db_crashtest.gen_cmd_params(
+            self.build_mode_args("blackbox", **kwargs)
+        )
+        params.update(self.MERGE_ENTITY_FIXED_PARAMS)
+        params.update({"db": self.test_tmpdir, "wbm_flush_policy": 0})
+        return params
+
+    def test_merge_entity_explicit_flag_dropped_with_message(self):
+        # An explicit --use_merge_entity=1 that a blocker turns off prints a
+        # message that names the blocker. A series that only picked the
+        # feature at random turns it off without a message.
+        db_crashtest = self.load_db_crashtest()
+        # Earlier rules set use_put_entity_one_in to 0 for WritePrepared and
+        # commit bypass transactions; the message still names the
+        # transaction condition.
+        cases = [
+            ({"ttl": 100}, "because of ttl"),
+            ({"use_txn": 1, "txn_write_policy": 1}, "txn_write_policy"),
+            (
+                {"use_txn": 1, "commit_bypass_memtable_one_in": 10},
+                "commit_bypass_memtable_one_in",
+            ),
+        ]
+        for overrides, reason in cases:
+            with self.subTest(overrides=overrides):
+                params = self.merge_entity_cmd_params(
+                    db_crashtest, use_merge_entity=1
+                )
+                params.update({"use_put_entity_one_in": 1})
+                params.update(overrides)
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    finalized = db_crashtest.finalize_and_sanitize(params)
+                self.assertEqual(0, finalized["use_merge_entity"])
+                self.assertIn(
+                    "WARNING: --use_merge_entity=1 is turned off",
+                    output.getvalue(),
+                )
+                self.assertIn(reason, output.getvalue())
+        params = self.merge_entity_cmd_params(db_crashtest)
+        params.update(
+            {"use_merge_entity": 1, "use_put_entity_one_in": 1, "ttl": 100}
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            finalized = db_crashtest.finalize_and_sanitize(params)
+        self.assertEqual(0, finalized["use_merge_entity"])
+        self.assertNotIn("use_merge_entity", output.getvalue())
+
+    def test_merge_entity_command_line_flags(self):
+        db_crashtest = self.load_db_crashtest()
+        # --use_merge_entity=1 on the command line turns wide-column mode on
+        # instead of being silently undone.
+        params = self.merge_entity_cmd_params(
+            db_crashtest, use_merge_entity=1
+        )
+        params["use_put_entity_one_in"] = 0
+        finalized = db_crashtest.finalize_and_sanitize(params)
+        self.assertEqual(1, finalized["use_merge_entity"])
+        self.assertEqual(
+            db_crashtest.merge_entity_put_entity_one_in(params),
+            finalized["use_put_entity_one_in"],
+        )
+        # An explicit use_put_entity_one_in is kept.
+        params = self.merge_entity_cmd_params(
+            db_crashtest, use_merge_entity=1, use_put_entity_one_in=5
+        )
+        finalized = db_crashtest.finalize_and_sanitize(params)
+        self.assertEqual(1, finalized["use_merge_entity"])
+        self.assertEqual(5, finalized["use_put_entity_one_in"])
+        # Each gen_cmd_params() call starts from an empty set of command line
+        # parameters.
+        db_crashtest.gen_cmd_params(self.build_mode_args("blackbox"))
+        self.assertNotIn(
+            "use_merge_entity", db_crashtest._params_from_command_line
+        )
+        self.assertNotIn(
+            "use_put_entity_one_in", db_crashtest._params_from_command_line
+        )
+
+    def test_merge_entity_picks_are_reproducible(self):
+        # The same initial seed gives the same picks, and the put_entity pick
+        # is 1 or 2.
+        seed_args = ["--initial_random_seed_override=12345"]
+        first = self.load_db_crashtest(seed_args)
+        second = self.load_db_crashtest(seed_args)
+        self.assertEqual(first._use_merge_entity, second._use_merge_entity)
+        self.assertEqual(
+            first._merge_entity_put_entity_one_in,
+            second._merge_entity_put_entity_one_in,
+        )
+        self.assertIn(first._merge_entity_put_entity_one_in, (1, 2))
+
+    def test_merge_entity_flag_passed_only_when_set(self):
+        # An older db_stress binary does not know --use_merge_entity, so the
+        # command carries it only when it is set.
+        db_crashtest = self.load_db_crashtest()
+        self.register_expected_values_dir_cleanup(db_crashtest)
+        base = self.merge_entity_base(db_crashtest)
+        for use_merge_entity in (0, 1):
+            with self.subTest(use_merge_entity=use_merge_entity):
+                params = self.build_params(
+                    base,
+                    {
+                        "use_merge_entity": use_merge_entity,
+                        "use_put_entity_one_in": 1,
+                    },
+                )
+                command, _ = db_crashtest.gen_cmd(params, [])
+                has_flag = any(
+                    arg.startswith("--use_merge_entity=") for arg in command
+                )
+                self.assertEqual(bool(use_merge_entity), has_flag)
+
+    def parse_command_line(self, db_crashtest):
+        # Runs the real parser in main() on the arguments that the module was
+        # loaded with. The blackbox driver is replaced, so nothing runs.
+        # Returns the (args, unknown_args) that main() passes to the driver.
+        with mock.patch.object(db_crashtest, "blackbox_crash_main") as driver:
+            db_crashtest.main()
+        driver.assert_called_once()
+        return driver.call_args.args
+
+    def merge_entity_finalize_from_command_line(self, db_crashtest, overrides):
+        # Builds the series parameters from the parsed command line, applies
+        # `overrides` as if the series had picked them, and finalizes one run.
+        args, unknown_args = self.parse_command_line(db_crashtest)
+        params = db_crashtest.gen_cmd_params(args, unknown_args)
+        params.update(self.MERGE_ENTITY_FIXED_PARAMS)
+        params.update({"db": self.test_tmpdir, "wbm_flush_policy": 0})
+        params.update(overrides)
+        return db_crashtest.finalize_and_sanitize(params)
+
+    def test_merge_entity_seeded_picks(self):
+        # Fixed initial seeds that together cover both picks of each random
+        # choice: seed 1 picks the feature with use_put_entity_one_in=1, seed
+        # 10 picks it with 2, and seed 2 does not pick it. Each series is
+        # built through the real parser and finalized, and it keeps
+        # use_put_entity_one_in=5 without the feature.
+        for seed, use_merge_entity, put_entity_one_in in (
+            (1, 1, 1),
+            (10, 1, 2),
+            (2, 0, 5),
+        ):
+            with self.subTest(seed=seed):
+                db_crashtest = self.load_db_crashtest(
+                    [
+                        f"--initial_random_seed_override={seed}",
+                        "blackbox",
+                        "--max_key=100000",
+                    ]
+                )
+                # The seeds were chosen for these picks. If the way the picks
+                # are drawn changes, choose new seeds.
+                self.assertEqual(use_merge_entity, db_crashtest._use_merge_entity)
+                if use_merge_entity:
+                    self.assertEqual(
+                        put_entity_one_in,
+                        db_crashtest._merge_entity_put_entity_one_in,
+                    )
+                finalized = self.merge_entity_finalize_from_command_line(
+                    db_crashtest, {"use_put_entity_one_in": 5}
+                )
+                self.assertEqual(use_merge_entity, finalized["use_merge_entity"])
+                self.assertEqual(
+                    put_entity_one_in, finalized["use_put_entity_one_in"]
+                )
+
+    def test_merge_entity_parsed_command_line(self):
+        # --use_merge_entity=1 through the real parser keeps the feature and
+        # turns wide-column mode on, also in a series whose
+        # use_put_entity_one_in pick is 0. Seed 2 does not pick the feature at
+        # random (see test_merge_entity_seeded_picks()), so the flag decides.
+        db_crashtest = self.load_db_crashtest(
+            [
+                "--initial_random_seed_override=2",
+                "blackbox",
+                "--use_merge_entity=1",
+                "--max_key=100000",
+            ]
+        )
+        finalized = self.merge_entity_finalize_from_command_line(
+            db_crashtest, {"use_put_entity_one_in": 0}
+        )
+        self.assertEqual(1, finalized["use_merge_entity"])
+        self.assertEqual(
+            db_crashtest._merge_entity_put_entity_one_in,
+            finalized["use_put_entity_one_in"],
+        )
+        self.assertIn("use_merge_entity", db_crashtest._params_from_command_line)
+
+    def test_merge_entity_rejects_explicit_full_merge_v1(self):
+        # Explicit --use_merge_entity=1 and --use_full_merge_v1=1 contradict
+        # each other, so the series fails before any rule could drop one of
+        # them. The error comes before any rule reads use_put_entity_one_in.
+        # The pick of 0 is the case where the rule that sets
+        # use_put_entity_one_in for an explicit --use_merge_entity=1 would
+        # otherwise turn use_full_merge_v1 off without a message.
+        for put_entity_one_in in (0, 5):
+            with self.subTest(put_entity_one_in=put_entity_one_in):
+                db_crashtest = self.load_db_crashtest(
+                    [
+                        "blackbox",
+                        "--use_merge_entity=1",
+                        "--use_full_merge_v1=1",
+                    ]
+                )
+                db_crashtest.default_params["use_put_entity_one_in"] = (
+                    put_entity_one_in
+                )
+                args, unknown_args = self.parse_command_line(db_crashtest)
+                with self.assertRaisesRegex(ValueError, "use_full_merge_v1"):
+                    db_crashtest.gen_cmd_params(args, unknown_args)
+        # Either flag alone is accepted, also when the other parameter is 1
+        # without being given on the command line.
+        for flag in ("--use_merge_entity=1", "--use_full_merge_v1=1"):
+            with self.subTest(flag=flag):
+                db_crashtest = self.load_db_crashtest(["blackbox", flag])
+                db_crashtest.default_params["use_merge_entity"] = 1
+                db_crashtest.default_params["use_full_merge_v1"] = 1
+                args, unknown_args = self.parse_command_line(db_crashtest)
+                params = db_crashtest.gen_cmd_params(args, unknown_args)
+                self.assertEqual(1, params["use_merge_entity"])
+                self.assertEqual(1, params["use_full_merge_v1"])
+
+    def test_merge_entity_rejects_forwarded_spellings(self):
+        # use_merge_entity and use_full_merge_v1 in a spelling that the
+        # parser does not register would reach db_stress unparsed and override
+        # the sanitized flags, so the series fails instead. The first case is
+        # the mixed spelling: the single-dash -use_merge_entity=1 would
+        # otherwise keep entity merge operands while the wide-column rule
+        # drops the explicit V1 request.
+        for argv in (
+            [
+                "blackbox",
+                "--use_put_entity_one_in=2",
+                "--use_full_merge_v1=1",
+                "-use_merge_entity=1",
+            ],
+            ["blackbox", "--use_merge_entity=1", "-use_full_merge_v1=1"],
+            ["blackbox", "-use_merge_entity", "1"],
+            ["blackbox", "--nouse_merge_entity"],
+            ["blackbox", "-nouse_full_merge_v1"],
+        ):
+            with self.subTest(argv=argv):
+                db_crashtest = self.load_db_crashtest(argv)
+                args, unknown_args = self.parse_command_line(db_crashtest)
+                with self.assertRaisesRegex(ValueError, "use_"):
+                    db_crashtest.gen_cmd_params(args, unknown_args)
+
+    def test_merge_entity_not_picked_with_options_file(self):
+        # db_stress takes the merge operator from --options_file and rejects
+        # use_merge_entity with it, so a series with --options_file (an
+        # argument forwarded to db_stress without a check) does not pick the
+        # feature at random. An explicit --use_merge_entity=1 is kept, so that
+        # db_stress reports the conflict.
+        for argv, expected in (
+            (["blackbox", "--options_file=/tmp/OPTIONS"], 0),
+            (["blackbox", "--options_file", "/tmp/OPTIONS"], 0),
+            (["blackbox", "-options_file=/tmp/OPTIONS"], 0),
+            (["blackbox", "-options_file", "/tmp/OPTIONS"], 0),
+            (["blackbox", "--options_file_x=1"], 1),
+            (["blackbox", "--use_merge_entity=1", "--options_file=/tmp/OPTIONS"], 1),
+            (["blackbox"], 1),
+        ):
+            with self.subTest(argv=argv):
+                db_crashtest = self.load_db_crashtest(argv)
+                db_crashtest.default_params["use_merge_entity"] = 1
+                args, unknown_args = self.parse_command_line(db_crashtest)
+                params = db_crashtest.gen_cmd_params(args, unknown_args)
+                self.assertEqual(expected, params["use_merge_entity"])
 
     def test_stress_cmd_env_defaults_tsan_suppressions(self):
         os.environ.pop(_TSAN_OPTIONS_ENV_VAR, None)

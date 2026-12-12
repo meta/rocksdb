@@ -984,6 +984,24 @@ bool VerifyWideColumns(const Slice& value, const WideColumns& columns) {
   return true;
 }
 
+bool IsWellFormedStressValue(const Slice& value) {
+  if (value.size() < sizeof(uint32_t)) {
+    return false;
+  }
+  char expected[kValueMaxLen];
+  const size_t expected_size =
+      GenerateValue(GetValueBase(value), expected, sizeof(expected));
+  return value == Slice(expected, expected_size);
+}
+
+bool IsWellFormedStressValueForKey(const Slice& key, const Slice& value) {
+  if (!IsBatchedOpsKey(key)) {
+    return IsWellFormedStressValue(value);
+  }
+  return !value.empty() && value[value.size() - 1] == key[0] &&
+         IsWellFormedStressValue(Slice(value.data(), value.size() - 1));
+}
+
 bool VerifyWideColumns(const WideColumns& columns) {
   if (!WideColumnsHelper::HasDefaultColumn(columns)) {
     return false;

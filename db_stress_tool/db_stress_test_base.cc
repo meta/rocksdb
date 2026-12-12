@@ -2105,9 +2105,39 @@ std::string StressTest::DebugString(const Slice& value,
   return oss.str();
 }
 
+Status StressTest::WriteWideColumnMerge(WriteOptions& write_opts,
+                                        ThreadState* thread,
+                                        ColumnFamilyHandle* cfh,
+                                        const Slice& key, uint32_t value_base,
+                                        const Slice& value,
+                                        WideColumnMergeKind kind) {
+  assert(kind != WideColumnMergeKind::kNone);
+  Status s;
+  if (FLAGS_use_txn) {
+    s = ExecuteTransaction(write_opts, thread, [&](Transaction& txn) {
+      return kind == WideColumnMergeKind::kMergeEntity
+                 ? txn.MergeEntity(cfh, key,
+                                   GenerateWideColumns(value_base, value))
+                 : txn.Merge(cfh, key, value);
+    });
+  } else {
+    s = kind == WideColumnMergeKind::kMergeEntity
+            ? db_->MergeEntity(write_opts, cfh, key,
+                               GenerateWideColumns(value_base, value))
+            : db_->Merge(write_opts, cfh, key, value);
+  }
+  if (s.ok()) {
+    GetDbStressEntityMergeCounters().AddWrites(kind, 1);
+  }
+  return s;
+}
+
 void StressTest::PrintStatistics() {
   if (FLAGS_merge_before_compaction_filter) {
     GetDbStressMergeFilterCounters().Print();
+  }
+  if (FLAGS_use_merge_entity) {
+    GetDbStressEntityMergeCounters().Print();
   }
   // Print statistics from the DB instance instead of global dbstats
   if (db_) {
@@ -2155,8 +2185,13 @@ void StressTest::PreloadDbAndReopenAsReadOnly(int64_t number_of_keys,
         ts = GetNowNanos();
       }
 
-      if (FLAGS_use_put_entity_one_in > 0 &&
-          (value_base % FLAGS_use_put_entity_one_in) == 0) {
+      const WideColumnMergeKind wide_merge =
+          GetWideColumnMergeKind(value_base, FLAGS_use_merge);
+      if (wide_merge != WideColumnMergeKind::kNone) {
+        s = WriteWideColumnMerge(write_opts, /*thread=*/nullptr, cfh, key,
+                                 value_base, v, wide_merge);
+      } else if (FLAGS_use_put_entity_one_in > 0 &&
+                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
         if (!FLAGS_use_txn) {
           if (FLAGS_use_attribute_group) {
             s = db_->PutEntity(write_opts, key,
@@ -6880,6 +6915,11 @@ void StressTest::Reopen(ThreadState* thread) {
   auto now = clock_->NowMicros();
   fprintf(stdout, "%s Reopening database for the %dth time\n",
           clock_->TimeToString(now / 1000000).c_str(), num_times_reopened_);
+  // Killed crash test runs never reach PrintStatistics(), so the counts so far
+  // are also printed at each reopen.
+  if (FLAGS_use_merge_entity) {
+    GetDbStressEntityMergeCounters().Print();
+  }
 
   // Record MANIFEST state before reopen for verification
   RecordManifestStateBeforeReopen();
