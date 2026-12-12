@@ -184,6 +184,8 @@ struct MutableCFOptions {
         verify_output_flags(options.verify_output_flags),
         enable_blob_files(options.enable_blob_files),
         enable_blob_indirection(options.enable_blob_indirection),
+        pin_blob_relocation_location_blocks(
+            options.pin_blob_relocation_location_blocks),
         min_blob_size(options.min_blob_size),
         blob_file_size(options.blob_file_size),
         blob_file_writable_file_max_buffer_size(
@@ -265,6 +267,7 @@ struct MutableCFOptions {
         verify_output_flags(VerifyOutputFlags::kVerifyNone),
         enable_blob_files(false),
         enable_blob_indirection(false),
+        pin_blob_relocation_location_blocks(false),
         min_blob_size(0),
         blob_file_size(0),
         blob_file_writable_file_max_buffer_size(0),
@@ -375,6 +378,7 @@ struct MutableCFOptions {
   // Blob file related options
   bool enable_blob_files;
   bool enable_blob_indirection;
+  bool pin_blob_relocation_location_blocks;
   uint64_t min_blob_size;
   uint64_t blob_file_size;
   uint64_t blob_file_writable_file_max_buffer_size;
