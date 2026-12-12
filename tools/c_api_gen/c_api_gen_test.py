@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -796,6 +797,11 @@ class CxxIndexTest(unittest.TestCase):
         #include <cstdint>
         namespace rocksdb {
         struct Slice {};
+        struct Thing {
+          bool Valid() const;
+          uint64_t Size() const;
+          Thing* Reset();
+        };
         class Base {
          public:
           virtual void Seek(const Slice& target) = 0;
@@ -917,6 +923,21 @@ class CxxIndexTest(unittest.TestCase):
 
     def _params(self, cls, name):
         return [[p.type for p in f.params] for f in self.index.methods(cls, name)]
+
+    def test_known_results_need_no_extra_clang_invocations(self):
+        self.index.prefetch(["Thing"])
+        mapper = hb.TypeMapper(self.index, [THING])
+        cases = (("Valid", "unsigned char"), ("Size", "uint64_t"), ("Reset", "void"))
+        for method, result in cases:
+            with self.subTest(method=method):
+                entry = {"name": "rocksdb_thing_x", "method": method}
+                if method == "Reset":
+                    entry["result"] = "discard"
+                with mock.patch(
+                    "subprocess.run", side_effect=AssertionError("extra clang invocation")
+                ):
+                    fn = hb.render_binding(hb.Binding(THING, entry), self.index, mapper)
+                self.assertIn(f"{result} rocksdb_thing_x(", _flat(" ".join(fn.decl)))
 
     def test_namespace_class_not_nested_namesake(self):
         self.assertEqual(self._params("Hider", "Seek"), [["const Slice &"]])

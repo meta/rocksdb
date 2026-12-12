@@ -545,7 +545,14 @@ class TypeMapper:
     def resolve_result(self, fn: Function) -> str:
         """The result type, with a typedef of Status or a string resolved."""
         known = STATUS_TYPES | STRING_RESULT_TYPES.keys() | {"void"}
-        if fn.result in known:
+        # Each new typedef lookup runs clang over all the headers. Scalars
+        # already have a C mapping and an explicit pointer is not an alias.
+        if (
+            fn.result in known
+            or fn.result in C_SCALARS
+            or fn.result == "bool"
+            or fn.result.endswith("*")
+        ):
             return fn.result
         const = "const " if fn.result.startswith("const ") else ""
         bare = fn.result.removeprefix("const ")
