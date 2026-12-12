@@ -90,11 +90,10 @@ Slice TrieIndexBuilder::AddIndexEntry(const Slice& last_key_in_current_block,
 }
 
 bool TrieIndexBuilder::SharesPreviousSeparator(const Slice& separator) const {
-  // FindShortestSeparator() can leave a separator unshortened, e.g. "abc"
-  // before "abd", so it can equal the previous block's separator even when
-  // this block's last key and the next block's first key differ. The last
-  // block's separator is its last user key, which equals the previous
-  // separator when one user key spans both blocks.
+  // Block 1 ends with "abc", which continues into block 2, so its separator
+  // is "abc". Block 2 ends with "abc" and block 3 starts with "abd".
+  // FindShortestSeparator() cannot shorten that pair, so block 2 also gets
+  // "abc". If block 2 is last, it also uses its last user key unchanged.
   return trie_builder_.NumBlocks() > 0 &&
          trie_builder_.LastSeparator() == separator;
 }

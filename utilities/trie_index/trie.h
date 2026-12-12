@@ -60,7 +60,9 @@
 //    Shared prefix bytes
 //    Trie section
 //    Bucket table: column of num_buckets + 1 positions in the bucket data
-//    Bucket data
+//      num_buckets = ceil(num_separators / bucket_size). The trie alone
+//      stores each bucket head.
+//    Bucket data: the separators after each head
 //    Offset table: column of num_blocks + 1 non-decreasing offsets. When
 //      sizes are derived, the last one is where a next block would start;
 //      otherwise it repeats the last block's offset
@@ -105,6 +107,12 @@
 //    Child pointers, one per label, pointer width bytes each. A child starts
 //      `pointer` bytes before its parent; children are always written first.
 //
+//    Example: after removing the shared prefix, the four bucket heads are
+//    "car", "cart", "cat" and "dog". The root has an empty path and labels
+//    'c' and 'd'. Following 'c' gives path "a" and labels 'r' and 't'. The
+//    'r' child is terminal ("car") with a 't' child ("cart"). The other 't'
+//    spells "cat". From the root, 'd' followed by path "og" spells "dog".
+//
 //  Bucket data: for every bucket, its separators after the head, each as
 //    u8 (drop << 4 | add) when drop < 15 and add < 15, otherwise 0xFF
 //    followed by varint32 drop and varint32 add; then `add` suffix bytes.
@@ -147,6 +155,8 @@ class TrieBuilder {
   // Consecutive equal separators describe one user key spanning several
   // blocks. tag is 0 when the block can be found by user key alone,
   // otherwise the packed sequence number and type of the block's last key.
+  // A deletion at sequence number 0 also packs to 0. This is the smallest
+  // tag, so ApplyTag() puts it last, exactly where an untagged block sorts.
   // The tags of consecutive blocks with equal separators must not ascend.
   void AddBlock(const Slice& separator, const TrieBlockHandle& handle,
                 uint64_t tag);
@@ -217,9 +227,10 @@ class TrieBuilder {
 };
 
 // Read-only view of a serialized trie index. Init() validates the header,
-// section and column layouts, side tables and trie. It does not visit every
-// bucket position, block offset or separator, or check that the tags of one
-// separator descend; the iterator keeps reads of them inside the index and
+// section and column layouts, side tables and trie. To keep table opens
+// cheap, the iterator checks only the entries it reads. Init() does not visit
+// every bucket position, block offset or separator, or check that the tags of
+// one separator descend. The iterator keeps reads inside the index and
 // returns Corruption for a separator out of bounds or a block size that would
 // wrap around. Other wrong bytes give a wrong key or handle, as the index has
 // no checksum of its own.
@@ -352,9 +363,23 @@ class TrieIterator {
   // terminal node itself, or the smallest or largest head below a node.
   enum class Spell : uint8_t { kNone, kTerminal, kSmallest, kLargest };
   struct Candidate {
-    // Number of target bytes (after the shared prefix) that start the head:
-    // the bytes before node's path, or before the label when has_label. For
-    // kTerminal they include node's path and are the whole head.
+    // depth is the length of the prefix copied from target, excluding the
+    // shared prefix. A terminal copies the whole head, a subtree copies up
+    // to its path, and a sibling copies up to its incoming label.
+    static Candidate Terminal(size_t head_len, uint32_t node) {
+      return {head_len, node, Spell::kTerminal};
+    }
+    static Candidate Smallest(size_t path_start, uint32_t node) {
+      return {path_start, node, Spell::kSmallest};
+    }
+    static Candidate Largest(size_t path_start, uint32_t node, size_t matched) {
+      return {path_start, node, Spell::kLargest, false, 0, matched};
+    }
+    static Candidate Sibling(size_t label_pos, uint32_t child, uint8_t label,
+                             Spell spell) {
+      return {label_pos, child, spell, true, label};
+    }
+
     size_t depth = 0;
     uint32_t node = 0;
     Spell spell = Spell::kNone;

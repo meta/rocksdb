@@ -226,14 +226,15 @@ class TrieIndexBuilder final : public IndexFactoryBuilder {
 // Wraps TrieIterator and adapts it to the UDI iterator interface, handling
 // bounds checking against ScanOptions.
 //
-// The ranges are sorted and do not overlap, so their limits ascend. The
-// current range is the first one whose limit is above the last Seek target,
-// where SeekToFirst() counts as a Seek to the empty key. NextAndGetResult()
-// reports kOutOfBound once the block it leaves reaches the current range's
-// limit, which tells a forward MultiScan to seek to the next range's start.
-// It never moves to a later range, but moves back to an earlier one after
-// Prev() or SeekToLast() reached it. Moving backward reports kInbound: DBIter
-// checks the lower bound itself.
+// The ranges are sorted and do not overlap. Their limits increase.
+// - Seek selects the first range with a limit above the target. SeekToFirst
+//   uses the empty key as its target.
+// - Next checks the separator it leaves. It can rewind to an earlier range,
+//   but reports kOutOfBound at the current limit instead of advancing ranges.
+// - Prev leaves the range selection to the next forward step.
+// - SeekToLast sets the range position past the last range so the next
+//   forward step can rewind to the right one.
+// Both backward operations report kInbound. DBIter checks the lower bound.
 // ============================================================================
 class TrieIndexIterator final : public IndexFactoryIterator {
  public:

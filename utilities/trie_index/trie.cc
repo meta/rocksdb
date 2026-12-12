@@ -91,6 +91,12 @@ constexpr size_t kEnd = 7;
 constexpr size_t kNumSectionOffsets = 8;
 static_assert(kSectionsPos + kNumSectionOffsets * 8 == kTrieHeaderSize);
 
+// The builder rejects oversized fields before encoding them.
+uint32_t ToUint32(uint64_t value) {
+  assert(value <= std::numeric_limits<uint32_t>::max());
+  return static_cast<uint32_t>(value);
+}
+
 Status Corrupt(const char* what) {
   return Status::Corruption("Trie index", what);
 }
@@ -222,9 +228,8 @@ Status AppendColumn(const std::vector<uint64_t>& values, std::string* out) {
     char* group = &(*out)[group_pos];
     EncodeFixed64(group, base);
     // Both fit 32 bits, as checked above.
-    EncodeFixed32(group + 8, static_cast<uint32_t>(slope));
-    EncodeFixed32(group + 12,
-                  static_cast<uint32_t>(words << kWidthBits | width));
+    EncodeFixed32(group + 8, ToUint32(slope));
+    EncodeFixed32(group + 12, ToUint32(words << kWidthBits | width));
     group_pos += kGroupHeaderSize;
     // The zero padding after the last group keeps the 8-byte stores in
     // bounds.
@@ -292,7 +297,7 @@ class TrieWriter {
     if (out->size() > std::numeric_limits<uint32_t>::max()) {
       return Status::NotSupported("Trie index: trie too large");
     }
-    *root = static_cast<uint32_t>(last_pos);
+    *root = ToUint32(last_pos);
     return Status::OK();
   }
 
@@ -349,7 +354,7 @@ class TrieWriter {
       out->push_back(static_cast<char>(path_len));
     } else {
       out->push_back(lossless_cast<char>(kLongPathMarker));
-      PutVarint32(out, static_cast<uint32_t>(path_len));
+      PutVarint32(out, ToUint32(path_len));
     }
     out->append(heads_[f.begin].data() + f.depth, path_len);
     if (f.terminal) {
@@ -497,8 +502,8 @@ Status TrieBuilder::Finish(std::string* output) {
         bucket_data.push_back(static_cast<char>((drop << 4) | add));
       } else {
         bucket_data.push_back(lossless_cast<char>(kLongEntryMarker));
-        PutVarint32(&bucket_data, static_cast<uint32_t>(drop));
-        PutVarint32(&bucket_data, static_cast<uint32_t>(add));
+        PutVarint32(&bucket_data, ToUint32(drop));
+        PutVarint32(&bucket_data, ToUint32(add));
       }
       bucket_data.append(cur.data() + shared, add);
     }
@@ -597,9 +602,8 @@ Status TrieBuilder::Finish(std::string* output) {
   EncodeFixed32(h + kBucketSizePos, bucket_size_);
   EncodeFixed64(h + kNumBlocksPos, num_blocks);
   EncodeFixed64(h + kNumSeparatorsPos, num_separators);
-  EncodeFixed32(h + kPrefixLenPos, static_cast<uint32_t>(prefix_len));
-  EncodeFixed32(h + kMaxSeparatorLenPos,
-                static_cast<uint32_t>(max_separator_len));
+  EncodeFixed32(h + kPrefixLenPos, ToUint32(prefix_len));
+  EncodeFixed32(h + kMaxSeparatorLenPos, ToUint32(max_separator_len));
   EncodeFixed32(h + kIdWidthPos, id_width);
   EncodeFixed32(h + kTrieRootPos, trie_root);
   EncodeFixed64(h + kSizeGapPos, derived ? size_gap : kExplicitSizes);
@@ -1235,7 +1239,7 @@ Status TrieIterator::EnterBlock(uint64_t block) {
     // Init() does not check the offsets, so a corrupt column could make the
     // size wrap around.
     const uint64_t next = index.offset_table_.Get(block + 1);
-    if (next < offset || next - offset < index.size_gap_) {
+    if (UNLIKELY(next < offset || next - offset < index.size_gap_)) {
       Invalidate();
       return Corrupt("bad offset table");
     }
@@ -1271,26 +1275,26 @@ void TrieIterator::Descend(const char* target, size_t target_len,
     if (matched < n) {
       // Every head below this node is on one side of target.
       if (Byte(target, depth + matched) < Byte(node.path, matched)) {
-        *ceiling = Candidate{depth, pos, Spell::kSmallest};
+        *ceiling = Candidate::Smallest(depth, pos);
       } else {
-        *floor = Candidate{depth, pos, Spell::kLargest, false, 0, matched};
+        *floor = Candidate::Largest(depth, pos, matched);
       }
       return;
     }
     if (n < node.path_len) {
       // Target ends inside the path: it precedes every head below.
-      *ceiling = Candidate{depth, pos, Spell::kSmallest};
+      *ceiling = Candidate::Smallest(depth, pos);
       return;
     }
     const size_t label_depth = depth + node.path_len;
     if (node.terminal) {
       if (label_depth == target_len) {
-        *ceiling = Candidate{label_depth, pos, Spell::kTerminal};
+        *ceiling = Candidate::Terminal(label_depth, pos);
         return;
       }
-      *floor = Candidate{label_depth, pos, Spell::kTerminal};
+      *floor = Candidate::Terminal(label_depth, pos);
     } else if (label_depth == target_len) {
-      *ceiling = Candidate{depth, pos, Spell::kSmallest};
+      *ceiling = Candidate::Smallest(depth, pos);
       return;
     }
     if (!node.HasChildren()) {
@@ -1298,13 +1302,13 @@ void TrieIterator::Descend(const char* target, size_t target_len,
     }
     const Node::LabelSearch found = node.FindLabel(Byte(target, label_depth));
     if (found.has_below) {
-      *floor = Candidate{label_depth, node.Child(found.rank - 1),
-                         Spell::kLargest, true, found.below};
+      *floor = Candidate::Sibling(label_depth, node.Child(found.rank - 1),
+                                  found.below, Spell::kLargest);
     }
     if (found.has_above) {
       const uint32_t next = found.present ? found.rank + 1 : found.rank;
-      *ceiling = Candidate{label_depth, node.Child(next), Spell::kSmallest,
-                           true, found.above};
+      *ceiling = Candidate::Sibling(label_depth, node.Child(next), found.above,
+                                    Spell::kSmallest);
     }
     if (!found.present) {
       return;
@@ -1490,7 +1494,7 @@ inline bool TrieIterator::ReadEntry(size_t len, Entry* entry) {
 Status TrieIterator::DecodeNext() {
   const size_t prefix_len = index_->prefix_len_;
   Entry e;
-  if (!ReadEntry(key_.size() - prefix_len, &e)) {
+  if (UNLIKELY(!ReadEntry(key_.size() - prefix_len, &e))) {
     return Corrupt("bad bucket entry");
   }
   key_.reserve(prefix_len + e.shared + e.suffix_len);
@@ -1499,10 +1503,14 @@ Status TrieIterator::DecodeNext() {
   return Status::OK();
 }
 
-// Only the separator found is written into key_. Every separator decoded
-// before it is below target, so the one found shares at most `matched` bytes
-// with its predecessor, and those bytes are target's: it is target's first
-// `shared` bytes followed by its suffix.
+// The previous separator is below target and matches its first `matched`
+// bytes. Each new entry shares e.shared bytes with that separator.
+// 1. e.shared > matched: it keeps the byte that fell below target. Skip it.
+// 2. e.shared < matched: it increases a byte that matched target. Stop here.
+// 3. e.shared == matched: compare the suffix with the rest of target. If it
+//    is smaller, extend the match and continue.
+// Only the answer needs to be written into key_. Its shared bytes come
+// directly from target.
 Status TrieIterator::ScanBucket(const char* target, size_t target_len,
                                 size_t head_len, size_t matched, bool* found,
                                 bool* equal) {
@@ -1514,17 +1522,13 @@ Status TrieIterator::ScanBucket(const char* target, size_t target_len,
   size_t len = head_len;
   while (separator_index_ + 1 < end) {
     Entry e;
-    if (!ReadEntry(len, &e)) {
+    if (UNLIKELY(!ReadEntry(len, &e))) {
       return Corrupt("bad bucket entry");
     }
     len = e.shared + e.suffix_len;
     if (e.shared > matched) {
-      // Same byte as the previous separator where it fell below target.
       continue;
     }
-    // When e.shared < matched, this separator first differs from the
-    // previous one at a byte where that one matched target, and is larger
-    // there, so it is above target.
     bool is_equal = false;
     if (e.shared == matched) {
       const size_t rest = target_len - matched;
@@ -1557,8 +1561,8 @@ Status TrieIterator::SeekToFirst() {
     Invalidate();
     return Status::OK();
   }
-  const Candidate first{0, index_->trie_root_, Spell::kSmallest};
-  if (SpellHead(first, nullptr) != 0) {
+  const Candidate first = Candidate::Smallest(0, index_->trie_root_);
+  if (UNLIKELY(SpellHead(first, nullptr) != 0)) {
     Invalidate();
     return Corrupt("first bucket head not found");
   }
@@ -1636,7 +1640,7 @@ Status TrieIterator::Seek(const Slice& target, uint64_t tag) {
       return Status::OK();
     }
     // The next head is greater than target, so tags do not matter.
-    if (!EnterBucketAt(ceiling, rest, bucket + 1)) {
+    if (UNLIKELY(!EnterBucketAt(ceiling, rest, bucket + 1))) {
       return Corrupt("bucket head out of order");
     }
   }
@@ -1665,7 +1669,7 @@ Status TrieIterator::NextSeparator() {
     Candidate floor;
     Candidate ceiling;
     Descend(scratch_.data(), scratch_.size(), &floor, &ceiling);
-    if (!EnterBucketAt(ceiling, scratch_.data(), bucket_ + 1)) {
+    if (UNLIKELY(!EnterBucketAt(ceiling, scratch_.data(), bucket_ + 1))) {
       return Corrupt("bucket head out of order");
     }
   }
@@ -1695,8 +1699,8 @@ Status TrieIterator::SeekToLast() {
     return Status::OK();
   }
   const uint64_t last_bucket = index_->num_buckets_ - 1;
-  const Candidate last{0, index_->trie_root_, Spell::kLargest};
-  if (SpellHead(last, nullptr) != last_bucket) {
+  const Candidate last = Candidate::Largest(0, index_->trie_root_, 0);
+  if (UNLIKELY(SpellHead(last, nullptr) != last_bucket)) {
     Invalidate();
     return Corrupt("last bucket head not found");
   }
@@ -1736,7 +1740,7 @@ Status TrieIterator::Prev() {
     Candidate floor;
     Candidate ceiling;
     Descend(scratch_.data(), scratch_.size(), &floor, &ceiling);
-    if (!EnterBucketAt(floor, scratch_.data(), bucket)) {
+    if (UNLIKELY(!EnterBucketAt(floor, scratch_.data(), bucket))) {
       return Corrupt("bucket head out of order");
     }
     prev_head_.assign(key_);

@@ -3702,9 +3702,9 @@ TEST_F(TrieIndexFactoryTest, ScanBoundsAfterAnyPositioning) {
   ASSERT_EQ(result.bound_check_result, kOut);
 }
 
-// Prepare() reads the ranges from the caller's array, which the caller keeps
-// alive until it discards them, instead of copying them for every SST of every
-// MultiScan. So a limit changed in the array after Prepare() takes effect.
+// This test guards a trie optimization, not an IndexFactory requirement.
+// Changing the limit lets us detect a copy of the ranges per SST. Other
+// indexes can copy the array, so callers cannot rely on the change.
 TEST_F(TrieIndexFactoryTest, PrepareDoesNotCopyScanOptions) {
   auto ctx = BuildTrieAndGetIterator({
       {"b", "c", 0, 500, 0, 0},
