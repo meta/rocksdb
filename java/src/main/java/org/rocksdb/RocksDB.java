@@ -4885,7 +4885,8 @@ public class RocksDB extends RocksObject {
     return handleList;
   }
 
-  @SuppressWarnings({"PMD.ForLoopVariableCount", "PMD.AvoidReassigningLoopVariables"})
+  @SuppressWarnings(
+      {"PMD.ForLoopVariableCount", "PMD.AvoidReassigningLoopVariables", "PMD.AssignmentInOperand"})
   private static long[] toRangeSliceHandles(final List<Range> ranges) {
     final long[] rangeSliceHandles = new long[ranges.size() * 2];
     for (int i = 0, j = 0; i < ranges.size(); i++) {

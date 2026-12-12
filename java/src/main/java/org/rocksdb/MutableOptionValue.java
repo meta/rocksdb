@@ -152,7 +152,7 @@ public abstract class MutableOptionValue<T> {
 
     @Override
     double asDouble() {
-      return Long.valueOf(value).doubleValue();
+      return value;
     }
 
     @Override
@@ -166,7 +166,7 @@ public abstract class MutableOptionValue<T> {
         throw new NumberFormatException(
             "long value lies outside the bounds of int");
       }
-      return Long.valueOf(value).intValue();
+      return (int) value;
     }
 
     @Override
@@ -205,7 +205,7 @@ public abstract class MutableOptionValue<T> {
 
     @Override
     double asDouble() {
-      return Integer.valueOf(value).doubleValue();
+      return value;
     }
 
     @Override
@@ -309,6 +309,7 @@ public abstract class MutableOptionValue<T> {
       throw new NumberFormatException("int[] is not applicable as boolean");
     }
 
+    @SuppressWarnings("PMD.MethodReturnsInternalArray")
     @Override
     int[] asIntArray() throws IllegalStateException {
       return value;

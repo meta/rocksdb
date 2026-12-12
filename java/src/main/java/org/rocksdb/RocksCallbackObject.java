@@ -23,6 +23,7 @@ public abstract class RocksCallbackObject extends
 
   protected final long nativeHandle_;
 
+  @SuppressWarnings("PMD.ConstructorCallsOverridableMethod")
   protected RocksCallbackObject(final long... nativeParameterHandles) {
     super(true);
     this.nativeHandle_ = initializeNative(nativeParameterHandles);
