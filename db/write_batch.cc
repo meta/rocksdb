@@ -31,6 +31,8 @@
 //    kTypeBeginUnprepareXID
 //    kTypeWideColumnEntity varstring varstring
 //    kTypeColumnFamilyWideColumnEntity varint32 varstring varstring
+//    kTypeMergeEntity varstring varstring
+//    kTypeColumnFamilyMergeEntity varint32 varstring varstring
 //    kTypeNoop
 // varstring :=
 //    len: varint32
@@ -42,6 +44,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stack>
 #include <stdexcept>
 #include <type_traits>
@@ -93,6 +96,8 @@ enum ContentFlags : uint32_t {
   HAS_BEGIN_UNPREPARE = 1 << 11,
   HAS_PUT_ENTITY = 1 << 12,
   HAS_TIMED_PUT = 1 << 13,
+  // Set together with HAS_MERGE for an entity merge operand.
+  HAS_MERGE_ENTITY = 1 << 14,
 };
 
 // The user key will become an internal key by appending kNumInternalBytes,
@@ -136,6 +141,12 @@ struct BatchContentClassifier : public WriteBatch::Handler {
 
   Status MergeCF(uint32_t, const Slice&, const Slice&) override {
     content_flags |= ContentFlags::HAS_MERGE;
+    return Status::OK();
+  }
+
+  // An entity merge operand is a merge, so HasMerge() covers it.
+  Status MergeEntityCF(uint32_t, const Slice&, const Slice&) override {
+    content_flags |= ContentFlags::HAS_MERGE | ContentFlags::HAS_MERGE_ENTITY;
     return Status::OK();
   }
 
@@ -288,6 +299,17 @@ void WriteBatch::Clear() {
   }
   wal_term_point_.clear();
   default_cf_ts_sz_ = 0;
+  // Two flags describe the timestamps of the keys in the batch:
+  // - has_key_with_ts_ tells a transaction commit that it must set a commit
+  //   timestamp (see WriteCommittedTxn::CommitWithoutPrepareInternal());
+  // - needs_in_place_update_ts_ tells the write path that some keys still
+  //   need their timestamps (see DBImpl::WriteImpl()).
+  // Clear() removes all keys, so it also resets both flags. Otherwise a
+  // transaction reused through TransactionDB::BeginTransaction() would keep
+  // the flags of its previous transaction, for example the flags of one that
+  // rolled back before its commit, so that UpdateTimestamps() never ran.
+  has_key_with_ts_ = false;
+  needs_in_place_update_ts_ = false;
 }
 
 uint32_t WriteBatch::Count() const { return WriteBatchInternal::Count(this); }
@@ -354,6 +376,20 @@ bool WriteBatch::HasDeleteRange() const {
 
 bool WriteBatch::HasMerge() const {
   return (ComputeContentFlags() & ContentFlags::HAS_MERGE) != 0;
+}
+
+bool WriteBatchInternal::HasMergeEntity(const WriteBatch& b) {
+  return (b.ComputeContentFlags() & ContentFlags::HAS_MERGE_ENTITY) != 0;
+}
+
+Status WriteBatchInternal::FailIfMergeEntityInWritePrepared(
+    const WriteBatch& b) {
+  if (HasMergeEntity(b)) {
+    return Status::NotSupported(
+        "Entity merge operands are not supported in WritePrepared and "
+        "WriteUnprepared transaction DBs");
+  }
+  return Status::OK();
 }
 
 bool ReadKeyFromWriteBatchEntry(Slice* input, Slice* key, bool cf_record) {
@@ -498,6 +534,17 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
       if (!GetLengthPrefixedSlice(input, key) ||
           !GetLengthPrefixedSlice(input, value)) {
         return Status::Corruption("bad WriteBatch PutEntity");
+      }
+      break;
+    case kTypeColumnFamilyMergeEntity:
+      if (!GetVarint32(input, column_family)) {
+        return Status::Corruption("bad WriteBatch MergeEntity");
+      }
+      FALLTHROUGH_INTENDED;
+    case kTypeMergeEntity:
+      if (!GetLengthPrefixedSlice(input, key) ||
+          !GetLengthPrefixedSlice(input, value)) {
+        return Status::Corruption("bad WriteBatch MergeEntity");
       }
       break;
     case kTypeColumnFamilyValuePreferredSeqno:
@@ -757,6 +804,16 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
         assert(wb->content_flags_.load(std::memory_order_relaxed) &
                (ContentFlags::DEFERRED | ContentFlags::HAS_PUT_ENTITY));
         s = handler->PutEntityCF(column_family, key, value);
+        if (LIKELY(s.ok())) {
+          empty_batch = false;
+          ++found;
+        }
+        break;
+      case kTypeMergeEntity:
+      case kTypeColumnFamilyMergeEntity:
+        assert(wb->content_flags_.load(std::memory_order_relaxed) &
+               (ContentFlags::DEFERRED | ContentFlags::HAS_MERGE_ENTITY));
+        s = handler->MergeEntityCF(column_family, key, value);
         if (LIKELY(s.ok())) {
           empty_batch = false;
           ++found;
@@ -1848,6 +1905,97 @@ Status WriteBatch::Merge(ColumnFamilyHandle* column_family,
       "Cannot call this method on column family enabling timestamp");
 }
 
+Status WriteBatchInternal::MergeEntity(WriteBatch* b, uint32_t column_family_id,
+                                       const Slice& key,
+                                       const WideColumns& columns) {
+  assert(b);
+
+  if (key.size() > kMaxWriteBatchKeySize) {
+    return Status::InvalidArgument("key is too large");
+  }
+
+  WideColumns sorted_columns(columns);
+  WideColumnsHelper::SortColumns(sorted_columns);
+
+  std::string entity;
+  Status s = WideColumnSerialization::Serialize(sorted_columns, entity);
+  if (!s.ok()) {
+    return s;
+  }
+
+  return MergeEntitySerialized(b, column_family_id, key, entity);
+}
+
+Status WriteBatchInternal::MergeEntitySerialized(WriteBatch* b,
+                                                 uint32_t column_family_id,
+                                                 const Slice& key,
+                                                 const Slice& entity) {
+  assert(b);
+
+  if (key.size() > kMaxWriteBatchKeySize) {
+    return Status::InvalidArgument("key is too large");
+  }
+
+  if (entity.size() > size_t{std::numeric_limits<uint32_t>::max()}) {
+    return Status::InvalidArgument("wide column entity is too large");
+  }
+
+  LocalSavePoint save(b);
+
+  WriteBatchInternal::SetCount(b, WriteBatchInternal::Count(b) + 1);
+
+  if (column_family_id == 0) {
+    b->rep_.push_back(static_cast<char>(kTypeMergeEntity));
+  } else {
+    b->rep_.push_back(static_cast<char>(kTypeColumnFamilyMergeEntity));
+    PutVarint32(&b->rep_, column_family_id);
+  }
+
+  PutLengthPrefixedSlice(&b->rep_, key);
+  PutLengthPrefixedSlice(&b->rep_, entity);
+
+  b->content_flags_.store(b->content_flags_.load(std::memory_order_relaxed) |
+                              ContentFlags::HAS_MERGE |
+                              ContentFlags::HAS_MERGE_ENTITY,
+                          std::memory_order_relaxed);
+
+  if (b->prot_info_ != nullptr) {
+    b->prot_info_->entries_.emplace_back(
+        ProtectionInfo64()
+            .ProtectKVO(key, entity, kTypeMergeEntity)
+            .ProtectC(column_family_id));
+  }
+
+  return save.commit();
+}
+
+Status WriteBatch::MergeEntity(ColumnFamilyHandle* column_family,
+                               const Slice& key, const WideColumns& columns) {
+  if (!column_family) {
+    return Status::InvalidArgument(
+        "Cannot call this method without a column family handle");
+  }
+
+  Status s;
+  uint32_t cf_id = 0;
+  size_t ts_sz = 0;
+
+  std::tie(s, cf_id, ts_sz) =
+      WriteBatchInternal::GetColumnFamilyIdAndTimestampSize(this,
+                                                            column_family);
+
+  if (!s.ok()) {
+    return s;
+  }
+
+  if (ts_sz) {
+    return Status::InvalidArgument(
+        "Cannot call this method on column family enabling timestamp");
+  }
+
+  return WriteBatchInternal::MergeEntity(this, cf_id, key, columns);
+}
+
 Status WriteBatchInternal::PutBlobIndex(WriteBatch* b,
                                         uint32_t column_family_id,
                                         const Slice& key, const Slice& value) {
@@ -2012,6 +2160,10 @@ Status WriteBatch::VerifyChecksum() const {
       case kTypeColumnFamilyWideColumnEntity:
       case kTypeWideColumnEntity:
         tag = kTypeWideColumnEntity;
+        break;
+      case kTypeColumnFamilyMergeEntity:
+      case kTypeMergeEntity:
+        tag = kTypeMergeEntity;
         break;
       case kTypeColumnFamilyValuePreferredSeqno:
       case kTypeValuePreferredSeqno:
@@ -2795,14 +2947,42 @@ class MemTableInserter : public WriteBatch::Handler {
     return ret_status;
   }
 
+  // Adds a merge operand to the rebuilding transaction (2PC recovery). An
+  // entity operand stays an entity operand.
+  static Status RebuildTxnMerge(WriteBatch* rebuilding_trx,
+                                uint32_t column_family_id, const Slice& key,
+                                const Slice& value, ValueType op_type) {
+    if (op_type == kTypeMergeEntity) {
+      return WriteBatchInternal::MergeEntitySerialized(
+          rebuilding_trx, column_family_id, key, value);
+    }
+    assert(op_type == kTypeMerge);
+    return WriteBatchInternal::Merge(rebuilding_trx, column_family_id, key,
+                                     value);
+  }
+
   Status MergeCF(uint32_t column_family_id, const Slice& key,
                  const Slice& value) override {
+    return MergeCFImpl(column_family_id, key, value, kTypeMerge);
+  }
+
+  Status MergeEntityCF(uint32_t column_family_id, const Slice& key,
+                       const Slice& entity) override {
+    return MergeCFImpl(column_family_id, key, entity, kTypeMergeEntity);
+  }
+
+  // Shared by MergeCF() and MergeEntityCF(). `op_type` is the type of the
+  // operand: kTypeMerge for a plain operand, or kTypeMergeEntity for an
+  // entity operand, in which case `value` is the serialized entity.
+  Status MergeCFImpl(uint32_t column_family_id, const Slice& key,
+                     const Slice& value, ValueType op_type) {
+    assert(IsMergeOperandType(op_type));
     const auto* kv_prot_info = NextProtectionInfo();
     // optimize for non-recovery mode
     if (UNLIKELY(write_after_commit_ && rebuilding_trx_ != nullptr)) {
       // TODO(ajkr): propagate `ProtectionInfoKVOS64`.
-      return WriteBatchInternal::Merge(rebuilding_trx_, column_family_id, key,
-                                       value);
+      return RebuildTxnMerge(rebuilding_trx_, column_family_id, key, value,
+                             op_type);
       // else insert the values to the memtable right away
     }
 
@@ -2813,8 +2993,8 @@ class MemTableInserter : public WriteBatch::Handler {
         // The CF is probably flushed and hence no need for insert but we still
         // need to keep track of the keys for upcoming rollback/commit.
         // TODO(ajkr): propagate `ProtectionInfoKVOS64`.
-        ret_status = WriteBatchInternal::Merge(rebuilding_trx_,
-                                               column_family_id, key, value);
+        ret_status = RebuildTxnMerge(rebuilding_trx_, column_family_id, key,
+                                     value, op_type);
         if (ret_status.ok()) {
           MaybeAdvanceSeq(IsDuplicateKeySeq(column_family_id, key));
         }
@@ -2833,6 +3013,20 @@ class MemTableInserter : public WriteBatch::Handler {
     if (moptions->merge_operator == nullptr) {
       return Status::InvalidArgument(
           "Merge requires `ColumnFamilyOptions::merge_operator != nullptr`");
+    }
+    // DBImpl::WriteImpl() checks this before the WAL write (see
+    // MergeEntityCheckCallback), so for live writes this is a backstop. WAL
+    // recovery (recovering_log_number_ is set) and RepairDB (db_ is nullptr)
+    // skip it, because the operands are already in the WAL and must not be
+    // lost. If the merge operator does not support entity operands, reads of
+    // the key fail with NotSupported, and flush and compaction keep the
+    // operands unmerged (see MergeOperator::SupportsEntityOperands()).
+    if (op_type == kTypeMergeEntity && db_ != nullptr &&
+        recovering_log_number_ == 0 &&
+        !moptions->merge_operator->SupportsEntityOperands()) {
+      return Status::NotSupported(
+          "MergeEntity requires a merge operator that supports entity "
+          "operands");
     }
     bool perform_merge = false;
     assert(!concurrent_memtable_writes_ ||
@@ -2897,6 +3091,16 @@ class MemTableInserter : public WriteBatch::Handler {
         Status merge_status;
         std::string new_value;
         ValueType new_value_type;
+        // TimedFullMerge() takes the operand types as a vector parallel to the
+        // operands, or nullptr when every operand is plain (the contract of
+        // MergeContext::GetOperandTypes()). Here there is one operand. The
+        // vector is built only for an entity operand, so a plain merge does
+        // not allocate it.
+        std::optional<std::vector<ValueType>> entity_operand_type;
+        const std::vector<ValueType>* operand_types = nullptr;
+        if (op_type == kTypeMergeEntity) {
+          operand_types = &entity_operand_type.emplace(1, kTypeMergeEntity);
+        }
 
         if (WideColumnsHelper::HasDefaultColumnOnly(columns)) {
           // `op_failure_scope` (an output parameter) is not provided (set to
@@ -2906,8 +3110,8 @@ class MemTableInserter : public WriteBatch::Handler {
               merge_operator, moptions->merge_operator_supports_entity_operands,
               key, MergeHelper::kPlainBaseValue,
               WideColumnsHelper::GetDefaultColumn(columns), {value},
-              /* operand_types */ nullptr, moptions->info_log,
-              moptions->statistics, SystemClock::Default().get(),
+              operand_types, moptions->info_log, moptions->statistics,
+              SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
         } else {
@@ -2916,9 +3120,9 @@ class MemTableInserter : public WriteBatch::Handler {
           // value.
           merge_status = MergeHelper::TimedFullMerge(
               merge_operator, moptions->merge_operator_supports_entity_operands,
-              key, MergeHelper::kWideBaseValue, columns, {value},
-              /* operand_types */ nullptr, moptions->info_log,
-              moptions->statistics, SystemClock::Default().get(),
+              key, MergeHelper::kWideBaseValue, columns, {value}, operand_types,
+              moptions->info_log, moptions->statistics,
+              SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
         }
@@ -2937,7 +3141,7 @@ class MemTableInserter : public WriteBatch::Handler {
             auto merged_kv_prot_info =
                 kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
             merged_kv_prot_info.UpdateV(value, new_value);
-            merged_kv_prot_info.UpdateO(kTypeMerge, new_value_type);
+            merged_kv_prot_info.UpdateO(op_type, new_value_type);
             ret_status = mem->Add(sequence_, new_value_type, key, new_value,
                                   &merged_kv_prot_info);
           } else {
@@ -2955,12 +3159,12 @@ class MemTableInserter : public WriteBatch::Handler {
         auto mem_kv_prot_info =
             kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
         ret_status =
-            mem->Add(sequence_, kTypeMerge, key, value, &mem_kv_prot_info,
+            mem->Add(sequence_, op_type, key, value, &mem_kv_prot_info,
                      concurrent_memtable_writes_, get_post_process_info(mem));
       } else {
-        ret_status = mem->Add(
-            sequence_, kTypeMerge, key, value, nullptr /* kv_prot_info */,
-            concurrent_memtable_writes_, get_post_process_info(mem));
+        ret_status =
+            mem->Add(sequence_, op_type, key, value, nullptr /* kv_prot_info */,
+                     concurrent_memtable_writes_, get_post_process_info(mem));
       }
     }
 
@@ -2980,8 +3184,8 @@ class MemTableInserter : public WriteBatch::Handler {
     if (UNLIKELY(ret_status.ok() && rebuilding_trx_ != nullptr)) {
       assert(!write_after_commit_);
       // TODO(ajkr): propagate `ProtectionInfoKVOS64`.
-      ret_status = WriteBatchInternal::Merge(rebuilding_trx_, column_family_id,
-                                             key, value);
+      ret_status = RebuildTxnMerge(rebuilding_trx_, column_family_id, key,
+                                   value, op_type);
     }
     if (UNLIKELY(ret_status.IsTryAgain())) {
       DecrementProtectionInfoIdxForTryAgain();
@@ -3425,6 +3629,11 @@ class ProtectionInfoUpdater : public WriteBatch::Handler {
 
   Status MergeCF(uint32_t cf, const Slice& key, const Slice& val) override {
     return UpdateProtInfo(cf, key, val, kTypeMerge);
+  }
+
+  Status MergeEntityCF(uint32_t cf, const Slice& key,
+                       const Slice& entity) override {
+    return UpdateProtInfo(cf, key, entity, kTypeMergeEntity);
   }
 
   Status PutBlobIndexCF(uint32_t cf, const Slice& key,

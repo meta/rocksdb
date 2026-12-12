@@ -216,8 +216,9 @@ class MergeOperator : public Customizable {
   // Background: a merge operand has one of two forms. A plain operand is a
   // byte string written with DB::Merge(). An entity merge operand (entity
   // operand for short) is a merge operand whose value is a wide-column
-  // entity. The APIs below let a merge operator read entity operands. They
-  // are used only when SupportsEntityOperands() returns true.
+  // entity, written with DB::MergeEntity(). The APIs below let a merge operator
+  // read entity operands. They are used only when SupportsEntityOperands()
+  // returns true.
 
   // One merge operand: a plain operand (Slice) or an entity operand
   // (WideColumns, sorted by column name). Both forms point into memory that
@@ -272,11 +273,12 @@ class MergeOperator : public Customizable {
   // Returns true if this merge operator implements FullMergeV4() and
   // PartialMergeMultiV2(), and so accepts entity operands.
   //
-  // When this returns false, RocksDB calls FullMergeV3() and
-  // PartialMergeMulti() as before. If a key has entity operands (for example,
-  // the column family was reopened with a different merge operator), a read
-  // of that key fails with NotSupported, and flush and compaction keep the
-  // operands unmerged.
+  // When this returns false, DB::MergeEntity() and DB::Write() of a batch
+  // with entity operands fail with NotSupported, and RocksDB calls
+  // FullMergeV3() and PartialMergeMulti() as before. If a key has entity
+  // operands (for example, the column family was reopened with a different
+  // merge operator), a read of that key fails with NotSupported, and flush and
+  // compaction keep the operands unmerged.
   //
   // When this returns true, RocksDB calls FullMergeV4() instead of
   // FullMergeV3(), and PartialMergeMultiV2() instead of PartialMergeMulti(),

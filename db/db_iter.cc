@@ -462,14 +462,14 @@ bool DBIter::MaterializeLazyEntityColumns() const {
 }
 
 bool DBIter::SetValueAndColumnsFromMergeResult(const Status& merge_status,
-                                               ValueType result_type) {
+                                               const ValueType* result_type) {
   if (!merge_status.ok()) {
     valid_ = false;
     status_ = merge_status;
     return false;
   }
 
-  if (result_type == kTypeWideColumnEntity) {
+  if (*result_type == kTypeWideColumnEntity) {
     // The result is in pinned_value_ when it is an existing entity operand.
     if (!SetValueAndColumnsFromEntity(
             pinned_value_.data()
@@ -483,7 +483,7 @@ bool DBIter::SetValueAndColumnsFromMergeResult(const Status& merge_status,
     return true;
   }
 
-  assert(result_type == kTypeValue);
+  assert(*result_type == kTypeValue);
   SetValueAndColumnsFromPlain(pinned_value_.data()
                                   ? pinned_value_
                                   : value_columns_state_->saved_value());
@@ -1344,14 +1344,14 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
         last_not_merge_type = last_key_entry_type;
         PERF_COUNTER_ADD(internal_delete_skipped_count, 1);
         break;
+      // The merge operator is checked below, only if the operands must be
+      // merged (see CheckMergeOperatorForReverseScan()).
       case kTypeMerge: {
-        assert(merge_operator_ != nullptr);
         merge_context_.PushOperandBack(
             iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
         PERF_COUNTER_ADD(internal_merge_count, 1);
       } break;
       case kTypeMergeEntity: {
-        assert(merge_operator_ != nullptr);
         merge_context_.PushEntityOperandBack(
             iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
         PERF_COUNTER_ADD(internal_merge_count, 1);
@@ -1420,6 +1420,9 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
     case kTypeMerge:
     case kTypeMergeEntity:
       current_entry_is_merged_ = true;
+      if (!CheckMergeOperatorForReverseScan()) {
+        return false;
+      }
       if (last_not_merge_type == kTypeDeletion ||
           last_not_merge_type == kTypeSingleDeletion ||
           last_not_merge_type == kTypeDeletionWithTimestamp) {
@@ -1621,6 +1624,9 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   // A merge operand. We need to collect all merge operands and save them
   // in operands
   current_entry_is_merged_ = true;
+  if (!CheckMergeOperatorForReverseScan()) {
+    return false;
+  }
   merge_context_.Clear();
   if (LIKELY(ikey.type == kTypeMerge)) {
     merge_context_.PushOperand(
@@ -1735,6 +1741,16 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   return true;
 }
 
+bool DBIter::CheckMergeOperatorForReverseScan() {
+  if (UNLIKELY(merge_operator_ == nullptr)) {
+    ROCKS_LOG_ERROR(logger_, "Options::merge_operator is null.");
+    status_ = Status::InvalidArgument("merge_operator_ must be set.");
+    valid_ = false;
+    return false;
+  }
+  return true;
+}
+
 bool DBIter::MergeWithNoBaseValue(const Slice& user_key) {
   // `op_failure_scope` (an output parameter) is not provided (set to nullptr)
   // since a failure must be propagated regardless of its value.
@@ -1744,7 +1760,7 @@ bool DBIter::MergeWithNoBaseValue(const Slice& user_key) {
       MergeHelper::kNoBaseValue, merge_context_, logger_, statistics_, clock_,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
       &value_columns_state_.mut()->saved_value(), &pinned_value_, &result_type);
-  return SetValueAndColumnsFromMergeResult(s, result_type);
+  return SetValueAndColumnsFromMergeResult(s, &result_type);
 }
 
 bool DBIter::MergeWithPlainBaseValue(const Slice& value,
@@ -1758,7 +1774,7 @@ bool DBIter::MergeWithPlainBaseValue(const Slice& value,
       clock_,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
       &value_columns_state_.mut()->saved_value(), &pinned_value_, &result_type);
-  return SetValueAndColumnsFromMergeResult(s, result_type);
+  return SetValueAndColumnsFromMergeResult(s, &result_type);
 }
 
 bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
@@ -1816,7 +1832,7 @@ bool DBIter::MergeWithWideColumnBaseValue(const Slice& entity,
       statistics_, clock_,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
       &value_columns_state_.mut()->saved_value(), &pinned_value_, &result_type);
-  return SetValueAndColumnsFromMergeResult(s, result_type);
+  return SetValueAndColumnsFromMergeResult(s, &result_type);
 }
 
 // Move backwards until the key smaller than saved_key_.

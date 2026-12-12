@@ -669,6 +669,17 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
 
       case kTypeMergeEntity:
         assert(State() == kNotFound || State() == kMerge);
+        if (merge_operator_ == nullptr) {
+          // A column family without a merge operator can still have entity
+          // operands, for example from file ingestion
+          // (SstFileWriter::MergeEntity()) or from a DB that was reopened
+          // without its merge operator. Any merge of these operands needs the
+          // merge operator, so stop here, as the memtable lookup does.
+          state_ = kCorrupt;
+          *read_status = Status::InvalidArgument(
+              "merge_operator is not properly initialized.");
+          return false;
+        }
         if (!do_merge_) {
           // GetMergeOperands() returns each operand as raw bytes and has no
           // way to say which operands are entities. kCorrupt stops the

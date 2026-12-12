@@ -127,6 +127,17 @@ class WriteBatchInternal {
   static Status Merge(WriteBatch* batch, uint32_t column_family_id,
                       const SliceParts& key, const SliceParts& value);
 
+  // Appends an entity merge operand. The columns are sorted and serialized.
+  static Status MergeEntity(WriteBatch* batch, uint32_t column_family_id,
+                            const Slice& key, const WideColumns& columns);
+
+  // Appends an entity merge operand that is already serialized. Like
+  // PutEntitySerialized(), this keeps the original entity bytes, for example
+  // when a handler copies records from one batch to another.
+  static Status MergeEntitySerialized(WriteBatch* batch,
+                                      uint32_t column_family_id,
+                                      const Slice& key, const Slice& entity);
+
   static Status PutBlobIndex(WriteBatch* batch, uint32_t column_family_id,
                              const Slice& key, const Slice& value);
 
@@ -255,6 +266,15 @@ class WriteBatchInternal {
   // state meant to be used only during recovery.
   static void SetAsLatestPersistentState(WriteBatch* b);
   static bool IsLatestPersistentState(const WriteBatch* b);
+
+  // Returns true if the batch has an entity merge operand.
+  static bool HasMergeEntity(const WriteBatch& b);
+
+  // WritePrepared and WriteUnprepared transactions do not support entity merge
+  // operands. Their code paths call this to reject a batch before they lock,
+  // flush or write any of it. Returns NotSupported if the batch has an entity
+  // merge operand, and OK otherwise.
+  static Status FailIfMergeEntityInWritePrepared(const WriteBatch& b);
 
   static void SetDefaultColumnFamilyTimestampSize(WriteBatch* wb,
                                                   size_t default_cf_ts_sz);
