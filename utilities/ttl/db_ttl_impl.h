@@ -263,6 +263,19 @@ class TtlCompactionFilterFactory : public CompactionFilterFactory {
   std::shared_ptr<CompactionFilterFactory> user_comp_filter_factory_;
 };
 
+// Wraps the user merge operator of a TTL DB: strips the timestamp suffix from
+// the operands and the base value, and appends the current time to the
+// result. A TTL DB holds only plain operands: this wrapper never gives an
+// entity result from a partial merge, and a compaction filter cannot turn a
+// plain operand into an entity operand. So this wrapper keeps
+// SupportsEntityOperands() false, and when the user merge operator supports
+// entity operands, calls its FullMergeV4() and PartialMergeMultiV2() with
+// plain operands, as the user merge operator expects for every merge.
+//
+// A TTL value cannot hold wide columns. If FullMergeV4() returns new columns,
+// the merge fails with OpFailureScope::kMustMerge: flush and compaction keep
+// the operands, and reads of the key fail. A partial merge with an entity
+// result keeps the operands.
 class TtlMergeOperator : public MergeOperator {
  public:
   explicit TtlMergeOperator(const std::shared_ptr<MergeOperator>& merge_op,

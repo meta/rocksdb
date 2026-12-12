@@ -10597,6 +10597,239 @@ TEST_F(ResumableCompactionServiceTest,
   }
 }
 
+// Background: in a compaction that is not bottommost,
+// CompactionMergingIterator skips a range tombstone start key that
+// TruncatedRangeDelIterator cut off at the smallest key of an input file. When
+// that smallest key is a point key, the output file is cut at the point key
+// instead. The point key has a normal value type, so
+// CompactionJob::ShouldUpdateSubcompactionProgress() can save progress there
+// while the tombstone spans the cut. This test cancels the compaction right
+// after progress is saved at such a cut, resumes it, and checks the result.
+//
+// Setup, with Key(i) written as Ki:
+// - L6 holds an old version of K0 to K6, so later compactions are not
+//   bottommost.
+// - New writes: K0, K2, K3 and K4, then a snapshot, then DeleteRange(K1, K5),
+//   then K6. The snapshot keeps K2, K3 and K4 under the tombstone.
+// - An SST partitioner puts each user key in its own file. The L0 to L1
+//   compaction gives the files [K0], [K1 (tombstone start)], [K2], [K3], [K4]
+//   and [K6]. In [K2], [K3] and [K4], the tombstone start is cut off at the
+//   point key that is the smallest key of the file.
+// - The L1 to L2 compaction runs in the resumable compaction service. It skips
+//   the cut-off starts and cuts before the point keys K2 and K3. Progress is
+//   not saved at K2, because the key before it is the tombstone start K1.
+//   Progress is saved at K3, because the key before it is the point key K2.
+//   The service cancels the compaction at K3 and then resumes it.
+//
+// Checks:
+// - The first run saves progress once, at K3, after it skipped the cut-off
+//   starts of [K2] and [K3]. The resumed run seeks to K3 and keeps exactly
+//   the output files before K3.
+// - The output files on both sides of K3 hold the tombstone, and no file
+//   stores kTypeMaxValid or another type that is not valid in its boundaries.
+// - Get(), forward scans and backward scans give the right values at the
+//   latest state and at the snapshot. At the latest state, K1 to K4 stay
+//   deleted, so the tombstone still hides the old versions in L6.
+TEST_F(ResumableCompactionServiceTest,
+       ResumeAtCutMovedFromCutOffTombstoneStart) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  // Key(i) has 9 bytes. A fixed prefix of 10 bytes cuts before every new user
+  // key.
+  options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(10);
+  std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+
+  // output_file_key_interval is 0, so only the SST partitioner cuts files.
+  auto resume_cs = std::make_shared<ResumableCompactionService>(
+      dbname_, options, statistics,
+      ResumableCompactionService::TestScenario::kCancelThenResume,
+      /*output_file_key_interval=*/0);
+  options.compaction_service = resume_cs;
+  DestroyAndReopen(options);
+
+  for (int i = 0; i <= 6; i++) {
+    ASSERT_OK(Put(Key(i), "old" + std::to_string(i)));
+  }
+  ASSERT_OK(Flush());
+  // MoveFilesToLevel() runs compactions in the service, and the SST
+  // partitioner gives one L6 file per key.
+  MoveFilesToLevel(6);
+  ASSERT_EQ(7, NumTableFilesAtLevel(6));
+
+  ASSERT_OK(Put(Key(0), "v0"));
+  ASSERT_OK(Put(Key(2), "v2"));
+  ASSERT_OK(Put(Key(3), "v3"));
+  const SequenceNumber k3_seqno = db_->GetLatestSequenceNumber();
+  ASSERT_OK(Put(Key(4), "v4"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(1),
+                             Key(5)));
+  ASSERT_OK(Put(Key(6), "v6"));
+  ASSERT_OK(Flush());
+
+  auto compact_level = [&](int input_level) {
+    ColumnFamilyMetaData cf_meta;
+    db_->GetColumnFamilyMetaData(&cf_meta);
+    std::vector<std::string> input_files;
+    for (const auto& file : cf_meta.levels[input_level].files) {
+      input_files.push_back(file.name);
+    }
+    ASSERT_OK(
+        db_->CompactFiles(CompactionOptions(), input_files, input_level + 1));
+    ASSERT_EQ(0, NumTableFilesAtLevel(input_level));
+  };
+
+  // The L0 to L1 compaction also runs in the service. No cancel key is set, so
+  // it finishes with all keys.
+  ASSERT_NO_FATAL_FAILURE(compact_level(0));
+  ASSERT_EQ(6, NumTableFilesAtLevel(1));
+  {
+    // [K3] starts with the point key K3 and holds the tombstone, so the
+    // tombstone start is cut off there.
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    bool found_k3_file = false;
+    for (const auto& file : files) {
+      if (file.level == 1 && file.smallestkey == Key(3)) {
+        ASSERT_EQ(k3_seqno, file.smallest_seqno);
+        ASSERT_EQ(1, file.num_deletions);
+        found_k3_file = true;
+      }
+    }
+    ASSERT_TRUE(found_k3_file);
+  }
+
+  // The service cancels the L1 to L2 compaction when it reaches K3.
+  resume_cs->SetCancelAtKey(Key(3), k3_seqno);
+  // Callbacks are set here, after the L0 to L1 compaction, because the
+  // service clears all callbacks at the end of each job.
+  std::atomic<int> skipped{0};
+  std::atomic<int> skipped_at_canceled_progress{-1};
+  std::atomic<int> canceled_progress_count{0};
+  std::atomic<int> resume_seek_count{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionMergingIterator::SkipCutOffStartKey",
+      [&](void* /*arg*/) { skipped.fetch_add(1); });
+  // The service sets its canceled flag when it sees K3, before the output file
+  // before K3 is closed. So only progress saved at the cut before K3 sees the
+  // flag.
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PersistSubcompactionProgress:Complete", [&](void*) {
+        if (resume_cs->GetCanceled()) {
+          canceled_progress_count.fetch_add(1);
+          skipped_at_canceled_progress.store(skipped.load());
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
+      "BeforeSeek",
+      [&](void*) { resume_seek_count.fetch_add(1); });
+  ASSERT_NO_FATAL_FAILURE(compact_level(1));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // Progress was saved once at K3, after the cut-off starts of [K2] and [K3]
+  // were skipped, and the resumed run started from it.
+  ASSERT_EQ(1, canceled_progress_count.load());
+  ASSERT_EQ(2, skipped_at_canceled_progress.load());
+  ASSERT_EQ(1, resume_seek_count.load());
+
+  // The resumed run kept the output files [K0], [K1] and [K2] of the first run
+  // and wrote the files from K3 on. The resumed bytes are exactly the sizes
+  // of the files before K3.
+  CompactionServiceResult result;
+  resume_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  uint64_t bytes_before_k3 = 0;
+  int files_before_k3 = 0;
+  bool k2_file_has_tombstone = false;
+  bool k3_file_has_tombstone = false;
+  for (const auto& file : result.output_files) {
+    ParsedInternalKey smallest;
+    ASSERT_OK(ParseInternalKey(file.smallest_internal_key, &smallest,
+                               false /* log_err_key */));
+    if (smallest.user_key.compare(Key(3)) < 0) {
+      bytes_before_k3 += file.file_size;
+      files_before_k3++;
+    }
+    if (smallest.user_key == Key(2)) {
+      k2_file_has_tombstone = file.table_properties.num_range_deletions > 0;
+    }
+    if (smallest.user_key == Key(3)) {
+      // The file after the cut starts with the point key K3, not with a
+      // tombstone start.
+      ASSERT_EQ(k3_seqno, smallest.sequence);
+      ASSERT_EQ(kTypeValue, smallest.type);
+      k3_file_has_tombstone = file.table_properties.num_range_deletions > 0;
+    }
+  }
+  ASSERT_EQ(3, files_before_k3);
+  ASSERT_EQ(bytes_before_k3,
+            statistics->getTickerCount(REMOTE_COMPACT_RESUMED_BYTES));
+  ASSERT_TRUE(k2_file_has_tombstone);
+  ASSERT_TRUE(k3_file_has_tombstone);
+  ASSERT_EQ(0, NumTableFilesAtLevel(1));
+  ASSERT_EQ(6, NumTableFilesAtLevel(2));
+
+  // No file stores kTypeMaxValid or another type that is not valid in its
+  // boundaries.
+  std::vector<std::vector<FileMetaData>> level_files;
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &level_files);
+  for (const auto& level : level_files) {
+    for (const auto& file : level) {
+      for (const InternalKey* key : {&file.smallest, &file.largest}) {
+        const ValueType type = ExtractValueType(key->Encode());
+        ASSERT_TRUE(IsExtendedValueType(type)) << key->DebugString(true);
+        ASSERT_NE(kTypeMaxValid, type) << key->DebugString(true);
+      }
+    }
+  }
+
+  // Expected values. An empty value means the key is not found.
+  const std::vector<std::string> expected_latest{"v0", "",     "",  "",
+                                                 "",   "old5", "v6"};
+  const std::vector<std::string> expected_snap{"v0", "old1", "v2",  "v3",
+                                               "v4", "old5", "old6"};
+  for (const Snapshot* read_snapshot :
+       {static_cast<const Snapshot*>(nullptr), snapshot}) {
+    SCOPED_TRACE(read_snapshot ? "snapshot" : "latest");
+    const std::vector<std::string>& expected =
+        read_snapshot ? expected_snap : expected_latest;
+    ReadOptions ro;
+    ro.snapshot = read_snapshot;
+    std::vector<int> visible;
+    for (int i = 0; i < static_cast<int>(expected.size()); i++) {
+      std::string value;
+      Status s = db_->Get(ro, Key(i), &value);
+      if (expected[i].empty()) {
+        ASSERT_TRUE(s.IsNotFound()) << Key(i) << " " << s.ToString();
+      } else {
+        ASSERT_OK(s);
+        ASSERT_EQ(expected[i], value) << Key(i);
+        visible.push_back(i);
+      }
+    }
+    std::unique_ptr<Iterator> iter{db_->NewIterator(ro)};
+    size_t n = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next(), n++) {
+      ASSERT_LT(n, visible.size());
+      ASSERT_EQ(Key(visible[n]), iter->key().ToString());
+      ASSERT_EQ(expected[visible[n]], iter->value().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(visible.size(), n);
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      ASSERT_GT(n, 0);
+      n--;
+      ASSERT_EQ(Key(visible[n]), iter->key().ToString());
+      ASSERT_EQ(expected[visible[n]], iter->value().ToString());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(0, n);
+  }
+  db_->ReleaseSnapshot(snapshot);
+}
+
 TEST_F(ResumableCompactionServiceTest,
        RepeatedCancelKeepsOutputRecordCountConsistent) {
   Options options = CurrentOptions();

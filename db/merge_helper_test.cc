@@ -14,7 +14,11 @@
 #include <vector>
 
 #include "db/dbformat.h"
+#include "db/merge_context.h"
+#include "db/wide/wide_column_serialization.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/statistics.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/merge_filter_test_util.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -56,6 +60,26 @@ class MergeHelperTest : public testing::Test {
     }
     ks_.push_back(ikey.Encode().ToString());
     vs_.push_back(val);
+  }
+
+  void AddEntity(const std::string& user_key, const SequenceNumber& seq,
+                 const ValueType& t, const WideColumns& columns) {
+    std::string entity;
+    ASSERT_OK(WideColumnSerialization::Serialize(columns, entity));
+    AddKeyVal(user_key, seq, t, entity);
+  }
+
+  // Checks the i-th output entry of the last MergeUntil(): its internal key
+  // and, for an entity, its columns.
+  void CheckOutput(size_t i, const std::string& user_key, SequenceNumber seq,
+                   ValueType type, const WideColumns& expected_columns) {
+    const auto& keys = merge_helper_->keys();
+    const auto& values = merge_helper_->values();
+    ASSERT_LT(i, keys.size());
+    ASSERT_EQ(test::KeyStr(user_key, seq, type), keys[i]);
+    WideColumns columns;
+    ASSERT_OK(WideColumnSerialization::DeserializeSimple(values[i], columns));
+    ASSERT_EQ(expected_columns, columns);
   }
 
   Env* env_;
@@ -409,6 +433,359 @@ TEST_F(MergeHelperTest, LargePartialMergeResultRejected) {
   ASSERT_EQ(1U, merge_helper_->keys().size());
   ASSERT_EQ(size_t{std::numeric_limits<uint32_t>::max()},
             merge_helper_->values()[0].size());
+}
+
+// MergeContext keeps the type of each operand in the same order as the
+// operands, in both directions and with pushes at both ends, and reports no
+// types while all are plain.
+TEST(MergeContextTest, OperandTypes) {
+  MergeContext context;
+  context.PushOperand("p3");
+  ASSERT_EQ(nullptr, context.GetOperandTypes());
+  context.PushEntityOperand("e2", false /* operand_pinned */);
+  context.PushOperand(kTypeMerge, "p1", false /* operand_pinned */);
+  ASSERT_TRUE(context.HasEntityOperand());
+
+  // Forward order is the oldest first.
+  ASSERT_EQ((std::vector<Slice>{"p1", "e2", "p3"}), context.GetOperands());
+  ASSERT_EQ((std::vector<ValueType>{kTypeMerge, kTypeMergeEntity, kTypeMerge}),
+            *context.GetOperandTypes());
+  ASSERT_EQ((std::vector<Slice>{"p3", "e2", "p1"}),
+            context.GetOperandsDirectionBackward());
+  context.PushEntityOperandBack("e4", false /* operand_pinned */);
+  context.PushOperandBack("p5", false /* operand_pinned */);
+  context.PushOperand(kTypeMergeEntity, "e0", false /* operand_pinned */);
+  ASSERT_EQ((std::vector<Slice>{"e0", "p1", "e2", "p3", "e4", "p5"}),
+            context.GetOperands());
+  ASSERT_EQ(
+      (std::vector<ValueType>{kTypeMergeEntity, kTypeMerge, kTypeMergeEntity,
+                              kTypeMerge, kTypeMergeEntity, kTypeMerge}),
+      *context.GetOperandTypes());
+
+  context.Clear();
+  ASSERT_FALSE(context.HasEntityOperand());
+  context.PushOperand("p");
+  ASSERT_EQ(nullptr, context.GetOperandTypes());
+
+  // After Clear(), a new entity operand does not use the stale entity
+  // positions from before Clear().
+  context.PushEntityOperandBack("e", false /* operand_pinned */);
+  ASSERT_EQ((std::vector<ValueType>{kTypeMerge, kTypeMergeEntity}),
+            *context.GetOperandTypes());
+}
+
+// A full merge with a base value reads plain and entity operands in order and
+// gives an entity.
+TEST_F(MergeHelperTest, EntityOperandsWithBaseValue) {
+  merge_op_ = std::make_shared<test::ColumnUpsertMergeOperator>();
+  AddEntity("a", 30, kTypeMergeEntity, {{"b", "b2"}, {"c", "c1"}});
+  AddKeyVal("a", 20, kTypeMerge, "p");
+  AddEntity("a", 10, kTypeWideColumnEntity, {{"", "d0"}, {"b", "b1"}});
+  AddKeyVal("b", 10, kTypeValue, "x");
+
+  ASSERT_OK(Run(0, false));
+  ASSERT_EQ(MergeHelper::Outcome::kFull, merge_helper_->outcome());
+  ASSERT_EQ(1U, merge_helper_->keys().size());
+  CheckOutput(0, "a", 30, kTypeWideColumnEntity,
+              {{"", "p"}, {"b", "b2"}, {"c", "c1"}});
+  ASSERT_EQ(ks_[3], iter_->key().ToString());
+}
+
+// At the bottom level, operands with no base value are fully merged.
+TEST_F(MergeHelperTest, EntityOperandsAtBottom) {
+  merge_op_ = std::make_shared<test::ColumnUpsertMergeOperator>();
+  AddKeyVal("a", 20, kTypeMerge, "p");
+  AddEntity("a", 10, kTypeMergeEntity, {{"c", "c1"}});
+
+  ASSERT_OK(Run(0, true));
+  CheckOutput(0, "a", 20, kTypeWideColumnEntity, {{"", "p"}, {"c", "c1"}});
+}
+
+// A partial merge result keeps the newest operand's key, and its type follows
+// the result: an entity result over a plain newest operand gives an entity
+// operand, and plain operands give a plain operand.
+TEST_F(MergeHelperTest, EntityOperandsPartialMerge) {
+  merge_op_ = std::make_shared<test::ColumnUpsertMergeOperator>();
+  AddKeyVal("a", 30, kTypeMerge, "p");
+  AddEntity("a", 20, kTypeMergeEntity, {{"c", "c1"}});
+  AddKeyVal("b", 20, kTypeMerge, "p2");
+  AddKeyVal("b", 10, kTypeMerge, "p1");
+  AddKeyVal("c", 10, kTypeValue, "x");
+
+  ASSERT_TRUE(Run(0, false).IsMergeInProgress());
+  ASSERT_EQ(MergeHelper::Outcome::kPartial, merge_helper_->outcome());
+  ASSERT_EQ(1U, merge_helper_->keys().size());
+  CheckOutput(0, "a", 30, kTypeMergeEntity, {{"", "p"}, {"c", "c1"}});
+
+  ASSERT_TRUE(merge_helper_
+                  ->MergeUntil(iter_.get(), nullptr, 0, false, false, nullptr,
+                               nullptr, nullptr, nullptr)
+                  .IsMergeInProgress());
+  ASSERT_EQ(1U, merge_helper_->keys().size());
+  ASSERT_EQ(test::KeyStr("b", 20, kTypeMerge), merge_helper_->keys()[0]);
+  ASSERT_EQ("p2", merge_helper_->values()[0]);
+}
+
+// A merge operator that does not support entity operands keeps them, and the
+// plain operands around them, unmerged and unchanged.
+TEST_F(MergeHelperTest, EntityOperandsUnsupportedOperator) {
+  merge_op_ = MergeOperators::CreateStringAppendOperator();
+  for (bool at_bottom : {false, true}) {
+    SCOPED_TRACE("at_bottom=" + std::to_string(at_bottom));
+    ks_.clear();
+    vs_.clear();
+    AddKeyVal("a", 30, kTypeMerge, "p2");
+    AddEntity("a", 20, kTypeMergeEntity, {{"c", "c1"}});
+    AddKeyVal("a", 15, kTypeMerge, "p1");
+    if (!at_bottom) {
+      AddKeyVal("a", 10, kTypeValue, "v");
+    }
+
+    ASSERT_TRUE(Run(0, at_bottom).IsMergeInProgress());
+    ASSERT_EQ(MergeHelper::Outcome::kUncombined, merge_helper_->outcome());
+    ASSERT_EQ(3U, merge_helper_->keys().size());
+    for (size_t i = 0; i < 3; ++i) {
+      ASSERT_EQ(ks_[2 - i], merge_helper_->keys()[i]);
+      ASSERT_EQ(vs_[2 - i], merge_helper_->values()[i].ToString());
+    }
+  }
+}
+
+// FullMergeV4() can return one of its operands. The result type follows that
+// operand: an entity operand gives an entity, a plain operand a plain value.
+TEST_F(MergeHelperTest, EntityOperandsExistingOperandResult) {
+  for (int index : {0, 1}) {
+    SCOPED_TRACE("index=" + std::to_string(index));
+    merge_op_ = std::make_shared<test::PickOperandMergeOperator>(index);
+    ks_.clear();
+    vs_.clear();
+    AddKeyVal("a", 30, kTypeMerge, "p");
+    AddEntity("a", 20, kTypeMergeEntity, {{"c", "c1"}});
+
+    ASSERT_OK(Run(0, true));
+    if (index == 0) {
+      CheckOutput(0, "a", 30, kTypeWideColumnEntity, {{"c", "c1"}});
+    } else {
+      ASSERT_EQ(test::KeyStr("a", 30, kTypeValue), merge_helper_->keys()[0]);
+      ASSERT_EQ("p", merge_helper_->values()[0]);
+    }
+  }
+
+  // An index out of range is a failed merge.
+  merge_op_ = std::make_shared<test::PickOperandMergeOperator>(5);
+  ks_.clear();
+  vs_.clear();
+  AddKeyVal("a", 30, kTypeMerge, "p");
+  ASSERT_TRUE(Run(0, true).IsCorruption());
+}
+
+// The point-lookup form of TimedFullMerge() returns an entity operand result
+// as columns, or as its default column for a plain-value read.
+TEST_F(MergeHelperTest, EntityOperandResultForPointLookup) {
+  test::PickOperandMergeOperator merge_op(-1);
+  std::string entity;
+  ASSERT_OK(
+      WideColumnSerialization::Serialize({{"", "d"}, {"c", "c1"}}, entity));
+  const std::vector<Slice> operands{"p", entity};
+  const std::vector<ValueType> types{kTypeMerge, kTypeMergeEntity};
+
+  std::string value;
+  ASSERT_OK(MergeHelper::TimedFullMerge(
+      &merge_op, merge_op.SupportsEntityOperands(), "a",
+      MergeHelper::kNoBaseValue, operands, &types, nullptr /* logger */,
+      nullptr /* statistics */, SystemClock::Default().get(),
+      false /* update_num_ops_stats */, nullptr /* op_failure_scope */, &value,
+      static_cast<PinnableWideColumns*>(nullptr)));
+  ASSERT_EQ("d", value);
+
+  PinnableWideColumns result;
+  ASSERT_OK(MergeHelper::TimedFullMerge(
+      &merge_op, merge_op.SupportsEntityOperands(), "a",
+      MergeHelper::kNoBaseValue, operands, &types, nullptr /* logger */,
+      nullptr /* statistics */, SystemClock::Default().get(),
+      false /* update_num_ops_stats */, nullptr /* op_failure_scope */,
+      static_cast<std::string*>(nullptr), &result));
+  ASSERT_EQ((WideColumns{{"", "d"}, {"c", "c1"}}), result.columns());
+
+  // An operator without entity operand support fails with NotSupported and
+  // kMustMerge, so flush and compaction keep the operands.
+  auto string_append = MergeOperators::CreateStringAppendOperator();
+  MergeOperator::OpFailureScope scope = MergeOperator::OpFailureScope::kDefault;
+  const Status s = MergeHelper::TimedFullMerge(
+      string_append.get(), string_append->SupportsEntityOperands(), "a",
+      MergeHelper::kNoBaseValue, operands, &types, nullptr /* logger */,
+      nullptr /* statistics */, SystemClock::Default().get(),
+      false /* update_num_ops_stats */, &scope, &value,
+      static_cast<PinnableWideColumns*>(nullptr));
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(MergeOperator::OpFailureScope::kMustMerge, scope);
+}
+
+// The default FullMergeV4() calls FullMergeV3() when every operand is plain,
+// and maps a returned operand to its index. With an entity operand it fails
+// with kMustMerge. The default PartialMergeMultiV2() keeps entity operands.
+TEST_F(MergeHelperTest, DefaultEntityOperandFallbacks) {
+  // Wraps the put operator (the newest operand wins) and only opts in to
+  // entity operands.
+  class OptInPutOperator : public MergeOperator {
+   public:
+    OptInPutOperator() : put_(MergeOperators::CreatePutOperator()) {}
+    const char* Name() const override { return "OptInPutOperator"; }
+    bool SupportsEntityOperands() const override { return true; }
+    bool FullMergeV3(const MergeOperationInputV3& merge_in,
+                     MergeOperationOutputV3* merge_out) const override {
+      return put_->FullMergeV3(merge_in, merge_out);
+    }
+    bool PartialMergeMulti(const Slice& key,
+                           const std::deque<Slice>& operand_list,
+                           std::string* new_value,
+                           Logger* logger) const override {
+      return put_->PartialMergeMulti(key, operand_list, new_value, logger);
+    }
+
+   private:
+    std::shared_ptr<MergeOperator> put_;
+  };
+  merge_op_ = std::make_shared<OptInPutOperator>();
+
+  AddKeyVal("a", 30, kTypeMerge, "p2");
+  AddKeyVal("a", 20, kTypeMerge, "p1");
+  ASSERT_OK(Run(0, true));
+  ASSERT_EQ(test::KeyStr("a", 30, kTypeValue), merge_helper_->keys()[0]);
+  ASSERT_EQ("p2", merge_helper_->values()[0]);
+
+  ks_.clear();
+  vs_.clear();
+  AddKeyVal("a", 30, kTypeMerge, "p2");
+  AddEntity("a", 20, kTypeMergeEntity, {{"c", "c1"}});
+  ASSERT_TRUE(Run(0, true).IsMergeInProgress());
+  ASSERT_EQ(2U, merge_helper_->keys().size());
+
+  ASSERT_TRUE(Run(0, false).IsMergeInProgress());
+  ASSERT_EQ(MergeHelper::Outcome::kUncombined, merge_helper_->outcome());
+  ASSERT_EQ(2U, merge_helper_->keys().size());
+}
+
+// The compaction filter sees an entity operand as kMergeOperandEntity with its
+// columns, and can keep, remove or replace it. kChangeWideColumnEntity on a
+// plain operand drops the operand.
+TEST_F(MergeHelperTest, FilterEntityOperands) {
+  class EntityOperandFilter : public CompactionFilter {
+   public:
+    const char* Name() const override { return "EntityOperandFilter"; }
+    Decision FilterV3(
+        int /* level */, const Slice& /* key */, ValueType value_type,
+        const Slice* existing_value, const WideColumns* existing_columns,
+        std::string* new_value,
+        std::vector<std::pair<std::string, std::string>>* new_columns,
+        std::string* /* skip_until */) const override {
+      if (value_type != ValueType::kMergeOperandEntity) {
+        EXPECT_EQ(ValueType::kMergeOperand, value_type);
+        EXPECT_NE(nullptr, existing_value);
+        if (*existing_value == "plain_to_entity") {
+          // A plain operand gets no new_columns output.
+          EXPECT_EQ(nullptr, new_columns);
+          return Decision::kChangeWideColumnEntity;
+        }
+        return Decision::kKeep;
+      }
+      EXPECT_EQ(nullptr, existing_value);
+      EXPECT_EQ(1U, existing_columns->size());
+      const Slice decision = existing_columns->front().value();
+      if (decision == "remove") {
+        return Decision::kRemove;
+      }
+      if (decision == "to_plain") {
+        *new_value = "plain";
+        return Decision::kChangeValue;
+      }
+      if (decision == "to_entity") {
+        new_columns->emplace_back("z", "z1");
+        new_columns->emplace_back("y", "y1");
+        return Decision::kChangeWideColumnEntity;
+      }
+      return Decision::kKeep;
+    }
+  };
+  // Without a base value or the bottom level, nothing is merged, so the
+  // output shows each filter decision.
+  merge_op_ = std::make_shared<test::PickOperandMergeOperator>(-1);
+  order_filter_.reset(new EntityOperandFilter());
+  AddEntity("a", 50, kTypeMergeEntity, {{"c", "keep"}});
+  AddEntity("a", 40, kTypeMergeEntity, {{"c", "remove"}});
+  AddEntity("a", 30, kTypeMergeEntity, {{"c", "to_plain"}});
+  AddEntity("a", 20, kTypeMergeEntity, {{"c", "to_entity"}});
+  AddKeyVal("a", 15, kTypeMerge, "plain_to_entity");
+  AddKeyVal("a", 10, kTypeMerge, "p");
+
+  ASSERT_TRUE(Run(0, false).IsMergeInProgress());
+  ASSERT_EQ(4U, merge_helper_->keys().size());
+  ASSERT_EQ(test::KeyStr("a", 10, kTypeMerge), merge_helper_->keys()[0]);
+  ASSERT_EQ("p", merge_helper_->values()[0]);
+  CheckOutput(1, "a", 20, kTypeMergeEntity, {{"y", "y1"}, {"z", "z1"}});
+  ASSERT_EQ(test::KeyStr("a", 30, kTypeMerge), merge_helper_->keys()[2]);
+  ASSERT_EQ("plain", merge_helper_->values()[2]);
+  CheckOutput(3, "a", 50, kTypeMergeEntity, {{"c", "keep"}});
+}
+
+// A filter that only implements FilterV2() keeps entity operands (the default
+// FilterV3() keeps them without calling FilterV2()).
+TEST_F(MergeHelperTest, LegacyFilterKeepsEntityOperands) {
+  merge_op_ = std::make_shared<test::PickOperandMergeOperator>(-1);
+  filter_.reset(new test::FilterNumber(5U));
+  AddEntity("a", 30, kTypeMergeEntity, {{"c", "c1"}});
+  AddKeyVal("a", 20, kTypeMerge, test::EncodeInt(5U));
+  AddKeyVal("a", 10, kTypeMerge, test::EncodeInt(4U));
+
+  ASSERT_TRUE(Run(0, false).IsMergeInProgress());
+  ASSERT_EQ(2U, merge_helper_->keys().size());
+  ASSERT_EQ(test::KeyStr("a", 10, kTypeMerge), merge_helper_->keys()[0]);
+  CheckOutput(1, "a", 30, kTypeMergeEntity, {{"c", "c1"}});
+}
+
+// A corrupt entity operand payload: the compaction filter path returns the
+// decode error, a partial merge keeps the operands, and a full merge fails
+// with Corruption and the default failure scope (kTryMerge).
+TEST_F(MergeHelperTest, CorruptEntityOperand) {
+  // An incomplete varint, so the entity cannot be decoded.
+  const std::string corrupt_entity = "\xff";
+
+  // Filter path.
+  merge_op_ = std::make_shared<test::ColumnUpsertMergeOperator>();
+  filter_.reset(new test::FilterNumber(5U));
+  AddKeyVal("a", 30, kTypeMergeEntity, corrupt_entity);
+  ASSERT_TRUE(Run(0, false).IsCorruption());
+  filter_.reset();
+
+  // Partial merge path: the operands stay unmerged and unchanged.
+  ks_.clear();
+  vs_.clear();
+  AddKeyVal("a", 30, kTypeMerge, "p");
+  AddKeyVal("a", 20, kTypeMergeEntity, corrupt_entity);
+  ASSERT_TRUE(Run(0, false).IsMergeInProgress());
+  ASSERT_EQ(MergeHelper::Outcome::kUncombined, merge_helper_->outcome());
+  ASSERT_EQ(2U, merge_helper_->keys().size());
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_EQ(ks_[1 - i], merge_helper_->keys()[i]);
+    ASSERT_EQ(vs_[1 - i], merge_helper_->values()[i].ToString());
+  }
+
+  // Full merge path.
+  ASSERT_TRUE(Run(0, true).IsCorruption());
+  const std::vector<Slice> operands{"p", corrupt_entity};
+  const std::vector<ValueType> types{kTypeMerge, kTypeMergeEntity};
+  std::shared_ptr<Statistics> stats = CreateDBStatistics();
+  MergeOperator::OpFailureScope scope = MergeOperator::OpFailureScope::kDefault;
+  std::string value;
+  const Status s = MergeHelper::TimedFullMerge(
+      merge_op_.get(), merge_op_->SupportsEntityOperands(), "a",
+      MergeHelper::kNoBaseValue, operands, &types, nullptr /* logger */,
+      stats.get(), SystemClock::Default().get(),
+      false /* update_num_ops_stats */, &scope, &value,
+      static_cast<PinnableWideColumns*>(nullptr));
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_EQ(MergeOperator::OpFailureScope::kTryMerge, scope);
+  ASSERT_EQ(1U, stats->getTickerCount(NUMBER_MERGE_FAILURES));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

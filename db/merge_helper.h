@@ -11,6 +11,7 @@
 #include <deque>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "db/compaction/compaction_iteration_stats.h"
@@ -54,14 +55,34 @@ class MergeHelper {
               Statistics* stats = nullptr,
               const std::atomic<bool>* shutting_down = nullptr);
 
-  // Wrappers around MergeOperator::FullMergeV3() that record perf statistics.
-  // Set `update_num_ops_stats` to true if it is from a user read so that
-  // the corresponding statistics are updated.
+  // Wrappers around MergeOperator::FullMergeV3() and FullMergeV4() that
+  // record perf statistics. Set `update_num_ops_stats` to true if it is from a
+  // user read so that the corresponding statistics are updated.
+  //
+  // `operands` holds the raw bytes of each operand, oldest first.
+  // `operand_types` gives the type of each operand (kTypeMerge or
+  // kTypeMergeEntity) in the same order, or is nullptr if every operand is
+  // plain (see MergeContext::GetOperandTypes()). When the merge operator
+  // supports entity operands (MergeOperator::SupportsEntityOperands()), the
+  // wrappers decode the entity operands and call FullMergeV4(); otherwise they
+  // call FullMergeV3(). `merge_operator_supports_entity_operands` must be
+  // equal to `merge_operator->SupportsEntityOperands()`. A caller that merges
+  // often, such as DBIter or the memtable insert, computes it once, so each
+  // merge avoids a virtual call. The overloads that take a MergeContext send
+  // entity operands, and every merge of a merge operator that opts in, to
+  // TimedFullMergeWithOperandTypes(), which calls SupportsEntityOperands()
+  // again. So DBIter saves the virtual call only for a merge operator that
+  // does not opt in. The overloads that take an operand vector never make
+  // this call.
+  //
   // Returns one of the following statuses:
   // - OK: Entries were successfully merged.
-  // - Corruption: Merge operator reported unsuccessful merge. The scope of the
-  //   damage will be stored in `*op_failure_scope` when `op_failure_scope` is
-  //   not nullptr
+  // - Corruption: Merge operator reported unsuccessful merge, or an entity
+  //   operand could not be decoded. The scope of the damage will be stored in
+  //   `*op_failure_scope` when `op_failure_scope` is not nullptr
+  // - NotSupported: an operand is an entity but the merge operator does not
+  //   support entity operands. `*op_failure_scope` is kMustMerge, so flush
+  //   and compaction keep the operands.
 
   // Empty tag types to disambiguate overloads
   struct NoBaseValueTag {};
@@ -75,36 +96,44 @@ class MergeHelper {
 
   template <typename... ResultTs>
   static Status TimedFullMerge(const MergeOperator* merge_operator,
+                               bool merge_operator_supports_entity_operands,
                                const Slice& key, NoBaseValueTag,
                                const std::vector<Slice>& operands,
+                               const std::vector<ValueType>* operand_types,
                                Logger* logger, Statistics* statistics,
                                SystemClock* clock, bool update_num_ops_stats,
                                MergeOperator::OpFailureScope* op_failure_scope,
                                ResultTs... results) {
     MergeOperator::MergeOperationInputV3::ExistingValue existing_value;
 
-    return TimedFullMergeImpl(
-        merge_operator, key, std::move(existing_value), operands, logger,
-        statistics, clock, update_num_ops_stats, op_failure_scope, results...);
+    return TimedFullMergeImpl<true>(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), operands, operand_types, logger, statistics,
+        clock, update_num_ops_stats, op_failure_scope, results...);
   }
 
   template <typename... ResultTs>
   static Status TimedFullMerge(
-      const MergeOperator* merge_operator, const Slice& key, PlainBaseValueTag,
-      const Slice& value, const std::vector<Slice>& operands, Logger* logger,
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
+      PlainBaseValueTag, const Slice& value, const std::vector<Slice>& operands,
+      const std::vector<ValueType>* operand_types, Logger* logger,
       Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
       MergeOperator::OpFailureScope* op_failure_scope, ResultTs... results) {
     MergeOperator::MergeOperationInputV3::ExistingValue existing_value(value);
 
-    return TimedFullMergeImpl(
-        merge_operator, key, std::move(existing_value), operands, logger,
-        statistics, clock, update_num_ops_stats, op_failure_scope, results...);
+    return TimedFullMergeImpl<true>(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), operands, operand_types, logger, statistics,
+        clock, update_num_ops_stats, op_failure_scope, results...);
   }
 
   template <typename... ResultTs>
   static Status TimedFullMerge(
-      const MergeOperator* merge_operator, const Slice& key, WideBaseValueTag,
-      const Slice& entity, const std::vector<Slice>& operands, Logger* logger,
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
+      WideBaseValueTag, const Slice& entity, const std::vector<Slice>& operands,
+      const std::vector<ValueType>* operand_types, Logger* logger,
       Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
       MergeOperator::OpFailureScope* op_failure_scope, ResultTs... results) {
     MergeOperator::MergeOperationInputV3::ExistingValue existing_value;
@@ -120,25 +149,114 @@ class MergeHelper {
 
     existing_value = std::move(existing_columns);
 
-    return TimedFullMergeImpl(
-        merge_operator, key, std::move(existing_value), operands, logger,
-        statistics, clock, update_num_ops_stats, op_failure_scope, results...);
+    return TimedFullMergeImpl<true>(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), operands, operand_types, logger, statistics,
+        clock, update_num_ops_stats, op_failure_scope, results...);
   }
 
   template <typename... ResultTs>
   static Status TimedFullMerge(const MergeOperator* merge_operator,
+                               bool merge_operator_supports_entity_operands,
                                const Slice& key, WideBaseValueTag,
                                const WideColumns& columns,
                                const std::vector<Slice>& operands,
+                               const std::vector<ValueType>* operand_types,
                                Logger* logger, Statistics* statistics,
                                SystemClock* clock, bool update_num_ops_stats,
                                MergeOperator::OpFailureScope* op_failure_scope,
                                ResultTs... results) {
     MergeOperator::MergeOperationInputV3::ExistingValue existing_value(columns);
 
-    return TimedFullMergeImpl(
-        merge_operator, key, std::move(existing_value), operands, logger,
-        statistics, clock, update_num_ops_stats, op_failure_scope, results...);
+    return TimedFullMergeImpl<true>(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), operands, operand_types, logger, statistics,
+        clock, update_num_ops_stats, op_failure_scope, results...);
+  }
+
+  // These overloads take the operands from `merge_context` instead of from
+  // separate operand and type vectors. DBIter, GetContext, the memtable
+  // lookup and MergeHelper::MergeUntil() use them.
+  template <typename... ResultTs>
+  static Status TimedFullMerge(const MergeOperator* merge_operator,
+                               bool merge_operator_supports_entity_operands,
+                               const Slice& key, NoBaseValueTag,
+                               const MergeContext& merge_context,
+                               Logger* logger, Statistics* statistics,
+                               SystemClock* clock, bool update_num_ops_stats,
+                               MergeOperator::OpFailureScope* op_failure_scope,
+                               ResultTs... results) {
+    MergeOperator::MergeOperationInputV3::ExistingValue existing_value;
+
+    return TimedFullMergeFromContext(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), merge_context, logger, statistics, clock,
+        update_num_ops_stats, op_failure_scope, results...);
+  }
+
+  template <typename... ResultTs>
+  static Status TimedFullMerge(const MergeOperator* merge_operator,
+                               bool merge_operator_supports_entity_operands,
+                               const Slice& key, PlainBaseValueTag,
+                               const Slice& value,
+                               const MergeContext& merge_context,
+                               Logger* logger, Statistics* statistics,
+                               SystemClock* clock, bool update_num_ops_stats,
+                               MergeOperator::OpFailureScope* op_failure_scope,
+                               ResultTs... results) {
+    MergeOperator::MergeOperationInputV3::ExistingValue existing_value(value);
+
+    return TimedFullMergeFromContext(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), merge_context, logger, statistics, clock,
+        update_num_ops_stats, op_failure_scope, results...);
+  }
+
+  template <typename... ResultTs>
+  static Status TimedFullMerge(const MergeOperator* merge_operator,
+                               bool merge_operator_supports_entity_operands,
+                               const Slice& key, WideBaseValueTag,
+                               const Slice& entity,
+                               const MergeContext& merge_context,
+                               Logger* logger, Statistics* statistics,
+                               SystemClock* clock, bool update_num_ops_stats,
+                               MergeOperator::OpFailureScope* op_failure_scope,
+                               ResultTs... results) {
+    MergeOperator::MergeOperationInputV3::ExistingValue existing_value;
+
+    Slice entity_copy(entity);
+    WideColumns existing_columns;
+
+    Status s = WideColumnSerialization::DeserializeSimple(entity_copy,
+                                                          existing_columns);
+    if (!s.ok()) {
+      return s;
+    }
+
+    existing_value = std::move(existing_columns);
+
+    return TimedFullMergeFromContext(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), merge_context, logger, statistics, clock,
+        update_num_ops_stats, op_failure_scope, results...);
+  }
+
+  template <typename... ResultTs>
+  static Status TimedFullMerge(const MergeOperator* merge_operator,
+                               bool merge_operator_supports_entity_operands,
+                               const Slice& key, WideBaseValueTag,
+                               const WideColumns& columns,
+                               const MergeContext& merge_context,
+                               Logger* logger, Statistics* statistics,
+                               SystemClock* clock, bool update_num_ops_stats,
+                               MergeOperator::OpFailureScope* op_failure_scope,
+                               ResultTs... results) {
+    MergeOperator::MergeOperationInputV3::ExistingValue existing_value(columns);
+
+    return TimedFullMergeFromContext(
+        merge_operator, merge_operator_supports_entity_operands, key,
+        std::move(existing_value), merge_context, logger, statistics, clock,
+        update_num_ops_stats, op_failure_scope, results...);
   }
 
   // During compaction, merge entries until we hit
@@ -181,6 +299,9 @@ class MergeHelper {
   //   key has been encountered and not expected (applies only when compiling
   //   with asserts removed).
   // - ShutdownInProgress: interrupted by shutdown (*shutting_down == true).
+  // - The error of FilterMerge(): the compaction filter got an entity operand
+  //   that cannot be decoded, or returned new columns that cannot be
+  //   serialized.
   //
   // REQUIRED: The first key in the input is not corrupted.
   Status MergeUntil(InternalIterator* iter,
@@ -193,12 +314,22 @@ class MergeHelper {
                     CompactionIterationStats* c_iter_stats);
 
   // Filters a merge operand using the compaction filter specified
-  // in the constructor. Returns the decision that the filter made.
-  // Uses compaction_filter_value_ and compaction_filter_skip_until_ for the
-  // optional outputs of compaction filter.
+  // in the constructor, and sets `*decision` to the decision that the filter
+  // made. Uses compaction_filter_value_ and compaction_filter_skip_until_ for
+  // the optional outputs of compaction filter.
   // user_key includes timestamp if user-defined timestamp is enabled.
-  CompactionFilter::Decision FilterMerge(const Slice& user_key,
-                                         const Slice& value_slice);
+  // `type` is the operand type (kTypeMerge or kTypeMergeEntity). An entity
+  // operand is passed to the filter as kMergeOperandEntity with its columns.
+  // After kChangeValue or kChangeWideColumnEntity, compaction_filter_value_
+  // holds the new operand (a plain operand, or a serialized entity operand)
+  // and compaction_filter_value_type_ holds its type.
+  // Returns a non-OK status if the entity operand cannot be decoded or the
+  // new columns cannot be serialized. Unlike a partial merge, which can keep
+  // the operands, the filter has no safe fallback, so MergeUntil() returns the
+  // error and the compaction fails.
+  Status FilterMerge(const Slice& user_key, ValueType type,
+                     const Slice& value_slice,
+                     CompactionFilter::Decision* decision);
 
   // Query the merge result
   // These are valid until the next MergeUntil call
@@ -259,6 +390,10 @@ class MergeHelper {
   SystemClock* clock_;
   const Comparator* user_comparator_;
   const MergeOperator* user_merge_operator_;
+  // Caches user_merge_operator_->SupportsEntityOperands(). It is false when
+  // there is no merge operator. The constructor computes it once, so each
+  // merge avoids a virtual call.
+  const bool merge_operator_supports_entity_operands_;
   const CompactionFilter* compaction_filter_;
   const CompactionFilter::MergeOrder merge_order_;
   Outcome outcome_ = Outcome::kUncombined;
@@ -285,6 +420,7 @@ class MergeHelper {
 
   bool has_compaction_filter_skip_until_ = false;
   std::string compaction_filter_value_;
+  ValueType compaction_filter_value_type_ = kTypeMerge;
   InternalKey compaction_filter_skip_until_;
 
   bool IsShuttingDown() {
@@ -292,20 +428,148 @@ class MergeHelper {
     return shutting_down_ && shutting_down_->load(std::memory_order_relaxed);
   }
 
-  template <typename Visitor>
-  static Status TimedFullMergeCommonImpl(
+  // A merge result as the visitors in merge_helper.cc see it: a new plain
+  // value, new wide columns, an existing plain operand (Slice), or an
+  // existing entity operand (its serialized bytes). ExistingEntityOperand is a
+  // separate type because a bare Slice already means an existing plain
+  // operand. The TimedFullMergeImpl() overloads store the result in the form
+  // that their callers ask for: copied into a string, pinned as
+  // `result_operand` (used by DBIter), or set in PinnableWideColumns.
+  struct ExistingEntityOperand {
+    Slice serialized;
+  };
+  using MergeResult =
+      std::variant<std::string,
+                   MergeOperator::MergeOperationOutputV3::NewColumns, Slice,
+                   ExistingEntityOperand>;
+
+  // Builds the operand list for FullMergeV4() and PartialMergeMultiV2(). Each
+  // entity operand is decoded into columns that point into `operands`.
+  static Status DecodeOperands(
+      const std::vector<Slice>& operands,
+      const std::vector<ValueType>* operand_types,
+      std::vector<MergeOperator::MergeOperand>* decoded);
+
+  // Calls PartialMergeMultiV2() or PartialMergeMulti() on the collected
+  // operands. On success, returns true and sets `*result` and `*result_type`
+  // (kTypeMerge or kTypeMergeEntity).
+  bool PartialMergeOperands(const Slice& user_key, std::string* result,
+                            ValueType* result_type);
+
+  // Chooses which full merge function to call for the operands of
+  // `merge_context`. If no operand is an entity and the merge operator does
+  // not support entity operands, it calls TimedFullMergePlain(). Otherwise it
+  // calls TimedFullMergeWithOperandTypes(). Both functions have the same
+  // parameters, so this function only picks a function pointer and makes one
+  // call. That keeps it small enough for the compiler to inline.
+  static Status TimedFullMergeFromContext(
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
+      MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+      const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+      SystemClock* clock, bool update_num_ops_stats,
+      MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
+      Slice* result_operand, ValueType* result_type) {
+    assert(merge_operator_supports_entity_operands ==
+           merge_operator->SupportsEntityOperands());
+    Status (*impl)(const MergeOperator*, const Slice&,
+                   MergeOperator::MergeOperationInputV3::ExistingValue&&,
+                   const MergeContext&, Logger*, Statistics*, SystemClock*,
+                   bool, MergeOperator::OpFailureScope*, std::string*, Slice*,
+                   ValueType*) = &TimedFullMergePlain;
+    if (UNLIKELY(merge_operator_supports_entity_operands ||
+                 merge_context.HasEntityOperand())) {
+      impl = &TimedFullMergeWithOperandTypes;
+    }
+    return impl(merge_operator, key, std::move(existing_value), merge_context,
+                logger, statistics, clock, update_num_ops_stats,
+                op_failure_scope, result, result_operand, result_type);
+  }
+
+  static Status TimedFullMergeFromContext(
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
+      MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+      const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+      SystemClock* clock, bool update_num_ops_stats,
+      MergeOperator::OpFailureScope* op_failure_scope,
+      std::string* result_value, PinnableWideColumns* result_entity) {
+    assert(merge_operator_supports_entity_operands ==
+           merge_operator->SupportsEntityOperands());
+    Status (*impl)(const MergeOperator*, const Slice&,
+                   MergeOperator::MergeOperationInputV3::ExistingValue&&,
+                   const MergeContext&, Logger*, Statistics*, SystemClock*,
+                   bool, MergeOperator::OpFailureScope*, std::string*,
+                   PinnableWideColumns*) = &TimedFullMergePlain;
+    if (UNLIKELY(merge_operator_supports_entity_operands ||
+                 merge_context.HasEntityOperand())) {
+      impl = &TimedFullMergeWithOperandTypes;
+    }
+    return impl(merge_operator, key, std::move(existing_value), merge_context,
+                logger, statistics, clock, update_num_ops_stats,
+                op_failure_scope, result_value, result_entity);
+  }
+
+  // Calls TimedFullMergeImpl<false>(). That function calls FullMergeV3() and
+  // does not check for entity operands. So a merge of plain operands pays only
+  // for the one check in TimedFullMergeFromContext().
+  static Status TimedFullMergePlain(
       const MergeOperator* merge_operator, const Slice& key,
       MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
-      const std::vector<Slice>& operands, Logger* logger,
+      const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+      SystemClock* clock, bool update_num_ops_stats,
+      MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
+      Slice* result_operand, ValueType* result_type);
+  static Status TimedFullMergePlain(
+      const MergeOperator* merge_operator, const Slice& key,
+      MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+      const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+      SystemClock* clock, bool update_num_ops_stats,
+      MergeOperator::OpFailureScope* op_failure_scope,
+      std::string* result_value, PinnableWideColumns* result_entity);
+
+  // Calls TimedFullMergeImpl<true>() with the operand types of
+  // `merge_context`. It calls merge_operator->SupportsEntityOperands() itself,
+  // because it has the same parameters as TimedFullMergePlain(). It runs only
+  // for entity operands or a merge operator that opts in.
+  static Status TimedFullMergeWithOperandTypes(
+      const MergeOperator* merge_operator, const Slice& key,
+      MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+      const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+      SystemClock* clock, bool update_num_ops_stats,
+      MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
+      Slice* result_operand, ValueType* result_type);
+  static Status TimedFullMergeWithOperandTypes(
+      const MergeOperator* merge_operator, const Slice& key,
+      MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+      const MergeContext& merge_context, Logger* logger, Statistics* statistics,
+      SystemClock* clock, bool update_num_ops_stats,
+      MergeOperator::OpFailureScope* op_failure_scope,
+      std::string* result_value, PinnableWideColumns* result_entity);
+
+  // kWithOperandTypes is false only for TimedFullMergePlain(). That function
+  // handles only plain operands with a merge operator that does not support
+  // entity operands. The code then calls FullMergeV3() with no check for
+  // entity operands.
+  template <bool kWithOperandTypes, typename Visitor>
+  static Status TimedFullMergeCommonImpl(
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
+      MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
+      const std::vector<Slice>& operands,
+      const std::vector<ValueType>* operand_types, Logger* logger,
       Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
       MergeOperator::OpFailureScope* op_failure_scope, Visitor&& visitor);
 
   // Variant that exposes the merge result directly (in serialized form for wide
   // columns) as well as its value type. Used by iterator and compaction.
+  template <bool kWithOperandTypes>
   static Status TimedFullMergeImpl(
-      const MergeOperator* merge_operator, const Slice& key,
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
       MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
-      const std::vector<Slice>& operands, Logger* logger,
+      const std::vector<Slice>& operands,
+      const std::vector<ValueType>* operand_types, Logger* logger,
       Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
       MergeOperator::OpFailureScope* op_failure_scope, std::string* result,
       Slice* result_operand, ValueType* result_type);
@@ -314,10 +578,13 @@ class MergeHelper {
   // the client. (For example, if the result is a wide-column structure but the
   // client requested the results in plain-value form, the value of the default
   // column is returned.) Used by point lookups.
+  template <bool kWithOperandTypes>
   static Status TimedFullMergeImpl(
-      const MergeOperator* merge_operator, const Slice& key,
+      const MergeOperator* merge_operator,
+      bool merge_operator_supports_entity_operands, const Slice& key,
       MergeOperator::MergeOperationInputV3::ExistingValue&& existing_value,
-      const std::vector<Slice>& operands, Logger* logger,
+      const std::vector<Slice>& operands,
+      const std::vector<ValueType>* operand_types, Logger* logger,
       Statistics* statistics, SystemClock* clock, bool update_num_ops_stats,
       MergeOperator::OpFailureScope* op_failure_scope,
       std::string* result_value, PinnableWideColumns* result_entity);

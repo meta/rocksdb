@@ -74,6 +74,41 @@ TEST_F(FormatTest, InternalKeyEncodeDecode) {
   }
 }
 
+// The seek type must sort before every real entry with the same user key and
+// sequence number, so it must be at least as large as every value type.
+TEST_F(FormatTest, ValueTypeForSeekIsLargest) {
+  for (int t = 0; t < kTypeMaxValid; ++t) {
+    const ValueType type = static_cast<ValueType>(t);
+    if (IsValueType(type)) {
+      SCOPED_TRACE("type=" + std::to_string(t));
+      ASSERT_GE(kValueTypeForSeek, type);
+    }
+  }
+}
+
+// A stored 0x1A key (kTypeLegacyTruncatedRangeDelBoundary) still parses and
+// compares as before. 0x1A is not a value type, and the entity operand type
+// is larger, so releases that accept 0x1A in a stored key report Corruption
+// on entity operands instead of reading them.
+TEST_F(FormatTest, StoredOldMaxValidTypeParses) {
+  ASSERT_EQ(0x1A, static_cast<int>(kTypeLegacyTruncatedRangeDelBoundary));
+  ASSERT_GT(kTypeMergeEntity, kTypeLegacyTruncatedRangeDelBoundary);
+  ASSERT_FALSE(IsValueType(kTypeLegacyTruncatedRangeDelBoundary));
+
+  const std::string stored =
+      IKey("foo", 100, kTypeLegacyTruncatedRangeDelBoundary);
+  ParsedInternalKey parsed;
+  ASSERT_OK(ParseInternalKey(stored, &parsed, true /* log_err_key */));
+  ASSERT_EQ("foo", parsed.user_key);
+  ASSERT_EQ(100U, parsed.sequence);
+  ASSERT_EQ(kTypeLegacyTruncatedRangeDelBoundary, parsed.type);
+
+  // Within one sequence number, a larger type sorts first.
+  const InternalKeyComparator icmp(BytewiseComparator());
+  ASSERT_LT(icmp.Compare(stored, IKey("foo", 100, kTypeValue)), 0);
+  ASSERT_GT(icmp.Compare(stored, IKey("foo", 101, kTypeValue)), 0);
+}
+
 TEST_F(FormatTest, InternalKeyShortSeparator) {
   // When user keys are same
   ASSERT_EQ(IKey("foo", 100, kTypeValue),
@@ -407,6 +442,21 @@ TEST_F(FormatTest, ReplaceInternalKeyWithMinTimestamp) {
   ASSERT_EQ(orig_user_key.size(), new_key.user_key.size());
   ASSERT_EQ(100, new_key.sequence);
   ASSERT_EQ(kTypeValue, new_key.type);
+}
+
+// kTypeMaxValid exists only in memory, and its value changes when a new type
+// is added, so a stored key with that type is corrupt. The legacy boundary
+// type 0x1A (kTypeLegacyTruncatedRangeDelBoundary) is accepted, because older
+// releases stored it in file boundaries.
+TEST_F(FormatTest, ParseStoredBoundaryTypes) {
+  ParsedInternalKey parsed;
+  const std::string max_valid = IKey("foo", 100, kTypeMaxValid);
+  ASSERT_TRUE(ParseInternalKey(max_valid, &parsed, false /* log_err_key */)
+                  .IsCorruption());
+  const std::string legacy =
+      IKey("foo", 100, kTypeLegacyTruncatedRangeDelBoundary);
+  ASSERT_OK(ParseInternalKey(legacy, &parsed, false /* log_err_key */));
+  ASSERT_EQ(kTypeLegacyTruncatedRangeDelBoundary, parsed.type);
 }
 
 TEST(RocksdbVersionTest, Version) {

@@ -25,7 +25,16 @@ namespace ROCKSDB_NAMESPACE {
 // and the value type is embedded as the low 8 bits in the sequence
 // number in internal keys, we need to use the highest-numbered
 // ValueType, not the lowest).
-const ValueType kValueTypeForSeek = kTypeValuePreferredSeqno;
+//
+// It is the entity merge operand type (0x1B), the largest value type that
+// RocksDB stores in an internal key. A smaller seek
+// type would make a seek at the exact sequence number of an entity operand
+// (for example, a DBIter reseek) skip that operand.
+//
+// Keys with this type are stored only where readers compare them and do not
+// check their type: in SST index separators and in the key of resumable
+// compaction progress. So older releases can still read them.
+const ValueType kValueTypeForSeek = kTypeMergeEntity;
 const ValueType kValueTypeForSeekForPrev = kTypeDeletion;
 const std::string kDisableUserTimestamp;
 
@@ -41,6 +50,8 @@ EntryType GetEntryType(ValueType value_type) {
       return kEntrySingleDelete;
     case kTypeMerge:
       return kEntryMerge;
+    case kTypeMergeEntity:
+      return kEntryMergeEntity;
     case kTypeRangeDeletion:
       return kEntryRangeDeletion;
     case kTypeBlobIndex:
