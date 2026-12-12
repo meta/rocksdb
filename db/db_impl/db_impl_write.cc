@@ -1081,6 +1081,7 @@ Status DBImpl::CheckMergeEntityColumnFamilies(const WriteBatch& batch) {
   }
   MergeEntityCheckCallback check(
       std::move(cf_ids), versions_->GetColumnFamilySet(), nullptr /* inner */);
+  TEST_SYNC_POINT("DBImpl::CheckMergeEntityColumnFamilies:Lock");
   InstrumentedMutexLock lock(&mutex_);
   return check.CheckUnderMutex(&mutex_);
 }

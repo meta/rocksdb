@@ -185,6 +185,24 @@ class WritePreparedTxn : public PessimisticTransaction {
 
   void SetSnapshot() override;
 
+  // WritePrepared and WriteUnprepared have their own write and rollback paths
+  // (for example, SubBatchCounter and the rollback batch builders), which do
+  // not handle entity merge operands, so these return NotSupported.
+  Status MergeEntity(ColumnFamilyHandle* /* column_family */,
+                     const Slice& /* key */, const WideColumns& /* columns */,
+                     bool /* assume_tracked */ = false) override {
+    return Status::NotSupported(
+        "MergeEntity is not supported in WritePrepared and WriteUnprepared "
+        "transactions");
+  }
+  Status MergeEntityUntracked(ColumnFamilyHandle* /* column_family */,
+                              const Slice& /* key */,
+                              const WideColumns& /* columns */) override {
+    return Status::NotSupported(
+        "MergeEntity is not supported in WritePrepared and WriteUnprepared "
+        "transactions");
+  }
+
  protected:
   void Initialize(const TransactionOptions& txn_options) override;
   // Override the protected SetId to make it visible to the friend class
