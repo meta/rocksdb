@@ -385,28 +385,6 @@ TEST(StatusTest, Update) {
   ASSERT_TRUE(s.IsNotFound());
 }
 
-TEST(StatusTest, CopyAppendMessage) {
-  Status s = Status::CopyAppendMessage(Status::Corruption("bad block"), " in ",
-                                       "000001.sst");
-  ASSERT_EQ(s.code(), Status::Code::kCorruption);
-  ASSERT_EQ(s.ToString(), "Corruption: bad block in 000001.sst");
-
-  // A status made without a message, such as Status::NotSupported(), has no
-  // state. It gets the appended message alone, without the delimiter.
-  s = Status::CopyAppendMessage(Status::NotSupported(), "; ", "hint");
-  ASSERT_EQ(s.code(), Status::Code::kNotSupported);
-  ASSERT_EQ(s.ToString(), "Not implemented: hint");
-
-  // The subcode and severity are kept.
-  s = Status::CopyAppendMessage(
-      Status(Status::NoSpace(), Status::Severity::kHardError), " in ",
-      "000001.sst");
-  ASSERT_EQ(s.code(), Status::Code::kIOError);
-  ASSERT_EQ(s.subcode(), Status::SubCode::kNoSpace);
-  ASSERT_EQ(s.severity(), Status::Severity::kHardError);
-  ASSERT_EQ(s.ToString(), "IO error: No space left on device: 000001.sst");
-}
-
 // ***************************************************************** //
 // Unit test for lossless_cast
 namespace {

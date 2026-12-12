@@ -121,13 +121,15 @@ before reading any index or data block:
 - A stub file opened with no factory, or with `index_mode=kStandardOnly` ->
   `InvalidArgument`.
 
-If the reader cannot load a custom block, the open fails with the status
-from the block read or the factory. The reader can fall back for
-`Corruption`, `NotSupported`, and `InvalidArgument`. In `kStandardDefault`
-with a full standard index, the reader logs an ERROR and uses that index.
-Otherwise the reader adds whether `kStandardDefault` can use a standard
-index. A stub file has none. If `NewReader()` returns `NotSupported` for a
-stub file, the message also points to a release that reads the format.
+If a custom block fails to load with `Corruption`, `NotSupported`, or
+`InvalidArgument`, the reader can fall back in `kStandardDefault` when the
+SST has a full standard index. It logs an ERROR and uses that index.
+
+Otherwise the open fails with the status from the block read or the
+factory. For those three errors, the reader adds whether
+`kStandardDefault` can use a standard index. A stub file has none. If
+`NewReader()` returns `NotSupported` for a stub file, the message also
+points to a release that reads the format.
 
 Other errors, such as an `IOError` or a block cache limit, propagate to the
 caller. The table cache can retry the open after a transient failure.

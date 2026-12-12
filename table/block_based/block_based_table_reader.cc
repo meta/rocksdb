@@ -2022,7 +2022,13 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
                 "this SST has no standard index to fall back to, so only a "
                 "release whose factory reads this block can open it";
           }
-          s = Status::CopyAppendMessage(s, "; ", way_out);
+          // A factory can return a status with no message or an empty one.
+          const char* message = s.getState();
+          if (message == nullptr || *message == '\0') {
+            s = Status(s.code(), s.subcode(), s.severity(), way_out);
+          } else {
+            s = Status::CopyAppendMessage(s, "; ", way_out);
+          }
         }
         ROCKS_LOG_ERROR(rep_->ioptions.logger,
                         "Failed to load the UDI block %s in file %s; the "

@@ -10847,14 +10847,6 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
         }
 
         void Prepare(const ScanOptions scan_opts[], size_t num_opts) override {
-          if (num_opts == 0) {
-            // The table iterator discards the ranges once it has collected
-            // the block handles.
-            scan_opts_ = nullptr;
-            num_opts_ = 0;
-            scan_idx_ = 0;
-            return;
-          }
           // Prepare should only be called once
           EXPECT_EQ(scan_opts_, nullptr);
           scan_opts_ = scan_opts;
@@ -12689,6 +12681,8 @@ TEST_P(UserDefinedIndexTest, UnreadableUdiErrorSaysWhetherAnotherModeCanRead) {
        "Corruption: bad block; " + has_standard,
        "Corruption: bad block; " + stub},
       {[] { return Status::InvalidArgument(); }, true,
+       "Invalid argument: " + has_standard, "Invalid argument: " + stub},
+      {[] { return Status::InvalidArgument(""); }, true,
        "Invalid argument: " + has_standard, "Invalid argument: " + stub},
       // Not a property of the block, so it propagates as it is.
       {[] { return Status::IOError(); }, false, "IO error: ", "IO error: "},

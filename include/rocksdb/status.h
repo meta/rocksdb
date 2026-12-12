@@ -154,9 +154,6 @@ class Status {
   Status(Code _code, SubCode _subcode, Severity _sev, const Slice& msg)
       : Status(_code, _subcode, msg, "", _sev) {}
 
-  // Returns a status with the code, subcode and severity of s, whose message
-  // is the message of s, then delim, then msg. If s has no message, the
-  // message is msg alone.
   static Status CopyAppendMessage(const Status& s, const Slice& delim,
                                   const Slice& msg);
 

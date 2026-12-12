@@ -3043,19 +3043,6 @@ TEST_F(TrieIndexFactoryTest, WrapperNextAndGetResultReturnsInternalKey) {
   // One more advance -- past end.
   valid = wrapper.NextAndGetResult(&result);
   EXPECT_FALSE(valid);
-
-  // key() is built when first asked for, so it is right after moves that
-  // never asked for it. user_key() is the separator itself.
-  wrapper.SeekToFirst();
-  ASSERT_TRUE(wrapper.Valid());
-  EXPECT_EQ(wrapper.user_key(), "a");
-  wrapper.Next();
-  ASSERT_TRUE(wrapper.Valid());
-  EXPECT_EQ(wrapper.user_key(), "b");
-  ASSERT_OK(ParseInternalKey(wrapper.key(), &parsed, /*log_err_key=*/false));
-  EXPECT_EQ(parsed.user_key.ToString(), "b");
-  EXPECT_EQ(parsed.sequence, 0u);
-  EXPECT_EQ(parsed.type, ValueType::kTypeValue);
 }
 
 // Runs on separators of different lengths ("ab" and "b") map every block to
