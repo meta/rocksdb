@@ -68,7 +68,8 @@ namespace ROCKSDB_NAMESPACE {
 class BlobFetcher;
 class BlobFilePartitionManager;
 struct FlushJobInfo;
-class MemTableIterator;
+template <bool kOwnsKeys>
+class MemTableIteratorImpl;
 class MergeContext;
 class SystemClock;
 
@@ -170,6 +171,12 @@ class ReadOnlyMemTable {
   // hashskiplist,...).
   virtual void UniqueRandomSample(const uint64_t& target_sample_size,
                                   std::unordered_set<const char*>* entries) = 0;
+
+  // EXPERIMENTAL. True if this memtable's rep stores entry keys in its own
+  // structure instead of in the encoded entry (see MemTableRep::OwnsKeys()).
+  // Code that parses encoded entries (for example MemPurge sampling) must skip
+  // such memtables.
+  virtual bool OwnsKeys() const { return false; }
 
   // Return an iterator that yields the contents of the memtable.
   //
@@ -617,6 +624,9 @@ class MemTable final : public ReadOnlyMemTable {
                    const char* prefix_len_key2) const override;
     int operator()(const char* prefix_len_key,
                    const DecodedType& key) const override;
+    const Comparator* user_comparator() const override {
+      return comparator.user_comparator();
+    }
   };
 
   // earliest_seq should be the current SequenceNumber in the db such that any
@@ -677,8 +687,14 @@ class MemTable final : public ReadOnlyMemTable {
                           std::unordered_set<const char*>* entries) override {
     // TODO(bjlemaire): at the moment, only supported by skiplistrep.
     // Extend it to all other memtable representations.
+    // Callers (MemPurge sampling) parse encoded entries, so a rep that owns
+    // keys must not get here: FlushJob::Run skips MemPurge when a flushed
+    // memtable owns its keys.
+    assert(!table_owns_keys_);
     table_->UniqueRandomSample(NumEntries(), target_sample_size, entries);
   }
+
+  bool OwnsKeys() const override { return table_owns_keys_; }
 
   // This method heuristically determines if the memtable should continue to
   // host more data.
@@ -983,6 +999,12 @@ class MemTable final : public ReadOnlyMemTable {
                                     uint32_t protection_bytes_per_key,
                                     bool allow_data_in_errors = false);
 
+  // Same, for an entry whose key is stored apart from its value part (see
+  // MemTableRep::EntryView).
+  static Status VerifyEntryChecksum(const MemTableRep::EntryView& entry,
+                                    uint32_t protection_bytes_per_key,
+                                    bool allow_data_in_errors);
+
   // Validate the checksum of the key/value pair.
   Status ValidateKey(const char* key, bool allow_data_in_errors);
 
@@ -994,7 +1016,8 @@ class MemTable final : public ReadOnlyMemTable {
 
   enum FlushStateEnum { FLUSH_NOT_REQUESTED, FLUSH_REQUESTED, FLUSH_SCHEDULED };
 
-  friend class MemTableIterator;
+  template <bool kOwnsKeys>
+  friend class MemTableIteratorImpl;
   friend class MemTableBackwardIterator;
   friend class MemTableList;
 
@@ -1016,6 +1039,11 @@ class MemTable final : public ReadOnlyMemTable {
   // Set to true by MarkImmutable(). Used as a "fast-path" to avoid acquiring
   // immutable_mutex_.
   RelaxedAtomic<bool> is_immutable_{false};
+  // True when table_ owns its keys (table_->OwnsKeys()). MemTable then
+  // allocates entries with AllocateWithKey() and reads them through
+  // MemTableRep::EntryView. Placed here to use padding before
+  // immutable_mutex_.
+  bool table_owns_keys_ = false;
   port::RWMutex immutable_mutex_;
 
   // Total data size of all data inserted
@@ -1158,6 +1186,13 @@ class MemTable final : public ReadOnlyMemTable {
   void UpdateEntryChecksum(const ProtectionInfoKVOS64* kv_prot_info,
                            const Slice& key, const Slice& value, ValueType type,
                            SequenceNumber s, char* checksum_ptr);
+
+  // Add() for a key-owning rep: allocates the entry through AllocateWithKey()
+  // and writes its value part.
+  Status AddToKeyOwningTable(SequenceNumber s, ValueType type, const Slice& key,
+                             const Slice& value,
+                             const ProtectionInfoKVOS64* kv_prot_info,
+                             KeyHandle* handle, Slice* encoded);
 
   void MaybeUpdateNewestUDT(const Slice& user_key);
 

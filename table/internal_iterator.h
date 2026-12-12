@@ -171,6 +171,10 @@ class InternalIteratorBase : public Cleanable {
   //  - Iterator is created with ReadOptions::pin_data = true
   //  - DB tables were created with BlockBasedTableOptions::use_delta_encoding
   //    set to false.
+  // EXPERIMENTAL exception: a memtable iterator over a rep that owns its keys
+  // (see MemTableRep::OwnsKeys()) returns the rep's
+  // MemTableRep::Iterator::IsKeyPinned(), which can be false even under the
+  // conditions above.
   virtual bool IsKeyPinned() const { return false; }
 
   // If true, this means that the Slice returned by value() is valid as long as
