@@ -380,6 +380,38 @@ TEST(BlobCountingIteratorTest, CorruptBlobIndex) {
   ASSERT_NOK(blob_counter.status());
 }
 
+// A range tombstone start key from CompactionMergingIterator can have the
+// in-memory type kTypeMaxValid. BlobCountingIterator does not parse such a key
+// and does not count it. A Seek() that lands on it also clears the error of an
+// earlier position, as the InternalIterator contract says.
+TEST(BlobCountingIteratorTest, RangeTombstoneStartKey) {
+  // The input reports "b" as a range tombstone start key.
+  class SentinelInput : public VectorIterator {
+   public:
+    using VectorIterator::VectorIterator;
+    bool IsDeleteRangeSentinelKey() const override {
+      return Valid() && ExtractUserKey(key()) == Slice("b");
+    }
+  };
+  const std::vector<std::string> keys{test::KeyStr("a", 1, kTypeBlobIndex),
+                                      test::KeyStr("b", 2, kTypeMaxValid)};
+  const std::vector<std::string> values{"i_am_not_a_blob_index", ""};
+  SentinelInput input(keys, values);
+  BlobGarbageMeter blob_garbage_meter;
+  BlobCountingIterator blob_counter(&input, &blob_garbage_meter,
+                                    /*track_current_key_inflow=*/false);
+
+  blob_counter.SeekToFirst();
+  ASSERT_FALSE(blob_counter.Valid());
+  ASSERT_NOK(blob_counter.status());
+
+  blob_counter.Seek("b");
+  ASSERT_TRUE(blob_counter.Valid());
+  ASSERT_OK(blob_counter.status());
+  ASSERT_EQ(kTypeMaxValid, ExtractValueType(blob_counter.key()));
+  ASSERT_TRUE(blob_garbage_meter.flows().empty());
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

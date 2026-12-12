@@ -283,12 +283,12 @@ void MetaBlockIter::SeekImpl(const Slice& target) {
 // target = "seek_user_key @ type | seqno".
 //
 // For any type other than kTypeValue, kTypeDeletion, kTypeSingleDeletion,
-// kTypeBlobIndex, kTypeWideColumnEntity, kTypeValuePreferredSeqno or
-// kTypeMerge, this function behaves identically to Seek().
+// kTypeBlobIndex, kTypeWideColumnEntity, kTypeValuePreferredSeqno,
+// kTypeMerge or kTypeMergeEntity, this function behaves identically to Seek().
 //
 // For any type in kTypeValue, kTypeDeletion, kTypeSingleDeletion,
-// kTypeBlobIndex, kTypeWideColumnEntity, kTypeValuePreferredSeqno or
-// kTypeMerge:
+// kTypeBlobIndex, kTypeWideColumnEntity, kTypeValuePreferredSeqno,
+// kTypeMerge or kTypeMergeEntity:
 //
 // If the return value is FALSE, iter location is undefined, and it means:
 // 1) there is no key in this block falling into the range:
@@ -396,6 +396,7 @@ bool DataBlockIter::SeekForGetImpl(const Slice& target) {
   if (value_type != ValueType::kTypeValue &&
       value_type != ValueType::kTypeDeletion &&
       value_type != ValueType::kTypeMerge &&
+      value_type != ValueType::kTypeMergeEntity &&
       value_type != ValueType::kTypeSingleDeletion &&
       value_type != ValueType::kTypeBlobIndex &&
       value_type != ValueType::kTypeWideColumnEntity &&
@@ -781,7 +782,7 @@ bool DataBlockIter::ParseNextDataKey(bool* is_shared) {
     if (global_seqno_ != kDisableGlobalSequenceNumber) {
       // If we are reading a file with a global sequence number we should
       // expect that all encoded sequence numbers are zeros and any value
-      // type is kTypeValue, kTypeMerge, kTypeDeletion,
+      // type is kTypeValue, kTypeMerge, kTypeMergeEntity, kTypeDeletion,
       // kTypeDeletionWithTimestamp, kTypeRangeDeletion, or
       // kTypeWideColumnEntity.
       uint64_t packed = ExtractInternalKeyFooter(raw_key_.GetKey());
@@ -790,6 +791,7 @@ bool DataBlockIter::ParseNextDataKey(bool* is_shared) {
       UnPackSequenceAndType(packed, &seqno, &value_type);
       assert(value_type == ValueType::kTypeValue ||
              value_type == ValueType::kTypeMerge ||
+             value_type == ValueType::kTypeMergeEntity ||
              value_type == ValueType::kTypeDeletion ||
              value_type == ValueType::kTypeDeletionWithTimestamp ||
              value_type == ValueType::kTypeRangeDeletion ||
@@ -856,6 +858,7 @@ void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
     ValueType value_type = ExtractValueType(first_internal_key.GetKey());
     assert(value_type == ValueType::kTypeValue ||
            value_type == ValueType::kTypeMerge ||
+           value_type == ValueType::kTypeMergeEntity ||
            value_type == ValueType::kTypeDeletion ||
            value_type == ValueType::kTypeRangeDeletion ||
            value_type == ValueType::kTypeBlobIndex ||

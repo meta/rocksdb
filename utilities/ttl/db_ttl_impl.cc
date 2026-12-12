@@ -11,6 +11,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 #include "db/db_impl/db_impl_metadata.h"
 #include "db/write_batch_internal.h"
@@ -97,7 +98,45 @@ bool TtlMergeOperator::FullMergeV2(const MergeOperationInput& merge_in,
   bool good = true;
   MergeOperationOutput user_merge_out(merge_out->new_value,
                                       merge_out->existing_operand);
-  if (merge_in.existing_value) {
+  if (user_merge_op_->SupportsEntityOperands()) {
+    // The user merge operator expects FullMergeV4() for every merge. A TTL DB
+    // holds only plain operands (see the class comment).
+    MergeOperationInputV4::ExistingValue existing_value;
+    if (merge_in.existing_value) {
+      existing_value = Slice(merge_in.existing_value->data(),
+                             merge_in.existing_value->size() - ts_len);
+    }
+    const MergeOperationInputV4::OperandList operand_list(
+        operands_without_ts.begin(), operands_without_ts.end());
+    MergeOperationOutputV4 user_merge_out_v4;
+    good = user_merge_op_->FullMergeV4(
+        MergeOperationInputV4(merge_in.key, std::move(existing_value),
+                              operand_list, merge_in.logger),
+        &user_merge_out_v4);
+    merge_out->op_failure_scope = user_merge_out_v4.op_failure_scope;
+    if (!good) {
+      return false;
+    }
+    if (std::holds_alternative<std::string>(user_merge_out_v4.new_value)) {
+      merge_out->new_value =
+          std::move(std::get<std::string>(user_merge_out_v4.new_value));
+    } else if (const auto* existing =
+                   std::get_if<MergeOperationOutputV4::ExistingOperand>(
+                       &user_merge_out_v4.new_value)) {
+      if (existing->index >= operands_without_ts.size()) {
+        return false;
+      }
+      merge_out->new_value = operands_without_ts[existing->index].ToString();
+    } else {
+      // A TTL value is a plain value with a timestamp suffix; it cannot hold
+      // wide columns. kMustMerge keeps the operands in flush and compaction
+      // (no background error), and reads of the key fail.
+      ROCKS_LOG_ERROR(merge_in.logger,
+                      "Error: TTL merge result cannot be a wide-column value.");
+      merge_out->op_failure_scope = OpFailureScope::kMustMerge;
+      return false;
+    }
+  } else if (merge_in.existing_value) {
     Slice existing_value_without_ts(merge_in.existing_value->data(),
                                     merge_in.existing_value->size() - ts_len);
     good = user_merge_op_->FullMergeV2(
@@ -110,7 +149,9 @@ bool TtlMergeOperator::FullMergeV2(const MergeOperationInput& merge_in,
                             merge_in.logger),
         &user_merge_out);
   }
-  merge_out->op_failure_scope = user_merge_out.op_failure_scope;
+  if (!user_merge_op_->SupportsEntityOperands()) {
+    merge_out->op_failure_scope = user_merge_out.op_failure_scope;
+  }
 
   // Return false if the user merge operator returned false
   if (!good) {
@@ -157,8 +198,20 @@ bool TtlMergeOperator::PartialMergeMulti(const Slice& key,
 
   // Apply the user partial-merge operator (store result in *new_value)
   assert(new_value);
-  if (!user_merge_op_->PartialMergeMulti(key, operands_without_ts, new_value,
-                                         logger)) {
+  if (user_merge_op_->SupportsEntityOperands()) {
+    // The user merge operator expects PartialMergeMultiV2() for every partial
+    // merge (see the class comment). An entity result cannot be stored in a
+    // TTL DB, so the operands are kept.
+    const std::vector<MergeOperand> operands(operands_without_ts.begin(),
+                                             operands_without_ts.end());
+    std::variant<std::string, MergeOperationOutputV4::NewColumns> result;
+    if (!user_merge_op_->PartialMergeMultiV2(key, operands, &result, logger) ||
+        !std::holds_alternative<std::string>(result)) {
+      return false;
+    }
+    *new_value = std::move(std::get<std::string>(result));
+  } else if (!user_merge_op_->PartialMergeMulti(key, operands_without_ts,
+                                                new_value, logger)) {
     return false;
   }
 

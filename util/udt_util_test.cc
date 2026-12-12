@@ -97,6 +97,11 @@ class HandleTimestampSizeDifferenceTest : public testing::Test {
       return AddKey(cf, key);
     }
 
+    Status MergeEntityCF(uint32_t cf, const Slice& key,
+                         const Slice& entity) override {
+      return PutEntityCF(cf, key, entity);
+    }
+
     Status PutBlobIndexCF(uint32_t cf, const Slice& key,
                           const Slice& value) override {
       if (value.compare(kValuePlaceHolder) != 0) {
@@ -156,6 +161,7 @@ class HandleTimestampSizeDifferenceTest : public testing::Test {
           batch, cf_id, key, kValuePlaceHolder, kWriteUnixTime));
       WideColumns columns{{kDefaultWideColumnName, kValuePlaceHolder}};
       ASSERT_OK(WriteBatchInternal::PutEntity(batch, cf_id, key, columns));
+      ASSERT_OK(WriteBatchInternal::MergeEntity(batch, cf_id, key, columns));
     }
   }
 

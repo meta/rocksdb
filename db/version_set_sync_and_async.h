@@ -213,8 +213,9 @@ DEFINE_SYNC_AND_ASYNC(void, Version::Get)
       // `op_failure_scope` (an output parameter) is not provided (set to
       // nullptr) since a failure must be propagated regardless of its value.
       *status = MergeHelper::TimedFullMerge(
-          merge_operator_, user_key, MergeHelper::kNoBaseValue,
-          merge_context->GetOperands(), info_log_, db_statistics_, clock_,
+          merge_operator_, merge_operator_->SupportsEntityOperands(), user_key,
+          MergeHelper::kNoBaseValue, *merge_context, info_log_, db_statistics_,
+          clock_,
           /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
           value ? value->GetSelf() : nullptr, columns);
       if (status->ok()) {
@@ -649,8 +650,9 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
       // `op_failure_scope` (an output parameter) is not provided (set to
       // nullptr) since a failure must be propagated regardless of its value.
       *status = MergeHelper::TimedFullMerge(
-          merge_operator_, user_key, MergeHelper::kNoBaseValue,
-          iter->merge_context.GetOperands(), info_log_, db_statistics_, clock_,
+          merge_operator_, merge_operator_->SupportsEntityOperands(), user_key,
+          MergeHelper::kNoBaseValue, iter->merge_context, info_log_,
+          db_statistics_, clock_,
           /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
           iter->value ? iter->value->GetSelf() : nullptr, iter->columns);
       if (LIKELY(iter->value != nullptr)) {

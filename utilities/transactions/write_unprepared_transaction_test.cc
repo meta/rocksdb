@@ -3,6 +3,7 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include "test_util/entity_merge_test_util.h"
 #include "utilities/transactions/transaction_test.h"
 #include "utilities/transactions/write_unprepared_txn.h"
 #include "utilities/transactions/write_unprepared_txn_db.h"
@@ -46,6 +47,16 @@ class WriteUnpreparedTransactionTest
     ASSERT_NE(nullptr, new_txn);
     *txn = new_txn;
     ASSERT_OK(new_txn->SetName("xid"));
+  }
+
+  // Returns the number of keys in the untracked key set of "txn".
+  static size_t NumUntrackedKeys(Transaction* txn) {
+    size_t num_keys = 0;
+    for (const auto& cf_keys :
+         static_cast_with_check<WriteUnpreparedTxn>(txn)->untracked_keys_) {
+      num_keys += cf_keys.second.size();
+    }
+    return num_keys;
   }
 
   static size_t NumUnpreparedBatches(Transaction* txn) {
@@ -136,6 +147,84 @@ TEST_P(WriteUnpreparedTransactionTest,
 TEST_P(WriteUnpreparedTransactionTest,
        RangeTombstoneInsertionSkipsPendingPrepareFromBaseDB) {
   TestBaseDBScanSkipsPendingPrepare();
+}
+
+// WriteUnprepared does not support entity merge operands. When one is written
+// directly to the batch of a transaction, the next flush of the batch fails
+// before it flushes anything or records any untracked key, also when the
+// batch holds a save point, so a rollback writes nothing for keys
+// that were never written to the DB, and the transaction leaves nothing in
+// the DB.
+TEST_P(WriteUnpreparedTransactionTest, MergeEntityRejectedBeforeUntrackedKeys) {
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpen());
+  Transaction* txn = nullptr;
+  ASSERT_NO_FATAL_FAILURE(BeginTxnWithOneWritePerBatch(&txn));
+  std::unique_ptr<Transaction> txn_guard(txn);
+  ASSERT_OK(txn->Put("x", "v"));
+  // A key and an entity operand written directly to the batch, without
+  // locking or tracking them.
+  ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->Put("z", "v"));
+  ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+      db->DefaultColumnFamily(), "a", {{"c", "1"}}));
+  // The next write flushes the batch first, and the flush fails.
+  ASSERT_EQ(Status::Code::kNotSupported, txn->Put("y", "v").code());
+  ASSERT_EQ(0U, NumUntrackedKeys(txn));
+  ASSERT_OK(txn->Rollback());
+  txn_guard.reset();
+  std::string value;
+  for (const char* key : {"x", "y", "z", "a"}) {
+    ASSERT_TRUE(db->Get(ReadOptions(), key, &value).IsNotFound()) << key;
+  }
+
+  // With a save point in the batch, the batch is flushed in segments. The
+  // check runs before the first segment is flushed, so nothing is flushed.
+  ASSERT_NO_FATAL_FAILURE(BeginTxnWithOneWritePerBatch(&txn));
+  txn_guard.reset(txn);
+  ASSERT_OK(txn->Put("x", "v"));
+  txn->SetSavePoint();
+  ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->Put("z", "v"));
+  ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+      db->DefaultColumnFamily(), "a", {{"c", "1"}}));
+  ASSERT_EQ(Status::Code::kNotSupported, txn->Put("y", "v").code());
+  ASSERT_EQ(0U, NumUnpreparedBatches(txn));
+  ASSERT_EQ(0U, NumUntrackedKeys(txn));
+  ASSERT_OK(txn->Rollback());
+  txn_guard.reset();
+  for (const char* key : {"x", "y", "z", "a"}) {
+    ASSERT_TRUE(db->Get(ReadOptions(), key, &value).IsNotFound()) << key;
+  }
+}
+
+// A WriteUnprepared transaction that has flushed unprepared batches to the DB
+// and then gets an entity merge operand written directly to its batch fails
+// Prepare() and a commit without prepare with NotSupported, before its state
+// changes. So Rollback() still works and removes the flushed data.
+TEST_P(WriteUnpreparedTransactionTest,
+       MergeEntityFailsPrepareBeforeStateChange) {
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(ReOpen());
+  for (const bool prepare : {true, false}) {
+    SCOPED_TRACE("prepare=" + std::to_string(prepare));
+    Transaction* txn = nullptr;
+    ASSERT_NO_FATAL_FAILURE(BeginTxnWithOneWritePerBatch(&txn));
+    std::unique_ptr<Transaction> txn_guard(txn);
+    ASSERT_OK(txn->Put("x", "v"));
+    // This write flushes the batch with "x" to the DB first.
+    ASSERT_OK(txn->Put("y", "v"));
+    ASSERT_EQ(1U, NumUnpreparedBatches(txn));
+    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+        db->DefaultColumnFamily(), "a", {{"c", "1"}}));
+    const Status s = prepare ? txn->Prepare() : txn->Commit();
+    ASSERT_EQ(Status::Code::kNotSupported, s.code());
+    ASSERT_EQ(Transaction::STARTED, txn->GetState());
+    ASSERT_OK(txn->Rollback());
+    txn_guard.reset();
+    std::string value;
+    for (const char* key : {"x", "y", "a"}) {
+      ASSERT_TRUE(db->Get(ReadOptions(), key, &value).IsNotFound()) << key;
+    }
+  }
 }
 
 TEST_P(WriteUnpreparedTransactionTest, ReadYourOwnWrite) {
