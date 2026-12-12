@@ -705,6 +705,54 @@ TEST_P(CacheTest, SetCapacity) {
   cache.get()->DisownData();
 }
 
+TEST_P(LRUCacheTest, NonPromotingLookupAndOverlappingForegroundHit) {
+  struct TestCase {
+    bool foreground_hit;
+    bool foreground_released_last;
+    int surviving_key;
+  };
+  // Insert() requests high priority. Configure one pool at a time to test
+  // reinsertion and eviction at each of the three pool boundaries.
+  for (int pool = 0; pool < 3; ++pool) {
+    SCOPED_TRACE(pool);
+    for (const TestCase& test :
+         {TestCase{false, false, 2}, TestCase{true, false, 1},
+          TestCase{true, true, 1}}) {
+      SCOPED_TRACE(test.foreground_hit);
+      SCOPED_TRACE(test.foreground_released_last);
+      LRUCacheOptions options(2, 0, false, pool == 2 ? 1.0 : 0.0);
+      options.low_pri_pool_ratio = pool == 1 ? 1.0 : 0.0;
+      options.metadata_charge_policy = kDontChargeCacheMetadata;
+      std::shared_ptr<LRUCache> cache = std::make_shared<LRUCache>(options);
+      ASSERT_NO_FATAL_FAILURE(Insert(cache, 1, 101));
+      ASSERT_NO_FATAL_FAILURE(Insert(cache, 2, 102));
+
+      Cache::Handle* background = cache->LookupWithoutPromotion(EncodeKey(1));
+      ASSERT_NE(nullptr, background);
+      ASSERT_EQ(101, DecodeValue(cache->Value(background)));
+      if (test.foreground_hit) {
+        Cache::Handle* foreground = cache->Lookup(EncodeKey(1));
+        ASSERT_NE(nullptr, foreground);
+        if (test.foreground_released_last) {
+          cache->Release(background);
+          cache->Release(foreground);
+        } else {
+          cache->Release(foreground);
+          cache->Release(background);
+        }
+      } else {
+        cache->Release(background);
+      }
+
+      ASSERT_NO_FATAL_FAILURE(Insert(cache, 3, 103));
+      ASSERT_EQ(100 + test.surviving_key, Lookup(cache, test.surviving_key));
+      ASSERT_EQ(-1, Lookup(cache, 3 - test.surviving_key));
+      ASSERT_EQ(2U, cache->GetUsage());
+      ASSERT_EQ(0U, cache->GetPinnedUsage());
+    }
+  }
+}
+
 TEST_P(LRUCacheTest, SetStrictCapacityLimit) {
   // test1: set the flag to false. Insert more keys than capacity. See if they
   // all go through.
