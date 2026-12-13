@@ -15,6 +15,11 @@
 #include <string>
 #include <utility>
 
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_ITERKEY_COPY) && \
+    !defined(ROCKSDB_DISABLE_RVV_ITERKEY_COPY)
+#include <riscv_vector.h>
+#endif
+
 #include "rocksdb/comparator.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
@@ -667,11 +672,11 @@ class IterKey {
     if (IsKeyPinned() /* key is not in buf_ */) {
       // Copy the key from external memory to buf_ (copy shared_len bytes)
       EnlargeBufferIfNeeded(total_size);
-      memcpy(buf_, key_, shared_len);
+      CopyKeyBytes(buf_, key_, shared_len);
     } else if (total_size > buf_size_) {
       // Need to allocate space, delete previous space
       char* p = new char[total_size];
-      memcpy(p, key_, shared_len);
+      CopyKeyBytes(p, key_, shared_len);
 
       if (buf_ != space_) {
         delete[] buf_;
@@ -681,7 +686,7 @@ class IterKey {
       buf_size_ = total_size;
     }
 
-    memcpy(buf_ + shared_len, non_shared_data, non_shared_len);
+    CopyKeyBytes(buf_ + shared_len, non_shared_data, non_shared_len);
     key_ = buf_;
     key_size_ = total_size;
   }
@@ -693,8 +698,8 @@ class IterKey {
   void SetKeyPrependingPrefix(const Slice& prefix, const Slice& suffix) {
     const size_t total_size = prefix.size() + suffix.size();
     EnlargeBufferIfNeeded(total_size);
-    memcpy(buf_, prefix.data(), prefix.size());
-    memcpy(buf_ + prefix.size(), suffix.data(), suffix.size());
+    CopyKeyBytes(buf_, prefix.data(), prefix.size());
+    CopyKeyBytes(buf_ + prefix.size(), suffix.data(), suffix.size());
     key_ = buf_;
     key_size_ = total_size;
   }
@@ -960,6 +965,25 @@ class IterKey {
   }
 
  private:
+  static void CopyKeyBytes(char* destination, const char* source, size_t size) {
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_ITERKEY_COPY) && \
+    !defined(ROCKSDB_DISABLE_RVV_ITERKEY_COPY)
+    if (size >= 128) {
+      while (size != 0) {
+        const size_t count = __riscv_vsetvl_e8m4(size);
+        const vuint8m4_t bytes =
+            __riscv_vle8_v_u8m4(lossless_cast<const uint8_t*>(source), count);
+        __riscv_vse8_v_u8m4(lossless_cast<uint8_t*>(destination), bytes, count);
+        destination += count;
+        source += count;
+        size -= count;
+      }
+      return;
+    }
+#endif
+    memcpy(destination, source, size);
+  }
+
   char* buf_;
   const char* key_;
   size_t key_size_;
@@ -988,7 +1012,7 @@ class IterKey {
     if (copy) {
       // Copy key to buf_
       EnlargeBufferIfNeeded(size);
-      memcpy(buf_, key.data(), size);
+      CopyKeyBytes(buf_, key.data(), size);
       key_ = buf_;
     } else {
       // Update key_ to point to external memory

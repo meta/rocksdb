@@ -9,9 +9,12 @@
 
 #include "db/dbformat.h"
 
+#include <ctime>
+
 #include "table/block_based/index_builder.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -325,6 +328,123 @@ TEST_F(FormatTest, IterKeyWithTimestampOperation) {
   ASSERT_EQ(
       std::string(k.GetInternalKey().data(), k.GetInternalKey().size()),
       "aabcdefgha01234567890abcdefghijklmnopqr" + min_timestamp + "stuvwxyz");
+}
+
+TEST_F(FormatTest, IterKeyRvvCopyBoundaries) {
+  const size_t lengths[] = {0,   1,   7,   8,    39,   40,  41,  63,
+                            64,  65,  127, 128,  129,  255, 256, 257,
+                            511, 512, 513, 1024, 4096, 8192};
+  for (size_t length : lengths) {
+    SCOPED_TRACE(length);
+    for (size_t offset : {size_t{0}, size_t{1}, size_t{15}}) {
+      const std::string storage(length + 32, '\x9d');
+      const Slice input(storage.data() + offset, length);
+      const std::string suffix(length / 2 + 1, '\xe3');
+      for (bool pinned : {false, true}) {
+        IterKey key;
+        key.SetUserKey(input, !pinned);
+        ASSERT_EQ(input, key.GetKey());
+        ASSERT_EQ(pinned, key.IsKeyPinned());
+        const size_t shared = length / 2;
+        key.TrimAppend(shared, suffix.data(), suffix.size());
+        const std::string expected =
+            input.ToString().substr(0, shared) + suffix;
+        ASSERT_EQ(expected, key.GetKey());
+        ASSERT_FALSE(key.IsKeyPinned());
+        key.SetKeyPrependingPrefix(input, suffix);
+        ASSERT_EQ(input.ToString() + suffix, key.GetKey());
+        key.Clear();
+        ASSERT_EQ(size_t{0}, key.Size());
+        key.SetKey(input, true);
+        ASSERT_EQ(input, key.GetKey());
+      }
+    }
+  }
+}
+
+TEST_F(FormatTest, IterKeyRvvCopyDisjointAlias) {
+  for (size_t length : {size_t{128}, size_t{256}, size_t{1024}, size_t{4096}}) {
+    SCOPED_TRACE(length);
+    std::string input(length, 'a');
+    input.replace(0, 64, std::string(64, 'b'));
+    IterKey key;
+    key.Reserve(length * 2);
+    key.SetUserKey(input);
+    const Slice owned = key.GetKey();
+    key.TrimAppend(length, owned.data(), 64);
+    ASSERT_EQ(input + input.substr(0, 64), key.GetKey());
+    const Slice tail(key.GetKey().data() + length, 64);
+    key.SetKey(tail, true);
+    ASSERT_EQ(input.substr(0, 64), key.GetKey());
+  }
+}
+
+TEST_F(FormatTest, IterKeyRvvCopyTimestampBuffers) {
+  const std::string minimum_timestamp(8, '\0');
+  for (bool internal : {false, true}) {
+    for (size_t length : {size_t{0}, size_t{39}, size_t{40}, size_t{128},
+                          size_t{1024}, size_t{4096}}) {
+      SCOPED_TRACE(length);
+      std::string plain(length, 'a');
+      if (internal) {
+        plain += std::string(8, 'f');
+      }
+      IterKey key;
+      key.SetIsUserKey(!internal);
+      key.SetKeyWithPaddedMinTimestamp(plain, minimum_timestamp.size());
+      const size_t footer = internal ? size_t{8} : size_t{0};
+      std::string expected = plain.substr(0, plain.size() - footer) +
+                             minimum_timestamp +
+                             plain.substr(plain.size() - footer);
+      ASSERT_EQ(expected, key.GetKey());
+      for (size_t iteration = 0; iteration < 8; ++iteration) {
+        const std::string suffix(128 + iteration * 73, 'x');
+        const size_t shared = length / 2;
+        const std::string unpadded = expected.substr(0, shared) + suffix;
+        expected = unpadded.substr(0, unpadded.size() - footer) +
+                   minimum_timestamp +
+                   unpadded.substr(unpadded.size() - footer);
+        key.TrimAppendWithTimestamp(shared, suffix.data(), suffix.size(), 8);
+        ASSERT_EQ(expected, key.GetKey());
+        ASSERT_FALSE(key.IsKeyPinned());
+        ASSERT_EQ(!internal, key.IsUserKey());
+      }
+      const std::string buffered = key.GetKey().ToString();
+      key.SetKey(buffered, true);
+      ASSERT_EQ(expected, key.GetKey());
+      const std::string suffix(length + 129, 'z');
+      key.TrimAppend(length / 2, suffix.data(), suffix.size());
+      expected = expected.substr(0, length / 2) + suffix;
+      ASSERT_EQ(expected, key.GetKey());
+      IterKey other;
+      const std::string other_key(2048, 'q');
+      other.SetUserKey(other_key);
+      key.Swap(other);
+      ASSERT_EQ(other_key, key.GetKey());
+      ASSERT_EQ(expected, other.GetKey());
+    }
+  }
+}
+
+TEST_F(FormatTest, IterKeyRvvCopyRandomized) {
+  const uint32_t seed = static_cast<uint32_t>(std::time(nullptr));
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  IterKey key;
+  for (size_t iteration = 0; iteration < 10000; ++iteration) {
+    const int length = random.Uniform(8193);
+    const std::string input = random.RandomString(length);
+    const std::string suffix = random.RandomString(random.Uniform(4097));
+    const bool pinned = random.OneIn(2);
+    key.SetUserKey(input, !pinned);
+    ASSERT_EQ(input, key.GetKey());
+    ASSERT_EQ(pinned, key.IsKeyPinned());
+    const size_t shared = random.Uniform(length + 1);
+    key.TrimAppend(shared, suffix.data(), suffix.size());
+    ASSERT_EQ(input.substr(0, shared) + suffix, key.GetKey());
+    key.SetKeyPrependingPrefix(input, suffix);
+    ASSERT_EQ(input + suffix, key.GetKey());
+  }
 }
 
 TEST_F(FormatTest, UpdateInternalKey) {
