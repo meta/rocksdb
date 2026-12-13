@@ -2588,6 +2588,12 @@ enum {
   rocksdb_statistics_level_all = 5,
 };
 
+/* Set the initial level before allocating histogram storage.
+ * Use rocksdb_statistics_level_except_histogram_or_timers for tickers only.
+ * Enabling histograms later allocates storage on first use.
+ * Level values are clamped as in rocksdb_options_set_statistics_level(). */
+extern ROCKSDB_LIBRARY_API void rocksdb_options_enable_statistics_with_level(
+    rocksdb_options_t* opt, int level);
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_statistics_level(
     rocksdb_options_t*, int level);
 extern ROCKSDB_LIBRARY_API int rocksdb_options_get_statistics_level(

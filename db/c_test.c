@@ -4095,6 +4095,12 @@ int main(int argc, char** argv) {
     rocksdb_options_set_statistics_level(o, rocksdb_statistics_level_all);
     CheckCondition(rocksdb_statistics_level_all ==
                    rocksdb_options_get_statistics_level(o));
+    rocksdb_options_enable_statistics_with_level(o, -1);
+    CheckCondition(rocksdb_statistics_level_disable_all ==
+                   rocksdb_options_get_statistics_level(o));
+    rocksdb_options_enable_statistics_with_level(o, 256);
+    CheckCondition(rocksdb_statistics_level_all ==
+                   rocksdb_options_get_statistics_level(o));
 
     CheckCondition(0 ==
                    rocksdb_options_get_track_and_verify_wals_in_manifest(o));
@@ -6565,8 +6571,8 @@ int main(int argc, char** argv) {
     rocksdb_destroy_db(options, dbname, &err);
     CheckNoError(err);
 
-    rocksdb_options_enable_statistics(options);
-    rocksdb_options_set_statistics_level(options, rocksdb_statistics_level_all);
+    rocksdb_options_enable_statistics_with_level(
+        options, rocksdb_statistics_level_except_histogram_or_timers);
 
     db = rocksdb_open(options, dbname, &err);
     CheckNoError(err);
@@ -6582,6 +6588,14 @@ int main(int argc, char** argv) {
     CheckCondition(0.0 == rocksdb_statistics_histogram_data_get_max(hist));
     CheckCondition(0 == rocksdb_statistics_histogram_data_get_count(hist));
     CheckCondition(0 == rocksdb_statistics_histogram_data_get_sum(hist));
+
+    rocksdb_put(db, woptions, "a", 1, "", 1, &err);
+    CheckNoError(err);
+    CheckCondition(0 != rocksdb_options_statistics_get_ticker_count(
+                            options, BYTES_WRITTEN_TICKER));
+    rocksdb_options_statistics_get_histogram_data(options, DB_WRITE_HIST, hist);
+    CheckCondition(0 == rocksdb_statistics_histogram_data_get_count(hist));
+    rocksdb_options_set_statistics_level(options, rocksdb_statistics_level_all);
 
     int i;
     for (i = 0; i < 10; ++i) {

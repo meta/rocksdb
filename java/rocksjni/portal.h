@@ -6306,6 +6306,12 @@ class StatsLevelJni {
         return 0x1;
       case ROCKSDB_NAMESPACE::StatsLevel::kAll:
         return 0x2;
+      case ROCKSDB_NAMESPACE::StatsLevel::kDisableAll:
+        return 0x3;
+      case ROCKSDB_NAMESPACE::StatsLevel::kExceptHistogramOrTimers:
+        return 0x4;
+      case ROCKSDB_NAMESPACE::StatsLevel::kExceptTimers:
+        return 0x5;
 
       default:
         // undefined/default
@@ -6323,6 +6329,12 @@ class StatsLevelJni {
         return ROCKSDB_NAMESPACE::StatsLevel::kExceptTimeForMutex;
       case 0x2:
         return ROCKSDB_NAMESPACE::StatsLevel::kAll;
+      case 0x3:
+        return ROCKSDB_NAMESPACE::StatsLevel::kDisableAll;
+      case 0x4:
+        return ROCKSDB_NAMESPACE::StatsLevel::kExceptHistogramOrTimers;
+      case 0x5:
+        return ROCKSDB_NAMESPACE::StatsLevel::kExceptTimers;
 
       default:
         // undefined/default

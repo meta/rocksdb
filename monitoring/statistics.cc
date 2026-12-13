@@ -9,11 +9,13 @@
 #include <cinttypes>
 #include <cstdio>
 #include <memory>
+#include <new>
 
 #include "monitoring/statistics_impl.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/options_type.h"
+#include "test_util/sync_point.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -452,6 +454,10 @@ std::shared_ptr<Statistics> CreateDBStatistics() {
   return std::make_shared<StatisticsImpl>(nullptr);
 }
 
+std::shared_ptr<Statistics> CreateDBStatisticsWithLevel(StatsLevel level) {
+  return std::make_shared<StatisticsImpl>(nullptr, level);
+}
+
 static int RegisterBuiltinStatistics(ObjectLibrary& library,
                                      const std::string& /*arg*/) {
   library.AddFactory<Statistics>(
@@ -488,12 +494,17 @@ static std::unordered_map<std::string, OptionTypeInfo> stats_type_info = {
                   OptionTypeFlags::kCompareNever)},
 };
 
-StatisticsImpl::StatisticsImpl(std::shared_ptr<Statistics> stats)
+StatisticsImpl::StatisticsImpl(std::shared_ptr<Statistics> stats,
+                               StatsLevel level)
     : stats_(std::move(stats)) {
   RegisterOptions("StatisticsOptions", &stats_, &stats_type_info);
+  set_stats_level(level);
+  if (level > StatsLevel::kExceptHistogramOrTimers) {
+    histograms_.StoreRelaxed(new Histograms[per_core_stats_.Size()]);
+  }
 }
 
-StatisticsImpl::~StatisticsImpl() = default;
+StatisticsImpl::~StatisticsImpl() { delete[] histograms_.LoadRelaxed(); }
 
 uint64_t StatisticsImpl::getTickerCount(uint32_t tickerType) const {
   MutexLock lock(&aggregate_lock_);
@@ -512,23 +523,24 @@ uint64_t StatisticsImpl::getTickerCountLocked(uint32_t tickerType) const {
 void StatisticsImpl::histogramData(uint32_t histogramType,
                                    HistogramData* const data) const {
   MutexLock lock(&aggregate_lock_);
-  getHistogramImplLocked(histogramType)->Data(data);
+  getHistogramLocked(histogramType)->Data(data);
 }
 
-std::unique_ptr<HistogramImpl> StatisticsImpl::getHistogramImplLocked(
+std::unique_ptr<HistogramStat> StatisticsImpl::getHistogramLocked(
     uint32_t histogramType) const {
   assert(histogramType < HISTOGRAM_ENUM_MAX);
-  std::unique_ptr<HistogramImpl> res_hist(new HistogramImpl());
-  for (size_t core_idx = 0; core_idx < per_core_stats_.Size(); ++core_idx) {
-    res_hist->Merge(
-        per_core_stats_.AccessAtCore(core_idx)->histograms_[histogramType]);
+  std::unique_ptr<HistogramStat> res_hist(new HistogramStat());
+  if (const auto* histograms = histograms_.LoadRelaxed()) {
+    for (size_t i = 0; i < per_core_stats_.Size(); ++i) {
+      res_hist->Merge(histograms[i].obj_[histogramType]);
+    }
   }
   return res_hist;
 }
 
 std::string StatisticsImpl::getHistogramString(uint32_t histogramType) const {
   MutexLock lock(&aggregate_lock_);
-  return getHistogramImplLocked(histogramType)->ToString();
+  return getHistogramLocked(histogramType)->ToString();
 }
 
 void StatisticsImpl::setTickerCount(uint32_t tickerType, uint64_t count) {
@@ -584,12 +596,34 @@ void StatisticsImpl::recordTick(uint32_t tickerType, uint64_t count) {
   }
 }
 
+StatisticsImpl::Histograms* StatisticsImpl::InitHistograms() {
+  // Only reached after the caller raises an initially disabled level.
+  // Serialize allocation with readers, Reset(), and other first writers.
+  TEST_SYNC_POINT("StatisticsImpl::InitHistograms:BeforeLock");
+  MutexLock lock(&aggregate_lock_);
+  auto* histograms = histograms_.LoadRelaxed();
+  if (histograms == nullptr) {
+    // A timer destructor can record a sample. Never throw from this path.
+    histograms = new (std::nothrow) Histograms[per_core_stats_.Size()];
+    histograms_.Store(histograms);
+  }
+  return histograms;
+}
+
 void StatisticsImpl::recordInHistogram(uint32_t histogramType, uint64_t value) {
   assert(histogramType < HISTOGRAM_ENUM_MAX);
   if (get_stats_level() <= StatsLevel::kExceptHistogramOrTimers) {
     return;
   }
-  per_core_stats_.Access()->histograms_[histogramType].Add(value);
+  auto* histograms = histograms_.Load();
+  if (UNLIKELY(histograms == nullptr)) {
+    histograms = InitHistograms();
+    if (histograms == nullptr) {
+      return;  // Retry on the next sample.
+    }
+  }
+  const size_t core_idx = per_core_stats_.AccessElementAndIndex().second;
+  histograms[core_idx].obj_[histogramType].Add(value);
   if (stats_ && histogramType < HISTOGRAM_ENUM_MAX) {
     stats_->recordInHistogram(histogramType, value);
   }
@@ -600,9 +634,11 @@ Status StatisticsImpl::Reset() {
   for (uint32_t i = 0; i < TICKER_ENUM_MAX; ++i) {
     setTickerCountLocked(i, 0);
   }
-  for (uint32_t i = 0; i < HISTOGRAM_ENUM_MAX; ++i) {
-    for (size_t core_idx = 0; core_idx < per_core_stats_.Size(); ++core_idx) {
-      per_core_stats_.AccessAtCore(core_idx)->histograms_[i].Clear();
+  if (auto* histograms = histograms_.LoadRelaxed()) {
+    for (size_t i = 0; i < per_core_stats_.Size(); ++i) {
+      for (auto& histogram : histograms[i].obj_) {
+        histogram.Clear();
+      }
     }
   }
   return Status::OK();
@@ -630,7 +666,7 @@ std::string StatisticsImpl::ToString() const {
     assert(h.first < HISTOGRAM_ENUM_MAX);
     char buffer[kTmpStrBufferSize];
     HistogramData hData;
-    getHistogramImplLocked(h.first)->Data(&hData);
+    getHistogramLocked(h.first)->Data(&hData);
     // don't handle failures - buffer should always be big enough and arguments
     // should be provided correctly
     int ret =
