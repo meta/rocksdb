@@ -165,6 +165,41 @@ TEST(HashTest, XXH3LongInputScalarDifferential) {
   }
 }
 
+TEST(HashTest, ShortBatchDifferential) {
+  const int seed = ROCKSDB_NAMESPACE::test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  ROCKSDB_NAMESPACE::Random random(seed);
+  std::string storage = random.RandomBinaryString(4096);
+  std::array<ROCKSDB_NAMESPACE::Slice, 65> slices;
+  std::array<const ROCKSDB_NAMESPACE::Slice*, 65> keys;
+  std::array<uint64_t, 66> hashes;
+  for (size_t length = 0; length <= 17; ++length) {
+    for (size_t count = 0; count <= keys.size(); ++count) {
+      for (size_t index = 0; index < count; ++index) {
+        slices[index] =
+            ROCKSDB_NAMESPACE::Slice(storage.data() + index * 23 + 1, length);
+        keys[index] = &slices[index];
+      }
+      hashes.fill(0x123456789abcdef0ULL);
+      ROCKSDB_NAMESPACE::GetSliceHashes64(count, keys.data(), hashes.data());
+      for (size_t index = 0; index < count; ++index) {
+        ASSERT_EQ(ROCKSDB_NAMESPACE::GetSliceHash64(slices[index]),
+                  hashes[index]);
+      }
+      ASSERT_EQ(0x123456789abcdef0ULL, hashes[count]);
+    }
+  }
+  for (size_t index = 0; index < keys.size(); ++index) {
+    slices[index] = ROCKSDB_NAMESPACE::Slice(storage.data() + index * 23,
+                                             random.Uniform(64));
+    keys[index] = &slices[index];
+  }
+  ROCKSDB_NAMESPACE::GetSliceHashes64(keys.size(), keys.data(), hashes.data());
+  for (size_t index = 0; index < keys.size(); ++index) {
+    ASSERT_EQ(ROCKSDB_NAMESPACE::GetSliceHash64(slices[index]), hashes[index]);
+  }
+}
+
 using ROCKSDB_NAMESPACE::BijectiveHash2x64;
 using ROCKSDB_NAMESPACE::BijectiveUnhash2x64;
 using ROCKSDB_NAMESPACE::DecodeFixed64;

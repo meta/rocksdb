@@ -30,8 +30,10 @@ int main() {
 #include "table/block_based/filter_policy_internal.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/bloom_impl.h"
 #include "util/gflags_compat.h"
 #include "util/hash.h"
+#include "util/random.h"
 
 using GFLAGS_NAMESPACE::ParseCommandLineFlags;
 
@@ -41,6 +43,56 @@ using GFLAGS_NAMESPACE::ParseCommandLineFlags;
 DEFINE_int32(bits_per_key, 10, "");
 
 namespace ROCKSDB_NAMESPACE {
+
+TEST(BloomBatchTest, ShortKeysScalarDifferential) {
+  const int seed = test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  std::array<std::string, 32> storage;
+  std::array<Slice, 32> slices;
+  std::array<Slice*, 32> keys;
+  std::array<bool, 33> results;
+  std::array<bool, 32> expected;
+  for (size_t length = 0; length <= 33; ++length) {
+    for (bool mixed_lengths : {false, true}) {
+      for (size_t index = 0; index < keys.size(); ++index) {
+        storage[index] = random.RandomBinaryString(
+            static_cast<int>(mixed_lengths ? index : length));
+        slices[index] = storage[index];
+        keys[index] = &slices[index];
+      }
+      for (int pattern = 0; pattern < 3; ++pattern) {
+        std::string filter(8192, pattern == 1 ? '\xff' : '\0');
+        if (pattern == 2) {
+          for (size_t index = 0; index < keys.size(); index += 2) {
+            const uint64_t hash = GetSliceHash64(*keys[index]);
+            FastLocalBloomImpl::AddHash(Lower32of64(hash), Upper32of64(hash),
+                                        8192, 6, filter.data());
+          }
+        }
+        filter.append("\xff\x00\x06\x00\x00", 5);
+        std::unique_ptr<BuiltinFilterBitsReader> reader(
+            BuiltinFilterPolicy::GetBuiltinFilterBitsReader(filter));
+        for (size_t index = 0; index < keys.size(); ++index) {
+          expected[index] = reader->MayMatch(*keys[index]);
+          if (pattern == 2 && index % 2 == 0) {
+            ASSERT_TRUE(expected[index]);
+          }
+        }
+        for (int count = 0; count <= 32; ++count) {
+          for (bool sentinel : {false, true}) {
+            results.fill(sentinel);
+            reader->MayMatch(count, keys.data(), results.data());
+            for (int index = 0; index < count; ++index) {
+              ASSERT_EQ(expected[index], results[index]);
+            }
+            ASSERT_EQ(sentinel, results[count]);
+          }
+        }
+      }
+    }
+  }
+}
 
 namespace {
 const std::string kLegacyBloom = test::LegacyBloomFilterPolicy::kClassName();
