@@ -10,6 +10,8 @@
 #include "util/hash.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -17,11 +19,151 @@
 #include <type_traits>
 #include <vector>
 
+#include "db/kv_checksum.h"
 #include "test_util/testharness.h"
 #include "util/coding_lean.h"
 #include "util/hash128.h"
 #include "util/math.h"
 #include "util/math128.h"
+#include "util/random.h"
+
+#define XXH_INLINE_ALL
+#include "util/xxhash.h"
+
+#ifndef ROCKSDB_DISABLE_RVV_XXPH3
+#define ROCKSDB_DISABLE_RVV_XXPH3
+#endif
+#include "util/xxph3.h"
+
+TEST(HashTest, XXPH3SeededScalarDifferential) {
+  const int seed = ROCKSDB_NAMESPACE::test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  ROCKSDB_NAMESPACE::Random random(seed);
+  const std::string input = random.RandomBinaryString(32768 + 32);
+  for (size_t trial = 0; trial < 10000; ++trial) {
+    const size_t length = trial < 256 ? trial : random.Uniform(32769);
+    const char* data = input.data() + random.Uniform(32);
+    const uint64_t hash_seed =
+        trial % 3 == 0 ? 0 : (uint64_t{random.Next()} << 32) | random.Next();
+    ASSERT_EQ(XXPH3_64bits_withSeed(data, length, hash_seed),
+              ROCKSDB_NAMESPACE::Hash64(data, length, hash_seed));
+    ASSERT_EQ(XXPH3_64bits(data, length),
+              ROCKSDB_NAMESPACE::Hash64(data, length));
+  }
+}
+
+TEST(HashTest, ProtectionLongInputScalarDifferential) {
+  using namespace ROCKSDB_NAMESPACE;
+  const int seed = test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  const std::string input = random.RandomBinaryString(32768 + 32);
+  const uint64_t seed_adjustment =
+#ifdef ROCKSDB_MODIFY_NPHASH
+      123456789;
+#else
+      0;
+#endif
+  for (size_t length :
+       {size_t{0}, size_t{1}, size_t{240}, size_t{241}, size_t{256},
+        size_t{1024}, size_t{4097}, size_t{16384}}) {
+    for (size_t offset = 0; offset < 16; ++offset) {
+      const Slice key(input.data() + offset, length);
+      const Slice value(input.data() + 17, length + 3);
+      const ValueType operation = kTypeValue;
+      const uint64_t expected_kv =
+          XXPH3_64bits_withSeed(key.data(), key.size(), seed_adjustment) ^
+          XXPH3_64bits_withSeed(value.data(), value.size(),
+                                0xD28AAD72F49BD50BULL + seed_adjustment);
+      const uint64_t expected_kvo =
+          expected_kv ^
+          XXPH3_64bits_withSeed(&operation, sizeof(operation),
+                                0xA5155AE5E937AA16ULL + seed_adjustment);
+      const ProtectionInfoKV<uint64_t> protected_kv =
+          ProtectionInfo64().ProtectKV(key, value);
+      const ProtectionInfoKVO64 protected_kvo =
+          ProtectionInfo64().ProtectKVO(key, value, operation);
+      char encoded[8];
+      protected_kv.Encode(8, encoded);
+      ASSERT_EQ(expected_kv, DecodeFixed64(encoded));
+      protected_kvo.Encode(8, encoded);
+      ASSERT_EQ(expected_kvo, DecodeFixed64(encoded));
+      ASSERT_OK(protected_kvo.StripKVO(key, value, operation).GetStatus());
+      std::string corrupted = value.ToString();
+      corrupted.back() ^= 1;
+      const ProtectionInfoKV<uint64_t> corrupted_kv =
+          ProtectionInfo64().ProtectKV(key, corrupted);
+      protected_kv.Encode(8, encoded);
+      ASSERT_FALSE(corrupted_kv.Verify(8, encoded));
+      ASSERT_TRUE(protected_kvo.StripKVO(key, corrupted, operation)
+                      .GetStatus()
+                      .IsCorruption());
+    }
+  }
+}
+
+TEST(HashTest, SlicePartsScalarDifferential) {
+  using namespace ROCKSDB_NAMESPACE;
+  const int seed = test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  const std::string input = random.RandomBinaryString(32768 + 32);
+  const uint64_t seed_adjustment =
+#ifdef ROCKSDB_MODIFY_NPHASH
+      123456789;
+#else
+      0;
+#endif
+  for (size_t trial = 0; trial < 1000; ++trial) {
+    const size_t length = trial < 256 ? trial : random.Uniform(32769);
+    const size_t offset = random.Uniform(32);
+    const uint64_t hash_seed = (uint64_t{random.Next()} << 32) | random.Next();
+    const char* data = input.data() + offset;
+    const uint64_t expected =
+        XXPH3_64bits_withSeed(data, length, hash_seed + seed_adjustment);
+    const size_t split = random.Uniform(static_cast<uint32_t>(length + 1));
+    const std::array<Slice, 4> parts = {Slice(data, split), Slice(""),
+                                        Slice(data + split, length - split),
+                                        Slice("")};
+    ASSERT_EQ(expected,
+              GetSlicePartsNPHash64(SliceParts(parts.data(), 4), hash_seed));
+    const Slice single(data, length);
+    ASSERT_EQ(expected,
+              GetSlicePartsNPHash64(SliceParts(&single, 1), hash_seed));
+  }
+  ASSERT_EQ(XXPH3_64bits_withSeed("", 0, seed_adjustment),
+            GetSlicePartsNPHash64(SliceParts(nullptr, 0), 0));
+}
+
+TEST(HashTest, XXH3LongInputScalarDifferential) {
+  const int seed = ROCKSDB_NAMESPACE::test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  ROCKSDB_NAMESPACE::Random random(seed);
+  std::string input = random.RandomBinaryString(32768 + 32);
+  for (size_t trial = 0; trial < 10000; ++trial) {
+    const size_t length = 241 + random.Uniform(32528);
+    const size_t offset = random.Uniform(32);
+    const uint64_t hash_seed = trial % 3 == 0 ? 0 : random.Next();
+    const char* data = input.data() + offset;
+    const uint64_t reference = XXH3_hashLong_64b_withSeed_internal(
+        data, length, hash_seed, XXH3_accumulate_scalar,
+        XXH3_scrambleAcc_scalar, XXH3_initCustomSecret_scalar);
+    ASSERT_EQ(reference, XXH3_64bits_withSeed(data, length, hash_seed));
+    const XXH128_hash_t reference128 = XXH3_hashLong_128b_withSeed_internal(
+        data, length, hash_seed, XXH3_accumulate_scalar,
+        XXH3_scrambleAcc_scalar, XXH3_initCustomSecret_scalar);
+    const XXH128_hash_t actual128 =
+        XXH3_128bits_withSeed(data, length, hash_seed);
+    ASSERT_EQ(reference128.low64, actual128.low64);
+    ASSERT_EQ(reference128.high64, actual128.high64);
+    XXH3_state_t state;
+    ASSERT_EQ(XXH_OK, XXH3_64bits_reset_withSeed(&state, hash_seed));
+    const size_t split = random.Next() % (length + 1);
+    ASSERT_EQ(XXH_OK, XXH3_64bits_update(&state, data, split));
+    ASSERT_EQ(XXH_OK, XXH3_64bits_update(&state, data + split, length - split));
+    ASSERT_EQ(reference, XXH3_64bits_digest(&state));
+  }
+}
 
 using ROCKSDB_NAMESPACE::BijectiveHash2x64;
 using ROCKSDB_NAMESPACE::BijectiveUnhash2x64;
