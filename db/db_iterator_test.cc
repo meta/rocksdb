@@ -965,6 +965,138 @@ TEST_P(DBIteratorTest, IteratorProperty) {
   Close();
 }
 
+// GetProperty("rocksdb.iterator.internal-key") also works when the iterator is
+// not valid. When the inner iterator has no entries, as in this empty DB, a
+// Seek() or SeekForPrev() leaves its target in saved_key_ as an internal key.
+// A later SeekToLast() that finds no key must leave a valid empty key there,
+// so the property returns an empty string. The 1-byte target fits in the
+// inline buffer of IterKey (39 bytes), and the 100-byte target needs a heap
+// buffer. Both are tested because IterKey moves the two kinds of buffer
+// differently. Range tombstone conversion is checked off and on, because it
+// moves saved_key_ in PrevInternal().
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterSeekToLastFindsNoKey) {
+  for (const int threshold : {0, 2}) {
+    for (const bool seek_for_prev : {false, true}) {
+      for (const std::string& target :
+           {std::string("a"), std::string(100, 'a')}) {
+        SCOPED_TRACE("threshold=" + std::to_string(threshold) +
+                     " seek_for_prev=" + std::to_string(seek_for_prev) +
+                     " target size=" + std::to_string(target.size()));
+        Options options = CurrentOptions();
+        options.min_tombstones_for_range_conversion = threshold;
+        DestroyAndReopen(options);
+        std::unique_ptr<Iterator> iter(NewIterator(ReadOptions()));
+        if (seek_for_prev) {
+          iter->SeekForPrev(target);
+        } else {
+          iter->Seek(target);
+        }
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        iter->SeekToLast();
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        std::string prop;
+        ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+        ASSERT_EQ(prop, "");
+      }
+    }
+  }
+}
+
+// An unbounded SeekToLast() whose inner iterator has no entry, here because
+// every SST read fails, must not bring back a key left by an earlier reverse
+// seek. SeekForPrev("b") visits the point tombstones of b and a, finds no live
+// key, and converts the run to the range [a, b), so range tombstone conversion
+// has already tracked a run on this iterator. Each data block holds one entry
+// (block_size 1), and there is no block cache, so SeekToLast() must read the
+// file.
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterSeekToLastReadError) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_size = 1;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  for (char c = 'a'; c <= 'e'; c++) {
+    ASSERT_OK(Put(std::string(1, c), "v"));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(Delete("a"));
+  ASSERT_OK(Delete("b"));
+
+  std::unique_ptr<Iterator> iter(NewIterator(ReadOptions()));
+  iter->SeekForPrev("b");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::Read::AnyOffset", [](void* arg) {
+        auto* p = static_cast<std::pair<std::string*, IOStatus*>*>(arg);
+        *p->second = IOStatus::IOError("injected");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  iter->SeekToLast();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsIOError());
+  std::string prop;
+  ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+  ASSERT_EQ(prop, "");
+}
+
+// After a reverse scan runs out of keys, rocksdb.iterator.internal-key gives
+// the user key where the iteration stopped: the first key of the DB. This must
+// hold with range tombstone conversion off and on, for a key in the inline
+// buffer of IterKey (1 byte; the inline buffer holds up to 39 bytes), a key in
+// a heap buffer (100 bytes), and a pinned key (ReadOptions::pin_data with the
+// keys in an SST file). Delta encoding is off, so that every key in a data
+// block is stored whole and can be pinned, as in the pinned-data tests.
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterReverseScanEnds) {
+  for (const int threshold : {0, 2}) {
+    for (const size_t key_size : {size_t{1}, size_t{100}}) {
+      for (const bool pin_data : {false, true}) {
+        SCOPED_TRACE("threshold=" + std::to_string(threshold) +
+                     " key_size=" + std::to_string(key_size) +
+                     " pin_data=" + std::to_string(pin_data));
+        Options options = CurrentOptions();
+        options.min_tombstones_for_range_conversion = threshold;
+        BlockBasedTableOptions table_options;
+        table_options.use_delta_encoding = false;
+        options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+        DestroyAndReopen(options);
+        auto key = [&](char c) { return std::string(key_size, c); };
+        for (char c = 'a'; c <= 'c'; c++) {
+          ASSERT_OK(Put(key(c), "v"));
+        }
+        ASSERT_OK(Flush());
+
+        ReadOptions ro;
+        ro.pin_data = pin_data;
+        std::unique_ptr<Iterator> iter(NewIterator(ro));
+        std::string seen;
+        for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+          seen += iter->key().ToString().substr(0, 1);
+          if (iter->key() == key('a')) {
+            // The last live key is pinned exactly when pin_data is on.
+            std::string pinned;
+            ASSERT_OK(
+                iter->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+            ASSERT_EQ(pinned, pin_data ? "1" : "0");
+          }
+        }
+        ASSERT_OK(iter->status());
+        ASSERT_EQ(seen, "cba");
+        std::string prop;
+        ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+        ASSERT_EQ(prop, key('a'));
+      }
+    }
+  }
+}
+
 TEST_P(DBIteratorTest, PersistedTierOnIterator) {
   // The test needs to be changed if kPersistedTier is supported in iterator.
   Options options = CurrentOptions();
