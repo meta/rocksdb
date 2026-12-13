@@ -363,7 +363,12 @@ inline void BlockBuilder::AddWithLastKeyImpl(
       // Restart entry (shared was forced to 0); recompute the real overlap.
       const Slice uk =
           is_user_key_ ? key_to_persist : ExtractUserKey(key_to_persist);
-      size_t common = Slice(first_key_prefix_).difference_offset(uk);
+#if defined(ROCKSDB_ENABLE_RVV_RESTART_PREFIX) && \
+    !defined(ROCKSDB_DISABLE_RVV_RESTART_PREFIX)
+      const size_t common = CommonPrefixLength(first_key_prefix_, uk);
+#else
+      const size_t common = Slice(first_key_prefix_).difference_offset(uk);
+#endif
       if (common < first_key_prefix_.size()) {
         first_key_prefix_.resize(common);
       }
