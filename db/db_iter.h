@@ -487,6 +487,12 @@ class DBIter final : public Iterator {
   // When prefix_ is set, we need to set the iterator to invalid if no more
   // entry can be found within the prefix.
   void PrevInternal();
+
+  // The body of PrevInternal(). kConversion is true when range tombstone
+  // conversion is on (min_tombstones_for_range_conversion_ > 0); with false,
+  // the compiler drops the tombstone tracking code from the loop.
+  template <bool kConversion>
+  void PrevInternalImpl();
   bool TooManyInternalKeysSkipped(bool increment = true);
   bool IsVisible(SequenceNumber sequence, const Slice& ts,
                  bool* more_recent = nullptr);
