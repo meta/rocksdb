@@ -18,16 +18,80 @@
 #include <type_traits>
 #include <unordered_map>
 
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_SEPARATOR) && \
+    !defined(ROCKSDB_DISABLE_RVV_SEPARATOR)
+#include <riscv_vector.h>
+#endif
+
 #include "db/dbformat.h"
 #include "port/lang.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/utilities/object_registry.h"
+#include "util/cast_util.h"
 #include "util/coding_lean.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_SEPARATOR) && \
+    !defined(ROCKSDB_DISABLE_RVV_SEPARATOR)
+size_t SeparatorCommonPrefix(const Slice& left, const Slice& right) {
+  const size_t length = std::min(left.size(), right.size());
+  size_t offset = 0;
+  const size_t initial = std::min(length, size_t{8});
+  while (offset < initial) {
+    if (left[offset] != right[offset]) {
+      return offset;
+    }
+    ++offset;
+  }
+  while (length - offset >= 64) {
+    const size_t count = __riscv_vsetvl_e8m4(length - offset);
+    const vuint8m4_t first = __riscv_vle8_v_u8m4(
+        lossless_cast<const uint8_t*>(left.data() + offset), count);
+    const vuint8m4_t second = __riscv_vle8_v_u8m4(
+        lossless_cast<const uint8_t*>(right.data() + offset), count);
+    const long different = __riscv_vfirst_m_b2(
+        __riscv_vmsne_vv_u8m4_b2(first, second, count), count);
+    if (different >= 0) {
+      return offset + lossless_cast<size_t>(different);
+    }
+    offset += count;
+  }
+  while (offset < length && left[offset] == right[offset]) {
+    ++offset;
+  }
+  return offset;
+}
+
+size_t FirstIncrementableByte(const Slice& key, size_t offset) {
+  const size_t initial = offset + std::min(key.size() - offset, size_t{8});
+  while (offset < initial) {
+    if (static_cast<unsigned char>(key[offset]) != 255) {
+      return offset;
+    }
+    ++offset;
+  }
+  while (key.size() - offset >= 64) {
+    const size_t count = __riscv_vsetvl_e8m4(key.size() - offset);
+    const vuint8m4_t bytes = __riscv_vle8_v_u8m4(
+        lossless_cast<const uint8_t*>(key.data() + offset), count);
+    const long different =
+        __riscv_vfirst_m_b2(__riscv_vmsne_vx_u8m4_b2(bytes, 255, count), count);
+    if (different >= 0) {
+      return offset + lossless_cast<size_t>(different);
+    }
+    offset += count;
+  }
+  while (offset < key.size() &&
+         static_cast<unsigned char>(key[offset]) == 255) {
+    ++offset;
+  }
+  return offset;
+}
+#endif
+
 class BytewiseComparatorImpl : public Comparator {
  public:
   BytewiseComparatorImpl() = default;
@@ -45,10 +109,15 @@ class BytewiseComparatorImpl : public Comparator {
     // Find length of common prefix
     size_t min_length = std::min(start->size(), limit.size());
     size_t diff_index = 0;
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_SEPARATOR) && \
+    !defined(ROCKSDB_DISABLE_RVV_SEPARATOR)
+    diff_index = SeparatorCommonPrefix(*start, limit);
+#else
     while ((diff_index < min_length) &&
            ((*start)[diff_index] == limit[diff_index])) {
       diff_index++;
     }
+#endif
 
     if (diff_index >= min_length) {
       // Do not shorten if one string is a prefix of the other
@@ -75,6 +144,11 @@ class BytewiseComparatorImpl : public Comparator {
         // increment it.
         diff_index++;
 
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_SEPARATOR) && \
+    !defined(ROCKSDB_DISABLE_RVV_SEPARATOR)
+        diff_index = FirstIncrementableByte(*start, diff_index);
+#endif
+
         while (diff_index < start->size()) {
           // Keep moving until we find the first non 0xFF byte to
           // increment it
@@ -94,6 +168,15 @@ class BytewiseComparatorImpl : public Comparator {
   void FindShortSuccessor(std::string* key) const override {
     // Find first character that can be incremented
     size_t n = key->size();
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_SEPARATOR) && \
+    !defined(ROCKSDB_DISABLE_RVV_SEPARATOR)
+    const size_t first = FirstIncrementableByte(*key, 0);
+    if (first < n) {
+      (*key)[first] =
+          static_cast<char>(static_cast<unsigned char>((*key)[first]) + 1);
+      key->resize(first + 1);
+    }
+#else
     for (size_t i = 0; i < n; i++) {
       const uint8_t byte = (*key)[i];
       if (byte != static_cast<uint8_t>(0xff)) {
@@ -103,6 +186,7 @@ class BytewiseComparatorImpl : public Comparator {
       }
     }
     // *key is a run of 0xffs.  Leave it alone.
+#endif
   }
 
   bool IsSameLengthImmediateSuccessor(const Slice& s,
