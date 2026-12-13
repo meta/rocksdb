@@ -48,6 +48,7 @@
 #include "table/block_based/data_block_footer.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
+#include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -332,7 +333,7 @@ inline void BlockBuilder::AddWithLastKeyImpl(
   } else if (use_delta_encoding_ && !skip_delta_encoding) {
     // See how much sharing to do with previous string
     shared = static_cast<uint32_t>(
-        key_to_persist.difference_offset(last_key_persisted));
+        CommonPrefixLength(key_to_persist, last_key_persisted));
   }
 
   // Common-prefix feature: track the running common user-key prefix across all
