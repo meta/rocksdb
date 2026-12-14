@@ -677,6 +677,7 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
         if (do_merge_ && merge_operator_ != nullptr &&
             merge_operator_->ShouldMerge(
                 merge_context_->GetOperandsDirectionBackward())) {
+          DiscardReplayLog();
           state_ = kFound;
           const Status s = MergeWithNoBaseValue();
           if (!s.ok()) {
@@ -689,6 +690,7 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
             merge_context_->get_merge_operands_options->continue_cb !=
                 nullptr &&
             !merge_context_->get_merge_operands_options->continue_cb(value)) {
+          DiscardReplayLog();
           state_ = kFound;
           return false;
         }
