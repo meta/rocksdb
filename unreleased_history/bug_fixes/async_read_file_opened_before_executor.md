@@ -1,0 +1,1 @@
+Fixed a crash in async reads (`CoroDB::CoGet()`, `CoroDB::CoMultiGet()`, `DB::GetAsync()`, `DB::MultiGetAsync()`) of SST files that the default `FileSystem` opened before its read I/O executor started, for example when a DB opened with the default `read_io_executor_threads = 0` and another DB or `SstFileReader` in the process later opened with a positive value.

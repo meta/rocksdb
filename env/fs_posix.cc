@@ -112,15 +112,12 @@ struct ReadIOExecutorState {
   ReadIOExecutorState(ReadIOExecutorState&&) = delete;
   ReadIOExecutorState& operator=(ReadIOExecutorState&&) = delete;
 
-  ~ReadIOExecutorState() {
-    delete executor_.LoadRelaxed();
-    delete event_base_manager_.LoadRelaxed();
-  }
+  ~ReadIOExecutorState() { delete executor_.LoadRelaxed(); }
 
   folly::IOExecutor* GetExecutor() { return executor_.Load(); }
 
   folly::EventBaseManager* GetEventBaseManager() {
-    return event_base_manager_.Load();
+    return &event_base_manager_;
   }
 
   // A new thread inherits its creator's scheduling policy, and an
@@ -152,8 +149,21 @@ struct ReadIOExecutorState {
       return;
     }
     try {
-      folly::EventBase::Options event_base_options;
-      event_base_options.setBackendFactory(
+      auto new_executor = std::make_unique<folly::IOThreadPoolExecutor>(
+          requested_threads, requested_threads,
+          std::make_shared<folly::NamedThreadFactory>("RocksDBAsyncRead"),
+          &event_base_manager_);
+      executor_.Store(new_executor.release());
+    } catch (const std::exception&) {
+      return;
+    }
+  }
+
+  port::Mutex mutex_;
+  // Exists before the executor starts: files opened earlier keep a pointer to
+  // it and look up the executor's EventBases through it.
+  folly::EventBaseManager event_base_manager_{
+      folly::EventBase::Options().setBackendFactory(
           []() -> std::unique_ptr<folly::EventBaseBackendBase> {
             try {
               auto backend = std::make_unique<folly::IoUringBackend>(
@@ -163,22 +173,7 @@ struct ReadIOExecutorState {
             } catch (const std::exception&) {
               return folly::EventBase::getDefaultBackend();
             }
-          });
-      auto event_base_manager =
-          std::make_unique<folly::EventBaseManager>(event_base_options);
-      auto new_executor = std::make_unique<folly::IOThreadPoolExecutor>(
-          requested_threads, requested_threads,
-          std::make_shared<folly::NamedThreadFactory>("RocksDBAsyncRead"),
-          event_base_manager.get());
-      event_base_manager_.Store(event_base_manager.release());
-      executor_.Store(new_executor.release());
-    } catch (const std::exception&) {
-      return;
-    }
-  }
-
-  port::Mutex mutex_;
-  Atomic<folly::EventBaseManager*> event_base_manager_{nullptr};
+          })};
   Atomic<folly::IOThreadPoolExecutor*> executor_{nullptr};
 };
 #endif  // USE_COROUTINES && FOLLY_HAS_LIBURING
