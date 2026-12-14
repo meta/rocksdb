@@ -8730,10 +8730,21 @@ void rocksdb_transaction_batched_multi_get_for_update_cf_slice(
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
     const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
     char** errs, const bool sorted_input) {
-  // Cast rocksdb_slice_t* to Slice* - they have identical memory layout
+  if (num_keys == 0) {
+    return;
+  }
+  Slice small_keys[32];
+  std::unique_ptr<Slice[]> large_keys;
+  Slice* keys = small_keys;
+  if (num_keys > std::size(small_keys)) {
+    large_keys = std::make_unique<Slice[]>(num_keys);
+    keys = large_keys.get();
+  }
+  for (size_t i = 0; i < num_keys; ++i) {
+    keys[i] = Slice(keys_list[i].data, keys_list[i].size);
+  }
   TransactionBatchedMultiGetForUpdate(txn, options, column_family, num_keys,
-                                      reinterpret_cast<const Slice*>(keys_list),
-                                      values, errs, sorted_input);
+                                      keys, values, errs, sorted_input);
 }
 
 void rocksdb_transactiondb_batched_multi_get_cf(

@@ -6,6 +6,7 @@
 #include "utilities/transactions/pessimistic_transaction.h"
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -197,7 +198,8 @@ inline Status WriteCommittedTxn::GetForUpdateImpl(
                                              value, exclusive, do_validate);
   }
 
-  Status s = ValidateReadTimestamp(read_options, column_family, do_validate);
+  Status s =
+      ValidateReadTimestamp(read_options.timestamp, column_family, do_validate);
   if (!s.ok()) {
     return s;
   }
@@ -216,11 +218,10 @@ inline Status WriteCommittedTxn::GetForUpdateImpl(
 }
 
 Status WriteCommittedTxn::ValidateReadTimestamp(
-    const ReadOptions& read_options, ColumnFamilyHandle* column_family,
+    const Slice* timestamp, ColumnFamilyHandle* column_family,
     bool do_validate) {
-  if (read_options.timestamp) {
-    Status s =
-        db_impl_->FailIfTsMismatchCf(column_family, *read_options.timestamp);
+  if (timestamp) {
+    Status s = db_impl_->FailIfTsMismatchCf(column_family, *timestamp);
     if (!s.ok()) {
       return s;
     }
@@ -229,50 +230,34 @@ Status WriteCommittedTxn::ValidateReadTimestamp(
   if (!s.ok()) {
     return s;
   }
-  if (read_options.timestamp) {
-    assert(read_options.timestamp->size() == sizeof(kMaxTxnTimestamp));
-    if (DecodeFixed64(read_options.timestamp->data()) != read_timestamp_) {
+  if (timestamp) {
+    assert(timestamp->size() == sizeof(kMaxTxnTimestamp));
+    if (DecodeFixed64(timestamp->data()) != read_timestamp_) {
       return Status::InvalidArgument("Must read from the same read_timestamp");
     }
   }
   return Status::OK();
 }
 
-void WriteCommittedTxn::MultiGetForUpdate(const ReadOptions& read_options,
-                                          ColumnFamilyHandle* column_family,
-                                          size_t num_keys, const Slice* keys,
-                                          PinnableSlice* values,
-                                          Status* statuses, bool sorted_input) {
-  column_family =
-      column_family ? column_family : db_impl_->DefaultColumnFamily();
-  if (!read_options.timestamp &&
-      column_family->GetComparator()->timestamp_size() == 0) {
-    TransactionBaseImpl::MultiGetForUpdate(read_options, column_family,
-                                           num_keys, keys, values, statuses,
-                                           sorted_input);
-    return;
+Status WriteCommittedTxn::PrepareMultiGetForUpdate(
+    ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+    ImplicitReadTimestamp& implicit_timestamp) {
+  column_family = column_family ? column_family : DefaultColumnFamily();
+  if (!timestamp && column_family->GetComparator()->timestamp_size() == 0) {
+    return Status::OK();
   }
-
-  const Status s = ValidateReadTimestamp(read_options, column_family,
-                                         /*do_validate=*/true);
+  Status s = ValidateReadTimestamp(timestamp, column_family,
+                                   /*do_validate=*/true);
   if (!s.ok()) {
-    for (size_t i = 0; i < num_keys; ++i) {
-      statuses[i] = s;
-    }
-    return;
+    return s;
   }
-
-  ReadOptions read_opts_copy = read_options;
-  char ts_buf[sizeof(kMaxTxnTimestamp)];
-  Slice ts;
-  if (!read_opts_copy.timestamp) {
-    EncodeFixed64(ts_buf, read_timestamp_);
-    ts = Slice(ts_buf, sizeof(ts_buf));
-    read_opts_copy.timestamp = &ts;
+  if (!timestamp) {
+    EncodeFixed64(implicit_timestamp.buffer, read_timestamp_);
+    implicit_timestamp.slice =
+        Slice(implicit_timestamp.buffer, sizeof(implicit_timestamp.buffer));
+    timestamp = &implicit_timestamp.slice;
   }
-  TransactionBaseImpl::MultiGetForUpdate(read_opts_copy, column_family,
-                                         num_keys, keys, values, statuses,
-                                         sorted_input);
+  return Status::OK();
 }
 
 Status WriteCommittedTxn::GetEntityForUpdate(const ReadOptions& read_options,

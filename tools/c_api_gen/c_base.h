@@ -3465,7 +3465,8 @@ extern ROCKSDB_LIBRARY_API void rocksdb_transaction_multi_get_for_update_cf(
 //   - error: values[i] is NULL and errs[i] holds the error message.
 // Free each non-NULL values[i] with rocksdb_pinnableslice_destroy() and each
 // non-NULL errs[i] with rocksdb_free(). sorted_input means the keys are
-// already sorted by the column family's comparator.
+// already sorted by the column family's comparator with timestamps ignored.
+// Keys must not include timestamps.
 extern ROCKSDB_LIBRARY_API void
 rocksdb_transaction_batched_multi_get_for_update_cf(
     rocksdb_transaction_t* txn, const rocksdb_readoptions_t* options,

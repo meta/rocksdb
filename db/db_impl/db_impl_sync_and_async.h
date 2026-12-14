@@ -547,11 +547,15 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
 DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
 (const ReadOptions& read_options, size_t start_key, size_t num_keys,
  autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys,
- SuperVersion* super_version, SequenceNumber snapshot, ReadCallback* callback) {
+ SuperVersion* super_version, SequenceNumber snapshot, ReadCallback* callback,
+ MultiGetReadStats* read_stats) {
 #if defined(WITHOUT_COROUTINES)
   PERF_CPU_TIMER_GUARD(get_cpu_nanos, immutable_db_options_.clock);
 #endif  // defined(WITHOUT_COROUTINES)
-  StopWatch sw(immutable_db_options_.clock, stats_, DB_MULTIGET);
+  StopWatch sw(immutable_db_options_.clock, read_stats ? nullptr : stats_,
+               DB_MULTIGET, Histograms::HISTOGRAM_ENUM_MAX,
+               read_stats ? read_stats->elapsed_micros : nullptr,
+               /*overwrite=*/false);
 
   assert(sorted_keys);
   assert(start_key + num_keys <= sorted_keys->size());
@@ -734,11 +738,12 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
     }
   }
 
-  RecordTick(stats_, NUMBER_MULTIGET_CALLS);
-  RecordTick(stats_, NUMBER_MULTIGET_KEYS_READ, num_keys);
-  RecordTick(stats_, NUMBER_MULTIGET_KEYS_FOUND, num_found);
-  RecordTick(stats_, NUMBER_MULTIGET_BYTES_READ, bytes_read);
-  RecordInHistogram(stats_, BYTES_PER_MULTIGET, bytes_read);
+  if (read_stats) {
+    read_stats->num_found += num_found;
+    read_stats->bytes_read += bytes_read;
+  } else {
+    RecordMultiGetReadStats(num_keys, num_found, bytes_read);
+  }
   PERF_COUNTER_ADD(multiget_read_bytes, bytes_read);
   PERF_TIMER_STOP(get_post_process_time);
 
@@ -899,7 +904,8 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
          cf_sv_pair_iter != cf_sv_pairs.end()) {
     s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
                  key_range_per_cf_iter->num_keys, &sorted_keys,
-                 cf_sv_pair_iter->super_version, lookup_seqnum, read_callback);
+                 cf_sv_pair_iter->super_version, lookup_seqnum, read_callback,
+                 /*read_stats=*/nullptr);
     if (!s.ok()) {
       break;
     }

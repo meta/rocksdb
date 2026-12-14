@@ -24,6 +24,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/utilities/secondary_index.h"
 #include "rocksdb/utilities/secondary_index_simple.h"
 #include "rocksdb/utilities/transaction.h"
@@ -204,6 +205,160 @@ TEST_P(TransactionTest, BatchedMultiGetForUpdateLockFailure) {
   ASSERT_OK(txn->Rollback());
 }
 
+TEST_P(TransactionTest, BatchedMultiGetForUpdateValueSizeSoftLimit) {
+  options.statistics = CreateDBStatistics();
+  options.statistics->set_stats_level(StatsLevel::kExceptDetailedTimers);
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "a"));
+  ASSERT_OK(db->Put(WriteOptions(), "c", "c"));
+  ASSERT_OK(db->Put(WriteOptions(), "d", "d"));
+  // Keep writes in the transaction's batch under every write policy.
+  TransactionOptions txn_options;
+  txn_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(
+      db->BeginTransaction(WriteOptions(), txn_options));
+  ASSERT_OK(txn->Put("b", "bbb"));
+  ASSERT_OK(txn->Put("e", "eee"));
+  ASSERT_OK(txn->Merge("c", "cccc"));
+
+  struct TestCase {
+    uint64_t limit;
+    std::array<Slice, 3> keys;
+    std::array<const char*, 3> expected;
+    bool sorted;
+    uint64_t db_keys_requested;
+    uint64_t db_keys_found;
+  };
+  const TestCase cases[] = {
+      // One oversized value can return. Skip pending DB and batch reads.
+      {2, {"a", "b", "e"}, {nullptr, "bbb", nullptr}, true, 0, 0},
+      // Only the remaining budget is available to the DB.
+      {3, {"b", "a", "d"}, {"bbb", "a", nullptr}, false, 2, 1},
+      // The final merged value crosses the budget, though its DB input fits.
+      {5, {"b", "c", "d"}, {"bbb", "c,cccc", nullptr}, true, 2, 1},
+      // Separate reads for the plain DB value and the merge base count as
+      // one call. Keep the merged value that crossed the limit.
+      {4, {"a", "b", "c"}, {"a", "bbb", "c,cccc"}, true, 2, 2},
+  };
+  for (const TestCase& test : cases) {
+    SCOPED_TRACE(test.limit);
+    ASSERT_OK(options.statistics->Reset());
+    ReadOptions read_options;
+    read_options.value_size_soft_limit = test.limit;
+    std::array<PinnableSlice, 3> values;
+    std::array<Status, 3> statuses;
+    txn->MultiGetForUpdate(read_options, nullptr, test.keys.size(),
+                           test.keys.data(), values.data(), statuses.data(),
+                           test.sorted);
+    for (size_t i = 0; i < statuses.size(); ++i) {
+      if (test.expected[i]) {
+        ASSERT_OK(statuses[i]);
+        EXPECT_EQ(values[i].ToString(), test.expected[i]);
+      } else {
+        EXPECT_EQ(statuses[i].code(), Status::Code::kAborted);
+        EXPECT_TRUE(values[i].empty());
+      }
+    }
+    const uint64_t db_calls = test.db_keys_requested == 0 ? 0 : 1;
+    EXPECT_EQ(db_calls,
+              options.statistics->getTickerCount(NUMBER_MULTIGET_CALLS));
+    EXPECT_EQ(test.db_keys_requested,
+              options.statistics->getTickerCount(NUMBER_MULTIGET_KEYS_READ));
+    EXPECT_EQ(test.db_keys_found,
+              options.statistics->getTickerCount(NUMBER_MULTIGET_KEYS_FOUND));
+    // Only DB values (one byte each) count, including the base of a merge.
+    EXPECT_EQ(test.db_keys_found,
+              options.statistics->getTickerCount(NUMBER_MULTIGET_BYTES_READ));
+    HistogramData bytes;
+    options.statistics->histogramData(BYTES_PER_MULTIGET, &bytes);
+    EXPECT_EQ(db_calls, bytes.count);
+    EXPECT_EQ(test.db_keys_found, bytes.sum);
+    HistogramData latency;
+    options.statistics->histogramData(DB_MULTIGET, &latency);
+    EXPECT_EQ(db_calls, latency.count);
+  }
+  ASSERT_OK(txn->Rollback());
+}
+
+TEST_P(TransactionTest, BatchedMultiGetForUpdateShrinkingMerge) {
+  options.merge_operator = MergeOperators::CreatePutOperator();
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "1234567"));
+  ASSERT_OK(db->Put(WriteOptions(), "c", "c"));
+  TransactionOptions txn_options;
+  txn_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(
+      db->BeginTransaction(WriteOptions(), txn_options));
+  ASSERT_OK(txn->Merge("a", "x"));
+  ASSERT_OK(txn->Put("b", "1234"));
+
+  // The base and the local value together exceed the limit; the final values
+  // fit, so the last DB key must still be read.
+  ReadOptions read_options;
+  read_options.value_size_soft_limit = 10;
+  for (bool sorted : {false, true}) {
+    const std::array<Slice, 3> keys = {sorted ? "a" : "c", "b",
+                                       sorted ? "c" : "a"};
+    const std::array<Slice, 3> expected = {sorted ? "x" : "c", "1234",
+                                           sorted ? "c" : "x"};
+    std::array<PinnableSlice, 3> values;
+    std::array<Status, 3> statuses;
+    txn->MultiGetForUpdate(read_options, nullptr, keys.size(), keys.data(),
+                           values.data(), statuses.data(), sorted);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_OK(statuses[i]);
+      EXPECT_EQ(values[i], expected[i]);
+    }
+  }
+  ASSERT_OK(txn->Rollback());
+}
+
+TEST_P(TransactionTest, BatchedMultiGetForUpdateFallback) {
+  ColumnFamilyHandle* cf = nullptr;
+  ASSERT_OK(
+      db->CreateColumnFamily(ColumnFamilyOptions(options), "fallback", &cf));
+  std::unique_ptr<ColumnFamilyHandle> cf_guard(cf);
+  ASSERT_OK(db->Put(WriteOptions(), cf, "z", "custom"));
+  ASSERT_OK(db->Put(WriteOptions(), "z", "default"));
+
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ReadOptions read_options;
+  read_options.io_activity = Env::IOActivity::kMultiGet;
+  txn->Transaction::MultiGetForUpdate(read_options, nullptr, 0, nullptr,
+                                      nullptr, nullptr, false);
+  const std::array<Slice, 2> keys{{"z", "missing"}};
+  const Slice timestamps[] = {Slice("", 0), Slice("unexpected")};
+  ColumnFamilyHandle* const cfs[] = {cf, nullptr};
+  for (ColumnFamilyHandle* column_family : cfs) {
+    SCOPED_TRACE(column_family ? "custom column family"
+                               : "default column family");
+    std::array<PinnableSlice, 2> values;
+    std::array<Status, 2> statuses;
+    // Call the base overload as a subclass without a batched override would.
+    for (const Slice& timestamp : timestamps) {
+      SCOPED_TRACE(timestamp.size());
+      read_options.timestamp = &timestamp;
+      txn->Transaction::MultiGetForUpdate(
+          read_options, column_family, keys.size(), keys.data(), values.data(),
+          statuses.data(), false);
+      for (const Status& status : statuses) {
+        EXPECT_EQ(status.code(), Status::Code::kInvalidArgument);
+      }
+      ASSERT_EQ(txn->GetNumKeys(), 0U);
+    }
+    read_options.timestamp = nullptr;
+    txn->Transaction::MultiGetForUpdate(read_options, column_family,
+                                        keys.size(), keys.data(), values.data(),
+                                        statuses.data(), false);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ(values[0].ToString(), column_family ? "custom" : "default");
+    ASSERT_EQ(statuses[1].code(), Status::Code::kNotFound);
+    ASSERT_EQ(txn->GetNumKeys(), 2U);
+    ASSERT_OK(txn->Rollback());
+  }
+  ASSERT_OK(db->DropColumnFamily(cf));
+}
+
 TEST_P(TransactionTest, BatchedMultiGetForUpdateValidation) {
   ASSERT_OK(db->Put(WriteOptions(), "a", "value"));
   const std::array<Slice, 2> keys{{"a", "a"}};
@@ -212,13 +367,6 @@ TEST_P(TransactionTest, BatchedMultiGetForUpdateValidation) {
   std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
   txn->MultiGetForUpdate(ReadOptions(), nullptr, 0, nullptr, nullptr, nullptr,
                          false);
-  // Third-party subclasses that do not override this API fail without locking.
-  txn->Transaction::MultiGetForUpdate(ReadOptions(), db->DefaultColumnFamily(),
-                                      keys.size(), keys.data(), values.data(),
-                                      statuses.data(), false);
-  for (const Status& status : statuses) {
-    ASSERT_EQ(status.code(), Status::Code::kNotSupported);
-  }
   ReadOptions read_options;
   read_options.io_activity = Env::IOActivity::kGet;
   txn->MultiGetForUpdate(read_options, db->DefaultColumnFamily(), keys.size(),
@@ -226,32 +374,37 @@ TEST_P(TransactionTest, BatchedMultiGetForUpdateValidation) {
   for (const Status& status : statuses) {
     ASSERT_EQ(status.code(), Status::Code::kInvalidArgument);
   }
-  // A timestamp on a column family without timestamps fails for every key,
-  // including with a null column family.
+  // Even an empty timestamp is invalid on a column family without timestamps.
   read_options.io_activity = Env::IOActivity::kUnknown;
   std::string ts_buf(sizeof(uint64_t), '\0');
-  Slice ts(ts_buf);
-  read_options.timestamp = &ts;
+  const Slice timestamps[] = {Slice("", 0), Slice(ts_buf)};
   ColumnFamilyHandle* const cfs[] = {db->DefaultColumnFamily(), nullptr};
-  for (ColumnFamilyHandle* cf : cfs) {
-    statuses.fill(Status::OK());
-    txn->MultiGetForUpdate(read_options, cf, keys.size(), keys.data(),
-                           values.data(), statuses.data(), false);
-    for (const Status& status : statuses) {
-      ASSERT_EQ(status.code(), Status::Code::kInvalidArgument);
+  for (const Slice& timestamp : timestamps) {
+    SCOPED_TRACE(timestamp.size());
+    read_options.timestamp = &timestamp;
+    for (ColumnFamilyHandle* cf : cfs) {
+      SCOPED_TRACE(cf == nullptr);
+      statuses.fill(Status::OK());
+      txn->MultiGetForUpdate(read_options, cf, keys.size(), keys.data(),
+                             values.data(), statuses.data(), false);
+      for (const Status& status : statuses) {
+        ASSERT_EQ(status.code(), Status::Code::kInvalidArgument);
+      }
     }
   }
   read_options.timestamp = nullptr;
-  // Neither failure above took a lock.
+  // None of the validation failures took a lock.
+  ASSERT_EQ(txn->GetNumKeys(), 0U);
   std::unique_ptr<Transaction> other(db->BeginTransaction(WriteOptions()));
   ASSERT_OK(other->Put("a", "other"));
   ASSERT_OK(other->Rollback());
 
   read_options.io_activity = Env::IOActivity::kMultiGet;
-  txn->MultiGetForUpdate(read_options, db->DefaultColumnFamily(), keys.size(),
-                         keys.data(), values.data(), statuses.data(), true);
-  for (const Status& status : statuses) {
-    ASSERT_OK(status);
+  txn->MultiGetForUpdate(read_options, nullptr, keys.size(), keys.data(),
+                         values.data(), statuses.data(), true);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    ASSERT_EQ(values[i].ToString(), "value");
   }
   txn->UndoGetForUpdate("a");
   ASSERT_EQ(other->Put("a", "other").code(), Status::Code::kTimedOut);

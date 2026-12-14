@@ -40,11 +40,13 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
     bool enable_validation;
     bool truncate_timestamp;
     Status::Code expected;
+    bool sorted_input = true;
+    bool check_fallback = false;
   };
   const TestCase cases[] = {
-      {25, 0, true, false, Status::Code::kOk},
+      {25, 0, true, false, Status::Code::kOk, false, true},
       {25, 25, true, false, Status::Code::kOk},
-      {25, 23, true, false, Status::Code::kInvalidArgument},
+      {25, 23, true, false, Status::Code::kInvalidArgument, true, true},
       {kMaxTxnTimestamp, 25, true, false, Status::Code::kInvalidArgument},
       {25, 25, true, true, Status::Code::kInvalidArgument},
       {23, 23, true, false, Status::Code::kBusy},
@@ -65,8 +67,11 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
       ASSERT_OK(writer->SetCommitTimestamp(24));
       ASSERT_OK(writer->Commit());
     }
-    for (bool sorted : {false, true}) {
-      SCOPED_TRACE(sorted);
+    for (bool fallback : {false, true}) {
+      if (fallback && !test_case.check_fallback) {
+        continue;
+      }
+      SCOPED_TRACE(fallback);
       std::unique_ptr<Transaction> txn(
           NewTxn(WriteOptions(), TransactionOptions()));
       if (test_case.validation_timestamp != kMaxTxnTimestamp) {
@@ -84,18 +89,28 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
       if (test_case.read_timestamp != 0) {
         read_options.timestamp = &timestamp;
       }
-      const std::array<Slice, 2> keys{{"key", "missing"}};
+      const bool sorted = test_case.sorted_input;
+      const std::array<Slice, 2> keys = {sorted ? "key" : "missing",
+                                         sorted ? "missing" : "key"};
       std::array<PinnableSlice, 2> values;
       std::array<Status, 2> statuses;
-      txn->MultiGetForUpdate(read_options, handles_[1], keys.size(),
-                             keys.data(), values.data(), statuses.data(),
-                             sorted);
-      ASSERT_EQ(statuses[0].code(), test_case.expected);
-      if (test_case.expected == Status::Code::kOk) {
-        ASSERT_EQ(values[0].ToString(), "value");
-        ASSERT_EQ(statuses[1].code(), Status::Code::kNotFound);
+      if (fallback) {
+        txn->Transaction::MultiGetForUpdate(
+            read_options, handles_[1], keys.size(), keys.data(), values.data(),
+            statuses.data(), false);
       } else {
-        ASSERT_EQ(statuses[1].code(), test_case.expected);
+        txn->MultiGetForUpdate(read_options, handles_[1], keys.size(),
+                               keys.data(), values.data(), statuses.data(),
+                               sorted);
+      }
+      const size_t found = sorted ? 0 : 1;
+      const size_t missing = 1 - found;
+      ASSERT_EQ(statuses[found].code(), test_case.expected);
+      if (test_case.expected == Status::Code::kOk) {
+        ASSERT_EQ(values[found].ToString(), "value");
+        ASSERT_EQ(statuses[missing].code(), Status::Code::kNotFound);
+      } else {
+        ASSERT_EQ(statuses[missing].code(), test_case.expected);
         if (test_case.expected == Status::Code::kInvalidArgument) {
           // Invalid timestamps must fail before acquiring any locks.
           std::unique_ptr<Transaction> other(

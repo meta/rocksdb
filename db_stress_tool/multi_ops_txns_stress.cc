@@ -634,35 +634,47 @@ Status MultiOpsTxnsStressTest::PrimaryKeyUpdateTxn(ThreadState* thread,
   ReadOptions ropts;
   ropts.rate_limiter_priority =
       FLAGS_rate_limit_user_ops ? Env::IO_USER : Env::IO_TOTAL;
-  std::string value;
-  s = txn->GetForUpdate(ropts, old_pk, &value);
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+  const Slice keys[] = {old_pk, new_pk};
+  PinnableSlice values[2];
+  Status statuses[2];
+  txn->MultiGetForUpdate(ropts, cf, 2, keys, values, statuses,
+                         /*sorted_input=*/false);
+  const bool new_key_found = statuses[1].ok();
+  s = std::move(statuses[0]);
   if (!s.ok()) {
     return s;
   }
-  std::string empty_value;
-  s = txn->GetForUpdate(ropts, new_pk, &empty_value);
-  if (s.ok()) {
-    assert(!empty_value.empty());
+  if (!new_key_found && !statuses[1].IsNotFound()) {
+    s = std::move(statuses[1]);
+    return s;
+  }
+  const uint64_t tracked_keys = txn->GetNumKeys();
+  if (tracked_keys != 2) {
+    fprintf(stderr, "MultiGetForUpdate tracked %" PRIu64 " of 2 primary keys\n",
+            tracked_keys);
+    fflush(stderr);
+    thread->shared->SafeTerminate();
+  }
+  if (new_key_found) {
+    assert(!values[1].empty());
     s = Status::Busy();
     return s;
-  } else if (!s.IsNotFound()) {
-    return s;
   }
 
-  auto result = Record::DecodePrimaryIndexValue(value);
-  s = std::get<0>(result);
+  uint32_t b = 0;
+  uint32_t c = 0;
+  std::tie(s, b, c) = Record::DecodePrimaryIndexValue(values[0]);
   if (!s.ok()) {
     return s;
   }
-  uint32_t b = std::get<1>(result);
-  uint32_t c = std::get<2>(result);
 
-  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
   s = txn->Delete(cf, old_pk, /*assume_tracked=*/true);
   if (!s.ok()) {
     return s;
   }
-  s = txn->Put(cf, new_pk, value, /*assume_tracked=*/true);
+  s = txn->Put(cf, new_pk, values[0], /*assume_tracked=*/true);
+  values[0].Reset();
   if (!s.ok()) {
     return s;
   }
@@ -964,17 +976,7 @@ Status MultiOpsTxnsStressTest::UpdatePrimaryIndexValueTxn(ThreadState* thread,
   ropts.rate_limiter_priority =
       FLAGS_rate_limit_user_ops ? Env::IO_USER : Env::IO_TOTAL;
   std::string value;
-  if (thread->rand.OneIn(2)) {
-    const Slice key(pk_str);
-    PinnableSlice pinned_value(&value);
-    txn->MultiGetForUpdate(ropts, db_->DefaultColumnFamily(), 1, &key,
-                           &pinned_value, &s, thread->rand.OneIn(2));
-    if (s.ok() && pinned_value.IsPinned()) {
-      value.assign(pinned_value.data(), pinned_value.size());
-    }
-  } else {
-    s = txn->GetForUpdate(ropts, pk_str, &value);
-  }
+  s = txn->GetForUpdate(ropts, pk_str, &value);
   if (!s.ok()) {
     return s;
   }

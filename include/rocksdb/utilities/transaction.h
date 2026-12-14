@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rocksdb/attribute_groups.h"
@@ -488,43 +489,6 @@ class Transaction {
       const ReadOptions& options, const std::vector<Slice>& keys,
       std::vector<std::string>* values) = 0;
 
-  // Batched MultiGetForUpdate for a single column family, with PinnableSlice
-  // results. Tracks keys for conflict validation and acquires exclusive locks
-  // for pessimistic transactions before reading, including missing keys. A lock
-  // or validation failure sets all statuses; acquired locks remain held.
-  // A null column_family selects the default column family.
-  //
-  // Keys are locked one at a time in input order, whether or not sorted_input
-  // is set. To reduce lock waits and deadlocks between transactions that lock
-  // overlapping keys, pass keys in a consistent order, such as sorted by the
-  // column family's comparator.
-  //
-  // Results preserve input order. keys, values, and statuses each have num_keys
-  // entries. sorted_input requires keys sorted by the column family's
-  // comparator; otherwise the result is undefined. Call Reset() on each value
-  // when finished to release pinned resources. io_activity must be kUnknown or
-  // kMultiGet.
-  //
-  // Timestamps: for a column family without timestamps,
-  // ReadOptions::timestamp must be unset. For a column family with timestamps
-  // (WRITE_COMMITTED only), if TransactionDBOptions::enable_udt_validation is
-  // true, SetReadTimestampForValidation() must have been called and the read
-  // uses that timestamp; if false, it must not have been called and the read
-  // uses kMaxTxnTimestamp. ReadOptions::timestamp, if set, must equal that
-  // timestamp. Otherwise every key gets InvalidArgument, and no key is locked
-  // or tracked.
-  //
-  // The default implementation returns NotSupported for every key.
-  virtual void MultiGetForUpdate(const ReadOptions& /*options*/,
-                                 ColumnFamilyHandle* /*column_family*/,
-                                 size_t num_keys, const Slice* /*keys*/,
-                                 PinnableSlice* /*values*/, Status* statuses,
-                                 bool /*sorted_input*/) {
-    for (size_t i = 0; i < num_keys; ++i) {
-      statuses[i] = Status::NotSupported("Batched MultiGetForUpdate");
-    }
-  }
-
   // Returns an iterator that will iterate on all keys in the default
   // column family including both keys in the DB and uncommitted keys in this
   // transaction.
@@ -857,6 +821,112 @@ class Transaction {
   }
 
   virtual uint64_t GetLastLogNumber() const { return log_number_; }
+
+ public:
+  // Append new virtual methods here to preserve existing vtable slots.
+
+  // Batched MultiGetForUpdate for a single column family, with PinnableSlice
+  // results. Tracks keys for conflict validation and acquires exclusive locks
+  // for pessimistic transactions before reading, including missing keys. A lock
+  // or conflict validation error sets every status to that error. Locks
+  // acquired for earlier keys stay held until commit or rollback unless
+  // released earlier, for example by UndoGetForUpdate() or
+  // RollbackToSavePoint(). A null column_family selects the default column
+  // family.
+  //
+  // Keys are locked one at a time in input order, whether or not sorted_input
+  // is set. To reduce lock waits and deadlocks between transactions that lock
+  // overlapping keys, pass keys in a consistent order, such as sorted by the
+  // column family's comparator.
+  //
+  // Results preserve input order. keys, values, and statuses each have num_keys
+  // entries. Keys must not include timestamps. Set sorted_input only when
+  // the keys are sorted using the column family's
+  // CompareWithoutTimestamp(a, false, b, false). Reset() or destroy any pinned
+  // values before closing the DB. io_activity must be kUnknown or kMultiGet.
+  // ReadOptions::value_size_soft_limit applies to values from both the
+  // transaction and the DB. The limit may abort keys out of input order.
+  //
+  // Timestamps: ReadOptions::timestamp must be unset for a column family
+  // without timestamps. Pessimistic transactions with timestamps require
+  // WRITE_COMMITTED. If TransactionDBOptions::enable_udt_validation is true,
+  // use SetReadTimestampForValidation() to set a timestamp below
+  // kMaxTxnTimestamp; the read uses that timestamp. Otherwise, leave the
+  // validation timestamp unset; the read uses kMaxTxnTimestamp.
+  // ReadOptions::timestamp, if set, must equal the timestamp used for the read.
+  // If these requirements are not met, every key gets InvalidArgument and no
+  // key is locked or tracked.
+  //
+  // For optimistic transactions, a timestamped column family causes every
+  // status to be set to NotSupported before any key is tracked, because
+  // optimistic conflict checking does not support timestamps.
+  //
+  // The default implementation validates timestamps before delegating to the
+  // vector overloads, which do not enforce the batch value size limit. It
+  // returns values in the PinnableSlices' buffers and uses the comparator for
+  // an explicit column family and GetIterator() to
+  // validate the default column family when no handle is given. Subclasses
+  // with additional timestamp rules must override PrepareMultiGetForUpdate().
+  virtual void MultiGetForUpdate(const ReadOptions& options,
+                                 ColumnFamilyHandle* column_family,
+                                 size_t num_keys, const Slice* keys,
+                                 PinnableSlice* values, Status* statuses,
+                                 bool /*sorted_input*/) {
+    if (num_keys == 0) {
+      return;
+    }
+    if (options.io_activity != Env::IOActivity::kUnknown &&
+        options.io_activity != Env::IOActivity::kMultiGet) {
+      const Status s = Status::InvalidArgument(
+          "MultiGetForUpdate requires io_activity kUnknown or kMultiGet");
+      for (size_t i = 0; i < num_keys; ++i) {
+        statuses[i] = s;
+      }
+      return;
+    }
+    ReadOptions read_options = options;
+    read_options.io_activity = Env::IOActivity::kUnknown;
+    ColumnFamilyHandle* resolved_cf = column_family;
+    ImplicitReadTimestamp implicit_timestamp;
+    const Status s = PrepareMultiGetForUpdate(
+        resolved_cf, read_options.timestamp, implicit_timestamp);
+    if (!s.ok()) {
+      for (size_t i = 0; i < num_keys; ++i) {
+        statuses[i] = s;
+      }
+      return;
+    }
+    const std::vector<Slice> key_vec(keys, keys + num_keys);
+    std::vector<std::string> value_vec;
+    std::vector<Status> status_vec =
+        column_family == nullptr
+            ? MultiGetForUpdate(read_options, key_vec, &value_vec)
+            : MultiGetForUpdate(
+                  read_options,
+                  std::vector<ColumnFamilyHandle*>(num_keys, column_family),
+                  key_vec, &value_vec);
+    for (size_t i = 0; i < num_keys; ++i) {
+      if (status_vec[i].ok()) {
+        values[i].Reset();
+        *values[i].GetSelf() = std::move(value_vec[i]);
+        values[i].PinSelf();
+      }
+      statuses[i] = std::move(status_vec[i]);
+    }
+  }
+
+ protected:
+  struct ImplicitReadTimestamp {
+    char buffer[sizeof(TxnTimestamp)];
+    Slice slice;
+  };
+
+  // Resolve a null column family and validate its timestamp requirements
+  // without locking or tracking keys. If an implicit timestamp is needed, set
+  // timestamp to point to implicit_timestamp.slice (owned by the caller).
+  virtual Status PrepareMultiGetForUpdate(
+      ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+      ImplicitReadTimestamp& implicit_timestamp);
 
  private:
   friend class PessimisticTransactionDB;

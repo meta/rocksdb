@@ -323,6 +323,10 @@ class TransactionBaseImpl : public Transaction {
     return db_->DefaultColumnFamily();
   }
 
+  Status PrepareMultiGetForUpdate(
+      ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+      ImplicitReadTimestamp& implicit_timestamp) override;
+
   template <typename IterType, typename ImplType,
             typename ErrorIteratorFuncType>
   std::unique_ptr<IterType> NewMultiCfIterator(

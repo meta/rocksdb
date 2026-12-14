@@ -6,6 +6,8 @@
 #include "utilities/transactions/transaction_base.h"
 
 #include <cinttypes>
+#include <memory>
+#include <optional>
 
 #include "db/attribute_group_iterator_impl.h"
 #include "db/coalescing_iterator.h"
@@ -14,6 +16,7 @@
 #include "logging/logging.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/status.h"
 #include "util/cast_util.h"
 #include "util/string_util.h"
@@ -471,6 +474,55 @@ std::vector<Status> TransactionBaseImpl::MultiGetForUpdate(
   return stat_list;
 }
 
+namespace {
+Status ValidateMultiGetForUpdateTimestamp(const ColumnFamilyHandle& cf,
+                                          const Slice* timestamp) {
+  const size_t ts_sz = cf.GetComparator()->timestamp_size();
+  if (!timestamp && ts_sz > 0) {
+    return Status::InvalidArgument(
+        "MultiGetForUpdate requires a read timestamp for column family " +
+        cf.GetName());
+  }
+  if (timestamp && (ts_sz == 0 || timestamp->size() != ts_sz)) {
+    return Status::InvalidArgument(
+        "MultiGetForUpdate timestamp does not match column family " +
+        cf.GetName());
+  }
+  return Status::OK();
+}
+}  // namespace
+
+Status Transaction::PrepareMultiGetForUpdate(
+    ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+    ImplicitReadTimestamp& /*implicit_timestamp*/) {
+  if (column_family) {
+    return ValidateMultiGetForUpdateTimestamp(*column_family, timestamp);
+  }
+  if (timestamp && timestamp->empty()) {
+    return Status::InvalidArgument("MultiGetForUpdate timestamp is empty");
+  }
+
+  // Creating the default column family's iterator validates the timestamp
+  // without locking or tracking keys. Use a memtable-only iterator and do
+  // not seek it so this check does not access SST files.
+  ReadOptions probe_options;
+  probe_options.timestamp = timestamp;
+  probe_options.read_tier = kMemtableTier;
+  const std::unique_ptr<Iterator> iterator(GetIterator(probe_options));
+  if (!iterator) {
+    return Status::NotSupported(
+        "Cannot validate timestamps for the default column family");
+  }
+  return iterator->status();
+}
+
+Status TransactionBaseImpl::PrepareMultiGetForUpdate(
+    ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+    ImplicitReadTimestamp& /*implicit_timestamp*/) {
+  column_family = column_family ? column_family : DefaultColumnFamily();
+  return ValidateMultiGetForUpdateTimestamp(*column_family, timestamp);
+}
+
 void TransactionBaseImpl::MultiGetForUpdate(const ReadOptions& read_options,
                                             ColumnFamilyHandle* column_family,
                                             size_t num_keys, const Slice* keys,
@@ -480,24 +532,17 @@ void TransactionBaseImpl::MultiGetForUpdate(const ReadOptions& read_options,
   if (num_keys == 0) {
     return;
   }
-  column_family = column_family ? column_family : db_->DefaultColumnFamily();
-  const size_t ts_sz = column_family->GetComparator()->timestamp_size();
+  const Slice* timestamp = read_options.timestamp;
+  ImplicitReadTimestamp implicit_timestamp;
   Status s;
   if (read_options.io_activity != Env::IOActivity::kUnknown &&
       read_options.io_activity != Env::IOActivity::kMultiGet) {
     s = Status::InvalidArgument(
         "MultiGetForUpdate requires io_activity kUnknown or kMultiGet");
-  } else if (read_options.timestamp == nullptr && ts_sz > 0) {
-    s = Status::InvalidArgument(
-        "MultiGetForUpdate requires a read timestamp for column family " +
-        column_family->GetName());
-  } else if (read_options.timestamp != nullptr &&
-             read_options.timestamp->size() != ts_sz) {
-    // Also covers a timestamp on a column family without timestamps.
-    s = Status::InvalidArgument(
-        "MultiGetForUpdate timestamp size does not match column family " +
-        column_family->GetName());
   } else {
+    s = PrepareMultiGetForUpdate(column_family, timestamp, implicit_timestamp);
+  }
+  if (s.ok()) {
     for (size_t i = 0; i < num_keys; ++i) {
       s = TryLock(column_family, keys[i], true /* read_only */,
                   true /* exclusive */);
@@ -513,8 +558,12 @@ void TransactionBaseImpl::MultiGetForUpdate(const ReadOptions& read_options,
     return;
   }
 
-  MultiGet(read_options, column_family, num_keys, keys, values, statuses,
-           sorted_input);
+  std::optional<ReadOptions> read_opts_with_ts;
+  if (timestamp != read_options.timestamp) {
+    read_opts_with_ts.emplace(read_options).timestamp = timestamp;
+  }
+  MultiGet(read_opts_with_ts ? *read_opts_with_ts : read_options, column_family,
+           num_keys, keys, values, statuses, sorted_input);
 }
 
 Iterator* TransactionBaseImpl::GetIterator(const ReadOptions& read_options) {

@@ -3,7 +3,10 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include "utilities/transactions/optimistic_transaction.h"
+
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -20,6 +23,7 @@
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/transaction_test_util.h"
+#include "util/coding.h"
 #include "util/crc32c.h"
 #include "util/random.h"
 
@@ -117,27 +121,150 @@ TEST_P(OptimisticTransactionTest, BatchedMultiGetForUpdate) {
 TEST_P(OptimisticTransactionTest, BatchedMultiGetForUpdateTimestamp) {
   ASSERT_OK(txn_db->Put(WriteOptions(), "b", "db"));
   std::string ts_buf(sizeof(uint64_t), '\0');
-  Slice ts(ts_buf);
-  ReadOptions read_options;
-  read_options.timestamp = &ts;
+  const Slice timestamps[] = {Slice("", 0), Slice(ts_buf)};
   const std::vector<Slice> keys{"b", "missing"};
   ColumnFamilyHandle* const cfs[] = {txn_db->DefaultColumnFamily(), nullptr};
-  for (ColumnFamilyHandle* cf : cfs) {
-    SCOPED_TRACE(cf == nullptr);
-    std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
-    std::vector<PinnableSlice> values(keys.size());
-    std::vector<Status> statuses(keys.size());
-    txn->MultiGetForUpdate(read_options, cf, keys.size(), keys.data(),
-                           values.data(), statuses.data(), false);
-    for (const Status& status : statuses) {
-      ASSERT_EQ(status.code(), Status::Code::kInvalidArgument);
+  for (const Slice& timestamp : timestamps) {
+    SCOPED_TRACE(timestamp.size());
+    ReadOptions read_options;
+    read_options.timestamp = &timestamp;
+    for (ColumnFamilyHandle* cf : cfs) {
+      SCOPED_TRACE(cf == nullptr);
+      std::unique_ptr<Transaction> txn(
+          txn_db->BeginTransaction(WriteOptions()));
+      std::vector<PinnableSlice> values(keys.size());
+      std::vector<Status> statuses(keys.size());
+      txn->MultiGetForUpdate(read_options, cf, keys.size(), keys.data(),
+                             values.data(), statuses.data(), false);
+      for (const Status& status : statuses) {
+        ASSERT_EQ(status.code(), Status::Code::kInvalidArgument);
+      }
+      // The failure did not track the keys, so a concurrent write does not
+      // conflict.
+      ASSERT_EQ(txn->GetNumKeys(), 0U);
+      ASSERT_OK(txn_db->Put(WriteOptions(), "missing", "changed"));
+      ASSERT_OK(txn->Commit());
+      ASSERT_OK(txn_db->Delete(WriteOptions(), "missing"));
     }
-    // The failure did not track the keys, so a concurrent write does not
-    // conflict.
-    ASSERT_OK(txn_db->Put(WriteOptions(), "missing", "changed"));
-    ASSERT_OK(txn->Commit());
-    ASSERT_OK(txn_db->Delete(WriteOptions(), "missing"));
   }
+}
+
+TEST_P(OptimisticTransactionTest, BatchedMultiGetForUpdateLegacyFallback) {
+  class LegacyFallbackTxn : public OptimisticTransaction {
+   public:
+    using OptimisticTransaction::OptimisticTransaction;
+
+   private:
+    // Use the public base's preflight, as subclasses that only implement the
+    // vector overloads would.
+    Status PrepareMultiGetForUpdate(
+        ColumnFamilyHandle*& cf, const Slice*& timestamp,
+        ImplicitReadTimestamp& implicit_timestamp) override {
+      return Transaction::PrepareMultiGetForUpdate(cf, timestamp,
+                                                   implicit_timestamp);
+    }
+  };
+
+  const std::array<Slice, 2> keys{{"key", "missing"}};
+  std::string ts_buf;
+  PutFixed64(&ts_buf, 25);
+  const Slice timestamp(ts_buf);
+  const Slice empty_timestamp("", 0);
+  const Slice* const timestamps[] = {nullptr, &empty_timestamp, &timestamp};
+  auto check_fallback = [&](Transaction& txn, ColumnFamilyHandle* cf,
+                            const Slice* valid_timestamp) {
+    SCOPED_TRACE(cf ? cf->GetName() : "default column family");
+    for (const Slice* ts : timestamps) {
+      SCOPED_TRACE(ts ? ts->ToString(true) : "unset");
+      ReadOptions read_options;
+      read_options.timestamp = ts;
+      std::array<PinnableSlice, 2> values;
+      std::array<Status, 2> statuses;
+      txn.Transaction::MultiGetForUpdate(read_options, cf, keys.size(),
+                                         keys.data(), values.data(),
+                                         statuses.data(), false);
+      if (ts == valid_timestamp) {
+        ASSERT_OK(statuses[0]);
+        EXPECT_EQ(values[0], "value");
+        EXPECT_EQ(statuses[1].code(), Status::Code::kNotFound);
+        EXPECT_EQ(txn.GetNumKeys(), 2U);
+      } else {
+        for (const Status& status : statuses) {
+          EXPECT_EQ(status.code(), Status::Code::kInvalidArgument);
+        }
+        EXPECT_EQ(txn.GetNumKeys(), 0U);
+      }
+      ASSERT_OK(txn.Rollback());
+    }
+  };
+
+  {
+    LegacyFallbackTxn legacy_txn(txn_db.get(), WriteOptions(),
+                                 OptimisticTransactionOptions());
+    ASSERT_OK(txn_db->Put(WriteOptions(), keys[0], "value"));
+    ASSERT_NO_FATAL_FAILURE(check_fallback(legacy_txn, nullptr, nullptr));
+
+    // An explicit handle must take precedence over the untimestamped default.
+    ColumnFamilyOptions cf_options(options);
+    cf_options.comparator = BytewiseComparatorWithU64Ts();
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(txn_db->CreateColumnFamily(cf_options, "timestamped", &handle));
+    std::unique_ptr<ColumnFamilyHandle> cf(handle);
+    ASSERT_OK(
+        txn_db->Put(WriteOptions(), cf.get(), keys[0], timestamp, "value"));
+    ASSERT_NO_FATAL_FAILURE(check_fallback(legacy_txn, cf.get(), &timestamp));
+  }
+
+  txn_db.reset();
+  ASSERT_OK(DestroyDB(dbname, options));
+  options.comparator = BytewiseComparatorWithU64Ts();
+  ASSERT_NO_FATAL_FAILURE(Reopen());
+  ASSERT_OK(txn_db->Put(WriteOptions(), txn_db->DefaultColumnFamily(), keys[0],
+                        timestamp, "value"));
+  LegacyFallbackTxn txn(txn_db.get(), WriteOptions(),
+                        OptimisticTransactionOptions());
+  ASSERT_NO_FATAL_FAILURE(check_fallback(txn, nullptr, &timestamp));
+}
+
+TEST_P(OptimisticTransactionTest,
+       BatchedMultiGetForUpdateRejectsTimestampedCF) {
+  auto check_rejection = [&](ColumnFamilyHandle* cf) {
+    SCOPED_TRACE(cf ? cf->GetName() : "null handle");
+    std::string ts_buf;
+    PutFixed64(&ts_buf, 25);
+    const Slice timestamp(ts_buf);
+    const Slice* const timestamps[] = {nullptr, &timestamp};
+    const std::array<Slice, 2> keys{{"key1", "key2"}};
+    std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+    for (const Slice* ts : timestamps) {
+      SCOPED_TRACE(ts != nullptr);
+      ReadOptions read_options;
+      read_options.timestamp = ts;
+      std::array<PinnableSlice, 2> values;
+      std::array<Status, 2> statuses;
+      txn->MultiGetForUpdate(read_options, cf, keys.size(), keys.data(),
+                             values.data(), statuses.data(), false);
+      for (const Status& status : statuses) {
+        ASSERT_EQ(status.code(), Status::Code::kNotSupported);
+      }
+      ASSERT_EQ(txn->GetNumKeys(), 0U);
+    }
+  };
+
+  {
+    ColumnFamilyOptions cf_options(options);
+    cf_options.comparator = BytewiseComparatorWithU64Ts();
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(txn_db->CreateColumnFamily(cf_options, "timestamped", &handle));
+    std::unique_ptr<ColumnFamilyHandle> cf(handle);
+    ASSERT_NO_FATAL_FAILURE(check_rejection(cf.get()));
+  }
+
+  txn_db.reset();
+  ASSERT_OK(DestroyDB(dbname, options));
+  options.comparator = BytewiseComparatorWithU64Ts();
+  ASSERT_NO_FATAL_FAILURE(Reopen());
+  ASSERT_NO_FATAL_FAILURE(check_rejection(nullptr));
 }
 
 TEST_P(OptimisticTransactionTest, SuccessTest) {
