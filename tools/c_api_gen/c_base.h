@@ -632,16 +632,14 @@ extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_cf_slice(
  * separately.
  *
  * column_families[i] is the handle for key i's column family and must belong to
- * db. Use the same handle object for all keys of one column family. All arrays
- * have num_keys entries, and results are returned in input order, including
- * duplicates. For num_keys == 0, the arrays may be NULL.
+ * db. Use the same handle object for all keys of one column family. Keys may
+ * be in any order. All arrays have num_keys entries, and results are returned
+ * in input order, including duplicates. For num_keys == 0, the arrays may be
+ * NULL.
  *
- * If sorted_input is true, sort keys by ascending column family ID (see
- * rocksdb_column_family_handle_get_id()), then by each column family's
- * comparator without timestamps. Otherwise RocksDB sorts internally. Keys do
- * not include timestamps. One read timestamp from options applies to the whole
- * batch, so it cannot mix column families with and without user-defined
- * timestamps.
+ * Keys do not include timestamps. One read timestamp from options applies to
+ * the whole batch, so it cannot mix column families with and without
+ * user-defined timestamps.
  *
  * For a hit, values[i] owns the value and errs[i] is NULL.
  * rocksdb_pinnableslice_value() returns borrowed bytes and their length; do not
@@ -654,14 +652,14 @@ extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_multi_cf(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
     const char* const* keys_list, const size_t* keys_list_sizes,
-    rocksdb_pinnableslice_t** values, char** errs, const bool sorted_input);
+    rocksdb_pinnableslice_t** values, char** errs);
 
 /* Same as rocksdb_batched_multi_get_multi_cf() with a slice array for keys. */
 extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_multi_cf_slice(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
     const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
-    char** errs, const bool sorted_input);
+    char** errs);
 
 /*
  * Result states returned by rocksdb_pinnable_multi_get_result().
@@ -677,6 +675,10 @@ enum {
  * Runs a batched MultiGet for one column family and returns one owner for all
  * pinned values and error messages. Result indexes match the input key order,
  * including duplicate keys.
+ *
+ * Destroy the batch with rocksdb_pinnable_multi_get_destroy() before closing
+ * db and, if the column family has been dropped, before destroying its last
+ * handle.
  *
  * If sorted_input is nonzero, keys must be sorted using the column family's
  * comparator.
@@ -694,8 +696,7 @@ rocksdb_pinnable_multi_get_count(const rocksdb_pinnable_multi_get_t* multi_get);
  * Returns the result state at index. For a found value, value and value_size
  * describe borrowed value bytes. For an error, error and error_size describe a
  * borrowed null-terminated error message. The borrowed data remains valid until
- * rocksdb_pinnable_multi_get_destroy() is called. The batch must be destroyed
- * before closing the DB used to create it.
+ * rocksdb_pinnable_multi_get_destroy() is called.
  *
  * Unused outputs are set to NULL and zero. An index greater than or equal to
  * rocksdb_pinnable_multi_get_count() returns
@@ -3500,6 +3501,41 @@ rocksdb_transactiondb_batched_multi_get_cf_slice(
     rocksdb_column_family_handle_t* column_family, size_t num_keys,
     const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
     char** errs, const bool sorted_input);
+
+/*
+ * Reads keys across column families using TransactionDB. Unlike
+ * rocksdb_transactiondb_batched_multi_get_cf(), each key can have a different
+ * column family. Unlike rocksdb_transactiondb_multi_get_cf(), each found key
+ * gets a pinnable slice instead of a malloc() copy, so callers can release
+ * each value independently.
+ *
+ * The input, output and ownership rules of rocksdb_batched_multi_get_multi_cf()
+ * apply. Each handle must belong to txn_db. Use the same handle object for all
+ * keys of one column family. Destroy each slice before closing txn_db and
+ * before destroying the last handle of its dropped column family.
+ *
+ * Only WriteCommitted supports column families with user-defined timestamps.
+ * Keys do not include timestamps. One read timestamp from options applies to
+ * the whole batch, so it cannot mix column families with and without
+ * timestamps. This call does not return timestamps.
+ *
+ * WritePrepared and WriteUnprepared read one key at a time; use a snapshot in
+ * options for a consistent view across keys.
+ */
+extern ROCKSDB_LIBRARY_API void
+rocksdb_transactiondb_batched_multi_get_multi_cf(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    rocksdb_pinnableslice_t** values, char** errs);
+
+/* Same as rocksdb_transactiondb_batched_multi_get_multi_cf() with slices. */
+extern ROCKSDB_LIBRARY_API void
+rocksdb_transactiondb_batched_multi_get_multi_cf_slice(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
+    char** errs);
 
 #include "c_api_gen/c_generated_transactiondb_subset.h.inc"
 

@@ -3157,19 +3157,18 @@ void rocksdb_batched_multi_get_cf_slice(
   delete[] statuses;
 }
 
-static void rocksdb_batched_multi_get_multi_cf_impl(
-    rocksdb_t* db, const rocksdb_readoptions_t* options,
+static void BatchedMultiGetMultiCF(
+    DB* db, const ReadOptions& options,
     rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
-    const Slice* keys, rocksdb_pinnableslice_t** values, char** errs,
-    bool sorted_input) {
+    const Slice* keys, rocksdb_pinnableslice_t** values, char** errs) {
   std::unique_ptr<ColumnFamilyHandle*[]> cfs(new ColumnFamilyHandle*[num_keys]);
   std::unique_ptr<PinnableSlice[]> value_slices(new PinnableSlice[num_keys]);
   std::unique_ptr<Status[]> statuses(new Status[num_keys]);
   for (size_t i = 0; i < num_keys; ++i) {
     cfs[i] = column_families[i]->rep;
   }
-  db->rep->MultiGet(options->rep, num_keys, cfs.get(), keys, value_slices.get(),
-                    statuses.get(), sorted_input);
+  db->MultiGet(options, num_keys, cfs.get(), keys, value_slices.get(),
+               statuses.get(), /*sorted_input=*/false);
 
   for (size_t i = 0; i < num_keys; ++i) {
     values[i] = nullptr;
@@ -3182,38 +3181,53 @@ static void rocksdb_batched_multi_get_multi_cf_impl(
   }
 }
 
-void rocksdb_batched_multi_get_multi_cf(
-    rocksdb_t* db, const rocksdb_readoptions_t* options,
+static void BatchedMultiGetMultiCFWithKeySizes(
+    DB* db, const ReadOptions& options,
     rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
     const char* const* keys_list, const size_t* keys_list_sizes,
-    rocksdb_pinnableslice_t** values, char** errs, const bool sorted_input) {
-  if (num_keys == 0) {
-    return;
-  }
+    rocksdb_pinnableslice_t** values, char** errs) {
   std::unique_ptr<Slice[]> keys(new Slice[num_keys]);
   for (size_t i = 0; i < num_keys; ++i) {
     keys[i] = Slice(keys_list[i], keys_list_sizes[i]);
   }
-  rocksdb_batched_multi_get_multi_cf_impl(db, options, column_families,
-                                          num_keys, keys.get(), values, errs,
-                                          sorted_input);
+  BatchedMultiGetMultiCF(db, options, column_families, num_keys, keys.get(),
+                         values, errs);
+}
+
+static void BatchedMultiGetMultiCFWithSlices(
+    DB* db, const ReadOptions& options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
+    char** errs) {
+  std::unique_ptr<Slice[]> keys(new Slice[num_keys]);
+  for (size_t i = 0; i < num_keys; ++i) {
+    keys[i] = Slice(keys_list[i].data, keys_list[i].size);
+  }
+  BatchedMultiGetMultiCF(db, options, column_families, num_keys, keys.get(),
+                         values, errs);
+}
+
+void rocksdb_batched_multi_get_multi_cf(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    rocksdb_pinnableslice_t** values, char** errs) {
+  if (num_keys != 0) {
+    BatchedMultiGetMultiCFWithKeySizes(db->rep, options->rep, column_families,
+                                       num_keys, keys_list, keys_list_sizes,
+                                       values, errs);
+  }
 }
 
 void rocksdb_batched_multi_get_multi_cf_slice(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
     const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
-    char** errs, const bool sorted_input) {
-  if (num_keys == 0) {
-    return;
+    char** errs) {
+  if (num_keys != 0) {
+    BatchedMultiGetMultiCFWithSlices(db->rep, options->rep, column_families,
+                                     num_keys, keys_list, values, errs);
   }
-  std::unique_ptr<Slice[]> keys(new Slice[num_keys]);
-  for (size_t i = 0; i < num_keys; ++i) {
-    keys[i] = Slice(keys_list[i].data, keys_list[i].size);
-  }
-  rocksdb_batched_multi_get_multi_cf_impl(db, options, column_families,
-                                          num_keys, keys.get(), values, errs,
-                                          sorted_input);
 }
 
 rocksdb_pinnable_multi_get_t* rocksdb_batched_multi_get_pinned_cf(
@@ -13754,6 +13768,29 @@ void rocksdb_transactiondb_batched_multi_get_cf_slice(
 
   delete[] value_slices;
   delete[] statuses;
+}
+
+void rocksdb_transactiondb_batched_multi_get_multi_cf(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    rocksdb_pinnableslice_t** values, char** errs) {
+  if (num_keys != 0) {
+    BatchedMultiGetMultiCFWithKeySizes(txn_db->rep, options->rep,
+                                       column_families, num_keys, keys_list,
+                                       keys_list_sizes, values, errs);
+  }
+}
+
+void rocksdb_transactiondb_batched_multi_get_multi_cf_slice(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
+    char** errs) {
+  if (num_keys != 0) {
+    BatchedMultiGetMultiCFWithSlices(txn_db->rep, options->rep, column_families,
+                                     num_keys, keys_list, values, errs);
+  }
 }
 
 void rocksdb_transaction_set_commit_timestamp(rocksdb_transaction_t* txn,

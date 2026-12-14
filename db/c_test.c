@@ -240,6 +240,24 @@ static void CheckPinnableMultiGetError(
   CheckCondition(strstr(error, expected) != NULL);
 }
 
+static void CheckPinnableSliceValues(size_t count,
+                                     rocksdb_pinnableslice_t* const* values,
+                                     char* const* errs,
+                                     const char* const* expected) {
+  for (size_t i = 0; i < count; ++i) {
+    CheckNoError(errs[i]);
+    if (expected[i] == NULL) {
+      CheckCondition(values[i] == NULL);
+    } else {
+      size_t size;
+      CheckCondition(values[i] != NULL);
+      const char* value = rocksdb_pinnableslice_value(values[i], &size);
+      CheckEqual(expected[i], value, size);
+    }
+    rocksdb_pinnableslice_destroy(values[i]);
+  }
+}
+
 static void CheckTxnDBBatchedMultiGet(rocksdb_transactiondb_t* db,
                                       const rocksdb_readoptions_t* options,
                                       rocksdb_column_family_handle_t* cf,
@@ -269,24 +287,65 @@ static void CheckTxnDBBatchedMultiGet(rocksdb_transactiondb_t* db,
         rocksdb_transactiondb_batched_multi_get_cf(db, options, cf, 4, keys,
                                                    sizes, values, errs, sorted);
       }
-      for (size_t i = 0; i < 4; ++i) {
-        CheckNoError(errs[i]);
-        if (expected[i] == NULL) {
-          CheckCondition(values[i] == NULL);
-        } else {
-          size_t size;
-          CheckCondition(values[i] != NULL);
-          const char* value = rocksdb_pinnableslice_value(values[i], &size);
-          CheckEqual(expected[i], value, size);
-        }
-        rocksdb_pinnableslice_destroy(values[i]);
-      }
+      CheckPinnableSliceValues(4, values, errs, expected);
     }
   }
   rocksdb_transactiondb_batched_multi_get_cf(db, options, cf, 0, NULL, NULL,
                                              NULL, NULL, false);
   rocksdb_transactiondb_batched_multi_get_cf_slice(db, options, cf, 0, NULL,
                                                    NULL, NULL, true);
+}
+
+static void CheckTxnDBBatchedMultiGetMultiCF(
+    rocksdb_transactiondb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* handles, const char* expected_a) {
+  // Both key formats run with the handles in column family ID order and in
+  // reverse order. Key "a" is "default" in handles[0] and changes from "old"
+  // to "new" in handles[1] when the transaction commits.
+  const char* keys[2] = {"a", "a"};
+  const size_t sizes[2] = {1, 1};
+  const rocksdb_slice_t key_slices[2] = {{"a", 1}, {"a", 1}};
+  rocksdb_column_family_handle_t* reversed[2] = {handles[1], handles[0]};
+  for (int reverse = 0; reverse <= 1; ++reverse) {
+    rocksdb_column_family_handle_t* const* cfs = reverse ? reversed : handles;
+    const char* expected[2] = {reverse ? expected_a : "default",
+                               reverse ? "default" : expected_a};
+    for (int slices = 0; slices <= 1; ++slices) {
+      rocksdb_pinnableslice_t* values[2];
+      char* errs[2];
+      if (slices) {
+        rocksdb_transactiondb_batched_multi_get_multi_cf_slice(
+            db, options, cfs, 2, key_slices, values, errs);
+      } else {
+        rocksdb_transactiondb_batched_multi_get_multi_cf(
+            db, options, cfs, 2, keys, sizes, values, errs);
+      }
+      CheckPinnableSliceValues(2, values, errs, expected);
+    }
+  }
+}
+
+static void CheckTxnDBBatchedMultiGetSstResults(
+    rocksdb_transactiondb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* handles) {
+  char* err = NULL;
+  rocksdb_flushoptions_t* flush_options = rocksdb_flushoptions_create();
+  rocksdb_flushoptions_set_wait(flush_options, 1);
+  rocksdb_transactiondb_flush_cf(db, flush_options, handles[0], &err);
+  CheckNoError(err);
+  rocksdb_flushoptions_destroy(flush_options);
+
+  // The first two results read the same key from the SST just flushed.
+  rocksdb_column_family_handle_t* cfs[3] = {handles[0], handles[0], handles[1]};
+  const rocksdb_slice_t keys[3] = {{"a", 1}, {"a", 1}, {"a", 1}};
+  const char* expected[3] = {"default", "default", "old"};
+  rocksdb_pinnableslice_t* values[3];
+  char* errs[3];
+  rocksdb_transactiondb_batched_multi_get_multi_cf_slice(db, options, cfs, 3,
+                                                         keys, values, errs);
+  CheckCondition(values[0] != values[1]);
+  // This checks and destroys each result before reading the next one.
+  CheckPinnableSliceValues(3, values, errs, expected);
 }
 
 static void TestTxnDBBatchedMultiGet(void) {
@@ -300,24 +359,34 @@ static void TestTxnDBBatchedMultiGet(void) {
   snprintf(path, sizeof(path), "%s/rocksdb_c_test-batched-txn-%" PRIu64,
            GetTempDir(), GetTestId());
   rocksdb_options_set_create_if_missing(options, 1);
+  rocksdb_options_set_create_missing_column_families(options, 1);
   rocksdb_transaction_options_set_skip_prepare(to, 0);
+  const char* cf_names[2] = {"default", "batched"};
+  const rocksdb_options_t* cf_options[2] = {options, options};
   for (int policy = rocksdb_txndb_write_policy_write_committed;
-       policy <= rocksdb_txndb_write_policy_write_prepared; ++policy) {
+       policy <= rocksdb_txndb_write_policy_write_unprepared; ++policy) {
     rocksdb_destroy_db(options, path, &err);
     CheckNoError(err);
     rocksdb_transactiondb_options_set_write_policy(dbo, policy);
-    rocksdb_transactiondb_t* db =
-        rocksdb_transactiondb_open(options, dbo, path, &err);
+    rocksdb_column_family_handle_t* handles[2];
+    rocksdb_transactiondb_t* db = rocksdb_transactiondb_open_column_families(
+        options, dbo, path, 2, cf_names, cf_options, handles, &err);
     CheckNoError(err);
-    rocksdb_column_family_handle_t* cf =
-        rocksdb_transactiondb_create_column_family(db, options, "batched",
-                                                   &err);
+    rocksdb_column_family_handle_t* cf = handles[1];
+    rocksdb_transactiondb_put_cf(db, wo, handles[0], "a", 1, "default", 7,
+                                 &err);
     CheckNoError(err);
     rocksdb_transactiondb_put_cf(db, wo, cf, "a", 1, "old", 3, &err);
     CheckNoError(err);
     rocksdb_transactiondb_put_cf(db, wo, cf, "b", 1, "", 0, &err);
     CheckNoError(err);
     CheckTxnDBBatchedMultiGet(db, ro, cf, "old");
+    CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "old");
+    CheckTxnDBBatchedMultiGetSstResults(db, ro, handles);
+    rocksdb_transactiondb_batched_multi_get_multi_cf(db, ro, NULL, 0, NULL,
+                                                     NULL, NULL, NULL);
+    rocksdb_transactiondb_batched_multi_get_multi_cf_slice(db, ro, NULL, 0,
+                                                           NULL, NULL, NULL);
 
     rocksdb_transaction_t* txn = rocksdb_transaction_begin(db, wo, to, NULL);
     rocksdb_transaction_set_name(txn, "batched", 7, &err);
@@ -326,16 +395,19 @@ static void TestTxnDBBatchedMultiGet(void) {
     CheckNoError(err);
     rocksdb_transaction_prepare(txn, &err);
     CheckNoError(err);
-    // WRITE_PREPARED puts the new value in the base DB before commit. Reads
-    // must go through TransactionDB to keep that value invisible.
+    // WritePrepared and WriteUnprepared put the new value in the base DB
+    // before commit. Reads must go through TransactionDB to keep it invisible.
     CheckTxnDBBatchedMultiGet(db, ro, cf, "old");
+    CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "old");
     const rocksdb_snapshot_t* snapshot =
         rocksdb_transactiondb_create_snapshot(db);
     rocksdb_transaction_commit(txn, &err);
     CheckNoError(err);
     CheckTxnDBBatchedMultiGet(db, ro, cf, "new");
+    CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "new");
     rocksdb_readoptions_set_snapshot(ro, snapshot);
     CheckTxnDBBatchedMultiGet(db, ro, cf, "old");
+    CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "old");
     rocksdb_readoptions_set_snapshot(ro, NULL);
     rocksdb_transactiondb_release_snapshot(db, snapshot);
     // A timestamp on a non-timestamped column family must return an error,
@@ -360,6 +432,7 @@ static void TestTxnDBBatchedMultiGet(void) {
     }
     rocksdb_readoptions_set_timestamp(ro, NULL, 0);
     rocksdb_transaction_destroy(txn);
+    rocksdb_column_family_handle_destroy(handles[0]);
     rocksdb_column_family_handle_destroy(cf);
     rocksdb_transactiondb_close(db);
     rocksdb_destroy_db(options, path, &err);
@@ -3503,62 +3576,57 @@ int main(int argc, char** argv) {
 
       // Earlier writes through handles[1] set "box" to "c", put an empty value
       // at "empty", and left a failing merge at "merge-error".
-      // cases[] is sorted by column family ID, then by key. The slice variant
-      // uses this order; the pointer-and-size variant uses unsorted_order.
+      // Both key formats use the same unsorted cases to check that each
+      // result is returned at the original input position.
       const struct {
         rocksdb_column_family_handle_t* cf;
         rocksdb_slice_t key;
         const char* value;
         const char* error;
       } cases[] = {
-          {handles[0], {"box", 3}, "default", NULL},
-          {handles[1], {"box", 3}, "c", NULL},
-          {handles[1], {"box", 3}, "c", NULL},
-          {handles[1], {"empty", 5}, "", NULL},
           {handles[1], {"merge-error", 11}, NULL, "Merge operator failed"},
+          {handles[1], {"box", 3}, "c", NULL},
           {handles[1], {"missing", 7}, NULL, NULL},
+          {handles[0], {"box", 3}, "default", NULL},
+          {handles[1], {"empty", 5}, "", NULL},
+          {handles[1], {"box", 3}, "c", NULL},
       };
-      const size_t unsorted_order[] = {4, 1, 5, 0, 3, 2};
       enum { num_keys = sizeof(cases) / sizeof(cases[0]) };
-      for (int sorted = 0; sorted <= 1; ++sorted) {
-        rocksdb_column_family_handle_t* cfs[num_keys];
-        const char* key_data[num_keys];
-        size_t key_sizes[num_keys];
-        rocksdb_slice_t key_slices[num_keys];
+      rocksdb_column_family_handle_t* cfs[num_keys];
+      const char* key_data[num_keys];
+      size_t key_sizes[num_keys];
+      rocksdb_slice_t key_slices[num_keys];
+      for (size_t j = 0; j < num_keys; ++j) {
+        cfs[j] = cases[j].cf;
+        key_slices[j] = cases[j].key;
+        key_data[j] = key_slices[j].data;
+        key_sizes[j] = key_slices[j].size;
+      }
+      for (int slices = 0; slices <= 1; ++slices) {
         rocksdb_pinnableslice_t* values[num_keys];
         char* errors[num_keys];
-        for (size_t j = 0; j < num_keys; ++j) {
-          const size_t index = sorted ? j : unsorted_order[j];
-          cfs[j] = cases[index].cf;
-          key_slices[j] = cases[index].key;
-          key_data[j] = key_slices[j].data;
-          key_sizes[j] = key_slices[j].size;
-        }
-
-        if (sorted) {
-          rocksdb_batched_multi_get_multi_cf_slice(
-              db, roptions, cfs, num_keys, key_slices, values, errors, true);
+        if (slices) {
+          rocksdb_batched_multi_get_multi_cf_slice(db, roptions, cfs, num_keys,
+                                                   key_slices, values, errors);
         } else {
-          rocksdb_batched_multi_get_multi_cf(db, roptions, cfs, num_keys,
-                                             key_data, key_sizes, values,
-                                             errors, false);
+          rocksdb_batched_multi_get_multi_cf(
+              db, roptions, cfs, num_keys, key_data, key_sizes, values, errors);
         }
 
         for (size_t j = 0; j < num_keys; ++j) {
-          const size_t index = sorted ? j : unsorted_order[j];
-          if (cases[index].error != NULL) {
+          if (cases[j].error != NULL) {
             CheckCondition(errors[j] != NULL);
-            CheckCondition(strstr(errors[j], cases[index].error) != NULL);
+            CheckCondition(strstr(errors[j], cases[j].error) != NULL);
             rocksdb_free(errors[j]);
           } else {
             CheckNoError(errors[j]);
           }
-          if (cases[index].value != NULL) {
+          if (cases[j].value != NULL) {
             size_t value_size;
             CheckCondition(values[j] != NULL);
             const char* value =
                 rocksdb_pinnableslice_value(values[j], &value_size);
-            CheckEqual(cases[index].value, value, value_size);
+            CheckEqual(cases[j].value, value, value_size);
             rocksdb_pinnableslice_destroy(values[j]);
           } else {
             CheckCondition(values[j] == NULL);
@@ -3567,9 +3635,9 @@ int main(int argc, char** argv) {
       }
 
       rocksdb_batched_multi_get_multi_cf(db, roptions, NULL, 0, NULL, NULL,
-                                         NULL, NULL, false);
+                                         NULL, NULL);
       rocksdb_batched_multi_get_multi_cf_slice(db, roptions, NULL, 0, NULL,
-                                               NULL, NULL, true);
+                                               NULL, NULL);
 
       // Flush the default column family's box to an SST. Destroying one
       // result must leave the duplicate result from the same SST readable.
@@ -3585,7 +3653,7 @@ int main(int argc, char** argv) {
       rocksdb_pinnableslice_t* sst_values[3];
       char* sst_errors[3];
       rocksdb_batched_multi_get_multi_cf_slice(
-          db, roptions, sst_cfs, 3, sst_keys, sst_values, sst_errors, true);
+          db, roptions, sst_cfs, 3, sst_keys, sst_values, sst_errors);
       for (size_t j = 0; j < 3; ++j) {
         CheckNoError(sst_errors[j]);
         CheckCondition(sst_values[j] != NULL);
