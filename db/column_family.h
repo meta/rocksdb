@@ -307,14 +307,29 @@ Status CheckConcurrentWritesSupported(const ColumnFamilyOptions& cf_options);
 Status CheckCFPathsSupported(const DBOptions& db_options,
                              const ColumnFamilyOptions& cf_options);
 
-// Returns NotSupported when `has_blob_indirection` is true and `style` is
-// kCompactionStyleFIFO, because blob indirection does not support FIFO
-// compaction. ColumnFamilyData::ValidateOptions() calls it for one CF.
+// Returns the num_levels that SanitizeCfOptions() gives a CF with these
+// options: at least one level, at least two for leveled compaction, and at
+// least three for universal compaction with ingest behind. SanitizeCfOptions()
+// calls it, so the two cannot disagree. Validation calls it on the raw options
+// of DB::Open() and CreateColumnFamily(), so that it gives the same answer as
+// later checks on the sanitized options. `db_allow_ingest_behind` is
+// DBOptions::allow_ingest_behind.
+int SanitizedNumLevels(const ColumnFamilyOptions& cf_options,
+                       bool db_allow_ingest_behind);
+
+// Checks that blob indirection supports the compaction style and the level
+// count of a CF. When `has_blob_indirection` is true, returns NotSupported for
+// kCompactionStyleFIFO and when `num_levels` is 1 (the definition explains
+// why). `num_levels` is the sanitized level count (SanitizedNumLevels()).
+// ColumnFamilyData::ValidateOptions() calls it for one CF.
 Status CheckBlobIndirectionCompactionStyle(CompactionStyle style,
+                                           int num_levels,
                                            bool has_blob_indirection);
 // Runs the check above for each CF of an open request. Read-only and secondary
 // opens call it, because they do not call ValidateOptions().
+// `db_allow_ingest_behind` is DBOptions::allow_ingest_behind.
 Status CheckBlobIndirectionCompactionStyle(
+    bool db_allow_ingest_behind,
     const std::vector<ColumnFamilyDescriptor>& column_families);
 
 ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
