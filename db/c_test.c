@@ -3501,6 +3501,10 @@ int main(int argc, char** argv) {
       rocksdb_put_cf(db, woptions, handles[0], "box", 3, "default", 7, &err);
       CheckNoError(err);
 
+      // Earlier writes through handles[1] set "box" to "c", put an empty value
+      // at "empty", and left a failing merge at "merge-error".
+      // cases[] is sorted by column family ID, then by key. The slice variant
+      // uses this order; the pointer-and-size variant uses unsorted_order.
       const struct {
         rocksdb_column_family_handle_t* cf;
         rocksdb_slice_t key;
@@ -3517,7 +3521,7 @@ int main(int argc, char** argv) {
       const size_t unsorted_order[] = {4, 1, 5, 0, 3, 2};
       enum { num_keys = sizeof(cases) / sizeof(cases[0]) };
       for (int sorted = 0; sorted <= 1; ++sorted) {
-        const rocksdb_column_family_handle_t* cfs[num_keys];
+        rocksdb_column_family_handle_t* cfs[num_keys];
         const char* key_data[num_keys];
         size_t key_sizes[num_keys];
         rocksdb_slice_t key_slices[num_keys];
@@ -3566,6 +3570,37 @@ int main(int argc, char** argv) {
                                          NULL, NULL, false);
       rocksdb_batched_multi_get_multi_cf_slice(db, roptions, NULL, 0, NULL,
                                                NULL, NULL, true);
+
+      // Flush the default column family's box to an SST. Destroying one
+      // result must leave the duplicate result from the same SST readable.
+      rocksdb_flushoptions_t* sst_flush_options = rocksdb_flushoptions_create();
+      rocksdb_flushoptions_set_wait(sst_flush_options, 1);
+      rocksdb_flush_cf(db, sst_flush_options, handles[0], &err);
+      CheckNoError(err);
+      rocksdb_flushoptions_destroy(sst_flush_options);
+
+      rocksdb_column_family_handle_t* sst_cfs[] = {handles[0], handles[0],
+                                                   handles[1]};
+      const rocksdb_slice_t sst_keys[] = {{"box", 3}, {"box", 3}, {"box", 3}};
+      rocksdb_pinnableslice_t* sst_values[3];
+      char* sst_errors[3];
+      rocksdb_batched_multi_get_multi_cf_slice(
+          db, roptions, sst_cfs, 3, sst_keys, sst_values, sst_errors, true);
+      for (size_t j = 0; j < 3; ++j) {
+        CheckNoError(sst_errors[j]);
+        CheckCondition(sst_values[j] != NULL);
+      }
+      CheckCondition(sst_values[0] != sst_values[1]);
+      rocksdb_pinnableslice_destroy(sst_values[0]);
+      size_t value_size;
+      const char* value =
+          rocksdb_pinnableslice_value(sst_values[1], &value_size);
+      CheckEqual("default", value, value_size);
+      rocksdb_pinnableslice_destroy(sst_values[1]);
+      value = rocksdb_pinnableslice_value(sst_values[2], &value_size);
+      CheckEqual("c", value, value_size);
+      rocksdb_pinnableslice_destroy(sst_values[2]);
+
       rocksdb_delete_cf(db, woptions, handles[0], "box", 3, &err);
       CheckNoError(err);
     }
