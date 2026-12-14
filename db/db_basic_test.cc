@@ -102,6 +102,10 @@
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
 #include "utilities/merge_operators.h"
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#include "rocksdb/coro_db.h"
+#endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -2987,6 +2991,50 @@ TEST_P(DBBasicGetWithParam, Snapshot) {
 #if USE_COROUTINES
 INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,
                         testing::Bool());
+
+TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
+  // A fresh FileSystem, so its read executor is not started yet.
+  std::shared_ptr<FileSystem> fs;
+  ASSERT_OK(FileSystem::CreateFromString(ConfigOptions(), "posix://", &fs));
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  Options options = CurrentOptions();
+  options.env = env.get();
+  options.max_open_files = -1;
+  options.read_io_executor_threads = 0;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  Defer close_db([this]() { Close(); });
+  ASSERT_OK(Put("key", "value"));
+  // Opens the table file while the FileSystem has no read executor.
+  ASSERT_OK(Flush());
+  ASSERT_EQ(fs->GetReadExecutor(), nullptr);
+
+  fs->SetReadIOExecutorThreads(1);
+  if (fs->GetReadExecutor() == nullptr) {
+    ROCKSDB_GTEST_BYPASS("Needs a read executor");
+    return;
+  }
+  int coroutine_read_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync",
+      [&](void*) { ++coroutine_read_count; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_point([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+  std::string value;
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(db_.get(), read_options, "key", &value)));
+  ASSERT_EQ(value, "value");
+  ASSERT_GT(coroutine_read_count, 0);
+  // Fell back to synchronous reads, which don't use the EventBaseManager.
+  if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) > 0) {
+    ROCKSDB_GTEST_BYPASS("Needs io_uring");
+  }
+}
 #else
 INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,
                         testing::Values(false));
