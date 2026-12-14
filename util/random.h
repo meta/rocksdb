@@ -30,10 +30,13 @@ class Random {
 
   uint32_t seed_;
 
-  static uint32_t GoodSeed(uint32_t s) { return (s & M) != 0 ? (s & M) : 1; }
+  static uint32_t GoodSeed(uint32_t s) {
+    s &= M;
+    return (s == 0 || s == M) ? 1 : s;
+  }
 
  public:
-  // This is the largest value that can be returned from Next()
+  // Inclusive upper bound for Next().
   enum : uint32_t { kMaxNext = M };
 
   explicit Random(uint32_t s) : seed_(GoodSeed(s)) {}
