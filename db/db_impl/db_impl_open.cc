@@ -461,9 +461,11 @@ Status DBImpl::Recover(
   std::vector<std::string> files_in_dbname;
   if (read_only) {
     // Read-only opens (DBImplReadOnly and CompactedDBImpl) do not call
-    // ValidateOptions(), so the blob indirection FIFO check runs here, once per
-    // CF. Secondary opens run it in OpenAsSecondaryImpl().
-    Status s = CheckBlobIndirectionCompactionStyle(column_families);
+    // ValidateOptions(), so the blob indirection compaction style and level
+    // check runs here, once per CF. Secondary opens run it in
+    // OpenAsSecondaryImpl().
+    Status s = CheckBlobIndirectionCompactionStyle(
+        immutable_db_options_.allow_ingest_behind, column_families);
     if (!s.ok()) {
       return s;
     }
@@ -2261,6 +2263,9 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           dbname_ /* db_name */);
       Version* version = cfd->current();
       version->Ref();
+      tboptions.track_blob_reference_classification =
+          UsesBlobIndirection(mutable_cf_options_copy, version->storage_info());
+      tboptions.collect_blob_reference_metadata = false;
       TableProperties temp_table_proerties;
       s = BuildTable(
           dbname_, versions_.get(), immutable_db_options_, tboptions,
