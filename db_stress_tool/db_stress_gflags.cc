@@ -580,6 +580,62 @@ DEFINE_bool(
     "[Integrated BlobDB] Enable writing large values to separate blob files.");
 
 DEFINE_bool(
+    enable_blob_indirection,
+    ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions().enable_blob_indirection,
+    "[Integrated BlobDB] Give new blob values a stable identity so that "
+    "indirect blob GC can relocate them without rewriting SSTs.");
+
+DEFINE_uint64(blob_indirection_max_references_per_sst,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .blob_indirection_max_references_per_sst,
+              "[Integrated BlobDB] With enable_blob_indirection, the most blob "
+              "references one compaction output SST takes before a new output "
+              "starts at the next user key.");
+
+DEFINE_bool(pin_blob_relocation_location_blocks,
+            ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                .pin_blob_relocation_location_blocks,
+            "[Integrated BlobDB] With enable_blob_indirection, keep the "
+            "location blocks of each relocation file in memory while its "
+            "reader is open.");
+
+DEFINE_double(indirect_blob_gc_garbage_ratio,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .indirect_blob_gc_garbage_ratio,
+              "[Integrated BlobDB] With enable_blob_indirection, the smallest "
+              "garbage ratio of a blob file or relocation file that indirect "
+              "blob GC rewrites, in (0, 1].");
+
+DEFINE_uint64(indirect_blob_gc_read_coalesce_bytes,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .indirect_blob_gc_read_coalesce_bytes,
+              "[Integrated BlobDB] With enable_blob_indirection, the largest "
+              "gap between two live values for which indirect blob GC still "
+              "reads both values with one I/O. One read is at most 1 MB. 0 "
+              "reads each value on its own.");
+
+DEFINE_bool(allow_setting_blob_indirection_dynamically, false,
+            "[Integrated BlobDB] Let SetOptions turn enable_blob_indirection "
+            "on and off while the test runs.");
+
+DEFINE_uint64(blob_indirection_route_retirement_batch_size, 0,
+              "[Integrated BlobDB] Debug builds only. Route retirement (in the "
+              "background census job) writes its MANIFEST edit when it can "
+              "delete a full batch of routes, when it picked a full batch and "
+              "can delete at least half of it, or when routes have waited 10 "
+              "minutes. 0 keeps the RocksDB batch size (64). A value from 1 "
+              "to 64 sets the batch size: with 1, each run of route "
+              "retirement removes at once every picked route it can delete, "
+              "so route retirement and its kill point run in short stress "
+              "tests. Larger values also exercise the deferral rules.");
+
+DEFINE_bool(blob_indirection_require_gc, false,
+            "[Integrated BlobDB] Fail the run if no indirect blob GC collected "
+            "an input file. The count includes input files that held no live "
+            "value. Requires --statistics and --enable_blob_indirection or "
+            "--allow_setting_blob_indirection_dynamically.");
+
+DEFINE_bool(
     enable_blob_direct_write,
     ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions().enable_blob_direct_write,
     "[Integrated BlobDB] Enable direct-write blob file creation on "

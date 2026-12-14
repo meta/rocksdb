@@ -1100,8 +1100,7 @@ struct AdvancedColumnFamilyOptions {
   // Dynamically changeable through the SetOptions() API
   bool enable_blob_files = false;
 
-  // Experimental, and not complete yet. Option validation returns NotSupported
-  // for this option until the rest of the feature is in place.
+  // Experimental.
   //
   // Purpose: let indirect blob GC move the live values out of a blob file that
   // has a lot of garbage without rewriting the SSTs that point to them. When
@@ -1114,8 +1113,7 @@ struct AdvancedColumnFamilyOptions {
   // and a later compaction rewrites them with the exact list. See
   // db/blob/blob_reference_metadata.h for how it works.
   //
-  // Requirements and limits (option validation checks these after the
-  // NotSupported check above):
+  // Requirements and limits (option validation checks these):
   //   - enable_blob_files must be true (else InvalidArgument).
   //   - The table format must be block-based (else NotSupported).
   //   - enable_blob_direct_write must be false (else NotSupported).
@@ -1142,6 +1140,9 @@ struct AdvancedColumnFamilyOptions {
   //   - The FIFO and one-level limits: DB::Open(), DB::OpenForReadOnly(),
   //     DB::OpenAsSecondary() and opens with best_efforts_recovery = true
   //     reject such a column family with FIFO or with one level.
+  // For the same reason, RocksDB releases that do not know the blob
+  // indirection format cannot open such a DB, also after the option is turned
+  // off.
   //
   // Indirect blob GC writes moved values into relocation files. Blob files and
   // relocation files that hold no live value are removed from the MANIFEST by
