@@ -1105,10 +1105,10 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
       global_edit.SetMinLogNumberToKeep(new_log_num);
       persist_global_edit = true;
     }
-    // Mirror the monotonicity guard in db_impl_files.cc:
-    // PrecomputeWalDeletionEdit emits DeleteWalsBefore only when the
-    // marker actually advances the WalSet's existing min. Skipping
-    // this guard would let a stale-replay edit regress WalSet state.
+    // Mirror the monotonicity guard in VersionSet::FillWalEdit(), which
+    // emits DeleteWalsBefore only when the marker actually advances the
+    // WalSet's existing min. Skipping this guard would let a stale-replay
+    // edit regress WalSet state.
     if (immutable_db_options_.track_and_verify_wals_in_manifest &&
         new_log_num > versions_->GetWalSet().GetMinWalNumberToKeep()) {
       global_edit.DeleteWalsBefore(new_log_num);
@@ -5739,10 +5739,14 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       }
       if (sync_wal_dir) {
         mutex_.Unlock();
-        // Not kNewFileSynced, with which btrfs skips the directory fsync,
-        // because the WAL itself might not be synced.
-        s = directories_.GetWalDir()->FsyncWithDirOptions(IOOptions(), nullptr,
-                                                          DirFsyncOptions());
+        IOOptions io_options;
+        s = WritableFileWriter::PrepareIOOptions(write_options, io_options);
+        if (s.ok()) {
+          // Not kNewFileSynced, with which btrfs skips the directory fsync,
+          // because the WAL itself might not be synced.
+          s = directories_.GetWalDir()->FsyncWithDirOptions(io_options, nullptr,
+                                                            DirFsyncOptions());
+        }
         mutex_.Lock();
         if (s.ok()) {
           InstrumentedMutexLock wl(&wal_write_mutex_);
@@ -5793,7 +5797,8 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       // The dropped column family may have held the oldest WAL still needed.
       // Without this, that WAL would be kept until the next flush commit. It
       // does not need to be in the same MANIFEST write as the drop, and the
-      // drop has happened, so a failure here only sets a background error.
+      // drop has happened, so a failure here does not fail the drop. An I/O
+      // error sets a background error.
       //
       // TODO: Consider setting min_log_number_to_keep in the drop's own
       // MANIFEST record instead, as flush commits do, especially if/when
@@ -5803,9 +5808,15 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       Status wal_s = versions_->LogAndApplyMinLogNumberToKeep(
           &logs_with_prep_tracker_, read_options, write_options, &mutex_,
           directories_.GetDbDir());
-      if (!wal_s.ok() && versions_->io_status().IsIOError()) {
-        error_handler_.SetBGError(versions_->io_status(),
-                                  BackgroundErrorReason::kManifestWrite);
+      if (!wal_s.ok()) {
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "Failed recording min_log_number_to_keep after "
+                       "dropping column family with id %u: %s",
+                       cfd->GetID(), wal_s.ToString().c_str());
+        if (versions_->io_status().IsIOError()) {
+          error_handler_.SetBGError(versions_->io_status(),
+                                    BackgroundErrorReason::kManifestWrite);
+        }
       }
     }
     bg_cv_.SignalAll();

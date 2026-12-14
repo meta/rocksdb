@@ -1544,7 +1544,7 @@ class VersionSet {
 
   // Commits flush results, like LogAndApply(). edit_lists[i] holds the flush
   // edits of cfds[i], which commit the flush of its memtables up to and
-  // including newest_flushed_memtables[i] (nullptr if none). The last edit of
+  // including newest_committed_memtables[i] (nullptr if none). The last edit of
   // edit_lists.back() is `wal_edit`, an otherwise empty edit. `wal_edit` is
   // completed in the MANIFEST write that includes it, after every earlier
   // MANIFEST write has been applied, with the resulting min_log_number_to_keep
@@ -1556,7 +1556,7 @@ class VersionSet {
   Status LogAndApplyFlushResults(
       const autovector<ColumnFamilyData*>& cfds,
       const autovector<autovector<VersionEdit*>>& edit_lists,
-      const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables,
+      const autovector<const ReadOnlyMemTable*>& newest_committed_memtables,
       VersionEdit* wal_edit, LogsWithPrepTracker* prep_tracker,
       const ReadOptions& read_options, const WriteOptions& write_options,
       InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
@@ -1818,8 +1818,12 @@ class VersionSet {
   // Sets the number of the WAL that new writes go to. A write not yet in a
   // memtable is in this WAL or a newer one, because a WAL switch first waits
   // for pending memtable writes. So a column family with no unflushed data
-  // needs no older WAL. Zero, the initial value, keeps
-  // LogAndApplyFlushResults() from relying on it.
+  // needs no older WAL. The exception is a transaction commit that adds its
+  // data as memtables (commit_bypass_memtable): it adds them one column family
+  // at a time, can release the DB mutex in between, and its data is in the WAL
+  // of its prepare. The prepared transaction tracker keeps that WAL until the
+  // commit returns. Zero, the initial value, keeps LogAndApplyFlushResults()
+  // from relying on this.
   // REQUIRES: DB mutex held.
   void SetCurrentWalNumber(uint64_t wal_number) {
     cur_wal_number_ = wal_number;
@@ -1835,7 +1839,15 @@ class VersionSet {
   // deleted, although we still use `min_log_number_to_keep_` to determine when
   // to delete a WAL file.
   uint64_t MinLogNumberWithUnflushedData() const {
-    return PreComputeMinLogNumberWithUnflushedData(nullptr);
+    uint64_t min_log_num = std::numeric_limits<uint64_t>::max();
+    for (auto cfd : *column_family_set_) {
+      // It's safe to ignore dropped column families here:
+      // cfd->IsDropped() becomes true after the drop is persisted in MANIFEST.
+      if (min_log_num > cfd->GetLogNumber() && !cfd->IsDropped()) {
+        min_log_num = cfd->GetLogNumber();
+      }
+    }
+    return min_log_num;
   }
 
   // Returns the minimum log number which still has data not flushed to any SST
@@ -1852,23 +1864,6 @@ class VersionSet {
           cfd->IsEmpty() ? new_log_number_for_empty_cf : cfd->GetLogNumber();
       if (min_log_num > num && !cfd->IsDropped()) {
         min_log_num = num;
-      }
-    }
-    return min_log_num;
-  }
-  // Returns the minimum log number which still has data not flushed to any SST
-  // file, except data from `cfd_to_skip`.
-  uint64_t PreComputeMinLogNumberWithUnflushedData(
-      const ColumnFamilyData* cfd_to_skip) const {
-    uint64_t min_log_num = std::numeric_limits<uint64_t>::max();
-    for (auto cfd : *column_family_set_) {
-      if (cfd == cfd_to_skip) {
-        continue;
-      }
-      // It's safe to ignore dropped column families here:
-      // cfd->IsDropped() becomes true after the drop is persisted in MANIFEST.
-      if (min_log_num > cfd->GetLogNumber() && !cfd->IsDropped()) {
-        min_log_num = cfd->GetLogNumber();
       }
     }
     return min_log_num;
@@ -2334,7 +2329,7 @@ class VersionSet {
     VersionEdit* wal_edit;
     LogsWithPrepTracker* prep_tracker;
     // Parallel to the column families of the call
-    const autovector<const ReadOnlyMemTable*>* newest_flushed_memtables;
+    const autovector<const ReadOnlyMemTable*>* newest_committed_memtables;
   };
   // Per column family, the log numbers set by the edits so far in the
   // MANIFEST write being prepared.
@@ -2346,7 +2341,9 @@ class VersionSet {
     BatchLogNumbers log_numbers;
     // Per column family, the newest memtable whose flush is committed.
     // Memtables commit oldest first, so the older memtables are committed too.
-    autovector<const ReadOnlyMemTable*> newest_flushed_memtables;
+    autovector<const ReadOnlyMemTable*> newest_committed_memtables;
+    // The largest min_log_number_to_keep filled in so far
+    uint64_t min_log_number_to_keep = 0;
   };
 
   Status LogAndApplyImpl(
@@ -2364,15 +2361,22 @@ class VersionSet {
   static uint64_t LogNumberAfterBatch(const ColumnFamilyData& cfd,
                                       const BatchLogNumbers& batch_log_numbers);
   // The min_log_number_to_keep for recovery after the edits in
-  // `batch_updates`. `prep_tracker` is required with allow_2pc.
+  // `batch_updates`: the minimum, over live column families, of
+  // - the current WAL (see SetCurrentWalNumber()) for a column family whose
+  //   mutable memtable is empty and whose immutable memtables are all
+  //   committed by `batch_updates`, or else
+  // - its log number after `batch_updates`,
+  // and, with allow_2pc, of the WALs of prepares that the prepared
+  // transaction tracker holds or that memtables not committed by
+  // `batch_updates` reference. `prep_tracker` is required with allow_2pc.
   // REQUIRES: DB mutex held.
   uint64_t ComputeMinLogNumberToKeep(const BatchUpdates& batch_updates,
                                      LogsWithPrepTracker* prep_tracker) const;
   // Sets the WAL fields of `wal_edit_to_fill.wal_edit` for recovery after the
-  // edits in `batch_updates`.
+  // edits in `*batch_updates`, never lower than an earlier record.
   // REQUIRES: DB mutex held.
   void FillWalEdit(const WalEditToFill& wal_edit_to_fill,
-                   const BatchUpdates& batch_updates) const;
+                   BatchUpdates* batch_updates) const;
 
   void LogAndApplyCFHelper(VersionEdit* edit,
                            SequenceNumber* max_last_sequence);

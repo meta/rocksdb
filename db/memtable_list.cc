@@ -924,15 +924,16 @@ void MemTableList::RemoveMemTablesOrRestoreFlags(
 }
 
 uint64_t MemTableList::PrecomputeMinLogContainingPrepSection(
-    const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables) const {
+    const autovector<const ReadOnlyMemTable*>& newest_committed_memtables)
+    const {
   uint64_t min_log = 0;
 
   // From the newest memtable
   for (auto& m : current_->memlist_) {
-    if (std::find(newest_flushed_memtables.begin(),
-                  newest_flushed_memtables.end(),
-                  m) != newest_flushed_memtables.end()) {
-      // It and the older memtables are flushed
+    if (std::find(newest_committed_memtables.begin(),
+                  newest_committed_memtables.end(),
+                  m) != newest_committed_memtables.end()) {
+      // It and the older memtables are committed
       break;
     }
 
@@ -946,13 +947,14 @@ uint64_t MemTableList::PrecomputeMinLogContainingPrepSection(
   return min_log;
 }
 
-bool MemTableList::HasUnflushedData(
-    const autovector<const ReadOnlyMemTable*>& newest_flushed_memtables) const {
+bool MemTableList::HasMemTableNotCommitted(
+    const autovector<const ReadOnlyMemTable*>& newest_committed_memtables)
+    const {
   const auto& memlist = current_->memlist_;
   return !memlist.empty() &&
-         std::find(newest_flushed_memtables.begin(),
-                   newest_flushed_memtables.end(),
-                   memlist.front()) == newest_flushed_memtables.end();
+         std::find(newest_committed_memtables.begin(),
+                   newest_committed_memtables.end(),
+                   memlist.front()) == newest_committed_memtables.end();
 }
 
 // Commit a successful atomic flush in the manifest file.
@@ -1008,7 +1010,7 @@ Status InstallMemtableAtomicFlushResults(
   Status s;
 
   autovector<autovector<VersionEdit*>> edit_lists;
-  autovector<const ReadOnlyMemTable*> newest_flushed_memtables;
+  autovector<const ReadOnlyMemTable*> newest_committed_memtables;
   uint32_t num_entries = 0;
   for (const auto mems : mems_list) {
     assert(mems != nullptr);
@@ -1017,7 +1019,7 @@ Status InstallMemtableAtomicFlushResults(
     edits.emplace_back((*mems)[0]->GetEdits());
     ++num_entries;
     edit_lists.emplace_back(edits);
-    newest_flushed_memtables.push_back(mems->back());
+    newest_committed_memtables.push_back(mems->back());
   }
 
   VersionEdit wal_edit;
@@ -1037,11 +1039,59 @@ Status InstallMemtableAtomicFlushResults(
     assert(0 == num_entries);
   }
 
+  std::vector<bool> removed(num, false);
+  const auto remove_committed = [&](size_t i) {
+    if (removed[i] || cfds[i]->IsDropped()) {
+      return;
+    }
+    removed[i] = true;
+    auto* imm = (imm_lists == nullptr) ? cfds[i]->imm() : imm_lists->at(i);
+    imm->InstallNewVersion();
+    for (auto m : *mems_list[i]) {
+      assert(m->GetFileNumber() > 0);
+      uint64_t mem_id = m->GetID();
+
+      const VersionEdit* const edit = m->GetEdits();
+      assert(edit);
+
+      if (edit->GetBlobFileAdditions().empty()) {
+        ROCKS_LOG_BUFFER(log_buffer,
+                         "[%s] Level-0 commit table #%" PRIu64
+                         ": memtable #%" PRIu64 " done",
+                         cfds[i]->GetName().c_str(), m->GetFileNumber(),
+                         mem_id);
+      } else {
+        ROCKS_LOG_BUFFER(log_buffer,
+                         "[%s] Level-0 commit table #%" PRIu64
+                         " (+%zu blob files)"
+                         ": memtable #%" PRIu64 " done",
+                         cfds[i]->GetName().c_str(), m->GetFileNumber(),
+                         edit->GetBlobFileAdditions().size(), mem_id);
+      }
+
+      imm->current_->Remove(m, to_delete);
+      imm->UpdateCachedValuesFromMemTableListVersion();
+      imm->ResetTrimHistoryNeeded();
+    }
+  };
+  // Another thread can write the MANIFEST for this call, and the next MANIFEST
+  // write can be prepared before this thread wakes up. Removing the committed
+  // memtables as part of the write keeps that one from counting them as not
+  // committed, which would keep their WALs (see HasMemTableNotCommitted()).
+  std::vector<std::function<void(const Status&)>> manifest_wcbs;
+  manifest_wcbs.reserve(num);
+  for (size_t i = 0; i != num; ++i) {
+    manifest_wcbs.emplace_back([&remove_committed, i](const Status& status) {
+      if (status.ok() || status.IsColumnFamilyDropped()) {
+        remove_committed(i);
+      }
+    });
+  }
+
   // this can release and reacquire the mutex.
-  s = vset->LogAndApplyFlushResults(cfds, edit_lists, newest_flushed_memtables,
-                                    &wal_edit, prep_tracker, read_options,
-                                    write_options, mu, db_directory,
-                                    /*manifest_wcbs=*/{});
+  s = vset->LogAndApplyFlushResults(
+      cfds, edit_lists, newest_committed_memtables, &wal_edit, prep_tracker,
+      read_options, write_options, mu, db_directory, manifest_wcbs);
 
   for (size_t k = 0; k != cfds.size(); ++k) {
     auto* imm = (imm_lists == nullptr) ? cfds[k]->imm() : imm_lists->at(k);
@@ -1049,37 +1099,9 @@ Status InstallMemtableAtomicFlushResults(
   }
 
   if (s.ok() || s.IsColumnFamilyDropped()) {
+    // Unless already done by the MANIFEST write callbacks
     for (size_t i = 0; i != cfds.size(); ++i) {
-      if (cfds[i]->IsDropped()) {
-        continue;
-      }
-      auto* imm = (imm_lists == nullptr) ? cfds[i]->imm() : imm_lists->at(i);
-      for (auto m : *mems_list[i]) {
-        assert(m->GetFileNumber() > 0);
-        uint64_t mem_id = m->GetID();
-
-        const VersionEdit* const edit = m->GetEdits();
-        assert(edit);
-
-        if (edit->GetBlobFileAdditions().empty()) {
-          ROCKS_LOG_BUFFER(log_buffer,
-                           "[%s] Level-0 commit table #%" PRIu64
-                           ": memtable #%" PRIu64 " done",
-                           cfds[i]->GetName().c_str(), m->GetFileNumber(),
-                           mem_id);
-        } else {
-          ROCKS_LOG_BUFFER(log_buffer,
-                           "[%s] Level-0 commit table #%" PRIu64
-                           " (+%zu blob files)"
-                           ": memtable #%" PRIu64 " done",
-                           cfds[i]->GetName().c_str(), m->GetFileNumber(),
-                           edit->GetBlobFileAdditions().size(), mem_id);
-        }
-
-        imm->current_->Remove(m, to_delete);
-        imm->UpdateCachedValuesFromMemTableListVersion();
-        imm->ResetTrimHistoryNeeded();
-      }
+      remove_committed(i);
     }
   } else {
     for (size_t i = 0; i != cfds.size(); ++i) {

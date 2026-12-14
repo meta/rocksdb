@@ -509,6 +509,9 @@ TEST_P(TransactionTest, CommitWithoutWalKeepsPrepareWalUntilFlushCommitted) {
   options.max_background_flushes = 4;
   options.recycle_log_file_num = 0;
   options.avoid_flush_during_shutdown = true;
+  // With WAL tracking, the flushes also write synced WALs to the MANIFEST,
+  // which the counting below does not expect.
+  options.track_and_verify_wals_in_manifest = false;
   ASSERT_OK(ReOpen());
   ColumnFamilyHandle* cf_one_ptr = nullptr;
   ASSERT_OK(
@@ -580,8 +583,9 @@ TEST_P(TransactionTest, CommitWithoutWalKeepsPrepareWalUntilFlushCommitted) {
   // Sealing the newer memtable, with x, keeps empty_wal
   ASSERT_OK(db->Flush(flush_options));
   ASSERT_EQ(db_impl->TEST_GetCurrentLogNumber(), empty_wal);
-  // The flush commit of the newer memtable fails
-  db_impl->TEST_WaitForBackgroundWork().PermitUncheckedError();
+  // The flush commit of the newer memtable fails, with the error of the
+  // inactive file system
+  ASSERT_TRUE(db_impl->TEST_WaitForBackgroundWork().IsCorruption());
   ASSERT_EQ(num_flush_commits.load(), 3);
   uint64_t min_log_number_to_keep = 0;
   ASSERT_TRUE(db->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
