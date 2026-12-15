@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -104,6 +105,10 @@
 #include "utilities/merge_operators.h"
 #if USE_COROUTINES
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/Task.h"
+#include "folly/executors/IOExecutor.h"
+#include "folly/io/async/EventBase.h"
+#include "folly/io/async/Liburing.h"
 #include "rocksdb/coro_db.h"
 #endif  // USE_COROUTINES
 
@@ -3034,6 +3039,72 @@ TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
   if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) > 0) {
     ROCKSDB_GTEST_BYPASS("Needs io_uring");
   }
+}
+
+TEST_F(DBBasicTest, CoroutineReadsStartInlineOnReadExecutor) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  Options options = CurrentOptions();
+  // SpecialEnv's FileSystem has no read executor.
+  options.env = Env::Default();
+  Reopen(options);
+  // The synchronous fallbacks would also pass the checks below.
+  ASSERT_NE(db_->GetCoroDB(), nullptr);
+  folly::IOExecutor* read_executor = db_->GetFileSystem()->GetReadExecutor();
+  ASSERT_NE(read_executor, nullptr);
+  ASSERT_OK(Put("key", "value"));
+  folly::EventBase* event_base = read_executor->getEventBase();
+  ASSERT_NE(event_base, nullptr);
+
+  // On a read executor thread, a memtable hit completes before GetAsync()
+  // returns.
+  class Callback final : public DB::AsyncCallback {
+   public:
+    void OnComplete() override { done.set_value(); }
+    std::promise<void> done;
+  } callback;
+  std::future<void> done = callback.done.get_future();
+  Status status;
+  std::string value;
+  bool done_on_return = false;
+  event_base->runInEventBaseThreadAndWait([&] {
+    db_->GetAsync(ReadOptions(), "key", &value, status, callback);
+    done_on_return = done.wait_for(std::chrono::seconds::zero()) ==
+                     std::future_status::ready;
+  });
+  done.wait();
+  ASSERT_TRUE(done_on_return);
+  ASSERT_OK(status);
+  ASSERT_EQ(value, "value");
+
+  // CoMultiGet() awaited on a read executor EventBase runs before work queued
+  // on that EventBase earlier.
+  bool queued_work_ran = false;
+  bool queued_work_ran_first = true;
+  std::promise<void> queued_work_promise;
+  std::future<void> queued_work_done = queued_work_promise.get_future();
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      folly::coro::blockingWait(folly::coro::co_withExecutor(
+          folly::Executor::getKeepAliveToken(event_base),
+          [&]() -> folly::coro::Task<std::vector<Status>> {
+            event_base->runInEventBaseThread([&] {
+              queued_work_ran = true;
+              queued_work_promise.set_value();
+            });
+            std::vector<Status> result = co_await CoroDB::CoMultiGet(
+                db_.get(), ReadOptions(), {"key"}, &values);
+            queued_work_ran_first = queued_work_ran;
+            co_return result;
+          }()));
+  // The queued work references this frame.
+  queued_work_done.wait();
+  ASSERT_FALSE(queued_work_ran_first);
+  ASSERT_EQ(statuses.size(), 1);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values, std::vector<std::string>{"value"});
 }
 #else
 INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,

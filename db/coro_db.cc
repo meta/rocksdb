@@ -30,51 +30,74 @@
 #include "rocksdb/sst_file_reader.h"
 #include "table/multiget_context.h"
 #include "table/sst_file_reader_impl.h"
+#include "util/async_read_util.h"
 #include "util/coro_stats_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// Returns `db`'s native coroutine reads and their read executor, which is
+// nullptr when `db` has no native coroutine reads.
+std::pair<CoroDB*, folly::IOExecutor*> GetCoroReader(DB* db) {
+  CoroDB* coro_db = db->GetCoroDB();
+  if (coro_db == nullptr) {
+    return {nullptr, nullptr};
+  }
+  auto* file_system = db->GetFileSystem();
+  return {coro_db,
+          file_system == nullptr ? nullptr : file_system->GetReadExecutor()};
+}
+
+// Awaits `read(reader)` with `stats_config` as the coroutine stats context.
+template <typename T, typename Read, typename Reader>
+folly::coro::Task<T> RunReadTask(CoroutineStatsConfig stats_config, Env* env,
+                                 Read read, Reader* reader) {
+  CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
+  co_return co_await folly::coro::co_nothrow(read(reader));
+}
+
+// Runs a CoroDB read. When the task starts, `get_reader()` returns the object
+// that runs native coroutine reads and their read executor. The task runs
+// `sync_read()` when there is no read EventBase, otherwise `read(reader)` on a
+// read EventBase, inline when the awaiting coroutine's executor is that
+// EventBase. CoroDB functions return this task rather than await it, so it
+// adds no coroutine frame.
+template <typename T, typename GetReader, typename Read, typename SyncRead>
+folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
+                             SyncRead sync_read) {
+  auto* current_executor = co_await folly::coro::co_current_executor;
+  auto [reader, read_executor] = get_reader();
+  folly::EventBase* read_event_base = PickReadEventBase(read_executor);
+  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
+  if (read_event_base == nullptr) {
+    CoroutineStatsContextScope stats_scope(
+        WithoutAsyncReadCPUTime(std::move(stats_config)), env);
+    co_return sync_read();
+  }
+  folly::coro::Task<T> task =
+      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader);
+  if (current_executor == read_event_base) {
+    co_return co_await folly::coro::co_nothrow(std::move(task));
+  }
+  co_return co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
+      folly::Executor::getKeepAliveToken(read_event_base), std::move(task)));
+}
+}  // namespace
 
 folly::coro::Task<Status> CoroDB::CoGet(DB* db, const ReadOptions& options,
                                         ColumnFamilyHandle* column_family,
                                         const Slice& key, PinnableSlice* value,
                                         std::string* timestamp) {
   assert(db != nullptr);
-  CoroDB* coro_db = db->GetCoroDB();
-  auto* file_system = db->GetFileSystem();
-  auto* read_executor =
-      file_system == nullptr ? nullptr : file_system->GetReadExecutor();
-  auto* read_event_base =
-      read_executor == nullptr ? nullptr : read_executor->getEventBase();
-  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-
-  Status status;
-  if (coro_db == nullptr || read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), db->GetEnv());
-    status = db->Get(options, column_family, key, value, timestamp);
-  } else {
-    auto task = [](CoroutineStatsConfig task_stats_config, Env* task_env,
-                   CoroDB* task_db, const ReadOptions& task_options,
-                   ColumnFamilyHandle* task_column_family, Slice task_key,
-                   PinnableSlice* task_value,
-                   std::string* task_timestamp) -> folly::coro::Task<Status> {
-      CoroutineStatsContextScope stats_scope(std::move(task_stats_config),
-                                             task_env);
-      co_return co_await folly::coro::co_nothrow(
-          task_db->GetCoroutine(task_options, task_column_family, task_key,
-                                task_value, task_timestamp));
-    }(std::move(stats_config), db->GetEnv(), coro_db, options, column_family,
-                                                key, value, timestamp);
-    auto* current_executor = co_await folly::coro::co_current_executor;
-    if (current_executor == read_event_base) {
-      status = co_await folly::coro::co_nothrow(std::move(task));
-    } else {
-      status = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base),
-          std::move(task)));
-    }
-  }
-  co_return status;
+  return RunRead<Status>(
+      db->GetEnv(), [db] { return GetCoroReader(db); },
+      [&options, column_family, &key, value, timestamp](CoroDB* coro_db) {
+        return coro_db->GetCoroutine(options, column_family, key, value,
+                                     timestamp);
+      },
+      [db, &options, column_family, &key, value, timestamp] {
+        return db->Get(options, column_family, key, value, timestamp);
+      });
 }
 
 folly::coro::Task<Status> CoroDB::CoGet(DB* db, const ReadOptions& options,
@@ -111,36 +134,15 @@ folly::coro::Task<Status> CoroDB::CoGet(SstFileReader* reader,
                                         PinnableSlice* value) {
   assert(reader != nullptr);
   SstFileReader::Rep* rep = reader->rep_.get();
-  auto* read_executor = rep->read_executor;
-  auto* read_event_base =
-      read_executor == nullptr ? nullptr : read_executor->getEventBase();
-  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-
-  Status status;
-  if (read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), rep->options.env);
-    status = reader->Get(options, key, value);
-  } else {
-    auto task = [](CoroutineStatsConfig task_stats_config, Env* task_env,
-                   SstFileReader* task_reader, const ReadOptions& task_options,
-                   Slice task_key,
-                   PinnableSlice* task_value) -> folly::coro::Task<Status> {
-      CoroutineStatsContextScope stats_scope(std::move(task_stats_config),
-                                             task_env);
-      co_return co_await folly::coro::co_nothrow(
-          task_reader->rep_->GetCoroutine(task_options, task_key, task_value));
-    }(std::move(stats_config), rep->options.env, reader, options, key, value);
-    auto* current_executor = co_await folly::coro::co_current_executor;
-    if (current_executor == read_event_base) {
-      status = co_await folly::coro::co_nothrow(std::move(task));
-    } else {
-      status = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base),
-          std::move(task)));
-    }
-  }
-  co_return status;
+  return RunRead<Status>(
+      rep->options.env,
+      [rep] { return std::make_pair(rep, rep->read_executor); },
+      [&options, &key, value](SstFileReader::Rep* sst_rep) {
+        return sst_rep->GetCoroutine(options, key, value);
+      },
+      [reader, &options, &key, value] {
+        return reader->Get(options, key, value);
+      });
 }
 
 folly::coro::Task<Status> CoroDB::CoGet(SstFileReader* reader,
@@ -163,35 +165,15 @@ folly::coro::Task<Status> CoroDB::CoGetEntity(DB* db,
                                               const Slice& key,
                                               PinnableWideColumns* columns) {
   assert(db != nullptr);
-  CoroDB* coro_db = db->GetCoroDB();
-  auto* file_system = db->GetFileSystem();
-  auto* read_executor =
-      file_system == nullptr ? nullptr : file_system->GetReadExecutor();
-  auto* read_event_base =
-      read_executor == nullptr ? nullptr : read_executor->getEventBase();
-  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-
-  Status status;
-  if (coro_db == nullptr || read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), db->GetEnv());
-    status = db->GetEntity(options, column_family, key, columns);
-  } else {
-    auto task =
-        [](CoroutineStatsConfig task_stats_config, Env* task_env,
-           CoroDB* task_db, const ReadOptions& task_options,
-           ColumnFamilyHandle* task_column_family, Slice task_key,
-           PinnableWideColumns* task_columns) -> folly::coro::Task<Status> {
-      CoroutineStatsContextScope stats_scope(std::move(task_stats_config),
-                                             task_env);
-      co_return co_await folly::coro::co_nothrow(task_db->GetEntityCoroutine(
-          task_options, task_column_family, task_key, task_columns));
-    }(std::move(stats_config), db->GetEnv(), coro_db, options, column_family,
-                                              key, columns);
-    status = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-        folly::Executor::getKeepAliveToken(read_event_base), std::move(task)));
-  }
-  co_return status;
+  return RunRead<Status>(
+      db->GetEnv(), [db] { return GetCoroReader(db); },
+      [&options, column_family, &key, columns](CoroDB* coro_db) {
+        return coro_db->GetEntityCoroutine(options, column_family, key,
+                                           columns);
+      },
+      [db, &options, column_family, &key, columns] {
+        return db->GetEntity(options, column_family, key, columns);
+      });
 }
 
 folly::coro::Task<Status> CoroDB::CoGetEntity(DB* db,
@@ -207,33 +189,14 @@ folly::coro::Task<Status> CoroDB::CoGetEntity(DB* db,
                                               const Slice& key,
                                               PinnableAttributeGroups* result) {
   assert(db != nullptr);
-  CoroDB* coro_db = db->GetCoroDB();
-  auto* file_system = db->GetFileSystem();
-  auto* read_executor =
-      file_system == nullptr ? nullptr : file_system->GetReadExecutor();
-  auto* read_event_base =
-      read_executor == nullptr ? nullptr : read_executor->getEventBase();
-  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-
-  Status status;
-  if (coro_db == nullptr || read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), db->GetEnv());
-    status = db->GetEntity(options, key, result);
-  } else {
-    auto task =
-        [](CoroutineStatsConfig task_stats_config, Env* task_env,
-           CoroDB* task_db, const ReadOptions& task_options, Slice task_key,
-           PinnableAttributeGroups* task_result) -> folly::coro::Task<Status> {
-      CoroutineStatsContextScope stats_scope(std::move(task_stats_config),
-                                             task_env);
-      co_return co_await folly::coro::co_nothrow(
-          task_db->GetEntityCoroutine(task_options, task_key, task_result));
-    }(std::move(stats_config), db->GetEnv(), coro_db, options, key, result);
-    status = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-        folly::Executor::getKeepAliveToken(read_event_base), std::move(task)));
-  }
-  co_return status;
+  return RunRead<Status>(
+      db->GetEnv(), [db] { return GetCoroReader(db); },
+      [&options, &key, result](CoroDB* coro_db) {
+        return coro_db->GetEntityCoroutine(options, key, result);
+      },
+      [db, &options, &key, result] {
+        return db->GetEntity(options, key, result);
+      });
 }
 
 folly::coro::Task<std::vector<Status>> CoroDB::CoMultiGet(
@@ -278,32 +241,15 @@ folly::coro::Task<std::vector<Status>> CoroDB::CoMultiGet(
     const std::vector<Slice>& keys, std::vector<PinnableSlice>* values) {
   assert(reader != nullptr);
   SstFileReader::Rep* rep = reader->rep_.get();
-  auto* read_executor = rep->read_executor;
-  auto* read_event_base =
-      read_executor == nullptr ? nullptr : read_executor->getEventBase();
-  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-
-  std::vector<Status> statuses;
-  if (read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), rep->options.env);
-    statuses = reader->MultiGet(options, keys, values);
-  } else {
-    auto task = [](CoroutineStatsConfig task_stats_config, Env* task_env,
-                   SstFileReader* task_reader, const ReadOptions& task_options,
-                   const std::vector<Slice>& task_keys,
-                   std::vector<PinnableSlice>* task_values)
-        -> folly::coro::Task<std::vector<Status>> {
-      CoroutineStatsContextScope stats_scope(std::move(task_stats_config),
-                                             task_env);
-      co_return co_await folly::coro::co_nothrow(
-          task_reader->rep_->MultiGetCoroutine(task_options, task_keys,
-                                               task_values));
-    }(std::move(stats_config), rep->options.env, reader, options, keys, values);
-    statuses = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-        folly::Executor::getKeepAliveToken(read_event_base), std::move(task)));
-  }
-  co_return statuses;
+  return RunRead<std::vector<Status>>(
+      rep->options.env,
+      [rep] { return std::make_pair(rep, rep->read_executor); },
+      [&options, &keys, values](SstFileReader::Rep* sst_rep) {
+        return sst_rep->MultiGetCoroutine(options, keys, values);
+      },
+      [reader, &options, &keys, values] {
+        return reader->MultiGet(options, keys, values);
+      });
 }
 
 folly::coro::Task<std::vector<Status>> CoroDB::CoMultiGet(
@@ -327,38 +273,19 @@ folly::coro::Task<void> CoroDB::CoMultiGet(
     PinnableSlice* values, std::string* timestamps, Status* statuses,
     bool sorted_input) {
   assert(db != nullptr);
-  CoroDB* coro_db = db->GetCoroDB();
-  auto* file_system = db->GetFileSystem();
-  auto* read_executor =
-      file_system == nullptr ? nullptr : file_system->GetReadExecutor();
-  auto* read_event_base =
-      read_executor == nullptr ? nullptr : read_executor->getEventBase();
-  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-
-  if (coro_db == nullptr || read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), db->GetEnv());
-    db->MultiGet(options, num_keys, column_families, keys, values, timestamps,
-                 statuses, sorted_input);
-  } else {
-    auto task = [](CoroutineStatsConfig task_stats_config, Env* task_env,
-                   CoroDB* task_db, const ReadOptions& task_options,
-                   size_t task_num_keys,
-                   ColumnFamilyHandle** task_column_families,
-                   const Slice* task_keys, PinnableSlice* task_values,
-                   std::string* task_timestamps, Status* task_statuses,
-                   bool task_sorted_input) -> folly::coro::Task<void> {
-      CoroutineStatsContextScope stats_scope(std::move(task_stats_config),
-                                             task_env);
-      co_await folly::coro::co_nothrow(task_db->MultiGetCoroutine(
-          task_options, task_num_keys, task_column_families, task_keys,
-          task_values, task_timestamps, task_statuses, task_sorted_input));
-    }(std::move(stats_config), db->GetEnv(), coro_db, options, num_keys,
-                                           column_families, keys, values,
-                                           timestamps, statuses, sorted_input);
-    co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-        folly::Executor::getKeepAliveToken(read_event_base), std::move(task)));
-  }
+  return RunRead<void>(
+      db->GetEnv(), [db] { return GetCoroReader(db); },
+      [&options, num_keys, column_families, keys, values, timestamps, statuses,
+       sorted_input](CoroDB* coro_db) {
+        return coro_db->MultiGetCoroutine(options, num_keys, column_families,
+                                          keys, values, timestamps, statuses,
+                                          sorted_input);
+      },
+      [db, &options, num_keys, column_families, keys, values, timestamps,
+       statuses, sorted_input] {
+        db->MultiGet(options, num_keys, column_families, keys, values,
+                     timestamps, statuses, sorted_input);
+      });
 }
 
 folly::coro::Task<void> CoroDB::CoMultiGet(

@@ -565,7 +565,15 @@ class FileSystem : public Customizable {
   // Used in the RocksDB coroutine query interface. Coroutine-based read
   // requests will run on an EventBase from this executor. Returns nullptr when
   // coroutine read execution is not supported. When called from one of its
-  // EventBases, the executor's getEventBase() must return that EventBase.
+  // EventBases, the executor's getEventBase() must return that EventBase. Each
+  // thread that runs one of its EventBases must keep running the same
+  // EventBase until the thread exits, and the executor must outlive those
+  // threads. RocksDB caches each executor thread's EventBase, keyed by the
+  // executor. If a thread changes its EventBase, or the executor is destroyed
+  // while its threads still run, a read can go to an EventBase that no thread
+  // runs or that no longer exists. Callers may run their own work on its
+  // EventBases; see `CoroDB` and `DB::GetAsync()` for when a read started
+  // there runs without switching threads.
   virtual folly::IOExecutor* GetReadExecutor() { return nullptr; }
 
   // Increase the maximum number of threads used by the FileSystem-owned read
