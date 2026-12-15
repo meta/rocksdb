@@ -172,6 +172,49 @@ TEST(CRC, Crc32cCombineBigSizeTest) {
   ASSERT_EQ(crc1_2, crc1_2_combine);
 }
 
+// Bitwise reference implementation, independent of every optimized path.
+static uint32_t BitwiseExtend(uint32_t crc, const char* buf, size_t n) {
+  crc = ~crc;
+  for (size_t i = 0; i < n; i++) {
+    crc ^= static_cast<unsigned char>(buf[i]);
+    for (int k = 0; k < 8; k++) {
+      crc = (crc >> 1) ^ (0x82f63b78u & (0u - (crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
+// Compares the dispatched Extend() with the bitwise reference over every
+// alignment and a range of lengths that crosses all the block-size
+// thresholds used by the optimized implementations.
+TEST(CRC, ExtendMatchesBitwiseReference) {
+  Random rnd(301);
+  std::string data = rnd.RandomBinaryString(256 * 1024 + 128);
+  for (size_t align = 0; align < 64; align++) {
+    for (size_t len = 0; len <= 2048 + 64; len++) {
+      uint32_t init = static_cast<uint32_t>(len * 2654435761u + align);
+      ASSERT_EQ(BitwiseExtend(init, data.data() + align, len),
+                Extend(init, data.data() + align, len))
+          << "align=" << align << " len=" << len;
+    }
+  }
+  const size_t kLargeLens[] = {4095,  4096,  4097,   16384,  65535,
+                               65536, 65600, 131072, 262143, 262144};
+  for (size_t align = 0; align < 64; align += 9) {
+    for (size_t len : kLargeLens) {
+      ASSERT_EQ(BitwiseExtend(0, data.data() + align, len),
+                Extend(0, data.data() + align, len))
+          << "align=" << align << " len=" << len;
+    }
+  }
+  // Incremental Extend() over arbitrary split points.
+  for (size_t split = 0; split <= 4096; split += 13) {
+    uint32_t crc = Extend(0, data.data(), split);
+    crc = Extend(crc, data.data() + split, 8192 - split);
+    ASSERT_EQ(BitwiseExtend(0, data.data(), 8192), crc) << "split=" << split;
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE::crc32c
 
 // copied from folly

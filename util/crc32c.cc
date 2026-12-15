@@ -436,6 +436,15 @@ std::string IsFastCrc32Supported() {
  */
 #if defined(__SSE4_2__) && defined(__PCLMUL__)
 
+// Runtime-dispatched 512-bit VPCLMULQDQ path, compiled with target
+// attributes so the rest of the binary needs no extra -m flags.
+#if defined(__x86_64__) && !defined(NO_VPCLMULQDQ_CRC32C) && \
+    ((defined(__clang__) && __clang_major__ >= 11) ||        \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 9))
+#define ROCKSDB_VPCLMULQDQ_CRC32C
+#include <immintrin.h>
+#endif
+
 #define CRCtriplet(crc, buf, offset)                  \
   crc##0 = _mm_crc32_u64(crc##0, *(buf##0 + offset)); \
   crc##1 = _mm_crc32_u64(crc##1, *(buf##1 + offset)); \
@@ -1111,6 +1120,78 @@ uint32_t crc32c_3way(uint32_t crc, const char* buf, size_t len) {
   }
 }
 
+#ifdef ROCKSDB_VPCLMULQDQ_CRC32C
+// Folds each 128-bit lane of x forward by the distance encoded in k and
+// XORs in d.
+__attribute__((target("avx512f,vpclmulqdq"))) static inline __m512i
+crc32c_fold_512(__m512i x, __m512i k, __m512i d) {
+  return _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128(x, k, 0x00),
+                                   _mm512_clmulepi64_epi128(x, k, 0x11), d,
+                                   0x96);
+}
+
+// Compute CRC-32C using 512-bit VPCLMULQDQ folding. The bulk of the buffer
+// is folded four 64-byte blocks at a time; the folded remainder is reduced
+// with the CRC32 instruction and any tail is handed to crc32c_3way().
+__attribute__((target("avx512f,vpclmulqdq,pclmul,sse4.2"))) static uint32_t
+crc32c_avx512(uint32_t crc, const char* buf, size_t len) {
+  if (len < 256) {
+    return crc32c_3way(crc, buf, len);
+  }
+  // Each 128-bit lane holds {x^(D+63) mod P, x^(D-1) mod P}, bit-reflected,
+  // for a fold distance of D bits.
+  const __m512i k256 = _mm512_set_epi64(
+      0x1426a81500000000, 0xe9a5d8be00000000, 0x1426a81500000000,
+      0xe9a5d8be00000000, 0x1426a81500000000, 0xe9a5d8be00000000,
+      0x1426a81500000000, 0xe9a5d8be00000000);
+  const __m512i k64 = _mm512_set_epi64(
+      0x75bba45b00000000, 0x1c19243b00000000, 0x75bba45b00000000,
+      0x1c19243b00000000, 0x75bba45b00000000, 0x1c19243b00000000,
+      0x75bba45b00000000, 0x1c19243b00000000);
+  // Lanes 0..2 fold forward by 48, 32 and 16 bytes onto lane 3.
+  const __m512i kred =
+      _mm512_set_epi64(0, 0, 0x3171d43000000000, 0x3743f7bd00000000,
+                       0xa2158b3400000000, 0x33ccbbbc00000000,
+                       0x6051243f00000000, 0xa46ef4aa00000000);
+  const char* p = buf;
+  __m512i x0 = _mm512_loadu_si512(p);
+  __m512i x1 = _mm512_loadu_si512(p + 64);
+  __m512i x2 = _mm512_loadu_si512(p + 128);
+  __m512i x3 = _mm512_loadu_si512(p + 192);
+  x0 = _mm512_xor_si512(
+      x0, _mm512_inserti32x4(_mm512_setzero_si512(),
+                             _mm_cvtsi32_si128(static_cast<int>(~crc)), 0));
+  p += 256;
+  len -= 256;
+  while (len >= 256) {
+    x0 = crc32c_fold_512(x0, k256, _mm512_loadu_si512(p));
+    x1 = crc32c_fold_512(x1, k256, _mm512_loadu_si512(p + 64));
+    x2 = crc32c_fold_512(x2, k256, _mm512_loadu_si512(p + 128));
+    x3 = crc32c_fold_512(x3, k256, _mm512_loadu_si512(p + 192));
+    p += 256;
+    len -= 256;
+  }
+  x0 = crc32c_fold_512(x0, k64, x1);
+  x0 = crc32c_fold_512(x0, k64, x2);
+  x0 = crc32c_fold_512(x0, k64, x3);
+  while (len >= 64) {
+    x0 = crc32c_fold_512(x0, k64, _mm512_loadu_si512(p));
+    p += 64;
+    len -= 64;
+  }
+  const __m512i y = _mm512_xor_si512(_mm512_clmulepi64_epi128(x0, kred, 0x00),
+                                     _mm512_clmulepi64_epi128(x0, kred, 0x11));
+  __m128i r = _mm_xor_si128(_mm512_extracti32x4_epi32(y, 0),
+                            _mm512_extracti32x4_epi32(y, 1));
+  r = _mm_xor_si128(r, _mm512_extracti32x4_epi32(y, 2));
+  r = _mm_xor_si128(r, _mm512_extracti32x4_epi32(x0, 3));
+  uint64_t c = _mm_crc32_u64(0, static_cast<uint64_t>(_mm_cvtsi128_si64(r)));
+  c = _mm_crc32_u64(
+      c, static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(r, r))));
+  return crc32c_3way(static_cast<uint32_t>(c) ^ 0xffffffffu, p, len);
+}
+#endif  // ROCKSDB_VPCLMULQDQ_CRC32C
+
 #endif //__SSE4_2__ && __PCLMUL__
 
 static inline Function Choose_Extend() {
@@ -1131,6 +1212,13 @@ static inline Function Choose_Extend() {
   (void)ExtendImpl<DefaultCRC32>; // suppress unused warning
 #ifdef _MSC_VER
 #pragma warning(default: 4551)
+#endif
+#ifdef ROCKSDB_VPCLMULQDQ_CRC32C
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("vpclmulqdq")) {
+    return crc32c_avx512;
+  }
 #endif
   return crc32c_3way;
 #else
