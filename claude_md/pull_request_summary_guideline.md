@@ -147,6 +147,13 @@ story, and no part of the summary should restate the patch in prose.
   known gaps, trade-offs accepted, and cases deliberately deferred. Qualify
   follow-up work by how firm it is: planned, intended, possible, or
   aspirational.
+- Attribution is important, including
+  - Who/what found the problem or asked for the change.
+  - Who/what existing solutions, from RocksDB and elsewhere, this builds upon
+    or borrows from.
+  - Who/what previously attempted a similar change that did not land.
+  Naming people is not needed if able to refer to a diff/PR or task
+  identifier.
 
 ## Terminology
 
@@ -189,19 +196,30 @@ rather than "creation time".
 - The summary must stand on its own without the title, and must explain the
   title's headline claim.
 - Describe the final change, not its development history: no diff version
-  numbers, rebases, or conflicts. When problems with an earlier attempt help
-  motivate the chosen solution, outline them in a clearly labeled passage so
+  numbers, rebases, or conflicts. The reader should not be able to infer from
+  the final summary or test plan that distinct revisions were needed or made,
+  except for a deliberate exception: when problems with an earlier attempt help
+  motivate the chosen solution, calling out that deliberate attempt is strong
+  supporting evidence. However, outline these in a clearly labeled passage so
   they are not mistaken for the pre-change or post-change state. "Previous
-  behavior" always means the upstream code before the change.
+  behavior" always means the upstream code before the change. CONSEQUENTLY,
+  revising a summary or test plan should NOT resemble adding entries to a
+  revision history; it is a deliberate merging of diff revision **stories**
+  into one.
 - Prefer measured facts to value judgments about old code, and avoid vague
   claims such as "improves performance" or "fixes an issue", or claims broader
   than the evidence.
 - Present non-trivial numbers in markdown tables, with each column defined,
   units given, and the baseline stated for every comparison.
-- Write for open source, in the summary and the test plan: no local paths,
-  internal names or jargon that outside readers cannot follow, or references
-  to earlier versions of the same diff. For confidential data, see "Choosing
-  the detail".
+- Write for open source in general, in the summary and the test plan: no local
+  paths, internal names nor jargon that outside readers cannot follow. It is
+  fine for internal task and diff references to be included in the public
+  summary but not as load-bearing elements. Referring to both diff number and
+  PR number is preferred for convenience, though avoid relying on GitHub's PR
+  link translation (e.g. just "#12345") and instead use something like
+  "[PR 12345](https://github.com/meta/rocksdb/pull/12345)/D53672261". Diffs
+  never exported to GitHub are best cited in the Internal section. For
+  confidential data, see "Choosing the detail".
 
 ## Test Plan
 
