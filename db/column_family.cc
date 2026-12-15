@@ -22,6 +22,8 @@
 
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_file_partition_manager.h"
+#include "db/blob/blob_reference_census.h"
+#include "db/blob/blob_reference_metadata.h"
 #include "db/blob/blob_source.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/compaction_picker.h"
@@ -55,6 +57,7 @@
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/table.h"
 #include "rocksdb/universal_compaction.h"
+#include "table/adaptive/adaptive_table_factory.h"
 #include "table/internal_iterator.h"
 #include "table/merging_iterator.h"
 #include "test_util/sync_point.h"
@@ -246,6 +249,19 @@ const uint64_t kDefaultTtl = 0xfffffffffffffffe;
 const uint64_t kDefaultPeriodicCompSecs = 0xfffffffffffffffe;
 }  // anonymous namespace
 
+int SanitizedNumLevels(const ColumnFamilyOptions& cf_options,
+                       bool db_allow_ingest_behind) {
+  int num_levels = std::max(cf_options.num_levels, 1);
+  if (cf_options.compaction_style == kCompactionStyleLevel) {
+    num_levels = std::max(num_levels, 2);
+  }
+  if (cf_options.compaction_style == kCompactionStyleUniversal &&
+      (db_allow_ingest_behind || cf_options.cf_allow_ingest_behind)) {
+    num_levels = std::max(num_levels, 3);
+  }
+  return num_levels;
+}
+
 ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
                                       bool read_only,
                                       const ColumnFamilyOptions& src) {
@@ -292,19 +308,8 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
     result.memtable_factory = std::make_shared<VectorRepFactory>();
   }
 
-  if (result.num_levels < 1) {
-    result.num_levels = 1;
-  }
-  if (result.compaction_style == kCompactionStyleLevel &&
-      result.num_levels < 2) {
-    result.num_levels = 2;
-  }
-
-  if (result.compaction_style == kCompactionStyleUniversal &&
-      (db_options.allow_ingest_behind || result.cf_allow_ingest_behind) &&
-      result.num_levels < 3) {
-    result.num_levels = 3;
-  }
+  result.num_levels =
+      SanitizedNumLevels(result, db_options.allow_ingest_behind);
 
   if (result.max_write_buffer_number < 2) {
     result.max_write_buffer_number = 2;
@@ -705,7 +710,8 @@ ColumnFamilyData::ColumnFamilyData(
                                       db_session_id, fast_sst_open, name_));
     blob_file_cache_.reset(
         new BlobFileCache(_table_cache, &ioptions(), soptions(), id_,
-                          internal_stats_->GetBlobFileReadHist(), io_tracer));
+                          internal_stats_->GetBlobFileReadHist(), io_tracer,
+                          db_session_id, block_cache_tracer));
     blob_source_.reset(new BlobSource(ioptions_, mutable_cf_options_, db_id,
                                       db_session_id, blob_file_cache_.get()));
     // Let the table cache route same-file ("embedded") blob reads through the
@@ -769,6 +775,26 @@ ColumnFamilyData::ColumnFamilyData(
                   bbto->block_cache));
     }
   }
+}
+
+BlobReferenceCensus* ColumnFamilyData::GetOrCreateBlobReferenceCensus() {
+  if (blob_reference_census_storage_ == nullptr) {
+    blob_reference_census_storage_ = std::make_unique<BlobReferenceCensus>();
+    // A new census has no published view yet. Mark it unready now, so that a
+    // census whose first build never starts (the job is not scheduled, or
+    // background work is paused) reports its unready time instead of 0.
+    blob_reference_census_storage_->NoteUnready(ioptions_.clock->NowMicros());
+    blob_reference_census_.store(blob_reference_census_storage_.get(),
+                                 std::memory_order_release);
+  }
+  return blob_reference_census_storage_.get();
+}
+
+BlobReferenceCensusGarbage ColumnFamilyData::CancelBlobReferenceCensus() {
+  if (blob_reference_census_storage_ == nullptr) {
+    return {};
+  }
+  return blob_reference_census_storage_->Cancel();
 }
 
 // DB mutex held
@@ -1558,9 +1584,89 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
   }
 }
 
+Status CheckBlobIndirectionCompactionStyle(CompactionStyle style,
+                                           int num_levels,
+                                           bool has_blob_indirection) {
+  if (!has_blob_indirection) {
+    return Status::OK();
+  }
+  if (style == kCompactionStyleFIFO) {
+    return Status::NotSupported("Blob indirection is incompatible with FIFO");
+  }
+  // Why one level is rejected: the reference cap can cut one compaction output
+  // into several L0 files that share one epoch number (an epoch run; see
+  // "Reference cap and epoch runs" in db/blob/blob_reference_metadata.h). With
+  // one level, every compaction writes to L0. A compaction that includes the
+  // oldest L0 file is bottommost, so its output is exact, and the cap cuts any
+  // large exact output into a run. So most data ends up in runs and stays in
+  // L0. Reads still treat each file of a run as its own L0 file: Get() and
+  // MultiGet() check the files one by one, and an iterator seeks every file.
+  // So reads get slower as the DB grows. Besides FIFO, which is rejected above,
+  // only universal compaction and kCompactionStyleNone can have one level;
+  // leveled compaction always has at least two (SanitizedNumLevels()). The fix,
+  // reading an epoch run as one sorted run, is a follow-up. Until then, this
+  // case is rejected. With two or more levels, an epoch run in L0 is rare and
+  // short-lived. The cap cuts only exact output, and flush output is coarse. A
+  // compaction to L0 writes exact output only when one of its inputs is exact
+  // or when it is bottommost, that is, its inputs include the oldest L0 file
+  // and every deeper level is empty. Universal compaction never picks such a
+  // compaction, because a pick that includes the oldest sorted run writes to a
+  // deeper level. So the first exact L0 output comes from a CompactFiles() call
+  // to L0 that meets this rule, or rarely from a leveled intra-L0 compaction.
+  // After that, a compaction to L0 that takes an exact file writes exact output
+  // again. A run leaves L0 when a compaction takes its files into a deeper
+  // level. With universal compaction, every run leaves L0 no later than the
+  // next full compaction.
+  if (num_levels <= 1) {
+    return Status::NotSupported(
+        "Blob indirection needs at least 2 levels. With one level (for "
+        "example, universal compaction with num_levels=1), every compaction "
+        "output stays in L0, and the reference cap cuts it into many L0 files "
+        "that reads check one by one. Use num_levels of 2 or more.");
+  }
+  return Status::OK();
+}
+
+Status CheckBlobIndirectionCompactionStyle(
+    bool db_allow_ingest_behind,
+    const std::vector<ColumnFamilyDescriptor>& column_families) {
+  for (const ColumnFamilyDescriptor& cf : column_families) {
+    Status s = CheckBlobIndirectionCompactionStyle(
+        cf.options.compaction_style,
+        SanitizedNumLevels(cf.options, db_allow_ingest_behind),
+        cf.options.enable_blob_indirection);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
+namespace {
+std::atomic<bool> allow_blob_indirection_for_test{false};
+}  // namespace
+
+void ColumnFamilyData::TEST_SetAllowBlobIndirection(bool allow) {
+  allow_blob_indirection_for_test.store(allow, std::memory_order_relaxed);
+}
+
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
-  Status s;
+  // Blob indirection is not complete in this part of the indirect blob GC
+  // stack, and data written with it may not stay readable. So the option is
+  // rejected unless a test allows it through TEST_SetAllowBlobIndirection().
+  if (cf_options.enable_blob_indirection &&
+      !allow_blob_indirection_for_test.load(std::memory_order_relaxed)) {
+    return Status::NotSupported(
+        "enable_blob_indirection is not supported in this revision");
+  }
+  Status s = CheckBlobIndirectionCompactionStyle(
+      cf_options.compaction_style,
+      SanitizedNumLevels(cf_options, db_options.allow_ingest_behind),
+      cf_options.enable_blob_indirection);
+  if (!s.ok()) {
+    return s;
+  }
   s = CheckCompressionSupported(cf_options);
   if (s.ok() && db_options.allow_concurrent_memtable_write) {
     s = CheckConcurrentWritesSupported(cf_options);
@@ -1614,6 +1720,30 @@ Status ColumnFamilyData::ValidateOptions(
       return Status::NotSupported(
           "Blob direct write does not support user-defined timestamps.");
     }
+  }
+  if (cf_options.enable_blob_indirection && !cf_options.enable_blob_files) {
+    return Status::InvalidArgument(
+        "enable_blob_indirection requires enable_blob_files=true");
+  }
+  if (cf_options.blob_indirection_max_references_per_sst <
+          kMinBlobIndirectionMaxReferencesPerSst ||
+      cf_options.blob_indirection_max_references_per_sst >
+          kMaxBlobIndirectionMaxReferencesPerSst) {
+    return Status::InvalidArgument(
+        "blob_indirection_max_references_per_sst must be in [" +
+        std::to_string(kMinBlobIndirectionMaxReferencesPerSst) + ", " +
+        std::to_string(kMaxBlobIndirectionMaxReferencesPerSst) + "]");
+  }
+  if (cf_options.enable_blob_indirection &&
+      cf_options.enable_blob_direct_write) {
+    return Status::NotSupported(
+        "Blob indirection and blob direct write cannot be enabled together");
+  }
+  if (cf_options.enable_blob_indirection &&
+      !cf_options.table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName())) {
+    return Status::NotSupported(
+        "Blob indirection requires Block-Based Table format");
   }
   if (ucmp->timestamp_size() > 0 &&
       !cf_options.persist_user_defined_timestamps) {
@@ -1755,11 +1885,40 @@ Status ColumnFamilyData::ValidateOptions(
   return s;
 }
 
-Status ColumnFamilyData::SetOptions(
+Status ColumnFamilyData::ValidateBlobIndirectionOptionsAfterRecovery() const {
+  Status s = CheckBlobIndirectionCompactionStyle(
+      ioptions_.compaction_style, ioptions_.num_levels,
+      GetLatestMutableCFOptions().enable_blob_indirection ||
+          (current_ != nullptr &&
+           current_->storage_info()->HasBlobIndirectionFormat()));
+  if (!s.ok()) {
+    return s;
+  }
+  if (current_ == nullptr ||
+      !current_->storage_info()->HasBlobIndirectionFormat()) {
+    return Status::OK();
+  }
+  if (ioptions_.enable_blob_direct_write) {
+    return Status::NotSupported(
+        "Blob direct write cannot open a column family with blob indirection "
+        "state");
+  }
+
+  if (GetBlockBasedTableWriterOptions(
+          initial_cf_options_.table_factory.get()) == nullptr) {
+    return Status::NotSupported(
+        "Blob indirection state requires a Block-Based Table writer");
+  }
+  return Status::OK();
+}
+
+Status ColumnFamilyData::PrepareMutableCFOptions(
     const DBOptions& db_opts,
-    const std::unordered_map<std::string, std::string>& options_map) {
+    const std::unordered_map<std::string, std::string>& options_map,
+    MutableCFOptions* mutable_cf_options) const {
+  assert(mutable_cf_options != nullptr);
   ColumnFamilyOptions cf_opts =
-      BuildColumnFamilyOptions(initial_cf_options_, mutable_cf_options_);
+      BuildColumnFamilyOptions(initial_cf_options_, *mutable_cf_options);
   ConfigOptions config_opts;
   config_opts.mutable_options_only = true;
 #ifndef NDEBUG
@@ -1790,19 +1949,41 @@ Status ColumnFamilyData::SetOptions(
         "Cannot switch to a non-block-based table factory while ttl or "
         "periodic compaction is enabled");
   }
+  // A CF with the format fence needs a supported compaction style and a
+  // Block-Based Table writer: its later flush and compaction outputs must store
+  // blob reference metadata, which only the Block-Based Table writes, and
+  // relocation files must stay readable. Turning enable_blob_indirection off
+  // does not remove the fence.
+  const bool has_blob_indirection_state =
+      current_ != nullptr &&
+      current_->storage_info()->HasBlobIndirectionFormat();
+  if (s.ok() && has_blob_indirection_state) {
+    s = CheckBlobIndirectionCompactionStyle(cf_opts.compaction_style,
+                                            ioptions_.num_levels, true);
+  }
+  if (s.ok() && has_blob_indirection_state &&
+      GetBlockBasedTableWriterOptions(cf_opts.table_factory.get()) == nullptr) {
+    s = Status::NotSupported(
+        "Blob indirection state requires a Block-Based Table writer");
+  }
   if (s.ok()) {
-    mutable_cf_options_ = MutableCFOptions(cf_opts);
-    mutable_cf_options_.RefreshDerivedOptions(ioptions_);
-    options_install_pending_ = true;
+    *mutable_cf_options = MutableCFOptions(cf_opts);
+    mutable_cf_options->RefreshDerivedOptions(ioptions_);
   }
   return s;
+}
+
+void ColumnFamilyData::PublishMutableCFOptions(
+    const MutableCFOptions& mutable_cf_options) {
+  mutable_cf_options_ = mutable_cf_options;
+  options_install_pending_ = true;
 }
 
 bool ColumnFamilyData::SetOptionsIsNoOp(
     const DBOptions& db_opts,
     const std::unordered_map<std::string, std::string>& options_map) const {
-  // SetOptions() validates the resulting options, so a request that changes
-  // nothing must pass the same check to return the same status.
+  // PrepareMutableCFOptions() validates the resulting options, so a request
+  // that changes nothing must pass the same check to return the same status.
   return !IsDropped() && !options_install_pending_ &&
          MutableCFOptionsUnchangedByMap(mutable_cf_options_, options_map) &&
          ValidateOptions(db_opts, GetLatestCFOptions()).ok();
