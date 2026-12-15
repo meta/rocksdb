@@ -47,10 +47,14 @@ enum WriteType {
   kXIDRecord,
   kPutEntityRecord,
   kUnknownRecord,
+  // An entity merge operand (MergeEntity()). WriteEntry::value is the
+  // serialized entity. It is after kUnknownRecord so that the values of the
+  // earlier entries do not change.
+  kMergeEntityRecord,
 };
 
-// An entry for Put, PutEntity, Merge, Delete, or SingleDelete for write
-// batches. Used in WBWIIterator.
+// An entry for Put, PutEntity, Merge, MergeEntity, Delete, or SingleDelete for
+// write batches. Used in WBWIIterator.
 struct WriteEntry {
   WriteType type = kUnknownRecord;
   Slice key;
@@ -171,6 +175,12 @@ class WriteBatchWithIndex : public WriteBatchBase {
     return Status::NotSupported(
         "Merge does not support user-defined timestamp");
   }
+
+  // Adds an entity merge operand (see WriteBatchBase::MergeEntity()). Like a
+  // Merge, it is added as a new update even when overwrite_key is true.
+  using WriteBatchBase::MergeEntity;
+  Status MergeEntity(ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
 
   using WriteBatchBase::Delete;
   Status Delete(ColumnFamilyHandle* column_family, const Slice& key) override;

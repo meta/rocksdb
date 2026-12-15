@@ -29,6 +29,7 @@
 #include "db/wide/wide_columns_helper.h"
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_stat.h"
+#include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "monitoring/thread_status_util.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "utilities/fault_injection_fs.h"
@@ -652,14 +653,25 @@ class NonBatchedOpsStressTest : public StressTest {
                                       values.data(), &merge_operands_info,
                                       &number_of_operands);
           }
-          // Assumed here that GetMergeOperands always sets number_of_operand
-          if (number_of_operands) {
+          const char* msg_prefix = "GetMergeOperands verification";
+          // GetMergeOperands() does not support entity merge operands
+          // (--use_merge_entity). For such a key, check it with Get()
+          // instead. Only that specific error falls back, so any other
+          // NotSupported still fails the verification.
+          if (s.IsNotSupported() && FLAGS_use_merge_entity &&
+              s.ToString().find("GetMergeOperands() does not support entity "
+                                "merge operands") != std::string::npos) {
+            s = DbStressGet(db_, options, column_families_[cf], key, &from_db);
+            msg_prefix = "Get verification (entity merge operand)";
+            DbStressEntityMergeCounters::Add(
+                GetDbStressEntityMergeCounters().get_merge_operands_fallbacks);
+          } else if (number_of_operands) {
+            // Assumed here that GetMergeOperands always sets number_of_operand
             from_db = values[number_of_operands - 1].ToString();
           }
 
           VerifyOrSyncValue(static_cast<int>(cf), i, options, shared, from_db,
-                            /* msg_prefix */ "GetMergeOperands verification",
-                            s);
+                            msg_prefix, s);
 
           if (!from_db.empty()) {
             PrintKeyValue(static_cast<int>(cf), static_cast<uint32_t>(i),
@@ -2315,8 +2327,15 @@ class NonBatchedOpsStressTest : public StressTest {
           initial_wal_write_may_succeed) {
         std::this_thread::sleep_for(std::chrono::microseconds(1 * 1000 * 1000));
       }
-      if (FLAGS_use_put_entity_one_in > 0 &&
-          (value_base % FLAGS_use_put_entity_one_in) == 0) {
+      const WideColumnMergeKind wide_merge =
+          GetWideColumnMergeKind(value_base, use_merge);
+      if (wide_merge != WideColumnMergeKind::kNone) {
+        // There is no attribute-group form of MergeEntity, so attribute-group
+        // runs also use the column API here.
+        s = WriteWideColumnMerge(write_opts, thread, cfh, k, value_base, v,
+                                 wide_merge);
+      } else if (FLAGS_use_put_entity_one_in > 0 &&
+                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
         if (!FLAGS_use_txn) {
           if (FLAGS_use_attribute_group) {
             s = db_->PutEntity(write_opts, k,
@@ -4038,14 +4057,20 @@ class NonBatchedOpsStressTest : public StressTest {
           const bool merge_may_stay_after_rollback =
               FLAGS_txn_write_batch_flush_threshold > 0 &&
               !FLAGS_txn_rollback_merge_operands;
-          if (op == Op::PutOrPutEntity || !FLAGS_use_merge ||
-              merge_may_stay_after_rollback) {
+          const bool use_merge = op != Op::PutOrPutEntity && FLAGS_use_merge &&
+                                 !merge_may_stay_after_rollback;
+          if (!use_merge) {
             if (FLAGS_use_put_entity_one_in > 0 &&
                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
               s = txn->PutEntity(cfh, k, GenerateWideColumns(value_base, v));
             } else {
               s = txn->Put(cfh, k, v);
             }
+          } else if (GetWideColumnMergeKind(value_base, use_merge) ==
+                     WideColumnMergeKind::kMergeEntity) {
+            // Not counted in merge_entity_writes: this transaction is never
+            // committed.
+            s = txn->MergeEntity(cfh, k, GenerateWideColumns(value_base, v));
           } else {
             s = txn->Merge(cfh, k, v);
           }

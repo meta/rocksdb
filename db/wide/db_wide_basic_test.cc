@@ -6,11 +6,17 @@
 #include <array>
 #include <cctype>
 #include <memory>
+#include <thread>
 
 #include "db/db_test_util.h"
 #include "db/wide/wide_column_test_util.h"
+#include "db/wide/wide_columns_helper.h"
+#include "db/write_batch_internal.h"
+#include "db/write_thread.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/stackable_db.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/testutil.h"
 #include "util/defer.h"
 #include "util/overload.h"
@@ -4256,6 +4262,996 @@ TEST_F(DBWideBasicTest, MultiGetEntityWithMetadataThroughStackableDB) {
   ASSERT_OK(attribute_groups[0].status());
   ASSERT_EQ(attribute_groups[0].columns(), old_columns);
   ASSERT_EQ(*output_metadata.newer_version_present, std::vector<uint8_t>{1});
+}
+
+// Tests of entity merge operands: merge operands whose value is a wide-column
+// entity. Most tests use test::ColumnUpsertMergeOperator: the newest write of
+// each column wins, and a plain value or plain operand sets the default
+// column.
+class DBMergeEntityTest : public DBWideBasicTest {
+ protected:
+  // The stage of the data when the test reads it.
+  enum class Stage {
+    kMemtable,
+    // Reopened, so the data is read back from the WAL into the memtable.
+    kWalRecovery,
+    // Flushed after each write, so each SST file has one entry and a read
+    // merges operands from several files.
+    kFlushEach,
+    // Flushed after each write, then compacted to the bottom level, which
+    // runs the full merges.
+    kCompacted,
+  };
+
+  static std::string StageName(Stage stage) {
+    switch (stage) {
+      case Stage::kMemtable:
+        return "memtable";
+      case Stage::kWalRecovery:
+        return "wal_recovery";
+      case Stage::kFlushEach:
+        return "flush_each";
+      case Stage::kCompacted:
+        return "compacted";
+    }
+    return "unknown";
+  }
+
+  // Runs `write` to make one write, then flushes it in the stages that flush
+  // after each write.
+  void Write(Stage stage, const std::function<Status()>& write) {
+    ASSERT_OK(write());
+    if (stage == Stage::kFlushEach || stage == Stage::kCompacted) {
+      ASSERT_OK(Flush());
+    }
+  }
+
+  // Moves the data written by Write() to its final place for `stage`.
+  void FinishStage(Stage stage, const Options& options) {
+    if (stage == Stage::kWalRecovery) {
+      Reopen(options);
+    } else if (stage == Stage::kCompacted) {
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+    }
+  }
+
+  Options GetMergeEntityOptions(std::shared_ptr<MergeOperator> merge_operator) {
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.merge_operator = std::move(merge_operator);
+    return options;
+  }
+
+  // Checks that the DB holds exactly `expected` (key and columns, sorted by
+  // key), through Get(), GetEntity(), MultiGet(), MultiGetEntity(), and
+  // forward and reverse iteration. A plain-value read returns the value of
+  // the default column, or an empty value if there is none.
+  void VerifyKeys(
+      const ReadOptions& read_options,
+      const std::vector<std::pair<std::string, WideColumns>>& expected) {
+    ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+    std::vector<Slice> keys;
+    for (const auto& [key, columns] : expected) {
+      SCOPED_TRACE("key=" + key);
+      keys.emplace_back(key);
+      const std::string value =
+          WideColumnsHelper::HasDefaultColumn(columns)
+              ? WideColumnsHelper::GetDefaultColumn(columns).ToString()
+              : std::string();
+
+      PinnableSlice get_value;
+      ASSERT_OK(db_->Get(read_options, cfh, key, &get_value));
+      ASSERT_EQ(value, get_value);
+
+      PinnableWideColumns get_columns;
+      ASSERT_OK(db_->GetEntity(read_options, cfh, key, &get_columns));
+      ASSERT_EQ(columns, get_columns.columns());
+    }
+
+    const size_t num_keys = keys.size();
+    std::vector<PinnableSlice> values(num_keys);
+    std::vector<Status> statuses(num_keys);
+    db_->MultiGet(read_options, cfh, num_keys, keys.data(), values.data(),
+                  statuses.data());
+    std::vector<PinnableWideColumns> results(num_keys);
+    std::vector<Status> entity_statuses(num_keys);
+    db_->MultiGetEntity(read_options, cfh, num_keys, keys.data(),
+                        results.data(), entity_statuses.data());
+    for (size_t i = 0; i < num_keys; ++i) {
+      SCOPED_TRACE("multiget key=" + expected[i].first);
+      const WideColumns& columns = expected[i].second;
+      ASSERT_OK(statuses[i]);
+      ASSERT_EQ(WideColumnsHelper::HasDefaultColumn(columns)
+                    ? WideColumnsHelper::GetDefaultColumn(columns)
+                    : Slice(),
+                values[i]);
+      ASSERT_OK(entity_statuses[i]);
+      ASSERT_EQ(columns, results[i].columns());
+    }
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options, cfh));
+    size_t i = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++i) {
+      ASSERT_LT(i, num_keys);
+      ASSERT_EQ(expected[i].first, iter->key());
+      ASSERT_EQ(expected[i].second, iter->columns());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(num_keys, i);
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      ASSERT_GT(i, 0U);
+      --i;
+      ASSERT_EQ(expected[i].first, iter->key());
+      ASSERT_EQ(expected[i].second, iter->columns());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(0U, i);
+  }
+
+  // Compacts all files into the bottom level and rewrites that level, so
+  // the compaction runs the merges (a trivial move would not).
+  void CompactAll() {
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  }
+
+  // Opens the DB with `options` for the default column family, plus three
+  // column families that cannot store entity merge operands: "append" (a
+  // merge operator without entity operand support), "no_operator" and "udt"
+  // (user-defined timestamps). Sets `*cf_names` and `*cf_options` in the
+  // order of handles_.
+  void OpenWithUnsupportedColumnFamilies(const Options& options,
+                                         std::vector<std::string>* cf_names,
+                                         std::vector<Options>* cf_options) {
+    DestroyAndReopen(options);
+    Options append_options = options;
+    append_options.merge_operator =
+        MergeOperators::CreateStringAppendOperator();
+    Options no_operator_options = options;
+    no_operator_options.merge_operator = nullptr;
+    Options udt_options = options;
+    udt_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    CreateColumnFamilies({"append"}, append_options);
+    CreateColumnFamilies({"no_operator"}, no_operator_options);
+    CreateColumnFamilies({"udt"}, udt_options);
+    *cf_names = {"default", "append", "no_operator", "udt"};
+    *cf_options = {options, append_options, no_operator_options, udt_options};
+    ReopenWithColumnFamilies(*cf_names, *cf_options);
+  }
+
+  // Returns a batch with a Put of `put_key` to the default column family and
+  // an entity merge operand for column family `handles_[cf]`.
+  WriteBatch MakeEntityBatch(int cf, const std::string& put_key) {
+    WriteBatch batch;
+    EXPECT_OK(batch.Put(handles_[0], put_key, "v"));
+    // WriteBatch::MergeEntity() rejects a column family with user-defined
+    // timestamps, so use the internal API to build the batch.
+    EXPECT_OK(WriteBatchInternal::MergeEntity(&batch, handles_[cf]->GetID(),
+                                              "k", {{"c", "x"}}));
+    return batch;
+  }
+
+  // Returns the sum of num_merge_operands over all SST files.
+  uint64_t NumMergeOperandsInFiles() {
+    TablePropertiesCollection props;
+    EXPECT_OK(db_->GetPropertiesOfAllTables(&props));
+    uint64_t num = 0;
+    for (const auto& file_props : props) {
+      num += file_props.second->num_merge_operands;
+    }
+    return num;
+  }
+};
+
+// A merge operator whose partial merge always gives an entity operand, even
+// for plain operands, so a flush stores entity operands without any write
+// API that writes them. A plain operand goes to the column "partial" of the
+// partial result, so a test can tell the entity operand from a plain one.
+// Optionally, ShouldMerge() always returns true.
+class EntityPartialMergeOperator : public test::ColumnUpsertMergeOperator {
+ public:
+  explicit EntityPartialMergeOperator(bool should_merge)
+      : should_merge_(should_merge) {}
+
+  bool PartialMergeMultiV2(
+      const Slice& /* key */, const std::vector<MergeOperand>& operand_list,
+      std::variant<std::string, MergeOperationOutputV4::NewColumns>* new_value,
+      Logger* /* logger */) const override {
+    std::map<std::string, std::string> columns;
+    for (const auto& operand : operand_list) {
+      if (const Slice* plain = std::get_if<Slice>(&operand)) {
+        columns["partial"] = plain->ToString();
+      } else {
+        for (const auto& column : std::get<WideColumns>(operand)) {
+          columns[column.name().ToString()] = column.value().ToString();
+        }
+      }
+    }
+    *new_value =
+        MergeOperationOutputV4::NewColumns(columns.begin(), columns.end());
+    return true;
+  }
+
+  bool ShouldMerge(const std::vector<Slice>& /* operands */) const override {
+    return should_merge_;
+  }
+
+ private:
+  const bool should_merge_;
+};
+
+// Entity merge operands made by a flush (a partial merge of plain operands)
+// are read correctly with base values in a lower level: through Get(),
+// MultiGet(), GetEntity(), MultiGetEntity() and iteration in both directions,
+// also with the reverse-iteration reseek path
+// (max_sequential_skip_in_iterations=1) and with a newer plain operand in the
+// memtable. GetMergeOperands() returns
+// NotSupported. A ShouldMerge() that always returns true is not called once
+// an entity operand is collected, so the base value is still merged in.
+TEST_F(DBMergeEntityTest, ReadEntityOperandsFromPartialMerge) {
+  for (bool should_merge : {false, true}) {
+    for (uint64_t max_skip : {uint64_t{8}, uint64_t{1}}) {
+      SCOPED_TRACE("should_merge=" + std::to_string(should_merge) +
+                   " max_skip=" + std::to_string(max_skip));
+      Options options = GetMergeEntityOptions(
+          std::make_shared<EntityPartialMergeOperator>(should_merge));
+      options.max_sequential_skip_in_iterations = max_skip;
+      DestroyAndReopen(options);
+      const WriteOptions wo;
+      ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+      ASSERT_OK(db_->PutEntity(wo, cfh, "a", {{"b", "base"}}));
+      ASSERT_OK(db_->Put(wo, "c", "cbase"));
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+      ASSERT_OK(db_->Merge(wo, "a", "p1"));
+      ASSERT_OK(db_->Merge(wo, "a", "p2"));
+      ASSERT_OK(db_->Merge(wo, "c", "q1"));
+      ASSERT_OK(db_->Merge(wo, "c", "q2"));
+      ASSERT_OK(Flush());
+
+      std::vector<KeyVersion> versions;
+      ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                                  std::numeric_limits<size_t>::max(),
+                                  &versions));
+      ASSERT_EQ(4U, versions.size());
+      ASSERT_EQ(kTypeMergeEntity, versions[0].type);
+      ASSERT_EQ(kTypeMergeEntity, versions[2].type);
+      ASSERT_EQ(2U, NumMergeOperandsInFiles());
+
+      // Without ShouldMerge(), a newer plain operand in the memtable gives
+      // each key two operands, so iteration collects the entity operand after
+      // the first operand. With ShouldMerge() returning true, a newer plain
+      // operand would be collected first and stop the lookup.
+      std::vector<std::pair<std::string, WideColumns>> expected{
+          {"a", {{"b", "base"}, {"partial", "p2"}}},
+          {"c", {{"", "cbase"}, {"partial", "q2"}}},
+      };
+      if (!should_merge) {
+        ASSERT_OK(db_->Merge(wo, "a", "p3"));
+        ASSERT_OK(db_->Merge(wo, "c", "q3"));
+        expected = {{"a", {{"", "p3"}, {"b", "base"}, {"partial", "p2"}}},
+                    {"c", {{"", "q3"}, {"partial", "q2"}}}};
+      }
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+
+      GetMergeOperandsOptions merge_operands_options;
+      merge_operands_options.expected_max_number_of_operands = 4;
+      std::vector<PinnableSlice> operands(4);
+      int num_operands = 0;
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db_->GetMergeOperands(ReadOptions(), cfh, "a", operands.data(),
+                                      &merge_operands_options, &num_operands)
+                    .code());
+
+      ASSERT_OK(Flush());
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+      ASSERT_EQ(0U, NumMergeOperandsInFiles());
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+    }
+  }
+}
+
+// Entity operands, plain operands and base values of each kind give the same
+// result from every read API, in the memtable, after WAL recovery, across
+// SST files and after a full compaction. max_sequential_skip_in_iterations=1
+// makes reverse iteration use the reseek path.
+TEST_F(DBMergeEntityTest, ReadPaths) {
+  const std::vector<std::pair<std::string, WideColumns>> expected{
+      {"a", {{"", "p"}, {"c1", "x"}, {"c2", "y"}}},
+      {"b", {{"c", "z"}}},
+      {"c", {{"", "p2"}}},
+      {"d", {{"", "d0"}, {"c1", "new"}}},
+      {"e", {{"c", "e2"}}},
+  };
+  for (uint64_t max_skip : {uint64_t{8}, uint64_t{1}}) {
+    for (Stage stage : {Stage::kMemtable, Stage::kWalRecovery,
+                        Stage::kFlushEach, Stage::kCompacted}) {
+      SCOPED_TRACE("stage=" + StageName(stage) +
+                   " max_skip=" + std::to_string(max_skip));
+      Options options = GetMergeEntityOptions(
+          std::make_shared<test::ColumnUpsertMergeOperator>());
+      options.max_sequential_skip_in_iterations = max_skip;
+      DestroyAndReopen(options);
+      const WriteOptions wo;
+      ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+      // a: plain base value, then entity and plain operands.
+      Write(stage, [&] { return db_->Put(wo, "a", "v0"); });
+      Write(stage, [&] { return db_->MergeEntity(wo, "a", {{"c1", "x"}}); });
+      Write(stage, [&] { return db_->Merge(wo, "a", "p"); });
+      Write(stage, [&] { return db_->MergeEntity(wo, "a", {{"c2", "y"}}); });
+      // b: an entity operand with no base value.
+      Write(stage, [&] { return db_->MergeEntity(wo, "b", {{"c", "z"}}); });
+      // c: plain operands only. The operator is still called through
+      // FullMergeV4() and gives a plain value.
+      Write(stage, [&] { return db_->Merge(wo, "c", "p1"); });
+      Write(stage, [&] { return db_->Merge(wo, "c", "p2"); });
+      // d: an entity base value.
+      Write(stage, [&] {
+        return db_->PutEntity(wo, cfh, "d", {{"", "d0"}, {"c1", "old"}});
+      });
+      Write(stage, [&] { return db_->MergeEntity(wo, "d", {{"c1", "new"}}); });
+      // e: a deletion between two entity operands.
+      Write(stage, [&] { return db_->MergeEntity(wo, "e", {{"c", "e1"}}); });
+      Write(stage, [&] { return db_->Delete(wo, "e"); });
+      Write(stage, [&] { return db_->MergeEntity(wo, "e", {{"c", "e2"}}); });
+      if (stage == Stage::kFlushEach) {
+        // Both forms of merge operand are counted.
+        ASSERT_EQ(9U, NumMergeOperandsInFiles());
+      }
+      FinishStage(stage, options);
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+      if (stage == Stage::kCompacted) {
+        ASSERT_EQ(0U, NumMergeOperandsInFiles());
+      }
+    }
+  }
+}
+
+// FullMergeV4() can return one of its operands (ExistingOperand). An entity
+// operand gives an entity result, and a plain operand gives a plain result,
+// for every read API.
+TEST_F(DBMergeEntityTest, ExistingOperandResult) {
+  for (int index : {-1, 0}) {
+    for (Stage stage :
+         {Stage::kMemtable, Stage::kFlushEach, Stage::kCompacted}) {
+      SCOPED_TRACE("stage=" + StageName(stage) +
+                   " index=" + std::to_string(index));
+      Options options = GetMergeEntityOptions(
+          std::make_shared<test::PickOperandMergeOperator>(index));
+      DestroyAndReopen(options);
+      const WriteOptions wo;
+      Write(stage, [&] { return db_->Put(wo, "a", "v0"); });
+      Write(stage, [&] { return db_->Merge(wo, "a", "p"); });
+      Write(stage,
+            [&] { return db_->MergeEntity(wo, "a", {{"", "d"}, {"c", "x"}}); });
+      FinishStage(stage, options);
+      const WideColumns expected = index == -1
+                                       ? WideColumns{{"", "d"}, {"c", "x"}}
+                                       : WideColumns{{"", "p"}};
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), {{"a", expected}}));
+    }
+  }
+}
+
+// A range deletion hides the entity operands that it covers, both in the
+// memtable and in an SST file that holds the operands and the range deletion.
+// A snapshot taken before the range deletion keeps the covered operand in the
+// SST file.
+TEST_F(DBMergeEntityTest, RangeDeletionCoversEntityOperands) {
+  for (Stage stage : {Stage::kMemtable, Stage::kFlushEach, Stage::kCompacted}) {
+    SCOPED_TRACE("stage=" + StageName(stage));
+    Options options = GetMergeEntityOptions(
+        std::make_shared<test::ColumnUpsertMergeOperator>());
+    DestroyAndReopen(options);
+    const WriteOptions wo;
+    ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+    ASSERT_OK(db_->Put(wo, "b", "b0"));
+    ASSERT_OK(db_->MergeEntity(wo, "a", {{"c1", "old"}}));
+    ManagedSnapshot snapshot(db_.get());
+    ASSERT_OK(db_->DeleteRange(wo, cfh, "a", "b"));
+    ASSERT_OK(db_->MergeEntity(wo, "a", {{"c2", "new"}}));
+    if (stage != Stage::kMemtable) {
+      // One file holds the covered operand, the range deletion and the newer
+      // operand.
+      ASSERT_OK(Flush());
+    }
+    FinishStage(stage, options);
+    ASSERT_NO_FATAL_FAILURE(VerifyKeys(
+        ReadOptions(), {{"a", {{"c2", "new"}}}, {"b", {{"", "b0"}}}}));
+    ReadOptions snapshot_read;
+    snapshot_read.snapshot = snapshot.snapshot();
+    ASSERT_NO_FATAL_FAILURE(VerifyKeys(
+        snapshot_read, {{"a", {{"c1", "old"}}}, {"b", {{"", "b0"}}}}));
+  }
+}
+
+// A snapshot reads only the entity operands written before it, also after a
+// flush and a compaction that must keep the older operand for the snapshot.
+TEST_F(DBMergeEntityTest, Snapshot) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  const WriteOptions wo;
+  ASSERT_OK(db_->MergeEntity(wo, "a", {{"c", "1"}, {"d", "1"}}));
+  ManagedSnapshot snapshot(db_.get());
+  ASSERT_OK(db_->MergeEntity(wo, "a", {{"c", "2"}}));
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot.snapshot();
+  for (int round = 0; round < 3; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    if (round == 1) {
+      ASSERT_OK(Flush());
+    } else if (round == 2) {
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyKeys(snapshot_read, {{"a", {{"c", "1"}, {"d", "1"}}}}));
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyKeys(ReadOptions(), {{"a", {{"c", "2"}, {"d", "1"}}}}));
+  }
+}
+
+// A column family reopened with a merge operator that does not support
+// entity operands: WAL recovery keeps the entity operands, reads of the key
+// fail with NotSupported, new entity operands are rejected before the WAL
+// write, and flush and compaction keep the operands. Reopening with a merge
+// operator that supports them reads the right result.
+TEST_F(DBMergeEntityTest, UnsupportedMergeOperator) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  const WriteOptions wo;
+  ColumnFamilyHandle* cfh = db_->DefaultColumnFamily();
+  ASSERT_OK(db_->MergeEntity(wo, "a", {{"c", "x"}}));
+  ASSERT_OK(db_->Merge(wo, "a", "p"));
+  ASSERT_OK(db_->Put(wo, "b", "v"));
+
+  Options unsupported_options = options;
+  unsupported_options.merge_operator =
+      MergeOperators::CreateStringAppendOperator();
+  Reopen(unsupported_options);
+  cfh = db_->DefaultColumnFamily();
+
+  for (bool flushed : {false, true}) {
+    SCOPED_TRACE("flushed=" + std::to_string(flushed));
+    if (flushed) {
+      ASSERT_OK(Flush());
+    }
+    PinnableSlice value;
+    ASSERT_EQ(Status::Code::kNotSupported,
+              db_->Get(ReadOptions(), cfh, "a", &value).code());
+    PinnableWideColumns columns;
+    ASSERT_EQ(Status::Code::kNotSupported,
+              db_->GetEntity(ReadOptions(), cfh, "a", &columns).code());
+    const Slice keys[] = {"a", "b"};
+    PinnableSlice values[2];
+    Status statuses[2];
+    db_->MultiGet(ReadOptions(), cfh, 2, keys, values, statuses);
+    ASSERT_EQ(Status::Code::kNotSupported, statuses[0].code());
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("v", values[1]);
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cfh));
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(Status::Code::kNotSupported, iter->status().code());
+    // The reverse scan fails the same way. The test checks the returned keys
+    // and the NotSupported status. DBIter must not read the merge result type
+    // after a failed merge, but only an MSAN build would detect such an
+    // uninitialized read.
+    iter->SeekToLast();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("b", iter->key());
+    iter->Prev();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(Status::Code::kNotSupported, iter->status().code());
+    iter->SeekForPrev("a");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(Status::Code::kNotSupported, iter->status().code());
+    ASSERT_EQ("v", Get("b"));
+  }
+
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->MergeEntity(wo, "a", {{"c", "y"}}).code());
+  // The rejected write left the DB writable.
+  ASSERT_OK(db_->Put(wo, "b", "v2"));
+  ASSERT_NO_FATAL_FAILURE(CompactAll());
+
+  Reopen(options);
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(
+      ReadOptions(), {{"a", {{"", "p"}, {"c", "x"}}}, {"b", {{"", "v2"}}}}));
+
+  // Without a merge operator, DB::MergeEntity() fails before the write.
+  Options no_operator_options = options;
+  no_operator_options.merge_operator = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CompactAll());
+  Reopen(no_operator_options);
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->MergeEntity(wo, "c", {{"c", "z"}}).code());
+  ASSERT_OK(db_->Put(wo, "c", "v"));
+}
+
+// ShouldMerge() gets the operands as raw bytes, so a lookup does not call it
+// once it has collected an entity operand. Here ShouldMerge() always returns
+// true, and the newest operand is an entity, so the lookup still reads down
+// to the base value. AllEntriesFor() also shows the entity operand.
+TEST_F(DBMergeEntityTest, ShouldMergeSkippedAfterEntityOperand) {
+  class AlwaysShouldMergeOperator : public test::ColumnUpsertMergeOperator {
+   public:
+    bool ShouldMerge(const std::vector<Slice>& /* operands */) const override {
+      return true;
+    }
+  };
+  for (Stage stage : {Stage::kMemtable, Stage::kFlushEach}) {
+    SCOPED_TRACE("stage=" + StageName(stage));
+    Options options =
+        GetMergeEntityOptions(std::make_shared<AlwaysShouldMergeOperator>());
+    DestroyAndReopen(options);
+    const WriteOptions wo;
+    Write(stage, [&] { return db_->Put(wo, "a", "base"); });
+    Write(stage, [&] { return db_->MergeEntity(wo, "a", {{"c", "x"}}); });
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyKeys(ReadOptions(), {{"a", {{"", "base"}, {"c", "x"}}}}));
+    if (stage == Stage::kMemtable) {
+      ASSERT_EQ("[ MERGE_ENTITY(c:x), base ]", AllEntriesFor("a"));
+    }
+  }
+}
+
+// DB::Write() checks a batch with entity merge operands before the WAL write.
+// If a column family that gets one has no merge operator, a merge operator
+// without entity operand support, or user-defined timestamps, the write fails
+// with NotSupported. Nothing of the batch is written, not even to the WAL, and
+// the DB stays writable.
+TEST_F(DBMergeEntityTest, WriteCheckedBeforeWal) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  std::vector<std::string> cf_names;
+  std::vector<Options> cf_options;
+  OpenWithUnsupportedColumnFamilies(options, &cf_names, &cf_options);
+
+  for (int cf = 1; cf <= 3; ++cf) {
+    SCOPED_TRACE("cf=" + cf_names[cf]);
+    WriteBatch batch = MakeEntityBatch(cf, "x");
+    ASSERT_EQ(Status::Code::kNotSupported,
+              db_->Write(WriteOptions(), &batch).code());
+    ASSERT_EQ("NOT_FOUND", Get(0, "x"));
+    // The failed write did not stop the DB with a background error.
+    ASSERT_OK(db_->Put(WriteOptions(), handles_[0], "y" + cf_names[cf], "v"));
+  }
+
+  // No WAL record of the failed writes is replayed.
+  ReopenWithColumnFamilies(cf_names, cf_options);
+  ASSERT_EQ("NOT_FOUND", Get(0, "x"));
+  WriteBatch batch;
+  ASSERT_OK(batch.Put(handles_[0], "x", "v"));
+  ASSERT_OK(batch.MergeEntity(handles_[0], "k", {{"c", "x"}}));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_EQ("v", Get(0, "x"));
+  PinnableWideColumns columns;
+  ASSERT_OK(db_->GetEntity(ReadOptions(), handles_[0], "k", &columns));
+  ASSERT_EQ((WideColumns{{"c", "x"}}), columns.columns());
+}
+
+// A valid batch with entity merge operands can fail before the write group
+// leader runs the check, here because of a background error. The write
+// returns that error and writes nothing. In builds with
+// ASSERT_STATUS_CHECKED, the check result that no one read does not abort.
+TEST_F(DBMergeEntityTest, WriteFailsBeforeCheck) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  dbfull()->TEST_SetBGError(IOStatus::IOError("injected"),
+                            BackgroundErrorReason::kFlush);
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("y", "v"));
+  ASSERT_OK(batch.MergeEntity(db_->DefaultColumnFamily(), "x", {{"c", "1"}}));
+  ASSERT_TRUE(db_->Write(WriteOptions(), &batch).IsIOError());
+  ASSERT_TRUE(db_->MergeEntity(WriteOptions(), "x", {{"c", "1"}}).IsIOError());
+
+  Reopen(options);
+  ASSERT_EQ("NOT_FOUND", Get("x"));
+  ASSERT_EQ("NOT_FOUND", Get("y"));
+  ASSERT_OK(db_->MergeEntity(WriteOptions(), "x", {{"c", "1"}}));
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), {{"x", {{"c", "1"}}}}));
+}
+
+// A batch with an entity merge operand that cannot be read (here, a record
+// with an unknown tag after the operand) fails with Corruption before the
+// write joins the write thread, and writes nothing.
+TEST_F(DBMergeEntityTest, CorruptBatchFailsBeforeWrite) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  WriteBatch valid;
+  ASSERT_OK(valid.Put("y", "v"));
+  ASSERT_OK(valid.MergeEntity(db_->DefaultColumnFamily(), "x", {{"c", "1"}}));
+  // Append one byte that is not a valid record tag, and count it as a record.
+  std::string rep = valid.Data();
+  rep.push_back(static_cast<char>(0x7F));
+  WriteBatch corrupt(rep);
+  WriteBatchInternal::SetCount(&corrupt, valid.Count() + 1);
+  ASSERT_TRUE(WriteBatchInternal::HasMergeEntity(corrupt));
+  ASSERT_TRUE(db_->Write(WriteOptions(), &corrupt).IsCorruption());
+
+  ASSERT_EQ("NOT_FOUND", Get("x"));
+  ASSERT_EQ("NOT_FOUND", Get("y"));
+  ASSERT_OK(db_->Put(WriteOptions(), "y", "v"));
+  Reopen(options);
+  ASSERT_EQ("NOT_FOUND", Get("x"));
+  ASSERT_EQ("v", Get("y"));
+}
+
+// The check runs for each writer of a write group: a writer whose batch
+// fails it writes nothing, and the other writer of the same group still
+// writes. Covers the default write path, pipelined writes and
+// unordered_write.
+TEST_F(DBMergeEntityTest, WriteCheckedBeforeWalInWriteGroup) {
+  enum class Mode { kGrouped, kPipelined, kUnordered };
+  for (Mode mode : {Mode::kGrouped, Mode::kPipelined, Mode::kUnordered}) {
+    for (bool leader_fails : {false, true}) {
+      SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(mode)) +
+                   " leader_fails=" + std::to_string(leader_fails));
+      Options options = GetMergeEntityOptions(
+          std::make_shared<test::ColumnUpsertMergeOperator>());
+      options.enable_pipelined_write = mode == Mode::kPipelined;
+      options.unordered_write = mode == Mode::kUnordered;
+      options.statistics = CreateDBStatistics();
+      std::vector<std::string> cf_names;
+      std::vector<Options> cf_options;
+      OpenWithUnsupportedColumnFamilies(options, &cf_names, &cf_options);
+
+      WriteBatch bad_batch = MakeEntityBatch(1 /* append */, "bad");
+      WriteBatch good_batch;
+      ASSERT_OK(good_batch.Put(handles_[0], "good", "v"));
+      ASSERT_OK(good_batch.MergeEntity(handles_[0], "k", {{"c", "x"}}));
+      WriteBatch* const leader_batch = leader_fails ? &bad_batch : &good_batch;
+      WriteBatch* const follower_batch =
+          leader_fails ? &good_batch : &bad_batch;
+
+      // The leader waits in JoinBatchGroup until the follower has joined the
+      // write thread, so both writes form one group.
+      std::atomic<bool> follower_joined{false};
+      port::Thread follower_thread;
+      SyncPoint::GetInstance()->SetCallBack(
+          "WriteThread::JoinBatchGroup:Wait2", [&](void* arg) {
+            auto* writer = static_cast<WriteThread::Writer*>(arg);
+            if (writer->batch != leader_batch) {
+              follower_joined = true;
+              return;
+            }
+            follower_thread = port::Thread([&] {
+              const Status s = db_->Write(WriteOptions(), follower_batch);
+              if (leader_fails) {
+                EXPECT_OK(s);
+              } else {
+                EXPECT_EQ(Status::Code::kNotSupported, s.code());
+              }
+            });
+            while (!follower_joined) {
+              std::this_thread::yield();
+            }
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      const Status s = db_->Write(WriteOptions(), leader_batch);
+      follower_thread.join();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      if (leader_fails) {
+        ASSERT_EQ(Status::Code::kNotSupported, s.code());
+      } else {
+        ASSERT_OK(s);
+      }
+      ASSERT_EQ(1U, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+
+      ASSERT_EQ("NOT_FOUND", Get(0, "bad"));
+      ASSERT_EQ("v", Get(0, "good"));
+      ASSERT_OK(db_->Put(WriteOptions(), handles_[0], "after", "v"));
+      ReopenWithColumnFamilies(cf_names, cf_options);
+      ASSERT_EQ("NOT_FOUND", Get(0, "bad"));
+      ASSERT_EQ("v", Get(0, "good"));
+      PinnableWideColumns columns;
+      ASSERT_OK(db_->GetEntity(ReadOptions(), handles_[0], "k", &columns));
+      ASSERT_EQ((WideColumns{{"c", "x"}}), columns.columns());
+    }
+  }
+}
+
+// RepairDB() replays the WAL without the merge operator check, so entity
+// merge operands reach the repaired SST files even when the repair options
+// have a merge operator without entity operand support.
+TEST_F(DBMergeEntityTest, RepairKeepsEntityOperands) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->Put(WriteOptions(), "a", "v0"));
+  ASSERT_OK(db_->MergeEntity(WriteOptions(), "a", {{"c", "x"}}));
+  Close();
+
+  Options repair_options = options;
+  repair_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(RepairDB(dbname_, repair_options));
+  Reopen(options);
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyKeys(ReadOptions(), {{"a", {{"", "v0"}, {"c", "x"}}}}));
+}
+
+// GetMergeOperands() returns NotSupported when it meets an entity operand,
+// in the memtable and in SST files, and still works for plain operands. Key
+// "a" has no base value, so the flush keeps an entity operand (the partial
+// merge result).
+TEST_F(DBMergeEntityTest, GetMergeOperandsNotSupported) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  const WriteOptions wo;
+  ASSERT_OK(db_->MergeEntity(wo, "a", {{"c", "x"}}));
+  ASSERT_OK(db_->Merge(wo, "a", "p"));
+  ASSERT_OK(db_->Merge(wo, "b", "p1"));
+  ASSERT_OK(db_->Merge(wo, "b", "p2"));
+  for (bool flushed : {false, true}) {
+    SCOPED_TRACE("flushed=" + std::to_string(flushed));
+    if (flushed) {
+      ASSERT_OK(Flush());
+    }
+    GetMergeOperandsOptions merge_operands_options;
+    merge_operands_options.expected_max_number_of_operands = 4;
+    std::vector<PinnableSlice> operands(4);
+    int num_operands = 0;
+    ASSERT_EQ(Status::Code::kNotSupported,
+              db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                    "a", operands.data(),
+                                    &merge_operands_options, &num_operands)
+                  .code());
+    ASSERT_OK(db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                    "b", operands.data(),
+                                    &merge_operands_options, &num_operands));
+    // The flush partially merges the plain operands into the newest one.
+    if (flushed) {
+      ASSERT_EQ(1, num_operands);
+      ASSERT_EQ("p2", operands[0]);
+    } else {
+      ASSERT_EQ(2, num_operands);
+      ASSERT_EQ("p1", operands[0]);
+      ASSERT_EQ("p2", operands[1]);
+    }
+  }
+}
+
+// With max_successive_merges, a write of an entity operand can merge the key
+// in the write path and store the result as an entity. With per-key
+// protection, the stored result must pass its checksum.
+TEST_F(DBMergeEntityTest, MaxSuccessiveMerges) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  options.max_successive_merges = 2;
+  options.memtable_protection_bytes_per_key = 8;
+  DestroyAndReopen(options);
+  WriteOptions wo;
+  wo.protection_bytes_per_key = 8;
+  ASSERT_OK(db_->MergeEntity(wo, "a", {{"c1", "1"}}));
+  ASSERT_OK(db_->Merge(wo, "a", "p"));
+  // Two operands are in the memtable, so this write merges the key.
+  ASSERT_OK(db_->MergeEntity(wo, "a", {{"c2", "2"}}));
+
+  std::vector<KeyVersion> versions;
+  ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                              std::numeric_limits<size_t>::max(), &versions));
+  ASSERT_EQ(3U, versions.size());
+  // The newest entry is the merge result.
+  ASSERT_EQ(kTypeWideColumnEntity, versions[0].type);
+  ASSERT_EQ(kTypeMerge, versions[1].type);
+  ASSERT_EQ(kTypeMergeEntity, versions[2].type);
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(
+      ReadOptions(), {{"a", {{"", "p"}, {"c1", "1"}, {"c2", "2"}}}}));
+}
+
+// A prepared but uncommitted two-phase-commit batch is rebuilt from the WAL
+// on recovery. Its entity operands stay entity operands.
+TEST_F(DBMergeEntityTest, RecoveredPreparedBatchKeepsEntityOperands) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  options.allow_2pc = true;
+  DestroyAndReopen(options);
+
+  // A prepared batch starts with a Noop that MarkEndPrepare() turns into the
+  // begin-prepare marker.
+  WriteBatch batch;
+  ASSERT_OK(WriteBatchInternal::InsertNoop(&batch));
+  ASSERT_OK(batch.MergeEntity(db_->DefaultColumnFamily(), "a", {{"c", "x"}}));
+  ASSERT_OK(batch.Merge("a", "p"));
+  ASSERT_OK(WriteBatchInternal::MarkEndPrepare(&batch, "xid"));
+  // A normal write applies the batch to the memtable and writes it to the WAL
+  // with the prepare markers. On recovery the markers make the batch a
+  // prepared transaction that is not committed.
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  Reopen(options);
+
+  DBImpl::RecoveredTransaction* recovered =
+      dbfull()->GetRecoveredTransaction("xid");
+  ASSERT_NE(nullptr, recovered);
+  ASSERT_EQ(1U, recovered->batches_.size());
+  struct Recorder : public WriteBatch::Handler {
+    std::string seen;
+    Status MergeCF(uint32_t /* cf */, const Slice& key,
+                   const Slice& value) override {
+      seen += "Merge(" + key.ToString() + ", " + value.ToString() + ")";
+      return Status::OK();
+    }
+    Status MergeEntityCF(uint32_t /* cf */, const Slice& key,
+                         const Slice& entity) override {
+      std::ostringstream oss;
+      Status s = WideColumnsHelper::DumpSliceAsWideColumns(entity, oss, false);
+      seen += "MergeEntity(" + key.ToString() + ", " + oss.str() + ")";
+      return s;
+    }
+  } recorder;
+  ASSERT_OK(recovered->batches_.begin()->second.batch_->Iterate(&recorder));
+  ASSERT_EQ("MergeEntity(a, c:x)Merge(a, p)", recorder.seen);
+}
+
+// SstFileWriter::MergeEntity() writes entity operands to an external file,
+// and reads merge them with the DB data after ingestion.
+TEST_F(DBMergeEntityTest, SstFileWriterMergeEntity) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->Put(WriteOptions(), "a", "v0"));
+  ASSERT_OK(Flush());
+
+  const std::string file = dbname_ + "/entity_merge.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.MergeEntity("a", {{"c", "x"}}));
+  ASSERT_OK(writer.MergeEntity("b", {{"c", "y"}}));
+  ExternalSstFileInfo info;
+  ASSERT_OK(writer.Finish(&info));
+  ASSERT_EQ(2U, info.num_entries);
+  ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(
+      ReadOptions(), {{"a", {{"", "v0"}, {"c", "x"}}}, {"b", {{"c", "y"}}}}));
+  ASSERT_NO_FATAL_FAILURE(CompactAll());
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(
+      ReadOptions(), {{"a", {{"", "v0"}, {"c", "x"}}}, {"b", {{"c", "y"}}}}));
+}
+
+// A column family without a merge operator can get merge operands through
+// file ingestion. Every read that must merge such a key fails with
+// InvalidArgument, for both plain and entity operands. The keys are:
+// - "a": an entity operand over a base value in an older file;
+// - "b": an entity operand without a base value;
+// - "m1" and "m2": a plain and an entity operand, in both orders;
+// - "c": a plain value with no merge operands;
+// - "s": a plain operand under a newer Put, so no merge is needed.
+// The reverse scan runs once with max_sequential_skip_in_iterations=8 (the
+// default) and once with 0, which makes it use the reseek path.
+TEST_F(DBMergeEntityTest, IngestedEntityOperandWithoutMergeOperator) {
+  Options options = CurrentOptions();
+  options.merge_operator = nullptr;
+  DestroyAndReopen(options);
+  ASSERT_OK(db_->Put(WriteOptions(), "a", "v0"));
+  ASSERT_OK(db_->Put(WriteOptions(), "c", "v1"));
+  ASSERT_OK(Flush());
+
+  const std::string older_file = dbname_ + "/older.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(older_file));
+    ASSERT_OK(writer.MergeEntity("a", {{"c", "x"}}));
+    ASSERT_OK(writer.MergeEntity("b", {{"c", "y"}}));
+    ASSERT_OK(writer.MergeEntity("m1", {{"c", "z"}}));
+    ASSERT_OK(writer.Merge("m2", "p"));
+    ASSERT_OK(writer.Merge("s", "p"));
+    ASSERT_OK(writer.Finish());
+  }
+  ASSERT_OK(db_->IngestExternalFile({older_file}, IngestExternalFileOptions()));
+  const std::string newer_file = dbname_ + "/newer.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(newer_file));
+    ASSERT_OK(writer.Merge("m1", "p"));
+    ASSERT_OK(writer.MergeEntity("m2", {{"c", "z"}}));
+    ASSERT_OK(writer.Put("s", "vs"));
+    ASSERT_OK(writer.Finish());
+  }
+  ASSERT_OK(db_->IngestExternalFile({newer_file}, IngestExternalFileOptions()));
+
+  ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+  for (const char* key : {"a", "b", "m1", "m2"}) {
+    SCOPED_TRACE(key);
+    PinnableSlice value;
+    ASSERT_TRUE(db_->Get(ReadOptions(), cfh, key, &value).IsInvalidArgument());
+    PinnableWideColumns columns;
+    ASSERT_TRUE(
+        db_->GetEntity(ReadOptions(), cfh, key, &columns).IsInvalidArgument());
+    const Slice keys[] = {key, "s"};
+    PinnableSlice values[2];
+    Status statuses[2];
+    db_->MultiGet(ReadOptions(), cfh, 2, keys, values, statuses);
+    ASSERT_TRUE(statuses[0].IsInvalidArgument());
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("vs", values[1]);
+    PinnableWideColumns results[2];
+    db_->MultiGetEntity(ReadOptions(), cfh, 2, keys, results, statuses);
+    ASSERT_TRUE(statuses[0].IsInvalidArgument());
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ((WideColumns{{kDefaultWideColumnName, "vs"}}),
+              results[1].columns());
+  }
+  ASSERT_EQ("vs", Get("s"));
+
+  for (const char* max_skip : {"8", "0"}) {
+    SCOPED_TRACE(std::string("max_sequential_skip_in_iterations=") + max_skip);
+    ASSERT_OK(db_->SetOptions(
+        cfh, {{"max_sequential_skip_in_iterations", max_skip}}));
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cfh));
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsInvalidArgument());
+    iter->SeekToLast();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("s", iter->key());
+    ASSERT_EQ("vs", iter->value());
+    iter->Prev();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsInvalidArgument());
+    for (const char* key : {"a", "b", "m1", "m2"}) {
+      SCOPED_TRACE(key);
+      iter->SeekForPrev(key);
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_TRUE(iter->status().IsInvalidArgument());
+    }
+    iter->SeekForPrev("c");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("c", iter->key());
+    ASSERT_OK(iter->status());
+  }
+}
+
+// With blob direct write, large values of entities are written to blob files
+// before the WAL write. Entity merge operands are never blob-separated: a
+// batch with a merge operand skips the blob transform, so its large values
+// stay inline. They still merge with blob-backed base values.
+TEST_F(DBMergeEntityTest, BlobDirectWrite) {
+  Options options = GetDirectWriteOptions();
+  options.disable_auto_compactions = true;
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  DestroyAndReopen(options);
+  const std::string large_base = GenerateLargeValue(100, 'b');
+  const std::string large_operand = GenerateLargeValue(100, 'o');
+  ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), "a",
+                           {{"c1", large_base}}));
+  WriteBatch batch;
+  ASSERT_OK(batch.MergeEntity(db_->DefaultColumnFamily(), "a",
+                              {{"c2", large_operand}}));
+  ASSERT_OK(batch.Put("b", large_base));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_OK(db_->MergeEntity(WriteOptions(), "b", {{"c", large_operand}}));
+  const std::vector<std::pair<std::string, WideColumns>> expected{
+      {"a", {{"c1", large_base}, {"c2", large_operand}}},
+      {"b", {{"", large_base}, {"c", large_operand}}},
+  };
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+  ASSERT_OK(Flush());
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+  ASSERT_NO_FATAL_FAILURE(CompactAll());
+  ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+}
+
+// MergeEntity() is not supported on column families with user-defined
+// timestamps.
+TEST_F(DBMergeEntityTest, UserDefinedTimestampsNotSupported) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<test::ColumnUpsertMergeOperator>());
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->MergeEntity(WriteOptions(), "a", {{"c", "x"}}).code());
+  WriteBatch batch;
+  ASSERT_EQ(
+      Status::Code::kInvalidArgument,
+      batch.MergeEntity(db_->DefaultColumnFamily(), "a", {{"c", "x"}}).code());
 }
 
 }  // namespace ROCKSDB_NAMESPACE

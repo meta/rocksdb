@@ -11,6 +11,7 @@
 #include <sstream>
 
 #include "db_stress_tool/db_stress_common.h"
+#include "db_stress_tool/db_stress_wide_merge_operator.h"
 
 namespace ROCKSDB_NAMESPACE {
 class BatchedOpsStressTest : public StressTest {
@@ -47,6 +48,8 @@ class BatchedOpsStressTest : public StressTest {
     assert(cfh);
 
     Status status;
+    const WideColumnMergeKind wide_merge =
+        GetWideColumnMergeKind(value_base, FLAGS_use_merge);
     for (int i = 9; i >= 0; --i) {
       const std::string num = std::to_string(i);
 
@@ -56,8 +59,12 @@ class BatchedOpsStressTest : public StressTest {
       // batched, non-batched, CF consistency).
       const std::string k = num + key_body;
       const std::string v = value_body + num;
-      if (FLAGS_use_put_entity_one_in > 0 &&
-          (value_base % FLAGS_use_put_entity_one_in) == 0) {
+      if (wide_merge == WideColumnMergeKind::kMergeEntity) {
+        status = batch.MergeEntity(cfh, k, GenerateWideColumns(value_base, v));
+      } else if (wide_merge == WideColumnMergeKind::kMerge) {
+        status = batch.Merge(cfh, k, v);
+      } else if (FLAGS_use_put_entity_one_in > 0 &&
+                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
         if (FLAGS_use_attribute_group) {
           status =
               batch.PutEntity(k, GenerateAttributeGroups({cfh}, value_base, v));
@@ -89,6 +96,7 @@ class BatchedOpsStressTest : public StressTest {
     } else {
       // we did 10 writes each of size sz + 1
       thread->stats.AddBytesForWrites(10, (sz + 1) * 10);
+      GetDbStressEntityMergeCounters().AddWrites(wide_merge, 10);
     }
 
     return status;

@@ -308,6 +308,21 @@ class DBImpl : public DB
   Status Merge(const WriteOptions& options, ColumnFamilyHandle* column_family,
                const Slice& key, const Slice& ts, const Slice& value) override;
 
+  using DB::MergeEntity;
+  Status MergeEntity(const WriteOptions& options,
+                     ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
+
+  // Runs the check that the write path runs before the WAL write for a batch
+  // with entity merge operands (see MergeEntityCheckCallback in
+  // db_impl_write.cc): every column family that gets an entity operand must
+  // have a merge operator that supports entity operands, and no user-defined
+  // timestamps. Transactions call this before they change their state, so a
+  // failed check leaves the transaction in a state that can be rolled back.
+  // Returns OK at once if the batch has no entity merge operand. Otherwise it
+  // takes the DB mutex.
+  Status CheckMergeEntityColumnFamilies(const WriteBatch& batch);
+
   using DB::Delete;
   Status Delete(const WriteOptions& options, ColumnFamilyHandle* column_family,
                 const Slice& key) override;

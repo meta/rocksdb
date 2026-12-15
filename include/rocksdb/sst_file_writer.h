@@ -174,6 +174,20 @@ class SstFileWriter {
   // REQUIRES: comparator is *not* timestamp-aware.
   Status Merge(const Slice& user_key, const Slice& value);
 
+  // Add an entity merge operand (key with the wide-column entity defined by
+  // "columns", see DB::MergeEntity()) to the currently opened file. The value
+  // is never stored as an embedded blob. `columns` is a non-owning view, so
+  // the backing storage for each column name and value must remain valid
+  // until this method returns. Ingestion does not check the merge operator of
+  // the column family, as for Merge(). If the column family has no merge
+  // operator, reads that must merge the key fail with InvalidArgument. If its
+  // merge operator does not support entity operands, they fail with
+  // NotSupported.
+  // REQUIRES: user_key is after any previously added point (Put/Merge/Delete)
+  //           key according to the comparator.
+  // REQUIRES: comparator is *not* timestamp-aware.
+  Status MergeEntity(const Slice& user_key, const WideColumns& columns);
+
   // Add a deletion key to currently opened file
   // REQUIRES: user_key is after any previously added point (Put/Merge/Delete)
   //           key according to the comparator.

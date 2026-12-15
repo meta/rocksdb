@@ -129,6 +129,9 @@ Status PackSequenceAndType(uint64_t seq, EntryType type, uint64_t* packed) {
     case kEntryTimedPut:
       value_type = kTypeValuePreferredSeqno;
       break;
+    case kEntryMergeEntity:
+      value_type = kTypeMergeEntity;
+      break;
     case kEntryOther:
       return Status::InvalidArgument("Unsupported entry type.");
     default:

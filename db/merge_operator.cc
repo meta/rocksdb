@@ -106,6 +106,90 @@ bool MergeOperator::FullMergeV3(const MergeOperationInputV3& merge_in,
       merge_in.existing_value);
 }
 
+namespace {
+// Returns true and fills `plain_operands` if every operand in `operand_list`
+// is plain. Returns false as soon as an entity operand is found.
+bool GetPlainOperands(
+    const std::vector<MergeOperator::MergeOperand>& operand_list,
+    std::vector<Slice>* plain_operands) {
+  plain_operands->reserve(operand_list.size());
+  for (const auto& operand : operand_list) {
+    const Slice* plain = std::get_if<Slice>(&operand);
+    if (plain == nullptr) {
+      return false;
+    }
+    plain_operands->push_back(*plain);
+  }
+  return true;
+}
+}  // namespace
+
+bool MergeOperator::FullMergeV4(const MergeOperationInputV4& merge_in,
+                                MergeOperationOutputV4* merge_out) const {
+  assert(merge_out);
+
+  std::vector<Slice> plain_operands;
+  if (!GetPlainOperands(merge_in.operand_list, &plain_operands)) {
+    // FullMergeV3() cannot take an entity operand. kMustMerge lets flush and
+    // compaction keep the operands, and makes reads of the key fail.
+    merge_out->op_failure_scope = OpFailureScope::kMustMerge;
+    return false;
+  }
+
+  MergeOperationInputV3::ExistingValue existing_value = merge_in.existing_value;
+  const MergeOperationInputV3 in_v3(merge_in.key, std::move(existing_value),
+                                    plain_operands, merge_in.logger);
+  MergeOperationOutputV3 out_v3;
+  if (!FullMergeV3(in_v3, &out_v3)) {
+    merge_out->op_failure_scope = out_v3.op_failure_scope;
+    return false;
+  }
+
+  std::visit(overload{[&](std::string&& new_value) {
+                        merge_out->new_value = std::move(new_value);
+                      },
+                      [&](MergeOperationOutputV3::NewColumns&& new_columns) {
+                        merge_out->new_value = std::move(new_columns);
+                      },
+                      [&](Slice&& existing) {
+                        // FullMergeV3() can return one of the operands or the
+                        // existing value. Return an operand by index; copy
+                        // anything else.
+                        for (size_t i = 0; i < plain_operands.size(); ++i) {
+                          if (plain_operands[i].data() == existing.data() &&
+                              plain_operands[i].size() == existing.size()) {
+                            merge_out->new_value =
+                                MergeOperationOutputV4::ExistingOperand{i};
+                            return;
+                          }
+                        }
+                        merge_out->new_value = existing.ToString();
+                      }},
+             std::move(out_v3.new_value));
+  return true;
+}
+
+bool MergeOperator::PartialMergeMultiV2(
+    const Slice& key, const std::vector<MergeOperand>& operand_list,
+    std::variant<std::string, MergeOperationOutputV4::NewColumns>* new_value,
+    Logger* logger) const {
+  assert(new_value);
+
+  std::vector<Slice> plain_operands;
+  if (!GetPlainOperands(operand_list, &plain_operands)) {
+    return false;
+  }
+
+  std::string result;
+  if (!PartialMergeMulti(
+          key, std::deque<Slice>(plain_operands.begin(), plain_operands.end()),
+          &result, logger)) {
+    return false;
+  }
+  *new_value = std::move(result);
+  return true;
+}
+
 // The default implementation of PartialMergeMulti, which invokes
 // PartialMerge multiple times internally and merges two operands at
 // a time.

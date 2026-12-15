@@ -141,6 +141,9 @@ class TimestampRecoveryHandler : public WriteBatch::Handler {
 
   Status MergeCF(uint32_t cf, const Slice& key, const Slice& value) override;
 
+  Status MergeEntityCF(uint32_t cf, const Slice& key,
+                       const Slice& entity) override;
+
   Status PutBlobIndexCF(uint32_t cf, const Slice& key,
                         const Slice& value) override;
 

@@ -319,6 +319,7 @@ DECLARE_string(memtablerep);
 DECLARE_int32(prefix_size);
 DECLARE_bool(use_merge);
 DECLARE_uint32(use_put_entity_one_in);
+DECLARE_bool(use_merge_entity);
 DECLARE_bool(use_attribute_group);
 DECLARE_bool(use_multi_cf_iterator);
 DECLARE_bool(use_full_merge_v1);
@@ -899,6 +900,75 @@ WideColumns GenerateExpectedWideColumns(uint32_t value_base,
                                         const Slice& slice);
 bool VerifyWideColumns(const Slice& value, const WideColumns& columns);
 bool VerifyWideColumns(const WideColumns& columns);
+
+// Checks whether `value` is GenerateValue() output: a 4-byte value base
+// followed by bytes derived from it. The batched-ops test appends a digit to
+// its values, so for a value read back with its key, use
+// IsWellFormedStressValueForKey() instead.
+bool IsWellFormedStressValue(const Slice& value);
+
+// Checks whether `value` is a value that the stress test writes for `key`.
+// The batched-ops test (test_batches_snapshots) takes one key K from Key()
+// and writes the ten keys "0"+K to "9"+K. It appends the same digit to each
+// value. So for its keys (see IsBatchedOpsKey()), the value must be
+// GenerateValue() output followed by the first character of the key. For
+// other keys, the value must be GenerateValue() output. The key decides which
+// form is expected, not the current test_batches_snapshots flag, because the
+// check also sees values that earlier runs wrote.
+bool IsWellFormedStressValueForKey(const Slice& key, const Slice& value);
+
+// How a write of a wide-column value base (a multiple of
+// use_put_entity_one_in) is done with --use_merge_entity, when the write
+// picked Merge (`use_merge`):
+// - kMergeEntity: MergeEntity of the generated columns (half of these value
+//   bases).
+// - kMerge: a plain Merge of the value (a quarter). The stress merge operator
+//   turns such an operand into the same entity, so it gives the same result
+//   as kMergeEntity, and it lets a partial merge return the entity form of a
+//   plain operand.
+// - kNone: the last quarter. The direct writes use PutEntity, so entity base
+//   values stay in the mix; the transaction op mix in no_batched_ops_stress.cc
+//   writes a plain Merge.
+// The value base of a key goes up by one on each write, so the odd multiples
+// use MergeEntity, which makes the first wide-column write of a key a
+// MergeEntity. The choice depends only on the value base, so a retried write
+// makes the same choice.
+enum class WideColumnMergeKind { kNone, kMergeEntity, kMerge };
+
+inline WideColumnMergeKind GetWideColumnMergeKind(uint32_t value_base,
+                                                  bool use_merge) {
+  if (!FLAGS_use_merge_entity || !use_merge ||
+      FLAGS_use_put_entity_one_in == 0 ||
+      (value_base % FLAGS_use_put_entity_one_in) != 0) {
+    return WideColumnMergeKind::kNone;
+  }
+  const uint32_t multiple = value_base / FLAGS_use_put_entity_one_in;
+  if (multiple % 2 == 1) {
+    return WideColumnMergeKind::kMergeEntity;
+  }
+  if (multiple % 4 == 2) {
+    return WideColumnMergeKind::kMerge;
+  }
+  return WideColumnMergeKind::kNone;
+}
+
+// Checks whether `key` is from the batched-ops test (test_batches_snapshots).
+// Its keys are a digit followed by Key(). Key() without structured_key_value
+// starts with the most significant byte of an 8-byte big-endian prefix, and
+// the prefix is never larger than the key index. So that byte is 0 for key
+// indexes below 2^56, and such a key does not start with a digit. (The crash
+// test uses a max_key of at most 25000000.)
+//
+// Structured keys (structured_key_value) have their own binary format, which
+// can start with a digit byte. db_stress rejects structured_key_value
+// together with test_batches_snapshots, so no key is a batched-ops key when
+// structured_key_value is set. Like the other key options, structured_key_value
+// must be the same for every run on one DB.
+inline bool IsBatchedOpsKey(const Slice& key) {
+  return !FLAGS_structured_key_value && !key.empty() && '0' <= key[0] &&
+         key[0] <= '9';
+}
+
 bool VerifyIteratorAttributeGroups(
     const IteratorAttributeGroups& attribute_groups);
 

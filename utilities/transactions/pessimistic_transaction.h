@@ -142,6 +142,21 @@ class PessimisticTransaction : public TransactionBaseImpl {
                      ColumnFamilyHandle* column_family = nullptr) override;
 
  protected:
+  // PrepareWritesBatch() returns true if Prepare() will write the batch as a
+  // prepare. CommitWritesBatch() returns true if Commit() will write the batch
+  // as a commit without prepare. The subclasses check entity merge operands
+  // only in these cases. So the other errors of Prepare() and Commit() come
+  // first: no name, expired, wrong state, not prepared, or a non-empty
+  // commit-time batch.
+  bool PrepareWritesBatch() const {
+    return !name_.empty() && !IsExpired() && txn_state_ == STARTED;
+  }
+  bool CommitWritesBatch() {
+    return !IsExpired() && txn_state_ == STARTED &&
+           (expiration_time_ > 0 || skip_prepare_) &&
+           WriteBatchInternal::Count(GetCommitTimeWriteBatch()) == 0;
+  }
+
   virtual Status PrepareInternal() = 0;
 
   virtual Status CommitWithoutPrepareInternal() = 0;
@@ -258,6 +273,15 @@ class WriteCommittedTxn : public PessimisticTransaction {
 
   ~WriteCommittedTxn() override {}
 
+  // These run CheckMergeEntityBatch() before the transaction state changes,
+  // so a failed Prepare() or commit without prepare leaves the transaction in
+  // STARTED, and Rollback() still works. Commit() of a prepared transaction
+  // is not checked here. The write path checks its batch again (see
+  // MergeEntityCheckCallback in db_impl_write.cc). This also covers a prepared
+  // transaction that was recovered after a reopen.
+  Status Prepare() override;
+  Status Commit() override;
+
   using TransactionBaseImpl::GetForUpdate;
   Status GetForUpdate(const ReadOptions& read_options,
                       ColumnFamilyHandle* column_family, const Slice& key,
@@ -334,11 +358,58 @@ class WriteCommittedTxn : public PessimisticTransaction {
   Status Merge(ColumnFamilyHandle* column_family, const Slice& key,
                const Slice& value, const bool assume_tracked = false) override;
 
+  // The same as the base class versions, but they call
+  // WriteCommittedTxn::MergeEntityImpl(), which writes through Operate() like
+  // the other WriteCommittedTxn writes. TransactionBaseImpl::MergeEntityImpl()
+  // is not virtual, as for PutEntity(). The timestamp tracking in Operate() is
+  // not reached, because CheckMergeEntityColumnFamily() rejects column
+  // families with user-defined timestamps first.
+  Status MergeEntity(ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns,
+                     bool assume_tracked = false) override {
+    Status s = CheckMergeEntityColumnFamily(column_family);
+    if (!s.ok()) {
+      return s;
+    }
+    const bool do_validate = !assume_tracked;
+
+    return MergeEntityImpl(column_family, key, columns, do_validate,
+                           assume_tracked);
+  }
+
+  Status MergeEntityUntracked(ColumnFamilyHandle* column_family,
+                              const Slice& key,
+                              const WideColumns& columns) override {
+    Status s = CheckMergeEntityColumnFamily(column_family);
+    if (!s.ok()) {
+      return s;
+    }
+    constexpr bool do_validate = false;
+    constexpr bool assume_tracked = false;
+
+    return MergeEntityImpl(column_family, key, columns, do_validate,
+                           assume_tracked);
+  }
+
   Status SetReadTimestampForValidation(TxnTimestamp ts) override;
   Status SetCommitTimestamp(TxnTimestamp ts) override;
   TxnTimestamp GetCommitTimestamp() const override { return commit_timestamp_; }
 
  private:
+  // Checks the entity merge operands of the batch. Prepare() and Commit() call
+  // it before the transaction state changes. Returns:
+  // - NotSupported if the batch also has a key in a column family with
+  //   user-defined timestamps, because the commit timestamp cannot be set on
+  //   entity operands.
+  // - Otherwise, if the batch was accessed directly
+  //   (batch_accessed_directly_), the result of the merge operator check of
+  //   the write path (DBImpl::CheckMergeEntityColumnFamilies(), which takes
+  //   the DB mutex). Entity operands added through MergeEntity() or
+  //   MergeEntityUntracked() were checked when they were added, so they skip
+  //   this early check. The write path still checks them before the WAL
+  //   write.
+  Status CheckMergeEntityBatch();
+
   template <typename TValue>
   Status GetForUpdateImpl(const ReadOptions& read_options,
                           ColumnFamilyHandle* column_family, const Slice& key,
@@ -348,6 +419,10 @@ class WriteCommittedTxn : public PessimisticTransaction {
   Status PutEntityImpl(ColumnFamilyHandle* column_family, const Slice& key,
                        const WideColumns& columns, bool do_validate,
                        bool assume_tracked);
+
+  Status MergeEntityImpl(ColumnFamilyHandle* column_family, const Slice& key,
+                         const WideColumns& columns, bool do_validate,
+                         bool assume_tracked);
 
   template <typename TKey, typename TOperation>
   Status Operate(ColumnFamilyHandle* column_family, const TKey& key,

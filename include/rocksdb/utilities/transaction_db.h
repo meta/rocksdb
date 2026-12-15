@@ -433,6 +433,11 @@ struct TransactionOptions {
   // Transaction neeeds to call Prepare() before Commit() for this option to
   // take effect.
   // Transactions with Merge() or PutEntity() is not supported yet.
+  // Transactions with MergeEntity() do not use this optimization: they commit
+  // normally, with no error, because the ingested memtable does not read
+  // entity merge operands. This also holds when
+  // large_txn_commit_optimize_threshold or
+  // large_txn_commit_optimize_byte_threshold turns on the optimization.
   //
   // Note that the transaction will be ingested as an immutable memtable for
   // CFs it updates, and the current memtable will be switched to a new one.

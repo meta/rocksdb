@@ -130,6 +130,16 @@ Transaction* WritePreparedTxnDB::BeginTransaction(
 
 Status WritePreparedTxnDB::Write(const WriteOptions& opts,
                                  WriteBatch* updates) {
+  // The WritePrepared and WriteUnprepared write paths do not handle entity
+  // merge operands (see WritePreparedTxn::MergeEntity()). DBImpl::WriteImpl()
+  // rejects them for every write of such a DB. This check is an early exit: it
+  // skips the work of locking the keys of the batch (LockBatch()), keeps the
+  // caller's batch unchanged (WriteInternal() would add to it before
+  // DBImpl::WriteImpl() rejects it), and gives the same error.
+  Status s = WriteBatchInternal::FailIfMergeEntityInWritePrepared(*updates);
+  if (!s.ok()) {
+    return s;
+  }
   if (txn_db_options_.skip_concurrency_control) {
     // Skip locking the rows
     const size_t UNKNOWN_BATCH_CNT = 0;
@@ -143,6 +153,11 @@ Status WritePreparedTxnDB::Write(const WriteOptions& opts,
 Status WritePreparedTxnDB::Write(
     const WriteOptions& opts,
     const TransactionDBWriteOptimizations& optimizations, WriteBatch* updates) {
+  // Early exit for entity merge operands, as in the Write() above.
+  Status s = WriteBatchInternal::FailIfMergeEntityInWritePrepared(*updates);
+  if (!s.ok()) {
+    return s;
+  }
   if (optimizations.skip_concurrency_control) {
     // Skip locking the rows
     const size_t UNKNOWN_BATCH_CNT = 0;

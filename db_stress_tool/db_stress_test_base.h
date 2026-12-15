@@ -25,6 +25,9 @@
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+// Defined in db_stress_common.h, which can include this header first.
+enum class WideColumnMergeKind;
 class SystemClock;
 class Transaction;
 class TransactionDB;
@@ -384,6 +387,15 @@ class StressTest {
                                 const ReadOptions& read_opts,
                                 const std::vector<int>& rand_column_families,
                                 const std::vector<int64_t>& rand_keys) = 0;
+
+  // Writes a wide-column value base with --use_merge_entity, as `kind` says
+  // (see GetWideColumnMergeKind()): a MergeEntity of the generated columns or
+  // a plain Merge of `value`, in a transaction with --use_txn. Counts the
+  // successful writes. `thread` can be nullptr (see ExecuteTransaction()).
+  Status WriteWideColumnMerge(WriteOptions& write_opts, ThreadState* thread,
+                              ColumnFamilyHandle* cfh, const Slice& key,
+                              uint32_t value_base, const Slice& value,
+                              WideColumnMergeKind kind);
 
   virtual Status TestPut(ThreadState* thread, WriteOptions& write_opts,
                          const ReadOptions& read_opts,
