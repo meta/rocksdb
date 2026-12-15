@@ -2528,10 +2528,18 @@ Status DBImpl::SetDBOptions(
       if (wal_other_option_changed || wal_size_option_changed) {
         WriteThread::Writer w;
         write_thread_.EnterUnbatched(&w, &mutex_);
-        if (wal_other_option_changed ||
-            wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
-          // Like every WAL switch, first let writes already in the WAL reach
-          // their memtables (see VersionSet::SetCurrentWalNumber())
+        // No LockWAL() can begin while this thread is in the write queue, so
+        // if the WAL is not locked now, it stays unlocked through the switch.
+        if (!lock_wal_owner_thread_id_counts_.empty()) {
+          ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                         "Skipped switching WAL in SetDBOptions() because "
+                         "the WAL is locked (LockWAL())");
+        } else if (wal_other_option_changed ||
+                   wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+          // A write can be in the WAL but not yet in its memtable
+          // (unordered_write). Switching the WAL first must wait for it, or
+          // the switch can advance the log number of its column family past
+          // the WAL that holds it.
           WaitForPendingWrites();
           Status purge_wal_status = SwitchWAL(&write_context);
           if (!purge_wal_status.ok()) {
