@@ -35,11 +35,11 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
   ASSERT_OK(ReOpenNoDelete(cf_descs, &handles_));
 
   struct TestCase {
-    TxnTimestamp validation_timestamp;
-    TxnTimestamp read_timestamp;  // Zero means no ReadOptions timestamp.
-    bool enable_validation;
-    bool truncate_timestamp;
-    Status::Code expected;
+    TxnTimestamp validation_timestamp = kMaxTxnTimestamp;
+    TxnTimestamp read_timestamp = 0;  // Zero means no ReadOptions timestamp.
+    bool enable_validation = false;
+    bool truncate_timestamp = false;
+    Status::Code expected = Status::Code::kOk;
     bool sorted_input = true;
     bool check_fallback = false;
   };

@@ -222,12 +222,12 @@ TEST_P(TransactionTest, BatchedMultiGetForUpdateValueSizeSoftLimit) {
   ASSERT_OK(txn->Merge("c", "cccc"));
 
   struct TestCase {
-    uint64_t limit;
+    uint64_t limit = 0;
     std::array<Slice, 3> keys;
-    std::array<const char*, 3> expected;
-    bool sorted;
-    uint64_t db_keys_requested;
-    uint64_t db_keys_found;
+    std::array<const char*, 3> expected{};
+    bool sorted = false;
+    uint64_t db_keys_requested = 0;
+    uint64_t db_keys_found = 0;
   };
   const TestCase cases[] = {
       // One oversized value can return. Skip pending DB and batch reads.
