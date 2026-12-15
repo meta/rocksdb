@@ -806,7 +806,6 @@ class DBCrashTestTest(unittest.TestCase):
             "preserve_internal_time_seconds": 0,
             "remote_compaction_worker_threads": 0,
             "set_options_one_in": 0,
-            "test_backward_scan": 0,
             "use_full_external_table": 1,
             "use_timed_put_one_in": 0,
             "user_timestamp_size": 0,
@@ -855,6 +854,7 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(10 * 1024 * 1024, finalized["max_bytes_for_level_base"])
         self.assertEqual(1, finalized["verify_sst_unique_id_in_manifest"])
         self.assertGreater(finalized["acquire_snapshot_one_in"], 0)
+        self.assertNotIn("test_backward_scan", finalized)
         self.assertIn("--use_full_external_table=1", command)
         self.assertFalse(
             any(arg.startswith("--test_full_external_table=") for arg in command)

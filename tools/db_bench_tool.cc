@@ -2028,6 +2028,9 @@ DEFINE_bool(advise_random_on_open,
 DEFINE_bool(use_tailing_iterator, false,
             "Use tailing iterator to access a series of keys instead of get");
 
+DEFINE_bool(pin_data, ROCKSDB_NAMESPACE::ReadOptions().pin_data,
+            "Set ReadOptions::pin_data for reads.");
+
 DEFINE_bool(use_adaptive_mutex, ROCKSDB_NAMESPACE::Options().use_adaptive_mutex,
             "Use adaptive mutex");
 
@@ -4783,6 +4786,7 @@ class Benchmark {
       read_options_.rate_limiter_priority =
           FLAGS_rate_limit_user_ops ? Env::IO_USER : Env::IO_TOTAL;
       read_options_.tailing = FLAGS_use_tailing_iterator;
+      read_options_.pin_data = FLAGS_pin_data;
       read_options_.readahead_size = FLAGS_readahead_size;
       read_options_.adaptive_readahead = FLAGS_adaptive_readahead;
       read_options_.async_io = FLAGS_async_io;

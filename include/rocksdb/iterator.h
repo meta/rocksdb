@@ -72,9 +72,9 @@ class Iterator : public IteratorBase {
   // Property "rocksdb.iterator.is-value-pinned":
   //   If returning "1", this means that the Slice returned by value() is valid
   //   until the iterator is deleted or refreshed (see Refresh()).
-  //   It is guaranteed to always return "1" if
-  //      - Iterator created with ReadOptions::pin_data = true
-  //      - The value is found in a `kTypeValue` record
+  //   With ReadOptions::pin_data = true, this can return "1" for values
+  //   returned directly from pinned records, such as plain and TimedPut
+  //   values. Values copied into reusable iterator storage return "0".
   // Property "rocksdb.iterator.super-version-number":
   //   LSM version used by the iterator. The same format as DB Property
   //   kCurrentSuperVersionNumber. See its comment for more information.

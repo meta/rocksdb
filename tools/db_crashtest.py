@@ -1109,9 +1109,6 @@ full_external_table_params = {
     # The randomized option table includes a block_based_table_factory update,
     # which is invalid when the active factory is external.
     "set_options_one_in": 0,
-    # DBIter::Prev() requires value pinning that the external iterator adapter
-    # does not currently propagate.
-    "test_backward_scan": 0,
     # Select the table implementation under test.
     "use_full_external_table": 1,
     # TimedPut is not an entry type supported by external tables.
