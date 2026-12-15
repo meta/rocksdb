@@ -2363,9 +2363,11 @@ static size_t BenchmarkNameEnd(const std::string& name) {
   return !name.empty() && name.back() == ']' ? name.find('[') : name.size();
 }
 
-static void ValidateMultiReadForUpdateFlags() {
+// Return whether a workload uses MultiGetForUpdate and needs its options
+// checked before the target DB is touched.
+static bool ValidateMultiReadForUpdateFlags() {
   if (!FLAGS_multiread_for_update) {
-    return;
+    return false;
   }
   const bool valid_read_options =
       (FLAGS_transaction_db || FLAGS_optimistic_transaction_db) &&
@@ -2373,23 +2375,27 @@ static void ValidateMultiReadForUpdateFlags() {
       FLAGS_user_timestamp_size <= 0;
   std::stringstream benchmarks(FLAGS_benchmarks);
   std::string name;
+  bool uses_multiread_for_update = false;
   while (std::getline(benchmarks, name, ',')) {
     const size_t name_end = BenchmarkNameEnd(name);
     if (name_end == std::string::npos) {
       continue;
     }
     const Slice workload(name.data(), name_end);
+    const bool uses_multiread =
+        workload == "multireadrandom" || workload == "multireadwhilewriting";
     if (workload == "multireadentity" ||
         workload == "multireadrandomentitylazy" ||
-        (!valid_read_options && (workload == "multireadrandom" ||
-                                 workload == "multireadwhilewriting"))) {
+        (!valid_read_options && uses_multiread)) {
       fprintf(stderr,
               "multiread_for_update requires transaction_db or "
               "optimistic_transaction_db, and multiread_batched, without "
               "readonly, entities, metadata, or timestamps\n");
       db_bench_exit(1);
     }
+    uses_multiread_for_update |= uses_multiread;
   }
+  return uses_multiread_for_update;
 }
 
 }  // namespace
@@ -3923,6 +3929,7 @@ class Benchmark {
   WriteOptions write_options_;
   std::shared_ptr<ROCKSDB_NAMESPACE::IndexFactory> udi_factory_;
   Options open_options_;  // keep options around to properly destroy db later
+  std::unique_ptr<Options> checked_file_options_;
   TraceOptions trace_options_;
   TraceOptions block_cache_trace_options_;
   int64_t reads_;
@@ -3931,6 +3938,7 @@ class Benchmark {
   int64_t writes_;
   int64_t readwrites_;
   int64_t merge_keys_;
+  const bool uses_multiread_for_update_;
   bool report_file_operations_;
   bool use_blob_db_;       // Stacked BlobDB
   bool read_operands_;     // read via GetMergeOperands()
@@ -4540,7 +4548,7 @@ class Benchmark {
   }
 
  public:
-  Benchmark()
+  explicit Benchmark(bool uses_multiread_for_update)
       : cache_(NewCache(FLAGS_cache_size)),
         compressed_cache_(NewCache(FLAGS_compressed_cache_size)),
         prefix_extractor_(FLAGS_prefix_size != 0
@@ -4561,6 +4569,7 @@ class Benchmark {
                 ? FLAGS_num
                 : ((FLAGS_writes > FLAGS_reads) ? FLAGS_writes : FLAGS_reads)),
         merge_keys_(FLAGS_merge_keys < 0 ? FLAGS_num : FLAGS_merge_keys),
+        uses_multiread_for_update_(uses_multiread_for_update),
         report_file_operations_(FLAGS_report_file_operations),
         use_blob_db_(FLAGS_use_blob_db),  // Stacked BlobDB
         read_operands_(false),
@@ -4588,6 +4597,8 @@ class Benchmark {
       fprintf(stderr, "prefix size is larger than key size");
       db_bench_exit(1);
     }
+
+    PreloadMultiReadForUpdateOptions();
 
     std::vector<std::string> files;
     FLAGS_env->GetChildren(FLAGS_db, &files);
@@ -5243,6 +5254,7 @@ class Benchmark {
       }
 
       if (fresh_db) {
+        PreloadMultiReadForUpdateOptions();
         DbStateMutationGuard mutation(this);
         if (FLAGS_use_existing_db) {
           fprintf(stdout, "%-12s : skipped (--use_existing_db is true)\n",
@@ -5885,6 +5897,21 @@ class Benchmark {
       thread->stats.AddMessage("(decompression failure: " + s.ToString() + ")");
     } else {
       thread->stats.AddBytes(bytes);
+    }
+  }
+
+  void PreloadMultiReadForUpdateOptions() {
+    if (!uses_multiread_for_update_ || FLAGS_options_file.empty()) {
+      return;
+    }
+    checked_file_options_ = std::make_unique<Options>();
+    InitializeOptionsFromFile(checked_file_options_.get());
+    const Comparator* comparator = checked_file_options_->comparator;
+    if (comparator != nullptr && comparator->timestamp_size() != 0) {
+      fprintf(stderr,
+              "multiread_for_update does not support a timestamped "
+              "comparator from --options_file\n");
+      db_bench_exit(1);
     }
   }
 
@@ -6802,7 +6829,14 @@ class Benchmark {
   }
 
   void Open(Options* opts, ToolHooks& hooks) {
-    const bool initialized_from_file = InitializeOptionsFromFile(opts);
+    bool initialized_from_file = checked_file_options_ != nullptr;
+    if (initialized_from_file) {
+      // Use the same options that were checked before DB cleanup.
+      *opts = std::move(*checked_file_options_);
+      checked_file_options_.reset();
+    } else {
+      initialized_from_file = InitializeOptionsFromFile(opts);
+    }
     if (!initialized_from_file) {
       InitializeOptionsFromFlags(opts);
     }
@@ -12355,7 +12389,7 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
   }
 
   // Benchmark construction can clean or destroy the target DB.
-  ValidateMultiReadForUpdateFlags();
+  const bool uses_multiread_for_update = ValidateMultiReadForUpdateFlags();
 
   if (!FLAGS_seed) {
     uint64_t now = FLAGS_env->GetSystemClock()->NowMicros();
@@ -12425,7 +12459,7 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     db_bench_exit(1);
   }
 
-  ROCKSDB_NAMESPACE::Benchmark benchmark;
+  ROCKSDB_NAMESPACE::Benchmark benchmark(uses_multiread_for_update);
   benchmark.Run(hooks);
 
   if (FLAGS_print_malloc_stats) {

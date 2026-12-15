@@ -14,6 +14,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "db/db_impl/db_impl.h"
 #include "port/port.h"
@@ -38,6 +39,7 @@
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators.h"
+#include "utilities/merge_operators/string_append/stringappend.h"
 #include "utilities/secondary_index/secondary_index_helper.h"
 #include "utilities/transactions/pessimistic_transaction_db.h"
 
@@ -206,109 +208,130 @@ TEST_P(TransactionTest, BatchedMultiGetForUpdateLockFailure) {
 }
 
 TEST_P(TransactionTest, BatchedMultiGetForUpdateValueSizeSoftLimit) {
-  options.statistics = CreateDBStatistics();
-  options.statistics->set_stats_level(StatsLevel::kExceptDetailedTimers);
-  ASSERT_OK(ReOpen());
+  const std::string large_value(20, 'c');
   ASSERT_OK(db->Put(WriteOptions(), "a", "a"));
-  ASSERT_OK(db->Put(WriteOptions(), "c", "c"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "b"));
+  ASSERT_OK(db->Put(WriteOptions(), "c", large_value));
   ASSERT_OK(db->Put(WriteOptions(), "d", "d"));
   // Keep writes in the transaction's batch under every write policy.
   TransactionOptions txn_options;
   txn_options.write_batch_flush_threshold = 0;
   std::unique_ptr<Transaction> txn(
       db->BeginTransaction(WriteOptions(), txn_options));
-  ASSERT_OK(txn->Put("b", "bbb"));
-  ASSERT_OK(txn->Put("e", "eee"));
-  ASSERT_OK(txn->Merge("c", "cccc"));
+  ASSERT_OK(txn->Put("local", "l"));
 
-  struct TestCase {
-    uint64_t limit = 0;
-    std::array<Slice, 3> keys;
-    std::array<const char*, 3> expected{};
-    bool sorted = false;
-    uint64_t db_keys_requested = 0;
-    uint64_t db_keys_found = 0;
-  };
-  const TestCase cases[] = {
-      // One oversized value can return. Skip pending DB and batch reads.
-      {2, {"a", "b", "e"}, {nullptr, "bbb", nullptr}, true, 0, 0},
-      // Only the remaining budget is available to the DB.
-      {3, {"b", "a", "d"}, {"bbb", "a", nullptr}, false, 2, 1},
-      // The final merged value crosses the budget, though its DB input fits.
-      {5, {"b", "c", "d"}, {"bbb", "c,cccc", nullptr}, true, 2, 1},
-      // Separate reads for the plain DB value and the merge base count as
-      // one call. Keep the merged value that crossed the limit.
-      {4, {"a", "b", "c"}, {"a", "bbb", "c,cccc"}, true, 2, 2},
-  };
-  for (const TestCase& test : cases) {
-    SCOPED_TRACE(test.limit);
-    ASSERT_OK(options.statistics->Reset());
-    ReadOptions read_options;
-    read_options.value_size_soft_limit = test.limit;
-    std::array<PinnableSlice, 3> values;
-    std::array<Status, 3> statuses;
-    txn->MultiGetForUpdate(read_options, nullptr, test.keys.size(),
-                           test.keys.data(), values.data(), statuses.data(),
-                           test.sorted);
-    for (size_t i = 0; i < statuses.size(); ++i) {
-      if (test.expected[i]) {
-        ASSERT_OK(statuses[i]);
-        EXPECT_EQ(values[i].ToString(), test.expected[i]);
-      } else {
-        EXPECT_EQ(statuses[i].code(), Status::Code::kAborted);
-        EXPECT_TRUE(values[i].empty());
+  ReadOptions read_options;
+  read_options.value_size_soft_limit = 12;
+  for (bool flushed : {false, true}) {
+    SCOPED_TRACE(flushed);
+    if (flushed) {
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    for (bool sorted : {false, true}) {
+      SCOPED_TRACE(sorted);
+      const std::array<Slice, 5> keys = {sorted ? "a" : "c", sorted ? "b" : "a",
+                                         sorted ? "c" : "b", "d", "local"};
+      std::array<PinnableSlice, 5> values;
+      std::array<Status, 5> statuses;
+      txn->MultiGetForUpdate(read_options, nullptr, keys.size(), keys.data(),
+                             values.data(), statuses.data(), sorted);
+      // The DB reads a, b, and then c, which crosses the limit. The order in
+      // which results are returned must not cause a or b to be discarded.
+      for (size_t i = 0; i < keys.size(); ++i) {
+        SCOPED_TRACE(keys[i].ToString());
+        if (keys[i] == "d") {
+          EXPECT_EQ(statuses[i].code(), Status::Code::kAborted);
+        } else {
+          ASSERT_OK(statuses[i]);
+          const Slice expected = keys[i] == "c"       ? Slice(large_value)
+                                 : keys[i] == "local" ? Slice("l")
+                                                      : keys[i];
+          EXPECT_EQ(values[i], expected);
+        }
       }
     }
-    const uint64_t db_calls = test.db_keys_requested == 0 ? 0 : 1;
-    EXPECT_EQ(db_calls,
-              options.statistics->getTickerCount(NUMBER_MULTIGET_CALLS));
-    EXPECT_EQ(test.db_keys_requested,
-              options.statistics->getTickerCount(NUMBER_MULTIGET_KEYS_READ));
-    EXPECT_EQ(test.db_keys_found,
-              options.statistics->getTickerCount(NUMBER_MULTIGET_KEYS_FOUND));
-    // Only DB values (one byte each) count, including the base of a merge.
-    EXPECT_EQ(test.db_keys_found,
-              options.statistics->getTickerCount(NUMBER_MULTIGET_BYTES_READ));
-    HistogramData bytes;
-    options.statistics->histogramData(BYTES_PER_MULTIGET, &bytes);
-    EXPECT_EQ(db_calls, bytes.count);
-    EXPECT_EQ(test.db_keys_found, bytes.sum);
-    HistogramData latency;
-    options.statistics->histogramData(DB_MULTIGET, &latency);
-    EXPECT_EQ(db_calls, latency.count);
   }
   ASSERT_OK(txn->Rollback());
 }
 
-TEST_P(TransactionTest, BatchedMultiGetForUpdateShrinkingMerge) {
-  options.merge_operator = MergeOperators::CreatePutOperator();
-  ASSERT_OK(ReOpen());
-  ASSERT_OK(db->Put(WriteOptions(), "a", "1234567"));
+TEST_P(TransactionTest, BatchedMultiGetForUpdateLimitOnlyCountsDBValues) {
+  ASSERT_OK(db->Put(WriteOptions(), "a", "base"));
   ASSERT_OK(db->Put(WriteOptions(), "c", "c"));
   TransactionOptions txn_options;
   txn_options.write_batch_flush_threshold = 0;
   std::unique_ptr<Transaction> txn(
       db->BeginTransaction(WriteOptions(), txn_options));
-  ASSERT_OK(txn->Merge("a", "x"));
-  ASSERT_OK(txn->Put("b", "1234"));
+  ASSERT_OK(txn->Merge("a", "operand"));
+  ASSERT_OK(txn->Put("b", "local-value"));
 
-  // The base and the local value together exceed the limit; the final values
-  // fit, so the last DB key must still be read.
+  // The merge base and the other DB value fit. The large batch value and the
+  // output of the merge do not consume the DB budget.
   ReadOptions read_options;
-  read_options.value_size_soft_limit = 10;
-  for (bool sorted : {false, true}) {
-    const std::array<Slice, 3> keys = {sorted ? "a" : "c", "b",
-                                       sorted ? "c" : "a"};
-    const std::array<Slice, 3> expected = {sorted ? "x" : "c", "1234",
-                                           sorted ? "c" : "x"};
-    std::array<PinnableSlice, 3> values;
-    std::array<Status, 3> statuses;
-    txn->MultiGetForUpdate(read_options, nullptr, keys.size(), keys.data(),
-                           values.data(), statuses.data(), sorted);
-    for (size_t i = 0; i < keys.size(); ++i) {
-      ASSERT_OK(statuses[i]);
-      EXPECT_EQ(values[i], expected[i]);
+  read_options.value_size_soft_limit = 5;
+  const std::array<Slice, 3> keys{{"a", "b", "c"}};
+  const std::array<Slice, 3> expected{{"base,operand", "local-value", "c"}};
+  std::array<PinnableSlice, 3> values;
+  std::array<Status, 3> statuses;
+  txn->MultiGetForUpdate(read_options, nullptr, keys.size(), keys.data(),
+                         values.data(), statuses.data(), /*sorted_input=*/true);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    EXPECT_EQ(values[i], expected[i]);
+  }
+  ASSERT_OK(txn->Rollback());
+}
+
+TEST_P(TransactionTest, MultiGetMergeBasesSharePersistedTierRead) {
+  if (txn_db_options.write_policy != WRITE_COMMITTED) {
+    return;
+  }
+
+  class WriteOnMerge : public StringAppendOperator {
+   public:
+    WriteOnMerge() : StringAppendOperator('+') {}
+
+    bool Merge(const Slice& key, const Slice* existing_value,
+               const Slice& value, std::string* new_value,
+               Logger* logger) const override {
+      if (on_merge) {
+        std::exchange(on_merge, nullptr)();
+      }
+      return StringAppendOperator::Merge(key, existing_value, value, new_value,
+                                         logger);
     }
+
+    mutable std::function<void()> on_merge;
+  };
+  std::shared_ptr<WriteOnMerge> merge_operator =
+      std::make_shared<WriteOnMerge>();
+  options.merge_operator = merge_operator;
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "old-a"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "old-b"));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->Merge("a", "local"));
+
+  // Flip has_unpersisted_data_ when the first merge is resolved. A split DB
+  // read would skip the memtable for the remaining keys in the same MultiGet.
+  merge_operator->on_merge = [&] {
+    WriteOptions write_options;
+    write_options.disableWAL = true;
+    EXPECT_OK(db->GetRootDB()->Put(write_options, "unrelated", "value"));
+  };
+  ReadOptions read_options;
+  read_options.read_tier = kPersistedTier;
+  read_options.value_size_soft_limit = 100;
+  const std::array<Slice, 3> keys{{"a", "a", "b"}};
+  const std::array<Slice, 3> expected{{"old-a+local", "old-a+local", "old-b"}};
+  std::array<PinnableSlice, 3> values;
+  std::array<Status, 3> statuses;
+  txn->MultiGet(read_options, db->DefaultColumnFamily(), keys.size(),
+                keys.data(), values.data(), statuses.data(),
+                /*sorted_input=*/true);
+  EXPECT_FALSE(merge_operator->on_merge);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    EXPECT_EQ(values[i], expected[i]);
   }
   ASSERT_OK(txn->Rollback());
 }

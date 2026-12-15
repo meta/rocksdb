@@ -4982,15 +4982,13 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
     sorted_keys[i] = &key_context[i];
   }
   PrepareMultiGetKeys(num_keys, sorted_input, &sorted_keys);
-  MultiGetWithCallbackImpl(read_options, column_family, nullptr, &sorted_keys,
-                           /*process_batches=*/nullptr);
+  MultiGetWithCallbackImpl(read_options, column_family, nullptr, &sorted_keys);
 }
 
 void DBImpl::MultiGetWithCallback(
     const ReadOptions& _read_options, ColumnFamilyHandle* column_family,
     ReadCallback* callback,
-    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys,
-    const MultiGetBatchProcessor* process_batches) {
+    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys) {
   if (_read_options.io_activity != Env::IOActivity::kUnknown &&
       _read_options.io_activity != Env::IOActivity::kMultiGet) {
     assert(false);
@@ -5001,24 +4999,13 @@ void DBImpl::MultiGetWithCallback(
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kMultiGet;
   }
-  MultiGetWithCallbackImpl(read_options, column_family, callback, sorted_keys,
-                           process_batches);
-}
-
-void DBImpl::RecordMultiGetReadStats(size_t num_keys, size_t num_found,
-                                     uint64_t bytes_read) {
-  RecordTick(stats_, NUMBER_MULTIGET_CALLS);
-  RecordTick(stats_, NUMBER_MULTIGET_KEYS_READ, num_keys);
-  RecordTick(stats_, NUMBER_MULTIGET_KEYS_FOUND, num_found);
-  RecordTick(stats_, NUMBER_MULTIGET_BYTES_READ, bytes_read);
-  RecordInHistogram(stats_, BYTES_PER_MULTIGET, bytes_read);
+  MultiGetWithCallbackImpl(read_options, column_family, callback, sorted_keys);
 }
 
 void DBImpl::MultiGetWithCallbackImpl(
     const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     ReadCallback* callback,
-    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys,
-    const MultiGetBatchProcessor* process_batches) {
+    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys) {
   assert(sorted_keys != nullptr);
   std::array<ColumnFamilySuperVersionPair, 1> cf_sv_pairs{
       ColumnFamilySuperVersionPair(column_family, nullptr)};
@@ -5028,15 +5015,13 @@ void DBImpl::MultiGetWithCallbackImpl(
   }
   SequenceNumber consistent_seqnum = kMaxSequenceNumber;
   bool sv_from_thread_local = false;
-  // The processor can invoke user code between reads. Take our own reference
-  // so the thread-local slot is available for other DB operations.
-  const bool extra_sv_ref = process_batches != nullptr;
   Status s = MultiCFSnapshot<std::array<ColumnFamilySuperVersionPair, 1>>(
       read_options, callback,
       [](std::array<ColumnFamilySuperVersionPair, 1>::iterator& cf_iter) {
         return &(*cf_iter);
       },
-      &cf_sv_pairs, extra_sv_ref, &consistent_seqnum, &sv_from_thread_local);
+      &cf_sv_pairs,
+      /* extra_sv_ref */ false, &consistent_seqnum, &sv_from_thread_local);
   if (!s.ok()) {
     // No key was read, so every key gets the error.
     for (KeyContext* key : *sorted_keys) {
@@ -5078,41 +5063,12 @@ void DBImpl::MultiGetWithCallbackImpl(
     read_callback = &timestamp_read_callback;
   }
 
-  if (process_batches) {
-    uint64_t elapsed_micros = 0;
-    MultiGetReadStats read_stats;
-    if (stats_ && stats_->get_stats_level() > StatsLevel::kExceptTimers &&
-        stats_->HistEnabledForType(DB_MULTIGET)) {
-      // Keep the DB latency metric scoped to time in the reads. The processor
-      // may also run merge operators between reads.
-      read_stats.elapsed_micros = &elapsed_micros;
-    }
-    ReadOptions batch_options(read_options);
-    (*process_batches)([&](size_t start, size_t count, uint64_t limit) {
-      batch_options.value_size_soft_limit = limit;
-      return MultiGetImpl(batch_options, start, count, sorted_keys,
-                          cf_sv_pairs[0].super_version, consistent_seqnum,
-                          read_callback, &read_stats);
-    });
-    // As for an unsplit read, count all requested DB keys, even if a soft
-    // limit or deadline stopped the read partway through the request.
-    RecordMultiGetReadStats(num_keys, read_stats.num_found,
-                            read_stats.bytes_read);
-    if (read_stats.elapsed_micros) {
-      stats_->reportTimeToHistogram(DB_MULTIGET, elapsed_micros);
-    }
-  } else {
-    s = MultiGetImpl(read_options, 0, num_keys, sorted_keys,
-                     cf_sv_pairs[0].super_version, consistent_seqnum,
-                     read_callback, /*read_stats=*/nullptr);
-    assert(s.ok() || s.IsTimedOut() || s.IsAborted());
-  }
-  if (extra_sv_ref) {
-    CleanupSuperVersion(cf_sv_pairs[0].super_version);
-  } else {
-    ReturnAndCleanupSuperVersion(cf_sv_pairs[0].cfd,
-                                 cf_sv_pairs[0].super_version);
-  }
+  s = MultiGetImpl(read_options, 0, num_keys, sorted_keys,
+                   cf_sv_pairs[0].super_version, consistent_seqnum,
+                   read_callback);
+  assert(s.ok() || s.IsTimedOut() || s.IsAborted());
+  ReturnAndCleanupSuperVersion(cf_sv_pairs[0].cfd,
+                               cf_sv_pairs[0].super_version);
 }
 
 void DBImpl::MultiGetEntity(const ReadOptions& _read_options, size_t num_keys,
@@ -5435,8 +5391,7 @@ void DBImpl::MultiGetEntityWithCallback(
     autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys) {
   assert(read_options.io_activity == Env::IOActivity::kMultiGetEntity);
 
-  MultiGetWithCallbackImpl(read_options, column_family, callback, sorted_keys,
-                           /*process_batches=*/nullptr);
+  MultiGetWithCallbackImpl(read_options, column_family, callback, sorted_keys);
 }
 
 Status DBImpl::WrapUpCreateColumnFamilies(

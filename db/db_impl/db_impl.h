@@ -418,19 +418,10 @@ class DBImpl : public DB
                             MultiGetOutputMetadata* output_metadata,
                             const bool sorted_input = false) override;
 
-  using MultiGetBatchReader = std::function<Status(size_t start, size_t count,
-                                                   uint64_t value_size_limit)>;
-  using MultiGetBatchProcessor =
-      std::function<void(const MultiGetBatchReader&)>;
-
-  // By default reads all sorted keys at once. A batch processor can instead
-  // read successive ranges with different limits under the same snapshot.
-  // The reader is valid only during the processor call.
   void MultiGetWithCallback(
       const ReadOptions& _read_options, ColumnFamilyHandle* column_family,
       ReadCallback* callback,
-      autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys,
-      const MultiGetBatchProcessor* process_batches);
+      autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys);
 
   using DB::MultiGetEntity;
 
@@ -3949,33 +3940,20 @@ class DBImpl : public DB
                          bool extra_sv_ref, SequenceNumber* snapshot,
                          bool* sv_from_thread_local);
 
-  struct MultiGetReadStats {
-    size_t num_found = 0;
-    uint64_t bytes_read = 0;
-    uint64_t* elapsed_micros = nullptr;
-  };
-
-  void RecordMultiGetReadStats(size_t num_keys, size_t num_found,
-                               uint64_t bytes_read);
-
   // The actual implementation of the batching MultiGet. The caller is expected
   // to have acquired the SuperVersion and pass in a snapshot sequence number
   // in order to construct the LookupKeys. The start_key and num_keys specify
   // the range of keys in the sorted_keys vector for a single column family.
-  // If read_stats is provided, accumulate results for the caller to report
-  // instead of recording per-request metrics for this range.
   DECLARE_SYNC_AND_ASYNC(
       Status, MultiGetImpl, const ReadOptions& read_options, size_t start_key,
       size_t num_keys,
       autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys,
-      SuperVersion* sv, SequenceNumber snap_seqnum, ReadCallback* callback,
-      MultiGetReadStats* read_stats);
+      SuperVersion* sv, SequenceNumber snap_seqnum, ReadCallback* callback);
 
   void MultiGetWithCallbackImpl(
       const ReadOptions& read_options, ColumnFamilyHandle* column_family,
       ReadCallback* callback,
-      autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys,
-      const MultiGetBatchProcessor* process_batches);
+      autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE>* sorted_keys);
 
   Status DisableFileDeletionsWithLock();
 

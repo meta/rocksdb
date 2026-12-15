@@ -6,10 +6,8 @@
 #include "rocksdb/utilities/write_batch_with_index.h"
 
 #include <cassert>
-#include <limits>
 #include <memory>
 #include <new>
-#include <optional>
 #include <utility>
 
 #include "db/column_family.h"
@@ -799,17 +797,6 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
 
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_contexts;
 
-  constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
-  uint64_t remaining = read_options.value_size_soft_limit;
-  const bool limited = remaining != kUnlimited;
-  auto exceeds_remaining = [&remaining](size_t size) {
-    if (size > remaining) {
-      return true;
-    }
-    remaining -= size;
-    return false;
-  };
-
   // Since the lifetime of the WriteBatch is the same as that of the transaction
   // we cannot pin it as otherwise the returned value will not be available
   // after the transaction finishes.
@@ -827,17 +814,6 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
     if (result == WBWIIteratorImpl::kFound) {
       *pinnable_val->GetSelf() = std::move(batch_value);
       pinnable_val->PinSelf();
-      if (UNLIKELY(limited) && exceeds_remaining(pinnable_val->size())) {
-        // Keep the value that crossed the limit, and skip all pending reads.
-        for (const KeyContext& pending : key_contexts) {
-          *pending.s = Status::Aborted();
-        }
-        for (++i; i < num_keys; ++i) {
-          values[i].Reset();
-          statuses[i] = Status::Aborted();
-        }
-        return;
-      }
       continue;
     }
 
@@ -884,90 +860,18 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
   }
 
   // Did not find key in batch OR could not resolve Merges.  Try DB.
+  // Read all DB keys together and apply the value size limit to that read.
   DBImpl* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
   db_impl->PrepareMultiGetKeys(sorted_keys.size(), sorted_input, &sorted_keys);
+  db_impl->MultiGetWithCallback(read_options, column_family, callback,
+                                &sorted_keys);
 
-  auto resolve_merge = [&](const MergeTuple& merge) {
+  for (const auto& merge : merges) {
     if (merge.s->ok() || merge.s->IsNotFound()) {  // DB lookup succeeded
       MergeAcrossBatchAndDB(column_family, merge.key, merge.existing,
                             merge.merge_context, merge.value, merge.s);
     }
-  };
-  bool exceeded = false;
-  auto account_result = [&](PinnableSlice& value, Status& status) {
-    if (status.ok()) {
-      if (exceeded) {
-        value.Reset();
-        status = Status::Aborted();
-      } else {
-        exceeded = exceeds_remaining(value.size());
-      }
-    }
-  };
-
-  if (!limited || merges.empty()) {
-    std::optional<ReadOptions> db_options;
-    if (remaining != read_options.value_size_soft_limit) {
-      db_options.emplace(read_options).value_size_soft_limit = remaining;
-    }
-    db_impl->MultiGetWithCallback(db_options ? *db_options : read_options,
-                                  column_family, callback, &sorted_keys,
-                                  /*process_batches=*/nullptr);
-    for (const MergeTuple& merge : merges) {
-      resolve_merge(merge);
-    }
-    if (db_options) {
-      for (const KeyContext& key_context : key_contexts) {
-        account_result(*key_context.value, *key_context.s);
-      }
-    }
-    return;
   }
-
-  // Read one merge base at a time so its size cannot cause another key to
-  // abort. Charge the finished merge before reading more keys. Consecutive
-  // DB-only keys can still be read as a batch, with the remaining limit.
-  autovector<MergeTuple*, MultiGetContext::MAX_BATCH_SIZE> merge_by_key;
-  merge_by_key.resize(num_keys);
-  for (MergeTuple& merge : merges) {
-    merge_by_key[merge.s - statuses] = &merge;
-  }
-  const DBImpl::MultiGetBatchProcessor process_batches =
-      [&](const DBImpl::MultiGetBatchReader& read_batch) {
-        size_t start = 0;
-        while (start < sorted_keys.size()) {
-          KeyContext& first = *sorted_keys[start];
-          size_t end = start + 1;
-          if (first.value) {
-            while (end < sorted_keys.size() && sorted_keys[end]->value) {
-              ++end;
-            }
-          }
-          const Status s = read_batch(start, end - start,
-                                      first.value ? remaining : kUnlimited);
-          if (first.value) {
-            for (; start < end; ++start) {
-              KeyContext& key = *sorted_keys[start];
-              account_result(*key.value, *key.s);
-            }
-          } else {
-            MergeTuple& merge = *merge_by_key[first.s - statuses];
-            resolve_merge(merge);
-            merge.existing.Reset();
-            account_result(*merge.value, *merge.s);
-            start = end;
-          }
-          if ((!s.ok() || exceeded) && start < sorted_keys.size()) {
-            const Status stop_status = s.ok() ? Status::Aborted() : s;
-            for (; start < sorted_keys.size(); ++start) {
-              *sorted_keys[start]->s = stop_status;
-            }
-            return;
-          }
-        }
-      };
-  db_impl->MultiGetWithCallback(read_options, column_family, callback,
-                                &sorted_keys, &process_batches);
 }
 
 Status WriteBatchWithIndex::GetEntityFromBatchAndDB(

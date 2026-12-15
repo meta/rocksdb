@@ -266,6 +266,13 @@ TEST_F(DBBenchTest, MultiReadForUpdateInvalidFlagsLeaveDBUnchanged) {
                                   {kDefaultColumnFamilyName},
                                   {ColumnFamilyOptions(options)}, options_file,
                                   options.env->GetFileSystem().get()));
+  ColumnFamilyOptions timestamped_cf(options);
+  timestamped_cf.comparator = BytewiseComparatorWithU64Ts();
+  const std::string timestamped_options_file = test_path_ + "/OPTIONS_ts";
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), DBOptions(options),
+                                  {kDefaultColumnFamilyName}, {timestamped_cf},
+                                  timestamped_options_file,
+                                  options.env->GetFileSystem().get()));
   {
     std::unique_ptr<DB> db;
     ASSERT_OK(DB::Open(options, db_path_, &db));
@@ -278,30 +285,43 @@ TEST_F(DBBenchTest, MultiReadForUpdateInvalidFlagsLeaveDBUnchanged) {
   struct TestCase {
     bool use_existing_db;
     bool read_only;
+    bool timestamped_options;
   };
-  const TestCase cases[] = {{true, false}, {false, false}, {true, true}};
+  const TestCase cases[] = {{true, false, false},
+                            {false, false, false},
+                            {true, true, false},
+                            {false, false, true}};
   for (const TestCase& test_case : cases) {
     SCOPED_TRACE(test_case.use_existing_db);
     SCOPED_TRACE(test_case.read_only);
+    SCOPED_TRACE(test_case.timestamped_options);
     ResetArgs();
     AppendArgs(
         {"./db_bench",
-         test_case.read_only ? "--benchmarks=multireadrandom"
-                             : "--benchmarks=fillseq,multireadrandom[W1-X2]",
+         test_case.read_only || test_case.timestamped_options
+             ? "--benchmarks=multireadrandom"
+             : "--benchmarks=fillseq,multireadrandom[W1-X2]",
          "--num=2", "--reads=2", "--threads=1", "--batch_size=2",
          "--num_multi_db=1", "--multiread_batched=true",
          "--multiread_for_update=true",
          test_case.read_only ? "--transaction_db=true"
                              : "--transaction_db=false",
          test_case.read_only ? "--readonly=true" : "--readonly=false",
-         "--optimistic_transaction_db=false", "--db=" + db_path_,
-         "--wal_dir=", "--options_file=" + options_file,
+         test_case.timestamped_options ? "--optimistic_transaction_db=true"
+                                       : "--optimistic_transaction_db=false",
+         "--user_timestamp_size=0", "--db=" + db_path_, "--wal_dir=",
+         "--options_file=" + (test_case.timestamped_options
+                                  ? timestamped_options_file
+                                  : options_file),
          "--compression_type=none", "--fatal_shutdown_watchdog_seconds=0",
          test_case.use_existing_db ? "--use_existing_db=true"
                                    : "--use_existing_db=false"});
     const BenchResult result = RunDbBenchCapturingError();
     ASSERT_EQ(result.status, 1) << result.stderr_output;
-    ASSERT_NE(result.stderr_output.find("multiread_for_update requires"),
+    ASSERT_NE(result.stderr_output.find(
+                  test_case.timestamped_options
+                      ? "timestamped comparator from --options_file"
+                      : "multiread_for_update requires"),
               std::string::npos)
         << result.stderr_output;
     std::vector<std::string> after;
@@ -309,6 +329,11 @@ TEST_F(DBBenchTest, MultiReadForUpdateInvalidFlagsLeaveDBUnchanged) {
     std::sort(after.begin(), after.end());
     ASSERT_EQ(before, after);
   }
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::OpenForReadOnly(options, db_path_, &db));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "existing", &value));
+  ASSERT_EQ(value, "value");
 }
 
 TEST_F(DBBenchTest, MultiReadForUpdateReportsReadTimeout) {
@@ -350,6 +375,12 @@ TEST_F(DBBenchTest, MultiReadForUpdateReportsReadTimeout) {
 
 TEST_F(DBBenchTest, MultiReadForUpdateOptimistic) {
   GFLAGS_NAMESPACE::FlagSaver flag_saver;
+  const Options options = GetDefaultOptions();
+  const std::string options_file = test_path_ + "/OPTIONS_bench";
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), DBOptions(options),
+                                  {kDefaultColumnFamilyName},
+                                  {ColumnFamilyOptions(options)}, options_file,
+                                  options.env->GetFileSystem().get()));
   // Opening a DB gives optimistic_transaction_db precedence when both flags
   // are enabled. Exercise that case with multiple DBs to check DB selection.
   for (bool pessimistic : {false, true}) {
@@ -365,6 +396,7 @@ TEST_F(DBBenchTest, MultiReadForUpdateOptimistic) {
          std::string("--multiread_sorted_input=") +
              (pessimistic ? "true" : "false"),
          "--compression_type=none", "--db=" + db_path_,
+         "--options_file=" + (pessimistic ? "" : options_file),
          "--wal_dir=" + wal_path_});
     testing::internal::CaptureStdout();
     const int result = db_bench_tool(argc(), argv());

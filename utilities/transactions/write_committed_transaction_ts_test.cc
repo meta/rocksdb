@@ -42,6 +42,7 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
     Status::Code expected = Status::Code::kOk;
     bool sorted_input = true;
     bool check_fallback = false;
+    bool below_history = false;
   };
   const TestCase cases[] = {
       {25, 0, true, false, Status::Code::kOk, false, true},
@@ -53,11 +54,13 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
       {kMaxTxnTimestamp, 0, false, false, Status::Code::kOk},
       {kMaxTxnTimestamp, kMaxTxnTimestamp, false, false, Status::Code::kOk},
       {25, 25, false, false, Status::Code::kInvalidArgument},
+      {25, 25, true, false, Status::Code::kInvalidArgument, true, false, true},
   };
   for (const TestCase& test_case : cases) {
     SCOPED_TRACE(test_case.enable_validation);
     SCOPED_TRACE(test_case.validation_timestamp);
     SCOPED_TRACE(test_case.read_timestamp);
+    SCOPED_TRACE(test_case.below_history);
     txn_db_options.enable_udt_validation = test_case.enable_validation;
     ASSERT_OK(ReOpenNoDelete(cf_descs, &handles_));
     {
@@ -66,6 +69,13 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
       ASSERT_OK(writer->Put(handles_[1], "key", "value"));
       ASSERT_OK(writer->SetCommitTimestamp(24));
       ASSERT_OK(writer->Commit());
+    }
+    if (test_case.below_history) {
+      std::string history_low;
+      PutFixed64(&history_low, 26);
+      ASSERT_OK(db->IncreaseFullHistoryTsLow(handles_[1], history_low));
+      // Install a SuperVersion reflecting the new history bound.
+      ASSERT_OK(db->Flush(FlushOptions(), handles_[1]));
     }
     for (bool fallback : {false, true}) {
       if (fallback && !test_case.check_fallback) {
@@ -112,10 +122,15 @@ TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
       } else {
         ASSERT_EQ(statuses[missing].code(), test_case.expected);
         if (test_case.expected == Status::Code::kInvalidArgument) {
-          // Invalid timestamps must fail before acquiring any locks.
+          // Argument mismatches fail before locking. The history check happens
+          // during the DB read, after the keys have been locked and tracked.
+          ASSERT_EQ(txn->GetNumKeys(),
+                    test_case.below_history ? keys.size() : 0);
           std::unique_ptr<Transaction> other(
               NewTxn(WriteOptions(), TransactionOptions()));
-          ASSERT_OK(other->Put(handles_[1], "key", "other"));
+          ASSERT_EQ(other->Put(handles_[1], "key", "other").code(),
+                    test_case.below_history ? Status::Code::kTimedOut
+                                            : Status::Code::kOk);
           ASSERT_OK(other->Rollback());
         }
       }

@@ -154,12 +154,16 @@ TEST_P(OptimisticTransactionTest, BatchedMultiGetForUpdateLegacyFallback) {
    public:
     using OptimisticTransaction::OptimisticTransaction;
 
+    ColumnFamilyHandle* resolved_cf = nullptr;
+
    private:
-    // Use the public base's preflight, as subclasses that only implement the
-    // vector overloads would.
+    // Use the base class's timestamp checks, optionally supplying a handle.
     Status PrepareMultiGetForUpdate(
         ColumnFamilyHandle*& cf, const Slice*& timestamp,
         ImplicitReadTimestamp& implicit_timestamp) override {
+      if (!cf) {
+        cf = resolved_cf;
+      }
       return Transaction::PrepareMultiGetForUpdate(cf, timestamp,
                                                    implicit_timestamp);
     }
@@ -213,6 +217,9 @@ TEST_P(OptimisticTransactionTest, BatchedMultiGetForUpdateLegacyFallback) {
     ASSERT_OK(
         txn_db->Put(WriteOptions(), cf.get(), keys[0], timestamp, "value"));
     ASSERT_NO_FATAL_FAILURE(check_fallback(legacy_txn, cf.get(), &timestamp));
+    // The fallback must read from the same column family it validated.
+    legacy_txn.resolved_cf = cf.get();
+    ASSERT_NO_FATAL_FAILURE(check_fallback(legacy_txn, nullptr, &timestamp));
   }
 
   txn_db.reset();
