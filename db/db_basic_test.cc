@@ -2998,6 +2998,10 @@ INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,
                         testing::Bool());
 
 TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
   // A fresh FileSystem, so its read executor is not started yet.
   std::shared_ptr<FileSystem> fs;
   ASSERT_OK(FileSystem::CreateFromString(ConfigOptions(), "posix://", &fs));
@@ -3015,10 +3019,7 @@ TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
   ASSERT_EQ(fs->GetReadExecutor(), nullptr);
 
   fs->SetReadIOExecutorThreads(1);
-  if (fs->GetReadExecutor() == nullptr) {
-    ROCKSDB_GTEST_BYPASS("Needs a read executor");
-    return;
-  }
+  ASSERT_NE(fs->GetReadExecutor(), nullptr);
   int coroutine_read_count = 0;
   SyncPoint::GetInstance()->SetCallBack(
       "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync",
@@ -3037,7 +3038,7 @@ TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
   ASSERT_GT(coroutine_read_count, 0);
   // Fell back to synchronous reads, which don't use the EventBaseManager.
   if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) > 0) {
-    ROCKSDB_GTEST_BYPASS("Needs io_uring");
+    ROCKSDB_GTEST_SKIP("Needs io_uring");
   }
 }
 
