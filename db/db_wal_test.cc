@@ -4543,6 +4543,62 @@ TEST_F(DBWALTest, AsyncWalPrecreateFailureFallsBackToSyncCreation) {
   ASSERT_EQ(1, options.statistics->getTickerCount(WAL_PRECREATE_MISS));
 }
 
+// With unordered_write, a write can be in the WAL but not yet in its memtable.
+// A WAL switch from SetDBOptions() must wait for it like any other switch.
+// Otherwise the switch finds the write's column family empty and advances its
+// log number past the WAL holding the write, and the flush commit after the
+// switch lets that WAL go.
+TEST_F(DBWALTest, SetDBOptionsWalSwitchKeepsUnorderedWriteToEmptyCf) {
+  Options options = CurrentOptions();
+  options.unordered_write = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one"}, options);
+
+  // The default column family holds the oldest WAL, so the switch flushes it
+  ASSERT_OK(Put(0, "k0", "v0"));
+  const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+  // Hold a write to the empty "one" after its WAL write until the switch
+  // waits for it, or, if the switch does not, until the flush commits
+  std::atomic<bool> switching{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WaitForPendingWrites:BeforeBlock", [&](void* /*arg*/) {
+        if (switching.load()) {
+          TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitchEmptyCf:Release");
+        }
+      });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::WriteImpl:UnorderedWriteAfterWriteWAL",
+        "DBWALTest::SetDBOptionsWalSwitchEmptyCf:WriteInWal"},
+       {"DBWALTest::SetDBOptionsWalSwitchEmptyCf:Release",
+        "DBImpl::WriteImpl:BeforeUnorderedWriteMemtable"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  port::Thread writer([&] { ASSERT_OK(Put(1, "k1", "v1")); });
+  Defer cleanup([&] {
+    if (writer.joinable()) {
+      TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitchEmptyCf:Release");
+      writer.join();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitchEmptyCf:WriteInWal");
+  switching.store(true);
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "1048576"}}));
+  switching.store(false);
+  ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), older_wal);
+
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[0]));
+  TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitchEmptyCf:Release");
+  writer.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+  ASSERT_EQ(Get(0, "k0"), "v0");
+  ASSERT_EQ(Get(1, "k1"), "v1");
+}
+
 TEST_F(DBWALTest, ReadOnlyErrorIfWalFileExistsIgnoresEmptyWals) {
   Options options = CurrentOptions();
   options.env = env_;

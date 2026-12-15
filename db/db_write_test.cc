@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -723,6 +724,41 @@ TEST_P(DBWriteTest, LockWALInEffect) {
 
   // Close before mock_env destruct.
   Close();
+}
+
+// Changing wal_bytes_per_sync switches the WAL, except while the WAL is
+// locked, whichever thread holds the lock
+TEST_P(DBWriteTest, SetDBOptionsDoesNotSwitchLockedWal) {
+  Options options = GetOptions();
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  const uint64_t wal_num = dbfull()->TEST_GetCurrentLogNumber();
+
+  ASSERT_OK(db_->LockWAL());
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "1048576"}}));
+  ASSERT_EQ(wal_num, dbfull()->TEST_GetCurrentLogNumber());
+  ASSERT_EQ(1048576, db_->GetDBOptions().wal_bytes_per_sync);
+  ASSERT_OK(db_->UnlockWAL());
+
+  std::promise<void> locked;
+  std::promise<void> unlock;
+  port::Thread locker([&] {
+    ASSERT_OK(db_->LockWAL());
+    locked.set_value();
+    unlock.get_future().wait();
+    ASSERT_OK(db_->UnlockWAL());
+  });
+  locked.get_future().wait();
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "2097152"}}));
+  ASSERT_EQ(wal_num, dbfull()->TEST_GetCurrentLogNumber());
+  unlock.set_value();
+  locker.join();
+
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "4194304"}}));
+  ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), wal_num);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_EQ(Get("k0"), "v0");
+  ASSERT_EQ(Get("k1"), "v1");
 }
 
 TEST_P(DBWriteTest, LockWALConcurrentRecursive) {
