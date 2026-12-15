@@ -3211,6 +3211,75 @@ TEST_F(DBWALTest, AtomicFlushCommitWithDroppedColumnFamilyObsoletesOlderWal) {
   ASSERT_EQ(Get(1, kept == 1 ? "k1" : "k2"), kept == 1 ? "v1" : "v2");
 }
 
+// A flush commit whose column families are all dropped by the time it leads a
+// MANIFEST write writes nothing, not even its WAL edit, as LogAndApply()
+// writes nothing for dropped column families.
+TEST_F(DBWALTest, FlushCommitOfDroppedColumnFamilyWritesNothing) {
+  Options options = CurrentOptions();
+  // With WAL tracking, the flush also writes synced WALs to the MANIFEST,
+  // which the sequencing below does not expect.
+  options.track_and_verify_wals_in_manifest = false;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one"}, options);
+
+  // The default column family keeps holding the oldest WAL, so the drop does
+  // not raise min_log_number_to_keep and writes no record after it.
+  ASSERT_OK(Put(0, "k0", "v0"));
+  ASSERT_OK(Put(1, "k1", "v1"));
+  uint64_t min_log_number_to_keep = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinLogNumberToKeep,
+                                  &min_log_number_to_keep));
+
+  // The flush job of "one" waits until the drop writes to the MANIFEST, and
+  // the drop waits until the flush commit is queued behind it
+  std::atomic<int> num_queued{0};
+  std::atomic<int> num_manifest_writes{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        if (num_queued.fetch_add(1) == 1) {
+          TEST_SYNC_POINT("DBWALTest::FlushCommitOfDroppedCf:CommitQueued");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void* /*arg*/) { num_manifest_writes.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table", [&](void* /*arg*/) {
+        TEST_SYNC_POINT("DBWALTest::FlushCommitOfDroppedCf:Picked");
+        TEST_SYNC_POINT("DBWALTest::FlushCommitOfDroppedCf:Resume");
+      });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBWALTest::FlushCommitOfDroppedCf:Picked",
+        "DBWALTest::FlushCommitOfDroppedCf:Drop"},
+       {"VersionSet::LogAndApply:WriteManifestStart",
+        "DBWALTest::FlushCommitOfDroppedCf:Resume"},
+       {"DBWALTest::FlushCommitOfDroppedCf:CommitQueued",
+        "VersionSet::LogAndApply:WriteManifest"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+  TEST_SYNC_POINT("DBWALTest::FlushCommitOfDroppedCf:Drop");
+  ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_EQ(num_queued.load(), 2);
+  // Only the drop wrote to the MANIFEST
+  ASSERT_EQ(num_manifest_writes.load(), 1);
+  uint64_t after = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMinLogNumberToKeep, &after));
+  ASSERT_EQ(after, min_log_number_to_keep);
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName}, options);
+  ASSERT_EQ(Get(0, "k0"), "v0");
+}
+
 // A flush commit counts a column family with no unflushed data as needing only
 // the current WAL, whatever its log number. After a write to that column
 // family, the next flush commit counts its older log number again. The
