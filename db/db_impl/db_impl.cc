@@ -333,6 +333,12 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   immutable_db_options_.Dump(immutable_db_options_.info_log.get());
   mutable_db_options_.Dump(immutable_db_options_.info_log.get());
   DumpSupportInfo(immutable_db_options_.info_log.get());
+  // A FileSystemWrapper that does not override SupportsAtomicReplaceOnClose()
+  // turns the direct writes of CURRENT, IDENTITY and OPTIONS off without any
+  // error, so log the answer to show whether this DB uses them.
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "FileSystem::SupportsAtomicReplaceOnClose(): %d",
+                 fs_->SupportsAtomicReplaceOnClose() ? 1 : 0);
 
   max_total_wal_size_.store(mutable_db_options_.max_total_wal_size,
                             std::memory_order_relaxed);
@@ -1114,6 +1120,50 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
       global_edit.DeleteWalsBefore(new_log_num);
       persist_global_edit = true;
     }
+  }
+
+  // When no other edit is written (for example, every CF has unflushed data),
+  // the MANIFEST keeps the NextFileNumber of its last write. Files created
+  // after that write, such as the WAL that this DB opened, have larger numbers.
+  // At the next open, MaybeUpdateNextFileNumber() finds them in the DB paths
+  // and writes a NextFileNumber edit, even on a clean reopen. Write that edit
+  // here instead, so the next open does not need it. LogAndApply() stamps the
+  // final counter on the edit. The edit usually costs one small record and a
+  // MANIFEST sync. If the MANIFEST has reached its size limit, this write
+  // starts a new MANIFEST, as any write would.
+  //
+  // With avoid_flush_during_recovery, the next open usually flushes nothing.
+  // Then it often writes nothing to the MANIFEST. Recovery still flushes in two
+  // cases: a memtable becomes full during WAL replay, or
+  // enforce_write_buffer_manager_during_recovery is set and the
+  // WriteBufferManager asks for a flush. The open then writes the flush edits
+  // to the MANIFEST and syncs it anyway. In these cases the edit here saves
+  // only the small NextFileNumber record at open. It costs one more MANIFEST
+  // append and sync at close. The edit is still written, because this DB cannot
+  // tell whether recovery will flush.
+  //
+  // The edit is skipped in these cases. The options of this DB stand in for
+  // the options of the next open.
+  // - No MANIFEST file is open for appending. LogAndApply() would then write a
+  //   whole new MANIFEST, so the next open does that work.
+  // - avoid_flush_during_recovery is off. The next open flushes the unflushed
+  //   data and writes the MANIFEST anyway.
+  // - Best-efforts recovery is on. It always writes the NextFileNumber edit at
+  //   open.
+  // - Neither the newest live WAL nor the unused precreated WAL has a number
+  //   above the NextFileNumber in the MANIFEST, so this edit would not save an
+  //   open-time edit. Other files, such as a WAL that a failed creation left
+  //   on disk, are not counted.
+  // - The WALs are in a wal_dir that the next open does not list.
+  if (!persist_global_edit && cfds.empty() &&
+      immutable_db_options_.avoid_flush_during_recovery &&
+      !immutable_db_options_.UsesBestEffortsRecoveryPath() &&
+      max_wal_number > versions_->committed_next_file_number() &&
+      versions_->has_manifest_writer() &&
+      CollectAllDBPaths().count(
+          NormalizePath(immutable_db_options_.GetWalDir())) > 0) {
+    global_edit.SetNextFile(versions_->current_next_file_number());
+    persist_global_edit = true;
   }
 
   if (persist_global_edit) {
@@ -4407,6 +4457,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
     } else {
       node->super_version = GetAndRefSuperVersion(node->cfd);
     }
+    TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::SingleCFAfterRefSV");
     if (check_read_ts) {
       s = FailIfReadCollapsedHistory(node->cfd, node->super_version,
                                      *(read_options.timestamp));
@@ -4437,6 +4488,36 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // the snapshot, but the snapshot is earlier than the data overwriting it,
       // so users may see wrong results.
       *snapshot = GetLastPublishedSequence();
+      // See SuperVersionMissesIngestion(). The sequence number is read again
+      // after the new reference, for the reason given above.
+      //
+      // References: the read owns one reference to node->super_version.
+      // Without extra_sv_ref it came from the thread-local slot, which is then
+      // marked kSVInUse. ReplaceSuperVersionMissingIngestion() takes a new
+      // reference under the DB mutex and releases the old one. When the
+      // ingestion installed its SuperVersion, it marked every thread-local
+      // slot kSVObsolete. On success the caller of this function releases the
+      // new reference, and on an error sv_cleanup_func() releases it. Both
+      // call ReturnAndCleanupSuperVersion(), and
+      // ReturnThreadLocalSuperVersion() keeps a reference only in a slot that
+      // is still kSVInUse, so the new reference is released and not cached.
+      // With extra_sv_ref, the reference is independent of the slot and is
+      // released with CleanupSuperVersion().
+      while (SuperVersionMissesIngestion(*node->cfd, *node->super_version)) {
+        node->super_version =
+            ReplaceSuperVersionMissingIngestion(node->cfd, node->super_version);
+        *snapshot = GetLastPublishedSequence();
+        // The read timestamp was checked against the first SuperVersion
+        // above, so the new one gets the same check. On an error, the
+        // cleanup below releases the new SuperVersion.
+        if (check_read_ts) {
+          s = FailIfReadCollapsedHistory(node->cfd, node->super_version,
+                                         *(read_options.timestamp));
+          if (!s.ok()) {
+            break;
+          }
+        }
+      }
     }
   } else {
     // If we end up with the same issue of memtable getting sealed during 2
@@ -4471,7 +4552,41 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         // misses the key, or returns a value that was overwritten or deleted
         // before the read started.
         mutex_.Lock();
+        // An ingestion that is being installed may already have installed the
+        // SuperVersions of some of its column families and not the others
+        // (see ingestion_state_counter_). The DB mutex does not keep the read
+        // from seeing such a mix, so the read waits until the ingestion has
+        // installed them all.
+        //
+        // What the wait covers: the ingestion has written the MANIFEST, and it
+        // does no file or MANIFEST I/O of its own until the counter is even
+        // again. But it needs the DB mutex to finish, so the wait also covers
+        // other work under the DB mutex. For example, a flush that led the
+        // MANIFEST write group calls SstFileManager::OnAddFile(), which reads
+        // the file size. The counter is DB-wide, so the read also waits for an
+        // ingestion into column families that it does not read. A
+        // kPersistedTier read holds the DB mutex on its first try, so it can
+        // wait there. The wait does not check ReadOptions::deadline; a batched
+        // MultiGet() checks it only later, before each batch of keys.
+        if (read_options.snapshot == nullptr &&
+            ingestion_state_counter_.load(std::memory_order_acquire) % 2 != 0) {
+          TEST_SYNC_POINT("DBImpl::MultiCFSnapshot:WaitForIngestion");
+          while (ingestion_state_counter_.load(std::memory_order_acquire) % 2 !=
+                 0) {
+            bg_cv_.Wait();
+          }
+        }
       }
+      // See ingestion_state_counter_. A try without the DB mutex and without a
+      // snapshot loads it before it reads the sequence number and again after
+      // its last reference, and retries if an ingestion was being installed or
+      // was installed in between.
+      const bool check_ingestion =
+          !acquire_mutex && read_options.snapshot == nullptr;
+      const uint64_t ingestion_state_before =
+          check_ingestion
+              ? ingestion_state_counter_.load(std::memory_order_acquire)
+              : 0;
       if (read_options.snapshot == nullptr) {
         *snapshot = GetLastPublishedSequence();
       } else {
@@ -4482,6 +4597,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       for (auto cf_iter = cf_list->begin(); cf_iter != cf_list->end();
            ++cf_iter) {
         auto node = iter_deref_func(cf_iter);
+        TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::BeforeRefSV");
         if (!acquire_mutex) {
           if (extra_sv_ref) {
             node->super_version = node->cfd->GetReferencedSuperVersion(this);
@@ -4524,6 +4640,35 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
             retry = true;
             break;
           }
+        }
+      }
+      // The memtable check above does not see an ingestion that assigns no
+      // new sequence number to some of its files, because *snapshot cannot
+      // hide those files. A file gets sequence number 0 when it overlaps no
+      // data and no snapshot exists, or with ingest_behind, and a DB-generated
+      // file keeps its own sequence number. Such an ingestion can finish
+      // between the sequence number read and the first reference, or between
+      // two references, and the read would see part of it. A compaction or
+      // flush that leads the MANIFEST write group of an ingestion can also
+      // install its own column family's new SuperVersion before the ingestion
+      // installs the others.
+      //
+      // Why the second load is enough: ingestion_state_counter_ becomes odd
+      // under the DB mutex before any SuperVersion with the ingested files is
+      // installed. A reference returns a SuperVersion with the ingested files
+      // only in two ways. Either it takes the DB mutex itself, after the
+      // counter became odd, because the install marks every cached
+      // SuperVersion obsolete. Or an earlier reference on this thread took the
+      // mutex and cached it, before the first load. In both cases one of the
+      // two loads sees the odd value or a later one. If the first load already
+      // sees the even value after the ingestion, the ingestion had installed
+      // every SuperVersion and published its sequence numbers before it.
+      if (!retry && s.ok() && check_ingestion) {
+        const uint64_t ingestion_state_after =
+            ingestion_state_counter_.load(std::memory_order_acquire);
+        if (ingestion_state_before % 2 != 0 ||
+            ingestion_state_after != ingestion_state_before) {
+          retry = true;
         }
       }
       if (!retry) {
@@ -4866,6 +5011,10 @@ void DBImpl::MultiGetWithCallbackImpl(
       &cf_sv_pairs,
       /* extra_sv_ref */ false, &consistent_seqnum, &sv_from_thread_local);
   if (!s.ok()) {
+    // No key was read, so every key gets the error.
+    for (KeyContext* key : *sorted_keys) {
+      *key->s = s;
+    }
     return;
   }
 #ifndef NDEBUG
@@ -5964,36 +6113,70 @@ Iterator* DBImpl::NewIterator(const ReadOptions& _read_options,
     // Note: no need to consider the special case of
     // last_seq_same_as_publish_seq_==false since NewIterator is overridden in
     // WritePreparedTxnDB
-    result = NewIteratorImpl(read_options, cfh, sv,
-                             (read_options.snapshot != nullptr)
-                                 ? read_options.snapshot->GetSequenceNumber()
-                                 : kMaxSequenceNumber,
+    SequenceNumber snapshot = kMaxSequenceNumber;
+    if (read_options.snapshot != nullptr) {
+      snapshot = read_options.snapshot->GetSequenceNumber();
+    } else {
+      const Status s = ReadIteratorSequence(read_options, cfd, &sv, &snapshot);
+      if (!s.ok()) {
+        CleanupSuperVersion(sv);
+        return NewErrorIterator(s);
+      }
+    }
+    result = NewIteratorImpl(read_options, cfh, sv, snapshot,
                              nullptr /* read_callback */);
   }
   return result;
+}
+
+Status DBImpl::ReadIteratorSequence(const ReadOptions& read_options,
+                                    ColumnFamilyData* cfd, SuperVersion** sv,
+                                    SequenceNumber* snapshot) {
+  TEST_SYNC_POINT("DBImpl::NewIterator:1");
+  TEST_SYNC_POINT("DBImpl::NewIterator:2");
+  // The caller has referenced `*sv`, so the sequence number is read after it
+  // (the pin-first rule at SuperVersionMissesIngestion()).
+  *snapshot = versions_->LastSequence();
+  TEST_SYNC_POINT("DBImpl::NewIterator:3");
+  TEST_SYNC_POINT("DBImpl::NewIterator:4");
+  // A snapshot that the caller passes already existed when the SuperVersion
+  // was referenced, and a snapshot at or above an ingested sequence number
+  // can be created only after the ingestion installs its SuperVersion: the
+  // ingestion blocks new snapshots (ShardedSnapshotList::BlockNew()) and holds
+  // the DB mutex from before it publishes its sequence numbers until after
+  // the install, and a blocked snapshot waits for the DB mutex. So only a
+  // read without a snapshot needs the check (see
+  // SuperVersionMissesIngestion()). The sequence number is read again after
+  // the new reference, by the same rule. The caller checked the
+  // table_filter and the read timestamp against the first SuperVersion, so
+  // each new SuperVersion gets the same checks.
+  const bool check_read_ts =
+      read_options.timestamp && read_options.timestamp->size() > 0;
+  while (SuperVersionMissesIngestion(*cfd, **sv)) {
+    *sv = ReplaceSuperVersionMissingIngestion(cfd, *sv);
+    *snapshot = versions_->LastSequence();
+    Status s = FailIfTableFilterWithRangeConversion(read_options,
+                                                    (*sv)->mutable_cf_options);
+    if (!s.ok()) {
+      return s;
+    }
+    if (check_read_ts) {
+      s = FailIfReadCollapsedHistory(cfd, *sv, *(read_options.timestamp));
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  return Status::OK();
 }
 
 ArenaWrappedDBIter* DBImpl::NewIteratorImpl(
     const ReadOptions& read_options, ColumnFamilyHandleImpl* cfh,
     SuperVersion* sv, SequenceNumber snapshot, ReadCallback* read_callback,
     bool expose_blob_index, bool allow_refresh) {
-  TEST_SYNC_POINT("DBImpl::NewIterator:1");
-  TEST_SYNC_POINT("DBImpl::NewIterator:2");
-
-  if (snapshot == kMaxSequenceNumber) {
-    // Note that the snapshot is assigned AFTER referencing the super
-    // version because otherwise a flush happening in between may compact away
-    // data for the snapshot, so the reader would see neither data that was be
-    // visible to the snapshot before compaction nor the newer data inserted
-    // afterwards.
-    // Note that the super version might not contain all the data available
-    // to this snapshot, but in that case it can see all the data in the
-    // super version, which is a valid consistent state after the user
-    // calls NewIterator().
-    snapshot = versions_->LastSequence();
-    TEST_SYNC_POINT("DBImpl::NewIterator:3");
-    TEST_SYNC_POINT("DBImpl::NewIterator:4");
-  }
+  // DBImpl::NewIterator() reads the sequence number of a read without a
+  // snapshot with ReadIteratorSequence(); every other caller passes one.
+  assert(snapshot != kMaxSequenceNumber);
 
   // Try to generate a DB iterator tree in continuous memory area to be
   // cache friendly. Here is an example of result:
@@ -6975,6 +7158,19 @@ SuperVersion* DBImpl::GetAndRefSuperVersion(uint32_t column_family_id) {
   return GetAndRefSuperVersion(cfd);
 }
 
+SuperVersion* DBImpl::ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
+                                                          SuperVersion* sv) {
+  SuperVersion* current;
+  TEST_SYNC_POINT("DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+  {
+    InstrumentedMutexLock l(&mutex_);
+    current = cfd->GetSuperVersion()->Ref();
+  }
+  // CleanupSuperVersion() takes the DB mutex if this is the last reference.
+  CleanupSuperVersion(sv);
+  return current;
+}
+
 void DBImpl::CleanupSuperVersion(SuperVersion* sv) {
   // Release SuperVersion
   if (sv->Unref()) {
@@ -7351,6 +7547,11 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
+void DBImpl::RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  cfd->mem()->BumpIngestVersionBarrier(cfd->current()->GetVersionNumber());
+}
+
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
@@ -7384,6 +7585,13 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
   std::set<FileMetaData*> deleted_files;
   JobContext job_context(next_job_id_.fetch_add(1), true);
   {
+    // Like a file ingestion, the drop takes ingest_sst_lock before the DB
+    // mutex. It holds the lock until it raises the Version barrier below (see
+    // RaiseVersionBarrierAfterFileDrop()). A read unlock never waits, so the
+    // drop releases the lock with the DB mutex held, before the cleanup that
+    // follows.
+    port::RWMutex& ingest_sst_lock = cfd->GetIngestSstLock();
+    ingest_sst_lock.ReadLock();
     InstrumentedMutexLock l(&mutex_);
     Version* input_version = cfd->current();
 
@@ -7444,6 +7652,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                        cfd->GetFullHistoryTsLow());
     }
     if (edit.GetDeletedFiles().empty()) {
+      ingest_sst_lock.ReadUnlock();
       job_context.Clean();
       return status;
     }
@@ -7454,7 +7663,9 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
       InstallSuperVersionAndScheduleWork(
           cfd, job_context.superversion_contexts.data(),
           /*defer_snapshot_refresh=*/false);
+      RaiseVersionBarrierAfterFileDrop(cfd);
     }
+    ingest_sst_lock.ReadUnlock();
     for (auto* deleted_file : deleted_files) {
       deleted_file->being_compacted = false;
     }
@@ -8057,22 +8268,124 @@ Status DBImpl::PersistOptionsFile(
   TEST_SYNC_POINT_CALLBACK("DBImpl::WriteOptionsFile:PersistOptions",
                            const_cast<DBOptions*>(&db_options));
 
-  const std::string file_name =
-      TempOptionsFileName(GetName(), versions_->NewFileNumber());
+  // This function writes the file in one of two ways, chosen by
+  // FileSystem::SupportsAtomicReplaceOnClose() in
+  // include/rocksdb/file_system.h. The file numbers below are examples:
+  //
+  //               temp-file write                 direct write
+  //   file        two: OPTIONS-000012.dbtmp,      one: OPTIONS-000012
+  //   numbers     renamed to OPTIONS-000013
+  //   verify      reads the temp file back,       parses the serialized
+  //               before the rename               text, before the write
+  //   on failure  the writer deletes the temp     this function deletes
+  //               file; a failed directory sync   OPTIONS-000012 and syncs
+  //               keeps OPTIONS-000013            the directory when the
+  //                                               delete succeeds
+  //
+  // 1. Pick the file names.
+  const bool atomic_replace_on_close = fs_->SupportsAtomicReplaceOnClose();
+  std::string temp_file_name;
+  if (!atomic_replace_on_close) {
+    temp_file_name = TempOptionsFileName(GetName(), versions_->NewFileNumber());
+  }
   *options_file_number = versions_->NewFileNumber();
+  const std::string final_file_name =
+      OptionsFileName(GetName(), *options_file_number);
 
-  Status s = PersistRocksDBOptions(write_options, db_options, cf_names, cf_opts,
-                                   file_name, fs_.get());
-  if (s.ok()) {
-    s = RenameTempFileToOptionsFile(file_name, *options_file_number,
-                                    options_file_size);
+  // 2. Serialize the options.
+  const ConfigOptions config_options = OptionsFileConfigOptions(db_options);
+  std::string contents;
+  Status s = SerializeRocksDBOptions(config_options, db_options, cf_names,
+                                     cf_opts, &contents);
+  TEST_SYNC_POINT_CALLBACK("DBImpl::PersistOptionsFile:Serialized", &contents);
+
+  // 3. For a direct write, verify the text before the write. The file becomes
+  // visible at Close(), and LoadLatestOptions() can pick it from then on (see
+  // PersistOptionsFile() in db_impl.h), so it must be verified before. This
+  // catches a serialization bug. It does not read the file back, so it does
+  // not catch a storage error, which the file system must detect.
+  if (s.ok() && atomic_replace_on_close) {
+    s = VerifySerializedRocksDBOptions(config_options, db_options, cf_names,
+                                       cf_opts, contents);
   }
 
-  if (!s.ok() && GetEnv()->FileExists(file_name).ok()) {
-    if (!GetEnv()->DeleteFile(file_name).ok()) {
+  // 4. Write the file.
+  IOOptions opts;
+  if (s.ok()) {
+    s = PrepareIOFromWriteOptions(write_options, opts);
+    opts.type = IOType::kMetadata;
+  }
+  if (s.ok()) {
+    AtomicFileWriteOptions atomic_opts;
+    atomic_opts.atomic_replace_on_close = atomic_replace_on_close;
+    atomic_opts.use_fsync = true;
+    atomic_opts.dir_path_to_open = GetName();
+    atomic_opts.sync_point_after_open = "PersistRocksDBOptions:create";
+    atomic_opts.sync_point_after_write = "PersistRocksDBOptions:written";
+    // Kill points for whitebox crash tests around the moment the new OPTIONS
+    // file becomes visible, plus the BeforeRename and AfterRename sync points
+    // of a temp-file write. AtomicFileWriteOptions::sync_point_prefix lists
+    // them.
+    atomic_opts.sync_point_prefix = "DBImpl::PersistOptionsFile";
+    if (!atomic_replace_on_close) {
+      // Write the temp file, read it back and verify it, then rename it to the
+      // final name. The rename and the delete go through Env, so that Env
+      // overrides apply. For example, the test Envs SpecialEnv and
+      // FaultInjectionTestEnv override Env::RenameFile() and
+      // Env::DeleteFile().
+      atomic_opts.temp_name = temp_file_name;
+      atomic_opts.env = GetEnv();
+      atomic_opts.info_log = immutable_db_options_.info_log.get();
+      atomic_opts.check_before_rename = [&]() {
+        return status_to_io_status(
+            RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
+                config_options, db_options, cf_names, cf_opts, temp_file_name,
+                fs_.get()));
+      };
+    }
+    FileOptions file_opts;
+    file_opts.temperature = db_options.metadata_write_temperature;
+    file_opts.io_options.type = IOType::kMetadata;
+    s = NewAtomicFileWriter(fs_.get(), atomic_opts)
+            ->Write(final_file_name, contents, opts, file_opts);
+  }
+  if (s.ok()) {
+    *options_file_size = contents.size();
+  }
+
+  // 5. After a failed direct write, delete the final file. A Close() that
+  // fails, or a failed directory sync after it, may leave the file published
+  // and durable (properties 3 and 4 of
+  // FileOpenContract::kAtomicReplaceOnClose). For a DB that does not track
+  // OPTIONS file numbers in the MANIFEST, LoadLatestOptions() may pick that
+  // file. The delete goes through Env, like the rename of a temp-file write. It
+  // runs without a FileExists() check, because a failed check would skip a
+  // delete that could work. A missing file gives NotFound or PathNotFound,
+  // which is expected when the write failed before Close(). Deleting is safe,
+  // because OPTIONS file names are unique and the caller has not recorded the
+  // file number. A delete need not be durable until the directory is synced, so
+  // after a successful delete this function syncs the DB directory. Otherwise
+  // the file could come back after a power loss. A failed delete or sync is
+  // only logged. A failed temp-file write needs nothing here: the writer
+  // already deleted the temp file.
+  if (!s.ok() && atomic_replace_on_close) {
+    const Status delete_s = GetEnv()->DeleteFile(final_file_name);
+    if (!delete_s.ok() && !delete_s.IsNotFound() &&
+        !delete_s.IsPathNotFound()) {
       ROCKS_LOG_WARN(immutable_db_options_.info_log,
-                     "Unable to delete temp options file %s",
-                     file_name.c_str());
+                     "Unable to delete options file %s: %s",
+                     final_file_name.c_str(), delete_s.ToString().c_str());
+    }
+    if (delete_s.ok()) {
+      const IOStatus dir_s =
+          SyncDirectoryAtPath(fs_.get(), GetName(), opts,
+                              DirFsyncOptions(DirFsyncOptions::kFileDeleted));
+      if (!dir_s.ok()) {
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "Unable to sync the DB directory after deleting options "
+                       "file %s: %s",
+                       final_file_name.c_str(), dir_s.ToString().c_str());
+      }
     }
   }
   if (!s.ok()) {
@@ -8224,50 +8537,6 @@ Status DBImpl::DeleteObsoleteOptionsFiles(bool schedule_only) {
     }
   }
   return Status::OK();
-}
-
-Status DBImpl::RenameTempFileToOptionsFile(const std::string& file_name,
-                                           uint64_t options_file_number,
-                                           uint64_t* options_file_size) {
-  Status s;
-
-  assert(options_file_size != nullptr);
-  std::string options_file_name =
-      OptionsFileName(GetName(), options_file_number);
-  Env* env = GetEnv();
-  assert(env != nullptr);
-  s = env->GetFileSize(file_name, options_file_size);
-  if (s.ok()) {
-    // Retry if the file name happen to conflict with an existing one.
-    // Env::RenameFile() takes no IOOptions, so this rename is not tagged with
-    // IOType::kMetadata. It stays on Env so that Env overrides still apply.
-    s = env->RenameFile(file_name, options_file_name);
-    IOOptions dir_opts;
-    dir_opts.type = IOType::kMetadata;
-    std::unique_ptr<FSDirectory> dir_obj;
-    if (s.ok()) {
-      s = fs_->NewDirectory(GetName(), dir_opts, &dir_obj, nullptr);
-    }
-    if (s.ok()) {
-      s = dir_obj->FsyncWithDirOptions(dir_opts, nullptr,
-                                       DirFsyncOptions(options_file_name));
-    }
-    if (s.ok()) {
-      Status temp_s = dir_obj->Close(dir_opts, nullptr);
-      // The default Close() could return "NotSupproted" and we bypass it
-      // if it is not impelmented. Detailed explanations can be found in
-      // db/db_impl/db_impl.h
-      if (!temp_s.ok()) {
-        if (temp_s.IsNotSupported()) {
-          temp_s.PermitUncheckedError();
-        } else {
-          s = temp_s;
-        }
-      }
-    }
-  }
-
-  return s;
 }
 
 void DBImpl::MaybeDeleteObsoleteOptionsFiles() {
@@ -8946,6 +9215,9 @@ Status DBImpl::CommitFileIngestionHandles(
 
     bool at_least_one_cf_need_flush = false;
     std::vector<bool> need_flush(num_jobs, false);
+    // Set by the MANIFEST write callback below. While it is true,
+    // ingestion_state_counter_ is odd.
+    bool installing = false;
     for (size_t i = 0; i != num_jobs; ++i) {
       auto* cfd = ingestion_jobs[i]->GetColumnFamilyData();
       if (cfd->IsDropped()) {
@@ -9024,19 +9296,33 @@ Status DBImpl::CommitFileIngestionHandles(
       }
     }
     // Now that Run() has assigned the actual seqno for each ingested file,
-    // bump each affected memtable's ingest_seqno_barrier_ to that exact
-    // value. We still hold the per-CF ingest_sst_lock as a ReadLock; any
-    // concurrent conversion's TryWriteLock on the same lock fails, so no
-    // converter can be reading or about to read the barrier while we
-    // update it. After we explicitly release the ReadLocks before exact
-    // snapshot maintenance, the next conversion observes the new barrier and
-    // refuses any insert at or below `assigned`.
+    // bump each affected memtable's ingest_seqno_barrier_ to at least that
+    // value (see the next paragraph for the larger value). We still hold the
+    // per-CF ingest_sst_lock as a ReadLock; any concurrent conversion's
+    // TryWriteLock on the same lock fails, so no converter can be reading or
+    // about to read the barrier while we update it. After we explicitly
+    // release the ReadLocks before exact snapshot maintenance, the next
+    // conversion observes the new barrier and refuses any insert at or below
+    // it.
+    //
+    // An ingestion that deletes files (atomic_replace_range) can publish no
+    // new sequence number: its files get sequence number 0, or keep their own
+    // sequence numbers if they are DB-generated (allow_db_generated_files),
+    // and those are at or below the last published sequence number. A newer
+    // reader then has the same read sequence number as the readers that still
+    // see the deleted files, so its conversion would be inserted at a sequence
+    // number that those readers see. So the barrier is also raised to at least
+    // LastReadableSequence(), the highest number that any reader can read at.
+    // Conversions into this memtable then wait for the next write.
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         auto* cfd = job->GetColumnFamilyData();
-        SequenceNumber assigned = job->MaxAssignedSequenceNumber();
-        if (assigned > 0) {
-          cfd->mem()->BumpIngestSeqnoBarrier(assigned);
+        SequenceNumber barrier = job->MaxAssignedSequenceNumber();
+        if (!job->edit()->GetDeletedFiles().empty()) {
+          barrier = std::max(barrier, LastReadableSequence());
+        }
+        if (barrier > 0) {
+          cfd->mem()->BumpIngestSeqnoBarrier(barrier);
         }
       }
     }
@@ -9067,14 +9353,20 @@ Status DBImpl::CommitFileIngestionHandles(
         assert(0 == num_entries);
       }
       // The callback runs under mutex after every Version is installed,
-      // including when another thread commits this manifest batch.
+      // including when another thread commits this manifest batch. It also
+      // makes ingestion_state_counter_ odd, before any thread can install a
+      // SuperVersion with the ingested files (see ingestion_state_counter_).
       std::vector<std::function<void(const Status&)>> manifest_wcbs(num_jobs);
-      manifest_wcbs.back() = [this, &hs](const Status& s) {
+      manifest_wcbs.back() = [this, &hs, &installing](const Status& s) {
         mutex_.AssertHeld();
         if (s.ok()) {
           for (auto* h : hs) {
             pending_ingestion_outputs_.erase(h->first_file_number_);
           }
+          assert(ingestion_state_counter_.load(std::memory_order_relaxed) % 2 ==
+                 0);
+          installing = true;
+          ingestion_state_counter_.fetch_add(1, std::memory_order_acq_rel);
         }
       };
       if (!immutable_db_options_.listeners.empty()) {
@@ -9099,6 +9391,20 @@ Status DBImpl::CommitFileIngestionHandles(
           directories_.GetDbDir(), false /* new_descriptor_log */,
           nullptr /* new_cf_options */, manifest_wcbs, {} /* pre_cb */,
           max_file_opening_threads);
+      // Record the ingestion's Version in the column family before the
+      // sequence numbers below are published. A read uses it to tell if its
+      // SuperVersion has the ingested files, and gets the current
+      // SuperVersion if not (see DBImpl::SuperVersionMissesIngestion()). The
+      // memtable barrier further below has a different user: a scan that
+      // tries to insert a converted range tombstone. Both are recorded for
+      // every successful ingestion, also one that assigns no new sequence
+      // number.
+      if (status.ok()) {
+        for (auto* job : ingestion_jobs) {
+          auto* cfd = job->GetColumnFamilyData();
+          cfd->SetLastIngestVersionNumber(cfd->current()->GetVersionNumber());
+        }
+      }
       // It is safe to update VersionSet last seqno here after LogAndApply since
       // LogAndApply persists last sequence number from VersionEdits,
       // which are from file's largest seqno and not from VersionSet.
@@ -9155,6 +9461,14 @@ Status DBImpl::CommitFileIngestionHandles(
       }
       UpdateSnapshotCompactionThresholds();
     }
+    // Every path from the MANIFEST write callback reaches this point under the
+    // DB mutex, after the sequence numbers are published and the SuperVersions
+    // installed. The waiters in MultiCFSnapshot() are woken by the bg_cv_
+    // signal below, in the same critical section. They check the value under
+    // the DB mutex before they wait, so the signal is not lost.
+    if (installing) {
+      ingestion_state_counter_.fetch_add(1, std::memory_order_release);
+    }
     if (snapshots_blocked) {
       snapshots_.UnblockNew();
     }
@@ -9191,7 +9505,11 @@ Status DBImpl::CommitFileIngestionHandles(
       }
     }
     num_running_ingest_file_ -= static_cast<int>(num_jobs);
-    if (0 == num_running_ingest_file_) {
+    // The count is 0 here after every commit: only a commit or an import that
+    // holds the write thread raises it, and none can start before this one
+    // lowers it under the DB mutex. So this signal also runs when installing
+    // is true; the check of installing only makes that visible.
+    if (0 == num_running_ingest_file_ || installing) {
       bg_cv_.SignalAll();
     }
     TEST_SYNC_POINT("DBImpl::AddFile:MutexUnlock");
@@ -9377,10 +9695,34 @@ Status DBImpl::CreateColumnFamilyWithImport(
       if (status.ok()) {
         auto* edit = import_job.edit();
         edit->MarkForegroundOperation();
+        // AddFile() tracks the largest sequence number of the imported files
+        // in the edit. Read it before LogAndApply(), which can replace it with
+        // the DB's last sequence number.
+        const SequenceNumber max_imported_seq =
+            edit->HasLastSequence() ? edit->GetLastSequence() : 0;
         status = versions_->LogAndApply(cfd, read_options, write_options, edit,
                                         &mutex_, directories_.GetDbDir());
         if (status.ok()) {
           InstallSuperVersionForConfigChange(cfd, &sv_context);
+          // The memtable of the new column family was created before the
+          // import, with the DB's last sequence number at that time as its
+          // earliest sequence number. ImportColumnFamilyJob::Run() can raise
+          // the DB's last sequence number to the largest sequence number of
+          // the imported files. A scan right after the import, with no write,
+          // then reads at the largest imported sequence number. That number is
+          // above the memtable's earliest sequence number, and an imported
+          // file holds entries at it. A range tombstone that read-path
+          // conversion (min_tombstones_for_range_conversion) inserts must have
+          // a larger sequence number than every entry of an older sorted run,
+          // so the memtable's ingest seqno barrier is raised to the largest
+          // imported sequence number, as IngestExternalFiles() does. No other
+          // thread has the handle of the new column family before this
+          // function returns, so no read of it runs before the barrier is set.
+          // The barrier is raised also when conversion is off, because
+          // SetOptions() can turn it on later.
+          if (max_imported_seq > 0) {
+            cfd->mem()->BumpIngestSeqnoBarrier(max_imported_seq);
+          }
         }
       }
 

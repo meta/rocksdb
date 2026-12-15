@@ -232,6 +232,11 @@ class DBIter final : public Iterator {
       return status_;
     }
   }
+  // The status of the internal iterator only, without the errors that DBIter
+  // sets itself (for example, a seek that does not match a prepared scan).
+  Status InternalIteratorStatus() const {
+    return iter_.iter() != nullptr ? iter_.status() : Status::OK();
+  }
   Slice timestamp() const override {
     assert(valid_);
     assert(timestamp_size_ > 0);
@@ -482,6 +487,12 @@ class DBIter final : public Iterator {
   // When prefix_ is set, we need to set the iterator to invalid if no more
   // entry can be found within the prefix.
   void PrevInternal();
+
+  // The body of PrevInternal(). kConversion is true when range tombstone
+  // conversion is on (min_tombstones_for_range_conversion_ > 0); with false,
+  // the compiler drops the tombstone tracking code from the loop.
+  template <bool kConversion>
+  void PrevInternalImpl();
   bool TooManyInternalKeysSkipped(bool increment = true);
   bool IsVisible(SequenceNumber sequence, const Slice& ts,
                  bool* more_recent = nullptr);
@@ -551,7 +562,11 @@ class DBIter final : public Iterator {
   // If user-defined timestamp is enabled, `user_key` includes timestamp.
   bool MergeWithNoBaseValue(const Slice& user_key);
   bool MergeWithPlainBaseValue(const Slice& value, const Slice& user_key);
-  bool MergeWithBlobBaseValue(const Slice& blob_index, const Slice& user_key);
+  // Reads the blob that `blob_index` refers to with `blob_user_key`, the user
+  // key of the blob index entry, and passes `user_key` to the merge operator.
+  bool MergeWithBlobBaseValue(const Slice& blob_index,
+                              const Slice& blob_user_key,
+                              const Slice& user_key);
   bool MergeWithWideColumnBaseValue(const Slice& entity, const Slice& user_key);
 
   // True if the current entry, of `type`, reads as a deletion because its
@@ -755,6 +770,10 @@ class DBIter final : public Iterator {
   const Slice* const timestamp_lb_;
   const size_t timestamp_size_;
   std::string saved_timestamp_;
+  // Used only inside FindValueForCurrentKey(), when timestamp_size_ > 0: the
+  // user key of the blob index entry in pinned_value_. A member, like ikey_,
+  // so that its buffer is reused from key to key.
+  std::string blob_base_user_key_;
   std::optional<MultiScanArgs> scan_opts_;
   size_t scan_index_{0};
   ReadOnlyMemTable* const active_mem_;

@@ -273,6 +273,39 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
     // visible to the snapshot before compaction nor the newer data inserted
     // afterwards.
     snapshot = GetLastPublishedSequence();
+    // A file ingestion between the reference and the read above can give the
+    // read a sequence number that sees writes after the ingestion, while the
+    // SuperVersion misses the ingested files (see
+    // SuperVersionMissesIngestion()). A merge after the ingestion would then
+    // apply to the value from before it. The sequence number is read again
+    // after the new reference, so it is still read after the SuperVersion is
+    // referenced (see the note above). The read timestamp was checked against
+    // the first SuperVersion, so each new one gets the check.
+    //
+    // The loop runs only when the column family has a merge operator, which
+    // cannot change for a column family. A point lookup combines entries only
+    // through merge operands and range tombstones: the memtable and the table
+    // reader stop at the first entry for the key that is not a merge operand,
+    // and a range tombstone hides older entries. Without a merge operator, a
+    // Get() that pairs the old SuperVersion with the later sequence number
+    // returns either the newest entry from before the ingestion or a write
+    // made after it, and the DB held both states. A range tombstone in the
+    // memtable is either a later write, or a conversion over keys that the
+    // converting read saw as deleted, so it changes neither case. So the loop
+    // is skipped to keep its cost off such column families.
+    // MultiGet(), iterators and Refresh() read several keys and keep the loop.
+    while (cfd->ioptions().merge_operator != nullptr &&
+           SuperVersionMissesIngestion(*cfd, *sv)) {
+      sv = ReplaceSuperVersionMissingIngestion(cfd, sv);
+      snapshot = GetLastPublishedSequence();
+      if (read_options.timestamp && read_options.timestamp->size() > 0) {
+        const Status s =
+            FailIfReadCollapsedHistory(cfd, sv, *(read_options.timestamp));
+        if (!s.ok()) {
+          CO_RETURN s;
+        }
+      }
+    }
     if (get_impl_options.callback) {
       // The unprep_seqs are not published for write unprepared, so it could be
       // that max_visible_seq is larger. Seek to the std::max of the two.

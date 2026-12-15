@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -35,6 +36,7 @@
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
+#include "util/coding.h"
 #include "util/defer.h"
 #include "utilities/fault_injection_fs.h"
 #include "utilities/merge_operators/string_append/stringappend2.h"
@@ -3540,6 +3542,120 @@ TEST_F(DBSecondaryTest, CatchUpKeepsViewWhenNewManifestListsDeletedFiles) {
   for (auto* handle : handles_secondary_) {
     VerifySecondaryValue(handle, "foo", "v1");
     VerifySecondaryValue(handle, "bar", "v1");
+  }
+}
+
+namespace {
+// Table cache keys are file numbers; see GetSliceForFileNumber() in
+// db/table_cache.cc.
+std::set<uint64_t> TableCacheFileNumbers(Cache* cache) {
+  std::set<uint64_t> numbers;
+  cache->ApplyToAllEntries(
+      [&numbers](const Slice& key, Cache::ObjectPtr, size_t,
+                 const Cache::CacheItemHelper*) {
+        ASSERT_EQ(sizeof(uint64_t), key.size());
+        uint64_t number = 0;
+        std::memcpy(&number, key.data(), sizeof(number));
+        numbers.insert(number);
+      },
+      {});
+  return numbers;
+}
+
+std::set<uint64_t> LiveTableFileNumbers(DB* db) {
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  std::set<uint64_t> numbers;
+  for (const auto& file : files) {
+    numbers.insert(file.file_number);
+  }
+  return numbers;
+}
+}  // anonymous namespace
+
+// Catch-up caches a reader for each SST whose unique ID it verifies. Normally
+// the obsolete-file purge evicts the reader after the last Version referencing
+// that SST is released. Here each round flushes and compacts before catch-up
+// and leaves all SSTs on disk. Catch-up builds no intermediate Version, so
+// only UnrefFile() can evict readers for SSTs both added and deleted that
+// round.
+class DBSecondaryTableCacheTest : public DBSecondaryTestBase {
+ public:
+  DBSecondaryTableCacheTest()
+      : DBSecondaryTestBase("db_secondary_table_cache_test") {}
+
+ protected:
+  void OpenPrimaryAndSecondary() {
+    Options options;
+    options.env = env_;
+    options.disable_auto_compactions = true;
+    ASSERT_OK(TryReopen(options));
+
+    // Verify unique IDs to open each added SST, keep its reader cached, and
+    // count those opens in NO_FILE_OPENS.
+    Options secondary_options;
+    secondary_options.env = env_;
+    secondary_options.max_open_files = -1;
+    secondary_options.verify_sst_unique_id_in_manifest = true;
+    secondary_options.statistics = CreateDBStatistics();
+    ASSERT_OK(TryOpenSecondary(secondary_options));
+
+    // Keep obsolete SSTs available to open, as if catch-up won the race
+    // against the primary's purge.
+    ASSERT_OK(db_->DisableFileDeletions());
+  }
+
+  // CompactRange() merges the two flush outputs into the last level. kForce
+  // then rewrites that level, so the round adds four SSTs and leaves one live.
+  void FlushTwiceAndCompact(int round) {
+    const std::string value = "v" + std::to_string(round);
+    ASSERT_OK(Put("a", value));
+    ASSERT_OK(Put("c", value));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("b", value));
+    ASSERT_OK(Put("c", value + "c"));
+    ASSERT_OK(Flush());
+    ASSERT_EQ(2, NumTableFilesAtLevel(0));
+
+    CompactRangeOptions compact_options;
+    compact_options.bottommost_level_compaction =
+        BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(compact_options, nullptr, nullptr));
+    ASSERT_EQ(1, LiveTableFileNumbers(db_.get()).size());
+  }
+
+  void VerifySecondaryRound(int round) {
+    const std::string value = "v" + std::to_string(round);
+    VerifySecondaryValue("a", value);
+    VerifySecondaryValue("b", value);
+    VerifySecondaryValue("c", value + "c");
+  }
+};
+
+TEST_F(DBSecondaryTableCacheTest, CatchUpEvictsFilesAddedAndDeleted) {
+  // After round 0, also check that the purge evicts the previous round's
+  // live SST when the secondary releases its Version.
+  constexpr int kRounds = 5;
+  // Unique-ID verification opens all four SSTs added in the round, including
+  // the intermediate compaction output.
+  constexpr uint64_t kMinFileOpensPerRound = 4;
+  ASSERT_NO_FATAL_FAILURE(OpenPrimaryAndSecondary());
+  const Options secondary_options = db_secondary_->GetOptions();
+  Cache* cache = db_secondary_full()->TEST_table_cache();
+  for (int round = 0; round < kRounds; ++round) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    ASSERT_NO_FATAL_FAILURE(FlushTwiceAndCompact(round));
+
+    const uint64_t file_opens =
+        TestGetTickerCount(secondary_options, NO_FILE_OPENS);
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    // This aggregate count guards against a vacuous cache check: if catch-up
+    // opened only the live SST, no obsolete reader would need to be evicted.
+    ASSERT_GE(TestGetTickerCount(secondary_options, NO_FILE_OPENS) - file_opens,
+              kMinFileOpensPerRound);
+    ASSERT_NO_FATAL_FAILURE(VerifySecondaryRound(round));
+    ASSERT_EQ(LiveTableFileNumbers(db_secondary_.get()),
+              TableCacheFileNumbers(cache));
   }
 }
 

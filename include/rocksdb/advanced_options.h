@@ -75,6 +75,9 @@ struct FileTemperatureAge {
   bool operator==(const FileTemperatureAge& rhs) const = default;
 };
 
+// With min_tombstones_for_range_conversion, a read that runs while FIFO
+// compaction deletes files (by size or by TTL) can see part of the deletion
+// (see that option).
 struct CompactionOptionsFIFO {
   // once the total sum of table files reaches this, we will delete the oldest
   // table file
@@ -1443,21 +1446,33 @@ struct AdvancedColumnFamilyOptions {
   // EXPERIMENTAL
   //
   // During forward or reverse iteration, when this many or more strictly
-  // contiguous point tombstones (kTypeDeletion, kTypeDeletionWithTimestamp,
-  // kTypeSingleDeletion) are encountered with no live keys between them,
-  // a range tombstone [first_tombstone_key, next_live_key) is inserted into
-  // the current mutable memtable (only if memtable is not empty). This is a
-  // logically redundant entry that does not change any data, but optimizes
-  // future iterators by potentially skipping a large number of tombstone scans.
+  // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
+  // encountered with no live keys between them, a range tombstone covering
+  // them is inserted into the current mutable memtable. If the scan doesn't
+  // reach a live key beyond the run (for example, a forward scan that stops at
+  // the end of the data or at iterate_upper_bound), the tombstone at that end
+  // of the run can stay a point tombstone. This is a logically redundant entry
+  // that does not change any data, but optimizes future iterators by
+  // potentially skipping a large number of tombstone scans.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
-  // * user-defined timestamp reads without full visibility (for example,
-  //   ReadOptions::iter_start_ts or a non-max ReadOptions::timestamp)
   // * prefix extractor reads that are neither total-order
   //   (ReadOptions::total_order_seek / ReadOptions::auto_prefix_mode) nor
   //   bounded by ReadOptions::prefix_same_as_start
   // * reads with ReadOptions::read_tier other than kReadAllTier
+  // * DBs opened with DBOptions::unordered_write, because a write can be in
+  //   the read snapshot before it is in the memtable
+  // * reads through the base DB (for example, TransactionDB::GetBaseDB() or
+  //   TransactionDB::NewMultiScan(), which reads through the base DB) of a
+  //   WritePrepared or WriteUnprepared TransactionDB, because such reads see
+  //   uncommitted transaction data as committed; iterators from
+  //   TransactionDB::NewIterator(), TransactionDB::NewIterators() and
+  //   Transaction::GetIterator() can still convert
+  //
+  // It is also disabled in column families with user-defined timestamps,
+  // because a converted range tombstone can hide keys from reads at older
+  // timestamps.
   //
   // Even if the above restrictions are met, there are still scenarios where a
   // converted range tombstone may be discarded:
@@ -1473,12 +1488,31 @@ struct AdvancedColumnFamilyOptions {
   //     family OR the inserted range tombstone seqno would not be higher
   //     than the ingested file seqno OR the iterator's Version predates a
   //     file ingested while the active memtable was current.
+  //   * An IngestExternalFile(s) call with atomic_replace_range deleted files
+  //     while the active memtable was current, and the iterator's sequence
+  //     number is not above the DB's latest sequence number at the time of
+  //     that call.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and the
+  //     iterator's Version predates that drop.
+  //
+  // DeleteFilesInRange(), DeleteFilesInRanges() and FIFO compaction drop files
+  // without a new sequence number. A read that started before such a drop
+  // keeps seeing the dropped files. A newer iterator can convert a run of
+  // deleted keys that surrounds a key of a dropped file, and the older read
+  // then sees that key as deleted while it still sees the other keys of the
+  // dropped files. So with this option, a read that runs during such a drop
+  // can see part of the drop.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
   // comments.
   //
-  // Set to 0 to disable.
+  // Set to 0 to disable. Otherwise the value must be at least 2: DB open and
+  // SetOptions() reject 1 with InvalidArgument. A run of one point tombstone
+  // gains nothing from a range tombstone, which replaces one entry with
+  // another, and such a run can end at its own key, which gives an empty
+  // range.
   //
   // Dynamically changeable through SetOptions() API
   uint32_t min_tombstones_for_range_conversion = 0;

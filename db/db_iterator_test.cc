@@ -965,6 +965,138 @@ TEST_P(DBIteratorTest, IteratorProperty) {
   Close();
 }
 
+// GetProperty("rocksdb.iterator.internal-key") also works when the iterator is
+// not valid. When the inner iterator has no entries, as in this empty DB, a
+// Seek() or SeekForPrev() leaves its target in saved_key_ as an internal key.
+// A later SeekToLast() that finds no key must leave a valid empty key there,
+// so the property returns an empty string. The 1-byte target fits in the
+// inline buffer of IterKey (39 bytes), and the 100-byte target needs a heap
+// buffer. Both are tested because IterKey moves the two kinds of buffer
+// differently. Range tombstone conversion is checked off and on, because it
+// moves saved_key_ in PrevInternal().
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterSeekToLastFindsNoKey) {
+  for (const int threshold : {0, 2}) {
+    for (const bool seek_for_prev : {false, true}) {
+      for (const std::string& target :
+           {std::string("a"), std::string(100, 'a')}) {
+        SCOPED_TRACE("threshold=" + std::to_string(threshold) +
+                     " seek_for_prev=" + std::to_string(seek_for_prev) +
+                     " target size=" + std::to_string(target.size()));
+        Options options = CurrentOptions();
+        options.min_tombstones_for_range_conversion = threshold;
+        DestroyAndReopen(options);
+        std::unique_ptr<Iterator> iter(NewIterator(ReadOptions()));
+        if (seek_for_prev) {
+          iter->SeekForPrev(target);
+        } else {
+          iter->Seek(target);
+        }
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        iter->SeekToLast();
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        std::string prop;
+        ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+        ASSERT_EQ(prop, "");
+      }
+    }
+  }
+}
+
+// An unbounded SeekToLast() whose inner iterator has no entry, here because
+// every SST read fails, must not bring back a key left by an earlier reverse
+// seek. SeekForPrev("b") visits the point tombstones of b and a, finds no live
+// key, and converts the run to the range [a, b), so range tombstone conversion
+// has already tracked a run on this iterator. Each data block holds one entry
+// (block_size 1), and there is no block cache, so SeekToLast() must read the
+// file.
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterSeekToLastReadError) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_size = 1;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  for (char c = 'a'; c <= 'e'; c++) {
+    ASSERT_OK(Put(std::string(1, c), "v"));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(Delete("a"));
+  ASSERT_OK(Delete("b"));
+
+  std::unique_ptr<Iterator> iter(NewIterator(ReadOptions()));
+  iter->SeekForPrev("b");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::Read::AnyOffset", [](void* arg) {
+        auto* p = static_cast<std::pair<std::string*, IOStatus*>*>(arg);
+        *p->second = IOStatus::IOError("injected");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  iter->SeekToLast();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsIOError());
+  std::string prop;
+  ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+  ASSERT_EQ(prop, "");
+}
+
+// After a reverse scan runs out of keys, rocksdb.iterator.internal-key gives
+// the user key where the iteration stopped: the first key of the DB. This must
+// hold with range tombstone conversion off and on, for a key in the inline
+// buffer of IterKey (1 byte; the inline buffer holds up to 39 bytes), a key in
+// a heap buffer (100 bytes), and a pinned key (ReadOptions::pin_data with the
+// keys in an SST file). Delta encoding is off, so that every key in a data
+// block is stored whole and can be pinned, as in the pinned-data tests.
+TEST_P(DBIteratorTest, InternalKeyPropertyAfterReverseScanEnds) {
+  for (const int threshold : {0, 2}) {
+    for (const size_t key_size : {size_t{1}, size_t{100}}) {
+      for (const bool pin_data : {false, true}) {
+        SCOPED_TRACE("threshold=" + std::to_string(threshold) +
+                     " key_size=" + std::to_string(key_size) +
+                     " pin_data=" + std::to_string(pin_data));
+        Options options = CurrentOptions();
+        options.min_tombstones_for_range_conversion = threshold;
+        BlockBasedTableOptions table_options;
+        table_options.use_delta_encoding = false;
+        options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+        DestroyAndReopen(options);
+        auto key = [&](char c) { return std::string(key_size, c); };
+        for (char c = 'a'; c <= 'c'; c++) {
+          ASSERT_OK(Put(key(c), "v"));
+        }
+        ASSERT_OK(Flush());
+
+        ReadOptions ro;
+        ro.pin_data = pin_data;
+        std::unique_ptr<Iterator> iter(NewIterator(ro));
+        std::string seen;
+        for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+          seen += iter->key().ToString().substr(0, 1);
+          if (iter->key() == key('a')) {
+            // The last live key is pinned exactly when pin_data is on.
+            std::string pinned;
+            ASSERT_OK(
+                iter->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+            ASSERT_EQ(pinned, pin_data ? "1" : "0");
+          }
+        }
+        ASSERT_OK(iter->status());
+        ASSERT_EQ(seen, "cba");
+        std::string prop;
+        ASSERT_OK(iter->GetProperty("rocksdb.iterator.internal-key", &prop));
+        ASSERT_EQ(prop, key('a'));
+      }
+    }
+  }
+}
+
 TEST_P(DBIteratorTest, PersistedTierOnIterator) {
   // The test needs to be changed if kPersistedTier is supported in iterator.
   Options options = CurrentOptions();
@@ -2366,6 +2498,52 @@ TEST_F(DBIteratorBaseTest, RefreshReturnsInternalIteratorError) {
   }
 }
 
+// A refresh after a failed rebuild rebuilds the iterator again, also when the
+// SuperVersion did not change. The default skip-list memtable lets a refresh
+// with the same SuperVersion keep the iterator in place, which would keep the
+// error of the failed rebuild.
+TEST_F(DBIteratorBaseTest, RefreshAfterFailedRebuildRecovers) {
+  ASSERT_OK(Put("foo", "v"));
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;");
+  ASSERT_OK(iter->status());
+
+  // A flush installs a new SuperVersion, so the next refresh rebuilds.
+  ASSERT_OK(Flush());
+  // Each rebuild builds a new internal iterator, which runs this callback.
+  bool inject = true;
+  int rebuilds = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::NewInternalIterator:StatusCallback", [&](void* arg) {
+        ++rebuilds;
+        if (inject) {
+          *static_cast<Status*>(arg) = Status::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(iter->Refresh().code(), Status::kIOError);
+  ASSERT_EQ(iter->status().code(), Status::kIOError);
+  ASSERT_EQ(rebuilds, 1);
+
+  // The SuperVersion is the same as at the failed rebuild, and the refresh
+  // rebuilds the iterator again.
+  inject = false;
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(rebuilds, 2);
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;");
+
+  // A later refresh with the same SuperVersion stays in place, with no
+  // rebuild, and sees a new write.
+  ASSERT_OK(Put("goo", "w"));
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(rebuilds, 2);
+  ASSERT_EQ(ReadAllEntries(iter.get()), "foo->v;goo->w;");
+  ASSERT_OK(iter->status());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 // A refresh that keeps the SuperVersion keeps the iterator in place, and with
 // it the scan options of an earlier Prepare(). That includes a column family
 // that was dropped and whose last handle was destroyed, which has no installed
@@ -2408,6 +2586,13 @@ TEST_P(DBIteratorTest, RefreshWithSameSuperVersionKeepsPreparedScan) {
 
     // The prepared scan still checks the bound of its next range.
     upper_bound = "e";
+    iter->Seek("c");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(iter->status().code(), Status::kInvalidArgument);
+    // That error comes from DBIter, not from the internal iterator, so a
+    // refresh with the same SuperVersion stays in place and keeps the
+    // prepared scan, which still rejects the wrong bound.
+    ASSERT_OK(iter->Refresh());
     iter->Seek("c");
     ASSERT_FALSE(iter->Valid());
     ASSERT_EQ(iter->status().code(), Status::kInvalidArgument);
@@ -8583,6 +8768,72 @@ TEST_P(ReadPathRangeTombstoneTest, ExhaustedIteratorNoBounds) {
   }
 }
 
+// IterKey stores a key of up to 39 bytes in its inline buffer and a longer key
+// in a heap buffer. This test uses 100-byte keys, so the end key of a run
+// (the live key g next to the run: after it in a forward scan, before it in a
+// reverse scan) lives in a heap buffer. Only the reverse scan uses
+// IterKey::TakeKeyFrom(). The test runs with ReadOptions::pin_data off, where
+// the end key is copied into a heap buffer, and on, where the iterator refers
+// to the pinned key bytes. The live keys are in an SST file, so they can be
+// pinned; the point tombstones are in the memtable.
+TEST_P(ReadPathRangeTombstoneTest, KeysLongerThanInlineBuffer) {
+  auto key = [](char c) { return std::string(1, c) + std::string(99, 'x'); };
+  for (const bool pin_data : {false, true}) {
+    SCOPED_TRACE("pin_data=" + std::to_string(pin_data));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    for (char c = 'a'; c <= 'j'; c++) {
+      ASSERT_OK(Put(key(c), std::string("v") + c));
+    }
+    ASSERT_OK(Flush());
+    for (const char c : {'c', 'd', 'e', 'f'}) {
+      ASSERT_OK(Delete(key(c)));
+    }
+    attempted_insert_ranges_.clear();
+
+    ReadOptions ro;
+    ro.pin_data = pin_data;
+    std::vector<std::string> seen;
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      // Key g ends the run of tombstones in both directions. Its pinning
+      // decides which IterKey case keeps the end key.
+      auto record = [&]() {
+        seen.push_back(iter->key().ToString());
+        if (iter->key() == key('g')) {
+          std::string pinned;
+          ASSERT_OK(
+              iter->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+          ASSERT_EQ(pinned, pin_data ? "1" : "0");
+        }
+      };
+      if (Forward()) {
+        for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+          record();
+        }
+      } else {
+        for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+          record();
+        }
+      }
+      ASSERT_OK(iter->status());
+    }
+    std::vector<std::string> expected = {key('a'), key('b'), key('g'),
+                                         key('h'), key('i'), key('j')};
+    if (!Forward()) {
+      std::reverse(expected.begin(), expected.end());
+    }
+    ASSERT_EQ(seen, expected);
+    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+    AssertRange(0, key('c'), key('g'));
+    ASSERT_EQ(
+        options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+        1);
+  }
+}
+
 TEST_P(ReadPathRangeTombstoneTest, DirectionChange) {
   Options options = CurrentOptions();
   options.min_tombstones_for_range_conversion = 4;
@@ -8719,6 +8970,62 @@ TEST_P(ReadPathRangeTombstoneTest, SingleDeleteOnlyRun) {
       1);
 }
 
+// A run can end at its own last point tombstone. In this test, "a" is live and
+// "b" and "c" are deleted, and the threshold is 2. Forward, the scan reaches
+// the end of the data after the tombstone at "c", so the run ends at "c".
+// Reverse, SeekForPrev("c") lands on the tombstone at "c", and the run ends at
+// the seek target "c". In both directions the scan inserts ["b", "c"), which
+// covers "b" and leaves the point tombstone at "c". In the first case, a flush
+// before the scan leaves the active memtable empty, and a write to another
+// column family raises the read sequence number above the memtable's earliest
+// sequence number, so the scan can convert. The range is then the memtable's
+// only entry, and the flush after the scan must still succeed.
+TEST_P(ReadPathRangeTombstoneTest, RunEndingAtItsLastKeyCoversTheOthers) {
+  for (bool flush_first : {true, false}) {
+    SCOPED_TRACE(flush_first ? "flush before the scan" : "no flush");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other"}, options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    if (flush_first) {
+      ASSERT_OK(Flush());
+      ASSERT_OK(Put(1, "x", "vx"));
+    }
+
+    attempted_insert_ranges_.clear();
+    {
+      auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ReadOptions()));
+      if (Forward()) {
+        iter->Seek("a");
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("a", iter->key());
+        iter->Next();
+      } else {
+        iter->SeekForPrev("c");
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("a", iter->key());
+        iter->Prev();
+      }
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    ASSERT_EQ(attempted_insert_ranges_.size(), 1u);
+    AssertRange(0, "b", "c");
+    ASSERT_EQ(
+        options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+        1);
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("d", "vd"));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+    ASSERT_EQ("NOT_FOUND", Get("c"));
+    ASSERT_EQ("va", Get("a"));
+  }
+}
+
 TEST_P(ReadPathRangeTombstoneTest, PrefixFilterDefaultReadOptions) {
   // total_order_seek=false (default) with prefix extractor. Even when the
   // visible scan contains a valid in-prefix tombstone run [ba, bc), read-path
@@ -8835,10 +9142,9 @@ TEST_P(ReadPathRangeTombstoneTest, PrefixFilterTotalOrderSeek) {
     }
     ASSERT_OK(it->status());
     // Tombstone crosses from prefix 'b' into 'c', terminated by live "cb".
-    ASSERT_EQ(attempted_insert_ranges_.size(), 1u);
-    if (use_udt) {
-      AssertRange(0, std::string("ba") + ts, std::string("cb") + ts);
-    } else {
+    // With user-defined timestamps, no read converts.
+    ASSERT_EQ(attempted_insert_ranges_.size(), use_udt ? 0u : 1u);
+    if (!use_udt) {
       AssertRange(0, "ba", "cb");
     }
   }
@@ -8913,15 +9219,13 @@ TEST_P(ReadPathRangeTombstoneTest, PrefixFilterPrefixSameAsStart) {
         ASSERT_FALSE(it->Valid());
       }
       ASSERT_OK(it->status());
-      ASSERT_EQ(attempted_insert_ranges_.size(), 1u);
+      // With user-defined timestamps, no read converts.
+      const uint64_t expected_insertions = use_udt ? 0 : 1;
+      ASSERT_EQ(attempted_insert_ranges_.size(), expected_insertions);
       ASSERT_EQ(options.statistics->getTickerCount(
                     READ_PATH_RANGE_TOMBSTONES_INSERTED),
-                1u);
-      if (use_udt) {
-        const std::string end_ts =
-            Forward() ? ts : std::string(sizeof(uint64_t), '\0');
-        AssertRange(0, std::string("ba") + ts, std::string("bb") + end_ts);
-      } else {
+                expected_insertions);
+      if (!use_udt) {
         AssertRange(0, "ba", "bb");
       }
       if (use_udt) {
@@ -9382,49 +9686,150 @@ TEST_P(ReadPathRangeTombstoneTest,
       0);
 }
 
-// Verifies that range tombstone insertion works correctly with user-defined
-// timestamps (UDT) when the read timestamp has full visibility. With UDT, keys
-// include an 8-byte timestamp suffix, so the comparator, Put/Delete APIs, and
-// ReadOptions all require timestamps. This test keeps the optimization enabled
-// by reading at the max timestamp.
-TEST_P(ReadPathRangeTombstoneTest, UDTBasicScan) {
+// With user-defined timestamps (UDT), a reader at timestamp T sees the range
+// tombstones whose end key has a timestamp at or below T. A converted range
+// tombstone would get the timestamp of its end key. In this test, "a" to "h"
+// are written at timestamp 1 and "b" to "f" are deleted at timestamp 2. In
+// both directions, a conversion by a scan at the max timestamp would insert
+// ["b"@2, "g"@1). Its end key has timestamp 1, so a read at timestamp 1 would
+// see it and miss "b" to "f". So no read converts in a column family with UDT.
+TEST_P(ReadPathRangeTombstoneTest, UDTOlderTimestampReadAfterMaxTimestampScan) {
   Options options = CurrentOptions();
   options.min_tombstones_for_range_conversion = 4;
   options.statistics = CreateDBStatistics();
   options.comparator = test::BytewiseComparatorWithU64TsWrapper();
   DestroyAndReopen(options);
 
-  std::string ts;
-  PutFixed64(&ts, 1);
-  Slice ts_slice(ts);
-  std::string read_ts;
-  Slice read_ts_slice = MaxTimestamp(&read_ts);
-  SetupTestData('a', 'h', /*flushed_point_dels=*/{},
-                /*memtable_point_dels=*/{"b", "c", "d", "e", "f"}, &ts_slice);
-
-  ReadOptions ro;
-  ro.timestamp = &read_ts_slice;
-  auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
-  std::vector<std::string> keys;
-  if (Forward()) {
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      keys.push_back(iter->key().ToString());
-    }
-  } else {
-    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
-      keys.push_back(iter->key().ToString());
-    }
-    std::reverse(keys.begin(), keys.end());
+  std::string ts1;
+  std::string ts2;
+  PutFixed64(&ts1, 1);
+  PutFixed64(&ts2, 2);
+  Slice ts1_slice(ts1);
+  Slice ts2_slice(ts2);
+  std::string max_ts;
+  Slice max_ts_slice = MaxTimestamp(&max_ts);
+  for (char c = 'a'; c <= 'h'; c++) {
+    ASSERT_OK(db_->Put(WriteOptions(), std::string(1, c), ts1_slice,
+                       std::string("v") + c));
   }
-  ASSERT_OK(iter->status());
-  ASSERT_EQ(keys, (std::vector<std::string>{"a", "g", "h"}));
+  ASSERT_OK(Flush());
+  for (char c = 'b'; c <= 'f'; c++) {
+    ASSERT_OK(db_->Delete(WriteOptions(), std::string(1, c), ts2_slice));
+  }
 
-  // Range covers [b+ts, g+ts).
-  ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-  AssertRange(0, std::string("b") + ts, std::string("g") + ts);
+  // The scan at the max timestamp steps over the five deletes.
+  ReadOptions latest_ro;
+  latest_ro.timestamp = &max_ts_slice;
+  {
+    auto iter = std::unique_ptr<Iterator>(db_->NewIterator(latest_ro));
+    if (Forward()) {
+      iter->Seek("a");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("a", iter->key());
+      iter->Next();
+    } else {
+      iter->SeekForPrev("g");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("g", iter->key());
+      iter->Prev();
+    }
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(Forward() ? "g" : "a", iter->key());
+    ASSERT_OK(iter->status());
+  }
+  // A read at timestamp 1 does not see the deletes, so it finds every key.
+  // The data checks come first, so that they show the loss if a conversion
+  // happens.
+  ReadOptions old_ro;
+  old_ro.timestamp = &ts1_slice;
+  for (char c = 'a'; c <= 'h'; c++) {
+    std::string value;
+    ASSERT_OK(db_->Get(old_ro, std::string(1, c), &value));
+    ASSERT_EQ(std::string("v") + c, value);
+  }
+  VerifyIteration({"a", "b", "c", "d", "e", "f", "g", "h"}, old_ro);
+  VerifyIteration({"a", "g", "h"}, latest_ro);
+  ASSERT_EQ(attempted_insert_ranges_.size(), 0u);
   ASSERT_EQ(
       options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
-      1);
+      0);
+}
+
+// With user-defined timestamps (UDT), the range tombstones that cover a key
+// must have their sequence numbers and timestamps in the same order. The
+// fragmenter sorts the two lists separately, and a reader picks one position
+// and uses it in both lists. A converted range tombstone would break that
+// order: it gets the newest sequence number (the scan's), but the timestamp of
+// its end key, which can be older than the timestamp of an overlapping range
+// tombstone written before it. Then a reader that cannot see the converted
+// range tombstone at all can still lose keys.
+//
+// In this test, all writes use non-decreasing timestamps. "a" to "h" are
+// written at timestamp 1. "b", "d", "e" and "f" are deleted at timestamp 2, and
+// a DeleteRange ["c", "d") is written at timestamp 3. The DeleteRange hides "c"
+// from the scan, so the scan sees four adjacent deletes, which reaches
+// min_tombstones_for_range_conversion (4). The write of "z" after the snapshot
+// puts the scan's sequence number above the snapshot, so the snapshot cannot
+// see a converted range tombstone. A conversion by the scan at the max
+// timestamp would insert ["b"@2, "g"@1). A read at timestamp 2 on the snapshot
+// would then pair the sequence number of the DeleteRange with timestamp 1 and
+// miss "c"@1.
+TEST_P(ReadPathRangeTombstoneTest, UDTSnapshotReadAfterOverlappingDeleteRange) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 4;
+  options.statistics = CreateDBStatistics();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts1;
+  std::string ts2;
+  std::string ts3;
+  PutFixed64(&ts1, 1);
+  PutFixed64(&ts2, 2);
+  PutFixed64(&ts3, 3);
+  Slice ts1_slice(ts1);
+  Slice ts2_slice(ts2);
+  Slice ts3_slice(ts3);
+  std::string max_ts;
+  Slice max_ts_slice = MaxTimestamp(&max_ts);
+  for (char c = 'a'; c <= 'h'; c++) {
+    ASSERT_OK(db_->Put(WriteOptions(), std::string(1, c), ts1_slice,
+                       std::string("v") + c));
+  }
+  ASSERT_OK(Flush());
+  for (const char* key : {"b", "d", "e", "f"}) {
+    ASSERT_OK(db_->Delete(WriteOptions(), key, ts2_slice));
+  }
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "c",
+                             "d", ts3_slice));
+  ManagedSnapshot snapshot(db_.get());
+  ASSERT_OK(db_->Put(WriteOptions(), "z", ts3_slice, "vz"));
+
+  // The scan at the max timestamp steps over "b" to "f".
+  ReadOptions latest_ro;
+  latest_ro.timestamp = &max_ts_slice;
+  VerifyIteration({"a", "g", "h", "z"}, latest_ro);
+
+  // A read at timestamp 2 on the snapshot does not see the DeleteRange at
+  // timestamp 3, so it finds "c"@1. It sees the deletes at timestamp 2. The
+  // data checks come first, so that they show the loss if a conversion happens.
+  ReadOptions old_ro;
+  old_ro.timestamp = &ts2_slice;
+  old_ro.snapshot = snapshot.snapshot();
+  std::string value;
+  Status s = db_->Get(old_ro, "c", &value);
+  ASSERT_OK(s);
+  ASSERT_EQ("vc", value);
+  for (const char* key : {"b", "d", "e", "f"}) {
+    s = db_->Get(old_ro, key, &value);
+    ASSERT_TRUE(s.IsNotFound()) << key << ": " << s.ToString();
+  }
+  VerifyIteration({"a", "c", "g", "h"}, old_ro);
+
+  ASSERT_EQ(attempted_insert_ranges_.size(), 0u);
+  ASSERT_EQ(
+      options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
+      0);
 }
 
 // Regression test: an older UDT read timestamp can hide newer live versions
@@ -9475,70 +9880,6 @@ TEST_P(ReadPathRangeTombstoneTest, UDTOlderTimestampDisablesInsertion) {
   ReadOptions latest_ro;
   latest_ro.timestamp = &max_ts_slice;
   VerifyIteration({"a", "b", "c", "d"}, latest_ro);
-}
-
-// When UDT is enabled and iteration exhausts with tombstones at the boundary,
-// range tombstone insertion should still work if the read sees all timestamps.
-// For forward exhaustion, the iterate_upper_bound is padded with the min
-// timestamp to form a valid end key. For reverse exhaustion, the end key comes
-// from the next live key which already has the timestamp suffix.
-TEST_P(ReadPathRangeTombstoneTest, ExhaustedWithUDT) {
-  Options options = CurrentOptions();
-  options.min_tombstones_for_range_conversion = 4;
-  options.statistics = CreateDBStatistics();
-  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
-  DestroyAndReopen(options);
-
-  std::string ts;
-  PutFixed64(&ts, 1);
-  Slice ts_slice(ts);
-  std::string read_ts;
-  Slice read_ts_slice = MaxTimestamp(&read_ts);
-  std::string min_ts(sizeof(uint64_t), '\0');
-
-  // Forward: tombstones at end (e-h), needs upper bound for end key.
-  // Reverse: tombstones at start (a-d), end key from live key "e".
-  if (Forward()) {
-    SetupTestData('a', 'h', /*flushed_point_dels=*/{},
-                  /*memtable_point_dels=*/{"e", "f", "g", "h"}, &ts_slice);
-  } else {
-    SetupTestData('a', 'h', /*flushed_point_dels=*/{},
-                  /*memtable_point_dels=*/{"a", "b", "c", "d"}, &ts_slice);
-  }
-
-  ReadOptions ro;
-  ro.timestamp = &read_ts_slice;
-  std::string upper_str = "z";
-  Slice upper(upper_str);
-  if (Forward()) {
-    ro.iterate_upper_bound = &upper;
-  }
-  auto iter = std::unique_ptr<Iterator>(db_->NewIterator(ro));
-  std::vector<std::string> keys;
-  if (Forward()) {
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      keys.push_back(iter->key().ToString());
-    }
-  } else {
-    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
-      keys.push_back(iter->key().ToString());
-    }
-    std::reverse(keys.begin(), keys.end());
-  }
-  ASSERT_OK(iter->status());
-  ASSERT_EQ(keys.size(), 4);
-
-  ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-  if (Forward()) {
-    // Forward exhaustion past h: saved_key_="h"+ts fallback -> [e+ts, h+ts).
-    AssertRange(0, std::string("e") + ts, std::string("h") + ts);
-  } else {
-    // Reverse exhaustion: range is [a+ts, e+ts).
-    AssertRange(0, std::string("a") + ts, std::string("e") + ts);
-  }
-  ASSERT_EQ(
-      options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
-      1);
 }
 
 TEST_P(ReadPathRangeTombstoneTest, SeekForPrevTombstone) {
@@ -9592,26 +9933,17 @@ TEST_P(ReadPathRangeTombstoneTest, SeekForPrevTombstone) {
     ASSERT_OK(iter->status());
     ASSERT_EQ(keys, (std::vector<std::string>{"a", "b", "c", "d"}));
 
-    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-    if (Forward()) {
-      // Forward exhausts past h -> saved_key_="h" fallback -> [e, h),
-      // covering e,f,g with h as a point tombstone.
-      if (use_udt) {
-        AssertRange(0, std::string("e") + ts, std::string("h") + ts);
-      } else {
-        AssertRange(0, "e", "h");
-      }
-    } else {
-      if (use_udt) {
-        std::string min_ts(sizeof(uint64_t), '\0');
-        AssertRange(0, std::string("e") + ts, std::string("h") + min_ts);
-      } else {
-        AssertRange(0, "e", "h");
-      }
+    // With user-defined timestamps, no read converts. Without them, forward
+    // exhausts past h -> saved_key_="h" fallback -> [e, h), covering e,f,g
+    // with h as a point tombstone; reverse ends at the seek target "h".
+    const uint64_t expected_insertions = use_udt ? 0 : 1;
+    ASSERT_EQ(attempted_insert_ranges_.size(), expected_insertions);
+    if (!use_udt) {
+      AssertRange(0, "e", "h");
     }
     ASSERT_EQ(
         options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
-        1);
+        expected_insertions);
   }
 }
 
@@ -9671,23 +10003,15 @@ TEST_P(ReadPathRangeTombstoneTest, UpperBoundTombstone) {
     ASSERT_OK(iter->status());
     ASSERT_EQ(keys, (std::vector<std::string>{"a", "b", "c", "d"}));
 
-    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-    if (use_udt) {
-      if (Forward()) {
-        // Forward end key: saved_key_ ("h") with the tombstone's own ts.
-        AssertRange(0, std::string("e") + ts, std::string("h") + ts);
-      } else {
-        // Reverse end key: upper bound padded with max_ts (via
-        // SetSavedKeyToSeekForPrevTarget).
-        std::string end_ts(sizeof(uint64_t), '\xff');
-        AssertRange(0, std::string("e") + ts, std::string("i") + end_ts);
-      }
-    } else {
+    // With user-defined timestamps, no read converts.
+    const uint64_t expected_insertions = use_udt ? 0 : 1;
+    ASSERT_EQ(attempted_insert_ranges_.size(), expected_insertions);
+    if (!use_udt) {
       AssertRange(0, "e", Forward() ? "h" : "i");
     }
     ASSERT_EQ(
         options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
-        1);
+        expected_insertions);
   }
 }
 
@@ -9748,16 +10072,16 @@ TEST_P(ReadPathRangeTombstoneTest, LowerBoundTruncatesReverse) {
     ASSERT_OK(iter->status());
     ASSERT_EQ(keys, (std::vector<std::string>{"i", "j"}));
 
-    // Both directions produce one range covering tombstones e-h.
-    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-    if (use_udt) {
-      AssertRange(0, std::string("e") + ts, std::string("i") + ts);
-    } else {
+    // Without user-defined timestamps, both directions produce one range
+    // covering tombstones e-h. With them, no read converts.
+    const uint64_t expected_insertions = use_udt ? 0 : 1;
+    ASSERT_EQ(attempted_insert_ranges_.size(), expected_insertions);
+    if (!use_udt) {
       AssertRange(0, "e", "i");
     }
     ASSERT_EQ(
         options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
-        1);
+        expected_insertions);
   }
 }
 
@@ -9949,6 +10273,95 @@ TEST_P(ReadPathRangeTombstoneTest, SeekToLastStaleSavedKey) {
   ASSERT_TRUE(iter->Valid());
   ASSERT_OK(iter->status());
   ASSERT_EQ("w", iter->key().ToString());
+
+  // A SeekForPrev() that finds no key leaves its target in saved_key_ as an
+  // internal key. SeekToLast() clears it, and must then start with no end key.
+  // The long target is kept in a heap buffer, the short one inline.
+  for (const std::string& target : {std::string("0"), std::string(100, '0')}) {
+    SCOPED_TRACE("target size=" + std::to_string(target.size()));
+    iter->SeekForPrev(target);
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+    iter->SeekToLast();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ("z", iter->key().ToString());
+    iter->Prev();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("w", iter->key().ToString());
+  }
+
+  // The other ways into a reverse scan, after each other on one iterator:
+  // SeekForPrev() that finds a key, Prev() after Next(), and SeekToLast()
+  // after Refresh().
+  iter->SeekForPrev("m");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("m", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("l", iter->key().ToString());
+  iter->Seek("a");
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("b", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("a", iter->key().ToString());
+  iter->Prev();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  ASSERT_OK(iter->Refresh());
+  iter->SeekToLast();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("z", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("w", iter->key().ToString());
+  ASSERT_OK(iter->status());
+}
+
+// SeekForPrev("") gives the first run of a reverse scan an end key: the empty
+// key. An unbounded SeekToLast() gives it no end key. With
+// ReverseBytewiseComparator the empty key sorts after every other key, so
+// SeekForPrev("") starts at the largest key and the run before the first live
+// key can convert.
+TEST_P(ReadPathRangeTombstoneTest, EmptySeekForPrevTargetIsAnEndKey) {
+  if (Forward()) {
+    ROCKSDB_GTEST_BYPASS("SeekForPrev() starts a reverse scan.");
+  }
+  for (const bool seek_for_prev : {false, true}) {
+    SCOPED_TRACE("seek_for_prev=" + std::to_string(seek_for_prev));
+    Options options = CurrentOptions();
+    options.comparator = ReverseBytewiseComparator();
+    options.min_tombstones_for_range_conversion = 2;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    // In comparator order the keys are e < d < c < b < a < "".
+    SetupTestData('a', 'e', {}, {"a", "b"});
+    attempted_insert_ranges_.clear();
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    if (seek_for_prev) {
+      iter->SeekForPrev("");
+    } else {
+      iter->SeekToLast();
+    }
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ("c", iter->key().ToString());
+    if (seek_for_prev) {
+      ASSERT_EQ(attempted_insert_ranges_.size(), 1);
+      AssertRange(0, "b", "");
+      ASSERT_EQ(options.statistics->getTickerCount(
+                    READ_PATH_RANGE_TOMBSTONES_INSERTED),
+                1);
+    } else {
+      ASSERT_TRUE(attempted_insert_ranges_.empty());
+      ASSERT_EQ(options.statistics->getTickerCount(
+                    READ_PATH_RANGE_TOMBSTONES_INSERTED),
+                0);
+    }
+  }
 }
 
 TEST_P(ReadPathRangeTombstoneTest, SeekToLastTombstones) {
@@ -10140,10 +10553,10 @@ TEST_P(ReadPathRangeTombstoneTest, IngestedFileSurvivesOlderIterator) {
 
 // NewIterator() references the SuperVersion before it reads the sequence
 // number. An ingestion plus a write in between gives the iterator a sequence
-// number above the ingested files' while its SuperVersion lacks them. It must
-// not convert the deleted keys around those files into a range tombstone.
-TEST_P(ReadPathRangeTombstoneTest,
-       IngestedFileSurvivesIteratorWithOlderSuperVersion) {
+// number above the ingested files'. The iterator must then read with the
+// SuperVersion that has the files, so it sees them and does not convert the
+// deleted keys around them into a range tombstone.
+TEST_P(ReadPathRangeTombstoneTest, IteratorWithOlderSuperVersionSeesIngestion) {
   for (bool new_seqno : {false, true}) {
     SCOPED_TRACE(new_seqno ? "ingested with a new seqno"
                            : "ingested with seqno zero");
@@ -10198,7 +10611,7 @@ TEST_P(ReadPathRangeTombstoneTest,
     }
     ASSERT_TRUE(found);
 
-    // The iterator reads past the write of "z" but not the ingested file.
+    // The iterator reads past the write of "z" and sees the ingested file.
     attempted_insert_ranges_.clear();
     std::vector<std::string> seen;
     if (Forward()) {
@@ -10211,10 +10624,12 @@ TEST_P(ReadPathRangeTombstoneTest,
       }
     }
     ASSERT_OK(iter->status());
-    ASSERT_EQ(seen, std::vector<std::string>({"a", "e", "z"}));
+    ASSERT_EQ(seen, new_seqno
+                        ? std::vector<std::string>({"a", "b", "c", "e", "z"})
+                        : std::vector<std::string>({"a", "c", "e", "z"}));
     iter.reset();
-    ASSERT_EQ(attempted_insert_ranges_.size(), 1);
-    AssertRange(0, "b", "e");
+    // No two deleted keys are next to each other in that view.
+    ASSERT_EQ(attempted_insert_ranges_.size(), 0);
 
     EXPECT_EQ(Get("c"), "vc");
     EXPECT_EQ(Get("b"), new_seqno ? "vb2" : "NOT_FOUND");
@@ -10222,6 +10637,1408 @@ TEST_P(ReadPathRangeTombstoneTest,
     Reopen(options);
     EXPECT_EQ(Get("c"), "vc");
   }
+}
+
+namespace {
+// Several tests below pause a single column family read after it references
+// its SuperVersion and before it reads its sequence number. Each test then
+// changes the DB in that window. SingleCFRead names the kind of read.
+enum class SingleCFRead {
+  kIterator,
+  kMultiGet,
+  kRefresh,
+  kGet,
+  kMultiGetEntity
+};
+
+// Returns the sync point where `read` has referenced its SuperVersion and has
+// not yet read its sequence number.
+const char* PauseAfterRefSV(SingleCFRead read) {
+  switch (read) {
+    case SingleCFRead::kIterator:
+      return "DBImpl::NewIterator:1";
+    case SingleCFRead::kMultiGet:
+    case SingleCFRead::kMultiGetEntity:
+      return "DBImpl::MultiCFSnapshot::SingleCFAfterRefSV";
+    case SingleCFRead::kRefresh:
+      return "ArenaWrappedDBIter::DoRefresh:AfterRefSV";
+    case SingleCFRead::kGet:
+      return "DBImpl::GetImpl:1";
+  }
+  return nullptr;
+}
+
+// Some tests need an atomic ingestion that is stopped in the middle. This
+// class runs one IngestExternalFiles() call on a background thread. The call
+// ingests `first_file` into `first_cf` and `second_file` into `second_cf`. It
+// pauses at the sync point "DBImpl::IngestExternalFiles:InstallSVForFirstCF:0".
+// At that point the call holds the DB mutex, has published its sequence
+// number, and has installed the new SuperVersion of `first_cf` only.
+// `second_cf` still has its old SuperVersion. The test reads in this pause and
+// then calls Finish(). The destructor finishes the ingestion too, so the
+// thread is joined even after a failed assertion.
+class PausedAtomicIngestion {
+ public:
+  PausedAtomicIngestion(DB* db, ColumnFamilyHandle* first_cf,
+                        const std::string& first_file,
+                        ColumnFamilyHandle* second_cf,
+                        const std::string& second_file)
+      : release_future_(release_.get_future().share()) {
+    SyncPoint::GetInstance()->SetCallBack(kPause, [this](void*) {
+      if (!once_.exchange(true)) {
+        paused_.set_value(true);
+        release_future_.wait_for(std::chrono::minutes(5));
+      }
+    });
+    ingester_ = port::Thread(
+        [this, db, first_cf, first_file, second_cf, second_file]() {
+          IngestExternalFileArg first_arg;
+          first_arg.column_family = first_cf;
+          first_arg.external_files = {first_file};
+          IngestExternalFileArg second_arg;
+          second_arg.column_family = second_cf;
+          second_arg.external_files = {second_file};
+          EXPECT_OK(db->IngestExternalFiles({first_arg, second_arg}));
+          // The call returned without a pause. Tell WaitForPause().
+          if (!once_.exchange(true)) {
+            paused_.set_value(false);
+          }
+        });
+  }
+
+  ~PausedAtomicIngestion() {
+    Finish();
+    SyncPoint::GetInstance()->ClearCallBack(kPause);
+  }
+
+  // Waits up to 5 minutes for the ingestion to pause. Returns false if it
+  // returned without a pause or did not pause in time.
+  bool WaitForPause() {
+    std::future<bool> paused_future = paused_.get_future();
+    return paused_future.wait_for(std::chrono::minutes(5)) ==
+               std::future_status::ready &&
+           paused_future.get();
+  }
+
+  // Lets the ingestion finish and waits for its thread. Calls after the first
+  // do nothing.
+  void Finish() {
+    if (!released_) {
+      released_ = true;
+      release_.set_value();
+    }
+    if (ingester_.joinable()) {
+      ingester_.join();
+    }
+  }
+
+ private:
+  static constexpr char kPause[] =
+      "DBImpl::IngestExternalFiles:InstallSVForFirstCF:0";
+  // `paused_` gets true when the ingestion pauses, or false if the ingestion
+  // returns without pausing. `once_` makes sure only one of them sets it.
+  std::atomic<bool> once_{false};
+  std::promise<bool> paused_;
+  std::promise<void> release_;
+  std::shared_future<void> release_future_;
+  bool released_ = false;
+  port::Thread ingester_;
+};
+}  // namespace
+
+// A read references its SuperVersion before it reads the sequence number. If
+// a file ingestion and one more write run in between, the read gets the
+// sequence number S of that write but a SuperVersion without the ingested
+// file. A newer iterator can then convert a run that the file's delete
+// completes, at S. Without a fix, the old read sees that range tombstone but
+// not the rest of the file: it sees the ingested delete of "b" but not the
+// ingested put of "ax". The read must see either the whole ingestion or none
+// of it.
+TEST_P(ReadPathRangeTombstoneTest, ReadDoesNotSeePartOfIngestion) {
+  using Read = SingleCFRead;
+  for (Read read : {Read::kIterator, Read::kMultiGet, Read::kRefresh}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    // An SST file holds "b". The memtable deletes "a" and "c" around it.
+    ASSERT_OK(Put("b", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Put("d", "vd"));
+    // The ingested file puts "ax" and deletes "b". No memtable key is in
+    // ["ax", "b"], so the ingestion does not flush the memtable. The file
+    // overlaps the SST file, so it gets a new sequence number.
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("ax", "new"));
+      ASSERT_OK(writer.Delete("b"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    std::unique_ptr<Iterator> refreshed;
+    if (read == Read::kRefresh) {
+      refreshed.reset(db_->NewIterator(ReadOptions()));
+      // An unrelated ingestion changes the SuperVersion, so Refresh() builds
+      // a new iterator tree.
+      const std::string other = dbname_ + "/other.sst";
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(other));
+      ASSERT_OK(writer.Put("z", "vz"));
+      ASSERT_OK(writer.Finish());
+      ASSERT_OK(db_->IngestExternalFile({other}, IngestExternalFileOptions()));
+    }
+
+    // Runs once, after the read references its SuperVersion and before it
+    // reads the sequence number: ingest the file, write once more, then let a
+    // new iterator convert the run "b", "c". The memtable refuses a conversion
+    // at the ingested sequence number, so the write raises the read sequence
+    // number above it; it deletes a key that does not exist. This runs on
+    // another thread, because MultiGet() holds this thread's thread-local
+    // SuperVersion slot.
+    const char* pause = PauseAfterRefSV(read);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread writer([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+        ASSERT_OK(Delete("zz"));
+        std::unique_ptr<Iterator> converter(db_->NewIterator(ReadOptions()));
+        if (Forward()) {
+          converter->Seek("b");
+          ASSERT_TRUE(converter->Valid());
+          ASSERT_EQ("d", converter->key().ToString());
+        } else {
+          converter->SeekForPrev("cc");
+          ASSERT_TRUE(converter->Valid());
+          ASSERT_EQ("ax", converter->key().ToString());
+        }
+        ASSERT_OK(converter->status());
+      });
+      writer.join();
+    });
+    attempted_insert_ranges_.clear();
+
+    std::vector<std::string> seen;
+    if (read == Read::kMultiGet) {
+      const Slice keys[] = {"ax", "b"};
+      PinnableSlice values[2];
+      Status statuses[2];
+      db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 2, keys, values,
+                    statuses);
+      for (int i = 0; i < 2; ++i) {
+        if (statuses[i].ok()) {
+          seen.push_back(keys[i].ToString());
+        } else {
+          ASSERT_TRUE(statuses[i].IsNotFound());
+        }
+      }
+    } else {
+      std::unique_ptr<Iterator> iter;
+      if (read == Read::kIterator) {
+        iter.reset(db_->NewIterator(ReadOptions()));
+      } else {
+        ASSERT_OK(refreshed->Refresh());
+        iter = std::move(refreshed);
+      }
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+    }
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    ASSERT_TRUE(paused);
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+
+    // The read sees the ingested put of "ax" with the ingested delete of "b".
+    std::vector<std::string> expected;
+    if (read == Read::kMultiGet) {
+      expected = {"ax"};
+    } else if (read == Read::kIterator) {
+      expected = {"ax", "d"};
+    } else {
+      expected = {"ax", "d", "z"};
+    }
+    ASSERT_EQ(expected, seen);
+  }
+}
+
+// The multi column family form of ReadDoesNotSeePartOfIngestion. A multi
+// column family read without a snapshot reads its sequence number first and
+// references its SuperVersions after that. One IngestExternalFiles() call
+// ingests into the column families "other" and default, and pauses after it
+// has published its sequence number S and installed the SuperVersion of
+// "other". A read in this pause gets S, then references the old SuperVersion
+// of default from its thread-local cache, which takes no DB mutex. Then the
+// ingestion finishes. The read must see that its SuperVersion of default
+// misses the ingestion and retry. Otherwise it sees the ingested put of "x" in
+// "other" but not the ingested file of default: it finds the old "b" and not
+// "ax". A conversion of the run "b", "c" cannot add to this, because the
+// memtable refuses a conversion at the ingested sequence number S.
+TEST_P(ReadPathRangeTombstoneTest, MultiCFReadDoesNotSeePartOfIngestion) {
+  enum class Read { kMultiGet, kNewIterators };
+  for (Read read : {Read::kMultiGet, Read::kNewIterators}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other"}, options);
+
+    // Each ingested file overlaps an SST file, so it gets a new sequence
+    // number. In default, an SST file holds "b", and the memtable deletes "a"
+    // and "c" around it. No memtable key is in ["ax", "b"], so the ingestion
+    // does not flush the memtable.
+    ASSERT_OK(Put(1, "x", "old"));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Put("b", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Put("d", "vd"));
+    // This Get() caches the current SuperVersion of default in this thread's
+    // thread-local slot, so the read below can reference it without the DB
+    // mutex, which the paused ingestion holds.
+    ASSERT_EQ("vd", Get("d"));
+    const std::string other_file = dbname_ + "/other.sst";
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(other_file));
+      ASSERT_OK(writer.Put("x", "new"));
+      ASSERT_OK(writer.Finish());
+    }
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("ax", "new"));
+      ASSERT_OK(writer.Delete("b"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    // The ingestion pauses after the SuperVersion of "other" is installed.
+    PausedAtomicIngestion ingestion(db_.get(), handles_[1], other_file,
+                                    handles_[0], file);
+    ASSERT_TRUE(ingestion.WaitForPause());
+
+    // Runs once, after the read references its first column family, which is
+    // default: finish the ingestion.
+    constexpr char kAfterRef[] = "DBImpl::MultiCFSnapshot::AfterRefSV";
+    bool released = false;
+    SyncPoint::GetInstance()->SetCallBack(kAfterRef, [&](void*) {
+      if (released) {
+        return;
+      }
+      released = true;
+      ingestion.Finish();
+    });
+
+    // `seen` lists the keys that the read finds, as "<column family>:<key>".
+    std::vector<std::string> seen;
+    if (read == Read::kMultiGet) {
+      // MultiGet() orders its column families by ID, so default comes first.
+      ColumnFamilyHandle* cfs[] = {handles_[0], handles_[0], handles_[1]};
+      const Slice keys[] = {"ax", "b", "x"};
+      PinnableSlice values[3];
+      Status statuses[3];
+      db_->MultiGet(ReadOptions(), 3, cfs, keys, values, statuses);
+      for (int i = 0; i < 3; ++i) {
+        if (statuses[i].ok()) {
+          seen.push_back(cfs[i]->GetName() + ":" + keys[i].ToString());
+        } else {
+          ASSERT_TRUE(statuses[i].IsNotFound());
+        }
+      }
+    } else {
+      std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+      std::vector<Iterator*> raw;
+      ASSERT_OK(db_->NewIterators(ReadOptions(), cfs, &raw));
+      std::vector<std::unique_ptr<Iterator>> iters(raw.begin(), raw.end());
+      for (size_t i = 0; i < iters.size(); ++i) {
+        for (iters[i]->SeekToFirst(); iters[i]->Valid(); iters[i]->Next()) {
+          seen.push_back(cfs[i]->GetName() + ":" + iters[i]->key().ToString());
+        }
+        ASSERT_OK(iters[i]->status());
+      }
+    }
+    SyncPoint::GetInstance()->ClearCallBack(kAfterRef);
+    ASSERT_TRUE(released);
+
+    // The read sees the ingested put of "ax" with the ingested delete of "b".
+    std::vector<std::string> expected;
+    if (read == Read::kMultiGet) {
+      expected = {"default:ax", "other:x"};
+    } else {
+      expected = {"default:ax", "default:d", "other:x"};
+    }
+    ASSERT_EQ(expected, seen);
+  }
+}
+
+// An ingestion with atomic_replace_range deletes the SST files inside the
+// range. With snapshot_consistency = false it skips the overlap check against
+// the existing SST files, so its file gets sequence number 0. A DB-generated
+// file (allow_db_generated_files) keeps its own sequence numbers, which in
+// this test are at or below the DB's last sequence number S. In both cases the
+// ingestion publishes no new sequence number. An iterator created before it
+// keeps the old view at S. A newer iterator reads at the same S with the new
+// view, so a conversion of a run that the ingested file completes would be
+// inserted at S, and the old iterator would see it over keys of the deleted
+// file. The ingestion raises the memtable's seqno barrier to S, which refuses
+// a conversion at S, so such a conversion waits for the next write.
+//
+// In this test an SST file holds "b", the memtable puts "0", deletes "a" and
+// puts "d", and the ingestion replaces ["b", "c") with a file that deletes
+// "bb" and puts "bz".
+TEST_P(ReadPathRangeTombstoneTest, ReplaceRangeIngestionWithoutSequenceNumber) {
+  for (bool db_generated : {false, true}) {
+    SCOPED_TRACE(db_generated ? "DB-generated file" : "SstFileWriter file");
+    Options options = CurrentOptions();
+    options.min_tombstones_for_range_conversion = 2;
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    DestroyAndReopen(options);
+    attempted_insert_ranges_.clear();
+
+    std::string file = dbname_ + "/replace.sst";
+    if (db_generated) {
+      // The source DB writes "bb" at sequence number 1 and "bz" at 2. The
+      // target DB below reaches sequence number 4, so the ingested file keeps
+      // sequence numbers below the read sequence number.
+      const std::string src_path = dbname_ + "_src";
+      ASSERT_OK(DestroyDB(src_path, options));
+      std::unique_ptr<DB> src;
+      ASSERT_OK(DB::Open(options, src_path, &src));
+      ASSERT_OK(src->Delete(WriteOptions(), "bb"));
+      ASSERT_OK(src->Put(WriteOptions(), "bz", "new"));
+      ASSERT_OK(src->Flush(FlushOptions()));
+      std::vector<LiveFileMetaData> src_files;
+      src->GetLiveFilesMetaData(&src_files);
+      ASSERT_EQ(1, src_files.size());
+      ASSERT_EQ(2, src_files[0].largest_seqno);
+      file = src_files[0].directory + "/" + src_files[0].relative_filename;
+      ASSERT_OK(src->Close());
+    } else {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Delete("bb"));
+      ASSERT_OK(writer.Put("bz", "new"));
+      ASSERT_OK(writer.Finish());
+    }
+
+    ASSERT_OK(Put("b", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("0", "v0"));
+    ASSERT_OK(Delete("a"));
+    ASSERT_OK(Put("d", "vd"));
+    const SequenceNumber seq = db_->GetLatestSequenceNumber();
+    ASSERT_EQ(4, seq);
+    // Do not position old_iter before the ingestion and the newer iterator's
+    // scan. An iterator reads the range tombstones of the active memtable
+    // when it is first positioned. If old_iter did that now, it would never
+    // see the range tombstone that the newer iterator could insert later, and
+    // the test would pass without the barrier.
+    std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.external_files = {file};
+    arg.options.snapshot_consistency = false;
+    arg.options.allow_db_generated_files = db_generated;
+    arg.atomic_replace_range = {{"b", "c"}};
+    ASSERT_OK(db_->IngestExternalFiles({arg}));
+    ASSERT_EQ(seq, db_->GetLatestSequenceNumber());
+
+    // The newer iterator sees the run "a", "bb" and tries to convert it. The
+    // barrier refuses the insert.
+    {
+      std::unique_ptr<Iterator> converter(db_->NewIterator(ReadOptions()));
+      if (Forward()) {
+        converter->Seek("a");
+        ASSERT_TRUE(converter->Valid());
+        ASSERT_EQ("bz", converter->key().ToString());
+      } else {
+        converter->SeekForPrev("by");
+        ASSERT_TRUE(converter->Valid());
+        ASSERT_EQ("0", converter->key().ToString());
+      }
+      ASSERT_OK(converter->status());
+    }
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+    // The old iterator still sees the whole old view.
+    std::vector<std::string> seen;
+    for (old_iter->SeekToFirst(); old_iter->Valid(); old_iter->Next()) {
+      seen.push_back(old_iter->key().ToString());
+    }
+    ASSERT_OK(old_iter->status());
+    const std::vector<std::string> expected = {"0", "b", "d"};
+    ASSERT_EQ(expected, seen);
+    seen.clear();
+    for (old_iter->SeekToLast(); old_iter->Valid(); old_iter->Prev()) {
+      seen.push_back(old_iter->key().ToString());
+    }
+    ASSERT_OK(old_iter->status());
+    const std::vector<std::string> expected_reverse = {"d", "b", "0"};
+    ASSERT_EQ(expected_reverse, seen);
+
+    // After the next write, a new iterator converts the run again, and the
+    // insert goes through: the old iterator above is now the only reader at
+    // S. SeekToFirst() reads every key from the start of the data, so it
+    // reads the run "a", "bb" after the live "0" even if a seek to "a" could
+    // skip it.
+    ASSERT_OK(Put("e", "ve"));
+    old_iter.reset();
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("0", iter->key().ToString());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("bz", iter->key().ToString());
+    ASSERT_OK(iter->status());
+    iter.reset();
+    ASSERT_EQ(2, attempted_insert_ranges_.size());
+    ASSERT_EQ(1, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ("NOT_FOUND", Get("bb"));
+    ASSERT_EQ("new", Get("bz"));
+    ASSERT_EQ("NOT_FOUND", Get("b"));
+  }
+}
+
+// DeleteFilesInRanges() and FIFO compaction drop SST files without a new
+// sequence number. In the DeleteFilesInRanges() tests an L2 file puts "a",
+// "b", "c" and "z", an L1 file deletes "b" and "c", and the memtable puts "0".
+// Dropping the L1 file makes "b" and "c" visible again. An iterator created
+// before the drop still sees the run of deleted keys "b", "c". If it converted
+// the run after the drop, the range tombstone would delete "b" and "c" again
+// for every later read. The drop takes the ingestion lock, and before it
+// releases the lock it raises the Version barrier of the active memtable, which
+// refuses that conversion.
+class FileDropReadPathRangeTombstoneTest : public ReadPathRangeTombstoneTest {
+ protected:
+  // Opens the DB and writes the data that is described above.
+  // `before_memtable_writes`, if set, runs after the SST files are written and
+  // before the memtable write.
+  void OpenAndWrite(Options* options,
+                    const std::function<void()>& before_memtable_writes = {}) {
+    *options = CurrentOptions();
+    options->min_tombstones_for_range_conversion = 2;
+    options->disable_auto_compactions = true;
+    options->statistics = CreateDBStatistics();
+    DestroyAndReopen(*options);
+    attempted_insert_ranges_.clear();
+    for (const char* key : {"a", "b", "c", "z"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(2);
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Flush());
+    // DeleteFilesInRanges() does not drop L0 files.
+    MoveFilesToLevel(1);
+    if (before_memtable_writes) {
+      before_memtable_writes();
+    }
+    ASSERT_OK(Put("0", "v0"));
+  }
+
+  // Drops the L1 file. The L2 file is not inside the range, so it stays.
+  void DropL1File() {
+    RangeOpt range("b", "c");
+    ASSERT_OK(DeleteFilesInRanges(db_.get(), db_->DefaultColumnFamily(), &range,
+                                  1, true /* include_end */));
+  }
+
+  // Returns the levels of the live SST files, in increasing order.
+  std::vector<int> LiveFileLevels() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    std::vector<int> levels;
+    levels.reserve(files.size());
+    for (const auto& f : files) {
+      levels.push_back(f.level);
+    }
+    std::sort(levels.begin(), levels.end());
+    return levels;
+  }
+
+  // Reads all keys with `iter` in the direction of the test.
+  std::vector<std::string> ReadAll(Iterator* iter) {
+    std::vector<std::string> seen;
+    if (Forward()) {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString());
+      }
+    } else {
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        seen.insert(seen.begin(), iter->key().ToString());
+      }
+    }
+    EXPECT_OK(iter->status());
+    return seen;
+  }
+
+  // Scans `old_iter`, whose Version is from before the drop. The scan sees
+  // the run "b", "c" and tries to convert it, and the conversion is refused.
+  // Then checks that reads after the drop see "b" and "c": a snapshot taken
+  // after the drop and before the scan, and a new iterator.
+  void AssertOldIteratorCannotConvert(Iterator* old_iter,
+                                      const Snapshot* snapshot,
+                                      const std::vector<std::string>& old_view,
+                                      const std::vector<std::string>& new_view,
+                                      const Options& options) {
+    ASSERT_EQ(old_view, ReadAll(old_iter));
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+    ASSERT_EQ("vb", Get("b", snapshot));
+    ASSERT_EQ("vc", Get("c", snapshot));
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    ASSERT_EQ(new_view, ReadAll(iter.get()));
+  }
+
+  // Writes the same keys as OpenAndWrite() into a column family that migrates
+  // from level compaction to FIFO compaction with a TTL. The L2 file is
+  // written with level compaction, and the DB is reopened with FIFO
+  // compaction. Then the L0 file deletes "b" and "c". The test makes the L0
+  // file expire with the mock clock, and the TTL drop removes it. The
+  // arguments are as in OpenAndWrite().
+  void OpenFifoAndWrite(
+      Options* options,
+      const std::function<void()>& before_memtable_writes = {}) {
+    env_->SetMockSleep();
+    *options = CurrentOptions();
+    options->env = env_;
+    options->min_tombstones_for_range_conversion = 2;
+    options->disable_auto_compactions = true;
+    options->statistics = CreateDBStatistics();
+    DestroyAndReopen(*options);
+    attempted_insert_ranges_.clear();
+    for (const char* key : {"a", "b", "c", "z"}) {
+      ASSERT_OK(Put(key, std::string("v") + key));
+    }
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(2);
+
+    options->compaction_style = kCompactionStyleFIFO;
+    options->max_open_files = -1;
+    options->ttl = 60 * 60;
+    // Large enough that only the TTL drops files.
+    options->compaction_options_fifo.max_table_files_size = uint64_t{1} << 40;
+    Reopen(*options);
+    ASSERT_OK(Delete("b"));
+    ASSERT_OK(Delete("c"));
+    ASSERT_OK(Flush());
+    ASSERT_EQ(std::vector<int>({0, 2}), LiveFileLevels());
+    if (before_memtable_writes) {
+      before_memtable_writes();
+    }
+    ASSERT_OK(Put("0", "v0"));
+  }
+
+  // Makes the L0 file of OpenFifoAndWrite() expire, and runs the TTL drop.
+  void ExpireAndDropFifoFile() {
+    env_->MockSleepForSeconds(2 * 60 * 60);
+    // CompactRange() would flush the memtable first.
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  }
+
+  // LogAndApply() groups queued MANIFEST writes, and the first writer in the
+  // queue (the leader) applies all of them. This groups the MANIFEST write of
+  // a drop behind the write of a flush. The leader makes the Version with the
+  // drop current and releases the DB mutex, and only later does the dropping
+  // thread wake up and raise the barrier. In that gap, an iterator from
+  // before the drop scans and tries to convert the run "b", "c". The drop
+  // still holds the ingestion lock, so the conversion is refused.
+  //
+  // `open_and_write` is OpenAndWrite() or OpenFifoAndWrite(). Before the
+  // memtable write, it writes "y" and starts a flush without waiting, so the
+  // flush leads the batch. `drop` drops the file with the tombstones of "b"
+  // and "c".
+  void CheckDropGroupedBehindFlush(
+      const std::function<void(Options*, const std::function<void()>&)>&
+          open_and_write,
+      const std::function<void()>& drop) {
+    std::atomic<bool> armed{false};
+    std::thread::id leader_thread;
+    std::thread::id drop_thread;
+    std::promise<void> old_iter_created;
+    std::promise<void> drop_queued;
+    port::Thread dropper;
+    std::unique_ptr<Iterator> old_iter;
+    std::vector<std::string> gap_view;
+    bool scanned_in_gap = false;
+    bool wait_timed_out = false;
+    int same_cf_batches = 0;
+    // Each callback runs under the DB mutex, which orders the accesses to the
+    // variables above. The waits are bounded, so that a drop that never
+    // queues fails the test instead of hanging it.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+          if (!armed.load() || leader_thread != std::thread::id()) {
+            return;
+          }
+          // The flush is the leader. It starts the drop on another thread
+          // and waits until the drop is queued behind it.
+          leader_thread = std::this_thread::get_id();
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          if (old_iter_created.get_future().wait_for(std::chrono::minutes(5)) ==
+              std::future_status::ready) {
+            dropper = port::Thread(drop);
+            wait_timed_out =
+                drop_queued.get_future().wait_for(std::chrono::minutes(5)) !=
+                std::future_status::ready;
+          } else {
+            wait_timed_out = true;
+          }
+          mu->Lock();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+          if (leader_thread == std::thread::id() ||
+              leader_thread == std::this_thread::get_id() ||
+              drop_thread != std::thread::id()) {
+            return;
+          }
+          drop_thread = std::this_thread::get_id();
+          drop_queued.set_value();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:SameColumnFamily", [&](void*) {
+          if (armed.load()) {
+            ++same_cf_batches;
+          }
+        });
+    // The grouped drop wakes up here, after the leader applied it and
+    // released the DB mutex, and before the drop raises the barrier.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+          if (drop_thread != std::this_thread::get_id() || scanned_in_gap) {
+            return;
+          }
+          scanned_in_gap = true;
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          port::Thread scanner([&]() { gap_view = ReadAll(old_iter.get()); });
+          scanner.join();
+          mu->Lock();
+        });
+
+    // The flush starts on a memtable that holds only "y", so the memtable
+    // write of `open_and_write` goes to the next memtable, which stays active.
+    Options options;
+    open_and_write(&options, [&]() {
+      ASSERT_OK(Put("y", "vy"));
+      armed.store(true);
+      FlushOptions flush_options;
+      flush_options.wait = false;
+      ASSERT_OK(db_->Flush(flush_options));
+    });
+    old_iter.reset(db_->NewIterator(ReadOptions()));
+    old_iter_created.set_value();
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+    if (dropper.joinable()) {
+      dropper.join();
+    }
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::ProcessManifestWrites:SameColumnFamily");
+    SyncPoint::GetInstance()->ClearCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone");
+    ASSERT_FALSE(wait_timed_out);
+    ASSERT_TRUE(scanned_in_gap);
+    ASSERT_EQ(1, same_cf_batches);
+    ASSERT_EQ(std::vector<int>({0, 2}), LiveFileLevels());
+    const std::vector<std::string> old_view = {"0", "a", "y", "z"};
+    ASSERT_EQ(old_view, gap_view);
+    ASSERT_EQ(1, attempted_insert_ranges_.size());
+    ASSERT_EQ(0, options.statistics->getTickerCount(
+                     READ_PATH_RANGE_TOMBSTONES_INSERTED));
+
+    // After the drop, the barrier refuses the next try too.
+    attempted_insert_ranges_.clear();
+    const Snapshot* snapshot = db_->GetSnapshot();
+    Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+    AssertOldIteratorCannotConvert(old_iter.get(), snapshot, old_view,
+                                   {"0", "a", "b", "c", "y", "z"}, options);
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(FileDropReadPathRangeTombstoneTest,
+                        FileDropReadPathRangeTombstoneTest, ::testing::Bool());
+
+// The iterator is created before the drop and first positioned after it. An
+// iterator reads the range tombstones of the active memtable when it is first
+// positioned, so a later read sees a range tombstone that it inserts.
+TEST_P(FileDropReadPathRangeTombstoneTest, OldIteratorCannotConvertAfterDrop) {
+  Options options;
+  OpenAndWrite(&options);
+  std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+  DropL1File();
+  ASSERT_EQ(std::vector<int>({2}), LiveFileLevels());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    ASSERT_EQ(std::vector<std::string>({"0", "a", "b", "c", "z"}),
+              ReadAll(iter.get()));
+  }
+  AssertOldIteratorCannotConvert(old_iter.get(), snapshot, {"0", "a", "z"},
+                                 {"0", "a", "b", "c", "z"}, options);
+}
+
+// The MANIFEST write of DeleteFilesInRanges() is grouped behind a flush (see
+// CheckDropGroupedBehindFlush()).
+TEST_P(FileDropReadPathRangeTombstoneTest, DropGroupedBehindFlush) {
+  CheckDropGroupedBehindFlush(
+      [&](Options* options, const std::function<void()>& before) {
+        OpenAndWrite(options, before);
+      },
+      [&]() { DropL1File(); });
+}
+
+// The drop raises the barrier of the memtable that is active when the drop
+// finishes. Here a flush switches the memtable while the drop writes the
+// MANIFEST without the DB mutex. Then a write goes to the new memtable, and
+// an iterator is created with the new memtable and the Version from before
+// the drop. After the drop, the iterator tries to convert the run "b", "c"
+// into the new memtable, and the barrier of that memtable refuses it.
+TEST_P(FileDropReadPathRangeTombstoneTest, MemtableSwitchDuringDrop) {
+  Options options;
+  OpenAndWrite(&options);
+  std::atomic<bool> armed{true};
+  std::unique_ptr<Iterator> old_iter;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (!armed.exchange(false)) {
+          return;
+        }
+        port::Thread writer([&]() {
+          FlushOptions flush_options;
+          flush_options.wait = false;
+          ASSERT_OK(db_->Flush(flush_options));
+          ASSERT_OK(Put("1", "v1"));
+          old_iter.reset(db_->NewIterator(ReadOptions()));
+        });
+        writer.join();
+      });
+  DropL1File();
+  SyncPoint::GetInstance()->ClearCallBack(
+      "VersionSet::LogAndApply:WriteManifest");
+  ASSERT_FALSE(armed.load());
+  ASSERT_NE(nullptr, old_iter);
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  ASSERT_EQ(std::vector<int>({0, 2}), LiveFileLevels());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+  AssertOldIteratorCannotConvert(old_iter.get(), snapshot, {"0", "1", "a", "z"},
+                                 {"0", "1", "a", "b", "c", "z"}, options);
+}
+
+// A column family that migrates from level compaction to FIFO compaction
+// still has files below L0, and FIFO TTL compaction drops expired L0 files
+// without looking at them. Here the L2 file puts "a", "b", "c" and "z", and
+// the expired L0 file deletes "b" and "c", so the TTL drop makes "b" and "c"
+// visible again, as DeleteFilesInRanges() does in the tests above.
+TEST_P(FileDropReadPathRangeTombstoneTest, MultiLevelFifoTtlDrop) {
+  Options options;
+  OpenFifoAndWrite(&options);
+  std::unique_ptr<Iterator> old_iter(db_->NewIterator(ReadOptions()));
+  ExpireAndDropFifoFile();
+  ASSERT_EQ(std::vector<int>({2}), LiveFileLevels());
+  const Snapshot* snapshot = db_->GetSnapshot();
+  Defer release_snapshot([&]() { db_->ReleaseSnapshot(snapshot); });
+  AssertOldIteratorCannotConvert(old_iter.get(), snapshot, {"0", "a", "z"},
+                                 {"0", "a", "b", "c", "z"}, options);
+}
+
+// The MANIFEST write of the FIFO TTL drop of MultiLevelFifoTtlDrop is grouped
+// behind a flush (see CheckDropGroupedBehindFlush()).
+TEST_P(FileDropReadPathRangeTombstoneTest, FifoDropGroupedBehindFlush) {
+  CheckDropGroupedBehindFlush(
+      [&](Options* options, const std::function<void()>& before) {
+        OpenFifoAndWrite(options, before);
+      },
+      [&]() { ExpireAndDropFifoFile(); });
+}
+
+// A FIFO drop takes the ingestion lock. Here the test holds the lock in write
+// mode, as a conversion does while it inserts its range tombstone, and starts
+// a drop of the oldest of two L0 files. The drop waits for the lock without
+// the DB mutex, and it finishes after the lock is released. This runs for an
+// automatic compaction and for a manual CompactRange().
+TEST_F(DBIteratorBaseTest, FifoDropWaitsForConversion) {
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer disable_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  for (bool manual : {false, true}) {
+    SCOPED_TRACE(manual ? "manual CompactRange()" : "automatic compaction");
+    Options options = CurrentOptions();
+    options.compaction_style = kCompactionStyleFIFO;
+    options.max_open_files = -1;
+    options.compaction_options_fifo.max_table_files_size = uint64_t{1} << 40;
+    options.disable_auto_compactions = manual;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("b", "vb"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(2, files.size());
+    // FIFO compaction drops the oldest file until the total size is at most
+    // the limit, so a limit of the larger file size drops only the oldest.
+    const uint64_t limit = std::max(files[0].size, files[1].size);
+    const std::unordered_map<std::string, std::string> new_limit = {
+        {"compaction_options_fifo",
+         "{max_table_files_size=" + std::to_string(limit) + ";}"}};
+    if (manual) {
+      // With automatic compactions off, this schedules nothing.
+      ASSERT_OK(db_->SetOptions(new_limit));
+    }
+
+    port::RWMutex& ingest_sst_lock =
+        static_cast_with_check<ColumnFamilyHandleImpl>(
+            db_->DefaultColumnFamily())
+            ->cfd()
+            ->GetIngestSstLock();
+    std::atomic<bool> waited{false};
+    std::promise<void> waiting;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::BackgroundCompaction:WaitForIngestSstLock", [&](void*) {
+          if (!waited.exchange(true)) {
+            waiting.set_value();
+          }
+        });
+    ingest_sst_lock.WriteLock();
+    bool locked = true;
+    port::Thread trigger;
+    port::Thread mutex_checker;
+    // Releases the lock also when an assertion below fails, so that the drop
+    // and the DB close can finish, and then joins the helper threads.
+    Defer unlock([&]() {
+      if (locked) {
+        ingest_sst_lock.WriteUnlock();
+      }
+      if (trigger.joinable()) {
+        trigger.join();
+      }
+      if (mutex_checker.joinable()) {
+        mutex_checker.join();
+      }
+    });
+    // Another thread starts the drop, because a drop that waited with the
+    // DB mutex held would block it. With automatic compactions on,
+    // SetOptions() schedules the drop and then takes the DB mutex to write
+    // the options file.
+    trigger = port::Thread([&]() {
+      if (manual) {
+        ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+      } else {
+        ASSERT_OK(db_->SetOptions(new_limit));
+      }
+    });
+    // The waits are bounded, so that a drop that does not wait for the lock,
+    // or that waits with the DB mutex held, fails the test instead of hanging
+    // it.
+    const bool drop_waits =
+        waiting.get_future().wait_for(std::chrono::minutes(5)) ==
+        std::future_status::ready;
+    bool mutex_free = false;
+    if (drop_waits) {
+      // The drop waits without the DB mutex: another thread can take it.
+      std::promise<void> mutex_taken;
+      std::future<void> mutex_taken_future = mutex_taken.get_future();
+      mutex_checker = port::Thread([&]() {
+        dbfull()->TEST_LockMutex();
+        dbfull()->TEST_UnlockMutex();
+        mutex_taken.set_value();
+      });
+      mutex_free = mutex_taken_future.wait_for(std::chrono::minutes(5)) ==
+                   std::future_status::ready;
+      if (mutex_free) {
+        // The drop has not dropped the file.
+        EXPECT_EQ(2, NumTableFilesAtLevel(0));
+      }
+    }
+    ingest_sst_lock.WriteUnlock();
+    locked = false;
+    trigger.join();
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::BackgroundCompaction:WaitForIngestSstLock");
+    ASSERT_TRUE(drop_waits);
+    ASSERT_TRUE(mutex_free);
+    ASSERT_EQ(1, NumTableFilesAtLevel(0));
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ("vb", Get("b"));
+  }
+}
+
+// The in-place path of Iterator::Refresh() can still pair an old Version
+// with an ingested sequence number. One IngestExternalFiles() call ingests
+// into the column families "other" and default, and pauses after it has
+// published sequence number S and installed the first column family. The
+// "other" file overlaps an existing key, so it gets S. The default file
+// overlaps nothing, so it gets sequence number 0. An iterator of the default
+// column family refreshes in place during the pause: it keeps its tree,
+// without the ingested file, and reads at S. A conversion at S would hide
+// the ingested key "c". The memtable's version barrier refuses it, because
+// the iterator's Version predates the ingestion.
+TEST_P(ReadPathRangeTombstoneTest, RefreshDuringAtomicIngestionDoesNotConvert) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "x", "old"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put("0", "v0"));
+  ASSERT_OK(Delete("b"));
+  ASSERT_OK(Delete("d"));
+  ASSERT_OK(Put("e", "ve"));
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+
+  const std::string other_file = dbname_ + "/other.sst";
+  const std::string file = dbname_ + "/ingest.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(other_file));
+    ASSERT_OK(writer.Put("x", "new"));
+    ASSERT_OK(writer.Finish());
+  }
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("c", "vc"));
+    ASSERT_OK(writer.Finish());
+  }
+  {
+    // The ingestion finishes when `ingestion` goes out of scope.
+    PausedAtomicIngestion ingestion(db_.get(), handles_[1], other_file,
+                                    db_->DefaultColumnFamily(), file);
+    ASSERT_TRUE(ingestion.WaitForPause());
+    // The ingestion holds the DB mutex here. The default column family still
+    // has its old SuperVersion, so the refresh keeps the iterator tree and
+    // reads the new sequence number without the mutex.
+    ASSERT_OK(iter->Refresh());
+  }
+
+  // The refreshed iterator does not see "c" and finds the run "b", "d".
+  attempted_insert_ranges_.clear();
+  if (Forward()) {
+    iter->Seek("a");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("e", iter->key().ToString());
+  } else {
+    iter->SeekForPrev("dd");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("0", iter->key().ToString());
+  }
+  ASSERT_OK(iter->status());
+  iter.reset();
+  ASSERT_EQ(1, attempted_insert_ranges_.size());
+  ASSERT_EQ("vc", Get("c"));
+  ASSERT_OK(Flush());
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ("vc", Get("c"));
+  ASSERT_EQ("new", Get(1, "x"));
+}
+
+// Tests of reads that replace a SuperVersion that misses a file ingestion
+// (see DBImpl::SuperVersionMissesIngestion()). The bug that they cover affects
+// every user, also without range tombstone conversion, and the tests do not
+// depend on the scan direction, so they use a plain fixture.
+class ReplacedSuperVersionTest : public DBIteratorBaseTest {
+ protected:
+  void SetUp() override { SyncPoint::GetInstance()->EnableProcessing(); }
+
+  void TearDown() override {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+};
+
+// A read that replaces its SuperVersion (see ReadDoesNotSeePartOfIngestion)
+// must read its sequence number again after it references the new
+// SuperVersion. In this test the memtable holds "k" = "v1". The read
+// references its SuperVersion, and an ingestion of an unrelated key runs. The
+// ingested file overlaps nothing, so it gets sequence number 0 and publishes
+// no new sequence number. The read still replaces its SuperVersion, because
+// the ingestion records its Version in this case too (see
+// DBImpl::SuperVersionMissesIngestion()). The read reads sequence number S,
+// the sequence number of "v1". Before the read references the new
+// SuperVersion, "k" = "v2" is written at a sequence number above S and
+// flushed. No snapshot needs "v1", so the flush keeps only "v2". A read at S
+// with the new SuperVersion would find no version of "k".
+TEST_F(ReplacedSuperVersionTest, ReplacedSuperVersionReadsNewSequence) {
+  using Read = SingleCFRead;
+  for (Read read :
+       {Read::kIterator, Read::kMultiGet, Read::kRefresh, Read::kGet}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    // Get() replaces its SuperVersion only in a column family with a merge
+    // operator (see DBImpl::GetImpl()). The test writes no merge operands.
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k", "v1"));
+    auto write_file = [&](const std::string& name, const std::string& key) {
+      const std::string file = dbname_ + "/" + name;
+      SstFileWriter writer(EnvOptions(), options);
+      EXPECT_OK(writer.Open(file));
+      EXPECT_OK(writer.Put(key, "v"));
+      EXPECT_OK(writer.Finish());
+      return file;
+    };
+    const std::string file = write_file("ingest.sst", "z");
+
+    std::unique_ptr<Iterator> refreshed;
+    if (read == Read::kRefresh) {
+      refreshed.reset(db_->NewIterator(ReadOptions()));
+      // An unrelated ingestion changes the SuperVersion, so Refresh() builds
+      // a new iterator tree.
+      ASSERT_OK(db_->IngestExternalFile({write_file("other.sst", "y")},
+                                        IngestExternalFileOptions()));
+    }
+
+    // The ingestion and the write run on another thread, because MultiGet()
+    // and Get() hold this thread's thread-local SuperVersion slot.
+    const char* pause = PauseAfterRefSV(read);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread ingester([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+      });
+      ingester.join();
+    });
+    bool replaced = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock", [&](void*) {
+          if (replaced) {
+            return;
+          }
+          replaced = true;
+          port::Thread writer([&]() {
+            ASSERT_OK(Put("k", "v2"));
+            ASSERT_OK(Flush());
+          });
+          writer.join();
+        });
+
+    std::vector<std::string> seen;
+    if (read == Read::kMultiGet) {
+      PinnableSlice value;
+      Status status;
+      const Slice key("k");
+      db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 1, &key, &value,
+                    &status);
+      ASSERT_OK(status);
+      seen.push_back("k=" + value.ToString());
+    } else if (read == Read::kGet) {
+      std::string value;
+      ASSERT_OK(db_->Get(ReadOptions(), "k", &value));
+      seen.push_back("k=" + value);
+    } else {
+      std::unique_ptr<Iterator> iter;
+      if (read == Read::kIterator) {
+        iter.reset(db_->NewIterator(ReadOptions()));
+      } else {
+        ASSERT_OK(refreshed->Refresh());
+        iter = std::move(refreshed);
+      }
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        seen.push_back(iter->key().ToString() + "=" + iter->value().ToString());
+      }
+      ASSERT_OK(iter->status());
+    }
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+    ASSERT_TRUE(paused);
+    ASSERT_TRUE(replaced);
+
+    std::vector<std::string> expected;
+    if (read == Read::kMultiGet || read == Read::kGet) {
+      expected = {"k=v2"};
+    } else if (read == Read::kIterator) {
+      expected = {"k=v2", "z=v"};
+    } else {
+      expected = {"k=v2", "y=v", "z=v"};
+    }
+    ASSERT_EQ(expected, seen);
+  }
+}
+
+// The Get() form of the missed ingestion, with conversion off. A Get()
+// references its SuperVersion before it reads the sequence number. If a file
+// ingestion and a merge run in between, the Get() gets a sequence number that
+// sees the merge but a SuperVersion without the ingested file. Without a fix,
+// it applies the merge to the value from before the ingestion and returns
+// "old,x", a value that the DB never held. Before the ingestion "k" was
+// "old", and after it "new,x".
+TEST_F(ReplacedSuperVersionTest, GetDoesNotApplyLaterMergeToReplacedValue) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "old"));
+  ASSERT_OK(Flush());
+  // The ingested file overlaps the flushed SST file, so the ingestion assigns
+  // it a new sequence number.
+  const std::string file = dbname_ + "/ingest.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("k", "new"));
+    ASSERT_OK(writer.Finish());
+  }
+  // The ingestion and the merge run on another thread, because Get() holds
+  // this thread's thread-local SuperVersion slot.
+  const char* pause = PauseAfterRefSV(SingleCFRead::kGet);
+  bool paused = false;
+  SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+    if (paused) {
+      return;
+    }
+    paused = true;
+    port::Thread writer([&]() {
+      ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+      ASSERT_OK(db_->Merge(WriteOptions(), "k", "x"));
+    });
+    writer.join();
+  });
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), "k", &value));
+  SyncPoint::GetInstance()->ClearCallBack(pause);
+  ASSERT_TRUE(paused);
+  ASSERT_EQ("new,x", value);
+}
+
+// A Get() in a column family without a merge operator keeps the SuperVersion
+// that misses an ingestion (see DBImpl::GetImpl()). Such a Get() still returns
+// a state that the DB held. In this test an SST file holds "k" = "old", and
+// the Get() pauses after it references its SuperVersion. An ingestion of
+// "k" = "new" runs in the pause. In the first case nothing else is written,
+// so the Get() returns "old", the value from before the ingestion. In the
+// second case "k" = "later" is written after the ingestion, so the Get()
+// returns "later", the value after that write. The test also checks that the
+// Get() does not replace its SuperVersion: skipping the check keeps its cost
+// off column families without a merge operator.
+TEST_F(ReplacedSuperVersionTest, GetWithoutMergeOperatorKeepsSuperVersion) {
+  for (bool write_after_ingestion : {false, true}) {
+    SCOPED_TRACE("write_after_ingestion " +
+                 std::to_string(write_after_ingestion));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k", "old"));
+    ASSERT_OK(Flush());
+    // The ingested file overlaps the flushed SST file, so the ingestion
+    // assigns it a new sequence number.
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("k", "new"));
+      ASSERT_OK(writer.Finish());
+    }
+    // The ingestion and the write run on another thread, because Get() holds
+    // this thread's thread-local SuperVersion slot.
+    const char* pause = PauseAfterRefSV(SingleCFRead::kGet);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread writer([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+        if (write_after_ingestion) {
+          ASSERT_OK(Put("k", "later"));
+        }
+      });
+      writer.join();
+    });
+    int replacements = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock",
+        [&](void*) { ++replacements; });
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), "k", &value));
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+    ASSERT_TRUE(paused);
+    ASSERT_EQ(0, replacements);
+    ASSERT_EQ(write_after_ingestion ? "later" : "old", value);
+  }
+}
+
+// A read with a timestamp checks it against full_history_ts_low of its
+// SuperVersion. A read that replaces its SuperVersion (see
+// ReadDoesNotSeePartOfIngestion) checks the new SuperVersion too. In this
+// test the read at timestamp 10 references its SuperVersion, which passes
+// the check, and an unrelated ingestion runs. Before the read references the
+// new SuperVersion, full_history_ts_low rises to 20 and a flush installs a
+// SuperVersion with it. The read must fail as if it had started after that.
+TEST_F(ReplacedSuperVersionTest, ReplacedSuperVersionChecksReadTimestamp) {
+  using Read = SingleCFRead;
+  for (Read read : {Read::kIterator, Read::kMultiGet, Read::kRefresh,
+                    Read::kGet, Read::kMultiGetEntity}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    // Get() replaces its SuperVersion only in a column family with a merge
+    // operator (see DBImpl::GetImpl()). The test writes no merge operands.
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    DestroyAndReopen(options);
+    std::string ts_buf;
+    ASSERT_OK(db_->Put(WriteOptions(), "k", EncodeU64Ts(1, &ts_buf), "v"));
+    const std::string file = dbname_ + "/ingest.sst";
+    {
+      SstFileWriter writer(EnvOptions(), options);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("z", EncodeU64Ts(1, &ts_buf), "v"));
+      ASSERT_OK(writer.Finish());
+    }
+    std::string read_ts_buf;
+    const Slice read_ts = EncodeU64Ts(10, &read_ts_buf);
+    ReadOptions ro;
+    ro.timestamp = &read_ts;
+    std::unique_ptr<Iterator> refreshed;
+    if (read == Read::kRefresh) {
+      refreshed.reset(db_->NewIterator(ro));
+      // An unrelated write and flush change the SuperVersion, so Refresh()
+      // builds a new iterator tree.
+      ASSERT_OK(db_->Put(WriteOptions(), "y", EncodeU64Ts(1, &ts_buf), "v"));
+      ASSERT_OK(Flush());
+    }
+
+    // The ingestion, the write and the flush run on another thread, because
+    // MultiGet(), MultiGetEntity() and Get() hold this thread's thread-local
+    // SuperVersion slot.
+    const char* pause = PauseAfterRefSV(read);
+    bool paused = false;
+    SyncPoint::GetInstance()->SetCallBack(pause, [&](void*) {
+      if (paused) {
+        return;
+      }
+      paused = true;
+      port::Thread ingester([&]() {
+        ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+      });
+      ingester.join();
+    });
+    bool replaced = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock", [&](void*) {
+          if (replaced) {
+            return;
+          }
+          replaced = true;
+          port::Thread writer([&]() {
+            std::string buf;
+            ASSERT_OK(db_->IncreaseFullHistoryTsLow(
+                db_->DefaultColumnFamily(), EncodeU64Ts(20, &buf).ToString()));
+            ASSERT_OK(
+                db_->Put(WriteOptions(), "k", EncodeU64Ts(30, &buf), "v2"));
+            ASSERT_OK(Flush());
+          });
+          writer.join();
+        });
+
+    Status status;
+    if (read == Read::kMultiGet) {
+      PinnableSlice value;
+      const Slice key("k");
+      db_->MultiGet(ro, db_->DefaultColumnFamily(), 1, &key, &value, &status);
+    } else if (read == Read::kMultiGetEntity) {
+      PinnableWideColumns columns;
+      const Slice key("k");
+      db_->MultiGetEntity(ro, db_->DefaultColumnFamily(), 1, &key, &columns,
+                          &status);
+    } else if (read == Read::kGet) {
+      std::string value;
+      status = db_->Get(ro, "k", &value);
+    } else if (read == Read::kRefresh) {
+      status = refreshed->Refresh();
+    } else {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      iter->SeekToFirst();
+      status = iter->status();
+    }
+    SyncPoint::GetInstance()->ClearCallBack(pause);
+    SyncPoint::GetInstance()->ClearCallBack(
+        "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
+    ASSERT_TRUE(paused);
+    ASSERT_TRUE(replaced);
+    ASSERT_TRUE(status.IsInvalidArgument()) << status.ToString();
+  }
+}
+
+// A read with a table_filter fails when conversion is on (see
+// ReadOptions::table_filter). A read that replaces its SuperVersion (see
+// ReadDoesNotSeePartOfIngestion) checks the new SuperVersion too. In this test
+// conversion is off when the iterator references its SuperVersion. Before it
+// reads the sequence number, SetOptions() turns conversion on and an unrelated
+// ingestion runs, so the iterator replaces its SuperVersion with one that has
+// conversion on. The iterator must fail as if it had started after that.
+TEST_F(ReplacedSuperVersionTest, ReplacedSuperVersionChecksTableFilter) {
+  Options options = CurrentOptions();
+  options.min_tombstones_for_range_conversion = 0;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  const std::string file = dbname_ + "/ingest.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("z", "v"));
+    ASSERT_OK(writer.Finish());
+  }
+  bool paused = false;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::NewIterator:1", [&](void*) {
+    if (paused) {
+      return;
+    }
+    paused = true;
+    ASSERT_OK(db_->SetOptions({{"min_tombstones_for_range_conversion", "2"}}));
+    ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+  });
+  std::function<bool(const TableProperties&)> filter =
+      [](const TableProperties&) { return true; };
+  ReadOptions ro;
+  ro.table_filter = &filter;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+  SyncPoint::GetInstance()->ClearCallBack("DBImpl::NewIterator:1");
+  ASSERT_TRUE(paused);
+  ASSERT_TRUE(iter->status().IsInvalidArgument()) << iter->status().ToString();
 }
 
 // One IngestExternalFiles() call installs files in two column families. Each

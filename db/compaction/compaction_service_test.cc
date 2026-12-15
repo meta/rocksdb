@@ -575,11 +575,34 @@ class MyTestCompactionService : public CompactionService {
 
   void OnInstallation(const std::string& /*scheduled_job_id*/,
                       CompactionServiceJobStatus status) override {
+    EXPECT_TRUE(in_on_installation_with_status_)
+        << "RocksDB must notify through OnInstallationWithStatus()";
     installation_callback_count_.fetch_add(1);
     if (status == CompactionServiceJobStatus::kUseLocal) {
       use_local_installation_callback_count_.fetch_add(1);
     }
     final_updated_status_ = status;
+  }
+
+  void OnInstallationWithStatus(const std::string& scheduled_job_id,
+                                CompactionServiceJobStatus status,
+                                const Status& install_status) override {
+    EXPECT_EQ(status == CompactionServiceJobStatus::kSuccess,
+              install_status.ok())
+        << install_status.ToString();
+    {
+      InstrumentedMutexLock l(&mutex_);
+      last_install_status_ = install_status.ToString();
+    }
+    in_on_installation_with_status_ = true;
+    CompactionService::OnInstallationWithStatus(scheduled_job_id, status,
+                                                install_status);
+    in_on_installation_with_status_ = false;
+  }
+
+  std::string GetLastInstallStatus() {
+    InstrumentedMutexLock l(&mutex_);
+    return last_install_status_;
   }
 
   int GetCompactionNum() { return compaction_num_.load(); }
@@ -727,6 +750,8 @@ class MyTestCompactionService : public CompactionService {
   std::atomic_int use_local_installation_callback_count_{0};
   std::atomic<CompactionServiceJobStatus> final_updated_status_{
       CompactionServiceJobStatus::kUseLocal};
+  std::string last_install_status_;
+  static inline thread_local bool in_on_installation_with_status_ = false;
   uint32_t max_secondary_open_retries_ =
       OpenAndCompactOptions().max_secondary_open_retries;
 
@@ -1851,26 +1876,28 @@ class CompactionServiceUdtTest : public CompactionServiceTest {
  protected:
   static constexpr int kNumKeys = 10;
 
-  void OpenWithUdt(bool persist_user_defined_timestamps) {
+  void OpenWithUdt(bool persist_user_defined_timestamps,
+                   CompactionStyle compaction_style) {
     options_ = CurrentOptions();
     options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
     options_.persist_user_defined_timestamps = persist_user_defined_timestamps;
+    options_.compaction_style = compaction_style;
     options_.allow_concurrent_memtable_write = false;
     options_.disable_auto_compactions = true;
     ReopenWithCompactionService(&options_);
   }
 
+  void WriteValuesAndFlush(uint64_t ts, const std::string& value_prefix) {
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(ts),
+                         value_prefix + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+  }
+
   void WriteTwoVersionsAndCompactRemotely() {
-    for (int i = 0; i < kNumKeys; i++) {
-      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(1),
-                         "old_value" + std::to_string(i)));
-    }
-    ASSERT_OK(Flush());
-    for (int i = 0; i < kNumKeys; i++) {
-      ASSERT_OK(db_->Put(WriteOptions(), Key(i), Ts(3),
-                         "new_value" + std::to_string(i)));
-    }
-    ASSERT_OK(Flush());
+    ASSERT_NO_FATAL_FAILURE(WriteValuesAndFlush(1, "old_value"));
+    ASSERT_NO_FATAL_FAILURE(WriteValuesAndFlush(3, "new_value"));
 
     ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
     auto my_cs = GetCompactionService();
@@ -1906,6 +1933,17 @@ class CompactionServiceUdtTest : public CompactionServiceTest {
     ASSERT_EQ(kNumKeys, count);
   }
 
+  void VerifyNotFound(uint64_t read_ts) {
+    const std::string encoded_read_ts = Ts(read_ts);
+    Slice read_ts_slice = encoded_read_ts;
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    for (int i = 0; i < kNumKeys; i++) {
+      std::string value;
+      ASSERT_EQ(Status::kNotFound, db_->Get(ro, Key(i), &value).code());
+    }
+  }
+
   void VerifyTimestampRange() {
     const FileMetaData* output = RemoteOutputFile();
     ASSERT_TRUE(output->user_defined_timestamps_persisted);
@@ -1928,7 +1966,7 @@ class CompactionServiceUdtTest : public CompactionServiceTest {
 };
 
 TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
-  OpenWithUdt(/*persist_user_defined_timestamps=*/false);
+  OpenWithUdt(/*persist_user_defined_timestamps=*/false, kCompactionStyleLevel);
   ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
 
   ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
@@ -1938,7 +1976,7 @@ TEST_F(CompactionServiceUdtTest, UdtInMemtableOnlyRemoteOutputIsReadable) {
 }
 
 TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
-  OpenWithUdt(/*persist_user_defined_timestamps=*/true);
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true, kCompactionStyleLevel);
   ASSERT_NO_FATAL_FAILURE(WriteTwoVersionsAndCompactRemotely());
 
   ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
@@ -1948,6 +1986,49 @@ TEST_F(CompactionServiceUdtTest, RemoteOutputKeepsTimestampRange) {
   ASSERT_NO_FATAL_FAILURE(VerifyTimestampRange());
   ASSERT_NO_FATAL_FAILURE(VerifyValues(5, "new_value"));
   ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+}
+
+// The primary never leaves out input files of a universal compaction for a
+// column family with user-defined timestamps, so the worker must not either.
+// The older versions under the standalone range deletion stay readable at a
+// timestamp below the deletion's.
+TEST_F(CompactionServiceUdtTest,
+       UniversalKeepsHistoryUnderStandaloneRangeDeletion) {
+  OpenWithUdt(/*persist_user_defined_timestamps=*/true,
+              kCompactionStyleUniversal);
+  ASSERT_NO_FATAL_FAILURE(WriteValuesAndFlush(1, "old_value"));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  // A memtable that holds only one range deletion flushes to a standalone
+  // range deletion file, which covers the whole last-level file.
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), Key(0),
+                             Key(kNumKeys), Ts(3)));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel(0));
+
+  size_t num_input_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::MakeInputIterator:NewCompactionMergingIterator",
+      [&](void* arg) { num_input_files = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  auto* my_cs = GetCompactionService();
+  // Both CompactRange() calls ran on the remote worker.
+  ASSERT_EQ(2, my_cs->GetCompactionNum());
+  ASSERT_EQ(CompactionServiceJobStatus::kSuccess,
+            my_cs->GetFinalCompactionServiceJobStatus());
+  CompactionServiceResult result;
+  my_cs->GetResult(&result);
+  ASSERT_OK(result.status);
+  ASSERT_TRUE(result.stats.has_accurate_num_input_records);
+  // The worker read the range deletion file and the L6 file. With whole-file
+  // filtering it would read only 1.
+  ASSERT_EQ(2, num_input_files);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyValues(2, "old_value"));
+  ASSERT_NO_FATAL_FAILURE(VerifyNotFound(5));
 }
 
 namespace {
@@ -3470,6 +3551,10 @@ TEST_F(CompactionServiceTest, RemoteBlobImportSpaceLimitFallsBackLocally) {
   EXPECT_EQ(GetCompactionService()->GetFinalCompactionServiceJobStatus(),
             CompactionServiceJobStatus::kUseLocal);
   EXPECT_EQ(GetCompactionService()->GetUseLocalInstallationCount(), 1);
+  EXPECT_NE(std::string::npos,
+            GetCompactionService()->GetLastInstallStatus().find(
+                "Result incomplete: "))
+      << GetCompactionService()->GetLastInstallStatus();
   EXPECT_EQ(GetPrimaryStatistics()->getTickerCount(
                 REMOTE_COMPACT_BLOB_RESULT_DECLINED_COUNT),
             1);
@@ -5234,6 +5319,41 @@ TEST_F(CompactionServiceTest, WorkerRejectsUnknownColumnFamily) {
   ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
 }
 
+TEST_F(CompactionServiceTest, InstallFailurePassesStatusToService) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  ReopenWithCompactionService(&options);
+
+  GenerateTestData();
+
+  auto my_cs = GetCompactionService();
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::ProcessKeyValueCompactionWithCompactionService:"
+      "AfterSstFileRename",
+      [&](void* arg) {
+        *static_cast<Status*>(arg) =
+            Status::IOError("injected sst rename failure");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::string start_str = Key(15);
+  std::string end_str = Key(45);
+  Slice start(start_str);
+  Slice end(end_str);
+  const Status s = db_->CompactRange(CompactRangeOptions(), &start, &end);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(Status::kIOError, s.code()) << s.ToString();
+  ASSERT_EQ(1, my_cs->GetOnInstallationCount());
+  ASSERT_EQ(CompactionServiceJobStatus::kFailure,
+            my_cs->GetFinalCompactionServiceJobStatus());
+  ASSERT_NE(std::string::npos,
+            my_cs->GetLastInstallStatus().find("injected sst rename failure"))
+      << my_cs->GetLastInstallStatus();
+}
+
 TEST_F(CompactionServiceTest, InvalidResultIsDeclinedRecoverably) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
@@ -5260,6 +5380,9 @@ TEST_F(CompactionServiceTest, InvalidResultIsDeclinedRecoverably) {
   ASSERT_EQ(CompactionServiceJobStatus::kUseLocal,
             my_cs->GetFinalCompactionServiceJobStatus());
   ASSERT_EQ(my_cs->GetUseLocalInstallationCount(), 1);
+  ASSERT_NE(std::string::npos,
+            my_cs->GetLastInstallStatus().find("Not implemented: "))
+      << my_cs->GetLastInstallStatus();
   ASSERT_OK(Put("post-fallback", "writable"));
 }
 

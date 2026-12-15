@@ -1582,20 +1582,29 @@ TEST_F(VersionSetTest, SameColumnFamilyGroupCommit) {
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
-  int count = 0;
+  int reuse_count = 0;
+  int consistency_checks = 0;
   SyncPoint::GetInstance()->SetCallBack(
       "VersionSet::ProcessManifestWrites:SameColumnFamily", [&](void* arg) {
         uint32_t* cf_id = static_cast<uint32_t*>(arg);
         EXPECT_EQ(0u, *cf_id);
-        ++count;
+        EXPECT_EQ(1, consistency_checks);
+        ++reuse_count;
       });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn",
+      [&](void*) { ++consistency_checks; });
   SyncPoint::GetInstance()->EnableProcessing();
   mutex_.Lock();
   Status s = versions_->LogAndApply(cfds, read_options, write_options,
                                     edit_lists, &mutex_, nullptr);
   mutex_.Unlock();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
   EXPECT_OK(s);
-  EXPECT_EQ(kGroupSize - 1, count);
+  EXPECT_EQ(kGroupSize - 1, reuse_count);
+  // One check of the base and two of the destination (before and after build).
+  EXPECT_EQ(3, consistency_checks);
 }
 
 namespace {
@@ -1860,6 +1869,45 @@ TEST_F(VersionSetTest, NoGroupCommitEditCommitsAlone) {
   // The first writer, the marked edit, and the normal edit each wrote the
   // MANIFEST in their own batch. The failing batch wrote nothing.
   EXPECT_EQ(3, manifest_writes.load());
+}
+
+TEST_F(VersionSetTest, FailedBaseCheckReleasesTheBatch) {
+  NewDB();
+  ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+  VersionEdit first;
+  VersionEdit second;
+  const autovector<ColumnFamilyData*> cfds{cfd, cfd};
+  const autovector<autovector<VersionEdit*>> edits{{&first}, {&second}};
+
+  int consistency_checks = 0;
+  int builder_reuses = 0;
+  SyncPoint* sync = SyncPoint::GetInstance();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  sync->SetCallBack("VersionBuilder::CheckConsistencyBeforeReturn",
+                    [&](void* arg) {
+                      if (++consistency_checks == 1) {
+                        *static_cast<Status*>(arg) =
+                            Status::Corruption("Injected base check failure");
+                      }
+                    });
+  sync->SetCallBack("VersionSet::ProcessManifestWrites:SameColumnFamily",
+                    [&](void*) { ++builder_reuses; });
+  sync->EnableProcessing();
+  mutex_.Lock();
+  const Status s = versions_->LogAndApply(cfds, read_options_, write_options_,
+                                          edits, &mutex_, nullptr);
+  mutex_.Unlock();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+
+  ASSERT_EQ(Status::kCorruption, s.code()) << s.ToString();
+  EXPECT_EQ(1, consistency_checks);
+  EXPECT_EQ(0, builder_reuses);
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit next;
+    return LogAndApplyToDefaultCF(next);
+  }));
 }
 
 TEST_F(VersionSetTest, FailedVersionBuildReleasesTheBatch) {

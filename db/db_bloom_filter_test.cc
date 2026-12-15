@@ -35,6 +35,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
 #include "db/table_cache.h"
+#include "env/composite_env_wrapper.h"
 #include "gtest/gtest.h"
 #include "options/options_helper.h"
 #include "port/stack_trace.h"
@@ -71,8 +72,10 @@
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
+#include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -3895,13 +3898,11 @@ TEST_F(DBBloomFilterLevelSeekTest, AutoPrefixModeFilteredSeekReadsNoIndex) {
   EXPECT_EQ(SeeksFiltered(), 1);
 }
 
-// A filtered seek leaves an empty stand-in as the level's file iterator, and
-// the file's boundary sentinel in the merging iterator's heap. When no other
-// key sorts before the sentinel, the merging iterator skips it within the same
-// seek, which moves the level iterator off the file and drops the stand-in.
-// Here memtable keys sort before the sentinels, so the next positioning call
-// into the file finds the stand-in and builds the file's iterator from the
-// stand-in's table reader.
+// A filtered seek leaves an empty stand-in as the level's file iterator, so
+// the next positioning call into the file finds the stand-in and builds the
+// file's iterator from the stand-in's table reader. The memtable keys p003:m
+// and p011:m also provide valid positions for testing Prev() back into a
+// filtered file.
 TEST_F(DBBloomFilterLevelSeekTest, PositioningIntoFileOfFilteredSeek) {
   ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
   ASSERT_OK(Put("p003:m", "v"));
@@ -4003,6 +4004,226 @@ TEST_F(DBBloomFilterLevelSeekTest, PositioningIntoFileOfFilteredSeek) {
     EXPECT_EQ(iter->key(), "p010:a");
     EXPECT_EQ(retries_.load(), 6);
   }
+}
+
+// The level iterator keeps the stand-in when a filtered seek leaves no file to
+// move on to, here because the file is the last one, even when no other key
+// keeps the merging iterator from moving past the file.
+TEST_F(DBBloomFilterLevelSeekTest, FilteredSeekInLastFileKeepsStandIn) {
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  CountRetriesOfFilteredFiles();
+  ReadOptions read_options;
+  read_options.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  iter->Seek("p011");
+  ASSERT_OK(iter->status());
+  ASSERT_FALSE(iter->Valid());
+  iter->Seek("p012");
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key(), "p012:a");
+  EXPECT_EQ(retries_.load(), 1);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// A file iterator whose filter rules out a seek once the iterator is built
+// stays at the file too, so the next seek into the file reuses it -- both in
+// non-last files, in the last file of a level, and in a single-file level.
+TEST_F(DBBloomFilterLevelSeekTest, ReseekAfterPrefixRunsOutReusesFileIterator) {
+  std::atomic<int> dropped{0};
+  auto count_drops = [&]() {
+    dropped = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "LevelIterator::SetFileIterator:DeleteIterator", [&](void* old_iter) {
+          if (old_iter != nullptr) {
+            dropped++;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+  };
+  auto check_reseek = [&](const char* hit1, const char* miss, const char* hit2,
+                          const char* expected1, const char* expected2) {
+    dropped = 0;
+    ReadOptions read_options;
+    read_options.prefix_same_as_start = true;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    iter->Seek(hit1);
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key(), expected1);
+    const uint64_t seeks_filtered = SeeksFiltered();
+    iter->Seek(miss);
+    ASSERT_OK(iter->status());
+    ASSERT_FALSE(iter->Valid());
+    EXPECT_EQ(SeeksFiltered(), seeks_filtered + 1);
+    iter->Seek(hit2);
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key(), expected2);
+    EXPECT_EQ(dropped.load(), 0);
+  };
+
+  // Non-last and last file of a two-file level.
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  count_drops();
+  check_reseek("p002", "p001", "p004", "p002:a", "p004:a");
+  check_reseek("p010", "p011", "p012", "p010:a", "p012:a");
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // Single-file level.
+  DestroyAndReopen(options_);
+  for (const char* key : {"p000:a", "p002:a", "p004:a"}) {
+    ASSERT_OK(Put(key, "v"));
+  }
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  ASSERT_EQ("0,1", FilesPerLevel());
+  count_drops();
+  check_reseek("p002", "p001", "p004", "p002:a", "p004:a");
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// With auto_prefix_mode, a built file iterator whose prefix filter rules out
+// a bounded seek also stays at the file for reuse, matching stand-ins.
+TEST_F(DBBloomFilterLevelSeekTest,
+       AutoPrefixModeReseekAfterFilterMissReusesFileIterator) {
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  std::atomic<int> dropped{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelIterator::SetFileIterator:DeleteIterator", [&](void* old_iter) {
+        if (old_iter != nullptr) {
+          dropped++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Slice upper_bound("p005");
+  ReadOptions read_options;
+  read_options.total_order_seek = true;
+  read_options.auto_prefix_mode = true;
+  read_options.iterate_upper_bound = &upper_bound;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  iter->Seek("p002");
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key(), "p002:a");
+
+  const uint64_t seeks_filtered = SeeksFiltered();
+  upper_bound = "p002";
+  iter->Seek("p001");
+  ASSERT_OK(iter->status());
+  ASSERT_FALSE(iter->Valid());
+  EXPECT_EQ(SeeksFiltered(), seeks_filtered + 1);
+
+  upper_bound = "p005";
+  iter->Seek("p004");
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key(), "p004:a");
+  EXPECT_EQ(dropped.load(), 0);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// MultiScan's Prepare() gives each file's scan ranges to the file iterators
+// that later seeks build, and those iterators keep to max_prefetch_size. A
+// file iterator that a seek before Prepare() left at a file has no scan ranges,
+// so a seek after Prepare() into the same file must not reuse it.
+TEST_F(DBBloomFilterLevelSeekTest, SeekAfterPrepareDoesNotReuseFileIterator) {
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  struct Case {
+    const char* name;
+    std::vector<const char*> seeks_before_prepare;
+  };
+  // All seeks land in the first file. p001 fails its filter.
+  const std::vector<Case> cases = {
+      {"no seek", {}},
+      {"hit", {"p000"}},
+      {"hit then filter miss", {"p000", "p001"}},
+      {"filter miss", {"p001"}},
+  };
+  for (bool use_async_io : {false, true}) {
+    for (const Case& c : cases) {
+      SCOPED_TRACE(std::string(c.name) +
+                   " use_async_io=" + std::to_string(use_async_io));
+      Slice upper_bound("p003");
+      ReadOptions read_options;
+      read_options.prefix_same_as_start = true;
+      read_options.iterate_upper_bound = &upper_bound;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+      for (const char* target : c.seeks_before_prepare) {
+        iter->Seek(target);
+        ASSERT_OK(iter->status());
+      }
+      MultiScanArgs scan_opts(BytewiseComparator());
+      scan_opts.insert(Slice("p002"), Slice("p003"));
+      // Smaller than any data block.
+      scan_opts.max_prefetch_size = 1;
+      scan_opts.use_async_io = use_async_io;
+      iter->Prepare(scan_opts);
+      ASSERT_OK(iter->status());
+      iter->Seek("p002");
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_EQ(iter->status().code(), Status::kIncomplete)
+          << iter->status().ToString();
+      ASSERT_TRUE(iter->status().IsPrefetchLimitReached())
+          << iter->status().ToString();
+    }
+  }
+}
+
+// Once a seek after Prepare() has replaced the file iterator that a seek before
+// Prepare() left at a file, later seeks into the file reuse the replacement.
+TEST_F(DBBloomFilterLevelSeekTest, FileIteratorReplacedAfterPrepareIsReused) {
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoFileLevel());
+  std::atomic<int> dropped{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelIterator::SetFileIterator:DeleteIterator", [&](void* old_iter) {
+        if (old_iter != nullptr) {
+          dropped++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (bool use_async_io : {false, true}) {
+    SCOPED_TRACE("use_async_io=" + std::to_string(use_async_io));
+    Slice upper_bound("p001");
+    ReadOptions read_options;
+    read_options.prefix_same_as_start = true;
+    read_options.iterate_upper_bound = &upper_bound;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    iter->Seek("p000");
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+
+    // Both ranges end inside the first file, so finishing them keeps the
+    // file's iterator.
+    const std::vector<std::pair<const char*, const char*>> ranges = {
+        {"p000", "p001"}, {"p002", "p003"}};
+    MultiScanArgs scan_opts(BytewiseComparator());
+    for (const auto& range : ranges) {
+      scan_opts.insert(Slice(range.first), Slice(range.second));
+    }
+    scan_opts.use_async_io = use_async_io;
+    iter->Prepare(scan_opts);
+    ASSERT_OK(iter->status());
+    dropped = 0;
+    for (const auto& range : ranges) {
+      upper_bound = range.second;
+      iter->Seek(range.first);
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      EXPECT_EQ(iter->key(), std::string(range.first) + ":a");
+      iter->Next();
+      ASSERT_OK(iter->status());
+      ASSERT_FALSE(iter->Valid());
+    }
+    // Only the file iterator from before Prepare() was dropped.
+    EXPECT_EQ(dropped.load(), 1);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 // The stand-in for a file whose table reader is not pinned holds the file's
@@ -4120,10 +4341,8 @@ TEST_F(DBBloomFilterLevelSeekTest, FilteredSeekStandInsAreNotPinned) {
     read_options.prefix_same_as_start = true;
     read_options.pin_data = true;
     std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
-    // Each seek is ruled out by the filter of the file it lands in. With the
-    // memtable empty, the merging iterator then skips that file's boundary
-    // sentinel within the same seek, which moves the level iterator off the
-    // file and drops the stand-in.
+    // Each seek is ruled out by the filter of the file it lands in, and drops
+    // the stand-in that the seek before it left in the other file.
     constexpr int kSeeks = 100;
     for (int i = 0; i < kSeeks; i++) {
       iter->Seek(i % 2 == 0 ? "p001" : "p011");
@@ -4132,10 +4351,10 @@ TEST_F(DBBloomFilterLevelSeekTest, FilteredSeekStandInsAreNotPinned) {
     }
     EXPECT_EQ(SeeksFiltered() - seeks_filtered, kSeeks);
     EXPECT_EQ(pinned.load(), 0);
-    EXPECT_EQ(dropped.load(), kSeeks);
+    EXPECT_EQ(dropped.load(), kSeeks - 1);
     // Only with a finite max_open_files do the stand-ins hold a handle.
     EXPECT_EQ(dropped_with_cleanups.load(),
-              mode == Mode::kTableCacheHandles ? kSeeks : 0);
+              mode == Mode::kTableCacheHandles ? kSeeks - 1 : 0);
   }
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -4949,6 +5168,88 @@ TEST_F(DBBloomFilterTest, FixedWidthSegments) {
   // Note that the empty string is tracked outside of the min-max range.
   EXPECT_EQ(RangeQueryKeys(*f, *db_, "blah1", "blah0"), Keys({}));
   EXPECT_EQ(0, TestGetAndResetTickerCount(options, NON_LAST_LEVEL_SEEK_DATA));
+}
+
+// A table builder that uses a compression dictionary first keeps its data
+// blocks in memory ("buffered" mode). When the buffer is full, or when the
+// file is finished, it trains the dictionary and then replays the buffered
+// blocks: it adds each key to the filter and writes each block. A write error
+// stops this replay early, so the filter has seen only some of the buffered
+// keys. The builder must then add no more keys and must not finish the filter,
+// so that the filter is never given a previous key that it did not see. This
+// test makes every file system call, reads included, fail from the moment the
+// table builder is constructed until the flush returns, so a block write of the
+// replay fails. It covers a replay started by an Add() (the buffer gets full)
+// and a replay started by Finish() (the buffer never gets full), and checks
+// that the flush fails with an IO error.
+TEST_F(DBBloomFilterTest, PartitionedFilterWriteErrorDuringDictionaryReplay) {
+  if (!ZSTD_Supported()) {
+    ROCKSDB_GTEST_SKIP("Test requires ZSTD");
+    return;
+  }
+  std::shared_ptr<FaultInjectionTestFS> fault_fs =
+      std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_env(new CompositeEnvWrapper(env_, fault_fs));
+  // A failed background flush sleeps 1 second before Close() can finish. Mock
+  // that sleep, so the test does not wait.
+  env_->SetMockSleep();
+  // Close the DB before fault_env goes away, also when an assertion fails.
+  Defer close_db([&]() { Close(); });
+  for (bool replay_in_finish : {false, true}) {
+    for (bool decouple : {false, true}) {
+      SCOPED_TRACE("replay_in_finish=" + std::to_string(replay_in_finish) +
+                   " decouple_partitioned_filters=" + std::to_string(decouple));
+      Options options = CurrentOptions();
+      options.env = fault_env.get();
+      options.disable_auto_compactions = true;
+      // All writes go into one flush.
+      options.write_buffer_size = 64 << 20;
+      // A block larger than the file writer buffer goes straight to the file
+      // system, so a write early in the replay fails, while later buffered
+      // blocks are still left. A failure only at the last block would let the
+      // filter see every buffered key, and the test could not catch the bug.
+      options.writable_file_max_buffer_size = 1024;
+      // The dictionary makes the flush builder start in buffered state. The
+      // builder leaves it when the buffered blocks pass 64 KB, or when the
+      // file is finished.
+      options.compression = kZSTD;
+      options.compression_opts.max_dict_bytes = 4096;
+      options.compression_opts.max_dict_buffer_bytes = 64 << 10;
+      BlockBasedTableOptions table_options;
+      table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+      table_options.partition_filters = true;
+      table_options.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+      table_options.decouple_partitioned_filters = decouple;
+      table_options.block_size = 4096;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+
+      // About 300 KB of data passes the 64 KB buffer limit in the middle of
+      // the flush. About 50 KB stays below it, so Finish() starts the replay.
+      // Random binary values do not compress, so the written blocks stay
+      // large.
+      const int num_keys = replay_in_finish ? 50 : 300;
+      Random rnd(301);
+      for (int i = 0; i < num_keys; ++i) {
+        ASSERT_OK(Put(Key(i), rnd.RandomBinaryString(1000)));
+      }
+
+      // The table file is already created when the builder is constructed. A
+      // buffering builder writes nothing more until the replay, so the first
+      // failed write is in the replay.
+      const IOStatus write_error = IOStatus::IOError("injected write error");
+      SyncPoint::GetInstance()->SetCallBack(
+          "BlockBasedTableBuilder::BlockBasedTableBuilder:PreSetupBaseCacheKey",
+          [&](void*) { fault_fs->SetFilesystemActive(false, write_error); });
+      SyncPoint::GetInstance()->EnableProcessing();
+      const Status s = Flush();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      fault_fs->SetFilesystemActive(true);
+      ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+      Close();
+    }
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -321,6 +321,7 @@ class VersionBuilder::Rep : public MutableScalars {
 
   ColumnFamilyData* cfd_;
   VersionEditHandler* version_edit_handler_;
+  bool base_checked_for_manifest_write_ = false;
   bool track_found_and_missing_files_;
   // If false, only a complete Version with all files consisting it found is
   // considered valid. If true, besides complete Version, if the Version is
@@ -1380,15 +1381,18 @@ class VersionBuilder::Rep : public MutableScalars {
   }
 
   // Apply all of the edits in *edit to the current state.
-  Status Apply(const VersionEdit* edit) {
-    bool version_updated = false;
-    {
+  Status Apply(const VersionEdit* edit, bool reuse_base_check) {
+    if (!reuse_base_check || !base_checked_for_manifest_write_) {
       const Status s = CheckConsistency(base_vstorage_);
       if (!s.ok()) {
         return s;
       }
+      if (reuse_base_check) {
+        base_checked_for_manifest_write_ = true;
+      }
     }
 
+    bool version_updated = false;
     // In tracking mode, snapshot how to undo this edit before mutating, so
     // VersionEditHandlerPointInTime can build a Version from the pre-edit state
     // (on a valid->invalid negative edge) via RollbackLastApply() instead of
@@ -2123,10 +2127,11 @@ class VersionBuilder::Rep : public MutableScalars {
     Status s;
 
 #ifndef NDEBUG
-    // The same check is done within Apply() so we skip it in release mode.
-    s = CheckConsistency(base_vstorage_);
-    if (!s.ok()) {
-      return s;
+    if (!base_checked_for_manifest_write_) {
+      s = CheckConsistency(base_vstorage_);
+      if (!s.ok()) {
+        return s;
+      }
     }
 #endif  // NDEBUG
 
@@ -2240,7 +2245,11 @@ bool VersionBuilder::CheckConsistencyForNumLevels() {
 }
 
 Status VersionBuilder::Apply(const VersionEdit* edit) {
-  return rep_->Apply(edit);
+  return rep_->Apply(edit, /*reuse_base_check=*/false);
+}
+
+Status VersionBuilder::ApplyForManifestWrite(const VersionEdit* edit) {
+  return rep_->Apply(edit, /*reuse_base_check=*/true);
 }
 
 Status VersionBuilder::SaveTo(VersionStorageInfo* vstorage) const {

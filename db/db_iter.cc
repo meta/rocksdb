@@ -43,26 +43,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-namespace {
-
-bool HasFullTimestampVisibility(const ReadOptions& read_options) {
-  if (read_options.iter_start_ts != nullptr) {
-    return false;
-  }
-  if (read_options.timestamp == nullptr) {
-    return true;
-  }
-  const Slice ts = *read_options.timestamp;
-  for (size_t i = 0; i < ts.size(); ++i) {
-    if (static_cast<unsigned char>(ts[i]) != 0xff) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
 DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                const ImmutableOptions& ioptions,
                const MutableCFOptions& mutable_cf_options,
@@ -127,17 +107,40 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
           GetIteratorPrefixMode(read_options, prefix_extractor_ != nullptr) !=
           IteratorPrefixMode::kPrefix),
       // Read-path range conversion assumes the scan can observe all interior
-      // live keys. table_filter can hide whole SSTs, read tiers other than
-      // kReadAllTier can skip SSTs or uncached blocks, and timestamp filtering
-      // can hide newer UDT versions unless the read is at max timestamp with no
-      // lower timestamp bound. Legacy prefix iterators without
-      // prefix_same_as_start do not guarantee complete scans, so conversion
-      // must stay disabled for the iterator lifetime.
+      // live keys. table_filter can hide whole SSTs, and read tiers other than
+      // kReadAllTier can skip SSTs or uncached blocks. Legacy prefix iterators
+      // without prefix_same_as_start do not guarantee complete scans, so
+      // conversion must stay disabled for the iterator lifetime. With
+      // user-defined timestamps, conversion is off for every read. A reader at
+      // timestamp T sees the range tombstones whose end key has a timestamp at
+      // or below T, and a converted range tombstone gets the timestamp of its
+      // end key, which can be older than the timestamps of the deletes that it
+      // replaces. A reader at an older timestamp would then see the converted
+      // range tombstone but not those deletes, and miss keys that it should
+      // read. With unordered_write, a write group publishes its sequence
+      // numbers before it inserts its keys into the memtable, so a scan can
+      // miss a key whose sequence number is below the read sequence number. A
+      // converted range tombstone at the read sequence number would then hide
+      // that key, also after its insert finishes. A WritePrepared or
+      // WriteUnprepared transaction DB (seq_per_batch) writes the data of a
+      // transaction to the memtable before the transaction commits. A
+      // transaction DB iterator has a read callback that skips this
+      // uncommitted data, and MaybeInsertRangeTombstone() refuses a conversion
+      // at or above its oldest uncommitted sequence number. A read without a
+      // read callback, such as a read through the base DB, sees uncommitted
+      // data as committed. A conversion over an uncommitted delete could then
+      // hide a committed value for good, for example when the transaction
+      // rolls back. With two_write_queues, such a read can also miss a prepare
+      // that is still inserting into the memtable, as with unordered_write. So
+      // conversion stays off for such reads.
       min_tombstones_for_range_conversion_(
-          active_mem != nullptr && !HasTableFilter(read_options) &&
+          active_mem != nullptr && timestamp_size_ == 0 &&
+                  !ioptions.unordered_write &&
+                  !(read_callback == nullptr && db_impl != nullptr &&
+                    db_impl->seq_per_batch()) &&
+                  !HasTableFilter(read_options) &&
                   read_options.read_tier == kReadAllTier &&
-                  (expect_total_order_inner_iter_ || prefix_same_as_start_) &&
-                  HasFullTimestampVisibility(read_options)
+                  (expect_total_order_inner_iter_ || prefix_same_as_start_)
               ? mutable_cf_options.min_tombstones_for_range_conversion
               : 0),
       expose_blob_index_(expose_blob_index),
@@ -910,7 +913,8 @@ bool DBIter::MergeValuesNewToOld() {
           iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
       PERF_COUNTER_ADD(internal_merge_count, 1);
     } else if (kTypeBlobIndex == ikey.type) {
-      if (!MergeWithBlobBaseValue(iter_.value(), ikey.user_key)) {
+      if (!MergeWithBlobBaseValue(iter_.value(), ikey.user_key,
+                                  ikey.user_key)) {
         return false;
       }
 
@@ -1077,11 +1081,29 @@ bool DBIter::ReverseToBackward() {
   return FindUserKeyBeforeSavedKey();
 }
 
-void DBIter::PrevInternal() {
-  // Capture saved_key_ (previous live key) into range_tomb_end_key_ before
-  // saved_key_ is overwritten below.
-  if (min_tombstones_for_range_conversion_ > 0) {
-    range_tomb_end_key_.Swap(saved_key_);
+template <bool kConversion>
+void DBIter::PrevInternalImpl() {
+  // Capture saved_key_ into range_tomb_end_key_ before saved_key_ is
+  // overwritten below. saved_key_ holds the end key of a tombstone run that
+  // this call may find: the previous live key (a user key) for Prev(), the
+  // seek target or the upper bound (an internal key) for SeekForPrev(), or an
+  // empty key (no end key) for an unbounded SeekToLast(). TakeKeyFrom() keeps
+  // the format, so an empty user key from a seek target is still an end key:
+  // its internal key is not empty.
+  //
+  // When the inner iterator has no entry, the loop does not run and nothing
+  // overwrites saved_key_, so it is left in place:
+  // GetProperty("rocksdb.iterator.internal-key") reads it as the key where the
+  // iteration stopped. A pending tombstone run still needs its end key for the
+  // flush after the loop, so the capture also runs when
+  // contiguous_tombstone_count_ > 0. The count is expected to be 0 here: a
+  // seek resets it, Prev() resets it when it turns from forward to reverse,
+  // and in reverse order a Prev() follows a call that returned a key, which
+  // flushed any run. The check keeps the end key correct if it is not 0. In
+  // that case TakeKeyFrom() could leave saved_key_ empty, and the property
+  // would return an empty key.
+  if (kConversion && (iter_.Valid() || contiguous_tombstone_count_ > 0)) {
+    range_tomb_end_key_.TakeKeyFrom(saved_key_);
   }
 
   while (iter_.Valid()) {
@@ -1097,7 +1119,7 @@ void DBIter::PrevInternal() {
     if (!PrefixCheck(saved_key_without_ts)) {
       // Insert any pending tombstone run before leaving the seek prefix.
       // Only insert if end_key (previous live key) is within the seek prefix.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1116,7 +1138,7 @@ void DBIter::PrevInternal() {
             saved_key_.GetUserKey(), /*a_has_ts=*/true, *iterate_lower_bound_,
             /*b_has_ts=*/false) < 0) {
       // We've iterated earlier than the user-specified lower bound.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1136,13 +1158,13 @@ void DBIter::PrevInternal() {
     // treated as a tombstone.  Additionally, ikey_ is only updated when a
     // visible entry is found, so reading ikey_.sequence without this guard
     // would use a stale value.
-    if (min_tombstones_for_range_conversion_ > 0 &&
-        range_tomb_end_key_.Size() > 0 && timestamp_lb_ == nullptr) {
+    if (kConversion && range_tomb_end_key_.Size() > 0 &&
+        timestamp_lb_ == nullptr) {
       if (!valid_ && found_visible && PrefixCheck(saved_key_without_ts)) {
         // Key was deleted and is within the seek prefix -- track it.
         TrackContiguousTombstone(saved_key_.GetUserKey(),
                                  /*always_update_first_key=*/true);
-      } else if (valid_) {
+      } else if (valid_ && contiguous_tombstone_count_ > 0) {
         // Live key breaks the run.
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
@@ -1165,13 +1187,26 @@ void DBIter::PrevInternal() {
     }
   }
 
-  if (range_tomb_end_key_.Size() > 0) {
+  if (kConversion && range_tomb_end_key_.Size() > 0) {
     FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                              /*check_prefix_match=*/true);
   }
 
   // We haven't found any key - iterator is not valid
   valid_ = false;
+}
+
+void DBIter::PrevInternal() {
+  // Range tombstone conversion is fixed for the life of this DBIter
+  // (min_tombstones_for_range_conversion_ is const), so the choice is the same
+  // on every call. With conversion off, PrevInternalImpl<false>() does no
+  // tombstone tracking in its loop; the threshold check here is the only cost
+  // left.
+  if (min_tombstones_for_range_conversion_ > 0) {
+    PrevInternalImpl</*kConversion=*/true>();
+  } else {
+    PrevInternalImpl</*kConversion=*/false>();
+  }
 }
 
 // Used for backwards iteration.
@@ -1298,6 +1333,12 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
           } else {
             pinned_value_ = iter_.value();
           }
+          if (timestamp_size_ > 0 && last_key_entry_type == kTypeBlobIndex) {
+            // Take the key from iter_: preparing the value can move it.
+            const Slice blob_user_key = ExtractUserKey(iter_.key());
+            blob_base_user_key_.assign(blob_user_key.data(),
+                                       blob_user_key.size());
+          }
         } else {
           valid_ = false;
           status_ = Status::NotSupported(
@@ -1394,7 +1435,14 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
         }
         return true;
       } else if (last_not_merge_type == kTypeBlobIndex) {
-        if (!MergeWithBlobBaseValue(pinned_value_, saved_key_.GetUserKey())) {
+        // With timestamps, saved_key_ has the timestamp of the newest merge
+        // operand at this point, not the timestamp of the blob. The merge
+        // operator gets saved_key_.
+        const Slice blob_user_key = timestamp_size_ > 0
+                                        ? Slice(blob_base_user_key_)
+                                        : saved_key_.GetUserKey();
+        if (!MergeWithBlobBaseValue(pinned_value_, blob_user_key,
+                                    saved_key_.GetUserKey())) {
           return false;
         }
 
@@ -1637,7 +1685,11 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
           iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
       PERF_COUNTER_ADD(internal_merge_count, 1);
     } else if (ikey.type == kTypeBlobIndex) {
-      if (!MergeWithBlobBaseValue(iter_.value(), saved_key_.GetUserKey())) {
+      // Read the blob with the key of its own entry, which with timestamps can
+      // differ from saved_key_. Take it from iter_: preparing the value can
+      // move it. The merge operator gets saved_key_.
+      if (!MergeWithBlobBaseValue(iter_.value(), ExtractUserKey(iter_.key()),
+                                  saved_key_.GetUserKey())) {
         return false;
       }
 
@@ -1707,6 +1759,7 @@ bool DBIter::MergeWithPlainBaseValue(const Slice& value,
 }
 
 bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
+                                    const Slice& blob_user_key,
                                     const Slice& user_key) {
   assert(!blob_state_->is_blob);
 
@@ -1717,23 +1770,17 @@ bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
     return false;
   }
 
-  const Status s =
-      blob_state_.mut()->reader.RetrieveAndSetBlobValue(user_key, blob_index);
+  const Status s = blob_state_.mut()->reader.RetrieveAndSetBlobValue(
+      blob_user_key, blob_index);
   if (!s.ok()) {
     status_ = s;
     valid_ = false;
     return false;
   }
 
-  valid_ = true;
-
-  if (!MergeWithPlainBaseValue(blob_state_->reader.GetBlobValue(), user_key)) {
-    return false;
-  }
-
-  blob_state_.Reset();
-
-  return true;
+  // The merge result can alias the fetched value. Keep it until the iterator
+  // moves.
+  return MergeWithPlainBaseValue(blob_state_->reader.GetBlobValue(), user_key);
 }
 
 bool DBIter::MergeWithWideColumnBaseValue(const Slice& entity,
@@ -1874,6 +1921,8 @@ void DBIter::FlushPendingTombstoneRun(const Slice& end_key,
 }
 
 void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
+  // Conversion is off with user-defined timestamps (see the constructor).
+  assert(timestamp_size_ == 0 || min_tombstones_for_range_conversion_ == 0);
   if (contiguous_tombstone_count_ < min_tombstones_for_range_conversion_ ||
       unbounded_prefix_scan_) {
     return;
@@ -1887,6 +1936,20 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   assert(PrefixCheck(end_key));
   assert(user_comparator_.Compare(range_tomb_first_key_.GetUserKey(),
                                   end_key) <= 0);
+  // A range whose start is not below its end covers nothing, so it is not
+  // inserted. Like a run below the threshold, it is not counted as a discarded
+  // conversion. A run can end at its own last key: a forward scan that reaches
+  // the end of the data, iterate_upper_bound or the end of the prefix
+  // (prefix_same_as_start), or a reverse scan from SeekForPrev(K) that lands
+  // on a point tombstone at K. A run of one point tombstone would then give an
+  // empty range. The threshold is at least 2 (1 is rejected when the option is
+  // set), and each point tombstone of a run has its own user key, so such a
+  // run keeps its start below its end. The check is a guard: an empty range
+  // would make a later flush fail (see AddLogicallyRedundantRangeTombstone()).
+  if (user_comparator_.Compare(range_tomb_first_key_.GetUserKey(), end_key) >=
+      0) {
+    return;
+  }
 
   auto earliest_seq = active_mem_->GetEarliestSequenceNumber();
   // Skip if the iterator's snapshot predates the memtable. Otherwise entries
@@ -2475,9 +2538,15 @@ void DBIter::SeekToLast() {
   ClearSavedValue();
   is_key_seqnum_zero_ = false;
 
-  // Clear stale saved_key_ so PrevInternal()'s Swap does not pollute
-  // range_tomb_end_key_ with a key from a previous seek operation.
-  saved_key_.Clear();
+  // Reset saved_key_ to an empty user key. A previous seek can leave a key
+  // there, for example the internal key of a Seek() or SeekForPrev() target.
+  // With range tombstone conversion, PrevInternal() moves saved_key_ into
+  // range_tomb_end_key_ as the end key of a tombstone run, so a stale key must
+  // not stay. GetProperty("rocksdb.iterator.internal-key") reads saved_key_
+  // even when this seek finds no key, so saved_key_ must stay a valid key.
+  // Clear() alone keeps the format. After a Seek() or SeekForPrev() that is the
+  // internal-key format, and an internal key with no bytes is not valid.
+  saved_key_.SetUserKey(Slice());
 
   {
     PERF_TIMER_GUARD(seek_internal_seek_time);

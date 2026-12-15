@@ -1,0 +1,1 @@
+Fixed a bug where, with `min_tombstones_for_range_conversion`, a scan right after `CreateColumnFamilyWithImport()` could insert a range tombstone at the sequence number of an imported file. A later reverse scan could then fail an assertion in a debug build, and use an invalid range tombstone iterator in a release build, which can crash.

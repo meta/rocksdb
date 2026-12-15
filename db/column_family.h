@@ -47,6 +47,7 @@
 #include "trace_replay/block_cache_tracer.h"
 #include "trace_replay/io_tracer.h"
 #include "trace_replay/trace_replay.h"
+#include "util/atomic.h"
 #include "util/cast_util.h"
 #include "util/hash_containers.h"
 #include "util/mutexlock.h"
@@ -588,6 +589,21 @@ class ColumnFamilyData {
   uint64_t GetSuperVersionNumberRelaxed() const {
     return super_version_number_.load(std::memory_order_relaxed);
   }
+
+  // The number of the Version that installed the latest successful file
+  // ingestion, or 0. See DBImpl::SuperVersionMissesIngestion().
+  uint64_t GetLastIngestVersionNumber() const {
+    return last_ingest_version_number_.LoadRelaxed();
+  }
+
+  // Called under the DB mutex by the ingestion, after LogAndApply() and before
+  // the ingested sequence numbers are published.
+  void SetLastIngestVersionNumber(uint64_t version_number) {
+    if (last_ingest_version_number_.LoadRelaxed() < version_number) {
+      last_ingest_version_number_.StoreRelaxed(version_number);
+    }
+  }
+
   // Only intended for use by DBImpl::InstallSuperVersion() and variants
   void InstallSuperVersion(SuperVersionContext* sv_context,
                            InstrumentedMutex* db_mutex,
@@ -730,8 +746,9 @@ class ColumnFamilyData {
     return ioptions_.cf_allow_ingest_behind || ioptions_.allow_ingest_behind;
   }
 
-  // Per-CF reader-writer lock that serializes IngestExternalFiles with range
-  // tombstone conversion.
+  // Per-CF reader-writer lock that serializes IngestExternalFiles and file
+  // drops (DeleteFilesInRanges, FIFO compaction) with range tombstone
+  // conversion.
   port::RWMutex& GetIngestSstLock() { return ingest_sst_lock_; }
 
  private:
@@ -799,6 +816,13 @@ class ColumnFamilyData {
   // InstallSuperVersion(), i.e. incremented every time super_version_
   // changes.
   std::atomic<uint64_t> super_version_number_;
+
+  // See GetLastIngestVersionNumber(). Written under the DB mutex and read
+  // without it. Readers load it after they load the last sequence number
+  // (acquire), and the ingestion stores it before it publishes the sequence
+  // number (release), so a reader that sees an ingested sequence number also
+  // sees this value.
+  RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
 
   // Thread's local copy of SuperVersion pointer
   // This needs to be destructed before mutex_
@@ -868,8 +892,10 @@ class ColumnFamilyData {
 
   std::atomic<uint64_t> next_epoch_number_;
 
-  // Used to synchronize IngestExternalFile with range tombstone conversion. See
-  // also Memtable::ingest_seqno_barrier_.
+  // Taken in read mode by IngestExternalFiles() and by file drops
+  // (DeleteFilesInRanges(), FIFO compaction), and tried in write mode by range
+  // tombstone conversion. See also MemTable::ingest_seqno_barrier_ and
+  // MemTable::ingest_version_barrier_.
   port::RWMutex ingest_sst_lock_;
 };
 

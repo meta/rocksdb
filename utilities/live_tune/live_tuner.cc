@@ -804,7 +804,10 @@ std::string LiveTuner::CheckRecommendation(
       continue;
     }
     double value = 0;
-    if (!live_tune::ToDouble(change.second, &value)) {
+    // Intent bounds count a bool option as 0 or 1. Without bounds a bool's
+    // current value is not a number, so it went to SetOptions() above.
+    if (!live_tune::ToDouble(change.second, &value,
+                             /*allow_bool_conversion=*/bounded)) {
       return name + "=" + change.second + " is not a number";
     }
     if (bounded &&

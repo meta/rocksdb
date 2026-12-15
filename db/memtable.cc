@@ -1009,6 +1009,13 @@ void MemTable::ConstructFragmentedRangeTombstones() {
 bool MemTable::AddLogicallyRedundantRangeTombstone(
     SequenceNumber seq, const Slice& start_key, const Slice& end_key,
     uint64_t version_number, port::RWMutex& ingest_sst_lock) {
+  // An empty range tombstone covers no key. The flush counts it as an input
+  // entry, but the range tombstone fragmenter drops it. If the flushed
+  // memtables hold nothing else, the flush writes no file and reads back 0
+  // entries, and with flush_verify_memtable_count (on by default) it fails
+  // with Corruption. The caller skips empty ranges.
+  assert(comparator_.comparator.user_comparator()->Compare(start_key, end_key) <
+         0);
   // Fast path: skip if already immutable.
   if (is_immutable_.LoadRelaxed()) {
     return false;
@@ -1049,16 +1056,19 @@ bool MemTable::AddLogicallyRedundantRangeTombstone(
   // snapshot could still try to convert a tombstone whose seq sits
   // below the just-ingested file's seq. The barrier persists past the end
   // of the ingestion that bumped it and refuses such inserts. The barrier is
-  // the largest seqno of the ingested files (one that the ingestion assigned,
-  // or one that a DB-generated file kept), so an insert at the barrier is
-  // refused too: the new tombstone must have a larger seqno than every entry
-  // of the ingested file, which is an older sorted run (see the comment
-  // above).
+  // at least the largest seqno of the ingested files (one that the ingestion
+  // assigned, or one that a DB-generated file kept; see
+  // ingest_seqno_barrier_), so an insert at the barrier is refused too: the
+  // new tombstone must have a larger seqno than every entry of the ingested
+  // file, which is an older sorted run (see the comment above).
   if (seq <= ingest_seqno_barrier_.LoadRelaxed()) {
     return false;
   }
   // The iterator's Version predates an ingestion, so the deleted run it saw
-  // can surround ingested keys that it cannot see.
+  // can surround ingested keys that it cannot see. Or its Version predates a
+  // file drop, so the run can hold point tombstones of a dropped file, whose
+  // older keys came back with the drop (see
+  // DBImpl::RaiseVersionBarrierAfterFileDrop()).
   if (version_number < ingest_version_barrier_.LoadRelaxed()) {
     return false;
   }

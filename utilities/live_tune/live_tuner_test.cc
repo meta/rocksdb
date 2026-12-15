@@ -724,6 +724,25 @@ TEST(LiveTuneOptionsHelperTest, ToDoubleParsesWholeFiniteNumbers) {
   EXPECT_FALSE(live_tune::ToDouble("", &value));
 }
 
+TEST(LiveTuneOptionsHelperTest, ToDoubleReadsBoolsOnlyWhenAllowed) {
+  double value = -1;
+  EXPECT_FALSE(live_tune::ToDouble("true", &value));
+  EXPECT_FALSE(live_tune::ToDouble("false", &value));
+  EXPECT_TRUE(live_tune::ToDouble("true", &value,
+                                  /*allow_bool_conversion=*/true));
+  EXPECT_EQ(value, 1);
+  EXPECT_TRUE(live_tune::ToDouble("false", &value,
+                                  /*allow_bool_conversion=*/true));
+  EXPECT_EQ(value, 0);
+  EXPECT_TRUE(live_tune::ToDouble("2.5", &value,
+                                  /*allow_bool_conversion=*/true));
+  EXPECT_EQ(value, 2.5);
+  EXPECT_FALSE(live_tune::ToDouble("True", &value,
+                                   /*allow_bool_conversion=*/true));
+  EXPECT_FALSE(live_tune::ToDouble("yes", &value,
+                                   /*allow_bool_conversion=*/true));
+}
+
 TEST_F(LiveTunerTest, OptionValuesUseRocksDBSerialization) {
   Options options = CurrentOptions();
   options.compaction_style = kCompactionStyleUniversal;
@@ -1046,6 +1065,55 @@ TEST_F(LiveTunerTest, FilterOptionChangesOnlyWhenApplied) {
 
   EXPECT_EQ(cycle({{name, {0, 3}}}, "2", false), "kept");
   EXPECT_EQ(bloom_before_level(), "2");
+}
+
+TEST_F(LiveTunerTest, BoolOptionWithinBoundsIsApplied) {
+  // A bool option, bounded {0, 1}: the recommendation's value is normalized
+  // to "false" before the check, which used to reject it as not a number.
+  Options options = CurrentOptions();
+  options.memtable_whole_key_filtering = true;
+  Reopen(options);
+  const std::string name = "memtable_whole_key_filtering";
+  auto verdict =
+      std::make_shared<TestVerdict>(true, [this](DB*, LiveTuneMetrics* m) {
+        (*m)["latency"] =
+            db_->GetOptions().memtable_whole_key_filtering ? 100 : 80;
+      });
+  LiveTuneOptions o =
+      TuneOptions(std::make_shared<TestAdvisor>(
+                      std::map<std::string, std::string>{{name, "0"}}),
+                  verdict);
+  o.intent.allowed_options = {{name, {0, 1}}};
+  ASSERT_OK(StartLiveTuneCycle(db_.get(), o));
+  ASSERT_TRUE(verdict->WaitFor("\"event\": \"done\""));
+  LiveTuneStatus status;
+  ASSERT_OK(GetLiveTuneStatus(db_.get(), &status));
+  EXPECT_EQ(status.outcome, "kept");
+  EXPECT_FALSE(db_->GetOptions().memtable_whole_key_filtering);
+}
+
+TEST_F(LiveTunerTest, BoolOptionThroughAnyOptionIsStillApplied) {
+  // Without intent bounds a bool goes to SetOptions() as is; it is not read
+  // as a number, so the move from true to false is not a move to 0.
+  Options options = CurrentOptions();
+  options.memtable_whole_key_filtering = true;
+  Reopen(options);
+  auto verdict =
+      std::make_shared<TestVerdict>(true, [this](DB*, LiveTuneMetrics* m) {
+        (*m)["latency"] =
+            db_->GetOptions().memtable_whole_key_filtering ? 100 : 80;
+      });
+  LiveTuneOptions o = TuneOptions(
+      std::make_shared<TestAdvisor>(std::map<std::string, std::string>{
+          {"memtable_whole_key_filtering", "false"}}),
+      verdict);
+  o.intent.allowed_options = {{kLiveTuneAnyOption, {0, 0}}};
+  ASSERT_OK(StartLiveTuneCycle(db_.get(), o));
+  ASSERT_TRUE(verdict->WaitFor("\"event\": \"done\""));
+  LiveTuneStatus status;
+  ASSERT_OK(GetLiveTuneStatus(db_.get(), &status));
+  EXPECT_EQ(status.outcome, "kept");
+  EXPECT_FALSE(db_->GetOptions().memtable_whole_key_filtering);
 }
 
 TEST_F(LiveTunerTest, AnyOptionAllowsEveryMutableOption) {

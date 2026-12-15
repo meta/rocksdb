@@ -959,6 +959,49 @@ class IterKey {
     std::swap(key_slices_, other.key_slices_);
   }
 
+  // Makes this IterKey hold the key of `other`, in the same format (user key
+  // or internal key). A caller uses it when it is about to overwrite `other`
+  // and wants to keep the current key. A copy costs more for a long key, and
+  // Swap() costs more for every key, because it also exchanges the secondary
+  // buffers and key_slices_. This method moves a heap buffer instead of
+  // copying it:
+  // - A pinned key (one that points to external memory) is shared by pointer.
+  // - A key in a heap buffer of `other` moves with its buffer. `other` gets
+  //   this IterKey's heap buffer, or its own inline buffer, and an empty user
+  //   key.
+  // - A key in an inline or secondary buffer of `other` is copied. Such a key
+  //   is at most kInlineBufferSize bytes, except in the secondary buffer.
+  // In the pinned and copied cases `other` keeps its key. The secondary
+  // buffers and key_slices_ stay with their owners. The format is kept, so an
+  // empty key in internal format (for example, after Clear() on an internal
+  // key) stays an empty internal key, and its user key is never decoded.
+  void TakeKeyFrom(IterKey& other) {
+    const size_t size = other.key_size_;
+    is_user_key_ = other.is_user_key_;
+    if (other.IsKeyPinned()) {
+      key_ = other.key_;
+    } else if (other.key_ == other.buf_ && other.buf_ != other.space_) {
+      if (buf_ != space_) {
+        std::swap(buf_, other.buf_);
+        std::swap(buf_size_, other.buf_size_);
+      } else {
+        buf_ = other.buf_;
+        buf_size_ = other.buf_size_;
+        other.buf_ = other.space_;
+        other.buf_size_ = kInlineBufferSize;
+      }
+      key_ = buf_;
+      other.key_ = other.buf_;
+      other.key_size_ = 0;
+      other.is_user_key_ = true;
+    } else {
+      EnlargeBufferIfNeeded(size);
+      memcpy(buf_, other.key_, size);
+      key_ = buf_;
+    }
+    key_size_ = size;
+  }
+
  private:
   char* buf_;
   const char* key_;

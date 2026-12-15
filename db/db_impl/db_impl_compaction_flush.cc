@@ -5731,6 +5731,32 @@ Status DBImpl::BackgroundCompaction(
     }
     NotifyOnCompactionPreCommit(c->column_family_data(), c.get(), status,
                                 compaction_job_stats, job_context->job_id);
+
+    // A size-based FIFO drop takes files from the last non-empty level, which
+    // has nothing below it. A TTL drop takes the oldest L0 files, so with only
+    // L0 their point tombstones hide nothing that stays. But a FIFO column
+    // family that is migrating from level or universal compaction still has
+    // files below L0, and a TTL drop removes expired L0 files without looking
+    // at them. Older keys in those files then come back, so the drop is
+    // protected like DeleteFilesInRanges() (see
+    // RaiseVersionBarrierAfterFileDrop()). The lock is taken after the
+    // listener calls above, which release the DB mutex and run user code, so
+    // that conversions are refused only while the drop changes the files.
+    //
+    // The lock order is ingest_sst_lock, then the DB mutex. A try never waits,
+    // so it is safe with the DB mutex held. If a conversion holds the lock, the
+    // drop releases the DB mutex while it waits, which is at most one memtable
+    // insert. That is safe: the input files are marked being_compacted, the
+    // compaction references its input Version, and LogAndApply() releases the
+    // DB mutex anyway.
+    port::RWMutex& ingest_sst_lock =
+        c->column_family_data()->GetIngestSstLock();
+    if (!ingest_sst_lock.TryReadLock()) {
+      mutex_.Unlock();
+      TEST_SYNC_POINT("DBImpl::BackgroundCompaction:WaitForIngestSstLock");
+      ingest_sst_lock.ReadLock();
+      mutex_.Lock();
+    }
     status = versions_->LogAndApply(
         c->column_family_data(), read_options, write_options, c->edit(),
         &mutex_, directories_.GetDbDir(),
@@ -5743,6 +5769,10 @@ Status DBImpl::BackgroundCompaction(
     InstallSuperVersionAndScheduleWork(
         c->column_family_data(), job_context->superversion_contexts.data(),
         /*defer_snapshot_refresh=*/false);
+    if (status.ok()) {
+      RaiseVersionBarrierAfterFileDrop(c->column_family_data());
+    }
+    ingest_sst_lock.ReadUnlock();
     ROCKS_LOG_BUFFER(log_buffer, "[%s] Deleted %d files\n",
                      c->column_family_data()->GetName().c_str(),
                      c->num_input_files(0));

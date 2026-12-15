@@ -462,6 +462,27 @@ class DBCrashTestTest(unittest.TestCase):
             self.assertEqual(0, params["test_secondary"]())
             self.assertEqual(1, params["test_secondary"]())
 
+    def test_cpu_corruption_verification_disables_atomic_replace(self):
+        db_crashtest = self.load_db_crashtest()
+        args = self.build_mode_args("blackbox")
+
+        params = db_crashtest.gen_cmd_params(
+            args, ["--verify_cpu_corruption_dir=/tmp/cpu_corruption"]
+        )
+        self.assertEqual(0, params["atomic_replace_on_close"])
+
+        # Without the argument, the mode stays random.
+        params = db_crashtest.gen_cmd_params(args, [])
+        with mock.patch.object(db_crashtest.random, "choice", return_value=1):
+            self.assertEqual(1, params["atomic_replace_on_close"]())
+
+        # An explicit request is kept, and db_stress reports the conflict.
+        args = self.build_mode_args("blackbox", atomic_replace_on_close=1)
+        params = db_crashtest.gen_cmd_params(
+            args, ["--verify_cpu_corruption_dir=/tmp/cpu_corruption"]
+        )
+        self.assertNotEqual(0, params["atomic_replace_on_close"])
+
     def test_manifest_options_tracking_is_randomized_per_invocation(self):
         db_crashtest = self.load_db_crashtest()
         choose_tracking = db_crashtest.default_params[
@@ -1196,6 +1217,7 @@ class DBCrashTestTest(unittest.TestCase):
             {"write_fault_one_in": 0},
             {"exclude_wal_from_write_fault_injection": 1},
             {"enable_blob_direct_write": 1},
+            {"atomic_replace_on_close": 1},
         ]:
             with self.subTest(explicit_opt_out=explicit_opt_out):
                 args = self.build_mode_args(

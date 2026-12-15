@@ -1001,7 +1001,8 @@ class DBImpl : public DB
                                SequenceNumber snapshot_seq, const Slice& key,
                                LazyWideColumns* result);
 
-  // If `snapshot` == kMaxSequenceNumber, set a recent one inside the file.
+  // `snapshot` is the read sequence number. NewIterator() gets it for a read
+  // without a snapshot from ReadIteratorSequence().
   ArenaWrappedDBIter* NewIteratorImpl(const ReadOptions& options,
                                       ColumnFamilyHandleImpl* cfh,
                                       SuperVersion* sv, SequenceNumber snapshot,
@@ -1015,6 +1016,13 @@ class DBImpl : public DB
     } else {
       return versions_->LastPublishedSequence();
     }
+  }
+
+  // Returns the highest sequence number that a read without a snapshot, or a
+  // snapshot created now, can read at. With seq_per_batch and two_write_queues,
+  // either LastSequence() or GetLastPublishedSequence() can be the larger.
+  SequenceNumber LastReadableSequence() const {
+    return std::max(versions_->LastSequence(), GetLastPublishedSequence());
   }
 
   // REQUIRES: joined the main write queue if two_write_queues is disabled, and
@@ -1278,6 +1286,84 @@ class DBImpl : public DB
 
   // Un-reference the super version and clean it up if it is the last reference.
   void CleanupSuperVersion(SuperVersion* sv);
+
+  // Returns true if `sv` misses a file ingestion of `cfd`: the Version (the
+  // list of SST files) of `sv` is older than the Version that the latest
+  // successful ingestion of `cfd` installed. The ingestion records that
+  // Version number also when it assigns no new sequence number. This is the
+  // Version number, not the SuperVersion number that Iterator::Refresh()
+  // compares.
+  //
+  // Background: a SuperVersion references the memtables and the Version of a
+  // column family. A read without a snapshot that references the SuperVersion
+  // of one column family (Get(), NewIterator(), a Refresh() that rebuilds the
+  // iterator, and the single column family path of MultiCFSnapshot())
+  // references its SuperVersion first and reads the sequence number after
+  // that. This order is the pin-first rule: the referenced SuperVersion keeps
+  // every key version that a later sequence number can need, so a flush or a
+  // compaction cannot drop data that the read needs. A file ingestion between
+  // the two steps can give the read the ingested files' sequence number while
+  // its SuperVersion does not have the files. The read then sees writes made
+  // after the ingestion, but not the ingested files. For example, it applies a
+  // merge operand written after the ingestion to the value from before it.
+  // With read-path range tombstone conversion (see
+  // min_tombstones_for_range_conversion), the read could also see part of the
+  // ingestion: a range tombstone that a newer iterator inserted at that
+  // sequence number into the shared active memtable, but not the rest of the
+  // ingested files.
+  //
+  // Contract: a read calls this function after it has its sequence number.
+  // While it returns true, the read calls ReplaceSuperVersionMissingIngestion()
+  // and reads its sequence number again, which keeps the pin-first rule. A
+  // multi column family read does not call it: it reads its sequence number
+  // before it references its SuperVersions, and ingestion_state_counter_ makes
+  // it retry when an ingestion was installed during the try (see
+  // MultiCFSnapshot()).
+  // Get() skips the check in a column family without a merge operator (see
+  // GetImpl()).
+  static bool SuperVersionMissesIngestion(const ColumnFamilyData& cfd,
+                                          const SuperVersion& sv) {
+    return sv.current->GetVersionNumber() < cfd.GetLastIngestVersionNumber();
+  }
+
+  // Releases `sv` with CleanupSuperVersion() and returns a new reference to
+  // the current SuperVersion of `cfd`. It takes the DB mutex, which the
+  // ingestion holds from before it publishes its sequence numbers until it
+  // installs its SuperVersion, so the new SuperVersion has every ingestion
+  // whose sequence numbers were published before the call. The caller must
+  // read its sequence number again after this call (see
+  // SuperVersionMissesIngestion()).
+  SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
+                                                    SuperVersion* sv);
+
+  // DeleteFilesInRanges() and FIFO compaction drop SST files of `cfd` without
+  // a new sequence number. A dropped file can hold point tombstones that hide
+  // older keys in a lower level, and those keys come back after the drop. An
+  // iterator whose Version still has the dropped file sees the deletes. With
+  // min_tombstones_for_range_conversion, it could convert them into a range
+  // tombstone in the active memtable after the drop, which would delete the
+  // keys again for every later read.
+  //
+  // So a drop holds `cfd`'s ingest_sst_lock (read mode) from before its
+  // LogAndApply() until after it calls this function. This function raises
+  // the Version barrier of the active memtable to the current Version, and
+  // the memtable then refuses a conversion from an iterator with an older
+  // Version (see MemTable::AddLogicallyRedundantRangeTombstone()). A
+  // conversion takes the same lock (write mode, try only), so it runs either
+  // before the drop or after the barrier is raised. A conversion before the
+  // drop is fine: every read after the drop sees its range tombstone, so no
+  // read sees the keys come back and then go away again.
+  //
+  // The barrier goes to the memtable that is active now. A memtable switch
+  // while LogAndApply() released the DB mutex can have made a newer memtable
+  // active, and an iterator can pair that memtable with a Version from before
+  // the drop. Older memtables are immutable and take no conversion. The
+  // current Version can be newer than the one with the drop, which refuses a
+  // few more conversions than needed.
+  //
+  // REQUIRES: the DB mutex is held, the caller holds `cfd`'s ingest_sst_lock,
+  // and the SuperVersion with the drop is installed.
+  void RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd);
 
   // Un-reference the super version and return it to thread local cache if
   // needed. If it is the last reference of the super version. Clean it up
@@ -1947,9 +2033,36 @@ class DBImpl : public DB
   Status WriteOptionsFile(const WriteOptions& write_options,
                           bool db_mutex_already_held);
 
-  // Writes, renames, and directory-syncs an OPTIONS snapshot, but does not
-  // publish it in VersionSet. The caller must either commit its file number in
-  // MANIFEST or leave it as an unreferenced orphan.
+  // Writes and verifies a new OPTIONS file and syncs the DB directory, but
+  // does not record its file number (see Recording below).
+  //
+  // Write paths. When the file system does not support atomic replace on
+  // close (FileSystem::SupportsAtomicReplaceOnClose()), the file is written
+  // under a temp name, read back and verified, then renamed (two file
+  // numbers), so it becomes visible only after the verify. When it does, the
+  // serialized text is verified in memory first, then the file is written
+  // under its final name and becomes visible at Close() (one file number).
+  //
+  // Errors. After a failure, the file this function created is deleted. All
+  // deletes are best effort, and a failed delete leaves the file. For a
+  // temp-file write, the writer deletes the temp name. The new OPTIONS file
+  // can still stay: when the directory sync after the rename fails, or when a
+  // rename takes effect but returns an error. For a direct write, this
+  // function deletes the final file and, after a successful delete, syncs the
+  // DB directory. If that sync fails, the deleted file can come back after a
+  // power loss.
+  //
+  // Recording. After this function succeeds, the caller records the file
+  // number: with track_options_file_number_in_manifest through a MANIFEST edit,
+  // otherwise directly in VersionSet. If recording fails, the file stays on
+  // disk as an unrecorded OPTIONS file.
+  //
+  // Selection. LoadLatestOptions() can pick an unrecorded file that stays on
+  // disk. With no OPTIONS file number committed in the MANIFEST,
+  // it picks the highest-numbered OPTIONS file. With a committed number, it
+  // usually picks the committed file, but a newer file written with tracking
+  // turned off can win, and a missing committed file falls back to another
+  // file. VersionSet::ResolveOptionsFileNumber() has the full rules.
   Status PersistOptionsFile(const WriteOptions& write_options,
                             const DBOptions& db_options,
                             const std::vector<std::string>& cf_names,
@@ -1973,9 +2086,6 @@ class DBImpl : public DB
   // The following two functions can only be called when:
   // 1. WriteThread::Writer::EnterUnbatched() is used.
   // 2. db_mutex is NOT held
-  Status RenameTempFileToOptionsFile(const std::string& file_name,
-                                     uint64_t options_file_number,
-                                     uint64_t* options_file_size);
   void MaybeDeleteObsoleteOptionsFiles();
   Status DeleteObsoleteOptionsFiles(bool schedule_only);
 
@@ -2381,6 +2491,7 @@ class DBImpl : public DB
   friend class WriteUnpreparedTxn;
   friend class FileIngestionHandleImpl;
 
+  friend class ArenaWrappedDBIter;
   friend class ForwardIterator;
   friend struct SuperVersion;
   friend class CompactedDBImpl;
@@ -2419,6 +2530,16 @@ class DBImpl : public DB
   void RegisterBlobDirectWriteColumnFamily();
   // Decrements the DB-level count of live blob direct-write column families.
   void UnregisterBlobDirectWriteColumnFamily();
+
+  // For NewIterator() without a snapshot: sets *snapshot to the last sequence
+  // number, read after the caller referenced *sv, and replaces *sv while it
+  // misses an ingestion (see SuperVersionMissesIngestion()). It checks each
+  // new SuperVersion with FailIfTableFilterWithRangeConversion() and, with a
+  // read timestamp, FailIfReadCollapsedHistory(), and returns their error. *sv
+  // stays referenced in all cases, and the caller releases it.
+  Status ReadIteratorSequence(const ReadOptions& read_options,
+                              ColumnFamilyData* cfd, SuperVersion** sv,
+                              SequenceNumber* snapshot);
 
   struct CompactionState;
   struct PrepickedCompaction;
@@ -3582,12 +3703,10 @@ class DBImpl : public DB
   // next open counts that empty file as a WAL, so the markers must count it
   // too.
   //
-  // Limit: when every CF has unflushed data at close, this writes nothing. The
-  // next open with avoid_flush_during_recovery, and with the WAL files in a DB
-  // path, can then still write one NextFileNumber edit, because files created
-  // after the last MANIFEST write (such as the WAL that the previous open
-  // created, or a precreated WAL) have numbers above the NextFileNumber in the
-  // MANIFEST.
+  // When this writes no marker (for example, every CF has unflushed data), it
+  // can still write a NextFileNumber edit. The goal is to avoid a separate
+  // NextFileNumber edit at the next open. The function body says when the edit
+  // is skipped, and when the next open writes the MANIFEST anyway.
   Status MaybeWriteWalMarkersToManifestOnClose(uint64_t precreated_wal_number);
 
   Status CloseHelper();
@@ -4003,6 +4122,7 @@ class DBImpl : public DB
   // (i.e. whenever a flush is done, even if it didn't make any progress)
   // * whenever there is an error in background purge, flush or compaction
   // * whenever num_running_ingest_file_ goes to 0.
+  // * whenever ingestion_state_counter_ becomes even.
   // * whenever pending_purge_obsolete_files_ goes to 0.
   // * whenever disable_delete_obsolete_files_ goes to 0.
   // * whenever SetOptions successfully updates options.
@@ -4450,6 +4570,27 @@ class DBImpl : public DB
   // Number of FileIngestionHandle objects produced by PrepareFileIngestion()
   // that have not been committed or destroyed yet.
   std::atomic<uint32_t> num_outstanding_prepared_ingestions_{0};
+
+  // Counts the start and the end of each successful ingestion install, so it is
+  // odd while an install is in progress. It goes up by 1 when a successful
+  // ingestion commit starts to install its files, and by 1 again when that
+  // install is done. Preparing an ingestion, and a commit that fails or is
+  // rejected, do not change it.
+  //
+  // A multi column family read without a snapshot (MultiCFSnapshot()) uses it
+  // to tell whether an ingestion may have changed what the read sees. The
+  // install starts in the MANIFEST write callback of the commit, under the DB
+  // mutex and in the same critical section that makes the ingestion's
+  // Versions current. That is before any thread can install a SuperVersion
+  // with the ingested files, also when another job (for example a compaction)
+  // leads the MANIFEST write group and installs its own column family's
+  // SuperVersion first. The install ends under the DB mutex, after the
+  // ingestion has published its sequence numbers and installed the
+  // SuperVersions of all its column families; then bg_cv_ is signaled. Only
+  // the ingestion that holds the write thread changes it, so at most one
+  // ingestion is installed at a time. MultiCFSnapshot() explains why a read
+  // needs it and how it uses it.
+  std::atomic<uint64_t> ingestion_state_counter_{0};
 
   WalManager wal_manager_;
 

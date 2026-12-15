@@ -434,6 +434,21 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         response.scheduled_job_id, &compaction_result_binary);
   }
 
+  auto notify_installation = [&](CompactionServiceJobStatus job_status,
+                                 const Status& install_status) {
+    db_options_.compaction_service->OnInstallationWithStatus(
+        response.scheduled_job_id, job_status, install_status);
+    install_status.PermitUncheckedError();
+  };
+  auto fail_installation = [&](const Status& install_status) {
+    ROCKS_LOG_WARN(db_options_.info_log,
+                   "[%s] [JOB %d] Failed to install remote compaction "
+                   "result: %s",
+                   compaction->column_family_data()->GetName().c_str(), job_id_,
+                   install_status.ToString().c_str());
+    notify_installation(CompactionServiceJobStatus::kFailure, install_status);
+  };
+
   if (compaction_status != CompactionServiceJobStatus::kSuccess) {
     ROCKS_LOG_ERROR(
         db_options_.info_log,
@@ -489,8 +504,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
       sub_compact->status =
           Status::Corruption(std::string("Invalid remote compaction ") +
                              decline_reason + " decline");
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
     ROCKS_LOG_WARN(db_options_.info_log,
@@ -498,8 +512,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
                    "falling back to local compaction",
                    compaction->column_family_data()->GetName().c_str(), job_id_,
                    decline_reason);
-    db_options_.compaction_service->OnInstallation(
-        response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
+    notify_installation(CompactionServiceJobStatus::kUseLocal,
+                        compaction_result.status);
     return CompactionServiceJobStatus::kUseLocal;
   }
 
@@ -541,8 +555,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
                    compaction->column_family_data()->GetName().c_str(), job_id_,
                    s.ToString().c_str());
     compaction_result.status.PermitUncheckedError();
-    db_options_.compaction_service->OnInstallation(
-        response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
+    notify_installation(CompactionServiceJobStatus::kUseLocal, s);
     return CompactionServiceJobStatus::kUseLocal;
   }
 
@@ -563,8 +576,10 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
                    compaction->column_family_data()->GetName().c_str(),
                    job_id_);
     compaction_result.status.PermitUncheckedError();
-    db_options_.compaction_service->OnInstallation(
-        response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
+    notify_installation(
+        CompactionServiceJobStatus::kUseLocal,
+        Status::Incomplete("Remote compaction returned proximal-level output, "
+                           "but this compaction has no proximal level"));
     return CompactionServiceJobStatus::kUseLocal;
   }
   sub_compact->status = compaction_result.status;
@@ -574,8 +589,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
                    "%s",
                    compaction->column_family_data()->GetName().c_str(), job_id_,
                    sub_compact->status.ToString().c_str());
-    db_options_.compaction_service->OnInstallation(
-        response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+    notify_installation(CompactionServiceJobStatus::kFailure,
+                        sub_compact->status);
     return CompactionServiceJobStatus::kFailure;
   }
 
@@ -589,8 +604,10 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
                    "acknowledgment; falling back to local compaction",
                    compaction->column_family_data()->GetName().c_str(),
                    job_id_);
-    db_options_.compaction_service->OnInstallation(
-        response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
+    notify_installation(
+        CompactionServiceJobStatus::kUseLocal,
+        Status::Incomplete("Remote compaction filter order acknowledgment "
+                           "does not match the primary request"));
     return CompactionServiceJobStatus::kUseLocal;
   }
 
@@ -601,8 +618,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
                    "result: %s; falling back to local compaction",
                    compaction->column_family_data()->GetName().c_str(), job_id_,
                    reason.c_str());
-    db_options_.compaction_service->OnInstallation(
-        response.scheduled_job_id, CompactionServiceJobStatus::kUseLocal);
+    notify_installation(CompactionServiceJobStatus::kUseLocal,
+                        Status::Incomplete(reason));
     return CompactionServiceJobStatus::kUseLocal;
   };
 
@@ -754,8 +771,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         return decline_blob_result("blob file is missing from worker output");
       }
       sub_compact->status = source_exists;
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
     const Status validation_status = ValidateRemoteBlobFile(
@@ -763,8 +779,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     if (!validation_status.ok()) {
       if (validation_status.IsIOError()) {
         sub_compact->status = validation_status;
-        db_options_.compaction_service->OnInstallation(
-            response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+        fail_installation(sub_compact->status);
         return CompactionServiceJobStatus::kFailure;
       }
       return decline_blob_result(validation_status.ToString());
@@ -778,8 +793,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     }
     if (!exists.IsNotFound()) {
       sub_compact->status = exists;
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
   }
@@ -940,16 +954,14 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
       const Status cleanup_status = cleanup_installed_blob_files();
       if (!cleanup_status.ok()) {
         sub_compact->status = cleanup_status;
-        db_options_.compaction_service->OnInstallation(
-            response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+        fail_installation(sub_compact->status);
         return CompactionServiceJobStatus::kFailure;
       }
       if (s.subcode() == Status::SubCode::kSpaceLimit) {
         return decline_blob_result(s.ToString());
       }
       sub_compact->status = s;
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
   }
@@ -977,8 +989,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         const Status cleanup_status = cleanup_installed_blob_files();
         if (!cleanup_status.ok()) {
           sub_compact->status = cleanup_status;
-          db_options_.compaction_service->OnInstallation(
-              response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+          fail_installation(sub_compact->status);
           return CompactionServiceJobStatus::kFailure;
         }
         return decline_blob_result(
@@ -991,8 +1002,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
           s = cleanup_status;
         }
         sub_compact->status = s;
-        db_options_.compaction_service->OnInstallation(
-            response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+        fail_installation(sub_compact->status);
         return CompactionServiceJobStatus::kFailure;
       }
     }
@@ -1024,6 +1034,10 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     auto tgt_file = TableFileName(compaction->immutable_options().cf_paths,
                                   file_num, compaction->output_path_id());
     s = fs_->RenameFile(src_file, tgt_file, IOOptions(), nullptr);
+    TEST_SYNC_POINT_CALLBACK(
+        "CompactionJob::ProcessKeyValueCompactionWithCompactionService:"
+        "AfterSstFileRename",
+        &s);
     if (!s.ok()) {
       cleanup_installed_sst_files();
       const Status cleanup_status = cleanup_installed_blob_files();
@@ -1031,8 +1045,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         s = cleanup_status;
       }
       sub_compact->status = s;
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
 
@@ -1056,8 +1069,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         s = cleanup_status;
       }
       sub_compact->status = s;
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
     assert(file_size > 0);
@@ -1102,8 +1114,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
     const Status cleanup_status = cleanup_installed_blob_files();
     if (!cleanup_status.ok()) {
       sub_compact->status = cleanup_status;
-      db_options_.compaction_service->OnInstallation(
-          response.scheduled_job_id, CompactionServiceJobStatus::kFailure);
+      fail_installation(sub_compact->status);
       return CompactionServiceJobStatus::kFailure;
     }
     return decline_blob_result(aggregate_garbage_error);
@@ -1139,8 +1150,7 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   RecordTick(stats_, REMOTE_COMPACT_READ_BYTES, compaction_result.bytes_read);
   RecordTick(stats_, REMOTE_COMPACT_WRITE_BYTES,
              compaction_result.bytes_written);
-  db_options_.compaction_service->OnInstallation(
-      response.scheduled_job_id, CompactionServiceJobStatus::kSuccess);
+  notify_installation(CompactionServiceJobStatus::kSuccess, Status::OK());
   return CompactionServiceJobStatus::kSuccess;
 }
 

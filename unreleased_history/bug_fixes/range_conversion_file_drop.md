@@ -1,0 +1,1 @@
+Fixed a bug where, with `min_tombstones_for_range_conversion`, an iterator created before `DeleteFilesInRange(s)()` or a FIFO compaction dropped a file could hide, from all later reads, older keys that the drop had made visible again.

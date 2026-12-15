@@ -470,6 +470,8 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
         version_set_->manifest_file_number_;
     version_set_->next_file_number_.store(version_edit_params_.GetNextFile() +
                                           1);
+    version_set_->committed_next_file_number_ =
+        version_edit_params_.GetNextFile();
     SequenceNumber last_seq = version_edit_params_.GetLastSequence();
     assert(last_seq != kMaxSequenceNumber);
     if (last_seq != kMaxSequenceNumber &&

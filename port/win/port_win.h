@@ -64,7 +64,7 @@ using ssize_t = SSIZE_T;
 
 namespace ROCKSDB_NAMESPACE {
 
-#define PREFETCH(addr, rw, locality)
+#define PREFETCH(addr, rw, locality) ((void)sizeof(addr))
 
 extern const bool kDefaultToAdaptiveMutex;
 

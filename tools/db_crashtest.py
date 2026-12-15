@@ -537,6 +537,10 @@ default_params = {
     "write_fault_one_in": lambda: random.choice([0, 128, 1000]),
     "exclude_wal_from_write_fault_injection": 0,
     "file_scope_wal_write_faults": 0,
+    # Run about 1 in 4 crash tests on a file system that supports
+    # FileOpenContract::kAtomicReplaceOnClose, so that CURRENT, IDENTITY and
+    # OPTIONS files are written directly instead of through a temp file.
+    "atomic_replace_on_close": lambda: random.choice([0, 0, 0, 1]),
     "open_metadata_write_fault_one_in": lambda: random.choice([0, 0, 8]),
     "open_metadata_read_fault_one_in": lambda: random.choice([0, 0, 8]),
     "open_write_fault_one_in": lambda: random.choice([0, 0, 16]),
@@ -1546,6 +1550,23 @@ def resolve_inplace_update_support(params, args, unknown_params):
         params["inplace_update_support"] = 0
 
 
+def resolve_atomic_replace_on_close(params, args, unknown_params):
+    # db_stress rejects --atomic_replace_on_close together with
+    # --verify_cpu_corruption_dir (see ValidateAtomicReplaceOnCloseFlags() in
+    # db_stress_tool.cc). This script does not parse --verify_cpu_corruption_dir;
+    # it reaches db_stress only as an unknown argument. So turn the random mode
+    # off when that argument is present, unless the mode was requested
+    # explicitly.
+    if getattr(args, "atomic_replace_on_close", None) is not None:
+        return
+    if any(
+        arg == "--verify_cpu_corruption_dir"
+        or arg.startswith("--verify_cpu_corruption_dir=")
+        for arg in (unknown_params or [])
+    ):
+        params["atomic_replace_on_close"] = 0
+
+
 def finalize_and_sanitize(src_params):
     dest_params = {k: v() if callable(v) else v for (k, v) in src_params.items()}
     apply_cache_and_write_buffer_size_multiplier(dest_params)
@@ -2317,6 +2338,8 @@ def finalize_and_sanitize(src_params):
         dest_params["open_metadata_write_fault_one_in"] = 0
         dest_params["open_read_fault_one_in"] = 0
         dest_params["open_write_fault_one_in"] = 0
+        # See ValidateAtomicReplaceOnCloseFlags() in db_stress_tool.cc.
+        dest_params["atomic_replace_on_close"] = 0
 
     if dest_params.get("num_dbs", 1) > 1:
         # These features assume a single DB instance.
@@ -2495,6 +2518,7 @@ def gen_cmd_params(args, unknown_params=None):
         "open_read_fault_one_in",
         "open_write_fault_one_in",
         "inplace_update_support",
+        "atomic_replace_on_close",
     ]
     has_explicit_file_scope_conflict = any(
         getattr(args, flag, None) not in (None, 0)
@@ -2532,6 +2556,7 @@ def gen_cmd_params(args, unknown_params=None):
         apply_liveness_remote_defaults(params, args)
         params.update(no_fault_injection_params)
     resolve_inplace_update_support(params, args, unknown_params)
+    resolve_atomic_replace_on_close(params, args, unknown_params)
 
     # DB paths must not change between the crash and recovery processes.
     wbm_flush_policy = params["wbm_flush_policy"]

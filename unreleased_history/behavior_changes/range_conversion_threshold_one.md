@@ -1,0 +1,1 @@
+`min_tombstones_for_range_conversion` = 1 is now rejected with InvalidArgument, at DB open and by `SetOptions()`. Use 0 to turn conversion off, or a value of at least 2. A run of one point tombstone gains nothing from a conversion, and it could insert an empty range tombstone.

@@ -1,0 +1,1 @@
+Fixed reverse iteration (`Prev()`, `SeekForPrev()`, `SeekToLast()`) with user-defined timestamps and blob files, which returned `Corruption: Key mismatch when reading blob` for a key whose newest versions were merge operands with newer timestamps than its base value in a blob file.
