@@ -9291,6 +9291,55 @@ TEST_F(ExternalTableTest, BasicModeGlobalSeqnoAcrossLevels) {
       {"a", "new-a"}, {"b", "new-b"}, {"c", "old-c"}};
   ASSERT_EQ(actual, expected);
 
+  {
+    ReadOptions pinned_read_options;
+    pinned_read_options.pin_data = true;
+    const std::vector<std::pair<std::string, Slice>> expected_reverse = {
+        {"c", "old-c"}, {"b", "new-b"}, {"a", "new-a"}};
+    bool pin_values = true;
+    size_t pin_requests = 0;
+    SyncPoint* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("SimpleExternalTableIterator::PinValue", [&](void* arg) {
+      ++pin_requests;
+      *static_cast<bool*>(arg) = pin_values;
+    });
+    sync->EnableProcessing();
+    Defer cleanup_sync_point([sync] {
+      sync->DisableProcessing();
+      sync->ClearAllCallBacks();
+    });
+    for (bool pin : {true, false}) {
+      SCOPED_TRACE(pin);
+      pin_values = pin;
+      iterator.reset(db_->NewIterator(pinned_read_options));
+      iterator->SeekToFirst();
+      ASSERT_TRUE(iterator->Valid());
+      Slice forward_value = iterator->value();
+      std::string property;
+      ASSERT_OK(
+          iterator->GetProperty("rocksdb.iterator.is-value-pinned", &property));
+      EXPECT_EQ(property, pin ? "1" : "0");
+
+      std::vector<std::pair<std::string, Slice>> pinned_entries;
+      for (iterator->SeekToLast(); iterator->Valid(); iterator->Prev()) {
+        const size_t requests_before_query = pin_requests;
+        ASSERT_OK(iterator->GetProperty("rocksdb.iterator.is-value-pinned",
+                                        &property));
+        EXPECT_EQ(property, pin ? "1" : "0");
+        EXPECT_EQ(pin_requests, requests_before_query);
+        if (pin) {
+          pinned_entries.emplace_back(iterator->key().ToString(),
+                                      iterator->value());
+        }
+      }
+      ASSERT_OK(iterator->status());
+      if (pin) {
+        EXPECT_EQ(forward_value, "new-a");
+        EXPECT_EQ(pinned_entries, expected_reverse);
+      }
+    }
+  }
+
   actual.clear();
   iterator.reset(db_->NewIterator(snapshot_read_options));
   for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
@@ -9351,6 +9400,81 @@ TEST_F(ExternalTableTest, BasicModeGlobalSeqnoAcrossLevels) {
   ASSERT_EQ(Get("a"), "NOT_FOUND");
   ASSERT_EQ(Get("b"), "new-b");
   ASSERT_EQ(Get("c"), "old-c");
+}
+
+TEST_F(ExternalTableTest, FullModeReverseIterationPinsReseekedValues) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  // Reseek before reading any value, so only the reseek can pin the result.
+  options.max_sequential_skip_in_iterations = 0;
+  options.statistics = CreateDBStatistics();
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  options.merge_operator = MergeOperators::CreateMaxOperator();
+  Reopen(options);
+
+  ASSERT_OK(Put("a", "first"));
+  ASSERT_OK(Put("b", "z-base"));
+  ASSERT_OK(Put("c", "old-c"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("b", "a-operand"));
+  ASSERT_OK(Put("c", "new-c"));
+  ASSERT_OK(Flush());
+
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"c", "new-c"}, {"b", "z-base"}, {"a", "first"}};
+  bool pin_values = true;
+  size_t pins = 0;
+  size_t cleanups = 0;
+  SyncPoint* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("SimpleExternalTableIterator::PinValue", [&](void* arg) {
+    *static_cast<bool*>(arg) = pin_values;
+    if (pin_values) {
+      ++pins;
+    }
+  });
+  sync->SetCallBack("SimpleExternalTableIterator::ReleaseValue",
+                    [&](void*) { ++cleanups; });
+  sync->EnableProcessing();
+  Defer cleanup_sync_point([sync] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  for (bool pin : {true, false}) {
+    SCOPED_TRACE(pin);
+    pin_values = pin;
+    pins = 0;
+    cleanups = 0;
+    const uint64_t reseeks =
+        options.statistics->getTickerCount(NUMBER_OF_RESEEKS_IN_ITERATION);
+    std::vector<std::pair<std::string, std::string>> actual;
+    std::unique_ptr<Iterator> iterator(db_->NewIterator(ReadOptions()));
+    iterator->SeekToLast();
+    EXPECT_GT(
+        options.statistics->getTickerCount(NUMBER_OF_RESEEKS_IN_ITERATION),
+        reseeks);
+    if (pin) {
+      EXPECT_GT(pins, cleanups);
+    }
+    for (; iterator->Valid(); iterator->Prev()) {
+      actual.emplace_back(iterator->key().ToString(),
+                          iterator->value().ToString());
+    }
+    ASSERT_OK(iterator->status());
+    EXPECT_EQ(actual, expected);
+    if (pin) {
+      EXPECT_GT(cleanups, 0);
+    } else {
+      EXPECT_EQ(pins, 0);
+    }
+    iterator.reset();
+    EXPECT_EQ(pins, cleanups);
+  }
 }
 
 TEST_P(ExternalTablePointReadTest, FullModeLiveWritesAndCompaction) {

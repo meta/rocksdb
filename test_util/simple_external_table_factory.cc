@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 #include "db/dbformat.h"
@@ -53,18 +54,18 @@ class SimpleExternalTableIterator final : public ExternalTableIteratorBase {
   void SeekToFirst() override {
     if (scan_options_ != nullptr) {
       status_ = Status::InvalidArgument();
-      position_ = entries_.size();
+      SetPosition(entries_.size());
     } else if (status_.ok()) {
-      position_ = entries_.empty() ? entries_.size() : 0;
+      SetPosition(entries_.empty() ? entries_.size() : 0);
     }
   }
 
   void SeekToLast() override {
     if (scan_options_ != nullptr) {
       status_ = Status::InvalidArgument();
-      position_ = entries_.size();
+      SetPosition(entries_.size());
     } else if (status_.ok()) {
-      position_ = entries_.empty() ? entries_.size() : entries_.size() - 1;
+      SetPosition(entries_.empty() ? entries_.size() : entries_.size() - 1);
     }
   }
 
@@ -77,19 +78,19 @@ class SimpleExternalTableIterator final : public ExternalTableIteratorBase {
                          [this](const auto& entry, const Slice& key) {
                            return comparator_->Compare(entry.first, key) < 0;
                          });
-    position_ = static_cast<size_t>(iter - entries_.begin());
+    SetPosition(static_cast<size_t>(iter - entries_.begin()));
     end_of_file_ = !Valid();
     if (scan_options_ != nullptr) {
       if (scan_index_ >= num_options_ ||
           target != scan_options_[scan_index_].range.start.value()) {
         status_ = Status::InvalidArgument();
-        position_ = entries_.size();
+        SetPosition(entries_.size());
         return;
       }
       if (Valid() && scan_options_[scan_index_].range.limit.has_value() &&
           comparator_->Compare(
               key(), scan_options_[scan_index_].range.limit.value()) >= 0) {
-        position_ = entries_.size();
+        SetPosition(entries_.size());
         end_of_file_ = false;
       }
       ++scan_index_;
@@ -105,20 +106,20 @@ class SimpleExternalTableIterator final : public ExternalTableIteratorBase {
                          [this](const Slice& key, const auto& entry) {
                            return comparator_->Compare(key, entry.first) < 0;
                          });
-    position_ = iter == entries_.begin()
+    SetPosition(iter == entries_.begin()
                     ? entries_.size()
-                    : static_cast<size_t>(iter - entries_.begin() - 1);
+                    : static_cast<size_t>(iter - entries_.begin() - 1));
   }
 
   void Next() override {
     if (Valid()) {
-      ++position_;
+      SetPosition(position_ + 1);
       end_of_file_ = !Valid();
       if (Valid() && scan_options_ != nullptr &&
           scan_options_[scan_index_ - 1].range.limit.has_value() &&
           comparator_->Compare(
               key(), scan_options_[scan_index_ - 1].range.limit.value()) >= 0) {
-        position_ = entries_.size();
+        SetPosition(entries_.size());
         end_of_file_ = false;
       }
     }
@@ -140,11 +141,35 @@ class SimpleExternalTableIterator final : public ExternalTableIteratorBase {
     if (!Valid()) {
       return;
     }
-    position_ = position_ == 0 ? entries_.size() : position_ - 1;
+    SetPosition(position_ == 0 ? entries_.size() : position_ - 1);
   }
 
   Slice key() const override { return entries_[position_].first; }
-  Slice value() const override { return entries_[position_].second; }
+  Slice value() const override {
+    if (!value_) {
+      value_ = std::make_shared<const std::string>(entries_[position_].second);
+    }
+    // The source entries survive moves. Return the copy to test value pinning.
+    return *value_;
+  }
+  bool PinValue(Cleanable& pin) const override {
+    bool pin_value = true;
+    TEST_SYNC_POINT_CALLBACK("SimpleExternalTableIterator::PinValue",
+                             &pin_value);
+    if (!pin_value) {
+      return false;
+    }
+    value();
+    auto ref = std::make_unique<ValueRef>(value_);
+    pin.RegisterCleanup(
+        [](void* ref_arg, void*) {
+          delete static_cast<ValueRef*>(ref_arg);
+          TEST_SYNC_POINT("SimpleExternalTableIterator::ReleaseValue");
+        },
+        ref.get(), nullptr);
+    std::ignore = ref.release();
+    return true;
+  }
   Status status() const override { return status_; }
   bool PrepareValue() override { return Valid(); }
   IterBoundCheck UpperBoundCheckResult() override {
@@ -160,9 +185,17 @@ class SimpleExternalTableIterator final : public ExternalTableIteratorBase {
   }
 
  private:
+  using ValueRef = std::shared_ptr<const std::string>;
+
+  void SetPosition(size_t position) {
+    position_ = position;
+    value_.reset();
+  }
+
   const SimpleExternalTableEntries& entries_;
   const CompareInterface* comparator_;
   size_t position_;
+  mutable ValueRef value_;
   const ScanOptions* scan_options_ = nullptr;
   size_t num_options_ = 0;
   size_t scan_index_ = 0;
