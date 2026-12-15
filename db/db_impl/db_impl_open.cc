@@ -821,23 +821,58 @@ Status DBImpl::Recover(
       }
     }
 
+    // A NO_WAL_INTENDED marker file (see DBOptions::track_and_verify_wals)
+    // excuses missing WALs, but only if there are no WAL files at all. A
+    // writable open finds the marker in the DB directory listing from
+    // MaybeUpdateNextFileNumber() and, after recovery, removes it even if WAL
+    // files exist, so that a leftover marker cannot excuse a later loss of all
+    // WALs. A read-only open keeps the marker and only looks for it when it
+    // could matter.
+    bool found_marker_no_wal_intended = false;
+    if (!read_only) {
+      assert(recovery_ctx != nullptr);
+      const std::vector<std::string>& db_files =
+          recovery_ctx->existing_db_files_;
+      found_marker_no_wal_intended =
+          std::find(db_files.begin(), db_files.end(), kNoWalIntendedFileName) !=
+          db_files.end();
+      recovery_ctx->found_marker_no_wal_intended_ =
+          found_marker_no_wal_intended;
+    } else if (wal_files.empty() &&
+               (immutable_db_options_.track_and_verify_wals ||
+                immutable_db_options_.track_and_verify_wals_in_manifest)) {
+      Status marker_s = env_->FileExists(NoWalIntendedFileName(dbname_));
+      if (marker_s.ok()) {
+        found_marker_no_wal_intended = true;
+      } else if (!marker_s.IsNotFound()) {
+        return marker_s;
+      }
+    }
+    const bool wals_intentionally_absent =
+        found_marker_no_wal_intended && wal_files.empty() && !is_new_db &&
+        !immutable_db_options_.UsesBestEffortsRecoveryPath();
+
     if (immutable_db_options_.track_and_verify_wals && !is_new_db &&
         !immutable_db_options_.UsesBestEffortsRecoveryPath() &&
-        wal_files.empty()) {
-      return Status::Corruption("Opening an existing DB with no WAL files");
+        wal_files.empty() && !wals_intentionally_absent) {
+      return Status::Corruption(
+          "Opening an existing DB with no WAL files and no marker file",
+          kNoWalIntendedFileName);
     }
 
-    if (immutable_db_options_.track_and_verify_wals_in_manifest) {
+    if (immutable_db_options_.track_and_verify_wals_in_manifest &&
+        !wals_intentionally_absent) {
       if (!immutable_db_options_.UsesBestEffortsRecoveryPath()) {
         // Verify WALs in MANIFEST.
         s = versions_->GetWalSet().CheckWals(env_, wal_files);
       }  // else since best effort recovery does not recover from WALs, no need
          // to check WALs.
-    } else if (!versions_->GetWalSet().GetWals().empty()) {
-      // Tracking is disabled, clear previously tracked WALs from MANIFEST,
-      // otherwise, in the future, if WAL tracking is enabled again,
-      // since the WALs deleted when WAL tracking is disabled are not persisted
-      // into MANIFEST, WAL check may fail.
+    } else if (!versions_->GetWalSet().GetWals().empty() && !read_only) {
+      // Tracking is disabled, or the tracked WALs are intentionally absent
+      // (see NO_WAL_INTENDED above), so clear previously tracked WALs from
+      // MANIFEST. Otherwise, WAL check may fail in a later open: when WAL
+      // tracking is enabled again (the WALs deleted while tracking was
+      // disabled are not persisted into MANIFEST), or when the marker is gone.
       //
       // Intentionally NOT gated by optimize_manifest_for_recovery:
       // this edit is safety-critical for a future re-enable of WAL tracking,
@@ -1068,6 +1103,30 @@ Status DBImpl::InitPersistStatsColumnFamily() {
     mutex_.Lock();
   }
   return s;
+}
+
+Status DBImpl::RemoveNoWalIntendedMarker() {
+  mutex_.AssertHeld();
+  // Make the new WAL's directory entry durable before the marker can be gone,
+  // so that a crash cannot leave the DB with neither a WAL nor the marker.
+  IOOptions io_opts;
+  io_opts.io_activity = Env::IOActivity::kDBOpen;
+  IOStatus io_s = directories_.GetWalDir()->FsyncWithDirOptions(
+      io_opts, nullptr,
+      DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+  if (io_s.ok()) {
+    io_s = fs_->DeleteFile(NoWalIntendedFileName(dbname_), io_opts, nullptr);
+  }
+  if (io_s.ok()) {
+    io_s = directories_.GetDbDir()->FsyncWithDirOptions(
+        io_opts, nullptr,
+        DirFsyncOptions(DirFsyncOptions::FsyncReason::kFileDeleted));
+  }
+  if (io_s.ok()) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log, "Removed %s marker file",
+                   kNoWalIntendedFileName.c_str());
+  }
+  return io_s;
 }
 
 Status DBImpl::LogAndApplyForRecovery(RecoveryContext& recovery_ctx) {
@@ -2853,6 +2912,10 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   }
   if (s.ok()) {
     s = impl->LogAndApplyForRecovery(recovery_ctx);
+  }
+
+  if (s.ok() && recovery_ctx.found_marker_no_wal_intended_) {
+    s = impl->RemoveNoWalIntendedMarker();
   }
 
   if (s.ok() && !impl->immutable_db_options_.write_identity_file) {

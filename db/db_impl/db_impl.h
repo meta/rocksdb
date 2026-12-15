@@ -2026,6 +2026,10 @@ class DBImpl : public DB
     // All existing data files (SST files and Blob files) found during DB::Open.
     std::vector<std::string> existing_data_files_;
     bool is_new_db_ = false;
+    // Whether existing_db_files_ includes the NO_WAL_INTENDED marker file (see
+    // DBOptions::track_and_verify_wals), which a successful writable open
+    // removes.
+    bool found_marker_no_wal_intended_ = false;
   };
 
   // Persist options to options file. Must be holding options_mutex_.
@@ -2389,6 +2393,11 @@ class DBImpl : public DB
   // recovery_ctx stores the context about version edits. All those edits are
   // persisted to new Manifest after successfully syncing the new WAL.
   Status MaybeUpdateNextFileNumber(RecoveryContext* recovery_ctx);
+
+  // Removes the NO_WAL_INTENDED marker file (see
+  // DBOptions::track_and_verify_wals) once the WAL created by DB::Open() and
+  // the recovery edits are durable. REQUIRES: db mutex held.
+  Status RemoveNoWalIntendedMarker();
 
   // Track existing data files, including both referenced and unreferenced SST
   // and Blob files in SstFileManager. This is only called during DB::Open and

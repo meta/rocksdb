@@ -71,6 +71,7 @@
 #include "db/version_builder.h"
 #include "db/version_edit.h"
 #include "db/write_batch_internal.h"
+#include "file/file_util.h"
 #include "file/filename.h"
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
@@ -235,6 +236,18 @@ class Repairer {
       ConvertLogFilesToTables();
       ExtractMetaData(/*tables_built_from_wals=*/true);
       status = AddTables();
+    }
+    if (status.ok()) {
+      // The WAL files have been converted to tables and archived, so the
+      // repaired DB intentionally has none (see
+      // DBOptions::track_and_verify_wals).
+      status = WriteStringToFile(env_, Slice(), NoWalIntendedFileName(dbname_),
+                                 /*should_sync=*/true);
+      if (status.ok()) {
+        status = SyncDirectoryAtPath(
+            env_->GetFileSystem().get(), dbname_, IOOptions(),
+            DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+      }
     }
     if (status.ok()) {
       uint64_t bytes = 0;

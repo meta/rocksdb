@@ -166,6 +166,14 @@ std::string MetaDatabaseName(const std::string& dbname, uint64_t number);
 // either from a backup-image or empty
 std::string IdentityFileName(const std::string& dbname);
 
+// Marker file in the DB directory declaring that the DB intentionally has no
+// WAL files. See DBOptions::track_and_verify_wals.
+extern const std::string kNoWalIntendedFileName;  // = "NO_WAL_INTENDED"
+
+// Return the name of the marker file above for the db named by "dbname". The
+// result will be prefixed with "dbname".
+std::string NoWalIntendedFileName(const std::string& dbname);
+
 // If filename is a rocksdb file, store the type of the file in *type.
 // The number encoded in the filename is stored in *number.  If the
 // filename was successfully parsed, returns true.  Else return false.

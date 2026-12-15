@@ -715,7 +715,8 @@ struct DBOptions {
   // MANIFEST, an error will be reported and the recovery will be aborted.
   //
   // This is one additional protection against WAL corruption besides the
-  // per-WAL-entry checksum.
+  // per-WAL-entry checksum. A "NO_WAL_INTENDED" marker file can excuse
+  // missing WALs (see `track_and_verify_wals`).
   //
   // Note that this option does not work with secondary instance.
   // Currently, only syncing closed WALs are tracked. Calling `DB::SyncWAL()`,
@@ -731,10 +732,17 @@ struct DBOptions {
   // WAL for verification on the predecessor WAL during WAL recovery.
   //
   // It verifies the following:
-  // 1. There exists at least some WAL in the DB
-  // - It's not compatible with `RepairDB()` since this option imposes a
-  // stricter requirement on WAL than the DB went through `RepariDB()` can
-  // normally meet
+  // 1. There exists at least some WAL in the DB, unless the DB directory
+  // contains a file named "NO_WAL_INTENDED" (contents ignored). That marker
+  // file declares that having no WAL files is intended, as in a copy of a DB
+  // made without its WAL files, so the DB opens from its MANIFEST and
+  // table/blob files alone. In that case the marker also excuses missing WALs
+  // tracked under `track_and_verify_wals_in_manifest`; if any WAL file exists,
+  // the marker has no effect on recovery. `RepairDB()` and BackupEngine
+  // restores of backups without WAL files create the marker, and other tools
+  // making copies without WAL files can create it. A read-write DB::Open()
+  // removes the marker after creating a new WAL, so that a leftover marker
+  // cannot excuse a later loss of all WALs.
   // 2. There exists no WAL hole where new WAL data presents while some old WAL
   // data not yet obsolete is missing. The DB manifest indicates which WALs are
   // obsolete.

@@ -483,6 +483,26 @@ TEST_F(RepairTest, SeparateWalDir) {
   } while (ChangeWalOptions());
 }
 
+TEST_F(RepairTest, TrackAndVerifyWals) {
+  // The repaired DB has no WAL files and opens with track_and_verify_wals
+  // through the NO_WAL_INTENDED marker that RepairDB() creates.
+  Options options = CurrentOptions();
+  options.track_and_verify_wals = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "val"));
+  Close();
+
+  ASSERT_OK(RepairDB(dbname_, options));
+  ASSERT_OK(env_->FileExists(NoWalIntendedFileName(dbname_)));
+
+  Reopen(options);
+  ASSERT_EQ(env_->FileExists(NoWalIntendedFileName(dbname_)).code(),
+            Status::Code::kNotFound);
+  ASSERT_EQ(Get("key"), "val");
+  Reopen(options);
+  ASSERT_EQ(Get("key"), "val");
+}
+
 TEST_F(RepairTest, RepairMultipleColumnFamilies) {
   // Verify repair logic associates SST files with their original column
   // families.

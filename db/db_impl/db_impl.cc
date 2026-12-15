@@ -7974,6 +7974,11 @@ Status DestroyDB(const std::string& dbname, const Options& options,
         if (!del.ok() && result.ok()) {
           result = del;
         }
+      } else if (fname == kNoWalIntendedFileName) {
+        Status del = env->DeleteFile(NoWalIntendedFileName(dbname));
+        if (!del.ok() && result.ok()) {
+          result = del;
+        }
       } else if (soptions.use_session_tmp_dir_for_remote_compaction &&
                  fname == kSessionTmpDirName) {
         // The session temporary directory is owned by the DB, but
