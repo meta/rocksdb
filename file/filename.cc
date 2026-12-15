@@ -28,6 +28,7 @@ const std::string kCurrentFileName = "CURRENT";
 const std::string kOptionsFileNamePrefix = "OPTIONS-";
 const std::string kCompactionProgressFileNamePrefix = "COMPACTION_PROGRESS-";
 const std::string kTempFileNameSuffix = "dbtmp";
+const std::string kNoWalIntendedFileName = "NO_WAL_INTENDED";
 
 static const std::string kRocksDbTFileExt = "sst";
 static const std::string kLevelDbTFileExt = "ldb";
@@ -299,6 +300,10 @@ std::string IdentityFileName(const std::string& dbname) {
   return dbname + "/IDENTITY";
 }
 
+std::string NoWalIntendedFileName(const std::string& dbname) {
+  return dbname + "/" + kNoWalIntendedFileName;
+}
+
 // Owned filenames have the form:
 //    dbname/IDENTITY
 //    dbname/CURRENT
@@ -315,7 +320,8 @@ std::string IdentityFileName(const std::string& dbname) {
 //    Disregards / at the beginning
 //
 // The DB directory may also contain the session temporary directory (see
-// SessionTmpDir) and dbname/archive/.
+// SessionTmpDir), dbname/archive/, and the NO_WAL_INTENDED marker file (see
+// kNoWalIntendedFileName), which ParseFileName also rejects.
 // ParseFileName deliberately rejects directories so the obsolete-file scan
 // does not treat them as deletion candidates.
 bool ParseFileName(const std::string& fname, uint64_t* number, FileType* type,

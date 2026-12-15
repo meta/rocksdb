@@ -74,6 +74,22 @@ class DBWALTestBase : public DBTestBase {
     return wal_numbers;
   }
 
+  void DeleteAllWals() {
+    for (uint64_t wal_number : ListWalNumbers()) {
+      ASSERT_OK(env_->DeleteFile(LogFileName(dbname_, wal_number)));
+    }
+  }
+
+  void CreateNoWalIntendedMarker() {
+    ASSERT_OK(WriteStringToFile(env_, Slice(), NoWalIntendedFileName(dbname_)));
+  }
+
+  bool NoWalIntendedMarkerExists() {
+    Status s = env_->FileExists(NoWalIntendedFileName(dbname_));
+    EXPECT_TRUE(s.ok() || s.IsNotFound()) << s.ToString();
+    return s.ok();
+  }
+
   void CreateEmptyWal(uint64_t wal_number) {
     std::unique_ptr<WritableFile> file;
     ASSERT_OK(env_->NewWritableFile(LogFileName(dbname_, wal_number), &file,
@@ -2480,6 +2496,98 @@ TEST_P(DBWALTrackAndVerifyWALsWithParamsTest, Basic) {
 
     Close();
   }
+}
+
+// A NO_WAL_INTENDED marker lets a DB without WAL files open with
+// track_and_verify_wals, until a read-write open removes the marker.
+TEST_F(DBWALTest, TrackAndVerifyWALsNoWalIntendedMarker) {
+  Options options = CurrentOptions();
+  options.avoid_flush_during_shutdown = true;
+  options.track_and_verify_wals = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+  // Only in the WAL
+  ASSERT_OK(Put("k2", "v2"));
+  Close();
+
+  DeleteAllWals();
+  ASSERT_EQ(TryReopen(options).code(), Status::Code::kCorruption);
+
+  CreateNoWalIntendedMarker();
+  // A read-only open accepts the marker and keeps it
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("NOT_FOUND", Get("k2"));
+  Close();
+  ASSERT_TRUE(NoWalIntendedMarkerExists());
+
+  // A read-write open accepts the marker and removes it
+  Reopen(options);
+  ASSERT_FALSE(NoWalIntendedMarkerExists());
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("NOT_FOUND", Get("k2"));
+  ASSERT_OK(Put("k3", "v3"));
+  Close();
+  ASSERT_FALSE(ListWalNumbers().empty());
+
+  // With WAL files present, a marker changes nothing but is still removed
+  CreateNoWalIntendedMarker();
+  Reopen(options);
+  ASSERT_FALSE(NoWalIntendedMarkerExists());
+  ASSERT_EQ("v3", Get("k3"));
+  Close();
+
+  // Without the marker, a loss of all WALs is detected again
+  DeleteAllWals();
+  ASSERT_EQ(TryReopen(options).code(), Status::Code::kCorruption);
+
+  // DestroyDB() removes the marker with the rest of the DB
+  CreateNoWalIntendedMarker();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  ASSERT_FALSE(NoWalIntendedMarkerExists());
+}
+
+// A NO_WAL_INTENDED marker also excuses missing WALs tracked under
+// track_and_verify_wals_in_manifest, and the open stops tracking them so that
+// later opens without the marker succeed.
+TEST_F(DBWALTest, TrackAndVerifyWALsInManifestNoWalIntendedMarker) {
+  Options options = CurrentOptions();
+  options.avoid_flush_during_shutdown = true;
+  options.track_and_verify_wals_in_manifest = true;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(0, "k1", "v1"));
+  ASSERT_OK(Flush(0));
+  // Leave "k2" only in a closed, synced WAL, which the MANIFEST tracks
+  ASSERT_OK(Put(0, "k2", "v2"));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Put(1, "x", "y"));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Flush(1));
+  ASSERT_FALSE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
+  Close();
+
+  DeleteAllWals();
+  ASSERT_EQ(TryReopenWithColumnFamilies({"default", "pikachu"}, options).code(),
+            Status::Code::kCorruption);
+
+  CreateNoWalIntendedMarker();
+  // A read-only open accepts the marker without changing the DB
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("NOT_FOUND", Get("k2"));
+  Close();
+  ASSERT_TRUE(NoWalIntendedMarkerExists());
+
+  ReopenWithColumnFamilies({"default", "pikachu"}, options);
+  ASSERT_FALSE(NoWalIntendedMarkerExists());
+  ASSERT_TRUE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
+  ASSERT_EQ("v1", Get(0, "k1"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "k2"));
+  Close();
+
+  ReopenWithColumnFamilies({"default", "pikachu"}, options);
+  ASSERT_EQ("v1", Get(0, "k1"));
 }
 
 class DBWALTestWithParams

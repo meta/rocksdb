@@ -65,6 +65,7 @@ When `track_and_verify_wals` is enabled, each new WAL file records information a
 - Each WAL stores the predecessor's log number, file size, and last sequence number
 - During recovery, these can be verified to detect missing or truncated WAL files
 - This provides defense against filesystem-level corruption that deletes or renames WAL files
+- Opening an existing DB with no WAL files at all fails, unless the DB directory has a `NO_WAL_INTENDED` marker file. The marker declares that having no WAL files is intended, as in a copy of a DB made without its WAL files (`RepairDB()` and BackupEngine restores of backups without WAL files create it). In that case it also excuses missing WALs tracked under `track_and_verify_wals_in_manifest`; if any WAL file exists, it has no effect on recovery. A read-write open removes the marker after creating its new WAL, so that a leftover marker cannot excuse a later loss of all WALs. A read-only open keeps it.
 
 This is separate from `track_and_verify_wals_in_manifest`, which tracks WAL metadata (synced sizes of closed WALs) in the MANIFEST file. See [Write-Ahead Log](03_wal.md) for details on both mechanisms.
 

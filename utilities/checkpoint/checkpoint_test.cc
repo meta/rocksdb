@@ -2074,8 +2074,11 @@ TEST_F(CheckpointTest, BackupWithAtomicFlushSkipsWAL) {
   Close();
 
   ASSERT_OK(backup_engine->RestoreDBFromLatestBackup(restore_dir, restore_dir));
+  ASSERT_OK(env_->FileExists(NoWalIntendedFileName(restore_dir)));
 
-  // Open the restored DB and verify data
+  // Open the restored DB and verify data. The NO_WAL_INTENDED marker from the
+  // restore allows track_and_verify_wals despite no WAL files.
+  options.track_and_verify_wals = true;
   std::vector<ColumnFamilyDescriptor> cf_descs;
   cf_descs.emplace_back(kDefaultColumnFamilyName, ColumnFamilyOptions(options));
   cf_descs.emplace_back("cf1", ColumnFamilyOptions(options));
@@ -2085,6 +2088,8 @@ TEST_F(CheckpointTest, BackupWithAtomicFlushSkipsWAL) {
   std::vector<ColumnFamilyHandle*> restored_handles;
   ASSERT_OK(DB::Open(DBOptions(options), restore_dir, cf_descs,
                      &restored_handles, &restored_db));
+  ASSERT_EQ(env_->FileExists(NoWalIntendedFileName(restore_dir)).code(),
+            Status::Code::kNotFound);
 
   ReadOptions ropts;
   std::string value;

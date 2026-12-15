@@ -1860,6 +1860,7 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
   std::string final_current_file;
   std::unique_ptr<FSDirectory> db_dir_for_fsync;
   std::unique_ptr<FSDirectory> wal_dir_for_fsync;
+  bool backup_has_wal = false;
 
   for (const auto& engine_and_file_info : restore_file_infos) {
     const FileInfo* file_info = engine_and_file_info.second;
@@ -1878,6 +1879,9 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
     if (!ok) {
       return IOStatus::Corruption("Backup corrupted: Fail to parse filename " +
                                   dst);
+    }
+    if (type == kWalFile) {
+      backup_has_wal = true;
     }
 
     // `files_to_keep` identifies existing database files with contents
@@ -1958,6 +1962,20 @@ IOStatus BackupEngineImpl::RestoreDBFromBackup(
           ": expected checksum is " + item.checksum_hex +
           " while computed checksum is " + result.checksum_hex);
       break;
+    }
+  }
+
+  // The restored DB has no WAL files, intentionally (e.g. from
+  // backup_log_files=false), so declare that with the NO_WAL_INTENDED marker
+  // (see DBOptions::track_and_verify_wals). With keep_log_files, the existing
+  // WAL files are expected to complete the DB, so no marker.
+  if (io_s.ok() && !backup_has_wal && !options.keep_log_files) {
+    io_s =
+        WriteStringToFile(db_fs_.get(), Slice(), NoWalIntendedFileName(db_dir),
+                          options_.sync, io_options_);
+    if (io_s.ok() && options_.sync && !db_dir_for_fsync) {
+      io_s =
+          db_fs_->NewDirectory(db_dir, io_options_, &db_dir_for_fsync, nullptr);
     }
   }
 

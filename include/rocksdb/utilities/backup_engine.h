@@ -74,7 +74,9 @@ struct BackupEngineOptions : public CheckpointOrBackupEngineOptions {
 
   // If false, we won't backup log files. This option can be useful for backing
   // up in-memory databases where log file are persisted, but table files are in
-  // memory.
+  // memory. Restoring a backup without log files (and without
+  // RestoreOptions::keep_log_files) marks the restored DB as intentionally
+  // having no WAL files (see DBOptions::track_and_verify_wals).
   // Default: true
   bool backup_log_files;
 
