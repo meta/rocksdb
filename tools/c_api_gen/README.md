@@ -1,8 +1,8 @@
-# RocksDB C API Code Generation Prototype
+# RocksDB C API Code Generation
 
-This directory contains a **prototype** for semi-automating parts of
-RocksDB's C API based on the existing C++ public API and the current C API
-conventions in `include/rocksdb/c.h` / `db/c.cc`.
+This directory generates the mechanical parts of RocksDB's C API from the C++
+public headers, following the C API conventions in `include/rocksdb/c.h` /
+`db/c.cc`.
 
 The intent is **not** to automatically wrap arbitrary C++ APIs. Instead, the
 goal is to reduce maintenance burden for the parts of the C API that are
@@ -15,7 +15,9 @@ RocksDB's C API follows stable conventions that downstream users rely on:
 - opaque handle types like `rocksdb_t*`, `rocksdb_transaction_t*`
 - `Status` translated to `char** errptr`
 - `Slice` translated to `const char*` + `size_t`
-- binary/string results copied into `malloc()`-owned buffers
+- binary/string results either copied into a `malloc()`ed buffer the caller
+  frees, or borrowed from the object (`const char*` plus length, or
+  `rocksdb_slice_t`) where the signature says so
 - booleans represented as `unsigned char`
 - `rocksdb_<object>_<verb>[_cf][_with_ts]` naming
 
@@ -58,48 +60,42 @@ Backward compatibility with the existing hand-written C API is one input, but
 it is not the primary reason this layer exists. Even for brand-new wrappers, we
 still need an explicit policy layer for non-trivial C bindings.
 
-## What this prototype focuses on
+## What is generated
 
-The generator currently targets representative examples from the easiest and
-most repetitive wrapper families:
+Three generators share the work. Each owns the declaration in `c.h` and the
+definition in `c.cc` of every function it generates.
 
-1. **Simple scalar field setters/getters**
-   - `rocksdb_options_set_create_if_missing`
-   - `rocksdb_options_get_create_if_missing`
-   - `rocksdb_readoptions_set_fill_cache`
-   - `rocksdb_writeoptions_set_sync`
-   - `rocksdb_block_based_options_set_block_size`
-   - `rocksdb_cuckoo_options_set_hash_ratio`
+1. **Public struct fields** (`auto_simple_bindings.py`): setters and getters for
+   the scalar, enum, string and chrono fields of the managed option and
+   metadata structs, discovered from the C++ headers. A new field gets its
+   bindings at the next regeneration.
+   - `rocksdb_options_set_create_if_missing`, `rocksdb_readoptions_set_fill_cache`
+   - `rocksdb_flushjobinfo_cf_name`, `rocksdb_flushjobinfo_largest_seqno`
 
-2. **Simple forwarding wrappers with no `Status`**
-   - `rocksdb_writebatch_clear`
-   - `rocksdb_writebatch_put`
-   - `rocksdb_writebatch_put_cf`
-   - `rocksdb_writebatch_delete`
-   - `rocksdb_writebatch_put_log_data`
-   - `rocksdb_writebatch_set_save_point`
-   - `rocksdb_transaction_set_savepoint`
+2. **Handle methods and lifecycle** (`handle_bindings.py` + `handles.json`):
+   C functions that forward to one C++ member function of the object a handle
+   wraps, plus trivial `create` (`return new H;`) and `destroy` (`delete h;`)
+   functions and the definition of each handle struct that holds only `rep`.
+   The C signature comes from the C++ declaration; `handles.json` records only
+   what the declaration cannot decide (which overload, bound arguments,
+   borrowed or copied string results, ABI pins).
+   - `rocksdb_writebatch_put`, `rocksdb_iter_seek`, `rocksdb_iter_key`
+   - `rocksdb_put_cf`, `rocksdb_transaction_commit`, `rocksdb_flush_wal`
 
-3. **Simple forwarding wrappers with `Status` -> `char** errptr`**
-   - `rocksdb_put`, `rocksdb_put_cf`
-   - `rocksdb_delete`, `rocksdb_delete_cf`
-   - `rocksdb_merge`, `rocksdb_merge_cf`
-   - `rocksdb_write`
-   - `rocksdb_writebatch_rollback_to_save_point`
-   - `rocksdb_writebatch_pop_save_point`
-   - `rocksdb_transaction_put`, `rocksdb_transaction_put_cf`
-   - `rocksdb_transaction_merge`, `rocksdb_transaction_merge_cf`
-   - `rocksdb_transaction_delete`, `rocksdb_transaction_delete_cf`
-   - `rocksdb_transaction_commit`
-   - `rocksdb_transaction_rollback`
-   - `rocksdb_transaction_rollback_to_savepoint`
+3. **Explicit spec** (`generate_c_api.py` + `spec.json`): wrappers whose call
+   expression is written out by hand, such as `rocksdb_destroy_db` and the
+   nested `compression_opts` accessors.
 
-4. **Simple metadata accessors**
-   - `rocksdb_flushjobinfo_cf_name`
-   - `rocksdb_flushjobinfo_largest_seqno`
+Everything else in `c_base.h` / `c_base.cc` is hand-written: functions with
+more than one statement of logic, NULL-tolerant arguments, ownership transfer,
+callbacks, vectors, or a C shape that intentionally differs from the C++ one.
 
-This is intentionally a constrained subset. The point is to demonstrate a
-maintainable pattern and a spec format that can be extended gradually.
+The field generator runs before the handle generator. Each one fails when a
+function it generates also exists somewhere else, so each needs the other's
+function names: the handle generator reads the field generator's fragments,
+which are fresh by then, while the field generator takes the handle functions
+from `handles.json`, because the handle fragments on disk can still be from
+the previous run.
 
 ## What should remain manual
 
@@ -121,16 +117,19 @@ The code generator should not invent a new style. It should emit code that
 looks like today's hand-written wrappers:
 
 - `SaveError(errptr, ...)`
-- `Slice(key, keylen)`
+- `Slice(key, key_len)`
 - direct field assignments for plain option setters
 - same function names and signatures
 
 ### 2. Let auto-discovery handle the simple direct cases
 
-For a small set of mechanically mappable public structs, the generator can
-discover missing bindings directly from the C++ headers and emit the missing C
-wrappers automatically. Existing handwritten wrappers still win when they
-already exist.
+For a set of mechanically mappable public structs, the generator discovers
+the public fields directly from the C++ headers and owns their C bindings, both
+the declaration in `c.h` and the definition in `c.cc`. A hand-written binding
+for such a field in `c_base.h` / `c_base.cc` fails regeneration, so the
+generated and hand-written layers never overlap. When an already-shipped
+binding has a C type that differs from the natural mapping, pin it in
+`abi_type_overrides.json` instead of hand-writing it.
 
 Today this strict auto-discovery path is used for:
 
@@ -143,21 +142,52 @@ For those managed families, unsupported or intentionally deferred fields must
 be explicitly recorded in `auto_simple_bindings_blocklist.json` rather than
 being skipped silently. Anything outside those families remains hand-written.
 
-### 3. Keep explicit spec for non-trivial wrappers
+### 3. Derive method wrappers from the C++ declaration
 
-The spec-driven generator remains the right tool for method-style wrappers and
-other APIs whose C surface requires an explicit design decision. In practice:
+A C function that forwards to one C++ member function is listed in
+`handles.json` under the handle it takes first. `handle_bindings.py` looks the
+method up with clang and maps each parameter and the result with the
+conventions documented at the top of that file. The lookup models the subset
+of C++ member name lookup the bindings need:
+
+- a declaration in a class, of any access, hides every base overload of that
+  name; a function template hides too but is never bound
+- `using Base::name;` brings back `Base`'s overloads and no other base's, with
+  the access of the using-declaration, so a public one also makes `Base`'s
+  protected overloads callable
+- otherwise lookup continues in the base classes, public or not, and a base
+  member's access is capped by the inheritance (a private base's members are
+  not callable)
+- const and non-const overloads with the same parameters stay distinct, and
+  the generator picks the one the call resolves to: the const one when the
+  C++ object is const (a rep that points to a `const` type, or a by-value rep
+  with a const handle parameter), else the non-const one
+
+Only overloads that are public in the handle's class are bound. Generation
+fails rather than guessing when a name is found through more than one base
+(including one virtual base reached along two paths, which C++ accepts) or an
+overload is ref-qualified (`&` / `&&`).
+
+The wrapper passes a pointer and length as a `Slice` without copying the
+bytes. For a C++ `std::string` parameter, it copies the C string into a
+temporary. The `borrow` and `slice` result policies return a view into
+existing storage. The `copy` policy returns a buffer that the caller frees
+with `rocksdb_free()`. A `std::string` result by value requires `copy`.
+
+In practice:
 
 - auto-discovery owns simple direct field coverage for selected struct families
-- `spec.json` owns wrappers that are still manual in design but repetitive in
-  implementation
-- fully irregular ownership-heavy or callback-heavy APIs remain hand-written
+- `handles.json` owns single-call method forwards and trivial lifecycle
+  functions
+- `spec.json` owns other wrappers whose call expression is spelled out
+- functions with logic of their own remain hand-written
 
-### 4. Let C++ headers guide validation, not policy
+### 4. Let C++ headers decide types, not policy
 
-Longer term, Clang/libTooling can help validate that a wrapper spec still
-matches the underlying C++ method signature. But the C naming, ownership, and
-error-handling policy should remain explicit in the spec.
+The generators parse the C++ headers with clang, so a C signature follows the
+C++ declaration it forwards to, and `check_api_compatibility.py` fails when a
+C++ change would change a shipped C signature. The C names, ownership, and
+error-handling policy stay explicit in `handles.json` and `spec.json`.
 
 ## Files
 
@@ -185,8 +215,14 @@ Generators and inputs:
 - `abi_type_overrides.json`
   - per-function C type pins so already-shipped wrappers keep their historical
     C signature even when the C++ field type maps to a different C type
+- `handle_bindings.py`
+  - generates handle struct definitions, lifecycle functions and method
+    forwards from `handles.json`
+- `handles.json`
+  - one entry per C handle type: the C++ type of `rep`, its create/destroy
+    functions and its method bindings
 - `regen_all.py`
-  - orchestrates both generators and inlines the fragments into `c.h` / `c.cc`
+  - orchestrates the generators and inlines the fragments into `c.h` / `c.cc`
 
 Verification (run by `make check-c-api-gen` and in CI):
 
@@ -198,6 +234,10 @@ Verification (run by `make check-c-api-gen` and in CI):
     the authoritative ABI/API-stability check
 - `verify_generated_up_to_date.py`
   - regenerates in a temp dir and confirms the checked-in output is current
+- `c_api_gen_test.py`
+  - unit tests for the generator rules (coverage policy, blocklist schema,
+    ABI pins, access specifiers, handle method lookup and C mapping) and the
+    equivalence normalizations
 - `validate_generated_equivalence.py` + `equivalence_allowlist.json`
   - best-effort migration aid: compares generated wrapper *bodies* against a
     PRE-migration hand-written revision. Body comparison is heuristic; for
@@ -207,9 +247,10 @@ Verification (run by `make check-c-api-gen` and in CI):
 
 Regeneration needs two external tools:
 
-- **`clang++`** (libclang) — used to dump the C++ struct ASTs that drive
-  auto-discovery. Resolution order is `$CXX` (if it names a clang), then bare
-  `clang++`, then versioned fallbacks (`clang++-21` … `clang++-13`).
+- **`clang++`** — used to dump the C++ ASTs that drive field discovery and
+  method lookup. `make` passes `CLANG_CXX`, which
+  `build_tools/build_detect_platform` resolves to `$CXX` if it is a clang,
+  else the first of `clang++`, `clang++-21` ... `clang++-13` on `PATH`.
 - **`clang-format`** — used to canonicalize the generated `.inc` fragments (and
   therefore the inlined `c.h` / `c.cc`).
 
@@ -250,6 +291,7 @@ This regenerates:
 
 - the spec-driven fragments from `spec.json`
 - the auto-discovered fragments produced by `auto_simple_bindings.py`
+- the handle fragments produced by `handle_bindings.py` from `handles.json`
 - the round-trip tests produced by `gen_roundtrip_tests.py`
 
 To preview only the spec-driven output for one section without touching the
@@ -297,6 +339,11 @@ The blocklist is intentionally strict:
 - each entry must have a non-empty reason
 - policy must be either `manual` or `deferred`
 - stale entries fail regeneration if the field disappears or is renamed
+- an entry may list `functions` to leave only those C functions of the field
+  to another layer (for example a legacy setter with extra behavior); the
+  generator still owns the field's other bindings, and each listed function
+  must exist in `c_base.h` / `c_base.cc` or `handles.json`
+- non-public members are never discovered, so they need no entry
 
 Example deferred entry:
 
@@ -320,6 +367,71 @@ owns non-trivial method-style wrappers. It is also unrelated to
 `equivalence_allowlist.json`, which only suppresses intentional diff mismatches
 in the equivalence checker.
 
+## Adding a handle method binding
+
+To expose a C++ member function as `rocksdb_<object>_<verb>`, add an entry to
+the handle's `methods` list in `handles.json` and regenerate:
+
+```json
+{"name": "rocksdb_writebatch_put", "method": "Put", "overload": ["const Slice &", "const Slice &"], "result": "discard"}
+```
+
+`make check-format` runs clang-format on `handles.json` too, and it puts every
+key and array element on its own line. Run `make format` after editing the
+file.
+
+Only `name` and `method` are required. The optional keys are:
+
+- `overload`: the C++ parameter types, when the method is overloaded
+- `arity`: call with only the first N arguments and let the rest default
+- `bind`: fixed C++ arguments, e.g. `{"pri": "Env::BOTTOM"}`
+- `result`: `discard` to drop a result, `borrow` / `slice` / `copy` for a
+  `Slice` or string result
+- `receiver_const`: the `const` of the handle parameter, see below
+- `c_types`: pin a parameter's (or `return`'s) C type for ABI compatibility
+- `reason`: why the entry pins `receiver_const` or `c_types`, usually the
+  shipped signature it keeps
+- `param_handles`: the handle to use for a parameter when several wrap its
+  C++ type
+- `param_names`: a C name for a parameter the C++ declaration leaves unnamed,
+  keyed by its zero-based position
+- `doc`: comment lines emitted above the declaration in `c.h`
+
+Keys naming a parameter use its C++ name (or position, when unnamed). A
+function listed here must not also be hand-written; regeneration fails if it
+is. If the C function needs more than the one call, write it by hand in
+`c_base.h` / `c_base.cc` instead.
+
+`receiver_const` has two roles. For every rep it sets whether the handle
+parameter is `const H*`; without it, the parameter follows the constness of
+the C++ method. For a by-value rep (`"rep": "WriteBatch"`) the handle's
+constness is also the C++ object's, so it picks between const and non-const
+overloads with the same parameters, and generation asks for it when there is
+such a pair. Through a pointer or smart pointer rep the pointee type decides
+which overload is called, so `receiver_const` only changes the C signature.
+
+Method pins (`receiver_const`, `c_types`) live in the method's entry here.
+`abi_type_overrides.json` pins only the field generator's accessors. Give
+every pin a `reason`.
+
+Each handle entry has these keys:
+
+- `c_type`: the C handle type, e.g. `rocksdb_writebatch_t`
+- `rep`: the C++ type of its `rep` member: a value (`WriteBatch`), a pointer
+  (`Iterator*`, `const Snapshot*`) or a `std::shared_ptr` / `std::unique_ptr`
+- `struct`: `generated` to have the generator define the struct as
+  `struct H { rep_type rep; };`, or `manual` when `c_base.cc` defines it, for
+  example because it holds more than `rep`
+- `var`: the name of the handle parameter in generated functions
+- `create`: optional name of a `H* create(void)` that returns `new H`
+- `destroy`: optional `{"name", "owns_rep", "receiver_const"}` for a destroy
+  function that deletes the handle; `owns_rep` (pointer reps only) deletes
+  `rep` first, and `receiver_const` makes the parameter `const H*`
+- `methods`: the method bindings above
+
+The top-level `headers` list is what the generator parses: every C++ class a
+`rep`, parameter or result names must be declared by one of these headers.
+
 To refresh the full checked-in generated set and confirm nothing changes:
 
 ```bash
@@ -337,14 +449,3 @@ This checks the generated fragments currently included by
 `include/rocksdb/c.h` and `db/c.cc` against `HEAD:include/rocksdb/c.h` and
 `HEAD:db/c.cc`. Known historical inconsistencies can be documented in
 `equivalence_allowlist.json` with a reason instead of being silently ignored.
-
-## Suggested migration path
-
-1. Start with generated preview fragments only.
-2. Migrate a few low-risk existing wrappers to generated sections.
-3. Keep manual and generated sections clearly separated.
-4. Let auto-discovery pick up new simple public fields automatically.
-5. Extend the spec or keep manual wrappers for complex/manual families.
-
-This incremental approach minimizes downstream impact while still reducing
-maintenance burden over time.

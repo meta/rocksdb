@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -558,7 +559,8 @@ static const char* CFilterFactoryName(void* arg) {
 static rocksdb_compactionfilter_t* CFilterCreate(
     void* arg, rocksdb_compactionfiltercontext_t* context) {
   (void)arg;
-  (void)context;
+  CheckCondition(rocksdb_compactionfiltercontext_reason(context) ==
+                 rocksdb_table_file_creation_reason_compaction);
   return rocksdb_compactionfilter_create(NULL, CFilterDestroy, CFilterFilter,
                                          CFilterName);
 }
@@ -1185,6 +1187,41 @@ static void CheckTxnDBPinGetCF(rocksdb_transactiondb_t* txn_db,
   val = rocksdb_pinnableslice_value(p, &val_len);
   CheckEqual(expected, val, val_len);
   rocksdb_pinnableslice_destroy(p);
+}
+
+// Before the cache constructors returned NULL, a rejected configuration
+// produced a handle with no cache. Optional cache arguments still work.
+static void CheckRejectedCache(rocksdb_cache_t* cache) {
+  CheckCondition(cache == NULL);
+  rocksdb_options_t* opt = rocksdb_options_create();
+  rocksdb_options_set_blob_cache(opt, cache);
+  rocksdb_options_destroy(opt);
+
+  rocksdb_write_buffer_manager_t* manager =
+      rocksdb_write_buffer_manager_create_with_cache(200, cache, false);
+  CheckCondition(manager != NULL);
+  CheckCondition(!rocksdb_write_buffer_manager_cost_to_cache(manager));
+  rocksdb_write_buffer_manager_destroy(manager);
+
+  manager = rocksdb_write_buffer_manager_create_with_cache_and_policy(
+      200, cache, true, rocksdb_write_buffer_manager_flush_policy_largest);
+  CheckCondition(manager != NULL);
+  CheckCondition(!rocksdb_write_buffer_manager_cost_to_cache(manager));
+  CheckCondition(rocksdb_write_buffer_manager_flush_policy(manager) ==
+                 rocksdb_write_buffer_manager_flush_policy_largest);
+  rocksdb_write_buffer_manager_destroy(manager);
+
+  char* err = NULL;
+  rocksdb_memory_consumers_t* consumers = rocksdb_memory_consumers_create();
+  rocksdb_memory_consumers_add_cache(consumers, cache);
+  rocksdb_memory_usage_t* usage =
+      rocksdb_approximate_memory_usage_create(consumers, &err);
+  CheckNoError(err);
+  CheckCondition(usage != NULL);
+  CheckCondition(rocksdb_approximate_memory_usage_get_cache_total(usage) == 0);
+  rocksdb_approximate_memory_usage_destroy(usage);
+  rocksdb_memory_consumers_destroy(consumers);
+  rocksdb_cache_destroy(cache);
 }
 
 static void LoadAndCheckLatestOptions(const char* db_name, rocksdb_env_t* env,
@@ -2855,6 +2892,8 @@ int main(int argc, char** argv) {
     {
       const char* expected_cf_names[1] = {"default"};
       LoadAndCheckLatestOptions(dbname, env, false, cache, NULL, 1,
+                                expected_cf_names, NULL);
+      LoadAndCheckLatestOptions(dbname, env, false, NULL, NULL, 1,
                                 expected_cf_names, NULL);
     }
 
@@ -5246,6 +5285,170 @@ int main(int argc, char** argv) {
     rocksdb_cache_destroy(co);
   }
 
+  StartPhase("cache_create_validation");
+  {
+    rocksdb_cache_t* co;
+
+    rocksdb_lru_cache_options_t* lru = rocksdb_lru_cache_options_create();
+    rocksdb_lru_cache_options_set_capacity(lru, 1 << 20);
+    // Each pool ratio must be in [0, 1] and the two must sum to at most 1.
+    rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, 0.6);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, 0.6);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, 0.4);
+    co = rocksdb_cache_create_lru_opts(lru);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1 << 20);
+    CheckCondition(rocksdb_cache_get_usage(co) == 0);
+    rocksdb_cache_destroy(co);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, -0.1);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_low_pri_pool_ratio(lru, 0.0);
+    rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, NAN);
+    CheckCondition(rocksdb_cache_create_lru_opts(lru) == NULL);
+    rocksdb_lru_cache_options_set_high_pri_pool_ratio(lru, 0.5);
+    rocksdb_lru_cache_options_set_num_shard_bits(lru, 20);
+    CheckRejectedCache(rocksdb_cache_create_lru_opts(lru));
+    rocksdb_lru_cache_options_set_num_shard_bits(lru, 1);
+    co = rocksdb_cache_create_lru_opts(lru);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+
+    // The policy setters ignore values that are not policy constants.
+    rocksdb_lru_cache_options_set_metadata_charge_policy(
+        lru, rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_lru_cache_options_set_metadata_charge_policy(lru, 7);
+    rocksdb_lru_cache_options_set_metadata_charge_policy(lru, -1);
+    CheckCondition(rocksdb_lru_cache_options_get_metadata_charge_policy(lru) ==
+                   rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_lru_cache_options_set_metadata_charge_policy(
+        lru, rocksdb_cache_metadata_charge_policy_full_charge);
+    CheckCondition(rocksdb_lru_cache_options_get_metadata_charge_policy(lru) ==
+                   rocksdb_cache_metadata_charge_policy_full_charge);
+    rocksdb_lru_cache_options_destroy(lru);
+
+    // estimated_entry_charge == 0 picks the automatically sized table, which
+    // needs a positive minimum charge per slot.
+    rocksdb_hyper_clock_cache_options_t* hcc =
+        rocksdb_hyper_clock_cache_options_create(1 << 20, 0);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 0);
+    // Charging metadata (the default) makes the slot charge positive alone.
+    CheckCondition(
+        rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
+        rocksdb_cache_metadata_charge_policy_full_charge);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    // Checked at creation, so it does not matter which field was set last.
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_dont_charge);
+    CheckCondition(
+        rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
+        rocksdb_cache_metadata_charge_policy_dont_charge);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 1);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1 << 20);
+    rocksdb_cache_destroy(co);
+    // The fixed-size table ignores min_avg_entry_charge.
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 0);
+    rocksdb_hyper_clock_cache_options_set_estimated_entry_charge(hcc, 4096);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 20);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(hcc, 2);
+    CheckCondition(
+        rocksdb_hyper_clock_cache_options_get_metadata_charge_policy(hcc) ==
+        rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_hyper_clock_cache_options_destroy(hcc);
+
+    // The fixed-size table also needs at least one slot per shard.
+    hcc = rocksdb_hyper_clock_cache_options_create(0, 4096);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    // At 0.7 * 1500000 bytes per slot, one byte per shard rounds
+    // to zero slots, but two bytes round to one.
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 1);
+    rocksdb_hyper_clock_cache_options_set_estimated_entry_charge(hcc, 1500000);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 2);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 1);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_destroy(hcc);
+
+    // The convenience constructor uses the same validation in both modes.
+    CheckCondition(rocksdb_cache_create_hyper_clock(0, 0) == NULL);
+    CheckCondition(rocksdb_cache_create_hyper_clock(0, 4096) == NULL);
+    CheckCondition(rocksdb_cache_create_hyper_clock(1, 1500000) == NULL);
+    co = rocksdb_cache_create_hyper_clock(1 << 20, 4096);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1 << 20);
+    rocksdb_cache_destroy(co);
+
+    // Each shard of the automatically sized table gets shard capacity / slot
+    // charge slots, rounded up unless that is below a millionth, where the
+    // slot charge is 0.6 * min_avg_entry_charge, plus 64 bytes when metadata
+    // is charged. Options that leave a shard no slots are rejected.
+    hcc = rocksdb_hyper_clock_cache_options_create(0, 0);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 1);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 0);
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_dont_charge);
+    // 1 / (0.6 * 2000000) rounds to no slots; 1 / (0.6 * 1000000) to one.
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 2000000);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 1000000);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    CheckCondition(rocksdb_cache_get_capacity(co) == 1);
+    rocksdb_cache_destroy(co);
+    // At 0.6 * 1666613 the table has one slot, and the 64 bytes of metadata
+    // tip it to none.
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 1666613);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_full_charge);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    // Capacity is split across shards: 16 bytes in one shard has room for a
+    // slot at this charge, 1 byte in each of 16 shards does not.
+    rocksdb_hyper_clock_cache_options_set_metadata_charge_policy(
+        hcc, rocksdb_cache_metadata_charge_policy_dont_charge);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 16);
+    rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(hcc, 20000000);
+    co = rocksdb_cache_create_hyper_clock_opts(hcc);
+    CheckCondition(co != NULL);
+    rocksdb_cache_destroy(co);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 4);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    rocksdb_hyper_clock_cache_options_set_capacity(hcc, 1 << 20);
+    rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, 20);
+    CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+    if (sizeof(size_t) >= 8) {
+      // num_shard_bits -1 picks the shard count from capacity: 64 MiB gets two
+      // 32 MiB shards. 32 MiB / (0.6 * 8e13) rounds to no slots, while one
+      // 64 MiB shard would get a slot.
+      rocksdb_hyper_clock_cache_options_set_capacity(hcc, 64 << 20);
+      rocksdb_hyper_clock_cache_options_set_num_shard_bits(hcc, -1);
+      rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(
+          hcc, (size_t)80000000000000ULL);
+      CheckCondition(rocksdb_cache_create_hyper_clock_opts(hcc) == NULL);
+      rocksdb_hyper_clock_cache_options_set_min_avg_entry_charge(
+          hcc, (size_t)40000000000000ULL);
+      co = rocksdb_cache_create_hyper_clock_opts(hcc);
+      CheckCondition(co != NULL);
+      rocksdb_cache_destroy(co);
+    }
+    rocksdb_hyper_clock_cache_options_destroy(hcc);
+  }
+
   StartPhase("jemalloc_nodump_allocator");
   {
     rocksdb_memory_allocator_t* allocator;
@@ -6927,6 +7130,8 @@ int main(int argc, char** argv) {
             200, lru, true,
             rocksdb_write_buffer_manager_flush_policy_largest_across_dbs);
     CheckCondition(write_buffer_manager != NULL);
+    CheckCondition(
+        rocksdb_write_buffer_manager_cost_to_cache(write_buffer_manager));
     rocksdb_write_buffer_manager_destroy(write_buffer_manager);
 
     write_buffer_manager =

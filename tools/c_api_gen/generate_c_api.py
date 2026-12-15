@@ -244,6 +244,21 @@ def render_sections(spec: dict, mode: str, cmd_comment: list[str] | None = None)
     return "\n".join(lines).rstrip() + "\n"
 
 
+def iter_json_docs(text: str) -> Iterable[dict]:
+    """The JSON documents in `text`, which holds one after another (as
+    `clang -Xclang -ast-dump=json -Xclang -ast-dump-filter=...` prints them)."""
+    decoder = json.JSONDecoder()
+    index = 0
+    length = len(text)
+    while index < length:
+        while index < length and text[index].isspace():
+            index += 1
+        if index >= length:
+            return
+        obj, index = decoder.raw_decode(text, index)
+        yield obj
+
+
 def write_if_changed(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.read_text() != content:
