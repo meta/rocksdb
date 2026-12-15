@@ -38,9 +38,14 @@ class SstFileReader;
 // The returned tasks are lazy: no read begins until a task is awaited or
 // started.
 //
-// CoGet() and CoMultiGet() schedule native coroutine reads on the read
-// IOExecutor's EventBase. They use the synchronous DB API when native
-// coroutine reads or a read executor are unavailable.
+// The reads in this interface, including those of an SstFileReader, run
+// native coroutine reads on an EventBase of the FileSystem's read executor
+// (FileSystem::GetReadExecutor()). When awaited by a coroutine whose executor
+// is one of those EventBases, a read runs on that EventBase without
+// rescheduling, and a read that needs no I/O does not give up the EventBase:
+// other work on it waits until the awaiting coroutine yields. The reads use
+// the synchronous DB or SstFileReader API when native coroutine reads or a
+// read executor are unavailable.
 //
 // STATS:
 // CoGet() and CoMultiGet() populate TLS with stats for only that operation.

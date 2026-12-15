@@ -113,6 +113,7 @@
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
 #include "trace_replay/trace_replay.h"
+#include "util/async_read_util.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
@@ -10556,10 +10557,9 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
 #if USE_COROUTINES
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
-    auto* read_executor = GetFileSystem()->GetReadExecutor();
-    if (read_executor != nullptr) {
-      auto* read_event_base = read_executor->getEventBase();
-      assert(read_event_base != nullptr);
+    folly::EventBase* read_event_base =
+        PickReadEventBase(GetFileSystem()->GetReadExecutor());
+    if (read_event_base != nullptr) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task = [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
                      ReadOptions task_options,
@@ -10579,9 +10579,7 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
       }(std::move(stats_config), coro_db, options, column_family, key, value,
                                                    timestamp, status, GetEnv(),
                                                    callback);
-      folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base), std::move(task))
-          .start();
+      StartAsyncRead(read_event_base, std::move(task));
       return;
     }
   }
@@ -10602,10 +10600,9 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
 #if USE_COROUTINES
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
-    auto* read_executor = GetFileSystem()->GetReadExecutor();
-    if (read_executor != nullptr) {
-      auto* read_event_base = read_executor->getEventBase();
-      assert(read_event_base != nullptr);
+    folly::EventBase* read_event_base =
+        PickReadEventBase(GetFileSystem()->GetReadExecutor());
+    if (read_event_base != nullptr) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task =
           [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
@@ -10626,9 +10623,7 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
       }(std::move(stats_config), coro_db, options, num_keys, column_families,
                                            keys, values, timestamps, statuses,
                                            sorted_input, GetEnv(), callback);
-      folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base), std::move(task))
-          .start();
+      StartAsyncRead(read_event_base, std::move(task));
       return;
     }
   }
