@@ -151,7 +151,7 @@ TEST(EncodeEntryTest, InvalidEntry) {
   ParsedEntryInfo entry{"foo", Slice(), 3, kEntryOther};
   std::string encoded = "unchanged";
   for (EntryType type :
-       {kEntryOther, static_cast<EntryType>(kEntryOther + 1)}) {
+       {kEntryOther, static_cast<EntryType>(kEntryMergeEntity + 1)}) {
     SCOPED_TRACE(type);
     entry.type = type;
     ASSERT_TRUE(EncodeEntry(entry, &encoded).IsInvalidArgument());
@@ -178,6 +178,7 @@ TEST(SequenceAndTypeTest, RoundTrip) {
       {kEntryDeleteWithTimestamp, kTypeDeletionWithTimestamp},
       {kEntryWideColumnEntity, kTypeWideColumnEntity},
       {kEntryTimedPut, kTypeValuePreferredSeqno},
+      {kEntryMergeEntity, kTypeMergeEntity},
   };
   for (const auto& test_case : test_cases) {
     SCOPED_TRACE(test_case.entry_type);
@@ -200,7 +201,7 @@ TEST(SequenceAndTypeTest, RoundTrip) {
 TEST(SequenceAndTypeTest, InvalidEntry) {
   uint64_t packed = 123;
   for (EntryType type :
-       {kEntryOther, static_cast<EntryType>(kEntryOther + 1)}) {
+       {kEntryOther, static_cast<EntryType>(kEntryMergeEntity + 1)}) {
     SCOPED_TRACE(type);
     ASSERT_TRUE(PackSequenceAndType(3, type, &packed).IsInvalidArgument());
     ASSERT_EQ(packed, 123);
