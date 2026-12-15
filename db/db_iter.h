@@ -330,7 +330,7 @@ class DBIter final : public Iterator {
    public:
     ValueColumnsState(const Version* version, const ReadOptions& read_options,
                       ColumnFamilyData* cfd)
-        : entity_blob_resolver_(
+        : lazy_entity_(
               version, read_options, cfd ? cfd->blob_file_cache() : nullptr,
               cfd != nullptr && cfd->blob_partition_manager() != nullptr) {}
 
@@ -339,30 +339,30 @@ class DBIter final : public Iterator {
     WideColumns& wide_columns() { return wide_columns_; }
     const WideColumns& wide_columns() const { return wide_columns_; }
     bool HasMaterializedColumns() const { return !wide_columns_.empty(); }
-    bool HasLazyEntityColumns() const { return !lazy_entity_columns_.empty(); }
+    bool HasLazyEntityColumns() const { return !lazy_entity_->columns.empty(); }
 
     std::string& saved_value() { return saved_value_; }
     const std::string& saved_value() const { return saved_value_; }
 
     std::vector<WideColumn>& lazy_entity_columns() {
-      return lazy_entity_columns_;
+      return lazy_entity_.mut()->columns;
     }
     const std::vector<WideColumn>& lazy_entity_columns() const {
-      return lazy_entity_columns_;
+      return lazy_entity_->columns;
     }
 
     std::vector<std::pair<size_t, BlobIndex>>& lazy_blob_columns() {
-      return lazy_blob_columns_;
+      return lazy_entity_.mut()->blob_columns;
     }
     const std::vector<std::pair<size_t, BlobIndex>>& lazy_blob_columns() const {
-      return lazy_blob_columns_;
+      return lazy_entity_->blob_columns;
     }
 
     ReadPathBlobResolver& entity_blob_resolver() {
-      return entity_blob_resolver_;
+      return lazy_entity_.mut()->resolver;
     }
     const ReadPathBlobResolver& entity_blob_resolver() const {
-      return entity_blob_resolver_;
+      return lazy_entity_->resolver;
     }
 
     std::mutex& lazy_entity_columns_mutex() const {
@@ -374,8 +374,8 @@ class DBIter final : public Iterator {
     void AssertReadyForEntity() const {
       assert(value_.empty());
       assert(wide_columns_.empty());
-      assert(lazy_entity_columns_.empty());
-      assert(lazy_blob_columns_.empty());
+      assert(lazy_entity_->columns.empty());
+      assert(lazy_entity_->blob_columns.empty());
     }
 
     inline void ClearSavedValue() {
@@ -405,16 +405,12 @@ class DBIter final : public Iterator {
 
     // Publishes the deserialized lazy entity metadata to the blob resolver.
     void BindLazyEntity(const Slice& user_key) {
-      entity_blob_resolver_.Reset(user_key, &lazy_entity_columns_,
-                                  &lazy_blob_columns_);
+      LazyEntityState* lazy = lazy_entity_.mut();
+      lazy->resolver.Reset(user_key, &lazy->columns, &lazy->blob_columns);
     }
 
     // Drops the lazy entity metadata and any resolver aliases into it.
-    void ClearLazyEntity() {
-      lazy_entity_columns_.clear();
-      lazy_blob_columns_.clear();
-      entity_blob_resolver_.Reset(Slice(), nullptr, nullptr);
-    }
+    void ClearLazyEntity() { lazy_entity_.Reset(); }
 
     // Clears materialized wide columns on error before DBIter invalidates
     // itself.
@@ -431,8 +427,8 @@ class DBIter final : public Iterator {
     void SetFromPlain(const Slice& slice) {
       assert(value_.empty());
       assert(wide_columns_.empty());
-      assert(lazy_entity_columns_.empty());
-      assert(lazy_blob_columns_.empty());
+      assert(lazy_entity_->columns.empty());
+      assert(lazy_entity_->blob_columns.empty());
 
       value_ = slice;
       wide_columns_.emplace_back(kDefaultWideColumnName, slice);
@@ -445,15 +441,30 @@ class DBIter final : public Iterator {
     }
 
    private:
+    struct LazyEntityState {
+      template <typename... Args>
+      explicit LazyEntityState(Args&&... args)
+          : resolver(std::forward<Args>(args)...) {}
+
+      void Reset() {
+        columns.clear();
+        blob_columns.clear();
+        resolver.Reset(Slice(), nullptr, nullptr);
+      }
+
+      ReadPathBlobResolver resolver;
+      std::vector<WideColumn> columns;
+      std::vector<std::pair<size_t, BlobIndex>> blob_columns;
+    };
+
     std::string saved_value_;
     // Value of the default column.
     Slice value_;
     // All columns (i.e. name-value pairs).
     WideColumns wide_columns_;
-    // Lazy resolution state for V2 entities with blob columns.
-    ReadPathBlobResolver entity_blob_resolver_;
-    std::vector<WideColumn> lazy_entity_columns_;
-    std::vector<std::pair<size_t, BlobIndex>> lazy_blob_columns_;
+    // Lazy resolution state for V2 entities with blob columns. Only those
+    // entities mark it dirty, so resets skip it for every other entry.
+    DirtyTracked<LazyEntityState> lazy_entity_;
     mutable std::mutex lazy_entity_columns_mutex_;
   };
 
