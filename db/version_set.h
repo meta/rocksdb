@@ -1544,22 +1544,24 @@ class VersionSet {
 
   // Commits flush results, like LogAndApply(). edit_lists[i] holds the flush
   // edits of cfds[i], which commit the flush of its memtables up to and
-  // including newest_committed_memtables[i] (nullptr if none). The last edit of
-  // edit_lists.back() is `wal_edit`, an otherwise empty edit. `wal_edit` is
-  // completed in the MANIFEST write that includes it, after every earlier
-  // MANIFEST write has been applied, with the resulting min_log_number_to_keep
-  // and, with track_and_verify_wals_in_manifest, the deletion of older WALs. A
-  // column family with no unflushed data counts as needing no WAL older than
-  // the current one (see SetCurrentWalNumber()), whatever its log number.
+  // including newest_committed_memtables[i]. A WAL edit follows them in the
+  // same MANIFEST write. It has a MANIFEST writer of its own, so it is written
+  // even if a column family is dropped and its edits are skipped. It is
+  // completed in that MANIFEST write, after every earlier MANIFEST write has
+  // been applied, with the resulting min_log_number_to_keep and, with
+  // track_and_verify_wals_in_manifest, the deletion of older WALs. A column
+  // family with no unflushed data counts as needing no WAL older than the
+  // current one (see SetCurrentWalNumber()), whatever its log number. With no
+  // column families, writes only the WAL edit.
   // `prep_tracker` is required with allow_2pc.
   // REQUIRES: *mu is held on entry.
   Status LogAndApplyFlushResults(
       const autovector<ColumnFamilyData*>& cfds,
       const autovector<autovector<VersionEdit*>>& edit_lists,
       const autovector<const ReadOnlyMemTable*>& newest_committed_memtables,
-      VersionEdit* wal_edit, LogsWithPrepTracker* prep_tracker,
-      const ReadOptions& read_options, const WriteOptions& write_options,
-      InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
+      LogsWithPrepTracker* prep_tracker, const ReadOptions& read_options,
+      const WriteOptions& write_options, InstrumentedMutex* mu,
+      FSDirectory* dir_contains_current_file,
       const std::vector<std::function<void(const Status&)>>& manifest_wcbs);
 
   // If something other than a flush commit, such as dropping a column family,
@@ -2344,7 +2346,7 @@ class VersionSet {
   struct WalEditToFill {
     VersionEdit* wal_edit;
     LogsWithPrepTracker* prep_tracker;
-    // Parallel to the column families of the call
+    // Parallel to the column families passed to LogAndApplyImpl()
     const autovector<const ReadOnlyMemTable*>* newest_committed_memtables;
   };
   // Per column family, the log numbers set by the edits so far in the

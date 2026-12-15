@@ -704,13 +704,10 @@ Status MemTableList::TryInstallMemtableFlushResults(
                                       to_delete, mu);
       };
       if (write_edits) {
-        VersionEdit wal_edit;
-        edit_list.push_back(&wal_edit);
         // this can release and reacquire the mutex.
         s = vset->LogAndApplyFlushResults(
-            {cfd}, {edit_list}, {memtables_to_flush.back()}, &wal_edit,
-            prep_tracker, read_options, write_options, mu, db_directory,
-            {manifest_write_cb});
+            {cfd}, {edit_list}, {memtables_to_flush.back()}, prep_tracker,
+            read_options, write_options, mu, db_directory, {manifest_write_cb});
       } else {
         // If write_edit is false (e.g: successful mempurge),
         // then remove old memtables, wake up manifest write queue threads,
@@ -1022,16 +1019,11 @@ Status InstallMemtableAtomicFlushResults(
     newest_committed_memtables.push_back(mems->back());
   }
 
-  VersionEdit wal_edit;
-  edit_lists.back().push_back(&wal_edit);
-  ++num_entries;
-
   // Mark the version edits as an atomic group if the number of version edits
   // exceeds 1.
   if (cfds.size() > 1) {
     for (size_t i = 0; i < edit_lists.size(); i++) {
-      assert((edit_lists[i].size() == 1) ||
-             ((edit_lists[i].size() == 2) && (i == edit_lists.size() - 1)));
+      assert(edit_lists[i].size() == 1);
       for (auto& e : edit_lists[i]) {
         e->MarkAtomicGroup(--num_entries);
       }
@@ -1090,8 +1082,8 @@ Status InstallMemtableAtomicFlushResults(
 
   // this can release and reacquire the mutex.
   s = vset->LogAndApplyFlushResults(
-      cfds, edit_lists, newest_committed_memtables, &wal_edit, prep_tracker,
-      read_options, write_options, mu, db_directory, manifest_wcbs);
+      cfds, edit_lists, newest_committed_memtables, prep_tracker, read_options,
+      write_options, mu, db_directory, manifest_wcbs);
 
   for (size_t k = 0; k != cfds.size(); ++k) {
     auto* imm = (imm_lists == nullptr) ? cfds[k]->imm() : imm_lists->at(k);

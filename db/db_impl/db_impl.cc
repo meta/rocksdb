@@ -2530,6 +2530,9 @@ Status DBImpl::SetDBOptions(
         write_thread_.EnterUnbatched(&w, &mutex_);
         if (wal_other_option_changed ||
             wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+          // Like every WAL switch, first let writes already in the WAL reach
+          // their memtables (see VersionSet::SetCurrentWalNumber())
+          WaitForPendingWrites();
           Status purge_wal_status = SwitchWAL(&write_context);
           if (!purge_wal_status.ok()) {
             ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -5962,8 +5965,8 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
                        "Failed recording min_log_number_to_keep after "
                        "dropping column family with id %u: %s",
                        cfd->GetID(), wal_s.ToString().c_str());
-        if (versions_->io_status().IsIOError()) {
-          error_handler_.SetBGError(versions_->io_status(),
+        if (wal_s.IsIOError()) {
+          error_handler_.SetBGError(wal_s,
                                     BackgroundErrorReason::kManifestWrite);
         }
       }

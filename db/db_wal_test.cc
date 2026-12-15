@@ -3134,6 +3134,83 @@ TEST_F(DBWALTest, AtomicFlushCommittedByAnotherThreadObsoletesOlderWal) {
   ASSERT_EQ(Get(3, "kz"), "vz");
 }
 
+// A column family of an atomic flush can be dropped while the flush commit
+// waits for the MANIFEST, so that the commit skips its edits. The commit of
+// the other column family must still release the older WAL, whichever column
+// family comes last in the commit.
+TEST_F(DBWALTest, AtomicFlushCommitWithDroppedColumnFamilyObsoletesOlderWal) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  // With WAL tracking, the flush also writes synced WALs to the MANIFEST,
+  // which the sequencing below does not expect.
+  options.track_and_verify_wals_in_manifest = false;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one", "two"}, options);
+
+  // One entry in "one" and two in "two" tell their memtables apart
+  ASSERT_OK(Put(1, "k1", "v1"));
+  ASSERT_OK(Put(2, "k2", "v2"));
+  ASSERT_OK(Put(2, "k3", "v3"));
+  const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+  // The flush jobs of an atomic flush run with that of the first column family
+  // of the commit last, so the first job to run is that of the last column
+  // family. Drop that one: the drop writes to the MANIFEST until the flush
+  // commit is queued behind it.
+  std::atomic<int> num_jobs{0};
+  std::atomic<int> cf_to_drop{0};
+  std::atomic<int> num_queued{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table", [&](void* arg) {
+        if (num_jobs.fetch_add(1) == 0) {
+          const auto* mems = static_cast<autovector<ReadOnlyMemTable*>*>(arg);
+          cf_to_drop.store(mems->front()->NumEntries() == 1 ? 1 : 2);
+          TEST_SYNC_POINT("DBWALTest::AtomicFlushCommitWithDroppedCf:Picked");
+          TEST_SYNC_POINT("DBWALTest::AtomicFlushCommitWithDroppedCf:Resume");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        if (num_queued.fetch_add(1) == 1) {
+          TEST_SYNC_POINT(
+              "DBWALTest::AtomicFlushCommitWithDroppedCf:CommitQueued");
+        }
+      });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBWALTest::AtomicFlushCommitWithDroppedCf:Picked",
+        "DBWALTest::AtomicFlushCommitWithDroppedCf:Drop"},
+       {"VersionSet::LogAndApply:WriteManifestStart",
+        "DBWALTest::AtomicFlushCommitWithDroppedCf:Resume"},
+       {"DBWALTest::AtomicFlushCommitWithDroppedCf:CommitQueued",
+        "VersionSet::LogAndApply:WriteManifest"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  ASSERT_OK(db_->Flush(flush_options, {handles_[1], handles_[2]}));
+  const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+  ASSERT_GT(cur_wal, older_wal);
+  TEST_SYNC_POINT("DBWALTest::AtomicFlushCommitWithDroppedCf:Drop");
+  const int dropped = cf_to_drop.load();
+  ASSERT_OK(db_->DropColumnFamily(handles_[dropped]));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_EQ(num_jobs.load(), 2);
+  ASSERT_EQ(num_queued.load(), 2);
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyWalsAfterFlushes(older_wal, cur_wal, /*older_wal_needed=*/false));
+
+  const int kept = 3 - dropped;
+  ReopenWithColumnFamilies(
+      {kDefaultColumnFamilyName, kept == 1 ? "one" : "two"}, options);
+  ASSERT_EQ(Get(1, kept == 1 ? "k1" : "k2"), kept == 1 ? "v1" : "v2");
+}
+
 // A flush commit counts a column family with no unflushed data as needing only
 // the current WAL, whatever its log number. After a write to that column
 // family, the next flush commit counts its older log number again. The
@@ -3175,6 +3252,190 @@ TEST_F(DBWALTest, MinLogNumberToKeepInManifestNeverDecreases) {
   ASSERT_EQ(Get(0, "k3"), "v3");
 }
 
+// As above, within one MANIFEST write. The flush commits of "one" and "two"
+// share a MANIFEST write, and a write to "one" lands between their WAL edits.
+// The first WAL edit counts "one" as needing only the current WAL, and "two",
+// not yet committed, with a log number newer than that of "one". The second
+// counts "one" with its log number again.
+TEST_F(DBWALTest, MinLogNumberToKeepNeverDecreasesWithinManifestWrite) {
+  Options options = CurrentOptions();
+  // With WAL tracking, the flushes also write synced WALs to the MANIFEST,
+  // which the sequencing below does not expect.
+  options.track_and_verify_wals_in_manifest = false;
+  options.max_background_flushes = 2;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one", "two"}, options);
+  {
+    dbfull()->TEST_LockMutex();
+    ASSERT_EQ(2, dbfull()->GetBGJobLimits().max_flushes);
+    dbfull()->TEST_UnlockMutex();
+  }
+
+  ASSERT_OK(dbfull()->PauseBackgroundWork());
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  // The number of entries tells the memtables apart. Sealing the memtable of
+  // "one" switches to wal_one, its log number after its flush commit.
+  ASSERT_OK(Put(1, "k1", "v1"));
+  ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+  const uint64_t wal_one = dbfull()->TEST_GetCurrentLogNumber();
+  // "two" is empty when the default column family's memtable is sealed, so
+  // its log number advances to wal_two
+  ASSERT_OK(Put(0, "k0", "v0"));
+  ASSERT_OK(Put(0, "k00", "v00"));
+  ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+  const uint64_t wal_two = dbfull()->TEST_GetCurrentLogNumber();
+  ASSERT_GT(wal_two, wal_one);
+  ASSERT_OK(Put(2, "k2", "v2"));
+  ASSERT_OK(Put(2, "k22", "v22"));
+  ASSERT_OK(Put(2, "k222", "v222"));
+  ASSERT_OK(db_->Flush(flush_options, handles_[2]));
+
+  // Two flush threads: the flush of the default column family commits first,
+  // and then the flush of "two" runs. The flush commit of "one" then waits
+  // for that of "two" before preparing the MANIFEST write.
+  std::atomic<bool> two_built{false};
+  std::atomic<bool> leader_paused{false};
+  std::atomic<bool> two_queued{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table", [&](void* arg) {
+        const auto* mems = static_cast<autovector<ReadOnlyMemTable*>*>(arg);
+        const uint64_t num_entries = mems->front()->NumEntries();
+        if (num_entries == 1) {
+          TEST_SYNC_POINT("DBWALTest::NeverDecreasesWithinWrite:OneWaits");
+        } else if (num_entries == 3) {
+          two_built.store(true);
+          TEST_SYNC_POINT("DBWALTest::NeverDecreasesWithinWrite:TwoBuilt");
+          TEST_SYNC_POINT("DBWALTest::NeverDecreasesWithinWrite:TwoWaits");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+        if (two_built.load() && !leader_paused.exchange(true)) {
+          auto* mu = static_cast<InstrumentedMutex*>(arg);
+          mu->Unlock();
+          TEST_SYNC_POINT("DBWALTest::NeverDecreasesWithinWrite:LeaderPaused");
+          TEST_SYNC_POINT("DBWALTest::NeverDecreasesWithinWrite:ResumeLeader");
+          mu->Lock();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        if (leader_paused.load() && !two_queued.exchange(true)) {
+          TEST_SYNC_POINT("DBWALTest::NeverDecreasesWithinWrite:TwoQueued");
+        }
+      });
+  std::atomic<bool> wrote_one{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:NewVersion", [&](void* arg) {
+        const auto* version = static_cast<Version*>(arg);
+        if (two_queued.load() && version != nullptr &&
+            version->cfd()->GetName() == "two") {
+          // Writes do not need the DB mutex, which this thread holds
+          port::Thread writer([&] { ASSERT_OK(Put(1, "k3", "v3")); });
+          writer.join();
+          wrote_one.store(true);
+        }
+      });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBWALTest::NeverDecreasesWithinWrite:TwoBuilt",
+        "DBWALTest::NeverDecreasesWithinWrite:OneWaits"},
+       {"DBWALTest::NeverDecreasesWithinWrite:LeaderPaused",
+        "DBWALTest::NeverDecreasesWithinWrite:TwoWaits"},
+       {"DBWALTest::NeverDecreasesWithinWrite:TwoQueued",
+        "DBWALTest::NeverDecreasesWithinWrite:ResumeLeader"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(dbfull()->ContinueBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_TRUE(wrote_one.load());
+
+  const std::vector<uint64_t> values = ReadMinLogNumbersToKeepFromManifest();
+  ASSERT_TRUE(std::is_sorted(values.begin(), values.end()));
+  ASSERT_EQ(values.back(), wal_two);
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "two"}, options);
+  ASSERT_EQ(Get(1, "k1"), "v1");
+  ASSERT_EQ(Get(1, "k3"), "v3");
+  ASSERT_EQ(Get(2, "k2"), "v2");
+}
+
+// With unordered_write, a write can be in the WAL but not yet in its memtable.
+// A WAL switch from SetDBOptions() must wait for it like any other switch.
+// Otherwise the flush commits after the switch count its column family as
+// needing only the new WAL, and the older WAL with the write goes.
+TEST_F(DBWALTest, SetDBOptionsWalSwitchWaitsForUnorderedWrite) {
+  Options options = CurrentOptions();
+  options.unordered_write = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one"}, options);
+
+  // The default column family holds the oldest WAL, so the switch flushes it.
+  // "one" is past that WAL, so the switch neither flushes it nor, with an
+  // immutable memtable, advances its log number.
+  ASSERT_OK(Put(0, "k0", "v0"));
+  ASSERT_OK(Put(1, "k1", "v1"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(dbfull()->PauseBackgroundWork());
+  ASSERT_OK(Put(1, "k2", "v2"));
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+  const uint64_t older_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+  // Hold a write to "one" after its WAL write until the switch waits for it,
+  // or, if the switch does not, until the flushes commit
+  std::atomic<bool> switching{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WaitForPendingWrites:BeforeBlock", [&](void* /*arg*/) {
+        if (switching.load()) {
+          TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitch:ReleaseWrite");
+        }
+      });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::WriteImpl:UnorderedWriteAfterWriteWAL",
+        "DBWALTest::SetDBOptionsWalSwitch:WriteInWal"},
+       {"DBWALTest::SetDBOptionsWalSwitch:ReleaseWrite",
+        "DBImpl::WriteImpl:BeforeUnorderedWriteMemtable"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  port::Thread writer([&] { ASSERT_OK(Put(1, "k3", "v3")); });
+  Defer cleanup([&] {
+    if (writer.joinable()) {
+      TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitch:ReleaseWrite");
+      writer.join();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitch:WriteInWal");
+  switching.store(true);
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "1048576"}}));
+  switching.store(false);
+  const uint64_t cur_wal = dbfull()->TEST_GetCurrentLogNumber();
+  ASSERT_GT(cur_wal, older_wal);
+
+  ASSERT_OK(dbfull()->ContinueBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[0]));
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+  TEST_SYNC_POINT("DBWALTest::SetDBOptionsWalSwitch:ReleaseWrite");
+  writer.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyWalsAfterFlushes(older_wal, cur_wal, /*older_wal_needed=*/true));
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+  ASSERT_EQ(Get(0, "k0"), "v0");
+  ASSERT_EQ(Get(1, "k2"), "v2");
+  ASSERT_EQ(Get(1, "k3"), "v3");
+}
+
 // Dropping the only column family with data in older_wal lets that WAL go,
 // without waiting for a flush commit.
 TEST_F(DBWALTest, DropColumnFamilyObsoletesOlderWal) {
@@ -3199,7 +3460,19 @@ TEST_F(DBWALTest, DropColumnFamilyObsoletesOlderWal) {
                                       &min_log_number_to_keep));
       ASSERT_LE(min_log_number_to_keep, older_wal);
 
+      // The record written after the drop changes no LSM Version
+      std::atomic<int> num_new_versions{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "VersionSet::ProcessManifestWrites:NewVersion", [&](void* arg) {
+            if (arg != nullptr) {
+              ++num_new_versions;
+            }
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
       ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      ASSERT_EQ(num_new_versions.load(), 0);
       dbfull()->TEST_DeleteObsoleteFiles();
       ASSERT_NO_FATAL_FAILURE(VerifyWalsAfterFlushes(
           older_wal, cur_wal, /*older_wal_needed=*/false));

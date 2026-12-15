@@ -5776,6 +5776,10 @@ struct VersionSet::ManifestWriter {
 
   bool IsAllVersionIndependentEdits() const {
     for (const auto& e : edit_list) {
+      if (wal_edit_to_fill != nullptr && e == wal_edit_to_fill->wal_edit) {
+        // Filled in later, with WAL fields only
+        continue;
+      }
       if (!e->IsWalManipulation() && !e->IsOptionsFileManipulation()) {
         return false;
       }
@@ -6389,7 +6393,6 @@ Status VersionSet::ProcessManifestWrites(
         }
         const WalEditToFill* wal_edit_to_fill = last_writer->wal_edit_to_fill;
         if (last_writer->newest_committed_memtable != nullptr) {
-          // The writer's flush edits come before any WAL edit of its own
           batch_updates.newest_committed_memtables.push_back(
               last_writer->newest_committed_memtable);
         }
@@ -6981,25 +6984,46 @@ Status VersionSet::LogAndApplyFlushResults(
     const autovector<ColumnFamilyData*>& cfds,
     const autovector<autovector<VersionEdit*>>& edit_lists,
     const autovector<const ReadOnlyMemTable*>& newest_committed_memtables,
-    VersionEdit* wal_edit, LogsWithPrepTracker* prep_tracker,
-    const ReadOptions& read_options, const WriteOptions& write_options,
-    InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
+    LogsWithPrepTracker* prep_tracker, const ReadOptions& read_options,
+    const WriteOptions& write_options, InstrumentedMutex* mu,
+    FSDirectory* dir_contains_current_file,
     const std::vector<std::function<void(const Status&)>>& manifest_wcbs) {
-  assert(!cfds.empty());
   assert(cfds.size() == edit_lists.size());
   assert(cfds.size() == newest_committed_memtables.size());
-  assert(!edit_lists.back().empty() && edit_lists.back().back() == wal_edit);
-  assert(wal_edit->NumEntries() == 0 && !wal_edit->HasMinLogNumberToKeep());
+  assert(manifest_wcbs.empty() || manifest_wcbs.size() == cfds.size());
   assert(prep_tracker != nullptr || !db_options_->allow_2pc);
-  const WalEditToFill wal_edit_to_fill{wal_edit, prep_tracker,
-                                       &newest_committed_memtables};
-  return LogAndApplyImpl(cfds, read_options, write_options, edit_lists, mu,
-                         dir_contains_current_file,
+  VersionEdit wal_edit;
+  autovector<ColumnFamilyData*> all_cfds = cfds;
+  all_cfds.push_back(column_family_set_->GetDefault());
+  autovector<autovector<VersionEdit*>> all_edit_lists = edit_lists;
+  all_edit_lists.push_back({&wal_edit});
+  autovector<const ReadOnlyMemTable*> all_newest_committed_memtables =
+      newest_committed_memtables;
+  all_newest_committed_memtables.push_back(nullptr);
+  std::vector<std::function<void(const Status&)>> all_manifest_wcbs =
+      manifest_wcbs;
+  if (!all_manifest_wcbs.empty()) {
+    all_manifest_wcbs.emplace_back();
+  }
+  // As LogAndApply() does when all of its column families are dropped,
+  // without counting the default column family of the WAL edit
+  const auto pre_cb = [&cfds]() {
+    const bool all_dropped =
+        !cfds.empty() &&
+        std::all_of(cfds.begin(), cfds.end(), [](const ColumnFamilyData* cfd) {
+          return cfd->IsDropped();
+        });
+    return all_dropped ? Status::ColumnFamilyDropped() : Status::OK();
+  };
+  const WalEditToFill wal_edit_to_fill{&wal_edit, prep_tracker,
+                                       &all_newest_committed_memtables};
+  return LogAndApplyImpl(all_cfds, read_options, write_options, all_edit_lists,
+                         mu, dir_contains_current_file,
                          /*new_descriptor_log=*/false,
                          /*new_cf_options=*/nullptr,
-                         /*new_cf_options_are_sanitized=*/false, manifest_wcbs,
-                         /*pre_cb=*/{}, /*max_file_opening_threads=*/1,
-                         &wal_edit_to_fill);
+                         /*new_cf_options_are_sanitized=*/false,
+                         all_manifest_wcbs, pre_cb,
+                         /*max_file_opening_threads=*/1, &wal_edit_to_fill);
 }
 
 Status VersionSet::LogAndApplyMinLogNumberToKeep(
@@ -7012,12 +7036,9 @@ Status VersionSet::LogAndApplyMinLogNumberToKeep(
       min_log_number_to_keep()) {
     return Status::OK();
   }
-  VersionEdit wal_edit;
-  autovector<VersionEdit*> edit_list{&wal_edit};
   return LogAndApplyFlushResults(
-      {column_family_set_->GetDefault()}, {edit_list},
-      /*newest_committed_memtables=*/{nullptr}, &wal_edit, prep_tracker,
-      read_options, write_options, mu, dir_contains_current_file,
+      /*cfds=*/{}, /*edit_lists=*/{}, /*newest_committed_memtables=*/{},
+      prep_tracker, read_options, write_options, mu, dir_contains_current_file,
       /*manifest_wcbs=*/{});
 }
 
@@ -7189,9 +7210,11 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
   }
 
   // WAL and OPTIONS protocol edits update DB-wide metadata without changing an
-  // LSM Version, so they do not need a VersionBuilder.
+  // LSM Version, so they do not need a VersionBuilder. That includes the WAL
+  // edit of LogAndApplyFlushResults(), which can have no entries.
   assert(builder || edit->IsWalManipulation() ||
-         edit->IsOptionsFileManipulation());
+         edit->IsOptionsFileManipulation() ||
+         (edit->NumEntries() == 0 && edit->HasMinLogNumberToKeep()));
   return builder ? builder->ApplyForManifestWrite(edit) : Status::OK();
 }
 
