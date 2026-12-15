@@ -1647,6 +1647,65 @@ TEST_P(WritePreparedTransactionTest, MaxCatchupWithUnbackedSnapshot) {
   db->ReleaseSnapshot(snap);
 }
 
+// A MultiGet batch without ReadOptions::snapshot registers one snapshot. In a
+// rare race, a concurrent commit-cache eviction moves future_max_evicted_seq_
+// to or past the new snapshot's sequence number. GetSnapshot() would then
+// prepare and commit empty transactions to move the sequence number forward.
+// The MultiGet path does not write, so the batch returns TryAgain for every key
+// instead, and it leaves no snapshot behind.
+TEST_P(WritePreparedTransactionTest, MultiGetEvictionRaceReturnsTryAgain) {
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(ReOpen());
+  WritePreparedTxnDB* wp_db = dynamic_cast<WritePreparedTxnDB*>(db);
+  ASSERT_NE(nullptr, wp_db);
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           db->DefaultColumnFamily()};
+  const Slice keys[] = {"a", "b"};
+
+  const SequenceNumber last_seq = db->GetLatestSequenceNumber();
+  const SequenceNumber last_published =
+      wp_db->db_impl_->GetLastPublishedSequence();
+  const SequenceNumber old_future_max = wp_db->future_max_evicted_seq_.load();
+  ASSERT_LT(old_future_max, last_published);
+  // Simulate the race: right after the batch snapshot is taken, move
+  // future_max_evicted_seq_ to the last published sequence number, which is
+  // the snapshot's sequence number, as a concurrent AdvanceMaxEvictedSeq
+  // would.
+  SyncPoint::GetInstance()->SetCallBack(
+      "WritePreparedTxnDB::GetSnapshotInternal:first", [&](void*) {
+        wp_db->future_max_evicted_seq_.store(
+            wp_db->db_impl_->GetLastPublishedSequence());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  PinnableSlice values[2];
+  Status statuses[2];
+  db->MultiGet(ReadOptions(), 2, column_families, keys, values, statuses);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(Status::Code::kTryAgain, statuses[0].code());
+  ASSERT_EQ(Status::Code::kTryAgain, statuses[1].code());
+  ASSERT_EQ(1, options.statistics->getTickerCount(TXN_GET_TRY_AGAIN));
+  // MultiGet wrote nothing and released its snapshot.
+  ASSERT_EQ(last_seq, db->GetLatestSequenceNumber());
+  ASSERT_EQ(last_published, wp_db->db_impl_->GetLastPublishedSequence());
+  uint64_t num_snapshots = 0;
+  ASSERT_TRUE(
+      db->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+  ASSERT_EQ(0, num_snapshots);
+
+  // Without the race, the same batch reads both keys.
+  wp_db->future_max_evicted_seq_.store(old_future_max);
+  PinnableSlice retry_values[2];
+  db->MultiGet(ReadOptions(), 2, column_families, keys, retry_values, statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("va", retry_values[0].ToString());
+  ASSERT_EQ("vb", retry_values[1].ToString());
+}
+
 // Check that old_commit_map_ cleanup works correctly if the snapshot equals
 // max_evicted_seq_.
 TEST_P(WritePreparedTransactionTest, CleanupSnapshotEqualToMax) {

@@ -46,6 +46,13 @@ class Stats {
   long verified_errors_ = 0;
   long num_compact_files_succeed_ = 0;
   long num_compact_files_failed_ = 0;
+  // Batched MultiGet calls without ReadOptions::snapshot (BatchedOps with
+  // test_batches_snapshots): calls made, calls whose values were checked for
+  // consistency, and calls skipped because every key returned TryAgain. They
+  // show how much of the implicit-snapshot check really ran.
+  long implicit_snapshot_multigets_ = 0;
+  long implicit_snapshot_multigets_checked_ = 0;
+  long implicit_snapshot_multigets_skipped_ = 0;
   int next_report_ = 0;
   size_t bytes_ = 0;
   uint64_t last_op_finish_ = 0;
@@ -74,6 +81,9 @@ class Stats {
     seconds_ = 0;
     num_compact_files_succeed_ = 0;
     num_compact_files_failed_ = 0;
+    implicit_snapshot_multigets_ = 0;
+    implicit_snapshot_multigets_checked_ = 0;
+    implicit_snapshot_multigets_skipped_ = 0;
     start_ = SystemClock::Default()->NowMicros();
     last_op_finish_ = start_;
     finish_ = start_;
@@ -98,6 +108,11 @@ class Stats {
     seconds_ += other.seconds_;
     num_compact_files_succeed_ += other.num_compact_files_succeed_;
     num_compact_files_failed_ += other.num_compact_files_failed_;
+    implicit_snapshot_multigets_ += other.implicit_snapshot_multigets_;
+    implicit_snapshot_multigets_checked_ +=
+        other.implicit_snapshot_multigets_checked_;
+    implicit_snapshot_multigets_skipped_ +=
+        other.implicit_snapshot_multigets_skipped_;
     if (other.start_ < start_) {
       start_ = other.start_;
     }
@@ -178,6 +193,18 @@ class Stats {
 
   void AddNumCompactFilesFailed(long n) { num_compact_files_failed_ += n; }
 
+  void AddImplicitSnapshotMultiGets(long n) {
+    implicit_snapshot_multigets_ += n;
+  }
+
+  void AddImplicitSnapshotMultiGetsChecked(long n) {
+    implicit_snapshot_multigets_checked_ += n;
+  }
+
+  void AddImplicitSnapshotMultiGetsSkipped(long n) {
+    implicit_snapshot_multigets_skipped_ += n;
+  }
+
   void Report(const char* name) {
     std::string extra;
     if (bytes_ < 1 || done_ < 1) {
@@ -217,6 +244,14 @@ class Stats {
             num_compact_files_succeed_);
     fprintf(stdout, "%-12s: %ld CompactFiles() did not succeed\n", "",
             num_compact_files_failed_);
+    if (implicit_snapshot_multigets_ > 0) {
+      fprintf(stdout,
+              "%-12s: MultiGet without snapshot: %ld called, %ld checked, %ld "
+              "skipped (every key TryAgain)\n",
+              "", implicit_snapshot_multigets_,
+              implicit_snapshot_multigets_checked_,
+              implicit_snapshot_multigets_skipped_);
+    }
 
     if (FLAGS_histogram) {
       fprintf(stdout, "Microseconds per op:\n%s\n", hist_.ToString().c_str());
