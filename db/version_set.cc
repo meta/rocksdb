@@ -6361,7 +6361,12 @@ Status VersionSet::ProcessManifestWrites(
         // TODO(yanqin) maybe consider unordered_map
         Version* version = nullptr;
         VersionBuilder* builder = nullptr;
-        for (int i = 0; i != static_cast<int>(versions.size()); ++i) {
+        // WAL and OPTIONS protocol manipulations do not change LSM Versions.
+        const bool version_independent =
+            last_writer->IsAllVersionIndependentEdits();
+        for (int i = 0;
+             !version_independent && i != static_cast<int>(versions.size());
+             ++i) {
           uint32_t cf_id = last_writer->cfd->GetID();
           if (versions[i]->cfd()->GetID() == cf_id) {
             version = versions[i];
@@ -6374,8 +6379,7 @@ Status VersionSet::ProcessManifestWrites(
           }
         }
         if (version == nullptr) {
-          // WAL and OPTIONS protocol manipulations do not change LSM Versions.
-          if (!last_writer->IsAllVersionIndependentEdits()) {
+          if (!version_independent) {
             version = new Version(
                 last_writer->cfd, this, file_options_,
                 last_writer->cfd ? last_writer->cfd->GetLatestMutableCFOptions()
@@ -6386,8 +6390,8 @@ Status VersionSet::ProcessManifestWrites(
                 last_writer->cfd, last_writer->cfd->current()));
             builder = builder_guards.back()->version_builder();
           }
-          assert(last_writer->IsAllVersionIndependentEdits() || builder);
-          assert(last_writer->IsAllVersionIndependentEdits() || version);
+          assert(version_independent || builder);
+          assert(version_independent || version);
           TEST_SYNC_POINT_CALLBACK(
               "VersionSet::ProcessManifestWrites:NewVersion", version);
         }
