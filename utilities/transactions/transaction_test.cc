@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -18,8 +20,10 @@
 #include "rocksdb/attribute_groups.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/db.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/secondary_index.h"
 #include "rocksdb/utilities/secondary_index_simple.h"
 #include "rocksdb/utilities/transaction.h"
@@ -29,11 +33,17 @@
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators.h"
 #include "utilities/secondary_index/secondary_index_helper.h"
 #include "utilities/transactions/pessimistic_transaction_db.h"
+
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#include "rocksdb/coro_db.h"
+#endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -3469,6 +3479,1432 @@ TEST_P(TransactionTest, MultiGetSnapshot) {
   delete txn2;
 
   db->ReleaseSnapshot(s1);
+}
+
+// A database-level MultiGet without ReadOptions::snapshot must read the whole
+// batch at one point in time. Each round writes "old" to two keys in two
+// column families, prepares a transaction that writes "new" to both keys, and
+// commits it from a sync point in the middle of the batch. WRITE_PREPARED and
+// WRITE_UNPREPARED read the keys one at a time, so the commit runs after the
+// memtable lookup of the first key. WRITE_COMMITTED (the control) picks one
+// sequence number for the batch, and the commit runs right after that. Right
+// after the commit, the callback also flushes the column family of the second
+// key. With a registered snapshot, the flush keeps the old version of that key.
+// WRITE_COMMITTED instead reads it from the memtable that its referenced
+// SuperVersion keeps alive. A read sequence number that is not protected would
+// read NotFound. The batch must return "old" for both keys, and the next batch
+// "new" for both. No snapshot may stay alive after a batch.
+TEST_P(TransactionTest, DBMultiGetImplicitSnapshot) {
+#if USE_COROUTINES
+  // The coroutine round below runs the reads on a read I/O executor.
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+#endif  // USE_COROUTINES
+  ColumnFamilyHandle* other_handle;
+  ASSERT_OK(
+      db->CreateColumnFamily(ColumnFamilyOptions(), "other", &other_handle));
+  std::unique_ptr<ColumnFamilyHandle> other(other_handle);
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           other.get()};
+  constexpr size_t kNumKeys = 2;
+  auto assert_no_snapshot = [&]() {
+    // The flush in the commit callback releases its job snapshot after Flush()
+    // returns, so wait for that before counting.
+    ASSERT_OK(static_cast_with_check<DBImpl>(db->GetRootDB())
+                  ->TEST_WaitForBackgroundWork());
+    uint64_t num_snapshots = 0;
+    ASSERT_TRUE(
+        db->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+    ASSERT_EQ(0, num_snapshots);
+  };
+
+  // Runs one MultiGet over the kNumKeys keys.
+  using ReadBatch = std::function<void(const Slice* keys, PinnableSlice* values,
+                                       Status* statuses)>;
+  auto verify_round = [&](const std::string& round,
+                          const ReadBatch& read_batch) {
+    SCOPED_TRACE(round);
+    const std::string key_names[kNumKeys] = {round + "_a", round + "_b"};
+    const Slice keys[kNumKeys] = {key_names[0], key_names[1]};
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), column_families[i], keys[i], "old"));
+    }
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName(round));
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      ASSERT_OK(txn->Put(column_families[i], keys[i], "new"));
+    }
+    ASSERT_OK(txn->Prepare());
+    // If the commit callback never runs, roll back, so that a failed assert
+    // fails this test instead of aborting the test binary at DB close.
+    Defer rollback_if_prepared([&]() {
+      if (txn->GetState() == Transaction::PREPARED) {
+        EXPECT_OK(txn->Rollback());
+      }
+    });
+
+    bool committed = false;
+    const std::function<void(void*)> commit = [&](void*) {
+      if (!committed) {
+        committed = true;
+        ASSERT_OK(txn->Commit());
+        ASSERT_OK(db->Flush(FlushOptions(), column_families[1]));
+      }
+    };
+    SyncPoint* sync_point = SyncPoint::GetInstance();
+    sync_point->SetCallBack("DBImpl::MultiCFSnapshot:AfterGetSeqNum1", commit);
+    sync_point->SetCallBack("DBImpl::GetImpl:PostMemTableGet:0", commit);
+    sync_point->EnableProcessing();
+    PinnableSlice values[kNumKeys];
+    Status statuses[kNumKeys];
+    read_batch(keys, values, statuses);
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+
+    ASSERT_TRUE(committed);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      ASSERT_OK(statuses[i]);
+      ASSERT_EQ("old", values[i].ToString()) << "key " << i;
+    }
+    assert_no_snapshot();
+
+    PinnableSlice new_values[kNumKeys];
+    Status new_statuses[kNumKeys];
+    read_batch(keys, new_values, new_statuses);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+      ASSERT_OK(new_statuses[i]);
+      ASSERT_EQ("new", new_values[i].ToString()) << "key " << i;
+    }
+    assert_no_snapshot();
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_round(
+      "sync", [&](const Slice* keys, PinnableSlice* values, Status* statuses) {
+        db->MultiGet(ReadOptions(), kNumKeys, column_families, keys, values,
+                     statuses);
+      }));
+#if USE_COROUTINES
+  // CoroDB::CoMultiGet runs the coroutine MultiGet only for a WRITE_PREPARED or
+  // WRITE_UNPREPARED TransactionDB opened directly on the DB with a read I/O
+  // executor. Otherwise it falls back to the sync MultiGet.
+  if (db->GetFileSystem()->GetReadExecutor() == nullptr) {
+    ROCKSDB_GTEST_SKIP(
+        "FileSystem has no read executor; the coroutine round would run the "
+        "sync MultiGet");
+    return;
+  }
+  if (!use_stackable_db_ && txn_db_options.write_policy != WRITE_COMMITTED) {
+    ASSERT_NE(nullptr, db->GetCoroDB());
+  }
+  ASSERT_NO_FATAL_FAILURE(verify_round(
+      "coroutine",
+      [&](const Slice* keys, PinnableSlice* values, Status* statuses) {
+        folly::coro::blockingWait(CoroDB::CoMultiGet(
+            db, ReadOptions(), kNumKeys, column_families, keys, values,
+            /*timestamps=*/nullptr, statuses, /*sorted_input=*/false));
+      }));
+#endif  // USE_COROUTINES
+}
+
+// With DBOptions::row_cache, a MultiGet batch without ReadOptions::snapshot
+// keeps reading each key at its own sequence number. A batch snapshot would key
+// the row-cache entries by its sequence number, and while an older transaction
+// is still prepared, the second read of a key (a row-cache hit at the same
+// sequence number) would return NotFound. Keys a and b are read twice by a
+// two-key MultiGet, and key c twice by a single Get. The second read of each
+// key is a row-cache hit, and both reads must return the value.
+TEST_P(TransactionTest, DBMultiGetWithRowCache) {
+  options.row_cache = NewLRUCache(1 << 20);
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  ASSERT_OK(db->Put(WriteOptions(), "c", "vc"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  // An older transaction stays prepared during the reads.
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("other", "x"));
+  ASSERT_OK(txn->Prepare());
+  // Roll back even when an assert below fails, so that the DB can close.
+  Defer rollback([&]() { EXPECT_OK(txn->Rollback()); });
+  if (options.two_write_queues) {
+    // With two write queues, Prepare() does not publish its sequence number.
+    // Without one more committed write, the batch snapshot would be older than
+    // the prepared transaction, and the test would not hit the problem.
+    ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
+  }
+
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           db->DefaultColumnFamily()};
+  const Slice keys[] = {"a", "b"};
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    PinnableSlice values[2];
+    Status statuses[2];
+    db->MultiGet(ReadOptions(), 2, column_families, keys, values, statuses);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("vb", values[1].ToString());
+
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "c", &value));
+    ASSERT_EQ("vc", value);
+    // The first round fills the row cache, and the second round hits it for
+    // a, b and c.
+    ASSERT_EQ(round == 0 ? 0 : 3,
+              options.statistics->getTickerCount(ROW_CACHE_HIT));
+  }
+}
+
+// An external file ingestion that sees a live snapshot assigns a global
+// sequence number even to a file that overlaps nothing. The batch snapshot of
+// a MultiGet without ReadOptions::snapshot does not count for that check, but
+// an explicit snapshot does, also while a batch is live. With two write
+// queues, the last published sequence number can be ahead of LastSequence().
+// The ingestion must still pick a new sequence number above every published
+// one, and no sequence counter may move back. The test holds an explicit
+// snapshot and ingests a disjoint file from a sync point in the middle of the
+// batch, while an older transaction stays prepared. After that transaction
+// finishes, the ingested key must be readable.
+TEST_P(TransactionTest, DBMultiGetIngestDuringBatch) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("prepared"));
+  ASSERT_OK(txn->Put("p", "x"));
+  ASSERT_OK(txn->Prepare());
+  // Roll back even when an assert below fails, so that the DB can close.
+  Defer rollback_if_prepared([&]() {
+    if (txn->GetState() == Transaction::PREPARED) {
+      EXPECT_OK(txn->Rollback());
+    }
+  });
+  if (options.two_write_queues) {
+    // With two write queues, this write publishes a sequence number above
+    // LastSequence().
+    ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
+  }
+
+  const std::string file = test::PerThreadDBPath(env.get(), "disjoint.sst");
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("k", "vk"));
+    ASSERT_OK(writer.Finish());
+  }
+
+  DBImpl* const db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+  const SequenceNumber last_before = db_impl->GetLatestSequenceNumber();
+  const SequenceNumber published_before = db_impl->GetLastPublishedSequence();
+  VersionSet* const versions = db_impl->GetVersionSet();
+  const SequenceNumber allocated_before = versions->LastAllocatedSequence();
+  if (options.two_write_queues) {
+    // Put("z") committed through the second write queue, which allocates and
+    // publishes a sequence number without moving LastSequence().
+    ASSERT_GT(published_before, last_before);
+  }
+  // The explicit snapshot makes the ingestion assign a global sequence number.
+  // It shares a snapshot-list shard with the batch snapshot, so the ingestion
+  // must count it next to an ignored snapshot in the same shard.
+  SyncPoint::GetInstance()->SetCallBack(
+      "ShardedSnapshotList::New:Shard",
+      [](void* arg) { *static_cast<uint32_t*>(arg) = 0; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ManagedSnapshot explicit_snapshot(db);
+  uint64_t num_snapshots_at_ingest = 0;
+  Status ingest_status;
+  bool ingested = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "WritePreparedTxnDB::MultiGet:AfterKey", [&](void*) {
+        if (!ingested) {
+          ingested = true;
+          EXPECT_TRUE(db->GetIntProperty(DB::Properties::kNumSnapshots,
+                                         &num_snapshots_at_ingest));
+          ingest_status =
+              db->IngestExternalFile({file}, IngestExternalFileOptions());
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           db->DefaultColumnFamily()};
+  const Slice keys[] = {"a", "b"};
+  PinnableSlice values[2];
+  Status statuses[2];
+  db->MultiGet(ReadOptions(), 2, column_families, keys, values, statuses);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_TRUE(ingested);
+  ASSERT_OK(ingest_status);
+  // The explicit snapshot and the batch snapshot.
+  ASSERT_EQ(2, num_snapshots_at_ingest);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("va", values[0].ToString());
+  ASSERT_EQ("vb", values[1].ToString());
+
+  SequenceNumber file_seqno = 0;
+  std::vector<LiveFileMetaData> live_files;
+  db->GetLiveFilesMetaData(&live_files);
+  for (const auto& f : live_files) {
+    if (f.smallestkey == "k") {
+      file_seqno = f.largest_seqno;
+    }
+  }
+  // The explicit snapshot made the ingestion assign a new sequence number above
+  // every published one, and no counter moved back.
+  ASSERT_GT(file_seqno, published_before);
+  ASSERT_GT(file_seqno, last_before);
+  ASSERT_GE(db_impl->GetLatestSequenceNumber(), file_seqno);
+  ASSERT_GE(db_impl->GetLastPublishedSequence(), file_seqno);
+  ASSERT_GT(file_seqno, allocated_before);
+  ASSERT_GE(versions->LastAllocatedSequence(), file_seqno);
+
+  ASSERT_OK(txn->Rollback());
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "k", &value));
+  ASSERT_EQ("vk", value);
+  ASSERT_OK(env->DeleteFile(file));
+}
+
+namespace {
+// A one-shot flag that one thread sets and another waits for.
+class TestLatch {
+ public:
+  void Set() {
+    std::lock_guard<std::mutex> l(mu_);
+    set_ = true;
+    cv_.notify_all();
+  }
+  void Wait() {
+    std::unique_lock<std::mutex> l(mu_);
+    cv_.wait(l, [this] { return set_; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool set_ = false;
+};
+
+std::string WriteOneKeySst(
+    Env* env, const Options& options, const std::string& name,
+    const std::vector<std::pair<std::string, std::string>>& kvs) {
+  const std::string file = test::PerThreadDBPath(env, name);
+  SstFileWriter writer(EnvOptions(), options);
+  EXPECT_OK(writer.Open(file));
+  for (const auto& kv : kvs) {
+    EXPECT_OK(writer.Put(kv.first, kv.second));
+  }
+  EXPECT_OK(writer.Finish());
+  return file;
+}
+}  // namespace
+
+// An ingestion that is installed after the first key of a batch makes the
+// batch read again. The ingestion uses snapshot_consistency=false, so its file
+// keeps sequence number 0, and the second key would see it while the first key
+// did not. The batch must read both keys after the ingestion, after exactly
+// one retry.
+TEST_P(TransactionTest, DBMultiGetIngestAfterFirstKeyRetries) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+#endif  // USE_COROUTINES
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    const std::string ka = round + "_a";
+    const std::string kb = round + "_b";
+    const std::string file = WriteOneKeySst(env.get(), options, round + ".sst",
+                                            {{ka, "va"}, {kb, "vb"}});
+    bool ingested = false;
+    int retries = 0;
+    SyncPoint* sp = SyncPoint::GetInstance();
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:AfterKey", [&](void* arg) {
+      if (*static_cast<size_t*>(arg) == 0 && !ingested) {
+        ingested = true;
+        IngestExternalFileOptions ifo;
+        ifo.snapshot_consistency = false;
+        EXPECT_OK(db->IngestExternalFile({file}, ifo));
+      }
+    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry",
+                    [&](void*) { ++retries; });
+    sp->EnableProcessing();
+    ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(),
+                                 db->DefaultColumnFamily()};
+    const Slice keys[] = {ka, kb};
+    PinnableSlice values[2];
+    Status statuses[2];
+    if (coroutine) {
+#if USE_COROUTINES
+      folly::coro::blockingWait(CoroDB::CoMultiGet(
+          db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+          statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+    } else {
+      db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+    }
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    ASSERT_TRUE(ingested);
+    ASSERT_EQ(1, retries);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("vb", values[1].ToString());
+    ASSERT_OK(env->DeleteFile(file));
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+// The batch snapshot does not count as a live snapshot for an ingestion,
+// because the batch reads again when an ingestion installs files during its
+// read. So an ingestion during the batch keeps sequence number 0 for a file
+// that overlaps nothing, and an ingestion with allow_global_seqno=false
+// succeeds. Both cases ingest after the first key and expect one new read.
+TEST_P(TransactionTest, DBMultiGetIngestKeepsSeqnoZeroDuringBatch) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+#endif  // USE_COROUTINES
+  // Every snapshot of this test goes to the same snapshot-list shard, so the
+  // explicit snapshot at the end shares a shard with the batch snapshots.
+  SyncPoint* sp = SyncPoint::GetInstance();
+  auto pin_shard = [&]() {
+    sp->SetCallBack("ShardedSnapshotList::New:Shard",
+                    [](void* arg) { *static_cast<uint32_t*>(arg) = 0; });
+  };
+  auto run_round = [&](const std::string& round, bool coroutine,
+                       bool allow_global_seqno) {
+    SCOPED_TRACE(round);
+    const std::string ka = round + "_a";
+    const std::string kb = round + "_b";
+    const std::string file = WriteOneKeySst(env.get(), options, round + ".sst",
+                                            {{ka, "va"}, {kb, "vb"}});
+    bool ingested = false;
+    Status ingest_status;
+    int retries = 0;
+    pin_shard();
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:AfterKey", [&](void* arg) {
+      if (*static_cast<size_t*>(arg) == 0 && !ingested) {
+        ingested = true;
+        // The batch snapshot is live here and is the only snapshot.
+        uint64_t num_snapshots = 0;
+        EXPECT_TRUE(
+            db->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+        EXPECT_EQ(1, num_snapshots);
+        IngestExternalFileOptions ifo;
+        ifo.allow_global_seqno = allow_global_seqno;
+        ingest_status = db->IngestExternalFile({file}, ifo);
+      }
+    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry",
+                    [&](void*) { ++retries; });
+    sp->EnableProcessing();
+    ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(),
+                                 db->DefaultColumnFamily()};
+    const Slice keys[] = {ka, kb};
+    PinnableSlice values[2];
+    Status statuses[2];
+    if (coroutine) {
+#if USE_COROUTINES
+      folly::coro::blockingWait(CoroDB::CoMultiGet(
+          db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+          statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+    } else {
+      db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+    }
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    ASSERT_TRUE(ingested);
+    ASSERT_OK(ingest_status);
+    uint64_t file_seqno = kMaxSequenceNumber;
+    std::vector<LiveFileMetaData> live_files;
+    db->GetLiveFilesMetaData(&live_files);
+    for (const auto& f : live_files) {
+      if (f.smallestkey == ka) {
+        file_seqno = f.largest_seqno;
+      }
+    }
+    ASSERT_EQ(0, file_seqno);
+    ASSERT_EQ(1, retries);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("vb", values[1].ToString());
+    ASSERT_OK(env->DeleteFile(file));
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync_no_global_seqno", /*coroutine=*/false,
+                                    /*allow_global_seqno=*/false));
+  ASSERT_NO_FATAL_FAILURE(run_round("sync_default", /*coroutine=*/false,
+                                    /*allow_global_seqno=*/true));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine_no_global_seqno",
+                                      /*coroutine=*/true,
+                                      /*allow_global_seqno=*/false));
+  }
+#endif  // USE_COROUTINES
+
+  // After the batches, no snapshot is left. An ingestion without a snapshot
+  // keeps sequence number 0. An ingestion with an explicit snapshot in the same
+  // shard as the batch snapshots gets a global sequence number, so no ignored
+  // count is left behind.
+  uint64_t num_snapshots = 0;
+  ASSERT_TRUE(
+      db->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+  ASSERT_EQ(0, num_snapshots);
+  auto ingest_seqno = [&](const std::string& name, Status* s) {
+    const std::string file =
+        WriteOneKeySst(env.get(), options, name + ".sst", {{name, "v"}});
+    *s = db->IngestExternalFile({file}, IngestExternalFileOptions());
+    SequenceNumber seqno = kMaxSequenceNumber;
+    std::vector<LiveFileMetaData> live_files;
+    db->GetLiveFilesMetaData(&live_files);
+    for (const auto& f : live_files) {
+      if (f.smallestkey == name) {
+        seqno = f.largest_seqno;
+      }
+    }
+    EXPECT_OK(env->DeleteFile(file));
+    return seqno;
+  };
+  Status s;
+  const SequenceNumber seqno_no_snapshot =
+      ingest_seqno("after_no_snapshot", &s);
+  ASSERT_OK(s);
+  ASSERT_EQ(0, seqno_no_snapshot);
+  pin_shard();
+  sp->EnableProcessing();
+  {
+    ManagedSnapshot explicit_snapshot(db);
+    const SequenceNumber seqno = ingest_seqno("after_with_snapshot", &s);
+    ASSERT_OK(s);
+    ASSERT_GT(seqno, 0);
+    ASSERT_NE(kMaxSequenceNumber, seqno);
+  }
+  sp->DisableProcessing();
+  sp->ClearAllCallBacks();
+}
+
+// An ingestion with default options keeps sequence number 0 for a file that
+// overlaps nothing when no snapshot is live while it assigns sequence numbers.
+// It then releases the DB mutex inside LogAndApply() while new snapshots are
+// blocked. A batch that creates its snapshot there reads key a with the old
+// SuperVersion and key b with the new one, and sequence number 0 is visible to
+// every snapshot. The batch must see the ingestion counter change, read again
+// exactly once, and return both ingested values.
+TEST_P(TransactionTest, DBMultiGetIngestSeqnoZeroDuringBatch) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+#endif  // USE_COROUTINES
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    const std::string ka = round + "_a";
+    const std::string kb = round + "_b";
+    const std::string file = WriteOneKeySst(env.get(), options, round + ".sst",
+                                            {{ka, "va"}, {kb, "vb"}});
+    TestLatch reader_start;
+    TestLatch first_key_read;
+    TestLatch sv_installed;
+    std::atomic<int> manifest_writes{0};
+    std::atomic<int> retries{0};
+    std::atomic<int> keys_read{0};
+    SyncPoint* sp = SyncPoint::GetInstance();
+    std::atomic<bool> ingest_ran{false};
+    sp->SetCallBack("DBImpl::IngestExternalFiles:BeforeLogAndApply",
+                    [&](void*) { ingest_ran.store(true); });
+    sp->SetCallBack("VersionSet::LogAndApply:WriteManifest", [&](void*) {
+      // Only the MANIFEST write of the ingestion commit, after Run() has
+      // assigned sequence numbers with no snapshot live.
+      if (ingest_ran.load() && manifest_writes.fetch_add(1) == 0) {
+        // The ingestion holds no DB mutex here and blocks new snapshots.
+        reader_start.Set();
+        first_key_read.Wait();
+      }
+    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry",
+                    [&](void*) { retries.fetch_add(1); });
+    sp->SetCallBack("DBImpl::AddFile:MutexUnlock",
+                    [&](void*) { sv_installed.Set(); });
+    const std::thread::id ingest_thread = std::this_thread::get_id();
+    sp->SetCallBack("DBImpl::GetImpl:PostMemTableGet:0", [&](void*) {
+      // The ingestion does lookups of its own; only the batch's reads count.
+      if (std::this_thread::get_id() == ingest_thread) {
+        return;
+      }
+      if (keys_read.fetch_add(1) == 0) {
+        first_key_read.Set();
+        sv_installed.Wait();
+      }
+    });
+    sp->EnableProcessing();
+    PinnableSlice values[2];
+    Status statuses[2];
+    std::thread reader([&]() {
+      reader_start.Wait();
+      ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(),
+                                   db->DefaultColumnFamily()};
+      const Slice keys[] = {ka, kb};
+      if (coroutine) {
+#if USE_COROUTINES
+        folly::coro::blockingWait(CoroDB::CoMultiGet(
+            db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+            statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+      } else {
+        db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+      }
+      // If the batch returned before its first lookup, release the ingestion,
+      // so that the checks below fail instead of hanging.
+      first_key_read.Set();
+    });
+    const Status ingest_status =
+        db->IngestExternalFile({file}, IngestExternalFileOptions());
+    // If the ingestion failed before a latch point, release the reader so
+    // that the checks below fail instead of hanging. Setting a latch twice is
+    // harmless.
+    reader_start.Set();
+    first_key_read.Set();
+    sv_installed.Set();
+    reader.join();
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    ASSERT_OK(ingest_status);
+    uint64_t file_seqno = kMaxSequenceNumber;
+    std::vector<LiveFileMetaData> live_files;
+    db->GetLiveFilesMetaData(&live_files);
+    for (const auto& f : live_files) {
+      if (f.smallestkey == ka) {
+        file_seqno = f.largest_seqno;
+      }
+    }
+    // The case under test: the ingested file kept sequence number 0.
+    ASSERT_EQ(0, file_seqno);
+    // One retry proves that the batch read the first key before the install
+    // and saw the counter change.
+    ASSERT_EQ(1, retries.load());
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("vb", values[1].ToString());
+    ASSERT_OK(env->DeleteFile(file));
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+// When an ingestion is installed during every attempt of a batch, the batch
+// gives up after its bounded retries and returns TryAgain for every key.
+TEST_P(TransactionTest, DBMultiGetIngestEveryAttemptReturnsTryAgain) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+  // Auto compactions are off because a compaction job holds a snapshot, which
+  // the snapshot count at the end must not see.
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+#endif  // USE_COROUTINES
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    int ingests = 0;
+    std::vector<std::string> files;
+    SyncPoint* sp = SyncPoint::GetInstance();
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:AfterKey", [&](void*) {
+      // One more ingestion is installed after each key, so every attempt sees
+      // one.
+      const std::string name = round + "_" + std::to_string(ingests++);
+      files.push_back(WriteOneKeySst(env.get(), options, name + ".sst",
+                                     {{"z_" + name, "v"}}));
+      EXPECT_OK(
+          db->IngestExternalFile({files.back()}, IngestExternalFileOptions()));
+    });
+    const uint64_t try_again_before =
+        options.statistics->getTickerCount(TXN_GET_TRY_AGAIN);
+    sp->EnableProcessing();
+    ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(),
+                                 db->DefaultColumnFamily()};
+    const Slice keys[] = {"a", "b"};
+    PinnableSlice values[2];
+    Status statuses[2];
+    if (coroutine) {
+#if USE_COROUTINES
+      folly::coro::blockingWait(CoroDB::CoMultiGet(
+          db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+          statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+    } else {
+      db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+    }
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    ASSERT_EQ(Status::Code::kTryAgain, statuses[0].code())
+        << statuses[0].ToString();
+    ASSERT_EQ(Status::Code::kTryAgain, statuses[1].code())
+        << statuses[1].ToString();
+    ASSERT_TRUE(values[0].empty());
+    ASSERT_TRUE(values[1].empty());
+    // The failed batch counts one TryAgain, not one per key.
+    ASSERT_EQ(try_again_before + 1,
+              options.statistics->getTickerCount(TXN_GET_TRY_AGAIN));
+    uint64_t num_snapshots = 0;
+    ASSERT_TRUE(
+        db->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+    ASSERT_EQ(0, num_snapshots);
+    // Without ingestions, the same batch reads both keys.
+    PinnableSlice retry_values[2];
+    db->MultiGet(ReadOptions(), 2, cfs, keys, retry_values, statuses);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", retry_values[0].ToString());
+    ASSERT_EQ("vb", retry_values[1].ToString());
+    for (const auto& f : files) {
+      ASSERT_OK(env->DeleteFile(f));
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+// An ingestion into two column families makes the ingestion counter odd, then
+// installs one SuperVersion per column family. This test pauses it between the
+// two installs, holding the DB mutex, while the first batch attempt ends. That
+// attempt sees the counter change and reads again. Before the new attempt, the
+// batch must wait until the counter is even. Without the wait, the new attempt
+// would start while the counter is still odd and fail too.
+TEST_P(TransactionTest, DBMultiGetWaitsForIngestionInstallBeforeRetry) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+#endif  // USE_COROUTINES
+  ColumnFamilyHandle* cf1 = nullptr;
+  ColumnFamilyHandle* cf2 = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(options, "ingest1", &cf1));
+  ASSERT_OK(db->CreateColumnFamily(options, "ingest2", &cf2));
+  // Destroy the handles on every exit, so that a failed check below does not
+  // close the DB with live handles.
+  Defer destroy_handles([&]() {
+    EXPECT_OK(db->DestroyColumnFamilyHandle(cf1));
+    EXPECT_OK(db->DestroyColumnFamilyHandle(cf2));
+  });
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    std::vector<IngestExternalFileArg> args(2);
+    args[0].column_family = cf1;
+    args[0].external_files = {
+        WriteOneKeySst(env.get(), options, round + "_1.sst", {{"k", "v"}})};
+    args[1].column_family = cf2;
+    args[1].external_files = {
+        WriteOneKeySst(env.get(), options, round + "_2.sst", {{"k", "v"}})};
+    TestLatch install_paused;
+    TestLatch resume_install;
+    Status ingest_status;
+    port::Thread ingest_thread;
+    bool started = false;
+    int retries = 0;
+    SyncPoint* sp = SyncPoint::GetInstance();
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:AfterKey", [&](void* arg) {
+      if (*static_cast<size_t*>(arg) == 0 && !started) {
+        started = true;
+        ingest_thread = port::Thread([&]() {
+          ingest_status = db->IngestExternalFiles(args);
+          // If the ingestion failed before the pause point, release the
+          // batch so that the checks below fail instead of hanging.
+          install_paused.Set();
+        });
+        install_paused.Wait();
+      }
+    });
+    sp->SetCallBack("DBImpl::IngestExternalFiles:InstallSVForFirstCF:0",
+                    [&](void*) {
+                      install_paused.Set();
+                      resume_install.Wait();
+                    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry", [&](void*) {
+      ++retries;
+      resume_install.Set();
+    });
+    sp->EnableProcessing();
+    ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(),
+                                 db->DefaultColumnFamily()};
+    const Slice keys[] = {"a", "b"};
+    PinnableSlice values[2];
+    Status statuses[2];
+    if (coroutine) {
+#if USE_COROUTINES
+      folly::coro::blockingWait(CoroDB::CoMultiGet(
+          db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+          statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+    } else {
+      db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+    }
+    // Release the ingestion in any case, so that a failure cannot hang.
+    resume_install.Set();
+    if (ingest_thread.joinable()) {
+      ingest_thread.join();
+    }
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    ASSERT_TRUE(started);
+    ASSERT_OK(ingest_status);
+    ASSERT_EQ(1, retries);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("vb", values[1].ToString());
+    for (const auto& arg : args) {
+      ASSERT_OK(env->DeleteFile(arg.external_files[0]));
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+// GetSnapshotInternal() reads the smallest uncommitted sequence number before
+// it takes the snapshot. This test runs an ingestion that gets a global
+// sequence number, and then one more write, between those two reads of the
+// first attempt. That snapshot would hide the ingested key, which has no
+// commit-cache entry, but show the later write. The batch loads the ingestion
+// counter before GetSnapshotInternal(), so it must see the counter change,
+// read again once, and return both new values.
+TEST_P(TransactionTest, DBMultiGetIngestBetweenSnapshotReadsRetries) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+#endif  // USE_COROUTINES
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    const std::string ka = round + "_a";
+    const std::string kb = round + "_b";
+    ASSERT_OK(db->Put(WriteOptions(), kb, "old"));
+    const std::string file =
+        WriteOneKeySst(env.get(), options, round + ".sst", {{ka, "va"}});
+    // The explicit snapshot makes the ingestion assign a global sequence
+    // number.
+    ManagedSnapshot explicit_snapshot(db);
+    bool ingested = false;
+    Status ingest_status;
+    Status put_status;
+    int retries = 0;
+    SyncPoint* sp = SyncPoint::GetInstance();
+    sp->SetCallBack(
+        "WritePreparedTxnDB::GetSnapshotInternal:AfterMinUncommitted",
+        [&](void* arg) {
+          // Only the batch passes a read_only_status.
+          if (arg != nullptr && !ingested) {
+            ingested = true;
+            ingest_status =
+                db->IngestExternalFile({file}, IngestExternalFileOptions());
+            put_status = db->Put(WriteOptions(), kb, "new");
+          }
+        });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry",
+                    [&](void*) { ++retries; });
+    sp->EnableProcessing();
+    ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(),
+                                 db->DefaultColumnFamily()};
+    const Slice keys[] = {ka, kb};
+    PinnableSlice values[2];
+    Status statuses[2];
+    if (coroutine) {
+#if USE_COROUTINES
+      folly::coro::blockingWait(CoroDB::CoMultiGet(
+          db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+          statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+    } else {
+      db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+    }
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    ASSERT_TRUE(ingested);
+    ASSERT_OK(ingest_status);
+    ASSERT_OK(put_status);
+    ASSERT_EQ(1, retries);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("new", values[1].ToString());
+    ASSERT_OK(env->DeleteFile(file));
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+// A compaction of one column family leads the MANIFEST write group that commits
+// an ingestion into two column families (the same schedule as
+// ExternalSSTFileTest.MultiCFReadDuringIngestionCommittedByCompaction). The
+// compaction installs the new SuperVersion of its column family, which has the
+// ingested file, and returns. The files keep sequence number 0, because the
+// ingestion uses snapshot_consistency=false. The ingestion then pauses as a
+// follower with the DB mutex released, before it installs the SuperVersion of
+// the other column family, so the ingestion counter is odd while the DB mutex
+// is free. A batch over both column families in that window sees the ingestion
+// in one column family only. Its two counter loads are equal, so only the check
+// that the first one is even rejects the attempt. The batch must then wait on
+// bg_cv_ (the Wait sync point lets the ingestion go on), read again once, and
+// return both ingested values. The test runs a sync round and, in builds with
+// coroutines and a read I/O executor, a coroutine round; each round uses its
+// own column families and keys.
+TEST_P(TransactionTest, DBMultiGetIngestCommittedByCompactionRetries) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+  options.disable_auto_compactions = true;
+  options.max_background_jobs = 8;
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+#endif  // USE_COROUTINES
+  ASSERT_OK(ReOpen());
+  options.env->SetBackgroundThreads(4, Env::Priority::HIGH);
+  DB* const root = db->GetRootDB();
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    ColumnFamilyHandle* other = nullptr;
+    ColumnFamilyHandle* blocker_cf = nullptr;
+    ASSERT_OK(db->CreateColumnFamily(options, "other_" + round, &other));
+    ASSERT_OK(db->CreateColumnFamily(options, "blocker_" + round, &blocker_cf));
+    // Each round compacts its own column family ("main"), so that files of an
+    // earlier round cannot change where this round's file is ingested.
+    ColumnFamilyHandle* def = nullptr;
+    ASSERT_OK(db->CreateColumnFamily(options, "main_" + round, &def));
+    Defer destroy_handles([&]() {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(other));
+      EXPECT_OK(db->DestroyColumnFamilyHandle(blocker_cf));
+      EXPECT_OK(db->DestroyColumnFamilyHandle(def));
+    });
+    ASSERT_OK(db->Put(WriteOptions(), def, round + "_a", "old"));
+    ASSERT_OK(db->Flush(FlushOptions(), def));
+    ASSERT_OK(db->Put(WriteOptions(), def, round + "_k", "old"));
+    ASSERT_OK(db->Flush(FlushOptions(), def));
+    ASSERT_OK(db->Put(WriteOptions(), other, round + "_k", "old"));
+    ASSERT_OK(db->Flush(FlushOptions(), other));
+    ASSERT_OK(db->Put(WriteOptions(), blocker_cf, round + "_o", "old"));
+    // The compaction moves the file with "a" in main to L1.
+    std::string compaction_input;
+    ColumnFamilyMetaData meta;
+    db->GetColumnFamilyMetaData(def, &meta);
+    for (const auto& file : meta.levels[0].files) {
+      if (file.smallestkey == round + "_a") {
+        compaction_input = file.name;
+      }
+    }
+    ASSERT_FALSE(compaction_input.empty());
+    std::vector<IngestExternalFileArg> args(2);
+    args[0].column_family = def;
+    args[0].external_files = {WriteOneKeySst(
+        env.get(), options, round + "_grouped_0.sst", {{round + "_x", "new"}})};
+    args[1].column_family = other;
+    args[1].external_files = {WriteOneKeySst(
+        env.get(), options, round + "_grouped_1.sst", {{round + "_x", "new"}})};
+    // The flush and the compaction below hold WritePrepared job snapshots,
+    // which would give the files a global sequence number. With
+    // snapshot_consistency=false they keep sequence number 0, so every snapshot
+    // sees them.
+    for (auto& arg : args) {
+      arg.options.snapshot_consistency = false;
+    }
+    std::unique_ptr<FileIngestionHandle> handle;
+    ASSERT_OK(root->PrepareFileIngestion(args, &handle));
+    // No background job may write the MANIFEST during the schedule below, so
+    // that the first MANIFEST writer that pauses is the flush of "blocker".
+    ASSERT_OK(
+        static_cast_with_check<DBImpl>(root)->TEST_WaitForBackgroundWork());
+
+    // Background threads of the DB run some callbacks, so the schedule state is
+    // on the heap and uses port::Mutex and port::CondVar.
+    struct Schedule {
+      port::Mutex mu;
+      port::CondVar cv{&mu};
+      bool blocker_writing = false;
+      bool release_blocker = false;
+      bool read_window = false;
+      bool release_ingestion = false;
+      bool batch_waited = false;
+      int retries = 0;
+      bool batch_done = false;
+      std::thread::id launcher_thread;
+      std::thread::id after_key_thread;
+      std::thread::id compaction_thread;
+      std::thread::id ingestion_thread;
+      bool compaction_queued = false;
+      bool ingestion_queued = false;
+      bool compaction_led = false;
+      bool ingestion_led = false;
+    };
+    const auto schedule = std::make_unique<Schedule>();
+    Schedule* const st = schedule.get();
+    SyncPoint* sp = SyncPoint::GetInstance();
+    sp->SetCallBack("VersionSet::LogAndApply:BeforeWriterWaiting", [st](void*) {
+      MutexLock l(&st->mu);
+      const std::thread::id self = std::this_thread::get_id();
+      st->compaction_queued |= self == st->compaction_thread;
+      st->ingestion_queued |= self == st->ingestion_thread;
+      st->cv.SignalAll();
+    });
+    sp->SetCallBack("VersionSet::LogAndApply:WakeUpAndNotDone", [st](void*) {
+      MutexLock l(&st->mu);
+      const std::thread::id self = std::this_thread::get_id();
+      st->compaction_led |= self == st->compaction_thread;
+      st->ingestion_led |= self == st->ingestion_thread;
+      st->cv.SignalAll();
+    });
+    sp->SetCallBack("VersionSet::LogAndApply:WriteManifestStart", [st](void*) {
+      MutexLock l(&st->mu);
+      if (st->blocker_writing) {
+        return;
+      }
+      st->blocker_writing = true;
+      st->cv.SignalAll();
+      while (!st->release_blocker) {
+        st->cv.Wait();
+      }
+    });
+    // The ingestion, a follower in the compaction's write group, pauses here
+    // with the DB mutex released.
+    sp->SetCallBack("VersionSet::LogAndApply:WakeUpAndDone", [st](void* arg) {
+      {
+        MutexLock l(&st->mu);
+        if (st->read_window ||
+            std::this_thread::get_id() != st->ingestion_thread) {
+          return;
+        }
+        st->read_window = true;
+        st->cv.SignalAll();
+      }
+      auto* db_mutex = static_cast<InstrumentedMutex*>(arg);
+      db_mutex->Unlock();
+      {
+        MutexLock l(&st->mu);
+        while (!st->release_ingestion) {
+          st->cv.Wait();
+        }
+      }
+      db_mutex->Lock();
+    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:AfterKey", [st](void*) {
+      MutexLock l(&st->mu);
+      st->after_key_thread = std::this_thread::get_id();
+    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry", [st](void*) {
+      MutexLock l(&st->mu);
+      ++st->retries;
+    });
+    sp->SetCallBack("WritePreparedTxnDB::WaitForIngestionInstall:Wait",
+                    [st](void*) {
+                      MutexLock l(&st->mu);
+                      st->batch_waited = true;
+                      st->release_ingestion = true;
+                      st->cv.SignalAll();
+                    });
+    sp->EnableProcessing();
+    // Each wait of the test thread is bounded, so a wrong schedule fails the
+    // test instead of hanging it.
+    const auto wait_for = [st](const std::function<bool()>& pred) {
+      const uint64_t deadline_us =
+          SystemClock::Default()->NowMicros() + 5 * 60 * 1000 * 1000;
+      MutexLock l(&st->mu);
+      while (!pred()) {
+        if (st->cv.TimedWait(deadline_us)) {
+          return pred();
+        }
+      }
+      return true;
+    };
+    // The batch thread borrows these, so they are declared before the guard
+    // below that joins it.
+    ColumnFamilyHandle* cfs[] = {def, other};
+    const std::string kx = round + "_x";
+    const Slice keys[] = {kx, kx};
+    PinnableSlice values[2];
+    Status statuses[2];
+    // A fatal check before the batch starts leaves these initial OKs
+    // unchecked.
+    statuses[0].PermitUncheckedError();
+    statuses[1].PermitUncheckedError();
+    port::Thread blocker;
+    port::Thread compaction;
+    port::Thread ingestion;
+    port::Thread batch_thread;
+    Defer release_all([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->release_blocker = true;
+        st->release_ingestion = true;
+        st->cv.SignalAll();
+      }
+      for (auto* t : {&blocker, &compaction, &ingestion, &batch_thread}) {
+        if (t->joinable()) {
+          t->join();
+        }
+      }
+      sp->DisableProcessing();
+      sp->ClearAllCallBacks();
+      for (const auto& arg : args) {
+        EXPECT_OK(env->DeleteFile(arg.external_files[0]));
+      }
+    });
+    blocker = port::Thread(
+        [&]() { EXPECT_OK(db->Flush(FlushOptions(), blocker_cf)); });
+    ASSERT_TRUE(wait_for([st] { return st->blocker_writing; }));
+    compaction = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->compaction_thread = std::this_thread::get_id();
+      }
+      EXPECT_OK(
+          db->CompactFiles(CompactionOptions(), def, {compaction_input}, 1));
+    });
+    ASSERT_TRUE(wait_for([st] { return st->compaction_queued; }));
+    ingestion = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->ingestion_thread = std::this_thread::get_id();
+      }
+      EXPECT_OK(root->CommitFileIngestionHandle(std::move(handle)));
+    });
+    ASSERT_TRUE(wait_for([st] { return st->ingestion_queued; }));
+    {
+      MutexLock l(&st->mu);
+      st->release_blocker = true;
+      st->cv.SignalAll();
+    }
+    ASSERT_TRUE(
+        wait_for([st] { return st->read_window || st->ingestion_led; }));
+    {
+      MutexLock l(&st->mu);
+      ASSERT_TRUE(st->compaction_led);
+      ASSERT_FALSE(st->ingestion_led);
+    }
+    // CompactFiles() returns after it installs main's new SuperVersion.
+    compaction.join();
+
+    // The batch runs on its own thread. The bounded wait below lets the test
+    // release a paused ingestion before it joins the batch thread, so a batch
+    // that never waits fails the checks. It cannot make a stuck batch thread
+    // exit, and it does not bound the join.
+    batch_thread = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->launcher_thread = std::this_thread::get_id();
+      }
+      if (coroutine) {
+#if USE_COROUTINES
+        folly::coro::blockingWait(CoroDB::CoMultiGet(
+            db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+            statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+      } else {
+        db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+      }
+      MutexLock l(&st->mu);
+      st->batch_done = true;
+      st->cv.SignalAll();
+    });
+    const bool batch_finished = wait_for([st] { return st->batch_done; });
+    // If the batch did not wait, release the ingestion here, so that the checks
+    // below fail instead of hanging.
+    {
+      MutexLock l(&st->mu);
+      st->release_ingestion = true;
+      st->cv.SignalAll();
+    }
+    ingestion.join();
+    // Join the batch and check its statuses before any fatal check, so that a
+    // timeout does not return while the batch thread still uses them.
+    batch_thread.join();
+    EXPECT_OK(statuses[0]);
+    EXPECT_OK(statuses[1]);
+    ASSERT_TRUE(batch_finished);
+    // The ingested files kept sequence number 0, so the window shows the
+    // ingestion in one column family only.
+    std::vector<LiveFileMetaData> live_files;
+    db->GetLiveFilesMetaData(&live_files);
+    int ingested_files = 0;
+    for (const auto& f : live_files) {
+      if (f.smallestkey == kx) {
+        ++ingested_files;
+        EXPECT_EQ(0, f.largest_seqno) << f.column_family_name;
+      }
+    }
+    EXPECT_EQ(2, ingested_files);
+    EXPECT_EQ("new", values[0].ToString());
+    EXPECT_EQ("new", values[1].ToString());
+    MutexLock l(&st->mu);
+    EXPECT_TRUE(st->batch_waited);
+    EXPECT_EQ(1, st->retries);
+    if (coroutine) {
+      // The keys were read on the read executor thread, so the native coroutine
+      // MultiGet() ran.
+      EXPECT_NE(st->launcher_thread, st->after_key_thread);
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+// When a batch attempt must read again, a key with a hard error ends the batch
+// at once. This test corrupts the SST file of the first key, turns off the
+// block cache so that every attempt reads the file, and ingests a file into a
+// third column family after the first key of every attempt. The first key must
+// keep its Corruption, the second key must return TryAgain, the batch must not
+// read again, and TXN_GET_TRY_AGAIN must count the batch once.
+TEST_P(TransactionTest, DBMultiGetHardErrorEndsRetries) {
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("A WRITE_COMMITTED MultiGet takes no batch snapshot");
+    return;
+  }
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.disable_auto_compactions = true;
+  options.statistics = CreateDBStatistics();
+#if USE_COROUTINES
+  options.read_io_executor_threads = 1;
+#endif  // USE_COROUTINES
+  ASSERT_OK(ReOpen());
+  ColumnFamilyHandle* other = nullptr;
+  ColumnFamilyHandle* ingest_cf = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(options, "other", &other));
+  ASSERT_OK(db->CreateColumnFamily(options, "ingest", &ingest_cf));
+  Defer destroy_handles([&]() {
+    EXPECT_OK(db->DestroyColumnFamilyHandle(other));
+    EXPECT_OK(db->DestroyColumnFamilyHandle(ingest_cf));
+  });
+  auto run_round = [&](const std::string& round, bool coroutine) {
+    SCOPED_TRACE(round);
+    const std::string ka = round + "_a";
+    const std::string kb = round + "_b";
+    // The first key is alone in one SST file of the default column family.
+    ASSERT_OK(db->Put(WriteOptions(), ka, "va"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(db->Put(WriteOptions(), other, kb, "vb"));
+    std::string sst;
+    std::vector<LiveFileMetaData> live_files;
+    db->GetLiveFilesMetaData(&live_files);
+    for (const auto& f : live_files) {
+      if (f.smallestkey == ka) {
+        sst = f.db_path + f.name;
+      }
+    }
+    ASSERT_FALSE(sst.empty());
+    // Corrupt the data block, at the start of the file. The test file system
+    // does not allow a reopen for write, so use the default Env.
+    ASSERT_OK(test::CorruptFile(Env::Default(), sst, /*offset=*/0,
+                                /*bytes_to_corrupt=*/16));
+    int ingests = 0;
+    int retries = 0;
+    std::vector<std::string> files;
+    SyncPoint* sp = SyncPoint::GetInstance();
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:AfterKey", [&](void* arg) {
+      if (*static_cast<size_t*>(arg) != 0) {
+        return;
+      }
+      const std::string name = round + "_ingest_" + std::to_string(ingests++);
+      files.push_back(
+          WriteOneKeySst(env.get(), options, name + ".sst", {{name, "v"}}));
+      EXPECT_OK(db->IngestExternalFile(ingest_cf, {files.back()},
+                                       IngestExternalFileOptions()));
+    });
+    sp->SetCallBack("WritePreparedTxnDB::MultiGet:Retry",
+                    [&](void*) { ++retries; });
+    const uint64_t try_again_before =
+        options.statistics->getTickerCount(TXN_GET_TRY_AGAIN);
+    sp->EnableProcessing();
+    ColumnFamilyHandle* cfs[] = {db->DefaultColumnFamily(), other};
+    const Slice keys[] = {ka, kb};
+    PinnableSlice values[2];
+    Status statuses[2];
+    if (coroutine) {
+#if USE_COROUTINES
+      folly::coro::blockingWait(CoroDB::CoMultiGet(
+          db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
+          statuses, /*sorted_input=*/false));
+#endif  // USE_COROUTINES
+    } else {
+      db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
+    }
+    sp->DisableProcessing();
+    sp->ClearAllCallBacks();
+    EXPECT_TRUE(statuses[0].IsCorruption()) << statuses[0].ToString();
+    EXPECT_TRUE(statuses[1].IsTryAgain()) << statuses[1].ToString();
+    EXPECT_TRUE(values[0].empty());
+    EXPECT_TRUE(values[1].empty());
+    EXPECT_EQ(1, ingests);
+    EXPECT_EQ(0, retries);
+    EXPECT_EQ(try_again_before + 1,
+              options.statistics->getTickerCount(TXN_GET_TRY_AGAIN));
+    for (const auto& f : files) {
+      EXPECT_OK(env->DeleteFile(f));
+    }
+    // The corrupt file stays. It holds only this round's first key, so no
+    // later lookup reads it, and auto compactions are off.
+  };
+  ASSERT_NO_FATAL_FAILURE(run_round("sync", /*coroutine=*/false));
+#if USE_COROUTINES
+  if (!use_stackable_db_ && db->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_NO_FATAL_FAILURE(run_round("coroutine", /*coroutine=*/true));
+  }
+#endif  // USE_COROUTINES
+}
+
+namespace {
+// Forwards the calls this test uses to a skip list, but reports that it does
+// not support snapshots. It stands in for a custom memtable without snapshot
+// support. WritePrepared rejects inplace_update_support, so a custom memtable
+// is the only way for a WritePrepared DB to have no snapshot support.
+class NoSnapshotMemTableRep : public MemTableRep {
+ public:
+  NoSnapshotMemTableRep(Allocator* allocator, MemTableRep* rep)
+      : MemTableRep(allocator), rep_(rep) {}
+
+  KeyHandle Allocate(const size_t len, char** buf) override {
+    return rep_->Allocate(len, buf);
+  }
+  void Insert(KeyHandle handle) override { rep_->Insert(handle); }
+  bool InsertKey(KeyHandle handle) override { return rep_->InsertKey(handle); }
+  void InsertConcurrently(KeyHandle handle) override {
+    rep_->InsertConcurrently(handle);
+  }
+  bool InsertKeyConcurrently(KeyHandle handle) override {
+    return rep_->InsertKeyConcurrently(handle);
+  }
+  bool Contains(const char* key) const override { return rep_->Contains(key); }
+  void Get(const LookupKey& k, void* callback_args,
+           bool (*callback_func)(void* arg, const char* entry)) override {
+    rep_->Get(k, callback_args, callback_func);
+  }
+  size_t ApproximateMemoryUsage() override {
+    return rep_->ApproximateMemoryUsage();
+  }
+  Iterator* GetIterator(Arena* arena) override {
+    return rep_->GetIterator(arena);
+  }
+  bool IsSnapshotSupported() const override { return false; }
+
+ private:
+  std::unique_ptr<MemTableRep> rep_;
+};
+
+class NoSnapshotMemTableRepFactory : public MemTableRepFactory {
+ public:
+  using MemTableRepFactory::CreateMemTableRep;
+  MemTableRep* CreateMemTableRep(const MemTableRep::KeyComparator& cmp,
+                                 Allocator* allocator,
+                                 const SliceTransform* transform,
+                                 Logger* logger) override {
+    return new NoSnapshotMemTableRep(
+        allocator, skip_list_factory_.CreateMemTableRep(cmp, allocator,
+                                                        transform, logger));
+  }
+  const char* Name() const override { return "NoSnapshotMemTableRepFactory"; }
+  bool IsInsertConcurrentlySupported() const override { return true; }
+  bool CanHandleDuplicatedKey() const override { return true; }
+
+ private:
+  SkipListFactory skip_list_factory_;
+};
+}  // namespace
+
+// A MultiGet batch without ReadOptions::snapshot needs a registered snapshot
+// under WRITE_PREPARED and WRITE_UNPREPARED. When the memtable does not
+// support snapshots, the batch returns NotSupported for every key. A single
+// key needs no snapshot and still reads. WRITE_COMMITTED does not register a
+// snapshot for MultiGet, so it still reads the batch. The test never flushes,
+// because a WRITE_PREPARED or WRITE_UNPREPARED flush takes a job snapshot and
+// crashes on a DB without snapshot support.
+TEST_P(TransactionTest, DBMultiGetWithoutSnapshotSupport) {
+  options.memtable_factory = std::make_shared<NoSnapshotMemTableRepFactory>();
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           db->DefaultColumnFamily()};
+  const Slice keys[] = {"a", "b"};
+
+  PinnableSlice values[2];
+  Status statuses[2];
+  db->MultiGet(ReadOptions(), 2, column_families, keys, values, statuses);
+  if (txn_db_options.write_policy == WRITE_COMMITTED) {
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("va", values[0].ToString());
+    ASSERT_EQ("vb", values[1].ToString());
+  } else {
+    ASSERT_EQ(Status::Code::kNotSupported, statuses[0].code());
+    ASSERT_EQ(Status::Code::kNotSupported, statuses[1].code());
+  }
+
+  PinnableSlice value;
+  Status status;
+  db->MultiGet(ReadOptions(), 1, column_families, keys, &value, &status);
+  ASSERT_OK(status);
+  ASSERT_EQ("va", value.ToString());
 }
 
 TEST_P(TransactionTest, ColumnFamiliesTest2) {

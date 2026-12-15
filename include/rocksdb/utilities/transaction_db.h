@@ -42,6 +42,29 @@ enum TxnDBWritePolicy {
 
   // EXPERIMENTAL: The remaining write policies are not as mature, well
   // validated, nor as compatible with other features as WRITE_COMMITTED.
+  //
+  // DB::MultiGet() of two or more keys on a WRITE_PREPARED or WRITE_UNPREPARED
+  // TransactionDB, without ReadOptions::snapshot:
+  // - The batch reads all keys at one implicit snapshot, so it returns one
+  //   point-in-time view, except in the cases below.
+  // - With DBOptions::row_cache, the batch reads each key at its own sequence
+  //   number instead, so it is not point-in-time. Setting
+  //   ReadOptions::snapshot does not fix this: while an older transaction is
+  //   still prepared, a read with a snapshot that hits the row cache can
+  //   return NotFound or an older value.
+  // - If an external file ingestion installs files while the batch reads, the
+  //   batch reads again at a new snapshot. If an attempt must read again and
+  //   a key has a hard error, such as Corruption, the batch stops: each key
+  //   with a hard error keeps its error, and every other key returns TryAgain.
+  //   Otherwise, after 3 rejected attempts, every key returns TryAgain.
+  // - Taking the snapshot can also fail for the whole batch: the batch can
+  //   rarely return TryAgain for every key after a race with commit-cache
+  //   eviction, without any ingestion, and returns NotSupported for every key
+  //   if a memtable does not support snapshots.
+  // - While an older transaction is still prepared, the batch may not see the
+  //   keys of an ingested file that took a global sequence number, while it
+  //   does see later writes, so it can return values that never existed
+  //   together. The file can also become visible to only some keys of a batch.
 
   // Write data after the prepare phase of 2pc
   WRITE_PREPARED,
