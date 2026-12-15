@@ -92,7 +92,7 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
 #endif
   }
 
-  bool hasCallback() override { return true; }
+  bool hasCallback() noexcept override { return true; }
 
   // RequestContext may be restored on downstream workers, but these stats are
   // owned by the thread that created this object.
