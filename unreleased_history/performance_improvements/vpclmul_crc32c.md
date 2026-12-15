@@ -1,0 +1,1 @@
+Use VPCLMULQDQ with AVX-512 for CRC32C checksums of 256 bytes or more on x86-64 CPUs that support it (Intel Ice Lake and later, AMD Zen 4 and later), selected at runtime. About 2x faster for 4KB-64KB blocks on AMD Zen 4.
