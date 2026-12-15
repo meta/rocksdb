@@ -176,6 +176,9 @@ class Transaction {
   //
   // Calling SetSnapshot will not affect the version of Data returned by Get()
   // methods.  See Transaction::Get() for more details.
+  //
+  // SetSnapshot() can wait while an external file ingestion commits, as
+  // DB::GetSnapshot() can. See DB::GetSnapshot() for the locking rule.
   virtual void SetSnapshot() = 0;
 
   // Similar to SetSnapshot(), but will not change the current snapshot
@@ -202,6 +205,13 @@ class Transaction {
   // WriteCommittedTxn only: a new snapshot will be taken upon next operation,
   // and next operation can be a Commit.
   // TODO(yanqin) remove the "write-committed only" limitation.
+  //
+  // The snapshot creation in the next operation can wait while an external
+  // file ingestion commits (see SetSnapshot()). In a TransactionDB, the next
+  // write or GetForUpdate() locks its key first and then creates the
+  // snapshot. So it can wait while it holds that key lock and its other key
+  // locks, and other transactions that wait for these keys can reach their
+  // lock timeout.
   virtual void SetSnapshotOnNextOperation(
       std::shared_ptr<TransactionNotifier> notifier = nullptr) = 0;
 

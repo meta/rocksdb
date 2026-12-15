@@ -231,9 +231,10 @@ class ShardedSnapshotList {
   // with the shard lock held. `should_create_fn` can leave `s` unlinked;
   // `after_create_fn` runs after linking and before releasing the shard lock.
   // If BlockNew() is in effect, a caller that does not hold the DB mutex must
-  // retry while holding it. This restores the serialization that the DB mutex
-  // provided before snapshot creation was sharded without blocking a thread
-  // called while LogAndApply has released the DB mutex.
+  // retry while holding it. This serializes those callers with the phases of
+  // an ingestion commit that hold the DB mutex. While LogAndApply has released
+  // the DB mutex, the caller can also wait for the ingestion commit (see
+  // DBImpl::WaitForIngestionCommitsBeforeSnapshot()).
   template <typename SeqFn, typename IsSupportedFn, typename ShouldCreateFn,
             typename AfterCreateFn>
   NewResult TryNew(SnapshotImpl* s, SeqFn seq_fn, IsSupportedFn is_supported_fn,
@@ -321,9 +322,11 @@ class ShardedSnapshotList {
 
   // While in effect, TryNew() makes callers that do not hold the DB mutex retry
   // with it held. External file ingestion uses this to serialize those callers
-  // with its DB-mutex-protected snapshot check and installation phases. A
-  // caller that already holds the DB mutex can still create a snapshot while
-  // LogAndApply deliberately releases that mutex. Calls must be paired.
+  // with its DB-mutex-protected snapshot check and installation phases. This
+  // list does not block a caller that holds the DB mutex. GetSnapshot() and
+  // CreateTimestampedSnapshot() can wait in DBImpl instead while LogAndApply
+  // releases that mutex (see DBImpl::WaitForIngestionCommitsBeforeSnapshot()).
+  // Calls must be paired.
   void BlockNew();
   void UnblockNew();
 

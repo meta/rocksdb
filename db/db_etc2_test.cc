@@ -1873,9 +1873,10 @@ TEST_F(DBTest2, SnapshotCreatedDuringIngestion) {
 
 TEST_F(DBTest2, SnapshotDuringIngestionManifestWrite) {
   // Snapshot creation just before LogAndApply must still serialize on the DB
-  // mutex. Once LogAndApply releases it for the MANIFEST write, both that
-  // reader and a caller on the ingesting thread must be able to create a
-  // snapshot without waiting for ingestion to finish.
+  // mutex. Once LogAndApply releases it for the MANIFEST write, that reader
+  // waits until the ingestion installs its SuperVersion. A caller on the
+  // ingesting thread runs inside LogAndApply, so it must still create a
+  // snapshot without waiting for the ingestion to finish.
   Options options = CurrentOptions();
   DestroyAndReopen(options);
   ASSERT_OK(Put("a", "va"));
@@ -1890,6 +1891,7 @@ TEST_F(DBTest2, SnapshotDuringIngestionManifestWrite) {
   port::Mutex mu;
   port::CondVar cv(&mu);
   bool reader_retrying = false;
+  bool reader_waiting_for_ingestion = false;
   bool reader_done = false;
   bool manifest_armed = false;
   const Snapshot* reader_snapshot = nullptr;
@@ -1901,6 +1903,12 @@ TEST_F(DBTest2, SnapshotDuringIngestionManifestWrite) {
                                           reader_retrying = true;
                                           cv.SignalAll();
                                         });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WaitForIngestionCommitsBeforeSnapshot:Wait", [&](void*) {
+        MutexLock l(&mu);
+        reader_waiting_for_ingestion = true;
+        cv.SignalAll();
+      });
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::IngestExternalFiles:BeforeLogAndApply", [&](void*) {
         manifest_armed = true;
@@ -1923,23 +1931,482 @@ TEST_F(DBTest2, SnapshotDuringIngestionManifestWrite) {
           manifest_armed = false;
           {
             MutexLock l(&mu);
-            while (!reader_done) {
+            while (!reader_waiting_for_ingestion && !reader_done) {
               cv.Wait();
             }
+            ASSERT_TRUE(reader_waiting_for_ingestion);
+            ASSERT_FALSE(reader_done);
           }
           manifest_snapshot = db_->GetSnapshot();
         }
       });
   SyncPoint::GetInstance()->EnableProcessing();
-  ASSERT_OK(
-      db_->IngestExternalFile({external_file}, IngestExternalFileOptions()));
-  reader.join();
+  // Join the reader before any assertion can return from the test. If the test
+  // returns while the reader is still joinable, the std::thread destructor
+  // calls std::terminate, and the real failure is hidden.
+  Status s =
+      db_->IngestExternalFile({external_file}, IngestExternalFileOptions());
+  const bool reader_started = reader.joinable();
+  if (reader_started) {
+    reader.join();
+  }
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_TRUE(reader_started);
   ASSERT_NE(reader_snapshot, nullptr);
   ASSERT_NE(manifest_snapshot, nullptr);
   db_->ReleaseSnapshot(reader_snapshot);
   db_->ReleaseSnapshot(manifest_snapshot);
+}
+
+namespace {
+// Reads all keys at `snapshot` as "key=value;" pairs.
+std::string ScanAtSnapshot(DB* db, const Snapshot* snapshot) {
+  ReadOptions ro;
+  ro.snapshot = snapshot;
+  std::unique_ptr<Iterator> it(db->NewIterator(ro));
+  std::string out;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    out += it->key().ToString() + "=" + it->value().ToString() + ";";
+  }
+  EXPECT_OK(it->status());
+  return out;
+}
+}  // namespace
+
+// Background for the next two tests: an ingestion commit chooses the sequence
+// numbers of its files in Run(), with the DB mutex held. A file that overlaps
+// no data gets sequence number 0 when no snapshot exists, and every snapshot
+// sees sequence number 0. LogAndApply then releases the DB mutex to write the
+// MANIFEST, and the new SuperVersion is installed later. Another thread
+// creates a snapshot in that window and reads at it, then reads at it again
+// after the ingestion. Both reads must give the same result.
+class DBTest2SnapshotInIngestionWindow : public DBTest2 {
+ protected:
+  // `create_snapshot` runs on another thread while the ingestion writes the
+  // MANIFEST. `release_snapshot` releases that snapshot at the end. Returns the
+  // scans before and after the ingestion.
+  void RunScenario(const std::function<const Snapshot*()>& create_snapshot,
+                   const std::function<void(const Snapshot*)>& release_snapshot,
+                   std::string* before, std::string* after) {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Flush());
+
+    SstFileWriter sst_file_writer{EnvOptions(), options};
+    const std::string external_file = dbname_ + "/ingest_window.sst";
+    ASSERT_OK(sst_file_writer.Open(external_file));
+    ASSERT_OK(sst_file_writer.Put("m", "vm"));
+    ASSERT_OK(sst_file_writer.Finish());
+
+    port::Mutex mu;
+    port::CondVar cv(&mu);
+    bool waiting_for_ingestion = false;
+    bool scanned = false;
+    const Snapshot* snapshot = nullptr;
+    port::Thread reader;
+    std::atomic<bool> armed{false};
+    // Arm only after Run() has chosen the sequence number (no snapshot
+    // exists then).
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+        [&](void*) { armed = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WaitForIngestionCommitsBeforeSnapshot:Wait", [&](void*) {
+          MutexLock l(&mu);
+          waiting_for_ingestion = true;
+          cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+          if (!armed.exchange(false)) {
+            return;
+          }
+          reader = port::Thread([&]() {
+            snapshot = create_snapshot();
+            *before = ScanAtSnapshot(db_.get(), snapshot);
+            MutexLock l(&mu);
+            scanned = true;
+            cv.SignalAll();
+          });
+          // The reader must wait for the ingestion. It must not create its
+          // snapshot and scan while the MANIFEST is written.
+          MutexLock l(&mu);
+          while (!waiting_for_ingestion && !scanned) {
+            cv.Wait();
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Join the reader before any assertion can return from this function. If
+    // it returns while the reader is still joinable, the std::thread
+    // destructor calls std::terminate, and the real failure is hidden.
+    Status s =
+        db_->IngestExternalFile({external_file}, IngestExternalFileOptions());
+    const bool reader_started = reader.joinable();
+    if (reader_started) {
+      reader.join();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(s);
+    ASSERT_TRUE(reader_started);
+    ASSERT_TRUE(waiting_for_ingestion);
+    ASSERT_NE(snapshot, nullptr);
+    *after = ScanAtSnapshot(db_.get(), snapshot);
+    release_snapshot(snapshot);
+
+    // The file kept sequence number 0, so the reader's snapshot sees it.
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    bool found_ingested_file = false;
+    for (const auto& file : files) {
+      if (file.smallestkey == "m") {
+        found_ingested_file = true;
+        ASSERT_EQ(0, file.largest_seqno);
+      }
+    }
+    ASSERT_TRUE(found_ingested_file);
+  }
+};
+
+TEST_F(DBTest2SnapshotInIngestionWindow, GetSnapshotWaitsForInstall) {
+  std::string before;
+  std::string after;
+  ASSERT_NO_FATAL_FAILURE(RunScenario(
+      [this]() { return db_->GetSnapshot(); },
+      [this](const Snapshot* snapshot) { db_->ReleaseSnapshot(snapshot); },
+      &before, &after));
+  ASSERT_EQ("a=va;m=vm;", before);
+  ASSERT_EQ(before, after);
+}
+
+TEST_F(DBTest2SnapshotInIngestionWindow,
+       CreateTimestampedSnapshotWaitsForInstall) {
+  std::string before;
+  std::string after;
+  std::shared_ptr<const Snapshot> timestamped;
+  ASSERT_NO_FATAL_FAILURE(RunScenario(
+      [this, &timestamped]() -> const Snapshot* {
+        auto ret = dbfull()->CreateTimestampedSnapshot(kMaxSequenceNumber,
+                                                       /*ts=*/1);
+        EXPECT_OK(ret.first);
+        timestamped = ret.second;
+        return timestamped.get();
+      },
+      [this, &timestamped](const Snapshot* /*snapshot*/) {
+        timestamped.reset();
+        dbfull()->ReleaseTimestampedSnapshotsOlderThan(/*ts=*/2);
+      },
+      &before, &after));
+  ASSERT_EQ("a=va;m=vm;", before);
+  ASSERT_EQ(before, after);
+}
+
+// Background for the next tests: only an ingestion job with
+// snapshot_consistency = true and ingest_behind = false makes snapshot creators
+// wait for its commit. Each test creates a snapshot on another thread while
+// the ingestion writes the MANIFEST and checks whether that creation waited.
+class DBTest2SnapshotWaitByIngestionOptions : public DBTest2 {
+ protected:
+  // Opens the DB with column families "default" and "cf1" and one flushed key
+  // in each. `allow_ingest_behind` also switches to universal compaction,
+  // which ingest_behind needs.
+  void Open(bool allow_ingest_behind) {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    if (allow_ingest_behind) {
+      options.compaction_style = kCompactionStyleUniversal;
+      options.num_levels = 3;
+      options.cf_allow_ingest_behind = true;
+    }
+    options_ = options;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"cf1"}, options);
+    ASSERT_OK(Put(0, "a", "va"));
+    ASSERT_OK(Put(1, "a", "va"));
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(Flush(1));
+  }
+
+  // Writes an external file with the one key "m", which overlaps no data.
+  std::string MakeFile(const std::string& name) {
+    SstFileWriter writer{EnvOptions(), options_};
+    const std::string path = dbname_ + "/" + name;
+    EXPECT_OK(writer.Open(path));
+    EXPECT_OK(writer.Put("m", "vm"));
+    EXPECT_OK(writer.Finish());
+    return path;
+  }
+
+  IngestExternalFileArg Arg(int cf, const std::string& file,
+                            const IngestExternalFileOptions& opts) {
+    IngestExternalFileArg arg;
+    arg.column_family = handles_[cf];
+    arg.external_files = {file};
+    arg.options = opts;
+    return arg;
+  }
+
+  // Runs the ingestion and creates a snapshot on another thread while the
+  // ingestion writes the MANIFEST. The callback waits until that creation
+  // either finished or started to wait for the commit, so no timeout is
+  // needed. Sets `*waited` to whether it waited.
+  void IngestAndCreateSnapshot(const std::vector<IngestExternalFileArg>& args,
+                               bool* waited) {
+    port::Mutex mu;
+    port::CondVar cv(&mu);
+    bool waiting_for_ingestion = false;
+    bool created = false;
+    const Snapshot* snapshot = nullptr;
+    port::Thread creator;
+    std::atomic<bool> armed{false};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+        [&](void*) { armed = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WaitForIngestionCommitsBeforeSnapshot:Wait", [&](void*) {
+          MutexLock l(&mu);
+          waiting_for_ingestion = true;
+          cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+          if (!armed.exchange(false)) {
+            return;
+          }
+          creator = port::Thread([&]() {
+            const Snapshot* s = db_->GetSnapshot();
+            MutexLock l(&mu);
+            snapshot = s;
+            created = true;
+            cv.SignalAll();
+          });
+          MutexLock l(&mu);
+          while (!waiting_for_ingestion && !created) {
+            cv.Wait();
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Join the creator before any assertion can return from this function. If
+    // it returns while the creator is still joinable, the std::thread
+    // destructor calls std::terminate, and the real failure is hidden.
+    Status s = db_->IngestExternalFiles(args);
+    const bool creator_started = creator.joinable();
+    if (creator_started) {
+      creator.join();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    if (snapshot != nullptr) {
+      db_->ReleaseSnapshot(snapshot);
+    }
+    ASSERT_OK(s);
+    ASSERT_TRUE(creator_started);
+    ASSERT_NE(snapshot, nullptr);
+    *waited = waiting_for_ingestion;
+  }
+
+  Options options_;
+};
+
+TEST_F(DBTest2SnapshotWaitByIngestionOptions, DefaultOptionsWait) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*allow_ingest_behind=*/false));
+  const std::string file = MakeFile("default.sst");
+  bool waited = false;
+  ASSERT_NO_FATAL_FAILURE(IngestAndCreateSnapshot(
+      {Arg(0, file, IngestExternalFileOptions())}, &waited));
+  ASSERT_TRUE(waited);
+}
+
+TEST_F(DBTest2SnapshotWaitByIngestionOptions, NoSnapshotConsistencyNoWait) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*allow_ingest_behind=*/false));
+  const std::string file = MakeFile("no_consistency.sst");
+  IngestExternalFileOptions opts;
+  opts.snapshot_consistency = false;
+  bool waited = true;
+  ASSERT_NO_FATAL_FAILURE(
+      IngestAndCreateSnapshot({Arg(0, file, opts)}, &waited));
+  ASSERT_FALSE(waited);
+}
+
+TEST_F(DBTest2SnapshotWaitByIngestionOptions, IngestBehindNoWait) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*allow_ingest_behind=*/true));
+  const std::string file = MakeFile("behind.sst");
+  IngestExternalFileOptions opts;
+  opts.ingest_behind = true;
+  ASSERT_TRUE(opts.snapshot_consistency);
+  bool waited = true;
+  ASSERT_NO_FATAL_FAILURE(
+      IngestAndCreateSnapshot({Arg(0, file, opts)}, &waited));
+  ASSERT_FALSE(waited);
+}
+
+// An atomic ingestion into two column families waits if one of them uses
+// snapshot_consistency = true, even if the other does not.
+TEST_F(DBTest2SnapshotWaitByIngestionOptions, OneConsistentColumnFamilyWaits) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*allow_ingest_behind=*/false));
+  const std::string file0 = MakeFile("cf0.sst");
+  const std::string file1 = MakeFile("cf1.sst");
+  IngestExternalFileOptions no_consistency;
+  no_consistency.snapshot_consistency = false;
+  bool waited = false;
+  ASSERT_NO_FATAL_FAILURE(
+      IngestAndCreateSnapshot({Arg(0, file0, no_consistency),
+                               Arg(1, file1, IngestExternalFileOptions())},
+                              &waited));
+  ASSERT_TRUE(waited);
+}
+
+// A writer ahead of the ingestion in the MANIFEST queue (here a flush) can
+// create a snapshot while it writes the MANIFEST, for example from a file I/O
+// listener. The ingestion waits for that writer, so the writer must not wait
+// for the ingestion.
+TEST_F(DBTest2, SnapshotOnManifestWriterAheadOfIngestionDoesNotWait) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  SstFileWriter sst_file_writer{EnvOptions(), options};
+  const std::string external_file = dbname_ + "/ingest_behind_flush.sst";
+  ASSERT_OK(sst_file_writer.Open(external_file));
+  ASSERT_OK(sst_file_writer.Put("k", "vk"));
+  ASSERT_OK(sst_file_writer.Finish());
+  // Prepare reserves file numbers with its own LogAndApply(), so it must
+  // finish before the flush holds the MANIFEST queue.
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {external_file};
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+  ASSERT_OK(Put("a", "va"));
+
+  std::atomic<bool> first_manifest_write{true};
+  std::atomic<bool> ingestion_in_log_and_apply{false};
+  std::atomic<bool> flush_snapshot_created{false};
+  std::atomic<bool> flush_snapshot_retried_with_db_mutex{false};
+  std::atomic<bool> flush_thread_creating_snapshot{false};
+  port::Mutex mu;
+  port::CondVar cv(&mu);
+  bool flush_writing_manifest = false;
+  bool ingestion_queued = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        if (!first_manifest_write.exchange(false)) {
+          return;
+        }
+        {
+          MutexLock l(&mu);
+          flush_writing_manifest = true;
+          cv.SignalAll();
+          while (!ingestion_queued) {
+            cv.Wait();
+          }
+        }
+        // The ingestion has blocked snapshots and waits behind this flush.
+        flush_thread_creating_snapshot = true;
+        db_->ReleaseSnapshot(db_->GetSnapshot());
+        flush_thread_creating_snapshot = false;
+        flush_snapshot_created = true;
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "ShardedSnapshotList::New:Wait", [&](void*) {
+        if (flush_thread_creating_snapshot) {
+          flush_snapshot_retried_with_db_mutex = true;
+        }
+      });
+  // Arm after Run(), so that the next writer to wait is the ingestion commit.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { ingestion_in_log_and_apply = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        if (ingestion_in_log_and_apply.exchange(false)) {
+          MutexLock l(&mu);
+          ingestion_queued = true;
+          cv.SignalAll();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+  {
+    MutexLock l(&mu);
+    while (!flush_writing_manifest) {
+      cv.Wait();
+    }
+  }
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(flush_snapshot_created);
+  ASSERT_TRUE(flush_snapshot_retried_with_db_mutex);
+  ASSERT_EQ("vk", Get("k"));
+  ASSERT_EQ("va", Get("a"));
+}
+
+// LogAndApply() can open the table readers of the ingested files on extra
+// threads (IngestExternalFileOptions::file_opening_threads) while it has
+// released the DB mutex. Code on such a thread, for example a file I/O
+// listener, can create a snapshot. LogAndApply() waits for these threads, so
+// they must not wait for the ingestion.
+TEST_F(DBTest2, SnapshotOnIngestionTableLoaderThreadDoesNotWait) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  std::vector<std::string> external_files;
+  for (const std::string key : {"k1", "k2"}) {
+    SstFileWriter sst_file_writer{EnvOptions(), options};
+    const std::string external_file = dbname_ + "/ingest_" + key + ".sst";
+    ASSERT_OK(sst_file_writer.Open(external_file));
+    ASSERT_OK(sst_file_writer.Put(key, "v" + key));
+    ASSERT_OK(sst_file_writer.Finish());
+    external_files.push_back(external_file);
+  }
+
+  const std::thread::id commit_thread = std::this_thread::get_id();
+  std::atomic<bool> armed{false};
+  port::Mutex mu;
+  port::CondVar cv(&mu);
+  bool loader_snapshot_created = false;
+  // Arm after Run(), so that only the table loads of the commit's
+  // LogAndApply() take part.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::Rep::LoadTableHandlers::BeforeFindTable", [&](void*) {
+        if (!armed) {
+          return;
+        }
+        if (std::this_thread::get_id() != commit_thread) {
+          // A table-loader thread of the commit's LogAndApply().
+          db_->ReleaseSnapshot(db_->GetSnapshot());
+          MutexLock l(&mu);
+          loader_snapshot_created = true;
+          cv.SignalAll();
+          return;
+        }
+        // The commit thread holds its first file until the other thread has
+        // taken the second one and created its snapshot.
+        MutexLock l(&mu);
+        while (!loader_snapshot_created) {
+          cv.Wait();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  IngestExternalFileOptions ifo;
+  ifo.file_opening_threads = 2;
+  ASSERT_OK(db_->IngestExternalFile(external_files, ifo));
+  armed = false;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(loader_snapshot_created);
+  ASSERT_EQ("vk1", Get("k1"));
+  ASSERT_EQ("vk2", Get("k2"));
 }
 
 TEST_F(DBTest2, SnapshotSupportTransitionIsLinearizable) {

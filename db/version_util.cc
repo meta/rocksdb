@@ -87,7 +87,11 @@ Status LoadTableHandlersHelper(
 
   std::vector<port::Thread> threads;
   for (int i = 1; i < max_threads; i++) {
-    threads.emplace_back(load_handlers_func);
+    threads.emplace_back([&load_handlers_func,
+                          in_manifest_commit = VersionSet::InManifestCommit()] {
+      VersionSet::SetInManifestCommit(in_manifest_commit);
+      load_handlers_func();
+    });
   }
   load_handlers_func();
   for (auto& t : threads) {
