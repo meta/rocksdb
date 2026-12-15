@@ -1084,7 +1084,8 @@ Status SstFileDumper::ReadSequential(bool print_kv, uint64_t read_num_limit,
 
     if (print_kv) {
       if (!decode_blob_index_ || ikey.type != kTypeBlobIndex) {
-        if (ikey.type == kTypeWideColumnEntity) {
+        if (ikey.type == kTypeWideColumnEntity ||
+            ikey.type == kTypeMergeEntity) {
           std::ostringstream oss;
           const Status s = WideColumnsHelper::DumpSliceAsWideColumns(
               iter->value(), oss, output_hex_);

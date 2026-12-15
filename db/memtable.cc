@@ -107,8 +107,9 @@ Status MergeWithWideColumnEntityBaseValue(
   // `op_failure_scope` (an output parameter) is not provided (set to nullptr)
   // since a failure must be propagated regardless of its value.
   return MergeHelper::TimedFullMerge(
-      merge_operator, user_key, MergeHelper::kWideBaseValue, effective_entity,
-      merge_context->GetOperands(), logger, statistics, clock,
+      merge_operator, merge_operator->SupportsEntityOperands(), user_key,
+      MergeHelper::kWideBaseValue, effective_entity, *merge_context, logger,
+      statistics, clock,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr, value,
       columns);
 }
@@ -135,6 +136,9 @@ ImmutableMemTableOptions::ImmutableMemTableOptions(
           mutable_cf_options.strict_max_successive_merges),
       statistics(ioptions.stats),
       merge_operator(ioptions.merge_operator.get()),
+      merge_operator_supports_entity_operands(
+          merge_operator != nullptr &&
+          merge_operator->SupportsEntityOperands()),
       info_log(ioptions.logger),
       protection_bytes_per_key(
           mutable_cf_options.memtable_protection_bytes_per_key),
@@ -1550,9 +1554,10 @@ static bool SaveValue(void* arg, const char* entry) {
       }
     }
 
-    if ((type == kTypeValue || type == kTypeMerge || type == kTypeBlobIndex ||
-         type == kTypeWideColumnEntity || type == kTypeDeletion ||
-         type == kTypeSingleDeletion || type == kTypeDeletionWithTimestamp ||
+    if ((type == kTypeValue || IsMergeOperandType(type) ||
+         type == kTypeBlobIndex || type == kTypeWideColumnEntity ||
+         type == kTypeDeletion || type == kTypeSingleDeletion ||
+         type == kTypeDeletionWithTimestamp ||
          type == kTypeValuePreferredSeqno) &&
         max_covering_tombstone_seq > seq) {
       type = kTypeRangeDeletion;
@@ -1717,6 +1722,14 @@ static bool SaveValue(void* arg, const char* entry) {
             s->key->user_key(), v, s->inplace_update_support == false,
             s->do_merge, merge_context, s->merge_operator, s->clock,
             s->statistics, s->logger, s->status, s->value, s->columns);
+        return !*(s->found_final_value);
+      }
+      case kTypeMergeEntity: {
+        Slice v = GetLengthPrefixedSlice(key_ptr + key_length);
+        *(s->merge_in_progress) = true;
+        *(s->found_final_value) = ReadOnlyMemTable::HandleTypeMergeEntity(
+            v, s->inplace_update_support == false, s->do_merge, merge_context,
+            s->merge_operator, s->status);
         return !*(s->found_final_value);
       }
       default: {
@@ -2394,7 +2407,7 @@ size_t MemTable::CountSuccessiveMergeEntries(const LookupKey& key,
     ValueType type;
     uint64_t unused;
     UnPackSequenceAndType(tag, &unused, &type);
-    if (type != kTypeMerge) {
+    if (!IsMergeOperandType(type)) {
       break;
     }
 

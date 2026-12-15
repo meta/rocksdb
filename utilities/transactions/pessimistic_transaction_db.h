@@ -77,6 +77,14 @@ class PessimisticTransactionDB : public TransactionDB {
   Status Merge(const WriteOptions& options, ColumnFamilyHandle* column_family,
                const Slice& key, const Slice& value) override;
 
+  // Writes the entity merge operand in an internal transaction, as Merge()
+  // does. WritePrepared and WriteUnprepared transaction DBs return
+  // NotSupported (see WritePreparedTxn::MergeEntityUntracked()).
+  using StackableDB::MergeEntity;
+  Status MergeEntity(const WriteOptions& options,
+                     ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
+
   using TransactionDB::Write;
   Status Write(const WriteOptions& opts, WriteBatch* updates) override;
   inline Status WriteWithConcurrencyControl(const WriteOptions& opts,

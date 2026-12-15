@@ -260,6 +260,14 @@ Status WriteUnpreparedTxn::MaybeFlushWriteBatchToDB() {
 }
 
 Status WriteUnpreparedTxn::FlushWriteBatchToDB(bool prepared) {
+  // Reject entity merge operands before anything of the batch is flushed,
+  // also on the savepoint path below, which flushes the batch in segments.
+  Status s = WriteBatchInternal::FailIfMergeEntityInWritePrepared(
+      *GetWriteBatch()->GetWriteBatch());
+  if (!s.ok()) {
+    return s;
+  }
+
   // If the current write batch contains savepoints, then some special handling
   // is required so that RollbackToSavepoint can work.
   //
@@ -287,6 +295,16 @@ Status WriteUnpreparedTxn::FlushWriteBatchToDBInternal(bool prepared) {
 #endif
     {
       return Status::InvalidArgument("Cannot write to DB without SetName.");
+    }
+  }
+
+  // Some callers flush without FlushWriteBatchToDB(), so check again before
+  // the handler below adds any key to untracked_keys_.
+  {
+    Status s = WriteBatchInternal::FailIfMergeEntityInWritePrepared(
+        *GetWriteBatch()->GetWriteBatch());
+    if (!s.ok()) {
+      return s;
     }
   }
 

@@ -139,6 +139,18 @@ class WritePreparedTxn : public PessimisticTransaction {
 
   ~WritePreparedTxn() override {}
 
+  // WritePrepared and WriteUnprepared transactions do not support entity
+  // merge operands. They can still reach the batch through a write to the
+  // indexed batch (GetWriteBatch()->MergeEntity()) or to the underlying
+  // WriteBatch. These check the batch before the transaction state changes,
+  // so a failed Prepare() or commit without prepare leaves the transaction in
+  // STARTED, and Rollback() still works. Without this check, the write would
+  // fail after the state change, and Rollback() would fail with
+  // InvalidArgument. Commit() of a prepared transaction is not checked,
+  // because it writes only the commit marker.
+  Status Prepare() override;
+  Status Commit() override;
+
   // To make WAL commit markers visible, the snapshot will be based on the last
   // seq in the WAL that is also published, LastPublishedSequence, as opposed to
   // the last seq in the memtable.
@@ -172,6 +184,24 @@ class WritePreparedTxn : public PessimisticTransaction {
       const std::vector<ColumnFamilyHandle*>& column_families) override;
 
   void SetSnapshot() override;
+
+  // WritePrepared and WriteUnprepared have their own write and rollback paths
+  // (for example, SubBatchCounter and the rollback batch builders), which do
+  // not handle entity merge operands, so these return NotSupported.
+  Status MergeEntity(ColumnFamilyHandle* /* column_family */,
+                     const Slice& /* key */, const WideColumns& /* columns */,
+                     bool /* assume_tracked */ = false) override {
+    return Status::NotSupported(
+        "MergeEntity is not supported in WritePrepared and WriteUnprepared "
+        "transactions");
+  }
+  Status MergeEntityUntracked(ColumnFamilyHandle* /* column_family */,
+                              const Slice& /* key */,
+                              const WideColumns& /* columns */) override {
+    return Status::NotSupported(
+        "MergeEntity is not supported in WritePrepared and WriteUnprepared "
+        "transactions");
+  }
 
  protected:
   void Initialize(const TransactionOptions& txn_options) override;

@@ -72,6 +72,14 @@ class SecondaryIndexMixin : public Txn {
         "Merge with secondary indices not yet supported");
   }
 
+  using Txn::MergeEntity;
+  Status MergeEntity(ColumnFamilyHandle* /* column_family */,
+                     const Slice& /* key */, const WideColumns& /* columns */,
+                     bool /* assume_tracked */ = false) override {
+    return Status::NotSupported(
+        "MergeEntity with secondary indices not yet supported");
+  }
+
   using Txn::Delete;
   Status Delete(ColumnFamilyHandle* column_family, const Slice& key,
                 const bool assume_tracked = false) override {
@@ -138,6 +146,14 @@ class SecondaryIndexMixin : public Txn {
                         const Slice& /* value */) override {
     return Status::NotSupported(
         "MergeUntracked with secondary indices not yet supported");
+  }
+
+  using Txn::MergeEntityUntracked;
+  Status MergeEntityUntracked(ColumnFamilyHandle* /* column_family */,
+                              const Slice& /* key */,
+                              const WideColumns& /* columns */) override {
+    return Status::NotSupported(
+        "MergeEntityUntracked with secondary indices not yet supported");
   }
 
   using Txn::DeleteUntracked;

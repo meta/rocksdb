@@ -499,7 +499,7 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
 
   if (ikey_.type != kTypeValue && ikey_.type != kTypeBlobIndex &&
       ikey_.type != kTypeWideColumnEntity &&
-      !(merge_output && ikey_.type == kTypeMerge)) {
+      !(merge_output && IsMergeOperandType(ikey_.type))) {
     return true;
   }
 
@@ -508,6 +508,8 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
   CompactionFilter::ValueType value_type =
       ikey_.type == kTypeValue   ? CompactionFilter::ValueType::kValue
       : ikey_.type == kTypeMerge ? CompactionFilter::ValueType::kMergeOperand
+      : ikey_.type == kTypeMergeEntity
+          ? CompactionFilter::ValueType::kMergeOperandEntity
       : ikey_.type == kTypeBlobIndex
           ? CompactionFilter::ValueType::kBlobIndex
           : CompactionFilter::ValueType::kWideColumnEntity;
@@ -599,7 +601,8 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
       // these buffers.
       autovector<PinnableSlice, 4> resolved_blobs_storage;
 
-      if (ikey_.type != kTypeWideColumnEntity) {
+      if (ikey_.type != kTypeWideColumnEntity &&
+          ikey_.type != kTypeMergeEntity) {
         if (!blob_value_.empty()) {
           existing_val = &blob_value_;
         } else {
@@ -616,6 +619,13 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
             validity_info_.Invalidate();
             return false;
           }
+        }
+        if (UNLIKELY(has_blob_columns && ikey_.type == kTypeMergeEntity)) {
+          // Entity merge operands are always written with inline values only.
+          status_ = Status::Corruption(
+              "Unexpected blob reference in entity merge operand");
+          validity_info_.Invalidate();
+          return false;
         }
         if (UNLIKELY(has_blob_columns)) {
           // Entity has blob columns. Deserialize() populates
@@ -747,7 +757,7 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
   }
 
   if (merge_order_ == CompactionFilter::MergeOrder::kMergeBeforeFilter) {
-    const bool operand = ikey_.type == kTypeMerge;
+    const bool operand = IsMergeOperandType(ikey_.type);
     switch (decision) {
       case CompactionFilter::Decision::kKeep:
       case CompactionFilter::Decision::kRemove:
@@ -770,6 +780,9 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
         // Partial results and untouched operands must remain valid merge
         // operands. Neither SingleDelete nor an entity replacement represents
         // an operand; kRemove drops its effect and kChangeValue replaces it.
+        // This also holds for an entity operand: kChangeWideColumnEntity
+        // below writes a wide-column value (kTypeWideColumnEntity), not an
+        // entity operand.
         [[fallthrough]];
       case CompactionFilter::Decision::kChangeBlobIndex:
       case CompactionFilter::Decision::kIOError:
@@ -794,7 +807,7 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
   }
 
   if (decision == CompactionFilter::Decision::kRemove) {
-    if (ikey_.type == kTypeMerge) {
+    if (IsMergeOperandType(ikey_.type)) {
       ++iter_stats_.num_record_drop_user;
       validity_info_.Invalidate();
       return true;
@@ -815,7 +828,11 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
     value_.clear();
     iter_stats_.num_record_drop_user++;
   } else if (decision == CompactionFilter::Decision::kChangeValue) {
-    if (ikey_.type != kTypeValue && ikey_.type != kTypeMerge) {
+    if (ikey_.type == kTypeMergeEntity) {
+      // The new value replaces an entity operand with a plain operand.
+      ikey_.type = kTypeMerge;
+      current_key_.UpdateInternalKey(ikey_.sequence, kTypeMerge);
+    } else if (ikey_.type != kTypeValue && ikey_.type != kTypeMerge) {
       ikey_.type = kTypeValue;
       current_key_.UpdateInternalKey(ikey_.sequence, kTypeValue);
     }
@@ -938,6 +955,9 @@ bool CompactionIterator::PrefilterUncombinedOutputs(uint8_t valid_context) {
       if (decision.keep && value_.data() == compaction_filter_value_.data()) {
         decision.changed = true;
         decision.value = compaction_filter_value_;
+        // InvokeFilterIfNeeded() already set ikey_.type to the type of the
+        // new value.
+        decision.type = ikey_.type;
       }
     }
     uncombined_decisions_.push_back(std::move(decision));
@@ -977,6 +997,12 @@ bool CompactionIterator::SelectMergeOutput(uint8_t valid_context) {
           validity_info_.Invalidate();
         } else if (decision.changed) {
           value_ = decision.value;
+          if (decision.type != ikey_.type) {
+            ikey_.type = decision.type;
+            current_key_.UpdateInternalKey(ikey_.sequence, ikey_.type);
+            key_ = current_key_.GetInternalKey();
+            ikey_.user_key = current_key_.GetUserKey();
+          }
         }
       }
       ++uncombined_index_;
@@ -1094,9 +1120,7 @@ bool CompactionIterator::ProcessDeletion(SequenceNumber prev_snapshot,
     //
     // Range tombstone start keys are skipped as they are not "real" keys.
     while (!IsPausingManualCompaction() && !IsShuttingDown() &&
-           input_.Valid() &&
-           (ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-                .ok()) &&
+           input_.Valid() && (ParseInputKey(&next_ikey).ok()) &&
            cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key) &&
            (prev_snapshot == 0 || input_.IsDeleteRangeSentinelKey() ||
             DefinitelyNotInSnapshot(next_ikey.sequence, prev_snapshot))) {
@@ -1104,9 +1128,7 @@ bool CompactionIterator::ProcessDeletion(SequenceNumber prev_snapshot,
     }
     // If you find you still need to output a row with this key, we need to
     // output the delete too
-    if (input_.Valid() &&
-        (ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-             .ok()) &&
+    if (input_.Valid() && (ParseInputKey(&next_ikey).ok()) &&
         cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key)) {
       validity_info_.SetValid(ValidContext::kKeepDel);
       at_next_ = true;
@@ -1115,6 +1137,21 @@ bool CompactionIterator::ProcessDeletion(SequenceNumber prev_snapshot,
     return false;
   }
   return true;
+}
+
+Status CompactionIterator::ParseInputKey(ParsedInternalKey* ikey) const {
+  const Slice key = input_.key();
+  if (input_.IsDeleteRangeSentinelKey() && key.size() >= kNumInternalBytes &&
+      ExtractValueType(key) == kTypeMaxValid) {
+    // The key is a range tombstone start key with the in-memory type
+    // kTypeMaxValid (see the comment at the declaration). This code decodes
+    // it, because ParseInternalKey() rejects that type.
+    UnPackSequenceAndType(ExtractInternalKeyFooter(key), &ikey->sequence,
+                          &ikey->type);
+    ikey->user_key = ExtractUserKey(key);
+    return Status::OK();
+  }
+  return ParseInternalKey(key, ikey, allow_data_in_errors_);
 }
 
 void CompactionIterator::NextFromInput() {
@@ -1134,7 +1171,8 @@ void CompactionIterator::NextFromInput() {
     iter_stats_.num_input_records++;
     is_range_del_ = input_.IsDeleteRangeSentinelKey();
 
-    Status pik_status = ParseInternalKey(key_, &ikey_, allow_data_in_errors_);
+    assert(key_ == input_.key());
+    Status pik_status = ParseInputKey(&ikey_);
     if (!pik_status.ok()) {
       iter_stats_.num_input_corrupt_records++;
 
@@ -1380,8 +1418,7 @@ void CompactionIterator::NextFromInput() {
       ParsedInternalKey next_ikey;
       AdvanceInputIterWithoutOutput();
       while (input_.Valid() && input_.IsDeleteRangeSentinelKey() &&
-             ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-                 .ok() &&
+             ParseInputKey(&next_ikey).ok() &&
              cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key)) {
         // skip range tombstone start keys with the same user key
         // since they are not "real" point keys.
@@ -1390,9 +1427,7 @@ void CompactionIterator::NextFromInput() {
 
       // Check whether the next key exists, is not corrupt, and is the same key
       // as the single delete.
-      if (input_.Valid() &&
-          ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-              .ok() &&
+      if (input_.Valid() && ParseInputKey(&next_ikey).ok() &&
           cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key)) {
         assert(!input_.IsDeleteRangeSentinelKey());
 #ifndef NDEBUG
@@ -1697,7 +1732,7 @@ void CompactionIterator::NextFromInput() {
           validity_info_.SetValid(ValidContext::kSwapPreferredSeqno);
         }
       }
-    } else if (ikey_.type == kTypeMerge) {
+    } else if (IsMergeOperandType(ikey_.type)) {
       if (!merge_helper_->HasOperator()) {
         status_ = Status::InvalidArgument(
             "merge_operator is not properly initialized.");
@@ -2358,7 +2393,8 @@ void CompactionIterator::PrepareOutput() {
     // KeyNotExistsBeyondOutputLevel() return true?
     if (Valid() && bottommost_level_ &&
         DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
-        ikey_.type != kTypeMerge && current_key_committed_ && !is_range_del_) {
+        !IsMergeOperandType(ikey_.type) && current_key_committed_ &&
+        !is_range_del_) {
       assert(compaction_ != nullptr && !compaction_->allow_ingest_behind());
       if (ikey_.type == kTypeDeletion ||
           (ikey_.type == kTypeSingleDeletion && timestamp_size_ == 0)) {
