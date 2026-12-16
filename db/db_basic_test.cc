@@ -5944,6 +5944,14 @@ TEST_P(MultiGetPrefixExtractorTest, Batched) {
   ASSERT_EQ(values, expected);
   ASSERT_EQ(get_perf_context()->bloom_sst_miss_count, 2);
   ASSERT_EQ(get_perf_context()->bloom_sst_hit_count, 4);
+
+  // Like the other perf counters, nothing is counted with perf disabled.
+  SetPerfLevel(kDisable);
+  get_perf_context()->Reset();
+  values = MultiGet(keys, nullptr);
+  ASSERT_EQ(values, expected);
+  ASSERT_EQ(get_perf_context()->bloom_sst_hit_count, 0);
+  SetPerfLevel(kEnableCount);
 }
 
 INSTANTIATE_TEST_CASE_P(MultiGetPrefix, MultiGetPrefixExtractorTest,

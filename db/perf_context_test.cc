@@ -265,13 +265,20 @@ TEST_F(PerfContextTest, CoroutineStatsContextsRemainIsolatedWhenInterleaved) {
   CoroutineStatsConfig disabled_stats_config;
   disabled_stats_config.perf_level = PerfLevel::kDisable;
   disabled_stats_config.iostats_disabled = true;
+  CoroutineStatsConfig iostats_only_stats_config;
+  iostats_only_stats_config.perf_level = PerfLevel::kDisable;
+  CoroutineStatsConfig perf_only_stats_config;
+  perf_only_stats_config.perf_level = PerfLevel::kEnableCount;
+  perf_only_stats_config.iostats_disabled = true;
 
   folly::ManualExecutor executor;
   folly::coro::blockingWait(
       [first_stats_config = std::move(first_stats_config),
        second_stats_config = std::move(second_stats_config),
-       disabled_stats_config = std::move(
-           disabled_stats_config)]() mutable -> folly::coro::Task<void> {
+       disabled_stats_config = std::move(disabled_stats_config),
+       iostats_only_stats_config = std::move(iostats_only_stats_config),
+       perf_only_stats_config = std::move(
+           perf_only_stats_config)]() mutable -> folly::coro::Task<void> {
         get_perf_context()->Reset();
         get_perf_context()->ClearPerLevelPerfContext();
         get_perf_context()->block_read_count = 100;
@@ -285,6 +292,13 @@ TEST_F(PerfContextTest, CoroutineStatsContextsRemainIsolatedWhenInterleaved) {
               stats_config.per_level_perf_context_enabled;
           const bool expected_iostats_disabled = stats_config.iostats_disabled;
           const bool stats_enabled = IsCoroutineStatsEnabled(stats_config);
+          // A context the read does not collect is not checked, and the read
+          // publishes it empty although it is written below.
+          const bool perf_enabled =
+              expected_perf_level >= PerfLevel::kEnableCount;
+          const bool iostats_enabled =
+              !expected_iostats_disabled ||
+              expected_perf_level >= PerfLevel::kEnableTimeExceptForMutex;
           {
             CoroutineStatsContextScope scope(std::move(stats_config),
                                              Env::Default());
@@ -295,8 +309,12 @@ TEST_F(PerfContextTest, CoroutineStatsContextsRemainIsolatedWhenInterleaved) {
             EXPECT_EQ(expected_iostats_disabled,
                       get_iostats_context()->disable_iostats);
             if (stats_enabled) {
-              EXPECT_EQ(0, get_perf_context()->block_read_count);
-              EXPECT_EQ(0, get_iostats_context()->bytes_read);
+              if (perf_enabled) {
+                EXPECT_EQ(0, get_perf_context()->block_read_count);
+              }
+              if (iostats_enabled) {
+                EXPECT_EQ(0, get_iostats_context()->bytes_read);
+              }
               get_perf_context()->block_read_count += first;
               get_iostats_context()->bytes_read += first;
             }
@@ -310,24 +328,35 @@ TEST_F(PerfContextTest, CoroutineStatsContextsRemainIsolatedWhenInterleaved) {
             if (!stats_enabled) {
               co_return 0;
             }
-            EXPECT_EQ(first, get_perf_context()->block_read_count);
-            EXPECT_EQ(first, get_iostats_context()->bytes_read);
-            get_perf_context()->block_read_count += second;
-            get_iostats_context()->bytes_read += second;
+            if (perf_enabled) {
+              EXPECT_EQ(first, get_perf_context()->block_read_count);
+              get_perf_context()->block_read_count += second;
+            }
+            if (iostats_enabled) {
+              EXPECT_EQ(first, get_iostats_context()->bytes_read);
+              get_iostats_context()->bytes_read += second;
+            }
           }
 
-          EXPECT_EQ(first + second, get_iostats_context()->bytes_read);
+          EXPECT_EQ(iostats_enabled ? first + second : 0,
+                    get_iostats_context()->bytes_read);
           co_return get_perf_context()->block_read_count;
         };
 
-        auto [disabled_result, first_result, second_result] =
+        auto [disabled_result, first_result, second_result, iostats_only_result,
+              perf_only_result] =
             co_await folly::coro::collectAll(
                 make_task(std::move(disabled_stats_config), 0, 0),
                 make_task(std::move(first_stats_config), 1, 10),
-                make_task(std::move(second_stats_config), 2, 20));
+                make_task(std::move(second_stats_config), 2, 20),
+                make_task(std::move(iostats_only_stats_config), 3, 30),
+                make_task(std::move(perf_only_stats_config), 4, 40));
         EXPECT_EQ(0, disabled_result);
         EXPECT_EQ(11, first_result);
         EXPECT_EQ(22, second_result);
+        // The disabled perf context is published empty.
+        EXPECT_EQ(0, iostats_only_result);
+        EXPECT_EQ(44, perf_only_result);
 
         get_perf_context()->Reset();
         get_iostats_context()->Reset();
@@ -336,6 +365,20 @@ TEST_F(PerfContextTest, CoroutineStatsContextsRemainIsolatedWhenInterleaved) {
       &executor);
   EXPECT_EQ(PerfLevel::kDisable, GetPerfLevel());
   EXPECT_TRUE(get_iostats_context()->disable_iostats);
+
+  // Nor does it publish per-level counters left by an earlier read.
+  get_perf_context()->EnablePerLevelPerfContext();
+  (*get_perf_context()->level_to_perf_context)[0].bloom_filter_useful = 1;
+  {
+    CoroutineStatsConfig perf_disabled_stats_config;
+    perf_disabled_stats_config.perf_level = PerfLevel::kDisable;
+    CoroutineStatsContextScope scope(std::move(perf_disabled_stats_config),
+                                     Env::Default());
+  }
+  PerfContext aggregate;
+  aggregate.Merge(*get_perf_context());
+  EXPECT_EQ(nullptr, aggregate.level_to_perf_context);
+  get_perf_context()->ClearPerLevelPerfContext();
 }
 
 TEST_F(PerfContextTest, CoroutineStatsContextScopeCollectsGetCpuNanos) {
