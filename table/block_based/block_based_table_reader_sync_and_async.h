@@ -581,6 +581,18 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
     // hit never opens this table and so cannot resolve same-file references.
     const bool defer_embedded_wide_columns =
         embedded_scratch.has_value() && !get_context->HasReplayLog();
+#if defined(WITH_COROUTINES)
+    // Data blocks found in the block cache need no I/O, so look them up here,
+    // without the coroutine frames of NewDataBlockIterator(), which cost more
+    // than the lookup. Blocks of a table with a compression dictionary are
+    // looked up with the dictionary, so they keep the coroutine path.
+    const bool lookup_data_block_in_cache =
+        rep_->uncompression_dict_reader == nullptr &&
+        ShouldUseDataBlockCacheForIterator(rep_->table_options, read_options,
+                                           rep_->ioptions.allow_mmap_reads);
+#else
+    constexpr bool lookup_data_block_in_cache = false;
+#endif
     for (iiter->Seek(key); iiter->Valid() && !done; iiter->Next()) {
       IndexValue v = iiter->value();
 
@@ -602,11 +614,45 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
       DataBlockIter biter;
       uint64_t referenced_data_size = 0;
       Status tmp_status;
-      CO_AWAIT(NewDataBlockIterator, read_options, v.handle, &biter,
-               BlockType::kData, get_context, &lookup_data_block_context,
-               /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
-               /*async_read=*/false, tmp_status,
-               /*use_block_cache_for_lookup=*/true);
+      bool block_cache_hit = false;
+      if (lookup_data_block_in_cache) {
+        CachableEntry<Block> block;
+        {
+          // Times the lookup; the overload called below times the iterator
+          // setup. Together they cover what NewDataBlockIterator() times.
+          PERF_TIMER_GUARD(new_table_block_iter_nanos);
+          const CacheKey cache_key =
+              GetCacheKey(rep_->base_cache_key, v.handle);
+          tmp_status = GetDataBlockFromCache(
+              cache_key.AsSlice(),
+              BlockCacheInterface<Block_kData>{
+                  rep_->table_options.block_cache.get()},
+              &block.As<Block_kData>(), get_context, rep_->decompressor.get());
+          block_cache_hit =
+              block.GetValue() != nullptr || block.GetCacheHandle() != nullptr;
+          if (block_cache_hit && block_cache_tracer_ &&
+              block_cache_tracer_->is_tracing_enabled()) {
+            SaveLookupContextOrTraceRecord(
+                cache_key.AsSlice(), /*is_cache_hit=*/true, read_options,
+                block.As<Block_kData>().GetValue(), &lookup_data_block_context);
+          }
+        }
+        if (block_cache_hit) {
+          TEST_SYNC_POINT("BlockBasedTable::Get:DataBlockCacheHit");
+          NewDataBlockIterator<DataBlockIter>(read_options, block, &biter,
+                                              tmp_status);
+        }
+      }
+      if (!block_cache_hit) {
+        // A block the lookup above missed is read without a second lookup, so
+        // the miss is counted once. Without that lookup, NewDataBlockIterator()
+        // looks the block up itself.
+        CO_AWAIT(NewDataBlockIterator, read_options, v.handle, &biter,
+                 BlockType::kData, get_context, &lookup_data_block_context,
+                 /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
+                 /*async_read=*/false, tmp_status,
+                 /*use_block_cache_for_lookup=*/!lookup_data_block_in_cache);
+      }
 
       if (read_options.read_tier == kBlockCacheTier &&
           biter.status().IsIncomplete()) {

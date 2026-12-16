@@ -61,7 +61,7 @@ folly::coro::Task<T> RunReadTask(CoroutineStatsConfig stats_config, Env* env,
 // `sync_read()` when there is no read EventBase, otherwise `read(reader)` on a
 // read EventBase, inline when the awaiting coroutine's executor is that
 // EventBase. CoroDB functions return this task rather than await it, so it
-// adds no coroutine frame.
+// adds no coroutine frame; an inline read also skips the RunReadTask() frame.
 template <typename T, typename GetReader, typename Read, typename SyncRead>
 folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
                              SyncRead sync_read) {
@@ -74,13 +74,13 @@ folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
         WithoutAsyncReadCPUTime(std::move(stats_config)), env);
     co_return sync_read();
   }
-  folly::coro::Task<T> task =
-      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader);
   if (current_executor == read_event_base) {
-    co_return co_await folly::coro::co_nothrow(std::move(task));
+    CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
+    co_return co_await folly::coro::co_nothrow(read(reader));
   }
   co_return co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-      folly::Executor::getKeepAliveToken(read_event_base), std::move(task)));
+      folly::Executor::getKeepAliveToken(read_event_base),
+      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader)));
 }
 }  // namespace
 
