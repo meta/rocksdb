@@ -1,0 +1,1 @@
+Fixed the `CompactionJobInfo` output of `DB::CompactFiles()`, which reported an OK `status` when the compaction failed after it started, and was left unfilled for a trivial move (`CompactionOptions::allow_trivial_move`).
