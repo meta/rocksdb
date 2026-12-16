@@ -1,0 +1,1 @@
+Fixed remote compaction (`CompactionService`) ignoring the compaction's output temperature override, which made a FIFO compaction with `file_temperature_age_thresholds` and `allow_trivial_copy_when_change_temperature=false` rewrite the same file over and over, and `CompactFiles()` with `CompactionOptions::output_temperature_override` write its output at the default temperature.
