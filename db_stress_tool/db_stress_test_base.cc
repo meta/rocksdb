@@ -5981,9 +5981,14 @@ void StressTest::Open(SharedState* shared, bool reopen) {
   if (FLAGS_use_trie_index) {
     udi_factory_ = std::make_shared<trie_index::TrieIndexFactory>();
   }
-  if (!InitializeOptionsFromFile(options_)) {
+  if (InitializeOptionsFromFile(options_)) {
+    configured_disable_auto_compactions_ = options_.disable_auto_compactions;
+  } else {
+    // InitializeOptionsFromFlags() can turn auto compactions off for the
+    // compaction filter, so take the configured value from the flag.
     InitializeOptionsFromFlags(block_cache, filter_policy_, udi_factory_,
                                options_);
+    configured_disable_auto_compactions_ = FLAGS_disable_auto_compactions;
   }
   InitializeOptionsGeneral(block_cache, filter_policy_, sqfc_factory_,
                            options_);
@@ -6895,6 +6900,56 @@ void StressTest::Reopen(ThreadState* thread) {
     Status s = db_->EnableAutoCompaction(column_families_);
     DB_STRESS_ASSERT_OK_MSG(
         s, "Error re-enabling auto compactions after MANIFEST verification");
+  }
+
+  // With --enable_compaction_filter=1 and --disable_auto_compactions=0, Open()
+  // opens the DB with auto compactions off (see
+  // ShouldDisableAutoCompactionsBeforeVerifyDb()), so that the compaction
+  // filter does not run before the first VerifyDb(). RunStressTestImpl() turns
+  // them on before the operations start. A reopen runs no VerifyDb(), so turn
+  // them on here; otherwise they stay off for the rest of the run. Turn them on
+  // only when db_stress turned them off itself, so a configured off stays off.
+  // Keep this block after VerifyManifestNotRewritten(): with the compaction
+  // filter, Open() does not take the MANIFEST-verification pause because the
+  // options already say off, so this block is what lets compactions start
+  // after the MANIFEST check.
+  if (options_.disable_auto_compactions &&
+      !configured_disable_auto_compactions_) {
+    Status s = EnableAutoCompaction();
+    if (!s.ok()) {
+      // EnableAutoCompaction() calls SetOptions(), which can fail after it has
+      // changed the live options, for example when writing the OPTIONS file
+      // fails. The DB is open with live background threads, so exit with
+      // port::ImmediateExit() and not exit(), which would run the static
+      // teardown while those threads still run (see port::ImmediateExit).
+      fprintf(stderr, "Error re-enabling auto compactions after reopen: %s\n",
+              s.ToString().c_str());
+      port::ImmediateExit(1);
+    }
+  }
+  // Every column family that Open() returned must now use the configured auto
+  // compaction setting. The check compares with
+  // configured_disable_auto_compactions_ and not with
+  // options_.disable_auto_compactions, because the call above leaves that
+  // field set to true, so it cannot show a missing restore. When the call
+  // above ran, a column family that --clear_column_family_one_in creates after
+  // this point from ColumnFamilyOptions(options_) also has auto compactions
+  // off, until the next reopen turns them on. RunStressTestImpl() leaves
+  // options_ the same way after the start.
+  const char* configured_source = FLAGS_options_file.empty()
+                                      ? "--disable_auto_compactions"
+                                      : "--options_file";
+  for (ColumnFamilyHandle* cfh : column_families_) {
+    if (db_->GetOptions(cfh).disable_auto_compactions !=
+        configured_disable_auto_compactions_) {
+      fprintf(stderr,
+              "Auto compactions of column family %s are %s after reopen, but "
+              "%s sets disable_auto_compactions=%d\n",
+              cfh->GetName().c_str(),
+              configured_disable_auto_compactions_ ? "on" : "off",
+              configured_source, configured_disable_auto_compactions_ ? 1 : 0);
+      std::abort();
+    }
   }
 
   if (thread->shared->GetStressTest()->MightHaveUnsyncedDataLoss() &&

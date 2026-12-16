@@ -699,6 +699,14 @@ class StressTest {
   // compaction cannot append to the MANIFEST before
   // VerifyManifestNotRewritten() measures it.
   bool auto_compactions_paused_for_manifest_verify_ = false;
+
+  // The disable_auto_compactions value that the user configured, before
+  // db_stress pauses auto compactions for its own checks. It comes from the
+  // default column family of --options_file when that flag is set, and from
+  // --disable_auto_compactions otherwise. Open() sets it, and Reopen() uses it
+  // to restore and check the auto compaction state of the column families that
+  // Open() returned.
+  bool configured_disable_auto_compactions_ = false;
 };
 
 // Load options from OPTIONS file and populate `options`.
