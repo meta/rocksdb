@@ -482,7 +482,8 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
   std::shared_ptr<Cache> MakeSharedCache() const;
 };
 
-// EXPERIMENTAL: the API is subject to change.
+// EXPERIMENTAL: the API and the s3fifo_cache:// option string are subject to
+// change.
 // S3FifoCache - A sharded cache with S3-FIFO eviction (SOSP '23): new entries
 // enter a probation queue; an entry hit at least twice before it reaches the
 // probation head moves to a resident queue. In each shard, probation evicts
@@ -532,16 +533,29 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // Construction: MakeSharedCache returns nullptr if a reservation fails (e.g.
 // under vm.overcommit_memory=2 or a limited address space), if num_shard_bits
 // is 20 or more, or if capacity is above SIZE_MAX - (shards - 1).
-// num_shard_bits = -1 keeps shards in [4 MiB, 128 MiB] (fits 4 KiB entries) up
-// to 512 GiB (at most 12 bits); set it for larger caches or smaller entries,
-// else keep the default (hits take no lock, so more shards do not help
+// Cache::CreateFromString("s3fifo_cache://...") reports each of these as
+// InvalidArgument. The string takes no hash_seed.
+//
+// Older releases: a RocksDB release whose Cache::CreateFromString does not know
+// s3fifo_cache:// accepts the string and returns OK under the default
+// ignore_unsupported_options. It leaves the option as it was: block_cache keeps
+// the default cache, and blob_cache stays unset. To detect an ignored string,
+// check after parsing that the cache is non-null and its Name() is
+// "S3FifoCache". On a release that does know s3fifo_cache://, the same check
+// also catches a rejection that ignore_unknown_options=true drops, such as a
+// slot-table reservation that fails on some of the hosts that share one
+// config.
+//
+// Sharding: num_shard_bits = -1 keeps shards in [4 MiB, 128 MiB] (fits 4 KiB
+// entries) up to 512 GiB (at most 12 bits); set it for larger caches or smaller
+// entries, else keep the default (hits take no lock, so more shards do not help
 // concurrent hits). Each shard reserves its index for its capacity at
 // construction, so build a cache that SetCapacity may raise a lot at its
 // largest capacity and lower it.
 //
 // GetPinnedUsage scans every entry position of every shard, under the
-// caller's lock (the DB mutex for rocksdb.block-cache-pinned-usage). Only
-// MakeSharedCache builds it. Details: cache/s3fifo_cache.h.
+// caller's lock (the DB mutex for rocksdb.block-cache-pinned-usage). Details:
+// cache/s3fifo_cache.h.
 struct S3FifoCacheOptions : public ShardedCacheOptions {
   // Whether to use adaptive mutexes for cache shards. Note that adaptive
   // mutexes need to be supported by the platform in order for this to have any
