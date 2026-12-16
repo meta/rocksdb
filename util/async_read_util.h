@@ -16,6 +16,15 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// The read EventBase whose read completion the calling thread is running, or
+// nullptr. The default FileSystem sets it only while it runs a read's
+// callback, so only such a callback resumes a coroutine waiting in
+// SubmitMultiReadAsync directly instead of through its executor.
+inline folly::EventBase*& CurrentThreadReadEventBase() {
+  static thread_local folly::EventBase* event_base = nullptr;
+  return event_base;
+}
+
 // Returns the EventBase of `read_executor` to run a coroutine read on, or
 // nullptr without an executor: the calling thread's own EventBase when it is
 // a thread of `read_executor`, otherwise the one getEventBase() picks. Each
