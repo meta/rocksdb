@@ -190,7 +190,7 @@ TEST_P(CacheTest, UsageTest) {
   auto precise_cache = NewCache(kCapacity, 0, false, kFullChargeCacheMetadata);
   ASSERT_EQ(0, cache->GetUsage());
   size_t baseline_meta_usage = precise_cache->GetUsage();
-  // S3FifoCache charges its slot table.
+  // S3FifoCache charges its slot table and ghost.
   if (!IsHyperClock() && GetParam() != kS3Fifo) {
     ASSERT_EQ(0, baseline_meta_usage);
   }
@@ -261,7 +261,7 @@ TEST_P(CacheTest, PinnedUsageTest) {
   auto cache = NewCache(kCapacity, 8, false, kDontChargeCacheMetadata);
   auto precise_cache = NewCache(kCapacity, 8, false, kFullChargeCacheMetadata);
   size_t baseline_meta_usage = precise_cache->GetUsage();
-  // S3FifoCache charges its slot table.
+  // S3FifoCache charges its slot table and ghost.
   if (!IsHyperClock() && GetParam() != kS3Fifo) {
     ASSERT_EQ(0, baseline_meta_usage);
   }
