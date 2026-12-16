@@ -486,11 +486,11 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // S3FifoCache - A sharded cache with S3-FIFO eviction (SOSP '23): new entries
 // enter a probation queue; an entry hit at least twice before it reaches the
 // probation head moves to a resident queue. In each shard, probation evicts
-// first while it holds more than a small share of the shard, counting the
-// incoming entry when it will enter probation (details in
+// first while its unpinned entries hold more than a small share of the shard,
+// counting the incoming entry when it will enter probation (details in
 // cache/s3fifo_cache.h), or while resident is empty. Lookup, Ref and most
-// Releases take no lock. Cache::Priority is ignored; pinned entries are never
-// evicted.
+// Releases take no lock. Cache::Priority is ignored; pinned entries are
+// never evicted.
 //
 // An insert can also find nothing to evict while nothing is pinned, when no
 // unpinned entry of its shard can be evicted during the insert: probation
@@ -520,11 +520,12 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 //
 // Memory: about 71 bytes of metadata per entry (charged against capacity under
 // kFullChargeCacheMetadata) plus up to about 2.7 MiB of address space reserved
-// per shard (committed up front on Windows). Not charged: per-thread state, and
-// about 10 KiB of memory per shard from construction (with transparent huge
-// pages not set to "always"; with "always", up to a 2 MiB page per shard), so
-// an explicit num_shard_bits near the maximum costs gigabytes (about 5 GiB at
-// 19 bits).
+// per shard (committed up front on Windows). Not charged: per-thread,
+// per-shard state (one cache line per thread for up to 8192 threads, allocated
+// 64 threads at a time), and about 10 KiB of memory per shard from
+// construction (with transparent huge pages not set to "always"; with
+// "always", up to a 2 MiB page per shard), so an explicit num_shard_bits near
+// the maximum costs gigabytes (about 5 GiB at 19 bits).
 //
 // Construction: MakeSharedCache returns nullptr if a reservation fails (e.g.
 // under vm.overcommit_memory=2 or a limited address space), if num_shard_bits
