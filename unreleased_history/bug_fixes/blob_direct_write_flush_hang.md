@@ -1,0 +1,1 @@
+Fixed `Flush()` and `Close()` hanging with `paranoid_checks=false` after a blob direct write file or its directory failed to sync, or a file failed to seal. The DB now stops with a background error and must be reopened.
