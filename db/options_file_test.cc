@@ -48,6 +48,15 @@ bool IsOptionsFile(const std::string& fname) {
 
 class FailOptionsDirFsyncFileSystem : public FileSystemWrapper {
  public:
+  struct InjectedError {
+    Status::Code code = Status::Code::kIOError;
+    Status::SubCode subcode = Status::SubCode::kNone;
+    bool retryable = false;
+    bool data_loss = false;
+    IOStatus::IOErrorScope scope = IOStatus::kIOErrorScopeFileSystem;
+    std::string msg = "Injected OPTIONS directory fsync failure";
+  };
+
   explicit FailOptionsDirFsyncFileSystem(
       const std::shared_ptr<FileSystem>& target)
       : FileSystemWrapper(target) {}
@@ -56,6 +65,11 @@ class FailOptionsDirFsyncFileSystem : public FileSystemWrapper {
   const char* Name() const override { return kClassName(); }
 
   void FailOptionsDirFsyncAfterNextOptionsFile() {
+    FailOptionsDirFsyncAfterNextOptionsFile(InjectedError{});
+  }
+
+  void FailOptionsDirFsyncAfterNextOptionsFile(const InjectedError& error) {
+    injected_error_ = error;
     observe_options_file_.store(true, std::memory_order_release);
     fail_options_dir_fsync_.store(false, std::memory_order_release);
     options_dir_fsync_failures_.store(0, std::memory_order_release);
@@ -107,7 +121,18 @@ class FailOptionsDirFsyncFileSystem : public FileSystemWrapper {
           IsOptionsFile(dir_fsync_options.renamed_new_name)) {
         fs_.fail_options_dir_fsync_.store(false, std::memory_order_release);
         fs_.options_dir_fsync_failures_.fetch_add(1, std::memory_order_acq_rel);
-        return IOStatus::IOError("Injected OPTIONS directory fsync failure");
+        IOStatus s;
+        if (fs_.injected_error_.code == Status::Code::kCorruption) {
+          s = IOStatus::Corruption(fs_.injected_error_.msg);
+        } else if (fs_.injected_error_.subcode == Status::SubCode::kNoSpace) {
+          s = IOStatus::NoSpace(fs_.injected_error_.msg);
+        } else {
+          s = IOStatus::IOError(fs_.injected_error_.msg);
+        }
+        s.SetRetryable(fs_.injected_error_.retryable);
+        s.SetDataLoss(fs_.injected_error_.data_loss);
+        s.SetScope(fs_.injected_error_.scope);
+        return s;
       }
       return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg,
                                                      dir_fsync_options);
@@ -117,10 +142,26 @@ class FailOptionsDirFsyncFileSystem : public FileSystemWrapper {
     FailOptionsDirFsyncFileSystem& fs_;
   };
 
+  InjectedError injected_error_;
   std::atomic<bool> observe_options_file_{false};
   std::atomic<bool> fail_options_dir_fsync_{false};
   std::atomic<int> options_dir_fsync_failures_{0};
 };
+
+void VerifyWrappedIOStatus(
+    Status&& s, const FailOptionsDirFsyncFileSystem::InjectedError& expected,
+    const std::string& expected_prefix) {
+  const IOStatus io_s = status_to_io_status(std::move(s));
+  ASSERT_EQ(Status::Code::kIOError, io_s.code()) << io_s.ToString();
+  ASSERT_EQ(expected.subcode, io_s.subcode()) << io_s.ToString();
+  ASSERT_EQ(expected.retryable, io_s.GetRetryable()) << io_s.ToString();
+  ASSERT_EQ(expected.data_loss, io_s.GetDataLoss()) << io_s.ToString();
+  ASSERT_EQ(expected.scope, io_s.GetScope()) << io_s.ToString();
+  ASSERT_NE(nullptr, io_s.getState());
+  const std::string state(io_s.getState());
+  ASSERT_TRUE(Slice(state).starts_with(expected_prefix)) << state;
+  ASSERT_NE(std::string::npos, state.find(expected.msg)) << state;
+}
 
 void UpdateOptionsFiles(DB* db,
                         std::unordered_set<std::string>* filename_history,
@@ -281,6 +322,107 @@ TEST_F(OptionsFileTest, ObsoleteOptionsFilesPurgedSynchronouslyOnOpenFailure) {
   ASSERT_NOK(DB::Open(opt, dbname_, &db));
   ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
   ASSERT_LE(CountOptionsFiles(opt.env, dbname_), 2);
+}
+
+TEST_F(OptionsFileTest, PersistOptionsPreservesIOStatusMetadata) {
+  std::shared_ptr<FailOptionsDirFsyncFileSystem> fail_fs =
+      std::make_shared<FailOptionsDirFsyncFileSystem>(FileSystem::Default());
+  std::unique_ptr<Env> env(NewCompositeEnv(fail_fs));
+
+  Options opt;
+  opt.env = env.get();
+  opt.create_if_missing = true;
+  ASSERT_OK(DestroyDB(dbname_, opt));
+
+  const FailOptionsDirFsyncFileSystem::InjectedError kCases[] = {
+      {Status::Code::kIOError, Status::SubCode::kNoSpace, /*retryable=*/true,
+       /*data_loss=*/true, IOStatus::kIOErrorScopeFile,
+       "Injected retryable OPTIONS dir fsync failure"},
+      {Status::Code::kIOError, Status::SubCode::kNone, /*retryable=*/false,
+       /*data_loss=*/false, IOStatus::kIOErrorScopeRange,
+       "Injected non-retryable OPTIONS dir fsync failure"},
+  };
+
+  int l0_trigger = 8;
+  int max_open_files = 100;
+  for (const FailOptionsDirFsyncFileSystem::InjectedError& c : kCases) {
+    SCOPED_TRACE(c.msg);
+
+    // 1. DB::Open()
+    std::unique_ptr<DB> db;
+    fail_fs->FailOptionsDirFsyncAfterNextOptionsFile(c);
+    Status open_s = DB::Open(opt, dbname_, &db);
+    ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
+    VerifyWrappedIOStatus(
+        std::move(open_s), c,
+        "DB::Open() failed --- Unable to persist Options file: "
+        "Unable to persist options.");
+
+    // Open successfully to exercise SetOptions() and SetDBOptions().
+    ASSERT_OK(DB::Open(opt, dbname_, &db));
+
+    // 2. DB::SetOptions()
+    ++l0_trigger;
+    fail_fs->FailOptionsDirFsyncAfterNextOptionsFile(c);
+    Status set_opt_s = db->SetOptions(
+        {{"level0_file_num_compaction_trigger", std::to_string(l0_trigger)}});
+    ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
+    VerifyWrappedIOStatus(std::move(set_opt_s), c,
+                          "Unable to persist options.");
+
+    // 3. DB::SetDBOptions()
+    ++max_open_files;
+    fail_fs->FailOptionsDirFsyncAfterNextOptionsFile(c);
+    Status set_db_opt_s =
+        db->SetDBOptions({{"max_open_files", std::to_string(max_open_files)}});
+    ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
+    VerifyWrappedIOStatus(
+        std::move(set_db_opt_s), c,
+        "SetDBOptions() succeeded, but unable to persist options: "
+        "Unable to persist options.");
+
+    db.reset();
+  }
+
+  // Non-kIOError failures during OPTIONS persistence remain wrapped as
+  // Status::Code::kIOError for backwards compatibility.
+  {
+    FailOptionsDirFsyncFileSystem::InjectedError corruption_err;
+    corruption_err.code = Status::Code::kCorruption;
+    corruption_err.msg = "Injected OPTIONS dir fsync corruption";
+
+    std::unique_ptr<DB> db;
+    fail_fs->FailOptionsDirFsyncAfterNextOptionsFile(corruption_err);
+    Status open_s = DB::Open(opt, dbname_, &db);
+    ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
+    ASSERT_EQ(Status::Code::kIOError, open_s.code()) << open_s.ToString();
+    ASSERT_NE(std::string::npos, open_s.ToString().find(corruption_err.msg))
+        << open_s.ToString();
+
+    ASSERT_OK(DB::Open(opt, dbname_, &db));
+
+    ++l0_trigger;
+    fail_fs->FailOptionsDirFsyncAfterNextOptionsFile(corruption_err);
+    Status set_opt_s = db->SetOptions(
+        {{"level0_file_num_compaction_trigger", std::to_string(l0_trigger)}});
+    ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
+    ASSERT_EQ(Status::Code::kIOError, set_opt_s.code()) << set_opt_s.ToString();
+    ASSERT_NE(std::string::npos, set_opt_s.ToString().find(corruption_err.msg))
+        << set_opt_s.ToString();
+
+    ++max_open_files;
+    fail_fs->FailOptionsDirFsyncAfterNextOptionsFile(corruption_err);
+    Status set_db_opt_s =
+        db->SetDBOptions({{"max_open_files", std::to_string(max_open_files)}});
+    ASSERT_EQ(fail_fs->options_dir_fsync_failures(), 1);
+    ASSERT_EQ(Status::Code::kIOError, set_db_opt_s.code())
+        << set_db_opt_s.ToString();
+    ASSERT_NE(std::string::npos,
+              set_db_opt_s.ToString().find(corruption_err.msg))
+        << set_db_opt_s.ToString();
+
+    db.reset();
+  }
 }
 
 TEST_F(OptionsFileTest, OptionsFileName) {
