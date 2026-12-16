@@ -49,7 +49,14 @@ class S3FifoHelperRegistry;
 //
 // Locking: Lookup, Ref and a Release that neither erases nor frees take no
 // lock, and neither do the usage and occupancy getters. Insert, Erase,
-// eviction, SetCapacity and the bulk operations take the shard mutex.
+// eviction, SetCapacity and the bulk operations take the shard mutex. A pin
+// or unpin of a probation entry is counted in one of three places (the table
+// under "Pinned probation tracking" in S3FifoCacheShard): a lock-free one in
+// the calling thread's ReaderSlot, or, for a thread with no ReaderSlot (see
+// kReaderSlotsPerChunk), in a shard-wide pair of atomics (slotless_pinned_),
+// still without the mutex; one under the mutex (an erasing or freeing
+// Release, Erase or overwrite of a pinned entry, an insert with a handle by a
+// thread with no ReaderSlot) in locked counters.
 //
 // Shard size. A shard is one independent cache with its own mutex, slot
 // table and queues; a key's hash picks its shard. Each shard should be
@@ -118,13 +125,15 @@ class S3FifoHelperRegistry;
 //    (refs >= 1 && !InCache())
 // While refs > 0, public properties like value and helper must not change.
 //
-// Lookup, Ref and most Releases run without the shard lock. Refs and the two
-// membership bits share one atomic word (state); the bits change only under the
-// shard lock, in the same atomic operation that checks refs. Eviction claims an
-// entry with a CAS that requires refs == 0 and clears state to 0, so no Lookup
-// can pin it afterwards. Promotion uses the same refs == 0 CAS but clears only
-// kInProbation: a Lookup may pin the entry right after, and then pins a
-// resident entry.
+// Lookup, Ref and most Releases run without the shard lock, so refs and the two
+// membership bits share one atomic word (state). The bits change only
+// under the shard lock, in the same atomic operation that checks refs, so
+// every lock-free 0 <-> 1 ref change sees, in its own CAS snapshot, the
+// queue it must be credited to. Eviction claims an entry with a CAS that
+// requires refs == 0 and clears state to 0, so no Lookup can pin it afterwards.
+// Promotion uses the same refs == 0 CAS but clears only kInProbation: a Lookup
+// may pin the entry right after, and its CAS snapshot then shows a resident
+// entry, so nothing is credited to probation.
 //
 // Layout. A slot is 42 bytes, three to a 128-byte group (S3FifoSlotGroup), so
 // the table costs 128/3 bytes per slot, about 71 bytes per entry at its 3/5
@@ -136,8 +145,8 @@ class S3FifoHelperRegistry;
 //   position 1 starts at byte 42 and its bytes 0-21 end at byte 63). For a
 //   16-byte key, KeyMatches reads flags only after the hash matches, so a
 //   miss stays on that line. A hit also reads flags, reads and writes freq
-//   and reads the value: for the slot at group position 1 those are on the
-//   group's second line.
+//   and reads the value (and the charge, on a probation pin): for the slot at
+//   group position 1 those are on the group's second line.
 // - The 2-byte atomics sit at even offsets, and every slot starts at an even
 //   offset, so none straddles a line.
 // - freq and aside each keep a byte of their own: Lookup writes freq with a
@@ -159,8 +168,9 @@ struct S3FifoHandle : public Cache::Handle {
   char key_data[16];
 
   // External refs (the cache itself is not counted) in the low 14 bits, plus
-  // kInCache and kInProbation. kInProbation changes only under the shard lock,
-  // in the same CAS that checks refs (promotion clears it there).
+  // kInCache and kInProbation. kInProbation must stay in this word: Lookup and
+  // Release read it in the same atomic value as their 0 <-> 1 ref change,
+  // and promotion clears it in the same CAS that checks refs.
   std::atomic<uint16_t> state{0};
   static constexpr uint16_t kRefMask = (uint16_t{1} << 14) - 1;
 
@@ -439,21 +449,22 @@ const Cache::CacheItemHelper* S3FifoHandle::GetHelper(
 //    (resident_hand_) points at its oldest entry. The hand passes an entry
 //    with freq > 0, decrementing it, and evicts an entry at 0. A promoted
 //    entry is linked just before the hand, so the hand reaches it last.
-// 5. Queue choice: probation evicts first while its charge, plus the incoming
-//    charge if the new entry will enter probation, exceeds its budget, 12% of
-//    the charge the shard can give entries (kProbationPercent,
+// 5. Queue choice: probation evicts first while its unpinned charge, plus the
+//    incoming charge if the new entry will enter probation, exceeds its
+//    budget, 12% of the charge the shard can give entries (kProbationPercent,
 //    ProbationBudget), or when resident is empty; otherwise resident evicts
 //    first. Either way the other queue evicts too if need remains, so the
 //    budget only picks the queue: it is not a fixed split, and eviction can
-//    take probation below it. Pinned probation entries count too. At the
-//    occupancy limit (the table at its reservation and full to its load
-//    factor), the occupancy eviction of one entry that every new key makes
-//    compares entries instead of charge: probation goes first while its
-//    entries, plus one for a new entry that joins probation (a zero-charge one
-//    too), exceed 12% of the entries in the table. A charge comparison there
-//    would let small one-time entries take most of the slots while their
-//    charge stays under budget. Evictions for charge compare charges, at the
-//    occupancy limit too.
+//    take probation below it. Only unpinned probation charge counts (see
+//    ProbationUnpinnedUsage). At the occupancy limit (the table at its
+//    reservation and full to its load factor), the occupancy eviction of one
+//    entry that every new key makes compares entries instead of charge:
+//    probation goes first while its unpinned entries, plus one for a new
+//    entry that joins probation (a zero-charge one too), exceed 12% of the
+//    entries in the table (see ProbationUnpinnedEntries). A charge comparison
+//    there would let small one-time entries take most of the slots while
+//    their charge stays under budget. Evictions for charge compare charges,
+//    at the occupancy limit too.
 // A pinned entry is never evicted: probation moves it to its tail, the
 // resident hand passes it, and after kPinnedRotationsPerCall such moves (per
 // probation pass; per resident call until an idle pass, see
@@ -640,13 +651,15 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
                        Cache::CreateContext* create_context,
                        Cache::Priority priority, Statistics* stats);
 
-  // Lookup takes no lock. Release and Ref take none either, unless Release
-  // drops the last ref of an entry it must erase (erase_if_last_ref) or free
+  // Lookup, Ref and a Release that neither erases nor frees take no lock (a
+  // probation 0 <-> 1 ref change by a thread without a ReaderSlot credits
+  // slotless_pinned_ with atomics). A Release takes mutex_ only when it drops
+  // the last ref of an entry it must erase (erase_if_last_ref) or free
   // (detached or standalone). Being over capacity never makes a Release
-  // erase, as in HyperClockCache: the next insert evicts. Inserts,
-  // erases, eviction, SetCapacity and the bulk operations take mutex_; the
-  // getters (GetUsage, GetPinnedUsage, GetOccupancyCount,
-  // GetTableAddressCount) do not.
+  // erase, as in HyperClockCache: the next insert evicts. Inserts, erases,
+  // eviction, SetCapacity and the bulk operations take mutex_; the getters
+  // (GetUsage, GetPinnedUsage, GetOccupancyCount, GetTableAddressCount) do
+  // not.
   bool Release(S3FifoHandle* handle, bool useful, bool erase_if_last_ref);
   bool Ref(S3FifoHandle* handle);
   void Erase(const Slice& key, HashCref hash);
@@ -685,6 +698,17 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // aside. Takes mutex_.
   size_t TEST_GetProbationUsage() const;
 
+  // Test-only: charge of probation entries with no external reference, the
+  // quantity the budget is compared with. Folds every ReaderSlot first, as
+  // SetCapacity does. Takes mutex_.
+  size_t TEST_GetProbationUnpinnedUsage();
+
+  // Test-only: every ReaderSlot's pinned probation charge as of the last fold
+  // applied, without folding. A fold reads each slot's probation_pinned into
+  // its chunk's folded values and folded_slot_sum_ (see FoldSlotsLocked and
+  // FoldSlotsPeriodic). Takes mutex_.
+  size_t TEST_GetFoldedSlotSum() const;
+
   // Test-only: current probation budget derived from capacity. Takes
   // mutex_.
   size_t TEST_GetProbationBudget() const;
@@ -704,6 +728,10 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // probation_entries_: the entries that belong to probation, in its queue
   // or set aside. Takes mutex_.
   size_t TEST_GetProbationEntries();
+
+  // Test-only: the unpinned probation entries the occupancy-limit queue
+  // choice compares. Folds every ReaderSlot first. Takes mutex_.
+  size_t TEST_GetProbationUnpinnedEntries();
 
   // Test-only: entries with kInProbation, counted by walking the probation
   // queue and the aside list. Takes mutex_.
@@ -728,9 +756,35 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // Takes mutex_.
   size_t TEST_GetAsideOwed();
 
-  // Test-only: lets a test hold the shard lock to show that hits never take
-  // it.
+  // Test-only: lets a test hold the shard lock to show that hits on a thread
+  // with a ReaderSlot do not take it.
   DMutex& TEST_GetMutex() const { return mutex_; }
+
+  // Readers [0, ReaderSlotCount()) get a ReaderSlot in every shard (see
+  // kReaderSlotChunks); readers past it get none.
+  static constexpr size_t ReaderSlotCount() {
+    return kReaderSlotChunks * kReaderSlotsPerChunk;
+  }
+
+  // Test-only: the calling thread's ThreadReader index, giving the thread a
+  // reader if it has none yet; UINT32_MAX once the thread is exiting.
+  static uint32_t TEST_ThreadReaderIndex();
+  // The number of ThreadReaders the process has created (never decreases).
+  static size_t TEST_ThreadReaderCount();
+  // Whether the calling thread holds a ThreadReader (does not create one).
+  static bool TEST_HasThreadReader();
+  // ReaderSlot chunks installed in this shard.
+  size_t TEST_ReaderSlotChunks() const;
+
+  // Test-only: bytes of one installed ReaderSlot chunk (its slots and their
+  // folded values), and of the shard's fold state, its installed chunks.
+  static size_t TEST_ReaderSlotChunkBytes();
+  size_t TEST_FoldStateBytes() const;
+
+  // Test-only: sets the index below which a thread's first use prefers to
+  // reuse a free ThreadReader (ReaderSlotCount() unless a test lowers it, so
+  // that a few threads stand in for thousands); returns the previous one.
+  static size_t TEST_SetPreferredReaders(size_t bound);
 
   // Eviction and table counters, for tests and debugging. The first twelve
   // count since construction; the last two are taken now.
@@ -1093,6 +1147,46 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // Moves a linked, pinned entry to the aside tail.
   void SetAside(S3FifoHandle* e);
 
+  // Unpinned probation charge, the quantity the budget is compared with.
+  // Why: a pinned entry can be neither evicted nor promoted, so long-lived
+  // pins (cache reservations, pinned index and filter blocks) must not hold
+  // probation over budget and stop the resident clock.
+  // What: probation_usage_ minus the charge pinned in probation
+  // (ProbationPinned: the locked counters, slotless_pinned_ and the
+  // ReaderSlots' shares, the other threads' from the last fold applied and
+  // the caller's own read live).
+  // Accuracy: exact after a locked fold at quiescence (FoldSlotsLocked with
+  // no ref change in flight; the periodic FoldSlotsPeriodic reads the slots
+  // without mutex_ and applies that reading later), and for pins the calling
+  // thread takes and releases itself. Between folds it trades some accuracy
+  // for not folding under mutex_ on inserts: another thread's lock-free ref
+  // changes reach it usually within about ReaderWorkInterval() inserts or
+  // erases and at most about two intervals (no fold starts while one is in
+  // flight), plus the fold's walk; and pins the caller took that another
+  // thread released since the last fold still count in the caller's share
+  // until the next fold, so the caller can see more of probation pinned than
+  // is and let resident pay an eviction probation could have paid. Folding
+  // whenever the caller's own share moved far would remove that, at the cost
+  // of a walk over every ReaderSlot under mutex_ on those inserts. A stale
+  // value only reorders which queue pays for an eviction.
+  size_t ProbationUnpinnedUsage();
+
+  // Unpinned probation entries, the quantity compared with 12% of the entries
+  // at the occupancy limit: probation_entries_ minus the entries pinned in
+  // probation, summed and as stale as in ProbationUnpinnedUsage. Pinned
+  // entries are excluded for the same reason: a probation pass can only move
+  // them, so counting them would keep probation first while each pass rotates
+  // up to kPinnedRotationsPerCall of them before it frees a slot.
+  size_t ProbationUnpinnedEntries();
+
+  // Periodic unlocked fold, run by the insert or erase whose MaybeReclaim set
+  // work.fold: reads every ReaderSlot into the half of its chunk's folded
+  // values that is not applied, and sums them, without mutex_ (the walk grows
+  // with the threads in the process, so, like ScanReaders, it is kept out of
+  // the lock), then takes mutex_ only to make that half the applied one
+  // (applied_half_) and install the sum in folded_slot_sum_.
+  void FoldSlotsPeriodic();
+
   // Release's slow path for the last ref, when the entry must be erased or
   // freed. Takes mutex_ itself, so the caller must not hold it.
   bool ReleaseLastRefSlow(S3FifoHandle* e, bool erase_if_last_ref);
@@ -1191,10 +1285,10 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // not an option. On shards small enough that the share rounds to zero the
   // budget is zero, so probation evicts first for any insert, except one that
   // adds no probation charge (zero charge or slotless) while probation holds
-  // no charge. Why 12%: S3-FIFO (SOSP '23) sizes its small queue at 10% of
-  // the cache. In cache_bench with the full S3-FIFO policy, 12% missed less
-  // when the cache already hit above 0.9, and 10% slightly less under cache
-  // pressure.
+  // no unpinned charge. Why 12%: S3-FIFO (SOSP '23) sizes its small queue at
+  // 10% of the cache. In cache_bench with the full S3-FIFO policy, 12% missed
+  // less when the cache already hit above 0.9, and 10% slightly less under
+  // cache pressure.
   static constexpr size_t kProbationPercent = 12;
 
   // Probation budget: floor(base * 12 / 100) computed as
@@ -1362,6 +1456,139 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // there (then a seq_cst fence) before reading the table, and clears it after.
   // Values are not deferred: deleters and eviction callbacks run as soon as an
   // entry leaves the cache.
+
+  // Pinned probation tracking. The queue choice (policy step 5) compares
+  // probation's unpinned charge and entries, so the shard keeps the part of
+  // probation that is pinned, counted where each ref change happens:
+  //
+  //   probation ref change                  counted in
+  //   ------------------------------------  ---------------------------------
+  //   lock-free 0 <-> 1 (Lookup, Release),  the thread's ReaderSlot
+  //     thread with a ReaderSlot
+  //   the same, thread without one          slotless_pinned_ (relaxed
+  //     (exiting, or past the slots)          atomics)
+  //   insert with a handle                  the inserting thread's ReaderSlot,
+  //                                           or the locked counters if none
+  //   under mutex_: last ref dropped by     probation_pinned_usage_ and
+  //     an erasing or freeing Release         probation_pinned_entries_
+  //     (ReleaseLastRefSlow); Erase or
+  //     overwrite of a pinned entry (Detach)
+  //
+  //   ProbationPinned() = locked counters + slotless_pinned_
+  //                       + folded_slot_sum_ (every slot at the last fold)
+  //                       + caller's live slot - caller's folded slot
+  //
+  // The folds (FoldSlotsLocked, FoldSlotsPeriodic) bring the slots into
+  // folded_slot_sum_. A ref change is counted once, in the place its own CAS
+  // snapshot decides; a slot's value may wrap below zero (a thread may unpin
+  // what another pinned), and only the sums mean anything.
+  //
+  // ReaderSlot: per (ThreadReader, shard), the net charge and the net number
+  // of entries the reader's threads pinned in probation through lock-free
+  // 0 <-> 1 ref changes and inserts with a handle; both wrap as size_t (a
+  // thread may unpin what another pinned). Only the reader's current owner
+  // writes it, and only on a probation ref change or such an insert. A reader
+  // outlives its thread and passes to a later one together with its slots,
+  // so no slot is ever read through freed thread-local state.
+  struct ALIGN_AS(CACHE_LINE_SIZE) ReaderSlot {
+    std::atomic<size_t> probation_pinned{0};
+    std::atomic<size_t> probation_pinned_entries{0};
+
+    // The owning reader's index: its chunk is index / kReaderSlotsPerChunk.
+    size_t index = 0;
+
+    // Adds one pinned entry of charge delta, or with delta and entries
+    // negated (wrapped) removes one.
+    void AddProbationPinned(size_t delta, size_t entries) {
+      probation_pinned.store(
+          probation_pinned.load(std::memory_order_relaxed) + delta,
+          std::memory_order_relaxed);
+      probation_pinned_entries.store(
+          probation_pinned_entries.load(std::memory_order_relaxed) + entries,
+          std::memory_order_relaxed);
+    }
+  };
+
+  // A pinned share of probation: charge and entries. Both wrap as size_t.
+  struct PinnedShare {
+    size_t charge = 0;
+    size_t entries = 0;
+  };
+
+  // Slots for readers [0, kReaderSlotChunks * kReaderSlotsPerChunk), 8192, far
+  // more threads than a process normally runs at once (readers are reused after
+  // their threads exit), at one cache line per slot only for chunks in use. A
+  // reader past that, or an exiting thread, gets no slot and credits its
+  // probation ref changes to slotless_pinned_ instead. A thread's first use
+  // reuses a free reader below 8192 before a higher one (AcquireThreadReader in
+  // s3fifo_cache.cc), so it gets a reader past that only when none below is
+  // free: while more than 8192 threads hold readers at once, or while readers
+  // below are kept by threads whose first use came from a pthread key
+  // destructor (see MySlot). It keeps that reader until it exits, even if a
+  // lower one is freed meanwhile. Slots are allocated 64 at a time, one
+  // chunk per 64 readers, so a shard that few threads use holds one chunk
+  // and a new chunk is allocated once per 64 readers.
+  static constexpr size_t kReaderSlotsPerChunk = 64;
+  static constexpr size_t kReaderSlotChunks = 128;
+
+  // kReaderSlotsPerChunk ReaderSlots, allocated together with their folded
+  // values: folded[applied_half_] holds each slot's share as of the last fold
+  // applied, which the locked fold (FoldSlotsLocked) updates in place; the
+  // periodic fold (FoldSlotsPeriodic) writes the other half without mutex_
+  // and makes it the applied one under mutex_. One periodic fold, with A the
+  // applied half and B the other:
+  //
+  //   1. An insert or erase, under mutex_: MaybeReclaim sets fold_in_flight_
+  //      and hands the fold to its caller.
+  //   2. The caller, without mutex_: reads every slot into folded[B] and
+  //      sums them.
+  //   2'. Meanwhile, under mutex_: a locked fold (SetCapacity) adds the slot
+  //      changes to folded[A] and to folded_slot_sum_ in place.
+  //   3. The caller, under mutex_: applied_half_ = B, folded_slot_sum_ = the
+  //      sum from 2 (replacing any 2'), fold_in_flight_ cleared.
+  //
+  // A chunk installed after the walk in 2 passed it keeps zeros in that half,
+  // matching a sum that left it out. So a shard's fold state is its installed
+  // chunks (6 KiB each with 64-byte cache lines), whatever the highest reader
+  // index.
+  struct ReaderSlotChunk {
+    ReaderSlot slots[kReaderSlotsPerChunk];
+    PinnedShare folded[2][kReaderSlotsPerChunk];
+  };
+
+  // The calling thread's slot, allocating its chunk without mutex_ on first
+  // use; nullptr when the thread has none (see above). Any first S3FifoCache
+  // call that needs a reader (a Lookup, or one that reaches MySlot) gives the
+  // thread its reader (OwnThreadReader); one made from a pthread key destructor
+  // keeps it, and its slot index, for the life of the process, so churn of such
+  // threads pushes later threads past the slots.
+  ReaderSlot* MySlot();
+
+  // The calling thread's slot if it already has a reader and its chunk is
+  // installed in this shard; nullptr otherwise. Allocates nothing, so it is
+  // safe under mutex_: a thread without a slot here has credited none.
+  const ReaderSlot* ExistingSlot() const;
+
+  // Credits a lock-free probation ref change of the calling thread (see
+  // ReaderSlot::AddProbationPinned): to its ReaderSlot, or, if it has none, to
+  // slotless_pinned_ with relaxed atomics. Takes no lock either way.
+  void CreditProbationPin(size_t delta, size_t entries);
+
+  // Locked fold: adds each ReaderSlot's pinned change since the last fold to
+  // folded_slot_sum_. The values folded are kept in the applied half of each
+  // chunk's folded values, so the owners' lines are only read. Needs mutex_;
+  // allocates nothing; for the cold paths only (SetCapacity, test getters).
+  // The periodic fold is FoldSlotsPeriodic.
+  void FoldSlotsLocked();
+
+  // The charge and entries pinned in probation: the locked counters, plus
+  // slotless_pinned_, plus the ReaderSlots' shares (the others' as of the
+  // last fold, the caller's live).
+  PinnedShare ProbationPinned();
+
+  // A ReaderSlot's current share, read relaxed.
+  static PinnedShare ReadSlot(const ReaderSlot& slot);
+
   // Queues retired slots chained through next, values already released,
   // for StampPending. Safe without mutex_.
   void Retire(S3FifoHandle* first, S3FifoHandle* last);
@@ -1376,17 +1603,31 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
     uint16_t first;
   };
 
+  // Reader work MaybeReclaim hands to its caller, to run once it has
+  // released mutex_.
+  struct ReaderWork {
+    // Scan the readers' announcements (ScanReaders).
+    bool scan = false;
+
+    // Read the ReaderSlots for the periodic fold (FoldSlotsPeriodic).
+    bool fold = false;
+  };
+
   // Called by each insert and erase. Every kReclaimInterval calls, stamps
   // queued slots and applies the last reader scan; once per
-  // ReaderWorkInterval() calls it also asks for a new scan. Returns whether the
-  // caller must scan the readers (ScanReaders) once it has released mutex_: the
-  // scan's cost grows with the threads in the process, so this regular scan is
-  // kept out of the lock. Reclaim, on an insert that finds no free slot beyond
-  // GrowForRetiredSlots' room, in EvictionCannotMakeRoom and in
-  // ShrinkTableIfEmpty, still scans under mutex_.
+  // ReaderWorkInterval() calls it also asks for a new scan and, unless one is
+  // still in flight, a new fold. Returns the reader work the caller must run
+  // once it has released mutex_: both walks grow with the threads in the
+  // process, so these regular walks are kept out of the lock. Reclaim, on an
+  // insert that finds no free slot beyond GrowForRetiredSlots' room, in
+  // EvictionCannotMakeRoom and in ShrinkTableIfEmpty, still scans under
+  // mutex_.
   // Needs mutex_. Heap keys of reclaimed slots are added to heap_keys, for the
   // caller to free after releasing mutex_.
-  bool MaybeReclaim(std::vector<S3FifoHandle::HeapKey*>* heap_keys);
+  ReaderWork MaybeReclaim(std::vector<S3FifoHandle::HeapKey*>* heap_keys);
+
+  // Runs the reader work MaybeReclaim returned. Without mutex_.
+  void RunReaderWork(const ReaderWork& work);
 
   // Stamps queued slots, scans the readers and frees every batch it can,
   // all under mutex_, for callers that need the slots now: an insert that
@@ -1454,17 +1695,24 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   };
 
   // Layout. Lookup and a Release that neither erases nor frees run without
-  // mutex_ and write only the slot (state, freq) and the caller's ThreadReader;
-  // the last Release of an aside entry also sets aside_unpinned_, and
-  // pending_ and scan_result_ are written without mutex_ too. What hits read
-  // sits on lines that no hit writes:
+  // mutex_ and write only the slot (state, freq), the caller's ThreadReader
+  // and, on a probation ref change, the caller's ReaderSlot (or, for a thread
+  // without one, slotless_pinned_); the last Release of an aside entry also
+  // sets aside_unpinned_, and pending_, scan_result_ and the periodic fold's
+  // half of each chunk's folded values are written without mutex_ too. What
+  // hits read sits on lines that no hit writes:
   // 1. Rarely written: by SetCapacity, SetStrictCapacityLimit, a growth or
   //    shrink step and an epoch advance (inside some inserts, erases,
   //    EraseUnRefEntries and SetCapacity): from capacity_ through slots_base_.
   //    Hits read only epoch_, length_info_ and slots_base_ from this group;
   //    capacity_ and strict_capacity_limit_ are here because they are rarely
   //    written, not because hits read them.
-  // 2. Written by every insert, mostly under mutex_: from usage_ on.
+  // 2. Written by every insert, mostly under mutex_: from usage_ through
+  //    scan_due_. slotless_pinned_ sits here on a line of its own, written by
+  //    hits on threads without a ReaderSlot and read only under mutex_.
+  // 3. reader_slot_chunks_, on lines of their own: read by every probation
+  //    pin or unpin, written only when a chunk is installed (at most
+  //    kReaderSlotChunks times per shard, possibly by a hit).
   // The slots are in their own mapping.
 
   // Set by the constructor's SetCapacity call.
@@ -1531,8 +1779,46 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   size_t probation_usage_;
 
   // Entries that belong to probation, counted where probation_usage_ is
-  // charged, so including those on the aside list. Under mutex_.
+  // charged, so including those on the aside list. Pinned entries are
+  // subtracted where it is compared (ProbationUnpinnedEntries). Under mutex_.
   size_t probation_entries_;
+
+  // The part of the charge pinned in probation that changed under mutex_
+  // (erasing a pinned entry, a locked Release, and the inserts with a handle
+  // of a thread without a ReaderSlot); lock-free ref changes go to the
+  // ReaderSlots, or to slotless_pinned_ for a thread without one. Wraps as
+  // size_t. The budget excludes pinned charge (see ProbationUnpinnedUsage).
+  size_t probation_pinned_usage_;
+
+  // The entries pinned in probation, changed where probation_pinned_usage_
+  // is. Wraps as size_t.
+  size_t probation_pinned_entries_;
+
+  // Probation pin credits of lock-free ref changes by threads without a
+  // ReaderSlot (exiting, or past the slots; see kReaderSlotsPerChunk), added
+  // with relaxed fetch_add so that Lookup and Release never take mutex_ for
+  // them, and read under mutex_ next to the locked counters (ProbationPinned).
+  // Each ref change is credited exactly once: to a ReaderSlot, here, or to the
+  // locked counters. Wraps as size_t, as they do. Its own cache line, written
+  // only by such threads.
+  struct ALIGN_AS(CACHE_LINE_SIZE) SlotlessPinned {
+    std::atomic<size_t> charge{0};
+    std::atomic<size_t> entries{0};
+  };
+  SlotlessPinned slotless_pinned_;
+
+  // Sum of the ReaderSlots' pinned shares as of the last fold.
+  PinnedShare folded_slot_sum_;
+
+  // Which half of each chunk's folded values (ReaderSlotChunk::folded) is
+  // applied. Changed only under mutex_, by the caller a periodic fold was
+  // handed to (fold_in_flight_ makes it the only one), which also reads it
+  // during its walk without mutex_; relaxed.
+  std::atomic<uint8_t> applied_half_{0};
+
+  // A periodic fold was handed to a caller and is not applied yet. Under
+  // mutex_.
+  bool fold_in_flight_;
 
   // Charge of referenced entries outside the table: detached by Erase or
   // overwrite while pinned, or standalone.
@@ -1664,6 +1950,14 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // is due. Under mutex_.
   size_t reader_ticks_;
   bool scan_due_;
+
+  // ReaderSlot chunks, allocated on first use without mutex_ and freed with
+  // the shard. Read by every probation pin or unpin and written only when a
+  // chunk is installed, so they get lines of their own, apart from group 1
+  // and from the members every insert writes (layout item 3).
+  ALIGN_AS(CACHE_LINE_SIZE)
+  std::array<std::atomic<ReaderSlotChunk*>, kReaderSlotChunks>
+      reader_slot_chunks_{};
 };
 
 // S3FifoCache, the public Cache. The S3FifoCacheOptions comment in
@@ -1671,6 +1965,11 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 // - The probation budget, 12% of the charge the shard can give entries
 //   (capacity less the table's metadata charge; kProbationPercent,
 //   ProbationBudget), is fixed, not configurable.
+// - An exiting thread, or a thread whose reader index is past the readers each
+//   shard keeps a ReaderSlot for (kReaderSlotsPerChunk has the bound and when
+//   a thread lands past it), credits its probation pins to a shard-wide pair
+//   of atomics (slotless_pinned_) instead, still without the shard mutex; only
+//   those threads write that cache line.
 // - Unlike LRUCache: an entry holds at most 16383 references (kRefMask); beyond
 //   that Lookup misses and Ref returns false. It cannot be the primary cache of
 //   NewTieredCache, whose TieredCacheOptions::PrimaryCacheType offers only
@@ -1732,9 +2031,19 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 //     continues the walk by a chunk), and this one is dropped or admitted over
 //     capacity as if none remained (Stats::aside_walks_cut_short counts it).
 //     Under strict_capacity_limit the walk is not bounded.
-// - Not charged to capacity: process-wide, one cache line per thread for the
-//   most threads that have used an S3FifoCache at the same time, kept for the
-//   life of the process (ThreadReader, see s3fifo_cache.cc).
+// - Not charged to capacity: one cache line per thread that has pinned or
+//   unpinned a probation entry in the shard (a Lookup or lock-free Release
+//   that changes a probation entry's refs from or to zero, including releasing
+//   another thread's pin) or inserted with a handle there, for up to 8192
+//   threads, allocated in chunks of 64 threads that also hold their folded
+//   values (ReaderSlotChunk: 6 KiB with 64-byte cache lines, 10 KiB with
+//   128-byte; building the cache, inserts without a handle and SetCapacity
+//   allocate none). A shard's fold state is its installed chunks, whatever the
+//   highest reader index: a chunk is chosen by the process-wide reader index,
+//   which is reused, and a later thread with a high index adds only its own
+//   chunk to each shard it uses. And process-wide, one cache line per thread
+//   for the most threads that have used an S3FifoCache at the same time, kept
+//   for the life of the process (ThreadReader, see s3fifo_cache.cc).
 // - Reservation (see Reservation at S3FifoCacheShard): at least 2048 homes
 //   (about 86 KiB) and at most about 2.7 MiB per shard, e.g. about 171 MiB for
 //   the 64 shards the default num_shard_bits gives caches of 256 MiB to 8 GiB.
