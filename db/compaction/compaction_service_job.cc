@@ -186,6 +186,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   compaction_input.merge_before_filter =
       merge_order == CompactionFilter::MergeOrder::kMergeBeforeFilter;
   compaction_input.output_level = compaction->output_level();
+  compaction_input.output_temperature_override =
+      compaction->output_temperature_override();
   compaction_input.db_id = db_id_;
 
   uint64_t oldest_input_blob_file_number = kInvalidBlobFileNumber;
@@ -581,6 +583,36 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         Status::Incomplete("Remote compaction returned proximal-level output, "
                            "but this compaction has no proximal level"));
     return CompactionServiceJobStatus::kUseLocal;
+  }
+
+  // GetOutputTemperature() uses the options saved when the compaction was
+  // picked. Older workers can ignore a supplied temperature override. A FIFO
+  // target that resolves to kUnknown cannot be sent as an override at all.
+  // In either case, reject a mismatch before importing any files and run the
+  // compaction locally.
+  if (compaction->output_temperature_override() != Temperature::kUnknown ||
+      compaction->compaction_reason() == CompactionReason::kChangeTemperature) {
+    const Temperature expected_temperature = compaction->GetOutputTemperature();
+    for (const CompactionServiceOutputFile& file :
+         compaction_result.output_files) {
+      if (file.file_temperature == expected_temperature) {
+        continue;
+      }
+      ROCKS_LOG_WARN(db_options_.info_log,
+                     "[%s] [JOB %d] Remote compaction returned output at "
+                     "temperature %s instead of %s; falling back to local "
+                     "compaction",
+                     compaction->column_family_data()->GetName().c_str(),
+                     job_id_,
+                     temperature_to_string[file.file_temperature].c_str(),
+                     temperature_to_string[expected_temperature].c_str());
+      compaction_result.status.PermitUncheckedError();
+      notify_installation(
+          CompactionServiceJobStatus::kUseLocal,
+          Status::Incomplete("Remote compaction output temperature does not "
+                             "match the primary request"));
+      return CompactionServiceJobStatus::kUseLocal;
+    }
   }
   sub_compact->status = compaction_result.status;
   if (!sub_compact->status.ok()) {
@@ -1573,6 +1605,10 @@ static std::unordered_map<std::string, OptionTypeInfo> cs_input_type_info = {
     {"output_level",
      {offsetof(struct CompactionServiceInput, output_level), OptionType::kInt,
       OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+    {"output_temperature_override",
+     {offsetof(struct CompactionServiceInput, output_temperature_override),
+      OptionType::kTemperature, OptionVerificationType::kNormal,
+      OptionTypeFlags::kNone}},
     {"db_id",
      {offsetof(struct CompactionServiceInput, db_id),
       OptionType::kEncodedString}},
@@ -2176,6 +2212,7 @@ Status CompactionServiceInput::Read(const std::string& data_str,
     obj->blob_gc_cutoff_file_number = 0;
     obj->blob_file_number_start = kInvalidBlobFileNumber;
     obj->blob_file_number_limit = kInvalidBlobFileNumber;
+    obj->output_temperature_override = Temperature::kUnknown;
     ConfigOptions cf;
     cf.invoke_prepare_options = false;
     cf.ignore_unknown_options = true;

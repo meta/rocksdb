@@ -362,6 +362,20 @@ Compaction* FIFOCompactionPicker::PickSizeCompaction(
   return c;
 }
 
+bool FIFOCompactionPicker::NeedsTemperatureChange(
+    const MutableCFOptions& mutable_cf_options, Temperature file_temperature,
+    Temperature threshold_temperature) {
+  if (file_temperature == threshold_temperature) {
+    return false;
+  }
+  // A threshold temperature of kUnknown is no output temperature override, so
+  // the output might get the file's temperature anyway. Temperature change
+  // compactions output to the only level, which is the last level.
+  return file_temperature != Compaction::ComputeOutputTemperature(
+                                 mutable_cf_options, threshold_temperature,
+                                 /*last_level_output=*/true);
+}
+
 Compaction* FIFOCompactionPicker::PickTemperatureChangeCompaction(
     const std::string& cf_name, const MutableCFOptions& mutable_cf_options,
     const MutableDBOptions& mutable_db_options, VersionStorageInfo* vstorage,
@@ -441,7 +455,8 @@ Compaction* FIFOCompactionPicker::PickTemperatureChangeCompaction(
           cur_target_temp = ages[i].temperature;
         }
       }
-      if (cur_file->temperature == cur_target_temp) {
+      if (!NeedsTemperatureChange(mutable_cf_options, cur_file->temperature,
+                                  cur_target_temp)) {
         continue;
       }
 
@@ -468,12 +483,20 @@ Compaction* FIFOCompactionPicker::PickTemperatureChangeCompaction(
   // Only compact one file at a time.
   assert(inputs.size() == 1);
   assert(inputs[0].size() == 1);
+  // Resolve a kUnknown target at pick time so a remote worker does not use
+  // its own default. If both output temperature options are kUnknown, there
+  // is still no override. The primary then checks the worker's reported
+  // temperature before installing the result.
+  const Temperature output_temperature_override =
+      Compaction::ComputeOutputTemperature(mutable_cf_options,
+                                           compaction_target_temp,
+                                           /*last_level_output=*/true);
   Compaction* c = new Compaction(
       vstorage, ioptions_, mutable_cf_options, mutable_db_options,
       std::move(inputs), 0, 0 /* output file size limit */,
       0 /* max compaction bytes, not applicable */, 0 /* output path ID */,
       mutable_cf_options.compression, mutable_cf_options.compression_opts,
-      compaction_target_temp,
+      output_temperature_override,
       /* max_subcompactions */ 0, {}, /* earliest_snapshot */ std::nullopt,
       /* snapshot_checker */ nullptr, CompactionReason::kChangeTemperature,
       /* trim_ts */ "", vstorage->CompactionScore(0),

@@ -107,9 +107,24 @@ struct CompactionOptionsFIFO {
   // won't be merged together.
   //
   // Note:
-  // - Flushed files will always have temperature kUnknown.
-  // - Compaction output files will have temperature kUnknown by default, so
-  //   only temperatures other than kUnknown needs to be specified.
+  // - Flushes write files with temperature `default_write_temperature`,
+  //   except flushes during DB::Open() recovery, which write kUnknown.
+  // - An element with temperature kUnknown sets no target temperature. The
+  //   primary DB (the DB that picks the compaction) resolves the output to
+  //   `last_level_temperature` if set, otherwise `default_write_temperature`.
+  //   Opening the DB clears `last_level_temperature` for FIFO compaction, so
+  //   a value set with SetOptions() applies only until the DB is reopened:
+  //   that is current behavior, not a supported setting. The element skips
+  //   files at kUnknown and files the compaction would leave at the same
+  //   temperature.
+  //   When the compaction runs remotely, a resolved temperature other than
+  //   kUnknown is sent as an override, and a worker that honors it must be
+  //   able to write at that temperature. Trivial copies (see
+  //   `allow_trivial_copy_when_change_temperature`) run locally and send
+  //   nothing to a worker. For a resolved kUnknown, no override is sent.
+  //   The primary runs the compaction locally if the reported temperature
+  //   does not match the resolved temperature. A missing report is read as
+  //   kUnknown, so the primary cannot verify placement in that case.
   // - The elements should be in increasing order with respect to `age` field.
   //
   // Dynamically changeable through SetOptions() API, e.g.,
