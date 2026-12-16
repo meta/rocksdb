@@ -2568,15 +2568,9 @@ Status DBImpl::SetDBOptions(
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "SetDBOptions() succeeded");
     new_options.Dump(immutable_db_options_.info_log.get());
     if (!persist_options_status.ok()) {
-      if (persist_options_status.IsIOError()) {
-        s = Status::CopyPrependMessage(
-            persist_options_status, ": ",
-            "SetDBOptions() succeeded, but unable to persist options");
-      } else {
-        s = Status::IOError(
-            "SetDBOptions() succeeded, but unable to persist options",
-            persist_options_status.ToString());
-      }
+      s = Status::IOError(
+          "SetDBOptions() succeeded, but unable to persist options",
+          persist_options_status.ToString());
     }
   } else {
     ROCKS_LOG_WARN(immutable_db_options_.info_log, "SetDBOptions failed");
@@ -8413,11 +8407,7 @@ Status DBImpl::PersistOptionsFile(
   if (!s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
                    "Unable to persist options -- %s", s.ToString().c_str());
-    if (s.IsIOError()) {
-      s = Status::CopyPrependMessage(s, ": ", "Unable to persist options.");
-    } else {
-      s = Status::IOError("Unable to persist options.", s.ToString().c_str());
-    }
+    s = Status::IOError("Unable to persist options.", s.ToString().c_str());
   }
   return s;
 }
