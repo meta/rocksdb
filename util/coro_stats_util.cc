@@ -120,6 +120,17 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
 
   PerfLevel CapturedPerfLevel() const { return stats_config_.perf_level; }
 
+  // A context the read cannot update stays out of TLS swaps. IO stats timers
+  // follow the perf level, not disable_iostats.
+  bool PerfContextEnabled() const {
+    return PerfLevelAtLeast(PerfLevel::kEnableCount);
+  }
+
+  bool IOStatsContextEnabled() const {
+    return !stats_config_.iostats_disabled ||
+           PerfLevelAtLeast(PerfLevel::kEnableTimeExceptForMutex);
+  }
+
   // Work scheduled during the call can capture its RequestContext and restore
   // it after the call ends, when env_ may be destroyed and the owner thread
   // collects stats for other work.
@@ -143,19 +154,27 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
  private:
   void LoadThreadLocalStats() {
 #ifndef NPERF_CONTEXT
-    *get_perf_context() = std::move(perf_context_);
+    if (PerfContextEnabled()) {
+      *get_perf_context() = std::move(perf_context_);
+    }
 #endif
 #ifndef NIOSTATS_CONTEXT
-    *get_iostats_context() = std::move(iostats_context_);
+    if (IOStatsContextEnabled()) {
+      *get_iostats_context() = std::move(iostats_context_);
+    }
 #endif
   }
 
   void SaveThreadLocalStats() {
 #ifndef NPERF_CONTEXT
-    perf_context_ = std::move(*get_perf_context());
+    if (PerfContextEnabled()) {
+      perf_context_ = std::move(*get_perf_context());
+    }
 #endif
 #ifndef NIOSTATS_CONTEXT
-    iostats_context_ = std::move(*get_iostats_context());
+    if (IOStatsContextEnabled()) {
+      iostats_context_ = std::move(*get_iostats_context());
+    }
 #endif
   }
 
@@ -273,18 +292,35 @@ CoroutineStatsContextScope::~CoroutineStatsContextScope() {
   assert(GetCoroutineStatsData() == request_data);
   request_data->StopGetCpuTimer();
   request_data->End();
+  // After End(), this request's onUnset() leaves the TLS stats alone, so
+  // guard_.reset() does not move them out. A context the request did not swap
+  // in is published empty.
 #ifndef NPERF_CONTEXT
-  PerfContext request_perf_context = std::move(*get_perf_context());
+  const bool reset_perf_context = !request_data->PerfContextEnabled();
 #endif
 #ifndef NIOSTATS_CONTEXT
-  IOStatsContext request_iostats_context = std::move(*get_iostats_context());
+  const bool reset_iostats_context = !request_data->IOStatsContextEnabled();
 #endif
   guard_.reset();
 #ifndef NPERF_CONTEXT
-  *get_perf_context() = std::move(request_perf_context);
+  if (reset_perf_context) {
+    PerfContext* tls_perf_context = get_perf_context();
+    tls_perf_context->Reset();
+    // Publish no per-level counters, as a fresh context would: Reset() keeps
+    // them while per-level stats are disabled.
+    if (tls_perf_context->level_to_perf_context != nullptr) {
+      if (tls_perf_context->per_level_perf_context_enabled) {
+        tls_perf_context->level_to_perf_context->clear();
+      } else {
+        tls_perf_context->ClearPerLevelPerfContext();
+      }
+    }
+  }
 #endif
 #ifndef NIOSTATS_CONTEXT
-  *get_iostats_context() = std::move(request_iostats_context);
+  if (reset_iostats_context) {
+    get_iostats_context()->Reset();
+  }
 #endif
   DisableCoroutineStatsInTLS();
 }
