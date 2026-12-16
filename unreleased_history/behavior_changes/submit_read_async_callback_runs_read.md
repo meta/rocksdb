@@ -1,0 +1,1 @@
+The callback passed to the experimental `FSRandomAccessFile::SubmitReadAsync()` can now run the rest of a coroutine read before it returns, so custom implementations must follow the updated rules for that callback.

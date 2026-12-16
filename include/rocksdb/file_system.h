@@ -1273,7 +1273,11 @@ class FSRandomAccessFile {
   // is completed using the synchronous Read fallback.
   //
   // All arguments and any memory they reference remain valid until cb is
-  // invoked.
+  // invoked. cb can run the rest of the query before it returns, including
+  // event listeners, user code that runs when the query completes, and further
+  // FileSystem and file calls that may delete this file: do not access req,
+  // opts, dbg or this file after invoking cb, and do not hold across cb any
+  // lock that such code may take. Like other overrides, this must not throw.
   //
   // Default implementation reads the data synchronously and invokes the
   // callback before returning. It uses MultiRead() when scratch is nullptr so
