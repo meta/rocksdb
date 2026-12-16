@@ -30,6 +30,7 @@
 #include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
+#include "rocksdb/utilities/options_type.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
@@ -1639,6 +1640,15 @@ Status DBImpl::CompactFiles(const CompactionOptions& compact_options,
                             CompactionJobInfo* compaction_job_info) {
   if (column_family == nullptr) {
     return Status::InvalidArgument("ColumnFamilyHandle must be non-null.");
+  }
+
+  std::string temperature_name;
+  if (!SerializeEnum<Temperature>(temperature_string_map,
+                                  compact_options.output_temperature_override,
+                                  &temperature_name)) {
+    return Status::InvalidArgument(
+        "CompactionOptions::output_temperature_override is not a named "
+        "Temperature value.");
   }
 
   auto cfd =

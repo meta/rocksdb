@@ -1644,6 +1644,11 @@ TEST_F(CompactionJobTest, InputSerialization) {
   input.blob_file_number_start = 123;
   input.blob_file_number_limit = 456;
   input.output_level = 4;
+  const std::array<Temperature, 5> temperatures = {
+      Temperature::kHot, Temperature::kWarm, Temperature::kCool,
+      Temperature::kCold, Temperature::kIce};
+  input.output_temperature_override =
+      temperatures[rnd.Uniform(static_cast<int>(temperatures.size()))];
   input.has_begin = rnd.OneIn(2);
   if (input.has_begin) {
     input.begin = rnd.RandomBinaryString(rnd.Uniform(kStrMaxLen));
@@ -1696,12 +1701,14 @@ TEST_F(CompactionJobTest, InputSerialization) {
   remove_field("blob_gc_cutoff_file_number", &old_input);
   remove_field("blob_file_number_start", &old_input);
   remove_field("blob_file_number_limit", &old_input);
+  remove_field("output_temperature_override", &old_input);
   CompactionServiceInput deserialized_old_input;
   deserialized_old_input.input_blob_files.emplace_back("stale.blob");
   deserialized_old_input.has_blob_gc_cutoff_file_number = true;
   deserialized_old_input.blob_gc_cutoff_file_number = 123;
   deserialized_old_input.blob_file_number_start = 1;
   deserialized_old_input.blob_file_number_limit = 2;
+  deserialized_old_input.output_temperature_override = Temperature::kCold;
   ASSERT_OK(CompactionServiceInput::Read(old_input, &deserialized_old_input));
   ASSERT_TRUE(deserialized_old_input.input_blob_files.empty());
   ASSERT_FALSE(deserialized_old_input.has_blob_gc_cutoff_file_number);
@@ -1710,6 +1717,8 @@ TEST_F(CompactionJobTest, InputSerialization) {
             kInvalidBlobFileNumber);
   ASSERT_EQ(deserialized_old_input.blob_file_number_limit,
             kInvalidBlobFileNumber);
+  ASSERT_EQ(deserialized_old_input.output_temperature_override,
+            Temperature::kUnknown);
 
   CompactionServiceInput invalid_range_input = input;
   invalid_range_input.blob_file_number_start = 456;
