@@ -29,6 +29,7 @@
 #include "util/hash.h"
 
 namespace ROCKSDB_NAMESPACE {
+class S3FifoGhostIndexTest;
 namespace s3fifo_cache {
 
 class S3FifoHelperRegistry;
@@ -43,8 +44,9 @@ class S3FifoHelperRegistry;
 // there. S3FifoHandle is one entry, stored in one 42-byte slot of its shard's
 // table (three slots per 128-byte group); a Cache::Handle* points to it.
 //
-// Eviction: each shard has two queues, probation and resident; see the policy
-// overview at S3FifoCacheShard. A Lookup only increments the entry's freq and
+// Eviction: each shard has two queues of entries, probation and resident, and
+// a ghost queue of recently evicted key hashes; see the policy overview at
+// S3FifoCacheShard. A Lookup only increments the entry's freq and
 // never moves it.
 //
 // Locking: Lookup, Ref and a Release that neither erases nor frees take no
@@ -101,8 +103,8 @@ class S3FifoHelperRegistry;
 //
 // Where to read next:
 // - S3FifoHandle (below): one entry, its states and the slot layout.
-// - S3FifoCacheShard: the eviction policy, the table, its growth, capacity
-//   and reservation, and the aside list (aside_slot_).
+// - S3FifoCacheShard: the eviction policy and the ghost queue, the table,
+//   its growth, capacity and reservation, and the aside list (aside_slot_).
 // - "Epoch-based reclamation" in S3FifoCacheShard: when a slot is reused.
 // - S3FifoCache: the entries the table cannot hold and the admission rules.
 // - ThreadReader in s3fifo_cache.cc: per-thread reader state.
@@ -436,15 +438,174 @@ const Cache::CacheItemHelper* S3FifoHandle::GetHelper(
   return registry.Get(helper_index);
 }
 
+// Index of the ghost queue: maps a ghost hash to the ring position of its
+// latest record. Open addressing with linear probing and backward-shift
+// deletion, at most half full, so a probe touches about one cache line and
+// nothing is allocated or freed except when the ring is resized with the
+// slot table (Rehash).
+// UnorderedMap (util/hash_containers.h) is not used: without folly it is
+// std::unordered_map, which allocates a node under the shard mutex for every
+// recorded ghost. The ghost queue itself is described at
+// S3FifoCacheShard::ghost_ring_.
+class S3FifoGhostIndex {
+ public:
+  static constexpr size_t kNotFound = std::numeric_limits<size_t>::max();
+
+  // Index bytes per ghost record it is sized for: two 8-byte buckets per
+  // record, so the index stays at most half full.
+  static constexpr size_t kBytesPerEntry = 2 * 2 * sizeof(uint32_t);
+
+  // Bytes of the table, 0 before the first Rehash.
+  size_t AllocatedBytes() const {
+    return table_ ? (mask_ + 1) * sizeof(Entry) : 0;
+  }
+  // Index of hash's entry, or kNotFound. Valid until the next Set, Erase,
+  // EraseAt or Rehash.
+  size_t Find(uint32_t hash) const {
+    if (size_ == 0) {
+      return kNotFound;
+    }
+    for (size_t i = Home(hash);; i = (i + 1) & mask_) {
+      if (table_[i].pos == kEmpty) {
+        return kNotFound;
+      }
+      if (table_[i].hash == hash) {
+        return i;
+      }
+    }
+  }
+  uint32_t PosAt(size_t i) const {
+    assert(table_[i].pos != kEmpty);
+    return table_[i].pos;
+  }
+  // Sets hash's position, adding the entry if absent.
+  void Set(uint32_t hash, uint32_t pos) {
+    assert(pos != kEmpty);
+    size_t i = Home(hash);
+    while (table_[i].pos != kEmpty && table_[i].hash != hash) {
+      i = (i + 1) & mask_;
+    }
+    if (table_[i].pos == kEmpty) {
+      ++size_;
+      assert(2 * size_ <= mask_ + 1);
+    }
+    table_[i] = Entry{hash, pos};
+  }
+  // Removes the entry at i (from Find), shifting back the entries after it
+  // that would otherwise become unreachable.
+  void EraseAt(size_t i) {
+    assert(table_[i].pos != kEmpty);
+    for (size_t j = (i + 1) & mask_; table_[j].pos != kEmpty;
+         j = (j + 1) & mask_) {
+      // j may fill the hole at i unless its home lies after i, up to j.
+      if (((j - Home(table_[j].hash)) & mask_) >= ((j - i) & mask_)) {
+        table_[i] = table_[j];
+        i = j;
+      }
+    }
+    table_[i].pos = kEmpty;
+    --size_;
+  }
+  size_t size() const { return size_; }
+
+ private:
+  friend class S3FifoCacheShard;
+  friend class ::ROCKSDB_NAMESPACE::S3FifoGhostIndexTest;
+  // Test-only (the shard uses Find and EraseAt): erases hash's entry, if
+  // present.
+  bool Erase(uint32_t hash) {
+    const size_t i = Find(hash);
+    if (i == kNotFound) {
+      return false;
+    }
+    EraseAt(i);
+    return true;
+  }
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+  struct Entry {
+    uint32_t hash;
+    uint32_t pos;
+  };
+  static_assert(kBytesPerEntry == 2 * sizeof(Entry), "two buckets per entry");
+  // Moves every entry into table, an EmptyTable(bits) the caller allocated
+  // first (so a bad_alloc leaves the index as it was), with its position
+  // mapped through remap. The table must hold size() entries at most half
+  // full.
+  template <typename Remap>
+  void Rehash(std::unique_ptr<Entry[]> table, int bits, Remap remap) {
+    assert((size_t{1} << bits) >= 2 * size_);
+    std::unique_ptr<Entry[]> old = std::move(table_);
+    const size_t old_length = old ? mask_ + 1 : 0;
+    Install(std::move(table), bits);
+    for (size_t i = 0; i < old_length; ++i) {
+      if (old[i].pos != kEmpty) {
+        size_t j = Home(old[i].hash);
+        while (table_[j].pos != kEmpty) {
+          j = (j + 1) & mask_;
+        }
+        table_[j] = Entry{old[i].hash, remap(old[i].pos)};
+      }
+    }
+  }
+  // Empties the index and sizes it for up to max_entries entries, for tests
+  // (S3FifoGhostIndexTest); a shard sizes its index with Rehash.
+  void Reset(size_t max_entries) {
+    const int bits = BitsFor(max_entries);
+    Install(EmptyTable(bits), bits);
+    size_ = 0;
+  }
+  // log2 of the table size for max_entries entries, at most half full.
+  static int BitsFor(size_t max_entries) {
+    int bits = 1;
+    while ((size_t{1} << bits) < 2 * max_entries) {
+      ++bits;
+    }
+    return bits;
+  }
+  static std::unique_ptr<Entry[]> EmptyTable(int bits) {
+    std::unique_ptr<Entry[]> table(new Entry[size_t{1} << bits]);
+    for (size_t i = 0; i < (size_t{1} << bits); ++i) {
+      table[i].pos = kEmpty;
+    }
+    return table;
+  }
+  void Install(std::unique_ptr<Entry[]> table, int bits) {
+    table_ = std::move(table);
+    shift_ = 64 - bits;
+    mask_ = (size_t{1} << bits) - 1;
+  }
+  // Fibonacci hashing: the top bits of the product spread ghost hashes
+  // that differ only in low bits.
+  size_t Home(uint32_t hash) const {
+    return static_cast<size_t>((uint64_t{hash} * 0x9E3779B97F4A7C15U) >>
+                               shift_);
+  }
+  std::unique_ptr<Entry[]> table_;
+  size_t mask_ = 0;
+  // 64 - log2(table size), set by Install. The initial 64 is never used:
+  // Home runs only once a table is allocated.
+  int shift_ = 64;
+  size_t size_ = 0;
+};
+
 // A single shard of S3FifoCache.
 //
-// Eviction policy (S3-FIFO). Each shard has two queues, which the paper calls
-// small and main and this code calls probation and resident.
-// 1. Insert: a new entry goes to the probation tail.
+// Eviction policy (S3-FIFO). Each shard has three queues, which the paper
+// calls small, main and ghost and this code calls probation, resident and
+// ghost. The ghost queue holds only 32-bit key hashes, no entries.
+// Probation, resident and the aside list together hold every in-cache entry.
+// 1. Insert: a new entry goes to the probation tail. If its key is in the
+//    ghost queue, it goes to resident instead (just before the hand) and the
+//    ghost is consumed.
 // 2. Hit: a Lookup increments the entry's freq, saturating at kMaxFrequency
 //    (3). It never moves the entry, so a hit takes no lock.
 // 3. Probation eviction: the probation head with freq >= kPromoteThreshold (2)
-//    moves to resident, with freq reset to 0. Otherwise it is evicted.
+//    moves to resident, with freq reset to 0. Otherwise it is evicted and its
+//    key hash is recorded in the ghost queue. The ghost drops its oldest
+//    hashes while it holds more hashes than the table holds entries at its
+//    load factor (or than the shard has entries, if more), or more total
+//    victim charge than capacity_ (see ghost_ring_). Resident victims are
+//    not recorded.
 // 4. Resident eviction (CLOCK): resident is a ring whose hand
 //    (resident_hand_) points at its oldest entry. The hand passes an entry
 //    with freq > 0, decrementing it, and evicts an entry at 0. A promoted
@@ -475,7 +636,11 @@ const Cache::CacheItemHelper* S3FifoHandle::GetHelper(
 // - The budget is 12% instead of 10% (see kProbationPercent).
 // - The budget picks the queue that evicts first instead of fixing the queue
 //   sizes.
-// - There is no ghost queue: an evicted key is forgotten.
+// - The ghost queue is bounded by the entries the slot table holds at its load
+//   factor (or the shard's entry count, if more) and by capacity in victim
+//   charge, not by the main queue's size, and holds 32-bit hashes, so a
+//   collision can admit a new key to resident (at freq 0, so it is evicted on
+//   its first visit unless hit or pinned first).
 // - When kMaxResidentIdlePasses passes over resident evict nothing (every
 //   entry pinned or hot), eviction stops instead of evicting a hot entry.
 // - Pinned entries rotate or go to the aside list.
@@ -507,15 +672,20 @@ const Cache::CacheItemHelper* S3FifoHandle::GetHelper(
 //   Reclaim when a slot is needed now), so a lock-free Lookup never sees a slot
 //   change identity under it.
 //
-// Capacity. Under kFullChargeCacheMetadata the slot table counts against
-// capacity: 128/3 bytes per home the table has grown to (a 128-byte group holds
-// three; the total is rounded up, see TableChargeFor), 171 bytes per shard at
-// construction, growing with the entries (about 71 bytes per entry at the 3/5
-// load factor) and shrinking back once the shard is emptied (by
-// EraseUnRefEntries, by a capacity cut that evicts every entry, or at the next
-// insert that finds it empty; an insert whose own eviction empties the shard
-// cannot shrink past the evicted entries' slots, see EvictionCannotMakeRoom).
-// A shard needs well over that much capacity to hold any entry.
+// Capacity. Under kFullChargeCacheMetadata the slot table and the ghost queue
+// sized from it count against capacity (MetaChargeFor; the table alone with
+// charge_ghost_metadata off, see MetaCharge): 128/3 bytes per home the table
+// has grown to (a 128-byte group holds three; the total is rounded up, see
+// TableChargeFor), plus 24 bytes per ghost ring slot, the ring being the power
+// of two at or above the entries the table holds at its load factor
+// (GhostChargeFor). That is 219 bytes per shard at construction (171 without
+// the ghost), growing with the entries (about 71 bytes per entry for the table
+// at the 3/5 load factor, plus 24 to 48 for the ghost) and shrinking back once
+// the shard is emptied (by EraseUnRefEntries, by a capacity cut that evicts
+// every entry, or at the next insert that finds it empty; an insert whose own
+// eviction empties the shard cannot shrink past the evicted entries' slots, see
+// EvictionCannotMakeRoom). A shard needs well over that much capacity to hold
+// any entry.
 //
 // Reservation. Each shard reserves address space for
 // min(kMaxLength, max(2048, shard capacity / 64)) homes up front, in 128-byte
@@ -577,7 +747,7 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   S3FifoCacheShard(size_t capacity, bool strict_capacity_limit,
                    bool use_adaptive_mutex,
                    CacheMetadataChargePolicy metadata_charge_policy,
-                   MemoryAllocator* allocator,
+                   bool charge_ghost_metadata, MemoryAllocator* allocator,
                    const Cache::EvictionCallback* eviction_callback,
                    std::shared_ptr<S3FifoHelperRegistry> helpers);
   ~S3FifoCacheShard();
@@ -713,6 +883,21 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // mutex_.
   size_t TEST_GetProbationBudget() const;
 
+  // Test-only: records in the ghost queue, an upper bound on the keys it
+  // remembers. Takes mutex_.
+  size_t TEST_GetGhostSize() const;
+
+  // Test-only: ghost_charge_, the charge the ghost's charge bound sees. Takes
+  // mutex_.
+  size_t TEST_GetGhostCharge() const;
+
+  // Test-only: the ghost's record bound (GhostCountBound). Takes mutex_.
+  size_t TEST_GetGhostCountBound() const;
+
+  // Test-only: bytes allocated for the ghost ring and its index, measured
+  // from the allocations, not from GhostChargeFor. Takes mutex_.
+  size_t TEST_GetGhostBytes() const;
+
   // Probation list only; resident entries are not visible here, nor entries
   // set aside. Walk it with TEST_Next.
   void TEST_GetProbationList(S3FifoHandle** fifo);
@@ -835,9 +1020,13 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
     uint64_t aside_walks_cut_short = 0;
 
     // Probation entries evicted with freq 0, i.e. never hit since insertion
-    // (placeholders included: zero-charge kNoopCacheItemHelper entries).
-    // Resident victims are not counted.
+    // (placeholders included: zero-charge kNoopCacheItemHelper entries, see
+    // IsPlaceholder). Resident victims are not counted.
     uint64_t evicted_without_hit = 0;
+
+    // Inserts the ghost queue sent to resident: the key was a probation
+    // victim it still remembered.
+    uint64_t ghost_readmissions = 0;
 
     // Entries on the aside list.
     size_t aside_entries = 0;
@@ -874,8 +1063,8 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // nullptr instead of a cache with one.
   bool ReservationFailed() const { return slots_base_ == nullptr; }
 
-  // Prints the slot reservation (homes per shard); max_length_ is fixed at
-  // construction, so no lock is needed.
+  // Prints the slot reservation (homes per shard) and charge_ghost_metadata;
+  // both are fixed at construction, so no lock is needed.
   void AppendPrintableOptions(std::string& str) const;
 
   // Metadata charge of a table of `homes` homes: 128/3 bytes per home, the
@@ -883,6 +1072,36 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   static size_t TableChargeFor(size_t homes) {
     return (homes * sizeof(S3FifoSlotGroup) + S3FifoSlotGroup::kSlots - 1) /
            S3FifoSlotGroup::kSlots;
+  }
+
+  // Ghost ring length for a table of `homes` homes: the power of two at or
+  // above the entries the table holds at its load factor (at least 1).
+  static size_t GhostRingLengthFor(size_t homes) {
+    const size_t entries =
+        std::max<size_t>(1, homes * kGrowNumerator / kGrowDenominator);
+    size_t length = 1;
+    while (length < entries) {
+      length *= 2;
+    }
+    return length;
+  }
+
+  // Bytes of the ghost ring and its index for a table of `homes` homes: 8 of
+  // ring and 16 of index per ring slot.
+  static size_t GhostChargeFor(size_t homes);
+
+  // Metadata charged under kFullChargeCacheMetadata for a table of `homes`
+  // homes: the slot table and the ghost queue sized from it.
+  static size_t MetaChargeFor(size_t homes) {
+    return TableChargeFor(homes) + GhostChargeFor(homes);
+  }
+
+  // This shard's metadata charge under kFullChargeCacheMetadata for a table
+  // of `homes` homes: MetaChargeFor, or the table alone when the ghost is not
+  // charged (charge_ghost_metadata_).
+  size_t MetaCharge(size_t homes) const {
+    return charge_ghost_metadata_ ? MetaChargeFor(homes)
+                                  : TableChargeFor(homes);
   }
 
   // The table reserves capacity / kMinAvgCharge homes (at least
@@ -940,8 +1159,9 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // the entries the insert itself just evicted, when no Lookup holds back
   // reclamation) also grows; one out of free slots because retired slots wait
   // for reclamation grows only by a bounded room (GrowForRetiredSlots).
-  // kInitialLength = 4 keeps an empty shard's table charge at 171 bytes (see
-  // Capacity in the class comment); 3/5 is AutoHyperClockCache's load factor
+  // kInitialLength = 4 keeps an empty shard's metadata charge at 219 bytes, 171
+  // of table and 48 of ghost (171 with charge_ghost_metadata off; see Capacity
+  // in the class comment); 3/5 is AutoHyperClockCache's load factor
   // (kMaxLoadFactor = 0.60).
   static constexpr size_t kInitialLength = 4;
   static constexpr size_t kGrowNumerator = 3;
@@ -1083,6 +1303,10 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // refused or dropped.
   bool EvictionCannotMakeRoom(size_t total_charge, bool needs_slot,
                               std::vector<S3FifoHandle::HeapKey*>* heap_keys);
+
+  // Metadata charge of the table and its ghost ring and index
+  // (MetaCharge(used_length_)): the table alone with charge_ghost_metadata
+  // off, and 0 without kFullChargeCacheMetadata.
   size_t GetTableMetaCharge() const;
 
   // Metadata charge of the next growth step a new key's insert would take (one
@@ -1091,7 +1315,9 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   size_t TableGrowthChargeOnInsert(const Slice& key, HashCref hash) const;
 
   // The metadata charge of one more home: 42 or 43 bytes (128/3 per home,
-  // see TableChargeFor), or 0 when metadata is not charged.
+  // see TableChargeFor), plus the ghost ring's growth when the step doubles it
+  // and the ghost is charged (see MetaCharge), or 0 when metadata is not
+  // charged.
   size_t HomeCharge() const;
 
   // Whether the table has grown past the length an empty table shrinks to.
@@ -1099,7 +1325,8 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
     return used_length_ > std::min(kInitialLength, max_length_);
   }
 
-  // Insert an item into the hash table and append it to probation.
+  // Insert an item into the slot table and append it to probation, or to
+  // resident if its key is in the ghost queue (consuming the ghost).
   // Older unpinned items are evicted as necessary. Frees heap_key on a
   // non-OK status.
   Status InsertItem(const Slice& key, HashCref hash,
@@ -1202,6 +1429,15 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // The resident entry after e in clock order, skipping the dummy head.
   S3FifoHandle* ResidentNext(S3FifoHandle* e);
 
+  // Whether an entry with this helper and charge (metadata excluded) is a
+  // placeholder: a zero-charge kNoopCacheItemHelper entry, as
+  // CacheWithSecondaryAdapter inserts to record recent use of a key. Insert
+  // and eviction both decide through it, so they agree under any metadata
+  // charge policy.
+  static bool IsPlaceholder(const Cache::CacheItemHelper* helper,
+                            size_t charge);
+  bool IsPlaceholder(const S3FifoHandle* e) const;
+
   // Frequency counter range and promotion threshold (policy steps 2 and 3). A
   // Lookup saturates at kMaxFrequency; a probation head at or above
   // kPromoteThreshold is promoted, below it is evicted. Why these values:
@@ -1280,24 +1516,26 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // The probation share used by the queue choice (policy step 5 has the
   // rule). It never caps an insert: an entry larger than the whole budget
   // enters probation over budget and is decided on its turn like any other.
-  // Probation shrinks toward it as entries are promoted; on a warm shard whose
-  // hot set is already resident it can stay well above it. Shard-internal:
-  // not an option. On shards small enough that the share rounds to zero the
-  // budget is zero, so probation evicts first for any insert, except one that
-  // adds no probation charge (zero charge or slotless) while probation holds
-  // no unpinned charge. Why 12%: S3-FIFO (SOSP '23) sizes its small queue at
-  // 10% of the cache. In cache_bench with the full S3-FIFO policy, 12% missed
-  // less when the cache already hit above 0.9, and 10% slightly less under
-  // cache pressure.
+  // Probation shrinks toward it as entries are promoted and as readmissions
+  // (ghost hits, see ghost_ring_) go straight to resident; on a warm shard
+  // whose hot set is already resident it can stay well above it.
+  // Shard-internal: not an option. On shards small enough that the share
+  // rounds to zero the budget is zero, so probation evicts first for any
+  // insert, except one that adds no probation charge (zero charge, a ghost hit
+  // or slotless) while probation holds no unpinned charge. Why 12%: S3-FIFO
+  // (SOSP '23) sizes its small queue at 10% of the cache. In cache_bench with
+  // the full S3-FIFO policy, 12% missed less when the cache already hit above
+  // 0.9, and 10% slightly less under cache pressure.
   static constexpr size_t kProbationPercent = 12;
 
   // Probation budget: floor(base * 12 / 100) computed as
   // base/100*12 + (base%100)*12/100, which is exact without overflowing on
   // large capacities. base is the charge the shard can give entries:
-  // capacity_ minus the table's metadata charge (nonzero only under
-  // kFullChargeCacheMetadata), so 12% means the same share of entry charge
-  // for any entry size. Used by the queue choice (policy step 5). Evaluated
-  // at each use, so SetCapacity can never leave a stale bound behind.
+  // capacity_ minus the metadata charge of the table and its ghost
+  // (GetTableMetaCharge, nonzero only under kFullChargeCacheMetadata), so 12%
+  // means the same share of entry charge for any entry size. Used by the
+  // queue choice (policy step 5). Evaluated at each use, so SetCapacity can
+  // never leave a stale bound behind.
   size_t ProbationBudget() const;
 
   // What an insert is about to link into probation, for the queue choice
@@ -1375,10 +1613,10 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 
   // Policy step 3: one sweep over probation from the head. Unpinned entries
   // at or above kPromoteThreshold move to resident just before the hand
-  // (counter reset), unpinned entries below it are evicted, and pinned
-  // entries move to the probation tail, so long-lived pins are not re-walked
-  // by every eviction, or aside once the pass has rotated
-  // kPinnedRotationsPerCall of them.
+  // (counter reset), unpinned entries below it are evicted and their keys
+  // recorded in the ghost queue, and pinned entries move to the probation
+  // tail, so long-lived pins are not re-walked by every eviction, or aside
+  // once the pass has rotated kPinnedRotationsPerCall of them.
   // Stops once data is Done. Returns whether it promoted anything. Not
   // thread safe - call with mutex_ held.
   bool EvictFromProbation(EvictionData* data,
@@ -1399,6 +1637,53 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // Not thread safe - call with mutex_ held.
   void EvictFromResident(EvictionData* data,
                          autovector<S3FifoHandle*>* deleted);
+
+  // The 32 bits of an entry's hash the ghost queue remembers.
+  static uint32_t GhostHash(HashCref hash) { return Lower32of64(hash[0]); }
+  // Records a probation victim's ghost hash and charge in the ghost queue,
+  // dropping the oldest records beyond the bounds (GhostTrim; first the
+  // oldest one if the ring is full). Allocates nothing. Notes when hash is the
+  // inserting key's (ghost_insert_hash_).
+  void GhostRecord(uint32_t hash, uint32_t charge);
+
+  // Forgets a ghost hash: drops it from the index, so its ring record is
+  // skipped when trimmed. Returns whether it was remembered.
+  bool GhostTake(uint32_t hash);
+
+  // Readmission of the record whose index entry is at i (from Find): drops
+  // the index entry and zeroes the record's charge, so a consumed record
+  // stops counting toward the charge bound at once (it still counts toward
+  // the record bound until it reaches the ring head).
+  void GhostConsumeAt(size_t i);
+
+  // Drops the oldest records while the queue is over either bound (the
+  // charge bound capacity_, the record bound GhostCountBound). Called when a
+  // record is added, after SetCapacity, which can lower the charge bound, and
+  // after the table shrinks. Erase leaves the ghost as is: it adds no
+  // victims, and the ghost stays within the table's size.
+  void GhostTrim();
+
+  // The record bound, the one place its rule is written: the entries the
+  // table holds at its load factor, or occupancy_ if more (a table whose
+  // growth waits for capacity), but never more than the ring holds. It
+  // follows the table rather than occupancy_ alone, so an insert that evicts
+  // many entries does not also drop the older records. The table here is
+  // base_length_: homes added only as room for retired slots
+  // (GrowForRetiredSlots) do not count until the load factor needs them. The
+  // charge bound is capacity_.
+  size_t GhostCountBound() const;
+
+  // Drops the oldest record, and its index entry if the record is the
+  // latest of its hash.
+  void GhostDropOldest();
+
+  // Resizes the ghost ring and index to GhostRingLengthFor(homes), dropping
+  // the oldest records that no longer fit. Called before the table grows or
+  // shrinks to `homes` (so a bad_alloc leaves both consistent, though not the
+  // insert or erase that called it; see GrowOneHome), so the ghost's
+  // allocations, which GetTableMetaCharge counts, follow the table and are
+  // never made during eviction.
+  void GhostFitToTable(size_t homes);
 
   // Runs the eviction callback (or deleter) for evicted entries, overwritten
   // entries no longer referenced, and a handle-less insert dropped instead of
@@ -1721,6 +2006,10 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // Whether to reject insertion if cache reaches its full capacity.
   bool strict_capacity_limit_;
 
+  // Whether MetaCharge counts the ghost (S3FifoCacheOptions::
+  // charge_ghost_metadata).
+  const bool charge_ghost_metadata_;
+
   uint32_t hash_seed_;
 
   // The epoch Lookups announce. Advanced only by FreeBatches, under mutex_
@@ -1747,10 +2036,16 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // fresh slot has head == 0.
   TypedMemMapping<S3FifoSlotGroup> slots_;
 
-  // Homes in use (kFirstSlot + used_length_ slots), and the most there can
-  // be. In this file a table's length is its number of homes (used_length_,
-  // max_length_, kMinMaxLength, MaxLengthFor).
+  // Homes in use (kFirstSlot + used_length_ slots); max_length_, below, is
+  // the most there can be. In this file a table's length is its number of
+  // homes (used_length_, max_length_, kMinMaxLength, MaxLengthFor).
   size_t used_length_;
+
+  // used_length_ without the homes GrowForRetiredSlots added as room for
+  // retired slots, until the load factor needs them: what the ghost's count
+  // bound follows (GhostCountBound), so that room does not raise the bound.
+  // The ring and its charge still follow used_length_. Under mutex_.
+  size_t base_length_ = 0;
   size_t max_length_;
 
   // Entries in the table. Read without mutex_ by GetOccupancyCount.
@@ -1911,6 +2206,85 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // stores are made under mutex_ and are relaxed.
   std::atomic<bool> aside_unpinned_;
 
+  // Ghost queue (policy steps 1 and 3).
+  //
+  // What: ghost hashes (GhostHash) of keys recently evicted from probation,
+  // no values, one record each. Re-inserting a remembered key is a ghost hit
+  // (a readmission): the entry goes straight to resident, so an entry whose
+  // reuse distance exceeds probation but not the whole shard is still
+  // recognised as reused. Resident victims are never recorded: they already
+  // had their chance. A hash collision only admits one entry to resident at
+  // freq 0, where it is evicted on its first visit unless hit or pinned
+  // first. Placeholder inserts (zero charge, kNoopCacheItemHelper, as
+  // CacheWithSecondaryAdapter uses to record recent use) neither take nor
+  // leave a record, so readmission credit reaches the real entry.
+  //
+  // Bounds (GhostTrim enforces them; oldest records go first): the records'
+  // total charge at most capacity_, and the record count at most
+  // GhostCountBound, which states that rule. The charge bound remembers about
+  // one shard's worth of probation victims by charge, the unit of the budget,
+  // so large victims cannot be remembered over many shards of traffic; a
+  // victim larger than capacity_ is not recorded at all. The record bound
+  // keeps ghost memory proportional to the table it shadows even for tiny or
+  // zero charges. EraseUnRefEntries does not clear the ghost itself, but once
+  // it empties the shard the table shrinks and the ghost with it, to
+  // GhostRingLengthFor(kInitialLength) records, so keys evicted before the
+  // clear are mostly forgotten. While pinned entries or retired slots keep
+  // the table grown, the ghost keeps its records.
+  //
+  // Memory: the ring and index are sized from the table (GhostFitToTable), 8
+  // bytes of ring and 16 of index per ring slot, and charged with it under
+  // kFullChargeCacheMetadata unless charge_ghost_metadata is off (MetaCharge).
+  //
+  // Layout: records live in a power-of-two ring addressed by sequence number,
+  // ring position = seq & (ghost_ring_length_ - 1):
+  //
+  //   seq   ghost_head_seq_   ...   ghost_head_seq_ + ghost_size_ - 1
+  //         oldest record           newest record           (free slots)
+  //
+  // ghost_index_ maps a hash to the ring position of its latest record, so a
+  // stale record (consumed by readmission, or superseded) is skipped when it
+  // reaches the head; stale records still count toward the record bound.
+  // Every index entry points at a live record, so a position names one
+  // sequence number. The ring and its index allocate nothing once grown to the
+  // bound, and growing never moves a record to another sequence number.
+  //
+  // A GhostSlot (a ring slot, not a table slot or a ReaderSlot) holds one
+  // ghost record.
+  struct GhostSlot {
+    // Victim slot charge (victims are slot entries, so it is 32 bits), or 0
+    // once the record is consumed by readmission. Only the ghost bound reads
+    // it.
+    uint32_t charge;
+    uint32_t hash;
+  };
+  std::unique_ptr<GhostSlot[]> ghost_ring_;
+
+  // Ring length, GhostRingLengthFor(used_length_) once constructed: a power
+  // of two, resized only with the table (GhostFitToTable).
+  size_t ghost_ring_length_;
+
+  // Sequence number of the oldest record; records are ghost_head_seq_ up to
+  // ghost_head_seq_ + ghost_size_.
+  uint64_t ghost_head_seq_;
+  size_t ghost_size_;
+  S3FifoGhostIndex ghost_index_;
+
+  // Total charge of the records in the ring: superseded records count,
+  // consumed ones count 0 (GhostConsumeAt). TEST_GetGhostSize checks it
+  // against the ring in debug builds.
+  size_t ghost_charge_;
+
+  // The inserting key's ghost hash, set by InsertItem before it evicts, and
+  // whether GhostRecord recorded it since: an overwrite's own eviction can
+  // take the key's old copy from probation, after the Find that said the key
+  // was not remembered, and the insert then takes that record (step 7).
+  // Valid only within one InsertItem, which sets both before it evicts.
+  // Evictions of SetCapacity and CreateStandalone can still set the flag
+  // later; nothing reads it until the next InsertItem resets it.
+  uint32_t ghost_insert_hash_;
+  bool ghost_insert_recorded_;
+
   // We don't count mutex_ as the cache's internal state so semantically we
   // don't mind mutex_ invoking the non-const actions.
   mutable DMutex mutex_;
@@ -1963,8 +2337,8 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 // S3FifoCache, the public Cache. The S3FifoCacheOptions comment in
 // include/rocksdb/cache.h is the short user contract; this is its detail.
 // - The probation budget, 12% of the charge the shard can give entries
-//   (capacity less the table's metadata charge; kProbationPercent,
-//   ProbationBudget), is fixed, not configurable.
+//   (capacity less the metadata charge of the table and its ghost;
+//   kProbationPercent, ProbationBudget), is fixed, not configurable.
 // - An exiting thread, or a thread whose reader index is past the readers each
 //   shard keeps a ReaderSlot for (kReaderSlotsPerChunk has the bound and when
 //   a thread lands past it), credits its probation pins to a shard-wide pair
@@ -1980,8 +2354,10 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 //     or more than 255 distinct CacheItemHelpers in one cache), or finds no
 //     free slot after eviction and growth (every slot held by an entry in the
 //     table, a detached entry or a retired slot not yet reclaimed, and the
-//     table at its reservation or, under strict_capacity_limit, without room
-//     for the growth's metadata charge).
+//     table at its reservation or without room for the growth's metadata
+//     charge: under strict_capacity_limit, or for a growth step above 1/16 of
+//     the capacity, such as one that doubles the ghost ring for small
+//     entries).
 //   - Retired slots: a slot comes back about two reclamation intervals after
 //     it is retired, later behind an in-flight Lookup. While retired slots
 //     wait and no slot is free, the table grows one charged home per insert,
@@ -2004,7 +2380,8 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 //   - Admission check: usage + charge fits capacity after eviction; without
 //     strict_capacity_limit, an insert with a handle only needs usage + charge
 //     not to wrap. An overwrite that passes the admission check detaches the
-//     old entry (OkOverwritten). One that fails it does not detach the old
+//     old entry (OkOverwritten; OK if the insert's own eviction already took
+//     it). One that fails it does not detach the old
 //     entry, but eviction for the insert may still remove it if it is
 //     unpinned. So under strict_capacity_limit no insert takes usage above
 //     capacity (usage can still exceed it after a SetCapacity cut that pinned
@@ -2031,6 +2408,14 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 //     continues the walk by a chunk), and this one is dropped or admitted over
 //     capacity as if none remained (Stats::aside_walks_cut_short counts it).
 //     Under strict_capacity_limit the walk is not bounded.
+// - Each shard's memory of evicted keys is sized from its slot table, 24 to 48
+//   bytes per entry the table holds at its load factor, and charged with the
+//   table under kFullChargeCacheMetadata unless charge_ghost_metadata is off
+//   (see ghost_ring_). How many keys it remembers is bounded by
+//   GhostCountBound, which leaves out the room for retired slots. The ring
+//   and its charge still follow the whole table: the full room adds about
+//   6 KiB of ring the bound leaves unused, and with the table's room about
+//   17 KiB of metadata.
 // - Not charged to capacity: one cache line per thread that has pinned or
 //   unpinned a probation entry in the shard (a Lookup or lock-free Release
 //   that changes a probation entry's refs from or to zero, including releasing
