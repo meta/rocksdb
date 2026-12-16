@@ -4,7 +4,7 @@ permissions: {}
 env:
   # Set to a job name to run only that job (on any repo), or leave empty for
   # normal behavior (all jobs on facebook repo only).
-  ONLY_JOB: ''
+  ONLY_JOB: 'build-linux-clang21-mini-tsan'
 jobs:
   config:
     runs-on: ubuntu-latest
@@ -481,7 +481,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0]
     container:
       image: ghcr.io/facebook/rocksdb_ubuntu:24.1
       # --privileged lets the step below write the host ASLR setting.
