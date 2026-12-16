@@ -199,7 +199,9 @@ Status DBImpl::EnableFileDeletions() {
   if (saved_counter == 0) {
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "File Deletions Enabled");
     if (job_context.HaveSomethingToDelete()) {
-      PurgeObsoleteFiles(job_context);
+      PurgeObsoleteFiles(job_context,
+                         /*schedule_only=*/immutable_db_options_
+                             .avoid_unnecessary_blocking_io);
     }
   } else {
     ROCKS_LOG_INFO(immutable_db_options_.info_log,

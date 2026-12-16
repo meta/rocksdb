@@ -127,6 +127,20 @@ class DeleteFileTest : public DBTestBase {
     }
   }
 
+  // Leaves two obsolete SST files next to the one live SST file, with file
+  // deletions disabled.
+  void CreateObsoleteFilesWithDeletionsDisabled() {
+    CreateTwoLevels();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    CheckFileTypeCounts(dbname_, -1, 2, -1);
+    ASSERT_OK(db_->DisableFileDeletions());
+    CompactRangeOptions compact_options;
+    compact_options.change_level = true;
+    compact_options.target_level = 2;
+    ASSERT_OK(db_->CompactRange(compact_options, nullptr, nullptr));
+    CheckFileTypeCounts(dbname_, -1, 3, -1);
+  }
+
   static void DoSleep(void* arg) {
     auto test = static_cast<DeleteFileTest*>(arg);
     test->env_->SleepForMicroseconds(2 * 1000 * 1000);
@@ -402,6 +416,94 @@ TEST_F(DeleteFileTest, PurgeDuringOpen) {
   TEST_SYNC_POINT("DeleteFileTest::PurgeDuringOpen:1");
   ASSERT_OK(dbfull()->TEST_WaitForPurge());
   CheckFileTypeCounts(dbname_, -1, 0, -1);
+}
+
+TEST_F(DeleteFileTest, EnableFileDeletionsPurge) {
+  for (bool bg_purge : {false, true}) {
+    SCOPED_TRACE("avoid_unnecessary_blocking_io = " + std::to_string(bg_purge));
+    Options options = CurrentOptions();
+    SetOptions(&options);
+    Destroy(options);
+    options.create_if_missing = true;
+    options.avoid_unnecessary_blocking_io = bg_purge;
+    Reopen(options);
+    CreateObsoleteFilesWithDeletionsDisabled();
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DeleteFileTest::EnableFileDeletionsPurge:ReleasePurge",
+          "DBImpl::BackgroundCallPurge:beforeMutexLock"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    ASSERT_OK(db_->EnableFileDeletions());
+    // With background purge, the files wait for the blocked purge job.
+    CheckFileTypeCounts(dbname_, -1, bg_purge ? 3 : 1, -1);
+
+    TEST_SYNC_POINT("DeleteFileTest::EnableFileDeletionsPurge:ReleasePurge");
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    CheckFileTypeCounts(dbname_, -1, 1, -1);
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+}
+
+TEST_F(DeleteFileTest, CloseLeavesQueuedPurgeForNextOpen) {
+  std::shared_ptr<SstFileManager> sfm(NewSstFileManager(env_));
+  Options options = CurrentOptions();
+  SetOptions(&options);
+  Destroy(options);
+  options.create_if_missing = true;
+  options.avoid_unnecessary_blocking_io = true;
+  options.sst_file_manager = sfm;
+  Reopen(options);
+  CreateObsoleteFilesWithDeletionsDisabled();
+
+  std::atomic<int> sst_deletions{0};
+  std::atomic<int> purge_jobs{0};
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallPurge:beforeMutexLock",
+      [&](void*) { purge_jobs.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::DeleteObsoleteFileImpl::BeforeDeletion", [&](void* arg) {
+        uint64_t number = 0;
+        FileType type = kWalFile;
+        const std::string& fname = *static_cast<std::string*>(arg);
+        if (ParseFileName(fname.substr(fname.rfind('/') + 1), &number, &type) &&
+            type == kTableFile) {
+          sst_deletions.fetch_add(1);
+        }
+      });
+  // Keep the purge job that EnableFileDeletions() schedules from running
+  // until Close() is waiting for it.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::~DBImpl:WaitJob",
+        "DBImpl::BackgroundCallPurge:beforeMutexLock"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(db_->EnableFileDeletions());
+  CheckFileTypeCounts(dbname_, -1, 3, -1);
+  Close();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(sst_deletions.load(), 0);
+  // Close() runs the job from EnableFileDeletions() and queues none of its
+  // own.
+  ASSERT_EQ(purge_jobs.load(), 1);
+  CheckFileTypeCounts(dbname_, -1, 3, -1);
+  // Nothing from the closed DB stays tracked in the shared SstFileManager.
+  ASSERT_EQ(sfm->GetTotalSize(), 0);
+
+  // The next DB::Open() deletes the files left by Close().
+  options.create_if_missing = false;
+  options.avoid_unnecessary_blocking_io = false;
+  Reopen(options);
+  CheckFileTypeCounts(dbname_, -1, 1, -1);
+  Close();
 }
 
 TEST_F(DeleteFileTest, BackgroundPurgeCFDropTest) {
