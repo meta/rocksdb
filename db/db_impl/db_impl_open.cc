@@ -3062,9 +3062,15 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
       }
     }
     if (s.ok() && !persist_options_status.ok()) {
-      s = Status::IOError(
-          "DB::Open() failed --- Unable to persist Options file",
-          persist_options_status.ToString());
+      if (persist_options_status.IsIOError()) {
+        s = Status::CopyPrependMessage(
+            persist_options_status, ": ",
+            "DB::Open() failed --- Unable to persist Options file");
+      } else {
+        s = Status::IOError(
+            "DB::Open() failed --- Unable to persist Options file",
+            persist_options_status.ToString());
+      }
     }
   }
   if (!s.ok()) {

@@ -23,6 +23,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/data_structure.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/status.h"
@@ -383,6 +384,145 @@ TEST(StatusTest, Update) {
   ASSERT_TRUE(
       s.UpdateIfOk(Status()).UpdateIfOk(notf).UpdateIfOk(inc).IsNotFound());
   ASSERT_TRUE(s.IsNotFound());
+}
+
+namespace {
+void AssertStatusMetadataAndState(Status&& wrapped, Status::Code expected_code,
+                                  Status::SubCode expected_subcode,
+                                  Status::Severity expected_sev,
+                                  bool expected_retryable,
+                                  bool expected_data_loss,
+                                  IOStatus::IOErrorScope expected_scope,
+                                  const char* expected_state) {
+  const IOStatus io_s = status_to_io_status(std::move(wrapped));
+  ASSERT_EQ(expected_code, io_s.code());
+  ASSERT_EQ(expected_subcode, io_s.subcode());
+  ASSERT_EQ(expected_sev, io_s.severity());
+  ASSERT_EQ(expected_retryable, io_s.GetRetryable());
+  ASSERT_EQ(expected_data_loss, io_s.GetDataLoss());
+  ASSERT_EQ(expected_scope, io_s.GetScope());
+  if (expected_state == nullptr) {
+    ASSERT_EQ(nullptr, io_s.getState());
+  } else {
+    ASSERT_NE(nullptr, io_s.getState());
+    ASSERT_STREQ(expected_state, io_s.getState());
+  }
+}
+}  // namespace
+
+TEST(StatusTest, CopyAppendAndPrependMessage) {
+  // Preserves code, subcode, severity, retryable, data_loss, and scope.
+  IOStatus io_base = IOStatus::NoSpace("disk full");
+  io_base.SetRetryable(true);
+  io_base.SetDataLoss(true);
+  io_base.SetScope(IOStatus::kIOErrorScopeFile);
+  const Status base(io_base, Status::kHardError);
+
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(base, " in ", "file.sst"),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "disk full in file.sst");
+
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(base, ": ", "Unable to persist options."),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "Unable to persist options.: disk full");
+
+  // Non-retryable control case.
+  IOStatus io_non_retryable = IOStatus::IOError("io failed");
+  io_non_retryable.SetRetryable(false);
+  io_non_retryable.SetDataLoss(false);
+  io_non_retryable.SetScope(IOStatus::kIOErrorScopeRange);
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(io_non_retryable, ": ", "ctx"),
+      Status::Code::kIOError, Status::SubCode::kNone, Status::kNoError,
+      /*expected_retryable=*/false, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, "ctx: io failed");
+
+  // Empty msg with non-empty existing state omits delimiter.
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(base, " in ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "disk full");
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(base, ": ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "disk full");
+
+  // nullptr state_ is handled without UB and omits delimiter.
+  IOStatus no_state = IOStatus::NoSpace();
+  no_state.SetRetryable(true);
+  no_state.SetScope(IOStatus::kIOErrorScopeRange);
+  ASSERT_EQ(nullptr, no_state.getState());
+
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(no_state, " in ", "file.sst"),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, "file.sst");
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(no_state, ": ", "prefix"),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, "prefix");
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(no_state, ": ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, nullptr);
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(no_state, ": ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, nullptr);
+
+  // Empty non-null state_ omits delimiter.
+  IOStatus empty_state = IOStatus::IOError("");
+  empty_state.SetRetryable(true);
+  ASSERT_NE(nullptr, empty_state.getState());
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(empty_state, "; ", "suffix"),
+      Status::Code::kIOError, Status::SubCode::kNone, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeFileSystem, "suffix");
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(empty_state, ": ", "prefix"),
+      Status::Code::kIOError, Status::SubCode::kNone, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeFileSystem, "prefix");
+
+  // Status::OK() and OK statuses with subcodes are returned unchanged.
+  const Status ok_append =
+      Status::CopyAppendMessage(Status::OK(), ": ", "ignored");
+  ASSERT_TRUE(ok_append.ok());
+  ASSERT_EQ(Status::SubCode::kNone, ok_append.subcode());
+  ASSERT_EQ(nullptr, ok_append.getState());
+  ASSERT_EQ("OK", ok_append.ToString());
+
+  const Status ok_prepend =
+      Status::CopyPrependMessage(Status::OK(), ": ", "ignored");
+  ASSERT_TRUE(ok_prepend.ok());
+  ASSERT_EQ(Status::SubCode::kNone, ok_prepend.subcode());
+  ASSERT_EQ(nullptr, ok_prepend.getState());
+  ASSERT_EQ("OK", ok_prepend.ToString());
+
+  const Status ok_overwritten_append =
+      Status::CopyAppendMessage(Status::OkOverwritten(), ": ", "ignored");
+  ASSERT_TRUE(ok_overwritten_append.IsOkOverwritten());
+  ASSERT_EQ(Status::SubCode::kOverwritten, ok_overwritten_append.subcode());
+  ASSERT_EQ(nullptr, ok_overwritten_append.getState());
+  ASSERT_EQ("OK", ok_overwritten_append.ToString());
+
+  const Status ok_overwritten_prepend =
+      Status::CopyPrependMessage(Status::OkOverwritten(), ": ", "ignored");
+  ASSERT_TRUE(ok_overwritten_prepend.IsOkOverwritten());
+  ASSERT_EQ(Status::SubCode::kOverwritten, ok_overwritten_prepend.subcode());
+  ASSERT_EQ(nullptr, ok_overwritten_prepend.getState());
+  ASSERT_EQ("OK", ok_overwritten_prepend.ToString());
 }
 
 // ***************************************************************** //
