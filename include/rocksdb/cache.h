@@ -488,9 +488,10 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // probation head moves to a resident queue. In each shard, probation evicts
 // first while its unpinned entries hold more than a small share of the shard,
 // counting the incoming entry when it will enter probation (details in
-// cache/s3fifo_cache.h), or while resident is empty. Lookup, Ref and most
-// Releases take no lock. Cache::Priority is ignored; pinned entries are
-// never evicted.
+// cache/s3fifo_cache.h), or while resident is empty. Keys recently
+// evicted from probation are remembered; re-inserted, they go to resident.
+// Lookup, Ref and most Releases take no lock. Cache::Priority is ignored;
+// pinned entries are never evicted.
 //
 // An insert can also find nothing to evict while nothing is pinned, when no
 // unpinned entry of its shard can be evicted during the insert: probation
@@ -518,14 +519,15 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
 // strict_capacity_limit only if it fits, else MemoryLimit); without one it is
 // dropped.
 //
-// Memory: about 71 bytes of metadata per entry (charged against capacity under
-// kFullChargeCacheMetadata) plus up to about 2.7 MiB of address space reserved
-// per shard (committed up front on Windows). Not charged: per-thread,
-// per-shard state (one cache line per thread for up to 8192 threads, allocated
-// 64 threads at a time), and about 10 KiB of memory per shard from
-// construction (with transparent huge pages not set to "always"; with
-// "always", up to a 2 MiB page per shard), so an explicit num_shard_bits near
-// the maximum costs gigabytes (about 5 GiB at 19 bits).
+// Memory: about 95 to 119 bytes of metadata per entry, remembered keys included
+// (charged against capacity under kFullChargeCacheMetadata, the remembered keys
+// only with charge_ghost_metadata on), plus up to about 2.7 MiB of address
+// space reserved per shard (committed up front on Windows). Not charged:
+// per-thread, per-shard state (one cache line per thread for up to 8192
+// threads, allocated 64 threads at a time), and about 10 KiB of memory per
+// shard from construction (with transparent huge pages not set to "always";
+// with "always", up to a 2 MiB page per shard), so an explicit num_shard_bits
+// near the maximum costs gigabytes (about 5 GiB at 19 bits).
 //
 // Construction: MakeSharedCache returns nullptr if a reservation fails (e.g.
 // under vm.overcommit_memory=2 or a limited address space), if num_shard_bits
@@ -546,6 +548,22 @@ struct S3FifoCacheOptions : public ShardedCacheOptions {
   // effect. The default value is true if RocksDB is compiled with
   // -DROCKSDB_DEFAULT_TO_ADAPTIVE_MUTEX, false otherwise.
   bool use_adaptive_mutex = kDefaultToAdaptiveMutex;
+
+  // Whether the remembered keys (the ghost queue) count against capacity
+  // under kFullChargeCacheMetadata (kDontChargeCacheMetadata charges no
+  // metadata). The ghost lets a key evicted from probation return straight to
+  // resident; it costs 24 to 48 bytes per entry the table holds at its load
+  // factor, at most 1.5 MiB per shard (briefly 2.25 MiB while it resizes).
+  //   true (default): capacity bounds memory. The ghost is charged with the
+  //     slot table it is sized from and takes its room from cached data.
+  //   false: the ghost is not charged, so memory exceeds capacity by about
+  //     24-48 / (average entry charge + 71): about 1% with 4 KiB blocks and
+  //     0.3-0.6% with 8 KiB ones, up to 10% when entries average about 410
+  //     bytes, and more for smaller ones (15% at 256 bytes). Table growth then
+  //     costs the slot table's charge alone, which also moves the points
+  //     where an insert is refused as never fitting or where a growth step
+  //     waits for room.
+  bool charge_ghost_metadata = true;
 
   // No positional constructor: set the fields (capacity, num_shard_bits, ...)
   // by name.
