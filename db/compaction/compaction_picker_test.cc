@@ -1808,10 +1808,9 @@ TEST_F(CompactionPickerTest, FIFOToHotAndWarm) {
 }
 
 TEST_F(CompactionPickerTest, FIFOTemperatureChangeOnlyIfOutputDiffers) {
-  // A file is picked only if the compaction would give it a different
-  // temperature. A threshold temperature of kUnknown is no output temperature
-  // override, so the output gets the temperature Compaction would give it
-  // without an override.
+  // A file is picked only if the compaction would change its temperature.
+  // For a kUnknown threshold, the picker uses last_level_temperature if set,
+  // otherwise default_write_temperature, as the output temperature override.
   constexpr Temperature kNotPicked = Temperature::kLastTemperature;
   struct TestCase {
     Temperature threshold_temperature;
@@ -1896,6 +1895,10 @@ TEST_F(CompactionPickerTest, FIFOTemperatureChangeOnlyIfOutputDiffers) {
       ASSERT_EQ(compaction->compaction_reason(),
                 CompactionReason::kChangeTemperature);
       ASSERT_EQ(compaction->GetOutputTemperature(),
+                tc.expected_output_temperature);
+      // Also for a threshold temperature of kUnknown, so that a remote
+      // compaction writes the same temperature
+      ASSERT_EQ(compaction->output_temperature_override(),
                 tc.expected_output_temperature);
       ASSERT_EQ(1U, compaction->num_input_files(0));
     }
