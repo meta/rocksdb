@@ -3308,6 +3308,10 @@ struct IngestExternalFileOptions {
   bool failed_move_fall_back_to_copy = true;
   // If set to false, an ingested file keys could appear in existing snapshots
   // that where created before the file was ingested.
+  // When true and IngestExternalFileArg::atomic_replace_range is {nullptr,
+  // nullptr}, which replaces the whole column family, a snapshot created
+  // before the replacement keeps reading the replaced data. See
+  // atomic_replace_range for this mode and its limits.
   bool snapshot_consistency = true;
   // Enables assiging a global sequence number to each ingested file, i.e.,
   // all keys in the ingested file will be treated as having this seqno.
@@ -3516,7 +3520,66 @@ struct IngestExternalFileArg {
   //   * fail_if_not_bottommost_level=true rejects partial overlap because the
   //     retained file requires the tombstone and replacement files to be
   //     placed on higher levels.
-  // * options.snapshot_consistency = true is not yet supported.
+  // * When options.snapshot_consistency = true, only the whole column family
+  //   (both bounds nullptr) is supported. Background: a snapshot created
+  //   before the replacement must not see the new files, and must still see
+  //   the replaced data. The DB keeps the replaced files for such snapshots.
+  //   A read with an explicit ReadOptions::snapshot created before the commit
+  //   (IngestExternalFiles(), or CommitFileIngestionHandles() for prepared
+  //   handles) reads the data from before the replacement, and one created
+  //   after the commit returns reads the new data; a tailing iterator
+  //   (ReadOptions::tailing) ignores ReadOptions::snapshot and reads the
+  //   current data. A snapshot created during the commit reads one of the two,
+  //   the same for every column family of the commit. A read without a snapshot
+  //   that starts after the commit returns sees the new files and later writes.
+  //   Reads at such an old snapshot take the DB mutex before they read the
+  //   replaced files, so they cost more than other reads. The replaced files
+  //   stay on disk, and their table readers can stay open (file handles, and
+  //   index and filter blocks that are not in the block cache), while such a
+  //   snapshot, or an iterator created at it, is alive. After the last one is
+  //   released, the files are deleted at a later cleanup of obsolete files, for
+  //   example after a flush, a compaction or another replacement, and at the
+  //   latest when the DB is closed or reopened.
+  //   - All column families of one commit (several args, or several prepared
+  //     handles, each for a different column family) are replaced as one
+  //     atomic group: every snapshot sees the old data of all of them or the
+  //     new data of all of them, and recovery after a crash never shows only
+  //     part of the group.
+  //   - A transaction whose snapshot is older than the replacement fails with
+  //     Busy for keys of a replaced column family that it locks or validates
+  //     after the replacement. Such a transaction can also get Busy during
+  //     the commit, even if the commit then fails. An optimistic transaction
+  //     can also get TryAgain.
+  //   - Returns NotSupported for:
+  //     - a bounded range;
+  //     - a request that mixes such a replacement with other args (a plain
+  //       ingestion, a bounded range, or snapshot_consistency = false),
+  //       because each arg must keep old snapshots on the old data;
+  //     - committing such a request in one CommitFileIngestionHandles() call
+  //       together with prepared ingestions that are not such replacements;
+  //     - allow_db_generated_files = true (not supported yet: this mode is
+  //       not tested with DB-generated files, which keep their own sequence
+  //       numbers);
+  //     - user-defined timestamps, because a read there can ask for an
+  //       older time with ReadOptions::timestamp instead of a snapshot, and
+  //       this mode keeps the replaced data only for reads with a snapshot;
+  //     - WritePrepared and WriteUnprepared transactions, because a
+  //       transaction prepared before the replacement can commit after it,
+  //       and its writes would then exist only in the replaced files;
+  //     - read-only and secondary instances;
+  //     - the stacked BlobDB (utilities/blob_db), whose iterator does not
+  //       support reading the replaced data at an older snapshot.
+  //     FIFO compaction (NotSupported) and ingest_behind (InvalidArgument)
+  //     are rejected as for any atomic_replace_range. The stacked BlobDB
+  //     (see above) returns NotSupported before these checks.
+  //   - A read with newer-version metadata
+  //     (OutputMetadata::newer_version_present) at a snapshot older than the
+  //     replacement reports a newer version for every key of the replaced
+  //     column family after the commit returns. While the commit writes the
+  //     MANIFEST, such a read reports a newer version for every key of the
+  //     replaced column family when anything was written to the DB after its
+  //     snapshot, even for a key with no later write and even if the commit
+  //     then fails.
   // * The range is half-open: start is inclusive and limit is exclusive.
   std::optional<RangeOpt> atomic_replace_range;
 
