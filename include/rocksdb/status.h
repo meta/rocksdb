@@ -154,19 +154,8 @@ class Status {
   Status(Code _code, SubCode _subcode, Severity _sev, const Slice& msg)
       : Status(_code, _subcode, msg, "", _sev) {}
 
-  // Returns a copy of `s` preserving its code, subcode, severity, and I/O
-  // metadata (`retryable_`, `data_loss_`, `scope_`), with `msg` appended to
-  // the existing message (separated by `delim` when both are non-empty).
-  // If `s.ok()`, returns `s` unchanged (preserving any OK subcode).
   static Status CopyAppendMessage(const Status& s, const Slice& delim,
                                   const Slice& msg);
-
-  // Returns a copy of `s` preserving its code, subcode, severity, and I/O
-  // metadata (`retryable_`, `data_loss_`, `scope_`), with `msg` prepended to
-  // the existing message (separated by `delim` when both are non-empty).
-  // If `s.ok()`, returns `s` unchanged (preserving any OK subcode).
-  static Status CopyPrependMessage(const Status& s, const Slice& delim,
-                                   const Slice& msg);
 
   Severity severity() const {
     MarkChecked();
@@ -575,8 +564,6 @@ class Status {
   Status(Code _code, const Slice& msg, const Slice& msg2)
       : Status(_code, kNone, msg, msg2) {}
 
-  Status(const Status& s, std::unique_ptr<const char[]> state);
-
   static std::unique_ptr<const char[]> CopyState(const char* s);
 
   inline void MarkChecked() const {
@@ -605,16 +592,6 @@ inline Status::Status(const Status& s, Severity sev)
       scope_(s.scope_) {
   s.MarkChecked();
   state_ = (s.state_ == nullptr) ? nullptr : CopyState(s.state_.get());
-}
-inline Status::Status(const Status& s, std::unique_ptr<const char[]> state)
-    : code_(s.code_),
-      subcode_(s.subcode_),
-      sev_(s.sev_),
-      retryable_(s.retryable_),
-      data_loss_(s.data_loss_),
-      scope_(s.scope_),
-      state_(std::move(state)) {
-  s.MarkChecked();
 }
 inline Status& Status::operator=(const Status& s) {
   if (this != &s) {
