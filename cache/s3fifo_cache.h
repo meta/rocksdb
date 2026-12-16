@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,7 @@
 #include "port/likely.h"
 #include "port/mmap.h"
 #include "port/port.h"
+#include "rocksdb/utilities/options_type.h"
 #include "table/unique_id_impl.h"
 #include "util/autovector.h"
 #include "util/distributed_mutex.h"
@@ -1066,6 +1068,16 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
   // Prints the slot reservation (homes per shard) and charge_ghost_metadata;
   // both are fixed at construction, so no lock is needed.
   void AppendPrintableOptions(std::string& str) const;
+
+  // Returns the address space a shard with this capacity reserves for its
+  // slot table at construction: kFirstSlot (2) queue heads, one slot for each
+  // of the MaxLengthFor(capacity) homes and one aside-list head, rounded up to
+  // whole 128-byte S3FifoSlotGroups.
+  static size_t ReservationBytes(size_t capacity) {
+    const size_t slots = kFirstSlot + MaxLengthFor(capacity) + 1;
+    return (slots + S3FifoSlotGroup::kSlots - 1) / S3FifoSlotGroup::kSlots *
+           sizeof(S3FifoSlotGroup);
+  }
 
   // Metadata charge of a table of `homes` homes: 128/3 bytes per home, the
   // share of a 128-byte group, rounded up for the whole table.
@@ -2453,14 +2465,18 @@ class ALIGN_AS(CACHE_LINE_SIZE) S3FifoCacheShard final : public CacheShardBase {
 //   default num_shard_bits.
 // - MakeSharedCache returns nullptr if a shard cannot reserve its table (for
 //   example under vm.overcommit_memory=2, or with a limited address space such
-//   as ulimit -v or a 32-bit process), for num_shard_bits of 20 or more, or
-//   when the capacity's per-shard share would wrap (capacity above
-//   SIZE_MAX - (shards - 1)). The automatic rule picks at most 12 bits
-//   (kMaxDefaultShardBits).
+//   as ulimit -v or a 32-bit process), or if ValidateS3FifoCacheOptions
+//   rejects the options (its comment gives the rules). The automatic rule
+//   picks at most 12 bits (kMaxDefaultShardBits).
 // - GetPinnedUsage takes no shard lock, so it runs under whatever locks its
 //   caller holds; see S3FifoCacheShard::GetPinnedUsage for its cost.
-// - Opt-in: reached only by constructing it (MakeSharedCache); no option string
-//   or tool selects it, and it is not the default block cache.
+// - Opt-in, not the default block cache. Besides MakeSharedCache,
+//   Cache::CreateFromString accepts "s3fifo_cache://capacity=<n>;..." with the
+//   scalar fields of S3FifoCacheOptions except hash_seed (e.g.
+//   block_cache={s3fifo_cache://capacity=1G;num_shard_bits=6}); hash_seed,
+//   memory_allocator and secondary_cache can only be set in C++. The cases
+//   that reject the string are listed once, above the s3fifo_cache:// branch
+//   of Cache::CreateFromString (cache/cache.cc).
 class S3FifoCache final : public ShardedCache<S3FifoCacheShard> {
  public:
   explicit S3FifoCache(const S3FifoCacheOptions& opts);
@@ -2540,5 +2556,20 @@ using S3FifoCache = s3fifo_cache::S3FifoCache;
 using S3FifoHandle = s3fifo_cache::S3FifoHandle;
 using S3FifoCacheShard = s3fifo_cache::S3FifoCacheShard;
 using S3FifoSlotGroup = s3fifo_cache::S3FifoSlotGroup;
+
+// Returns the s3fifo_cache:// option fields. The map is built on first use, so
+// it is ready even when called during another translation unit's static
+// initialization.
+const std::unordered_map<std::string, OptionTypeInfo>&
+S3FifoCacheOptionsTypeInfo();
+
+// Checks the option rules that both ways of building the cache apply.
+// S3FifoCacheOptions::MakeSharedCache returns nullptr when the check fails, and
+// Cache::CreateFromString returns its status (InvalidArgument naming the
+// field). num_shard_bits must be negative (automatic) or 0 to 19, and capacity
+// must not be above SIZE_MAX - (shards - 1), where each shard's
+// ceil(capacity / shards) share would wrap. A capacity of 0 is rejected only by
+// the string path, where it means the field was left out.
+Status ValidateS3FifoCacheOptions(const S3FifoCacheOptions& opts);
 
 }  // namespace ROCKSDB_NAMESPACE
