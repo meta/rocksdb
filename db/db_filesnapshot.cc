@@ -295,6 +295,231 @@ void LiveFilesPinRequest::Fulfill(Cleanable* pin,
   pinned_files_ = std::move(files);
 }
 
+bool DBImpl::UsesBlobDirectWriteWithLockHeld() {
+  mutex_.AssertHeld();
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (!cfd->IsDropped() && cfd->ioptions().enable_blob_direct_write) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void DBImpl::RecordLiveFilesCaptureSwitchWithLockHeld(
+    LiveFilesCapture* capture) {
+  mutex_.AssertHeld();
+  assert(capture != nullptr);
+  if (capture->captured) {
+    return;
+  }
+  // The first WAL that can have a record written after the switch.
+  capture->wal_end = cur_wal_number_;
+  capture->switch_memtable_ids.clear();
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (!cfd->IsDropped()) {
+      capture->switch_memtable_ids.emplace_back(cfd->GetID(),
+                                                cfd->mem()->GetID());
+    }
+  }
+  capture->switch_external_file_change_count = external_file_change_count_;
+  capture->switch_recorded = true;
+}
+
+void DBImpl::CaptureLiveFilesWithLockHeld(LiveFilesCapture* capture) {
+  mutex_.AssertHeld();
+  assert(capture != nullptr);
+  if (capture->abandoned || capture->captured) {
+    return;
+  }
+  // The files are the DB at the switch point only if every memtable from
+  // before the switch is flushed and no memtable from after it is: each live
+  // column family's earliest unflushed memtable must be the one that was its
+  // mutable memtable right after the switch. Another flush job can install
+  // memtables of this flush together with a later memtable, or flush a column
+  // family that this flush did not switch. A column family created after the
+  // switch is not in the list. In these cases, do not capture, and
+  // CaptureLiveFilesForBlobDirectWrite() flushes again.
+  if (capture->switch_recorded &&
+      external_file_change_count_ !=
+          capture->switch_external_file_change_count) {
+    // An ingestion, file deletion or import installed after the switch. It can
+    // add a write that comes after a write still in a memtable.
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Checkpoint with blob direct write: files were ingested, "
+                   "deleted or imported after the flush point, flushing again");
+    return;
+  }
+  if (capture->switch_recorded) {
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (cfd->IsDropped()) {
+        continue;
+      }
+      auto it = std::find_if(capture->switch_memtable_ids.begin(),
+                             capture->switch_memtable_ids.end(),
+                             [&](const std::pair<uint32_t, uint64_t>& entry) {
+                               return entry.first == cfd->GetID();
+                             });
+      const uint64_t earliest_unflushed =
+          std::min(cfd->imm()->GetEarliestMemTableID(), cfd->mem()->GetID());
+      if (it == capture->switch_memtable_ids.end() ||
+          earliest_unflushed != it->second) {
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                       "[%s] Checkpoint with blob direct write: the files do "
+                       "not match the flush point, flushing again",
+                       cfd->GetName().c_str());
+        return;
+      }
+    }
+  }
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    cfd->Ref();
+    Version* const version = cfd->current();
+    version->Ref();
+    capture->versions.emplace_back(cfd, version);
+  }
+  capture->manifest_number = versions_->manifest_file_number();
+  capture->manifest_size = versions_->manifest_file_size();
+  if (capture->for_subset_checkpoint) {
+    capture->manifest_append_status = versions_->GetManifestAppendBoundary(
+        &capture->manifest_append_boundary);
+  }
+  capture->min_wal_number = MinLogNumberToKeep();
+  capture->captured = true;
+}
+
+void DBImpl::ReleaseLiveFilesCaptureWithLockHeld(LiveFilesCapture* capture) {
+  mutex_.AssertHeld();
+  assert(capture != nullptr);
+  capture->abandoned = true;
+  for (const auto& [cfd, version] : capture->versions) {
+    version->Unref();
+    cfd->UnrefAndTryDelete();
+  }
+  capture->versions.clear();
+}
+
+// Why a checkpoint or backup with blob direct write works this way: a WAL
+// record of a blob direct write holds only a BlobIndex, and its value is in a
+// blob file that is not in the MANIFEST until the memtable is flushed. A copy
+// of the live files gets only the blob files in the MANIFEST, so a copied WAL
+// can refer to a value that the copy does not have. So the checkpoint flushes
+// all column families at one point (an atomic flush, also with
+// atomic_flush=false), copies the files and the MANIFEST prefix as they are
+// right after that flush installs its result, and copies no WAL. Every value
+// written before the flush is in the copied files; a write after it is not in
+// the copy. A flush that installs later does not change the copy.
+//
+// The capture must be the DB at the switch point of this flush. At the switch,
+// the flush records the mutable memtable of each live column family and
+// external_file_change_count_. The files are captured only if each column
+// family's earliest unflushed memtable is still that memtable, and no
+// ingestion, file deletion or import installed after the switch
+// (CaptureLiveFilesWithLockHeld()). Other cases:
+// - No column family has data in a memtable. AtomicFlushMemTablesImpl() then
+//   captures the files while it holds the write thread.
+// - Another flush job flushed memtables of this flush, maybe together with a
+//   later memtable of that column family, or flushed a column family that
+//   this flush did not switch. Then this flush installs nothing, or the check
+//   above fails, because a copy taken now could have a later write without an
+//   earlier write of another column family. The capture then flushes again,
+//   at most kMaxLiveFilesCaptureFlushes (10) times, and then returns Busy. The
+//   limit stops a checkpoint that other flushes keep overtaking; 10 is a guess
+//   that is far above what a normal workload needs.
+//
+// allow_2pc: a prepared transaction that is not committed is only in the
+// WALs, so the copy also gets the WALs from MinLogNumberToKeep() at the capture
+// up to the WAL that the atomic flush switched to (LiveFilesCapture::wal_end).
+// AtomicFlushMemTablesImpl() always switches a memtable in this case, so that a
+// prepare section written to the WAL that was current at the checkpoint is in a
+// WAL before that point. The copied WALs are safe to replay without the blob
+// files that the copy does not have:
+// - A WriteCommitted prepare section holds raw values, because the write path
+//   transforms only batches that go to the memtable.
+// - Every other record in them is older than the log number of its column
+//   family in the copied MANIFEST, so replay skips it without reading its
+//   blob values. A column family that the flush switched has a log number of
+//   at least wal_end. A column family that had no data in its memtables has no
+//   record at or above its log number.
+Status DBImpl::CaptureLiveFilesForBlobDirectWrite(
+    const std::shared_ptr<LiveFilesCapture>& capture) {
+  mutex_.AssertHeld();
+  // WAL tracking expects WALs that this copy does not have: with
+  // track_and_verify_wals, the open of a copy without WAL files fails, and
+  // with track_and_verify_wals_in_manifest, the copied MANIFEST can record a
+  // synced WAL from after the flush. Supporting them (copy the switched-to WAL
+  // up to its size at the switch, and capture only while the MANIFEST tracks
+  // no synced WAL from after the switch) is a follow-up.
+  if (immutable_db_options_.track_and_verify_wals ||
+      immutable_db_options_.track_and_verify_wals_in_manifest) {
+    return Status::NotSupported(
+        std::string("Checkpoint and backup with blob direct write do not "
+                    "support ") +
+        (immutable_db_options_.track_and_verify_wals
+             ? "track_and_verify_wals"
+             : "track_and_verify_wals_in_manifest") +
+        " yet: the copy has no WAL that the option can verify. Support is a "
+        "planned follow-up.");
+  }
+  if (!lock_wal_owner_thread_id_counts_.empty()) {
+    return Status::NotSupported(
+        "Blob direct write needs a flush for a checkpoint or backup, which "
+        "cannot run while the WAL is locked. Retry with the WAL unlocked.");
+  }
+  if (read_only_) {
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() &&
+          (!cfd->mem()->IsEmpty() || cfd->imm()->NumNotFlushed() > 0)) {
+        return Status::NotSupported(
+            "A read-only DB with blob direct write cannot flush the data that "
+            "it replayed from its WALs, so it cannot create a checkpoint or "
+            "backup. Open the DB read-write.");
+      }
+    }
+    CaptureLiveFilesWithLockHeld(capture.get());
+    // A read-only DB writes no WAL, and its memtables are empty, so every WAL
+    // record is already in the files. With allow_2pc, the copy gets every WAL
+    // from min_wal_number, for the prepared transactions.
+    capture->wal_end = immutable_db_options_.allow_2pc
+                           ? std::numeric_limits<uint64_t>::max()
+                           : capture->min_wal_number;
+    return Status::OK();
+  }
+  static constexpr int kMaxLiveFilesCaptureFlushes = 10;
+  for (int flushes = 0; !capture->captured; ++flushes) {
+    if (flushes == kMaxLiveFilesCaptureFlushes) {
+      return Status::Busy(
+          "Blob direct write: other flushes kept overtaking the flush of the "
+          "checkpoint or backup. Retry later.");
+    }
+    mutex_.Unlock();
+    // The flush runs also when the caller asked for none, so it does not wait
+    // for a write stall to end, like the flushes of error recovery and of
+    // ingestion.
+    FlushOptions flush_options;
+    flush_options.allow_write_stall = true;
+    Status s = AtomicFlushMemTablesImpl(
+        flush_options, FlushReason::kGetLiveFiles,
+        /*provided_candidate_cfds=*/{}, /*entered_write_thread=*/false,
+        WriteThreadJoinMode::kBlocking, /*made_progress=*/nullptr, capture);
+    // Lets a test install another flush before the DB mutex is taken again.
+    // The argument is `capture->captured`; a test can clear it to act as if
+    // another flush job took the memtables of this flush.
+    TEST_SYNC_POINT_CALLBACK(
+        "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush",
+        &capture->captured);
+    mutex_.Lock();
+    if (!s.ok()) {
+      ROCKS_LOG_ERROR(immutable_db_options_.info_log, "Cannot Flush data %s\n",
+                      s.ToString().c_str());
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
 Status DBImpl::GetLiveFilesStorageInfo(
     const LiveFilesStorageInfoOptions& opts,
     std::vector<LiveFileStorageInfo>* files) {
@@ -426,25 +651,28 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   // This is a modified version of GetLiveFiles, to get access to more
   // metadata.
   mutex_.Lock();
-  bool wal_locked = false;
-  const bool needs_blob_direct_write_flush =
-      HasInFlightBlobDirectWriteFilesWithLockHeld();
-  if (needs_blob_direct_write_flush && !flush_memtable) {
-    mutex_.Unlock();
-    return Status::NotSupported(
-        "Blob direct write requires flushing active blob files before "
-        "capturing live files. Retry with flush enabled.");
-  }
-  if (flush_memtable) {
-    wal_locked = !lock_wal_owner_thread_id_counts_.empty();
-    if (wal_locked) {
-      if (needs_blob_direct_write_flush) {
-        mutex_.Unlock();
-        return Status::NotSupported(
-            "Blob direct write requires flushing active blob files before "
-            "capturing live files. Retry with WAL unlocked.");
-      }
+  // With blob direct write, the checkpoint copies the files of one atomic
+  // flush and no WAL (see CaptureLiveFilesForBlobDirectWrite()).
+  // Known limitation: without a live column family that uses blob direct
+  // write (for example after a reopen with it off), the call takes the path
+  // below, which copies WALs. After such a reopen with
+  // avoid_flush_during_recovery, the WALs can refer to blob files that are not
+  // in the MANIFEST and are not copied, so a copy made without a flush can
+  // fail to open ("Column family inconsistency"). A checkpoint or backup with
+  // a flush (log_size_for_flush=0, or flush_before_backup=true) avoids it.
+  std::shared_ptr<LiveFilesCapture> capture;
+  if (UsesBlobDirectWriteWithLockHeld()) {
+    capture = std::make_shared<LiveFilesCapture>();
+    capture->for_subset_checkpoint = cf_subset;
+    Status capture_s = CaptureLiveFilesForBlobDirectWrite(capture);
+    if (!capture_s.ok()) {
+      ReleaseLiveFilesCaptureWithLockHeld(capture.get());
+      mutex_.Unlock();
+      return capture_s;
     }
+    flush_memtable = true;
+  } else if (flush_memtable) {
+    const bool wal_locked = !lock_wal_owner_thread_id_counts_.empty();
     if (wal_locked && !has_unpersisted_data_.load(std::memory_order_relaxed)) {
       ROCKS_LOG_INFO(
           immutable_db_options_.info_log,
@@ -460,9 +688,24 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
       }
     }
   }
+  // Releases the captured Versions on every return below that holds the DB
+  // mutex. The capture is released before the mutex is unlocked.
+  auto release_capture = [&]() {
+    if (capture != nullptr) {
+      ReleaseLiveFilesCaptureWithLockHeld(capture.get());
+    }
+  };
 
   // Make a set of all of the live table and blob files
-  for (auto cfd : *versions_->GetColumnFamilySet()) {
+  std::vector<std::pair<ColumnFamilyData*, Version*>> live_versions;
+  if (capture != nullptr) {
+    live_versions = capture->versions;
+  } else {
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      live_versions.emplace_back(cfd, cfd->current());
+    }
+  }
+  for (const auto& [cfd, version] : live_versions) {
     if (cfd->IsDropped()) {
       continue;
     }
@@ -475,10 +718,12 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
       unseen_include_cf_ids.erase(cfd->GetID());
     }
     if (pin_request != nullptr) {
-      pinned_versions.push_back(cfd->current());
+      // Pin the Version whose files are listed: the captured Version with blob
+      // direct write, which can be older than cfd->current().
+      pinned_versions.push_back(version);
     }
     const size_t first_result_of_cf = results.size();
-    VersionStorageInfo& vsi = *cfd->current()->storage_info();
+    VersionStorageInfo& vsi = *version->storage_info();
     auto& cf_paths = cfd->ioptions().cf_paths;
 
     auto GetDir = [&](size_t path_id) { return CfPathDir(cf_paths, path_id); };
@@ -543,6 +788,7 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   // drop; either way the checkpoint would silently omit it, violating the
   // caller's contract that the checkpoint contains the requested CFs.
   if (cf_subset && !unseen_include_cf_ids.empty()) {
+    release_capture();
     mutex_.Unlock();
     return Status::InvalidArgument(
         "Requested column family id was not live at checkpoint time");
@@ -577,19 +823,43 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   }
 
   // Capture some final info before releasing mutex
-  const uint64_t manifest_number = versions_->manifest_file_number();
-  uint64_t manifest_size = versions_->manifest_file_size();
+  const uint64_t manifest_number = capture != nullptr
+                                       ? capture->manifest_number
+                                       : versions_->manifest_file_number();
+  uint64_t manifest_size = capture != nullptr ? capture->manifest_size
+                                              : versions_->manifest_file_size();
+  // A subset checkpoint uses the captured append boundary only if it excludes
+  // a column family. Read the status here in any case, so it is checked.
+  bool capture_append_ok = true;
+  if (capture != nullptr && capture->manifest_append_status.has_value()) {
+    capture_append_ok = capture->manifest_append_status->ok();
+  }
   if (cf_subset && !excluded_cf_ids->empty()) {
-    Status manifest_s = versions_->GetManifestAppendBoundary(&manifest_size);
+    Status manifest_s;
+    if (capture != nullptr) {
+      assert(capture->manifest_append_status.has_value());
+      if (!capture_append_ok) {
+        manifest_s = *capture->manifest_append_status;
+      }
+      manifest_size = capture->manifest_append_boundary;
+    } else {
+      manifest_s = versions_->GetManifestAppendBoundary(&manifest_size);
+    }
     if (!manifest_s.ok()) {
+      release_capture();
       mutex_.Unlock();
       return manifest_s;
     }
   }
+  release_capture();
   const uint64_t options_number = versions_->options_file_number();
-  const uint64_t min_log_num = MinLogNumberToKeep();
+  // With blob direct write, the copy gets only the WALs of the capture, and
+  // only with allow_2pc (see CaptureLiveFilesForBlobDirectWrite()).
+  const uint64_t min_log_num =
+      capture != nullptr ? capture->min_wal_number : MinLogNumberToKeep();
   // Ensure consistency with manifest for track_and_verify_wals_in_manifest
-  const uint64_t max_log_num = cur_wal_number_;
+  const uint64_t max_log_num =
+      capture != nullptr ? capture->wal_end - 1 : cur_wal_number_;
 
   if (options_number != 0) {
     // A concurrent SetOptions() may otherwise delete this OPTIONS file before
@@ -731,6 +1001,12 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   // Link WAL files. Copy exact size of last one because it is the only one
   // that has changes after the last flush.
   auto wal_dir = immutable_db_options_.GetWalDir();
+  // With blob direct write and without allow_2pc, the copy has every value in
+  // its files (see CaptureLiveFilesForBlobDirectWrite()) and gets no WAL.
+  if (capture != nullptr &&
+      (!immutable_db_options_.allow_2pc || capture->wal_end <= min_log_num)) {
+    wal_count = 0;
+  }
   for (size_t i = 0; s.ok() && i < wal_count; ++i) {
     if ((live_wal_files[i]->Type() == kAliveLogFile) &&
         (!flush_memtable || live_wal_files[i]->LogNumber() >= min_log_num) &&

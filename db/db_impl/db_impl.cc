@@ -33,6 +33,7 @@
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_write_batch_transformer.h"
 #include "db/builder.h"
 #include "db/coalescing_iterator.h"
 #include "db/compaction/compaction_job.h"
@@ -886,9 +887,10 @@ void DBImpl::CancelAllBackgroundWork(bool wait) {
   s.PermitUncheckedError();
 
   InstrumentedMutexLock l(&mutex_);
-  // Blob direct-write relies on clean shutdown flushes to register live blob
-  // files in MANIFEST before close. WAL recovery of unregistered files is out
-  // of scope in v1.
+  // Blob direct write flushes all column families at shutdown, even with
+  // avoid_flush_during_shutdown, so that its blob files are in the MANIFEST
+  // when the DB closes. After a crash, WAL replay reads the values from blob
+  // files that are not in the MANIFEST (see BlobDirectWriteRecoveryResolver).
   const bool force_flush_for_blob_direct_write =
       HasAnyBlobDirectWriteColumnFamilyWithLockHeld();
   const bool flush_for_unpersisted_data =
@@ -7677,6 +7679,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
     input_version->Ref();
     status = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                     &mutex_, directories_.GetDbDir());
+    ++external_file_change_count_;
     if (status.ok()) {
       InstallSuperVersionAndScheduleWork(
           cfd, job_context.superversion_contexts.data(),
@@ -9410,6 +9413,7 @@ Status DBImpl::CommitFileIngestionHandles(
           directories_.GetDbDir(), false /* new_descriptor_log */,
           nullptr /* new_cf_options */, manifest_wcbs, {} /* pre_cb */,
           max_file_opening_threads);
+      ++external_file_change_count_;
       // Record the ingestion's Version in the column family before the
       // sequence numbers below are published. A read uses it to tell if its
       // SuperVersion has the ingested files, and gets the current
@@ -9722,6 +9726,7 @@ Status DBImpl::CreateColumnFamilyWithImport(
             edit->HasLastSequence() ? edit->GetLastSequence() : 0;
         status = versions_->LogAndApply(cfd, read_options, write_options, edit,
                                         &mutex_, directories_.GetDbDir());
+        ++external_file_change_count_;
         if (status.ok()) {
           InstallSuperVersionForConfigChange(cfd, &sv_context);
           // The memtable of the new column family was created before the

@@ -90,6 +90,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class Arena;
 class ArenaWrappedDBIter;
+class BlobDirectWriteRecoveryResolver;
 class Cleanable;
 class FileIngestionHandleImpl;
 class SameFileBlobReader;
@@ -248,8 +249,13 @@ struct DBOpenLogRecordReadReporter : public log::Reader::Reporter {
 
   uint64_t GetCorruptedLogNumber() const { return corrupted_wal_number_; }
 
+  // True if Corruption() was called, also when the error is ignored
+  // (`status` is null), so some bytes or records of the WAL were dropped.
+  bool CorruptionReported() const { return corruption_reported_; }
+
  private:
   uint64_t corrupted_wal_number_ = kMaxSequenceNumber;
+  bool corruption_reported_ = false;
 };
 
 // While DB is the public interface of RocksDB, and DBImpl is the actual
@@ -2335,10 +2341,10 @@ class DBImpl : public DB
   //     SyncWAL():    [blob sync] ...................... [WAL fsync]
   //     write group:              [blob append][WAL append]
   //
-  //   The sync does not cover such a record: the WAL fsync can make the
-  //   record durable while its blob bytes are not synced. After a power loss,
-  //   a read of that key after recovery can then fail. In this race,
-  //   PrepareForSync() saved the WAL size from before the blob sync.
+  //   The sync does not cover such a record: the WAL fsync can make the record
+  //   durable while its blob bytes are not synced. After a power loss, WAL
+  //   recovery then treats the record as corrupted (see wal_recovery_mode). In
+  //   this race, PrepareForSync() saved the WAL size from before the blob sync.
   //   MarkLogsSynced() records that size, so the WAL stays in `logs_` and
   //   eligible for another sync until a later sync covers the append. A flush
   //   that runs the sync of closed WALs syncs that WAL, and the blob files
@@ -2568,6 +2574,7 @@ class DBImpl : public DB
   // Returns true if any BDW column family still owns blob files that have not
   // yet been made visible through MANIFEST. Requires `mutex_` held.
   bool HasInFlightBlobDirectWriteFilesWithLockHeld();
+
   // Creates and attaches the per-CF blob direct-write partition manager when
   // the column family is opened with the feature enabled.
   void MaybeInitBlobDirectWriteColumnFamily(
@@ -2731,6 +2738,77 @@ class DBImpl : public DB
           job_id(jid) {}
   };
 
+  // The live files of a checkpoint or backup in a DB with blob direct write
+  // (see the comment of CaptureLiveFilesForBlobDirectWrite() in
+  // db_filesnapshot.cc). The atomic flush that the checkpoint starts fills it
+  // in when it installs its result, in the same DB mutex section, so that a
+  // later flush cannot change what the checkpoint copies. All fields are
+  // protected by `mutex_`.
+  struct LiveFilesCapture {
+    // Set by the checkpoint when it stops waiting. After that, the flush does
+    // not capture anything.
+    bool abandoned = false;
+    bool captured = false;
+    // The current Version of each live column family at the capture, with a
+    // reference on the Version and on the column family. The checkpoint
+    // releases them.
+    std::vector<std::pair<ColumnFamilyData*, Version*>> versions;
+    uint64_t manifest_number = 0;
+    uint64_t manifest_size = 0;
+    // Set by a subset checkpoint, which needs the MANIFEST append boundary.
+    bool for_subset_checkpoint = false;
+    // VersionSet::GetManifestAppendBoundary() at the capture. Only set for a
+    // subset checkpoint, which reads it.
+    std::optional<Status> manifest_append_status;
+    uint64_t manifest_append_boundary = 0;
+    // With allow_2pc, the checkpoint also copies the WALs with numbers from
+    // `min_wal_number` (MinLogNumberToKeep() at the capture) up to, but not
+    // including, `wal_end` (the current WAL right after the memtable switch
+    // of the atomic flush). Every record in them was written before the
+    // flush.
+    uint64_t min_wal_number = 0;
+    uint64_t wal_end = 0;
+    // The memtable ID of each live column family (by column family ID) right
+    // after the memtable switch of the checkpoint's atomic flush, and whether
+    // it was recorded. The files are captured only while each live column
+    // family's earliest unflushed memtable is still that memtable (see
+    // CaptureLiveFilesWithLockHeld()).
+    bool switch_recorded = false;
+    std::vector<std::pair<uint32_t, uint64_t>> switch_memtable_ids;
+    // external_file_change_count_ right after the switch.
+    uint64_t switch_external_file_change_count = 0;
+  };
+
+  // Returns true if a live column family has blob direct write on.
+  // REQUIRES: mutex_ held.
+  bool UsesBlobDirectWriteWithLockHeld();
+
+  // For a checkpoint or backup in a DB with blob direct write: flushes all
+  // column families atomically and fills in `capture` at the install of that
+  // flush (see the comment at its definition). Returns NotSupported while
+  // LockWAL() is held and for a read-only DB with data in its memtables, and
+  // Busy if other flush jobs keep taking the memtables of its flush.
+  // REQUIRES: mutex_ held. Can release and reacquire it.
+  Status CaptureLiveFilesForBlobDirectWrite(
+      const std::shared_ptr<LiveFilesCapture>& capture);
+
+  // Records in `capture` the state right after the memtable switch of the
+  // checkpoint's atomic flush: the current WAL number (wal_end) and the
+  // memtable ID of each live column family. Does nothing if `capture` is
+  // already captured.
+  // REQUIRES: mutex_ held, and the caller is in the write thread.
+  void RecordLiveFilesCaptureSwitchWithLockHeld(LiveFilesCapture* capture);
+
+  // Fills in `capture` from the current state, unless it is abandoned or
+  // already captured, or the files are not the DB at the switch point (see
+  // the definition).
+  // REQUIRES: mutex_ held.
+  void CaptureLiveFilesWithLockHeld(LiveFilesCapture* capture);
+
+  // Releases the references that `capture` holds and marks it abandoned.
+  // REQUIRES: mutex_ held.
+  void ReleaseLiveFilesCaptureWithLockHeld(LiveFilesCapture* capture);
+
   // Argument required by background flush thread.
   struct BGFlushArg {
     BGFlushArg()
@@ -2759,6 +2837,8 @@ class DBImpl : public DB
     FlushReason flush_reason_;
     // Whether this flush should use atomic flush code path.
     bool atomic_flush_ = false;
+    // See FlushRequest::live_files_capture.
+    std::shared_ptr<LiveFilesCapture> live_files_capture_;
   };
 
   // Argument passed to flush thread.
@@ -2903,8 +2983,8 @@ class DBImpl : public DB
   void DeleteObsoleteFileImpl(int job_id, const std::string& fname,
                               const std::string& path_to_sync, FileType type,
                               uint64_t number);
-  // Returns true when a blob file must be preserved because it is still
-  // tracked by blob direct write or is still footer-less on disk.
+  // Returns true when the purge must keep a blob file that is not in the
+  // MANIFEST. See the lifecycle comment at `wal_replay_blob_files_`.
   bool ShouldKeepBlobFileDuringPurge(uint64_t number,
                                      const std::string& blob_file_path);
 
@@ -2980,6 +3060,56 @@ class DBImpl : public DB
                          bool is_retry, bool* corrupted_wal_found,
                          RecoveryContext* recovery_ctx);
 
+  // After replay dropped a record whose blob value cannot be read, and a
+  // recovered prepared transaction (allow_2pc) keeps the WAL of that record
+  // live after the forced flush, adds a WAL replay cutoff (WalReplayCutoff) to
+  // the recovery edit in `recovery_ctx`, so that a later open replays that WAL
+  // only up to the dropped record. Returns NotSupported in that case unless
+  // paranoid_checks is on and wal_recovery_mode is kPointInTimeRecovery or
+  // kTolerateCorruptedTailRecords.
+  // REQUIRES: mutex_ held, read-write open.
+  Status MaybeAddWalReplayCutoff(const std::vector<uint64_t>& wal_numbers,
+                                 bool* corrupted_wal_found,
+                                 RecoveryContext* recovery_ctx);
+
+  // When there are WALs to replay, creates `blob_recovery_resolver_` (see
+  // BlobDirectWriteRecoveryResolver) in three cases, for a read-write and a
+  // read-only open: (1) recovery finds unregistered blob files, (2) a live
+  // column family has enable_blob_direct_write on, or (3) a live column family
+  // has enable_blob_files on or blob files in its Version.
+  // Whether a missing blob file is reported as corrupted is decided for each
+  // reference, by the column family that owns it (see
+  // BlobDirectWriteRecoveryResolver::CheckBlobIndex()).
+  // MaybeUpdateNextFileNumber() has already moved the next file number past
+  // the unregistered files, so a flush during recovery cannot reuse their
+  // numbers.
+  // To find those files without listing a directory again, a read-write open
+  // uses the data files that MaybeUpdateNextFileNumber() found in
+  // `recovery_ctx`. A read-only open does not run MaybeUpdateNextFileNumber(),
+  // and its blob discovery adds no directory listing. It reuses
+  // `files_in_wal_dir`, the listing of
+  // the WAL directory that recovery already has, for a blob directory that is
+  // the WAL directory. For other files, the resolver looks each one up on disk
+  // when a record refers to it.
+  // REQUIRES: mutex_ held.
+  Status MaybeCreateBlobRecoveryResolver(
+      const std::vector<std::string>& files_in_wal_dir, bool read_only,
+      const RecoveryContext* recovery_ctx);
+
+  // If `status` is OK and the DB is not read-only, sets
+  // `wal_replay_blob_files_` to unregistered blob files
+  // of `blob_recovery_resolver_` and `wal_replay_blob_files_wal_number_` to
+  // `max_wal_number`, the highest-numbered WAL in the recovery list. If replay
+  // processed every record, it adds only the files that a replayed record
+  // referred to. Otherwise (for example, a WAL filter returned kStopReplay) it
+  // adds every unregistered file, because a later open that replays further
+  // can need them. Then it logs how many values were resolved and destroys the
+  // resolver. A read-only DB deletes no files, so it does not record the
+  // list.
+  // REQUIRES: mutex_ held.
+  void FinishBlobRecoveryResolver(bool read_only, const Status& status,
+                                  uint64_t max_wal_number);
+
   void SetupLogFilesRecovery(
       const std::vector<uint64_t>& wal_numbers,
       std::unordered_map<int, VersionEdit>* version_edits, int* job_id,
@@ -3014,6 +3144,17 @@ class DBImpl : public DB
                              Status* const reporter_status,
                              DBOpenLogRecordReadReporter* reporter,
                              std::unique_ptr<log::Reader>& reader);
+
+  // Returns true if the MANIFEST shows that the WAL record of WAL `wal_number`
+  // that ends at byte `record_end` was synced:
+  // track_and_verify_wals_in_manifest is on, and the MANIFEST records a synced
+  // size of that WAL that is at least `record_end`. The MANIFEST records a
+  // synced size only for a WAL that was closed when it was synced, so false
+  // does not mean that the record was not synced. Recovery uses it to fail the
+  // open instead of dropping a synced record whose blob value is lost (see
+  // ProcessLogRecord()). REQUIRES: mutex_ held.
+  bool IsWalRecordSyncedPerManifest(uint64_t wal_number,
+                                    uint64_t record_end) const;
   Status ProcessLogRecord(
       Slice record, const std::unique_ptr<log::Reader>& reader,
       const UnorderedMap<uint32_t, size_t>& running_ts_sz, uint64_t wal_number,
@@ -3170,11 +3311,14 @@ class DBImpl : public DB
                            FlushReason flush_reason, bool entered_write_thread,
                            WriteThreadJoinMode join_mode, bool* made_progress);
 
+  // `live_files_capture`, if not null, goes into the flush request (see
+  // FlushRequest::live_files_capture).
   Status AtomicFlushMemTablesImpl(
       const FlushOptions& options, FlushReason flush_reason,
       const autovector<ColumnFamilyData*>& provided_candidate_cfds,
       bool entered_write_thread, WriteThreadJoinMode join_mode,
-      bool* made_progress);
+      bool* made_progress,
+      const std::shared_ptr<LiveFilesCapture>& live_files_capture);
 
   // REQUIRES: mutex locked and write queues drained up to the recovery flush
   // fence that is about to switch memtables.
@@ -3556,6 +3700,9 @@ class DBImpl : public DB
     // processing or discarding the request.
     std::unordered_map<ColumnFamilyData*, uint64_t>
         cfd_to_max_mem_id_to_persist;
+    // Set for the atomic flush of a checkpoint or backup in a DB with blob
+    // direct write. The flush fills it in when it installs its result.
+    std::shared_ptr<LiveFilesCapture> live_files_capture;
 
 #ifndef NDEBUG
     int reschedule_count = 1;
@@ -4638,6 +4785,95 @@ class DBImpl : public DB
   // SyncBlobDirectWriteFiles() walks it instead of all column families.
   // Protected by `mutex_`.
   std::vector<ColumnFamilyData*> blob_direct_write_cfds_;
+
+  // Rewrites WAL records that point into unregistered blob files (see
+  // BlobDirectWriteRecoveryResolver). Set only while RecoverLogFiles() runs.
+  std::unique_ptr<BlobDirectWriteRecoveryResolver> blob_recovery_resolver_;
+
+  // Unregistered blob files (see BlobDirectWriteRecoveryResolver) that
+  // recovery keeps (see FinishBlobRecoveryResolver()), or null. The set is
+  // immutable once recovery built it and is shared with purge jobs (see
+  // JobContext::wal_replay_blob_files), so a purge checks it without the DB
+  // mutex. All its files are kept while the WAL with number
+  // wal_replay_blob_files_wal_number_ is live. A DB instance recovers its WALs
+  // once, so there is one set and one WAL number. The pointer is protected by
+  // `mutex_`. BlobDirectWriteRecoveryResolver gives a size estimate.
+  //
+  // Lifecycle of unregistered blob files. This is the one place that
+  // describes when such a file is kept or deleted:
+  //
+  //   numbers: [ earlier sessions + recovery ) [ created after recovery ...
+  //            first_file_number_after_recovery_ ^
+  //   The purge checks a blob file that is not in the MANIFEST in this order:
+  //   0. kept by the normal purge rules (for example, a number at or above
+  //      the smallest pending output number, or a file that a manager listed
+  //      when FindObsoleteFiles() ran)                  -> kept
+  //   1. in wal_replay_blob_files_, and
+  //      wal_replay_blob_files_wal_number_ is live      -> kept
+  //   2. tracked by a blob direct write manager         -> kept
+  //   3. number < first_file_number_after_recovery_     -> deleted, without a
+  //                                                        footer check
+  //   4. number >= first_file_number_after_recovery_:
+  //      footer missing or invalid, or the footer read
+  //      fails other than with path not found           -> kept (it can still
+  //                                                        be open for writing)
+  //      otherwise                                      -> deleted
+  //
+  // 1. At a read-write open, MaybeUpdateNextFileNumber() moves the next file
+  //    number past every file in the DB directories (the DB path, db_paths
+  //    and cf_paths), so every unregistered blob file has a number below
+  //    first_file_number_after_recovery_.
+  // 2. When the open has WAL files to replay, MaybeCreateBlobRecoveryResolver()
+  //    finds the unregistered blob files, and WAL replay reads values from
+  //    some of them. If the open succeeds and is not read-only,
+  //    FinishBlobRecoveryResolver() records the files that a replayed record
+  //    referred to here, and the highest-numbered WAL in the recovery list in
+  //    wal_replay_blob_files_wal_number_.
+  //    If replay stopped early or left references unchecked (an unread WAL,
+  //    dropped records or bytes, or a value that could not be read), it
+  //    records every unregistered file it found, so that a later open can
+  //    replay those records. The set protects the files while the
+  //    highest-numbered WAL in the recovery list is live, also when this open
+  //    skipped that WAL.
+  // 3. FindObsoleteFiles() keeps the recorded files while
+  //    wal_replay_blob_files_wal_number_ >= MinLogNumberToKeep(). That WAL
+  //    number is an upper bound, not the WAL that refers to a file: the
+  //    reference can come from an older WAL in the recovery list. For
+  //    example, if the list ends at WAL 42, the set can hold a blob file that
+  //    only WAL 40 refers to, even if replay stopped before WAL 42. Keeping
+  //    the whole set until WAL 42 is obsolete is simple and safe, because
+  //    every WAL in the list is then obsolete too. FindObsoleteFiles() pins
+  //    the set in job_context->wal_replay_blob_files, whose files the purge
+  //    never deletes. Once MinLogNumberToKeep() is past WAL 42, it moves the
+  //    set to the job (job_context->retired_wal_replay_blob_files), which
+  //    releases it without the DB mutex.
+  // 4. The next full obsolete-file scan deletes an unregistered file of an
+  //    earlier session that is not recorded here:
+  //    ShouldKeepBlobFileDuringPurge() does not keep it, because its number
+  //    is below first_file_number_after_recovery_.
+  std::shared_ptr<const UnorderedSet<uint64_t>> wal_replay_blob_files_;
+  // See `wal_replay_blob_files_`. Protected by `mutex_`.
+  uint64_t wal_replay_blob_files_wal_number_ = 0;
+
+  // Counts the installs that add or remove SST files outside a flush or
+  // compaction: IngestExternalFiles(), DeleteFilesInRanges() (also used by
+  // ClipColumnFamily()) and CreateColumnFamilyWithImport(). A checkpoint of a
+  // DB with blob direct write captures its files only if no such install ran
+  // after its memtable switch (see CaptureLiveFilesWithLockHeld()): an
+  // ingested file can hold a write that comes after a write still in a
+  // memtable. Each install bumps it right after its LogAndApply() returns,
+  // which is in the same DB mutex section as the install. Protected by
+  // `mutex_`.
+  uint64_t external_file_change_count_ = 0;
+
+  // The next file number after WAL recovery finished. Files with a smaller
+  // number come from earlier sessions or from the recovery of this open. The
+  // purge uses this to tell such files from files that may still be open for
+  // writing. The purge rule affects only files that are not in the MANIFEST,
+  // so recovery flush outputs are safe. See the lifecycle comment at
+  // `wal_replay_blob_files_`. Set once in Recover(), then read under
+  // `mutex_`.
+  uint64_t first_file_number_after_recovery_ = 0;
 
   // if an attempt was made to flush all column families that
   // the oldest log depends on but uncommitted data in the oldest
