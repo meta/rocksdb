@@ -257,6 +257,8 @@ void LRUCacheShard::LRU_Remove(LRUHandle* e) {
 void LRUCacheShard::LRU_Insert(LRUHandle* e) {
   assert(e->next == nullptr);
   assert(e->prev == nullptr);
+  e->SetWasInLRU();
+  e->SetUsefulRelease(false);
   if (high_pri_pool_ratio_ > 0 && (e->IsHighPri() || e->HasHit())) {
     // Inset "e" to head of LRU list.
     e->next = &lru_;
@@ -292,6 +294,54 @@ void LRUCacheShard::LRU_Insert(LRUHandle* e) {
       lru_low_pri_ = e;
     }
     lru_bottom_pri_ = e;
+  }
+  lru_usage_ += e->total_charge;
+}
+
+void LRUCacheShard::LRU_InsertAtTail(LRUHandle* e) {
+  assert(e->next == nullptr);
+  assert(e->prev == nullptr);
+  assert(e->WasInLRU());
+  e->SetUsefulRelease(false);
+  if (e->InHighPriPool() && high_pri_pool_ratio_ > 0) {
+    // Re-insert "e" at the tail (oldest end) of high-pri pool.
+    e->next = lru_low_pri_->next;
+    e->prev = lru_low_pri_;
+    e->prev->next = e;
+    e->next->prev = e;
+    e->SetInHighPriPool(true);
+    e->SetInLowPriPool(false);
+    high_pri_pool_usage_ += e->total_charge;
+    MaintainPoolSize();
+  } else if ((e->InLowPriPool() || e->InHighPriPool()) &&
+             low_pri_pool_ratio_ > 0) {
+    // Re-insert "e" at the tail (oldest end) of low-pri pool.
+    e->next = lru_bottom_pri_->next;
+    e->prev = lru_bottom_pri_;
+    e->prev->next = e;
+    e->next->prev = e;
+    if (lru_low_pri_ == lru_bottom_pri_) {
+      lru_low_pri_ = e;
+    }
+    e->SetInHighPriPool(false);
+    e->SetInLowPriPool(true);
+    low_pri_pool_usage_ += e->total_charge;
+    MaintainPoolSize();
+  } else {
+    // Re-insert "e" at the tail (oldest end) of bottom-pri pool (oldest in
+    // LRU).
+    e->next = lru_.next;
+    e->prev = &lru_;
+    e->prev->next = e;
+    e->next->prev = e;
+    if (lru_bottom_pri_ == &lru_) {
+      if (lru_low_pri_ == &lru_) {
+        lru_low_pri_ = e;
+      }
+      lru_bottom_pri_ = e;
+    }
+    e->SetInHighPriPool(false);
+    e->SetInLowPriPool(false);
   }
   lru_usage_ += e->total_charge;
 }
@@ -443,7 +493,6 @@ LRUHandle* LRUCacheShard::Lookup(const Slice& key, uint32_t hash,
       LRU_Remove(e);
     }
     e->Ref();
-    e->SetHit();
   }
   return e;
 }
@@ -470,7 +519,7 @@ void LRUCacheShard::SetLowPriorityPoolRatio(double low_pri_pool_ratio) {
   MaintainPoolSize();
 }
 
-bool LRUCacheShard::Release(LRUHandle* e, bool /*useful*/,
+bool LRUCacheShard::Release(LRUHandle* e, bool useful,
                             bool erase_if_last_ref) {
   if (e == nullptr) {
     return false;
@@ -479,6 +528,12 @@ bool LRUCacheShard::Release(LRUHandle* e, bool /*useful*/,
   bool was_in_cache;
   {
     DMutexLock l(mutex_);
+    if (useful) {
+      e->SetUsefulRelease(true);
+      if (e->WasInLRU()) {
+        e->SetHit();
+      }
+    }
     must_free = e->Unref();
     was_in_cache = e->InCache();
     if (must_free && was_in_cache) {
@@ -491,7 +546,11 @@ bool LRUCacheShard::Release(LRUHandle* e, bool /*useful*/,
         e->SetInCache(false);
       } else {
         // Put the item back on the LRU list, and don't free it.
-        LRU_Insert(e);
+        if (e->WasInLRU() && !e->UsefulRelease()) {
+          LRU_InsertAtTail(e);
+        } else {
+          LRU_Insert(e);
+        }
         must_free = false;
       }
     }
