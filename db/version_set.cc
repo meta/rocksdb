@@ -5752,6 +5752,9 @@ struct VersionSet::ManifestWriter {
   const autovector<VersionEdit*>& edit_list;
   const std::function<void(const Status&)> manifest_write_callback;
   int max_file_opening_threads;
+  // Set for the writers of a LogAndApplyFlushResults() call
+  const WalEditToFill* wal_edit_to_fill = nullptr;
+  const ReadOnlyMemTable* newest_committed_memtable = nullptr;
 
   explicit ManifestWriter(
       InstrumentedMutex* mu, ColumnFamilyData* _cfd,
@@ -5773,6 +5776,10 @@ struct VersionSet::ManifestWriter {
 
   bool IsAllVersionIndependentEdits() const {
     for (const auto& e : edit_list) {
+      if (wal_edit_to_fill != nullptr && e == wal_edit_to_fill->wal_edit) {
+        // Filled in later, with WAL fields only
+        continue;
+      }
       if (!e->IsWalManipulation() && !e->IsOptionsFileManipulation()) {
         return false;
       }
@@ -6303,6 +6310,7 @@ Status VersionSet::ProcessManifestWrites(
     auto it = manifest_writers_.cbegin();
     size_t group_start = std::numeric_limits<size_t>::max();
     Status batch_apply_status;
+    BatchUpdates batch_updates;
     for (;;) {
       assert(!(*it)->edit_list.front()->IsColumnFamilyManipulation());
       last_writer = *it;
@@ -6353,7 +6361,12 @@ Status VersionSet::ProcessManifestWrites(
         // TODO(yanqin) maybe consider unordered_map
         Version* version = nullptr;
         VersionBuilder* builder = nullptr;
-        for (int i = 0; i != static_cast<int>(versions.size()); ++i) {
+        // WAL and OPTIONS protocol manipulations do not change LSM Versions.
+        const bool version_independent =
+            last_writer->IsAllVersionIndependentEdits();
+        for (int i = 0;
+             !version_independent && i != static_cast<int>(versions.size());
+             ++i) {
           uint32_t cf_id = last_writer->cfd->GetID();
           if (versions[i]->cfd()->GetID() == cf_id) {
             version = versions[i];
@@ -6366,8 +6379,7 @@ Status VersionSet::ProcessManifestWrites(
           }
         }
         if (version == nullptr) {
-          // WAL and OPTIONS protocol manipulations do not change LSM Versions.
-          if (!last_writer->IsAllVersionIndependentEdits()) {
+          if (!version_independent) {
             version = new Version(
                 last_writer->cfd, this, file_options_,
                 last_writer->cfd ? last_writer->cfd->GetLatestMutableCFOptions()
@@ -6378,15 +6390,25 @@ Status VersionSet::ProcessManifestWrites(
                 last_writer->cfd, last_writer->cfd->current()));
             builder = builder_guards.back()->version_builder();
           }
-          assert(last_writer->IsAllVersionIndependentEdits() || builder);
-          assert(last_writer->IsAllVersionIndependentEdits() || version);
+          assert(version_independent || builder);
+          assert(version_independent || version);
           TEST_SYNC_POINT_CALLBACK(
               "VersionSet::ProcessManifestWrites:NewVersion", version);
+        }
+        const WalEditToFill* wal_edit_to_fill = last_writer->wal_edit_to_fill;
+        if (last_writer->newest_committed_memtable != nullptr) {
+          batch_updates.newest_committed_memtables.push_back(
+              last_writer->newest_committed_memtable);
         }
         const Comparator* ucmp = last_writer->cfd->user_comparator();
         assert(ucmp);
         std::optional<size_t> edit_ts_sz = ucmp->timestamp_size();
         for (const auto& e : last_writer->edit_list) {
+          if (wal_edit_to_fill != nullptr && e == wal_edit_to_fill->wal_edit) {
+            // A crash can leave a prefix of the batch in the MANIFEST, so this
+            // reflects only the edits before it.
+            FillWalEdit(*wal_edit_to_fill, &batch_updates);
+          }
           if (e->IsInAtomicGroup()) {
             if (batch_edits.empty() || !batch_edits.back()->IsInAtomicGroup() ||
                 (batch_edits.back()->IsInAtomicGroup() &&
@@ -6400,6 +6422,10 @@ Status VersionSet::ProcessManifestWrites(
                                                  &max_last_sequence, mu);
           if (!batch_apply_status.ok()) {
             break;  // inner for-`e` loop
+          }
+          if (e->HasLogNumber()) {
+            batch_updates.log_numbers.emplace_back(last_writer->cfd,
+                                                   e->GetLogNumber());
           }
           batch_edits.push_back(e);
           batch_edits_ts_sz.push_back(edit_ts_sz);
@@ -6954,7 +6980,70 @@ Status VersionSet::LogAndApply(
                          edit_lists, mu, dir_contains_current_file,
                          new_descriptor_log, new_cf_options,
                          /*new_cf_options_are_sanitized=*/false, manifest_wcbs,
-                         pre_cb, max_file_opening_threads);
+                         pre_cb, max_file_opening_threads,
+                         /*wal_edit_to_fill=*/nullptr);
+}
+
+Status VersionSet::LogAndApplyFlushResults(
+    const autovector<ColumnFamilyData*>& cfds,
+    const autovector<autovector<VersionEdit*>>& edit_lists,
+    const autovector<const ReadOnlyMemTable*>& newest_committed_memtables,
+    LogsWithPrepTracker* prep_tracker, const ReadOptions& read_options,
+    const WriteOptions& write_options, InstrumentedMutex* mu,
+    FSDirectory* dir_contains_current_file,
+    const std::vector<std::function<void(const Status&)>>& manifest_wcbs) {
+  assert(cfds.size() == edit_lists.size());
+  assert(cfds.size() == newest_committed_memtables.size());
+  assert(manifest_wcbs.empty() || manifest_wcbs.size() == cfds.size());
+  assert(prep_tracker != nullptr || !db_options_->allow_2pc);
+  VersionEdit wal_edit;
+  autovector<ColumnFamilyData*> all_cfds = cfds;
+  all_cfds.push_back(column_family_set_->GetDefault());
+  autovector<autovector<VersionEdit*>> all_edit_lists = edit_lists;
+  all_edit_lists.push_back({&wal_edit});
+  autovector<const ReadOnlyMemTable*> all_newest_committed_memtables =
+      newest_committed_memtables;
+  all_newest_committed_memtables.push_back(nullptr);
+  std::vector<std::function<void(const Status&)>> all_manifest_wcbs =
+      manifest_wcbs;
+  if (!all_manifest_wcbs.empty()) {
+    all_manifest_wcbs.emplace_back();
+  }
+  // As LogAndApply() does when all of its column families are dropped,
+  // without counting the default column family of the WAL edit
+  const auto pre_cb = [&cfds]() {
+    const bool all_dropped =
+        !cfds.empty() &&
+        std::all_of(cfds.begin(), cfds.end(), [](const ColumnFamilyData* cfd) {
+          return cfd->IsDropped();
+        });
+    return all_dropped ? Status::ColumnFamilyDropped() : Status::OK();
+  };
+  const WalEditToFill wal_edit_to_fill{&wal_edit, prep_tracker,
+                                       &all_newest_committed_memtables};
+  return LogAndApplyImpl(all_cfds, read_options, write_options, all_edit_lists,
+                         mu, dir_contains_current_file,
+                         /*new_descriptor_log=*/false,
+                         /*new_cf_options=*/nullptr,
+                         /*new_cf_options_are_sanitized=*/false,
+                         all_manifest_wcbs, pre_cb,
+                         /*max_file_opening_threads=*/1, &wal_edit_to_fill);
+}
+
+Status VersionSet::LogAndApplyMinLogNumberToKeep(
+    LogsWithPrepTracker* prep_tracker, const ReadOptions& read_options,
+    const WriteOptions& write_options, InstrumentedMutex* mu,
+    FSDirectory* dir_contains_current_file) {
+  mu->AssertHeld();
+  assert(prep_tracker != nullptr || !db_options_->allow_2pc);
+  if (ComputeMinLogNumberToKeep(/*batch_updates=*/{}, prep_tracker) <=
+      min_log_number_to_keep()) {
+    return Status::OK();
+  }
+  return LogAndApplyFlushResults(
+      /*cfds=*/{}, /*edit_lists=*/{}, /*newest_committed_memtables=*/{},
+      prep_tracker, read_options, write_options, mu, dir_contains_current_file,
+      /*manifest_wcbs=*/{});
 }
 
 Status VersionSet::LogAndApplyColumnFamilyAddWithSanitizedOptions(
@@ -6972,7 +7061,8 @@ Status VersionSet::LogAndApplyColumnFamilyAddWithSanitizedOptions(
                          /*new_descriptor_log=*/false, &sanitized_options,
                          /*new_cf_options_are_sanitized=*/true,
                          /*manifest_wcbs=*/{}, /*pre_cb=*/{},
-                         /*max_file_opening_threads=*/1);
+                         /*max_file_opening_threads=*/1,
+                         /*wal_edit_to_fill=*/nullptr);
 }
 
 Status VersionSet::LogAndApplyImpl(
@@ -6983,7 +7073,8 @@ Status VersionSet::LogAndApplyImpl(
     bool new_descriptor_log, const ColumnFamilyOptions* new_cf_options,
     bool new_cf_options_are_sanitized,
     const std::vector<std::function<void(const Status&)>>& manifest_wcbs,
-    const std::function<Status()>& pre_cb, int max_file_opening_threads) {
+    const std::function<Status()>& pre_cb, int max_file_opening_threads,
+    const WalEditToFill* wal_edit_to_fill) {
   mu->AssertHeld();
   int num_edits = 0;
   for (const auto& elist : edit_lists) {
@@ -7018,6 +7109,11 @@ Status VersionSet::LogAndApplyImpl(
         manifest_wcbs.empty() ? [](const Status&) {} : manifest_wcbs[i];
     writers.emplace_back(mu, column_family_datas[i], edit_lists[i], wcb,
                          max_file_opening_threads);
+    if (wal_edit_to_fill != nullptr) {
+      writers.back().wal_edit_to_fill = wal_edit_to_fill;
+      writers.back().newest_committed_memtable =
+          (*wal_edit_to_fill->newest_committed_memtables)[i];
+    }
     manifest_writers_.push_back(&writers[i]);
   }
   assert(!writers.empty());
@@ -7118,10 +7214,109 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
   }
 
   // WAL and OPTIONS protocol edits update DB-wide metadata without changing an
-  // LSM Version, so they do not need a VersionBuilder.
+  // LSM Version, so they do not need a VersionBuilder. That includes the WAL
+  // edit of LogAndApplyFlushResults(), which can have no entries.
   assert(builder || edit->IsWalManipulation() ||
-         edit->IsOptionsFileManipulation());
+         edit->IsOptionsFileManipulation() ||
+         (edit->NumEntries() == 0 && edit->HasMinLogNumberToKeep()));
   return builder ? builder->ApplyForManifestWrite(edit) : Status::OK();
+}
+
+uint64_t VersionSet::LogNumberAfterBatch(
+    const ColumnFamilyData& cfd, const BatchLogNumbers& batch_log_numbers) {
+  uint64_t log_number = cfd.GetLogNumber();
+  for (const std::pair<const ColumnFamilyData*, uint64_t>& entry :
+       batch_log_numbers) {
+    if (entry.first == &cfd) {
+      log_number = std::max(log_number, entry.second);
+    }
+  }
+  return log_number;
+}
+
+namespace {
+// Whether the mutable memtable of `cfd` is empty and its immutable memtables
+// are all committed, up to and including one in `newest_committed_memtables`.
+// A write still on its way into the mutable memtable is in the current WAL or
+// a newer one (see VersionSet::SetCurrentWalNumber()).
+// REQUIRES: DB mutex held.
+bool AllMemTablesEmptyOrCommitted(
+    ColumnFamilyData* cfd,
+    const autovector<const ReadOnlyMemTable*>& newest_committed_memtables) {
+  return cfd->mem()->IsEmpty() &&
+         !cfd->imm()->HasMemTableNotCommitted(newest_committed_memtables);
+}
+}  // namespace
+
+uint64_t VersionSet::ComputeMinLogNumberToKeep(
+    const BatchUpdates& batch_updates,
+    LogsWithPrepTracker* prep_tracker) const {
+  const bool allow_2pc = db_options_->allow_2pc;
+  // Check the WALs of outstanding prepared transactions before the memtables,
+  // because a committing transaction moves from the former to the latter
+  // without the DB mutex.
+  const uint64_t min_log_in_prep_tracker =
+      allow_2pc ? prep_tracker->FindMinLogContainingOutstandingPrep() : 0;
+  uint64_t min_log_number_to_keep = std::numeric_limits<uint64_t>::max();
+  // For prepared sections, 0 means none
+  const auto update_min_with_prep_log =
+      [&min_log_number_to_keep](uint64_t prep_log) {
+        if (prep_log != 0 && prep_log < min_log_number_to_keep) {
+          min_log_number_to_keep = prep_log;
+        }
+      };
+  for (ColumnFamilyData* cfd : *column_family_set_) {
+    // It's safe to ignore dropped column families here:
+    // cfd->IsDropped() becomes true after the drop is persisted in MANIFEST.
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    const uint64_t log_number =
+        LogNumberAfterBatch(*cfd, batch_updates.log_numbers);
+    // Not persisted as the column family's log number: point-in-time recovery
+    // treats a column family log number past the WAL where replay stopped as
+    // an inconsistency, so a persisted log number must not pass a WAL that
+    // might not be synced. min_log_number_to_keep can, because recovery does
+    // not read the WALs below it.
+    const uint64_t log_number_to_keep =
+        cur_wal_number_ != 0 &&
+                AllMemTablesEmptyOrCommitted(
+                    cfd, batch_updates.newest_committed_memtables)
+            ? std::max(log_number, cur_wal_number_)
+            : log_number;
+    min_log_number_to_keep =
+        std::min(min_log_number_to_keep, log_number_to_keep);
+    if (allow_2pc) {
+      // Unflushed data of a committed transaction needs the WAL of its
+      // prepared section
+      update_min_with_prep_log(
+          cfd->imm()->PrecomputeMinLogContainingPrepSection(
+              batch_updates.newest_committed_memtables));
+      update_min_with_prep_log(cfd->mem()->GetMinLogContainingPrepSection());
+    }
+  }
+  update_min_with_prep_log(min_log_in_prep_tracker);
+  return min_log_number_to_keep;
+}
+
+void VersionSet::FillWalEdit(const WalEditToFill& wal_edit_to_fill,
+                             BatchUpdates* batch_updates) const {
+  // Never lower than an earlier record, in this MANIFEST write or an earlier
+  // one, although every reader keeps the maximum: a column family counted as
+  // needing only the current WAL can get a write, and then counts with its
+  // older log number again.
+  const uint64_t earlier_in_batch = batch_updates->min_log_number_to_keep;
+  const uint64_t new_min_log_number_to_keep = std::max(
+      {ComputeMinLogNumberToKeep(*batch_updates, wal_edit_to_fill.prep_tracker),
+       min_log_number_to_keep(), earlier_in_batch});
+  batch_updates->min_log_number_to_keep = new_min_log_number_to_keep;
+  VersionEdit* wal_edit = wal_edit_to_fill.wal_edit;
+  wal_edit->SetMinLogNumberToKeep(new_min_log_number_to_keep);
+  if (db_options_->track_and_verify_wals_in_manifest &&
+      new_min_log_number_to_keep >
+          std::max(wals_.GetMinWalNumberToKeep(), earlier_in_batch)) {
+    wal_edit->DeleteWalsBefore(new_min_log_number_to_keep);
+  }
 }
 
 FileOptions VersionSet::GetFileOptionsForManifestWrite() const {

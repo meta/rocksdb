@@ -1112,10 +1112,10 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
       global_edit.SetMinLogNumberToKeep(new_log_num);
       persist_global_edit = true;
     }
-    // Mirror the monotonicity guard in db_impl_files.cc:
-    // PrecomputeWalDeletionEdit emits DeleteWalsBefore only when the
-    // marker actually advances the WalSet's existing min. Skipping
-    // this guard would let a stale-replay edit regress WalSet state.
+    // Mirror the monotonicity guard in VersionSet::FillWalEdit(), which
+    // emits DeleteWalsBefore only when the marker actually advances the
+    // WalSet's existing min. Skipping this guard would let a stale-replay
+    // edit regress WalSet state.
     if (immutable_db_options_.track_and_verify_wals_in_manifest &&
         new_log_num > versions_->GetWalSet().GetMinWalNumberToKeep()) {
       global_edit.DeleteWalsBefore(new_log_num);
@@ -2529,8 +2529,19 @@ Status DBImpl::SetDBOptions(
       if (wal_other_option_changed || wal_size_option_changed) {
         WriteThread::Writer w;
         write_thread_.EnterUnbatched(&w, &mutex_);
-        if (wal_other_option_changed ||
-            wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+        // No LockWAL() can begin while this thread is in the write queue, so
+        // if the WAL is not locked now, it stays unlocked through the switch.
+        if (!lock_wal_owner_thread_id_counts_.empty()) {
+          ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                         "Skipped switching WAL in SetDBOptions() because "
+                         "the WAL is locked (LockWAL())");
+        } else if (wal_other_option_changed ||
+                   wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+          // A write can be in the WAL but not yet in its memtable
+          // (unordered_write). Switching the WAL first must wait for it, or
+          // the switch can advance the log number of its column family past
+          // the WAL that holds it.
+          WaitForPendingWrites();
           Status purge_wal_status = SwitchWAL(&write_context);
           if (!purge_wal_status.ok()) {
             ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -5874,8 +5885,39 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
       WaitForPendingWrites();
-      s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
-                                 &mutex_, directories_.GetDbDir());
+      // Once the drop is applied, min_log_number_to_keep can reach the current
+      // WAL without the flush that would have synced the WAL directory (see
+      // SyncClosedWals()), and older WALs can be purged. With
+      // track_and_verify_wals, make the current WAL's directory entry durable
+      // first, or recovery can find no WAL and report corruption. Without it,
+      // losing the entry of a WAL that was never synced loses only unsynced
+      // data. The current WAL cannot change while this thread holds the write
+      // thread.
+      bool sync_wal_dir = false;
+      if (immutable_db_options_.track_and_verify_wals) {
+        InstrumentedMutexLock wl(&wal_write_mutex_);
+        sync_wal_dir = !wal_dir_synced_;
+      }
+      if (sync_wal_dir) {
+        mutex_.Unlock();
+        IOOptions io_options;
+        s = WritableFileWriter::PrepareIOOptions(write_options, io_options);
+        if (s.ok()) {
+          // Not kNewFileSynced, with which btrfs skips the directory fsync,
+          // because the WAL itself might not be synced.
+          s = directories_.GetWalDir()->FsyncWithDirOptions(io_options, nullptr,
+                                                            DirFsyncOptions());
+        }
+        mutex_.Lock();
+        if (s.ok()) {
+          InstrumentedMutexLock wl(&wal_write_mutex_);
+          wal_dir_synced_ = true;
+        }
+      }
+      if (s.ok()) {
+        s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
+                                   &mutex_, directories_.GetDbDir());
+      }
       write_thread_.ExitUnbatched(&w);
       if (s.ok() &&
           immutable_db_options_.track_options_file_number_in_manifest) {
@@ -5911,6 +5953,32 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
         }
       }
       is_snapshot_supported_ = new_is_snapshot_supported;
+    }
+    if (s.ok()) {
+      // The dropped column family may have held the oldest WAL still needed.
+      // Without this, that WAL would be kept until the next flush commit. It
+      // does not need to be in the same MANIFEST write as the drop, and the
+      // drop has happened, so a failure here does not fail the drop. An I/O
+      // error sets a background error.
+      //
+      // TODO: Consider setting min_log_number_to_keep in the drop's own
+      // MANIFEST record instead, as flush commits do, especially if/when
+      // support for track_and_verify_wals_in_manifest is removed. With that
+      // option, raising min_log_number_to_keep also needs a separate WAL
+      // deletion record, which the single-record drop write does not support.
+      Status wal_s = versions_->LogAndApplyMinLogNumberToKeep(
+          &logs_with_prep_tracker_, read_options, write_options, &mutex_,
+          directories_.GetDbDir());
+      if (!wal_s.ok()) {
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "Failed recording min_log_number_to_keep after "
+                       "dropping column family with id %u: %s",
+                       cfd->GetID(), wal_s.ToString().c_str());
+        if (wal_s.IsIOError()) {
+          error_handler_.SetBGError(wal_s,
+                                    BackgroundErrorReason::kManifestWrite);
+        }
+      }
     }
     bg_cv_.SignalAll();
   }
