@@ -36,8 +36,14 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::Get)
     read_options.io_activity = Env::IOActivity::kGet;
   }
 
-  CO_RETURN CO_AWAIT(GetImpl, read_options, column_family, key, value,
-                     timestamp);
+  // Calls the GetImpl() overload that takes GetImplOptions, which read-only and
+  // secondary DBs override, directly: in the coroutine build, going through the
+  // overload that only fills GetImplOptions would add a coroutine frame.
+  GetImplOptions get_impl_options;
+  get_impl_options.column_family = column_family;
+  get_impl_options.value = value;
+  get_impl_options.timestamp = timestamp;
+  CO_RETURN CO_AWAIT(GetImpl, read_options, key, get_impl_options);
 }
 
 DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetEntity)
