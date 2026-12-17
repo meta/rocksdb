@@ -1426,6 +1426,14 @@ class AtomicGroupReadBuffer {
   std::vector<VersionEdit> replay_buffer_;
 };
 
+// Returns how compactions open their input files through the table cache.
+// When open_ephemeral_table_reader is true (compaction reads use direct IO and
+// other reads do not), each open creates a new TableReader that is not added to
+// the table cache. That reader skips filter blocks and keeps its index and
+// other metadata blocks out of the shared block cache.
+TableCacheOpenOptions GetCompactionTableCacheOpenOptions(
+    bool open_ephemeral_table_reader);
+
 // VersionSet is the collection of versions of all the column families of the
 // database. Each database owns one VersionSet. A VersionSet has access to all
 // column families via ColumnFamilySet, i.e. set of the column families.
