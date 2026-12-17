@@ -1054,8 +1054,7 @@ def apply_liveness_remote_defaults(params, args):
 
 simple_default_params = {
     "column_families": 1,
-    # TODO: re-enable once internal task T124324915 is fixed.
-    # "experimental_mempurge_threshold": lambda: 10.0*random.random(),
+    "experimental_mempurge_threshold": lambda: 10.0 * random.random(),
     "max_background_compactions": 1,
     "max_bytes_for_level_base": 67108864,
     "memtablerep": "skip_list",
@@ -1689,6 +1688,7 @@ def finalize_and_sanitize(src_params):
         # dynamic blob option changes or background blob GC.
         dest_params["use_blob_db"] = 0
         dest_params["allow_setting_blob_options_dynamically"] = 0
+        dest_params["experimental_mempurge_threshold"] = 0.0
         dest_params["enable_blob_garbage_collection"] = 0
         dest_params["blob_garbage_collection_age_cutoff"] = 0.0
         dest_params["blob_garbage_collection_force_threshold"] = 1.0

@@ -3454,10 +3454,18 @@ Status DBImpl::WaitUntilFlushWouldNotStallWrites(ColumnFamilyData* cfd,
       // mode due to pending compaction bytes, but that's less common
       // No extra immutable Memtable will be created if the current Memtable is
       // empty.
+      // Only a flush lowers the number of memtables, and a MemPurge output
+      // schedules none. If the immutable memtables are only outputs that no
+      // flush job has picked, and no flush is queued for this column family,
+      // this flush is the one that lowers it, so check only the other
+      // conditions.
+      const int num_unflushed_memtables =
+          !cfd->queued_for_flush() && cfd->imm()->HoldsOnlyFreeMemPurgeOutputs()
+              ? 0
+              : cfd->GetUnflushedMemTableCountForWriteStallCheck();
       write_stall_condition =
           ColumnFamilyData::GetWriteStallConditionAndCause(
-              cfd->GetUnflushedMemTableCountForWriteStallCheck(),
-              vstorage->l0_delay_trigger_count() + 1,
+              num_unflushed_memtables, vstorage->l0_delay_trigger_count() + 1,
               vstorage->estimated_compaction_needed_bytes(), mutable_cf_options,
               cfd->ioptions(), cfd->is_table_builder_supported())
               .first;
@@ -5046,13 +5054,6 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
 
     for (const auto& [cfd, max_memtable_id] :
          flush_req.cfd_to_max_mem_id_to_persist) {
-      if (cfd->GetMempurgeUsed()) {
-        // If imm() contains silent memtables (e.g.: because
-        // MemPurge was activated), requesting a flush will
-        // mark the imm_needed as true.
-        cfd->imm()->FlushRequested();
-      }
-
       if (cfd->IsDropped() || !cfd->imm()->IsFlushPending()) {
         // can't flush this CF, try next one
         column_families_not_to_flush.push_back(cfd);

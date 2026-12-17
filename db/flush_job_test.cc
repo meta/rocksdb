@@ -21,6 +21,7 @@
 #include "rocksdb/file_system.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/mock_table.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/random.h"
@@ -282,6 +283,173 @@ TEST_F(FlushJobMergeFilterGuardTest, MergeBeforeFilterMemPurgeReacquiresMutex) {
   ASSERT_EQ(2, destructions_.load());
   ASSERT_EQ(0, cfd->current()->storage_info()->NumLevelFiles(0));
   context.Clean();
+}
+
+class FlushJobMemPurgeTest : public FlushJobTest {
+ public:
+  void SetUp() override {
+    cf_options_.experimental_mempurge_threshold = 2.0;
+    cf_options_.write_buffer_size = 64 << 10;
+    cf_options_.memtable_protection_bytes_per_key = 8;
+    FlushJobTest::SetUp();
+  }
+
+  // Runs a flush job for a memtable of overwrites, which is mostly garbage, so
+  // MemPurge is attempted.
+  Status FlushOverwrites(bool* switched_to_mempurge) {
+    ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+    MemTable* mem = cfd->ConstructNewMemtable(cfd->GetLatestMutableCFOptions(),
+                                              kMaxSequenceNumber);
+    mem->Ref();
+    for (SequenceNumber seq = 1; seq <= 200; ++seq) {
+      EXPECT_OK(mem->Add(seq, kTypeValue, "a", std::string(300, 'v'), nullptr));
+    }
+    mem->ConstructFragmentedRangeTombstones();
+    autovector<ReadOnlyMemTable*> to_delete;
+    cfd->imm()->Add(mem, &to_delete);
+    for (ReadOnlyMemTable* old : to_delete) {
+      delete old;
+    }
+    JobContext context(0);
+    EventLogger logger(db_options_.info_log.get());
+    context.InitSnapshotContext(nullptr, nullptr, kMaxSequenceNumber, {});
+    FlushJob job(dbname_, cfd, db_options_, cfd->GetLatestMutableCFOptions(),
+                 kMaxSequenceNumber, env_options_, versions_.get(), &mutex_,
+                 &shutting_down_, &context, FlushReason::kWriteBufferFull,
+                 nullptr, nullptr, nullptr, kNoCompression,
+                 db_options_.statistics.get(), &logger, true, true, true,
+                 Env::Priority::USER, nullptr, empty_seqno_to_time_mapping_);
+    Status s;
+    {
+      InstrumentedMutexLock lock(&mutex_);
+      job.PickMemTable();
+      s = job.Run(nullptr, nullptr, switched_to_mempurge);
+    }
+    context.Clean();
+    return s;
+  }
+};
+
+// A flush requested while a MemPurge runs, with no memtable left to pick, gets
+// no job of its own, so the MemPurge falls back to a flush.
+TEST_F(FlushJobMemPurgeTest, FlushRequestedDuringMemPurge) {
+  ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::MemPurge:BeforeReacquireMutex", [&](void* /*arg*/) {
+        InstrumentedMutexLock lock(&mutex_);
+        cfd->imm()->FlushRequested();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool switched_to_mempurge = false;
+  ASSERT_OK(FlushOverwrites(&switched_to_mempurge));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(switched_to_mempurge);
+  ASSERT_EQ(1, cfd->current()->storage_info()->NumLevelFiles(0));
+}
+
+// A flush requested while the decider runs makes the job flush without the
+// MemPurge rewrite.
+TEST_F(FlushJobMemPurgeTest, FlushRequestedBeforeRewrite) {
+  ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+  std::atomic<int> rewrites{0};
+  SyncPoint::GetInstance()->SetCallBack("FlushJob::Run:AfterMemPurgeDecider",
+                                        [&](void* /*arg*/) {
+                                          InstrumentedMutexLock lock(&mutex_);
+                                          cfd->imm()->FlushRequested();
+                                        });
+  SyncPoint::GetInstance()->SetCallBack("FlushJob::MemPurge:Start",
+                                        [&](void* /*arg*/) { rewrites++; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool switched_to_mempurge = false;
+  ASSERT_OK(FlushOverwrites(&switched_to_mempurge));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(switched_to_mempurge);
+  ASSERT_EQ(rewrites.load(), 0);
+  ASSERT_EQ(1, cfd->current()->storage_info()->NumLevelFiles(0));
+}
+
+// A write buffer manager that starts to limit memory while a MemPurge runs
+// makes it fall back to a flush.
+TEST_F(FlushJobMemPurgeTest, WriteBufferLimitDuringMemPurge) {
+  ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+  ASSERT_FALSE(cfd->write_buffer_mgr()->enabled());
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::MemPurge:BeforeReacquireMutex",
+      [&](void* /*arg*/) { cfd->write_buffer_mgr()->SetBufferSize(64 << 20); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool switched_to_mempurge = false;
+  ASSERT_OK(FlushOverwrites(&switched_to_mempurge));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(switched_to_mempurge);
+  ASSERT_EQ(1, cfd->current()->storage_info()->NumLevelFiles(0));
+}
+
+// A MemPurge does not take an error at the first entry, here a failed
+// checksum, for empty input, and the flush reports it.
+TEST_F(FlushJobMemPurgeTest, CorruptionAtFirstEntry) {
+  // The last entry added holds the newest version of the only key, which is
+  // the first entry of the input.
+  Slice newest_entry;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTable::Add:BeforeReturn:Encoded",
+      [&](void* arg) { newest_entry = *static_cast<Slice*>(arg); });
+  // Corrupt its value after the sampling, so that only the MemPurge sees it.
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::MemPurge:Start", [&](void* /*arg*/) {
+        const_cast<char*>(newest_entry.data())[newest_entry.size() - 1] ^= 1;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool switched_to_mempurge = false;
+  const Status s = FlushOverwrites(&switched_to_mempurge);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(s.code(), Status::Code::kCorruption);
+  ASSERT_FALSE(switched_to_mempurge);
+}
+
+// A sampled entry that fails its checksum makes the job flush without a
+// MemPurge rewrite, and the flush reports the corruption.
+TEST_F(FlushJobMemPurgeTest, CorruptionInSample) {
+  // Corrupt every entry but the newest version of the only key, which the
+  // sampling looks up.
+  int adds = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTable::Add:BeforeReturn:Encoded", [&](void* arg) {
+        if (++adds < 200) {
+          Slice* entry = static_cast<Slice*>(arg);
+          const_cast<char*>(entry->data())[entry->size() - 1] ^= 1;
+        }
+      });
+  std::atomic<int> rewrites{0};
+  SyncPoint::GetInstance()->SetCallBack("FlushJob::MemPurge:Start",
+                                        [&](void* /*arg*/) { rewrites++; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool switched_to_mempurge = false;
+  const Status s = FlushOverwrites(&switched_to_mempurge);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(s.code(), Status::Code::kCorruption);
+  ASSERT_EQ(rewrites.load(), 0);
+}
+
+// A flush job that rolls back after its MemPurge, here for a shutdown, leaves
+// its inputs in the imm list, without the MemPurge output.
+TEST_F(FlushJobMemPurgeTest, RollbackAfterMemPurge) {
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::MemPurge:BeforeReacquireMutex",
+      [&](void* /*arg*/) { shutting_down_.store(true); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool switched_to_mempurge = false;
+  const Status s = FlushOverwrites(&switched_to_mempurge);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(s.code(), Status::Code::kShutdownInProgress);
+  ASSERT_TRUE(switched_to_mempurge);
+  ASSERT_EQ(
+      1, versions_->GetColumnFamilySet()->GetDefault()->imm()->NumNotFlushed());
 }
 
 TEST_F(FlushJobTest, Empty) {
