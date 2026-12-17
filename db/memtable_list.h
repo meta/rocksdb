@@ -361,6 +361,17 @@ class MemTableList {
   // flushing.
   bool IsFlushPendingOrRunning() const;
 
+  // Returns true if every immutable memtable is the output of a MemPurge that
+  // no flush job has picked, including when there is none.
+  bool HoldsOnlyFreeMemPurgeOutputs() const {
+    for (ReadOnlyMemTable* m : current_->memlist_) {
+      if (m->flush_in_progress_ || !m->IsMemPurgeOutput()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Returns the earliest memtables that needs to be flushed. The returned
   // memtables are guaranteed to be in the ascending order of created time.
   void PickMemtablesToFlush(uint64_t max_memtable_id,
@@ -458,6 +469,11 @@ class MemTableList {
   }
 
   bool HasFlushRequested() { return flush_requested_; }
+
+  // True while a thread in TryInstallMemtableFlushResults() commits flush
+  // results. It may have released the db mutex, and it also commits the
+  // results that other threads complete meanwhile.
+  bool IsCommitInProgress() const { return commit_in_progress_; }
 
   // Returns true if a trim history should be scheduled and the caller should
   // be the one to schedule it

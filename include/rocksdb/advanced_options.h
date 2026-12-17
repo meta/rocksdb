@@ -382,6 +382,11 @@ struct AdvancedColumnFamilyOptions {
   // compared to this `threshold` value:
   //     - if ratio<threshold: the flush is replaced by a mempurge operation
   //     - else: a regular flush operation takes place.
+  // Only a flush of full memtables, with no other flush of the column family
+  // running or pending, can be replaced. Not supported with atomic_flush or
+  // with a WriteBufferManager that limits memory, and memtables that cannot be
+  // sampled (representations other than skip list, or from
+  // IngestWriteBatchWithIndex()) are always flushed.
   // Threshold values:
   //   0.0: mempurge deactivated (default).
   //   1.0: recommended threshold value.
