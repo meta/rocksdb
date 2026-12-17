@@ -2684,16 +2684,27 @@ class DBManifestErrorQuarantineTest : public DBErrorHandlingFSTest {
   // The caller must enable sync point processing, and must not arm the
   // MANIFEST error injection itself.
   void FailDropColumnFamilyThenSetOptions() {
+    FailDropColumnFamilyThenSetOptions(NonRetryableManifestError());
+  }
+
+  // A non-retryable IOError for a MANIFEST write.
+  static IOStatus NonRetryableManifestError() {
+    IOStatus error = IOStatus::IOError("injected MANIFEST error");
+    error.SetRetryable(false);
+    return error;
+  }
+
+  // Same, with the given error for the DropColumnFamily() MANIFEST write.
+  void FailDropColumnFamilyThenSetOptions(const IOStatus& old_error) {
     std::atomic<bool> fail_manifest{true};
-    InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/false);
+    InjectManifestErrorAfterSync(&fail_manifest, old_error);
     // The callback points to fail_manifest on this stack, so remove it on
     // every return, also when an ASSERT fails.
     Defer clear_callback([]() {
       SyncPoint::GetInstance()->ClearCallBack(
           "VersionSet::ProcessManifestWrites:AfterSyncManifest");
     });
-    ASSERT_EQ(Status::Code::kIOError,
-              db_->DropColumnFamily(handles_[1]).code());
+    ASSERT_EQ(old_error.code(), db_->DropColumnFamily(handles_[1]).code());
     ASSERT_FALSE(fail_manifest.load());
     ASSERT_OK(dbfull()->TEST_GetBGError());
     ASSERT_OK(
@@ -2753,6 +2764,14 @@ class DBManifestErrorQuarantineTest : public DBErrorHandlingFSTest {
   void CheckDirectClearWritesNewManifest(bool set_options_between);
   void CheckRecoveryReportsOwnManifestWriteError(bool automatic);
   void CheckCompactionCommitReportsOwnError(bool compact_files);
+
+  // The DBImpl::BackgroundCompaction() paths that commit without a
+  // CompactionJob.
+  enum class CommitWithoutJob { kTrivialMove, kFIFODeletion, kTrivialCopy };
+  void CheckCommitWithoutJobReportsOwnError(CommitWithoutJob path,
+                                            const IOStatus& old_error);
+  void CheckCompactionCommitReportsNonIOError(bool trivial_move,
+                                              bool compact_files);
 
   // Runs DB::Close() on another thread. While the close runs, this function
   // calls while_closing() on the calling thread, and then waits for the close
@@ -4251,6 +4270,293 @@ TEST_F(DBManifestErrorQuarantineTest, CompactRangeCommitReportsOwnError) {
 
 TEST_F(DBManifestErrorQuarantineTest, CompactFilesCommitReportsOwnError) {
   CheckCompactionCommitReportsOwnError(/*compact_files=*/true);
+}
+
+// A trivial move, a FIFO deletion compaction and a FIFO trivial copy commit in
+// DBImpl::BackgroundCompaction() without a CompactionJob. Like the regular
+// compaction in CheckCompactionCommitReportsOwnError(), each must report the
+// error of its own commit, not the older error that io_status() keeps. The
+// test leaves an old MANIFEST write error `old_error` in io_status(), with no
+// background error, and a SetOptions() call after it. Then the MANIFEST write
+// of the compaction commit on `path` fails with a retryable error, with
+// automatic recovery off. The test checks that the background error is a hard
+// error and that Resume() succeeds and writes a new MANIFEST. If the commit
+// reported the old error, the background error would be fatal, and Resume()
+// would fail. Resume() must also write a new MANIFEST when `old_error` is not
+// an IOError: otherwise its recovery flush fails on the old error.
+void DBManifestErrorQuarantineTest::CheckCommitWithoutJobReportsOwnError(
+    CommitWithoutJob path, const IOStatus& old_error) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 0;
+  // See LaterManifestErrorQuarantinesItsFiles.
+  options.track_and_verify_wals_in_manifest = false;
+  // The sync point where the compaction on `path` starts, before its commit.
+  const char* start_point = nullptr;
+  switch (path) {
+    case CommitWithoutJob::kTrivialMove:
+      options.disable_auto_compactions = true;
+      start_point = "DBImpl::BackgroundCompaction:TrivialMove";
+      break;
+    case CommitWithoutJob::kFIFODeletion:
+      options.compaction_style = kCompactionStyleFIFO;
+      options.num_levels = 1;
+      // FIFO compaction needs all files open.
+      options.max_open_files = -1;
+      options.disable_auto_compactions = true;
+      // Two files of any size are more than this limit, so a manual compaction
+      // deletes the older file.
+      options.compaction_options_fifo.max_table_files_size = 1;
+      start_point = "DBImpl::BackgroundCompaction:BeforeCompaction";
+      break;
+    case CommitWithoutJob::kTrivialCopy:
+      options.compaction_style = kCompactionStyleFIFO;
+      options.num_levels = 1;
+      // FIFO compaction needs all files open.
+      options.max_open_files = -1;
+      options.compaction_options_fifo.file_temperature_age_thresholds = {
+          {Temperature::kCold, 1000}};
+      options.compaction_options_fifo.max_table_files_size = 100000000;
+      options.compaction_options_fifo
+          .allow_trivial_copy_when_change_temperature = true;
+      env_->SetMockSleep();
+      start_point = "DBImpl::BackgroundCompaction:TriviaCopyBeforeCompaction";
+      break;
+  }
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  if (path == CommitWithoutJob::kFIFODeletion) {
+    ASSERT_OK(Put(Key(2), "val2"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  std::atomic<bool> started{false};
+  SyncPoint::GetInstance()->SetCallBack(start_point,
+                                        [&](void*) { started.store(true); });
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    // The flush below writes a new MANIFEST, which would clear the old error.
+    // So the copy waits before it copies its file until the old error is
+    // there.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"CommitWithoutJob:OldErrorReady",
+          "DBImpl::CopyTrivialCompactionFiles:BeforeCopyFile"}});
+  }
+  SyncPoint::GetInstance()->EnableProcessing();
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    // The first file becomes old enough to be copied cold. The flush of the
+    // second file schedules the copy.
+    env_->MockSleepForSeconds(1200);
+    ASSERT_OK(Put(Key(2), "val2"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_NO_FATAL_FAILURE(FailDropColumnFamilyThenSetOptions(old_error));
+  // Nothing else writes the MANIFEST before the commit on `path`.
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(&fail_manifest, /*retryable=*/true);
+  Status s;
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    TEST_SYNC_POINT("CommitWithoutJob:OldErrorReady");
+    s = dbfull()->TEST_WaitForCompact();
+  } else {
+    s = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->LoadDependency({});
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(started.load());
+  ASSERT_FALSE(fail_manifest.load());
+  EXPECT_EQ(Status::Code::kIOError, s.code());
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_error.code());
+  EXPECT_EQ(Status::Severity::kHardError, bg_error.severity());
+
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
+  ASSERT_OK(dbfull()->Resume());
+  // Resume() wrote a new MANIFEST, and CURRENT names it.
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  EXPECT_NE(current_before, current_after);
+  EXPECT_TRUE(GetQuarantine().empty());
+  EXPECT_EQ("val1", Get(Key(1)));
+  if (path == CommitWithoutJob::kTrivialCopy) {
+    EXPECT_EQ("val2", Get(Key(2)));
+  }
+  ASSERT_OK(Put(Key(3), "val3"));
+  ASSERT_OK(Flush());
+
+  // Resume() wrote a new MANIFEST from the in-memory state, in which the
+  // failed drop did not happen. So the column family still exists.
+  Close();
+  ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"},
+                                        options));
+  EXPECT_EQ("val3", Get(Key(3)));
+  Close();
+  Destroy(options);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, TrivialMoveCommitReportsOwnError) {
+  CheckCommitWithoutJobReportsOwnError(CommitWithoutJob::kTrivialMove,
+                                       NonRetryableManifestError());
+}
+
+TEST_F(DBManifestErrorQuarantineTest, FIFODeletionCommitReportsOwnError) {
+  CheckCommitWithoutJobReportsOwnError(CommitWithoutJob::kFIFODeletion,
+                                       NonRetryableManifestError());
+}
+
+TEST_F(DBManifestErrorQuarantineTest, TrivialCopyCommitReportsOwnError) {
+  CheckCommitWithoutJobReportsOwnError(CommitWithoutJob::kTrivialCopy,
+                                       NonRetryableManifestError());
+}
+
+TEST_F(DBManifestErrorQuarantineTest,
+       TrivialMoveCommitAfterOldCorruptionResumes) {
+  CheckCommitWithoutJobReportsOwnError(
+      CommitWithoutJob::kTrivialMove,
+      IOStatus::Corruption("injected old MANIFEST corruption"));
+}
+
+// A MANIFEST write can fail with a code other than IOError, for example a
+// Corruption from a checksum check of the write. The record may be on disk, so
+// the outcome of the commit is unknown, and the DB must stop. With
+// paranoid_checks off, a Corruption reported as a compaction error sets no
+// background error, so a compaction commit must report it as a MANIFEST write
+// error. The commit runs as a trivial move, or as a regular compaction when
+// trivial_move is false. The compaction runs in DB::CompactFiles() when
+// compact_files is true, and in a background job of DB::CompactRange()
+// otherwise.
+void DBManifestErrorQuarantineTest::CheckCompactionCommitReportsNonIOError(
+    bool trivial_move, bool compact_files) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put(Key(1), "old"));
+  ASSERT_OK(Flush());
+  if (!trivial_move) {
+    // A second file that overlaps the first, so the compaction is not a
+    // trivial move.
+    ASSERT_OK(Put(Key(1), "val1"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  std::vector<std::string> l0_files;
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  for (const SstFileMetaData& file : meta.levels[0].files) {
+    l0_files.push_back(file.name);
+  }
+  ASSERT_EQ(trivial_move ? 1U : 2U, l0_files.size());
+
+  // Whether CompactFiles() committed the compaction as a trivial move.
+  std::atomic<bool> compact_files_trivial_move{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CompactFilesImpl:TrivialMove",
+      [&](void*) { compact_files_trivial_move.store(true); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::atomic<bool> fail_manifest{true};
+  InjectManifestErrorAfterSync(
+      &fail_manifest, IOStatus::Corruption("injected MANIFEST corruption"));
+  Status s;
+  if (compact_files) {
+    CompactionOptions compact_options;
+    compact_options.allow_trivial_move = trivial_move;
+    s = db_->CompactFiles(compact_options, l0_files, /*output_level=*/1);
+  } else {
+    s = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(fail_manifest.load());
+  if (compact_files) {
+    EXPECT_EQ(trivial_move, compact_files_trivial_move.load());
+  }
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  Status bg_error = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kCorruption, bg_error.code()) << bg_error.ToString();
+  EXPECT_GE(bg_error.severity(), Status::Severity::kFatalError);
+  Close();
+  Destroy(options);
+}
+
+// A compaction commit that fails before any MANIFEST I/O is a compaction
+// error, also while an older MANIFEST write error is in io_status(). The test
+// leaves an old non-retryable MANIFEST write error with no background error,
+// then fails the commit of a regular compaction with a Corruption before
+// LogAndApply(). With paranoid_checks off, a Corruption reported as a
+// compaction error sets no background error. Reported as a MANIFEST write
+// error, it would stop the DB.
+TEST_F(DBManifestErrorQuarantineTest,
+       CompactionCommitFailureBeforeManifestWriteIsCompactionError) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.paranoid_checks = false;
+  options.max_bgerror_resume_count = 0;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(Key(1), "old"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(Key(1), "val1"));
+  ASSERT_OK(Flush());
+  // Move the files to the bottommost level first. That move writes the
+  // MANIFEST, which would clear the old error if it ran after it.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NO_FATAL_FAILURE(FailDropColumnFamilyThenSetOptions());
+  std::atomic<int> injected{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::InstallCompactionResults:BeforeLogAndApply",
+      [&](void* arg) {
+        injected.fetch_add(1);
+        *static_cast<Status*>(arg) = Status::Corruption("injected");
+      });
+  // Forcing the bottommost level makes the compaction rewrite the files there,
+  // so it commits through CompactionJob::Install(), and no other MANIFEST
+  // write runs before that commit.
+  CompactRangeOptions compact_options;
+  compact_options.bottommost_level_compaction =
+      BottommostLevelCompaction::kForce;
+  Status s = db_->CompactRange(compact_options, nullptr, nullptr);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_GE(injected.load(), 1);
+  EXPECT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  EXPECT_OK(dbfull()->TEST_GetBGError());
+  Close();
+  Destroy(options);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, TrivialMoveCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/true,
+                                         /*compact_files=*/false);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, CompactionCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/false,
+                                         /*compact_files=*/false);
+}
+
+TEST_F(DBManifestErrorQuarantineTest,
+       CompactFilesTrivialMoveCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/true,
+                                         /*compact_files=*/true);
+}
+
+TEST_F(DBManifestErrorQuarantineTest, CompactFilesCommitReportsNonIOError) {
+  CheckCompactionCommitReportsNonIOError(/*trivial_move=*/false,
+                                         /*compact_files=*/true);
 }
 
 TEST_F(DBErrorHandlingFSTest, ManualResumePreservesStrongerRecoveryContext) {
