@@ -970,7 +970,31 @@ static std::unordered_map<std::string, OptionTypeInfo>
          OptionTypeInfo::AsCustomSharedPtr<MergeOperator>(
              offsetof(struct ImmutableCFOptions, merge_operator),
              OptionVerificationType::kByNameAllowFromNull,
-             OptionTypeFlags::kCompareLoose | OptionTypeFlags::kAllowNull)},
+             OptionTypeFlags::kCompareLoose | OptionTypeFlags::kAllowNull,
+             /*serialize_func=*/{},
+             [](const ConfigOptions& opts, const std::string& /*name*/,
+                const void* addr1, const void* addr2, std::string* mismatch) {
+               // Preserve kCompareLoose eligibility for LooselyCompatible
+               // checks while letting ExactMatch inspect nested options such as
+               // StringAppendOperator::delimiter via AreEquivalent(opts, ...).
+               const auto* mop1 =
+                   static_cast<const std::shared_ptr<MergeOperator>*>(addr1);
+               const auto* mop2 =
+                   static_cast<const std::shared_ptr<MergeOperator>*>(addr2);
+               if (*mop1 == *mop2) {
+                 return true;
+               } else if (*mop1 == nullptr || *mop2 == nullptr) {
+                 return false;
+               }
+               std::string bad_name;
+               if (!(*mop1)->AreEquivalent(opts, mop2->get(), &bad_name)) {
+                 if (!bad_name.empty()) {
+                   *mismatch = "merge_operator." + bad_name;
+                 }
+                 return false;
+               }
+               return true;
+             })},
         {"compaction_style",
          {offsetof(struct ImmutableCFOptions, compaction_style),
           OptionType::kCompactionStyle, OptionVerificationType::kNormal,
