@@ -804,6 +804,7 @@ Status BlockBasedTableFactory::NewTableReader(
       table_reader, table_reader_options.tail_size,
       shared_state_->table_reader_cache_res_mgr,
       shared_state_->readahead_cache_res_mgr,
+      table_reader_options.verify_uncached_partition_checksums,
       table_reader_options.prefix_extractor,
       table_reader_options.compression_manager,
       prefetch_index_and_filter_in_cache, table_reader_options.skip_filters,

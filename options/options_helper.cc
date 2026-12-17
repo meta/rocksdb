@@ -396,6 +396,7 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
   cf_opts->compaction_options_universal = moptions.compaction_options_universal;
 
   cf_opts->verify_output_flags = moptions.verify_output_flags;
+  cf_opts->verify_output_fill_cache = moptions.verify_output_fill_cache;
 
   // Blob file related options
   cf_opts->enable_blob_files = moptions.enable_blob_files;

@@ -102,7 +102,8 @@ Status TableCache::GetTableReader(
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta, bool sequential_mode,
     HistogramImpl* file_read_hist, std::unique_ptr<TableReader>* table_reader,
-    const MutableCFOptions& mutable_cf_options, bool skip_filters, int level,
+    const MutableCFOptions& mutable_cf_options,
+    bool verify_uncached_partition_checksums, bool skip_filters, int level,
     bool prefetch_index_and_filter_in_cache,
     size_t max_file_size_for_l0_meta_pin, Temperature file_temperature,
     std::string* file_open_metadata, bool avoid_shared_metadata_cache) {
@@ -196,6 +197,8 @@ Status TableCache::GetTableReader(
         file_meta.fd.largest_seqno, file_meta.tail_size,
         file_meta.user_defined_timestamps_persisted,
         avoid_shared_metadata_cache, column_family_name_);
+    table_reader_options.verify_uncached_partition_checksums =
+        verify_uncached_partition_checksums;
     // Route same-file ("embedded") blob reads through the CFD's BlobSource for
     // caching + stats. nullptr in non-DB contexts (e.g. repair).
     table_reader_options.blob_source = blob_source_;
@@ -260,7 +263,8 @@ Status TableCache::FindTable(
     Status s = GetTableReader(
         ro, file_options, internal_comparator, file_meta,
         false /* sequential mode */, file_read_hist, &table_reader,
-        mutable_cf_options, effective_skip_filters, level,
+        mutable_cf_options, open_options.verify_uncached_partition_checksums,
+        effective_skip_filters, level,
         prefetch_index_and_filter_in_cache &&
             !open_options.avoid_shared_metadata_cache,
         max_file_size_for_l0_meta_pin, file_temperature, file_open_metadata,
@@ -313,12 +317,12 @@ Status TableCache::FindTable(
     *handle = cache_.Lookup(key);
     if (*handle == nullptr) {
       std::unique_ptr<TableReader> table_reader;
-      s = GetTableReader(ro, file_options, internal_comparator, file_meta,
-                         false /* sequential mode */, file_read_hist,
-                         &table_reader, mutable_cf_options, skip_filters, level,
-                         prefetch_index_and_filter_in_cache,
-                         max_file_size_for_l0_meta_pin, file_temperature,
-                         file_open_metadata);
+      s = GetTableReader(
+          ro, file_options, internal_comparator, file_meta,
+          false /* sequential mode */, file_read_hist, &table_reader,
+          mutable_cf_options, open_options.verify_uncached_partition_checksums,
+          skip_filters, level, prefetch_index_and_filter_in_cache,
+          max_file_size_for_l0_meta_pin, file_temperature, file_open_metadata);
       if (!s.ok()) {
         assert(table_reader == nullptr);
         RecordTick(ioptions_.stats, NO_FILE_ERRORS);

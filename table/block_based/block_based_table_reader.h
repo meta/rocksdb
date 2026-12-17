@@ -155,6 +155,10 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   //    buffer, rather than calling RandomAccessFile::Prefetch().
   // @param avoid_shared_metadata_cache if true, open-time index/filter/
   //    dictionary reads must not insert into the shared block cache.
+  // @param verify_uncached_partition_checksums if true, an open with
+  //    fill_cache=false still verifies the checksums of the index and filter
+  //    partitions that are not in the block cache. See
+  //    MaybeVerifyUncachedPartitionChecksum().
   static Status Open(
       const ReadOptions& ro, const ImmutableOptions& ioptions,
       const EnvOptions& env_options,
@@ -165,6 +169,7 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
       std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
       std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
       std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
+      bool verify_uncached_partition_checksums,
       const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr,
       UnownedPtr<CompressionManager> compression_manager = nullptr,
       bool prefetch_index_and_filter_in_cache = true, bool skip_filters = false,
@@ -634,6 +639,30 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
       BlockCacheLookupContext* lookup_context, bool for_compaction,
       bool use_cache, bool async_read, bool use_block_cache_for_lookup);
 
+  // Background: a table open loads the index and filter partitions in
+  // CacheDependencies() with MaybeReadBlockAndLoadToCache(). When
+  // ReadOptions::fill_cache is false and a partition is not in the block
+  // cache, that call returns no block and reads nothing, so it also skips
+  // the checksum check of the partition. A caller that opens the table with
+  // fill_cache=false and still wants the partitions checked sets
+  // TableReaderOptions::verify_uncached_partition_checksums, which is kept in
+  // Rep::verify_uncached_partition_checksums. The two CacheDependencies()
+  // loops call this helper right after MaybeReadBlockAndLoadToCache().
+  //
+  // The helper reads the block and verifies its checksum only when all of
+  // these hold: Rep::verify_uncached_partition_checksums is true,
+  // `block_loaded` is false, ro.fill_cache is false, ro.verify_checksums is
+  // true, ro.read_tier allows I/O, and a block cache is configured. The read
+  // normally hits `prefetch_buffer`. The helper does not decompress or parse
+  // the block, keeps no copy, and inserts nothing into any cache. In every
+  // other case it returns OK without a read, so other fill_cache=false opens
+  // do not check these partitions. Without a block cache, the open does not
+  // load or checksum partitions in either fill mode, so the helper does not
+  // check them either.
+  Status MaybeVerifyUncachedPartitionChecksum(
+      FilePrefetchBuffer* prefetch_buffer, const ReadOptions& ro,
+      const BlockHandle& handle, BlockType block_type, bool block_loaded) const;
+
   template <typename TBlocklike>
   WithBlocklikeCheck<void, TBlocklike> SaveLookupContextOrTraceRecord(
       const Slice& block_key, bool is_cache_hit, const ReadOptions& ro,
@@ -990,6 +1019,12 @@ struct BlockBasedTable::Rep {
   // with respect to index blocks, but only when the checksum was previously
   // verified.
   bool verify_checksum_set_on_open = false;
+
+  // When true, every CacheDependencies() call on this reader with
+  // ReadOptions::fill_cache=false also verifies the checksums of the index
+  // and filter partitions that are not in the block cache, without caching
+  // them. See MaybeVerifyUncachedPartitionChecksum().
+  bool verify_uncached_partition_checksums = false;
 
   const bool immortal_table;
   // Whether the user key contains user-defined timestamps. If this is false and

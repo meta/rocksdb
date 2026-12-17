@@ -1,0 +1,1 @@
+Added `AdvancedColumnFamilyOptions::verify_output_fill_cache` (default `true`, changeable through `SetOptions()`). When `false`, verifying a new compaction output file does not add the blocks it reads from the file to the block cache; see the option comment for the memory trade-off.
