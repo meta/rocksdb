@@ -96,7 +96,7 @@ class Scan {
         : db_iter_(db_iter), reverse_(reverse) {
       valid_ = db_iter_->Valid();
       if (valid_) {
-        result_ = value_type(db_iter_->key(), db_iter_->value());
+        PrepareAndSetResult();
       }
     }
 
@@ -130,7 +130,7 @@ class Scan {
         } else {
           valid_ = db_iter_->Valid();
           if (valid_) {
-            result_ = value_type(db_iter_->key(), db_iter_->value());
+            PrepareAndSetResult();
           }
         }
       }
@@ -160,6 +160,15 @@ class Scan {
     bool valid_;
     Status status_;
     value_type result_;
+
+    void PrepareAndSetResult() {
+      if (!db_iter_->PrepareValue()) {
+        valid_ = false;
+        Status status = db_iter_->status();
+        throw MultiScanException(status);
+      }
+      result_ = value_type(db_iter_->key(), db_iter_->value());
+    }
   };
 
  private:
