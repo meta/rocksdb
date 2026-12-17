@@ -99,11 +99,27 @@ Status MergeBeforeFilterTransactionError() {
 }
 
 Status ValidateCompactionFilterOptions(const ColumnFamilyOptions& cf_opts) {
+  const CompactionFilterFactory* factory =
+      cf_opts.compaction_filter_factory.get();
+  // With output placement by user key and no compaction filter, a factory
+  // that never creates a filter for compaction means that no key could ever
+  // be placed by user key. This check runs at DB open and column family
+  // creation only. SetOptions() cannot change the factory, and this way
+  // RocksDB does not call ShouldFilterTableFileCreation() while it holds the
+  // DB mutex.
+  if (cf_opts.compaction_filter == nullptr && factory != nullptr &&
+      factory->GetOutputPlacementMode() ==
+          CompactionFilter::OutputPlacementMode::kByUserKey &&
+      !factory->ShouldFilterTableFileCreation(
+          TableFileCreationReason::kCompaction)) {
+    return Status::InvalidArgument(
+        "Output placement by user key needs a factory that creates filters "
+        "for compaction, because otherwise no key could ever be placed by "
+        "user key");
+  }
   if (!DeclaresMergeBeforeFilter(cf_opts)) {
     return Status::OK();
   }
-  const CompactionFilterFactory* factory =
-      cf_opts.compaction_filter_factory.get();
   if (factory && factory->GetMergeOrder() ==
                      CompactionFilter::MergeOrder::kMergeBeforeFilter) {
     for (TableFileCreationReason reason : kAllTableFileCreationReasons) {

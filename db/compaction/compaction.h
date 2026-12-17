@@ -25,6 +25,7 @@
 #include "options/cf_options.h"
 #include "options/db_options.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_filter.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/db.h"
@@ -444,6 +445,46 @@ class Compaction {
   // Return true if the compaction supports per_key_placement
   bool SupportsPerKeyPlacement() const;
 
+  // Returns true when this compaction can write to the proximal level and
+  // chooses the level of each user key with the compaction filter's
+  // GetOutputDecision() (see CompactionFilter::OutputPlacementMode). It is
+  // fixed when the compaction is created. The compaction can still write
+  // every key to the last level: when an input has a range deletion or
+  // references blob files, or the compaction repairs missing blob references
+  // (see CompactionJob::RunSubcompactions()), or when a subcompaction's filter
+  // does not place output by user key.
+  bool PlacesOutputByUserKey() const { return places_output_by_user_key_; }
+
+  // Returns true when any input file may contain a range deletion. Placement by
+  // user key uses it to write every key of such a compaction to the last level.
+  // Call it after GetOrInitInputTableProperties() and without holding the DB
+  // mutex.
+  //
+  // A file may contain a range deletion when:
+  // * its input table properties could not be loaded, or
+  // * its "rocksdb.num.range-deletions" table property is greater than 0, or
+  // * its table reader returns a range tombstone iterator, or the table lookup
+  //   for that iterator fails.
+  //
+  // The table reader check is needed because RocksDB writes the property only
+  // since version 5.15.0. A file from an older version has no such property, so
+  // its count reads 0 even when it has range deletions, and the table
+  // properties cannot tell an absent property from a count of 0. So when every
+  // input file has table properties and none counts a range deletion, the check
+  // asks table readers for range tombstones, and it may need to open table
+  // files to do so. It opens a file with the same TableReader settings as the
+  // compaction input iterator: `read_options` and `file_options` of the
+  // compaction's input reads, the file's level and temperature, and the table
+  // cache open options from GetCompactionTableCacheOpenOptions(). So a
+  // TableReader that it adds to the table cache has the same settings as one
+  // that the input iterator would add. When `open_ephemeral_table_reader` is
+  // true, it opens each file that it checks with a separate reader, and the
+  // compaction then opens the file again to read it. Block-based tables return
+  // no iterator when they have no range deletion block.
+  bool InputsMayHaveRangeDeletions(const ReadOptions& read_options,
+                                   const FileOptions& file_options,
+                                   bool open_ephemeral_table_reader) const;
+
   // Get per_key_placement proximal output level, which is `last_level - 1`
   // if per_key_placement feature is supported. Otherwise, return -1.
   int GetProximalLevel() const;
@@ -551,6 +592,21 @@ class Compaction {
                                    const ImmutableOptions& immutable_options,
                                    const int start_level,
                                    const int output_level);
+
+  // Returns the output placement mode that a column family configures with
+  // its compaction filter or factory. The compaction filter takes precedence
+  // over the factory, as it does for filtering.
+  static CompactionFilter::OutputPlacementMode GetConfiguredOutputPlacementMode(
+      const CompactionFilter* compaction_filter,
+      const CompactionFilterFactory* compaction_filter_factory);
+
+  // Returns true when compactions of the column family place output by user
+  // key: universal compaction with a compaction filter or factory that
+  // reports CompactionFilter::OutputPlacementMode::kByUserKey. It calls
+  // GetOutputPlacementMode(), which the API requires to be cheap and
+  // non-blocking, so callers may hold the DB mutex.
+  static bool OutputPlacementByUserKeyConfigured(
+      const ImmutableOptions& immutable_options);
 
   static bool OutputToNonZeroMaxOutputLevel(int output_level,
                                             int max_output_level) {
@@ -734,6 +790,9 @@ class Compaction {
   // only set when per_key_placement feature is enabled, -1 (kInvalidLevel)
   // means not supported.
   const int proximal_level_;
+
+  // See PlacesOutputByUserKey().
+  const bool places_output_by_user_key_;
 
   // Key range for proximal level output
   // includes timestamp if user-defined timestamp is enabled.
