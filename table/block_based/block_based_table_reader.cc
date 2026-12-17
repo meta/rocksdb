@@ -2420,7 +2420,8 @@ Status BlockBasedTable::LookupAndPinBlocksInCache(
     UpdateCacheHitMetrics(TBlocklike::kBlockType, /* get_context = */ nullptr,
                           block_cache.get()->GetUsage(cache_handle));
   }
-  out_parsed_block->SetCachedValue(value, block_cache.get(), cache_handle);
+  out_parsed_block->SetCachedValue(value, block_cache.get(), cache_handle,
+                                   /*useful=*/ro.fill_cache);
 
   assert(!out_parsed_block->IsEmpty());
 

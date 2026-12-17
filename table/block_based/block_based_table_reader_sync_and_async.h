@@ -100,6 +100,9 @@ DEFINE_SYNC_AND_ASYNC(BlocklikeStatus<TBlocklike>,
         // and update the read pattern for prefetching
         if (out_parsed_block->GetValue() ||
             out_parsed_block->GetCacheHandle()) {
+          if (!ro.fill_cache) {
+            out_parsed_block->SetUseful(false);
+          }
           // TODO(haoyu): Differentiate cache hit on uncompressed block cache
           // and compressed block cache.
           is_cache_hit = true;
@@ -1258,7 +1261,7 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
             if (h) {
               // Cache hit
               results[i].SetCachedValue(block_cache.Value(h), block_cache.get(),
-                                        h);
+                                        h, /*useful=*/read_options.fill_cache);
               // Don't need to fetch
               block_handles[i] = BlockHandle::NullBlockHandle();
               UpdateCacheHitMetrics(BlockType::kData, get_context,
