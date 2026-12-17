@@ -59,6 +59,44 @@ class ExternalSSTFileBasicTest : public DBTestBase,
     ASSERT_OK(env_->CreateDir(sst_files_dir_));
   }
 
+  // Sets up an atomic replace range ingestion that makes Prepare() write a
+  // range tombstone file. Call it after opening a DB with universal
+  // compaction. It ingests three old files with the keys [a, c], [d] and
+  // [e, h]. It then fills 'arg' to ingest one new file with the keys b and e
+  // and to replace the range [b, f). The files [a, c] and [e, h] only partly
+  // overlap this range, which is the case that needs the tombstone file.
+  void SetUpPartialOverlapAtomicReplace(IngestExternalFileArg* arg) {
+    SstFileWriter sst_file_writer(EnvOptions(), CurrentOptions());
+    std::vector<std::string> old_files;
+    for (const auto& file_contents :
+         std::vector<std::vector<std::pair<std::string, std::string>>>{
+             {{"a", "old-a"}, {"c", "old-c"}},
+             {{"d", "old-d"}},
+             {{"e", "old-e"}, {"f", "old-f"}, {"h", "old-h"}}}) {
+      std::string file_path =
+          sst_files_dir_ + "old-" + std::to_string(old_files.size()) + ".sst";
+      ASSERT_OK(sst_file_writer.Open(file_path));
+      for (const auto& [key, value] : file_contents) {
+        ASSERT_OK(sst_file_writer.Put(key, value));
+      }
+      ASSERT_OK(sst_file_writer.Finish());
+      old_files.push_back(std::move(file_path));
+    }
+    ASSERT_OK(db_->IngestExternalFile(old_files, IngestExternalFileOptions()));
+
+    const std::string replacement_file = sst_files_dir_ + "replacement.sst";
+    ASSERT_OK(sst_file_writer.Open(replacement_file));
+    ASSERT_OK(sst_file_writer.Put("b", "new-b"));
+    ASSERT_OK(sst_file_writer.Put("e", "new-e"));
+    ASSERT_OK(sst_file_writer.Finish());
+
+    arg->column_family = db_->DefaultColumnFamily();
+    arg->external_files = {replacement_file};
+    arg->options.snapshot_consistency = false;
+    arg->options.allow_global_seqno = true;
+    arg->atomic_replace_range = {{"b", "f"}};
+  }
+
   Status DeprecatedAddFile(const std::vector<std::string>& files,
                            bool move_files = false,
                            bool skip_snapshot_check = false) {
@@ -2366,6 +2404,143 @@ TEST_F(ExternalSSTFileBasicTest,
   ASSERT_EQ("NOT_FOUND", Get("c"));
   ASSERT_EQ("new-e", Get("e"));
   ASSERT_EQ("old-f", Get("f"));
+}
+
+// Prepare() writes the range tombstone file without the DB mutex. It must
+// build the writer options from the copy of the mutable DB options that
+// ReserveFileNumbersBeforeIngestion() takes under the DB mutex, and not from
+// the live options that SetDBOptions() can change at the same time. This test
+// changes daily_offpeak_time_utc after the reservation and before Prepare(),
+// and checks that the tombstone writer still sees the copied value.
+TEST_F(ExternalSSTFileBasicTest,
+       AtomicReplaceRangeTombstoneUsesMutableDBOptionsCopy) {
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.daily_offpeak_time_utc = "";
+  DestroyAndReopen(options);
+  IngestExternalFileArg arg;
+  ASSERT_NO_FATAL_FAILURE(SetUpPartialOverlapAtomicReplace(&arg));
+
+  const std::string new_offpeak_time = "01:30-04:15";
+  int tombstone_options_count = 0;
+  std::string tombstone_offpeak_time = "unset";
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLastJobPrepare:0", [&](void*) {
+        ASSERT_OK(
+            db_->SetDBOptions({{"daily_offpeak_time_utc", new_offpeak_time}}));
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "ExternalSstFileIngestionJob::PrepareAtomicReplaceRangeTombstone:"
+      "Options",
+      [&](void* arg_ptr) {
+        ++tombstone_options_count;
+        tombstone_offpeak_time =
+            static_cast<Options*>(arg_ptr)->daily_offpeak_time_utc;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(1, tombstone_options_count);
+  ASSERT_EQ("", tombstone_offpeak_time);
+  ASSERT_EQ(new_offpeak_time, db_->GetDBOptions().daily_offpeak_time_utc);
+  ASSERT_EQ("new-b", Get("b"));
+  ASSERT_EQ("NOT_FOUND", Get("c"));
+  ASSERT_EQ("new-e", Get("e"));
+  ASSERT_EQ("old-f", Get("f"));
+}
+
+// Runs atomic replace range ingestions that write a range tombstone file in
+// Prepare(), while another thread keeps calling SetDBOptions(). In a TSAN
+// build, this test finds a data race if Prepare() reads the live mutable DB
+// options.
+//
+// The other thread runs SetDBOptions() only while Prepare() runs, for this
+// reason: SetDBOptions() also writes other state that the ingestion's
+// MANIFEST write and Get() read without the DB mutex. TSAN would report those
+// races as well. So each round works in these steps:
+// 1. PrepareFileIngestion() reserves the file numbers, which writes the
+//    MANIFEST.
+// 2. A sync point callback starts the other thread right before Prepare().
+//    Only this sync point has a callback, so the sync point mutex does not
+//    order the two threads after this point, and TSAN can see the race.
+// 3. After PrepareFileIngestion() returns, the test stops and joins the
+//    thread. Then it commits the ingestion and reads the keys.
+TEST_F(ExternalSSTFileBasicTest,
+       AtomicReplaceRangeTombstoneWithConcurrentSetDBOptions) {
+  // Counts the ingested files, which include the range tombstone files that
+  // Prepare() writes.
+  class IngestedFileCounter : public EventListener {
+   public:
+    void OnExternalFileIngested(
+        DB* /*db*/, const ExternalFileIngestionInfo& /*info*/) override {
+      count.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::atomic<int> count{0};
+  };
+  auto file_counter = std::make_shared<IngestedFileCounter>();
+  Options options = CurrentOptions();
+  options.compaction_style = CompactionStyle::kCompactionStyleUniversal;
+  options.listeners.push_back(file_counter);
+  // A pending compaction that overlaps the replace range makes the ingestion
+  // fail, so the test runs without automatic compactions.
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  IngestExternalFileArg arg;
+  ASSERT_NO_FATAL_FAILURE(SetUpPartialOverlapAtomicReplace(&arg));
+  file_counter->count.store(0);
+
+  std::atomic<bool> stop{false};
+  std::unique_ptr<port::Thread> set_options_thread;
+  auto stop_set_options_thread = [&]() {
+    if (set_options_thread) {
+      stop.store(true, std::memory_order_relaxed);
+      set_options_thread->join();
+      set_options_thread.reset();
+    }
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLastJobPrepare:0", [&](void*) {
+        stop.store(false, std::memory_order_relaxed);
+        set_options_thread = std::make_unique<port::Thread>([&]() {
+          // The two values have no meaning for the test. They only make each
+          // SetDBOptions() call assign a new string.
+          const std::string offpeak_times[] = {"", "01:30-04:15"};
+          for (size_t i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+            ASSERT_OK(db_->SetDBOptions(
+                {{"daily_offpeak_time_utc", offpeak_times[i % 2]}}));
+          }
+        });
+      });
+  // Stop and join the thread also when an assertion below fails.
+  Defer cleanup([&]() {
+    stop_set_options_thread();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Each round has one chance to hit the race. 100 rounds give TSAN more
+  // chances and still keep the test short.
+  const int kRounds = 100;
+  for (int i = 0; i < kRounds; ++i) {
+    std::unique_ptr<FileIngestionHandle> handle;
+    Status s = db_->PrepareFileIngestion({arg}, &handle);
+    ASSERT_NE(nullptr, set_options_thread);
+    stop_set_options_thread();
+    ASSERT_OK(s);
+    ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+    ASSERT_EQ("old-a", Get("a"));
+    ASSERT_EQ("new-b", Get("b"));
+    ASSERT_EQ("NOT_FOUND", Get("c"));
+    ASSERT_EQ("NOT_FOUND", Get("d"));
+    ASSERT_EQ("new-e", Get("e"));
+    ASSERT_EQ("old-f", Get("f"));
+    ASSERT_EQ("old-h", Get("h"));
+  }
+  // Each round ingests the new file and a range tombstone file.
+  ASSERT_EQ(2 * kRounds, file_counter->count.load());
 }
 
 // A universal L0->L0 compaction (always the case with num_levels=1) must not

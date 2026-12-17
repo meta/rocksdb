@@ -162,7 +162,7 @@ size_t ExternalSstFileIngestionJob::NumFilesToPrepare(
 
 Status ExternalSstFileIngestionJob::PrepareAtomicReplaceRangeTombstone(
     const Slice& start, const Slice& limit, uint64_t file_number,
-    SuperVersion* super_version) {
+    SuperVersion* super_version, const MutableDBOptions& mutable_db_options) {
   assert(cfd_->is_delete_range_supported());
   assert(cfd_->ioptions().compaction_style == kCompactionStyleUniversal);
   assert(ingestion_options_.allow_global_seqno);
@@ -178,9 +178,13 @@ Status ExternalSstFileIngestionJob::PrepareAtomicReplaceRangeTombstone(
   Status status;
   {
     Options options(
-        BuildDBOptions(db_options_, mutable_db_options_),
+        BuildDBOptions(db_options_, mutable_db_options),
         BuildColumnFamilyOptions(cfd_->initial_cf_options(),
                                  super_version->mutable_cf_options));
+    TEST_SYNC_POINT_CALLBACK(
+        "ExternalSstFileIngestionJob::PrepareAtomicReplaceRangeTombstone:"
+        "Options",
+        &options);
     SstFileWriter writer(env_options_, options, ucmp_);
     status = writer.Open(
         file_path, super_version->mutable_cf_options.default_write_temperature);
@@ -248,7 +252,7 @@ Status ExternalSstFileIngestionJob::Prepare(
     const std::vector<const PreparedFileInfo*>& file_infos,
     const std::optional<RangeOpt>& atomic_replace_range,
     const Temperature& file_temperature, uint64_t next_file_number,
-    SuperVersion* sv) {
+    SuperVersion* sv, const MutableDBOptions& mutable_db_options) {
   Status status;
 
   // Read the information of files we are ingesting.
@@ -474,9 +478,9 @@ Status ExternalSstFileIngestionJob::Prepare(
       HasPartialOverlap(sv->current->storage_info())) {
     assert(atomic_replace_range->start.has_value());
     assert(atomic_replace_range->limit.has_value());
-    status = PrepareAtomicReplaceRangeTombstone(*atomic_replace_range->start,
-                                                *atomic_replace_range->limit,
-                                                next_file_number, sv);
+    status = PrepareAtomicReplaceRangeTombstone(
+        *atomic_replace_range->start, *atomic_replace_range->limit,
+        next_file_number, sv, mutable_db_options);
     if (status.ok()) {
       assert(atomic_replace_range_tombstone_.has_value());
       ingestion_path_ids.insert(

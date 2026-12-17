@@ -302,13 +302,16 @@ class ExternalSstFileIngestionJob {
   }
 
   // Prepare the job by copying external files into the DB.
+  // Prepare() runs without the DB mutex, so it must not read
+  // mutable_db_options_. 'mutable_db_options' is a copy that the caller took
+  // with the DB mutex held.
   Status Prepare(const std::vector<std::string>& external_files_paths,
                  const std::vector<std::string>& files_checksums,
                  const std::vector<std::string>& files_checksum_func_names,
                  const std::vector<const PreparedFileInfo*>& file_infos,
                  const std::optional<RangeOpt>& atomic_replace_range,
                  const Temperature& file_temperature, uint64_t next_file_number,
-                 SuperVersion* sv);
+                 SuperVersion* sv, const MutableDBOptions& mutable_db_options);
 
   // Check if we need to flush the memtable before running the ingestion job
   // This will be true if the files we are ingesting are overlapping with any
@@ -390,10 +393,9 @@ class ExternalSstFileIngestionJob {
 
   bool HasPartialOverlap(const VersionStorageInfo* vstorage) const;
 
-  Status PrepareAtomicReplaceRangeTombstone(const Slice& start,
-                                            const Slice& limit,
-                                            uint64_t file_number,
-                                            SuperVersion* super_version);
+  Status PrepareAtomicReplaceRangeTombstone(
+      const Slice& start, const Slice& limit, uint64_t file_number,
+      SuperVersion* super_version, const MutableDBOptions& mutable_db_options);
 
   void ActivateAtomicReplaceRangeTombstone();
 
@@ -518,6 +520,9 @@ class ExternalSstFileIngestionJob {
   const Comparator* ucmp_;
   ExternalFileRangeChecker file_range_checker_;
   const ImmutableDBOptions& db_options_;
+  // A reference to DBImpl::mutable_db_options_, which SetDBOptions() assigns
+  // under the DB mutex. Only read it with the DB mutex held, as Run() does.
+  // Prepare() uses the copy that it gets as a parameter.
   const MutableDBOptions& mutable_db_options_;
   const EnvOptions& env_options_;
   const ShardedSnapshotList* db_snapshots_;
