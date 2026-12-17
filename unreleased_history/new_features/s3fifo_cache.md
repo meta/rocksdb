@@ -1,1 +1,1 @@
-Added experimental `S3FifoCache`, an opt-in sharded cache with S3-FIFO eviction, created with `S3FifoCacheOptions::MakeSharedCache()` (C++ only; no C or Java bindings).
+Added experimental `S3FifoCache`, an opt-in sharded cache with S3-FIFO eviction, created with `S3FifoCacheOptions::MakeSharedCache()` or an `s3fifo_cache://` cache string (e.g. `block_cache={s3fifo_cache://capacity=1G}`), which the C and Java options-string APIs also accept. `S3FifoCacheOptions` itself is C++ only (no C or Java bindings).
