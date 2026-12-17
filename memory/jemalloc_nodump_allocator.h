@@ -19,10 +19,21 @@
 #if defined(ROCKSDB_JEMALLOC) && defined(ROCKSDB_PLATFORM_POSIX)
 
 #include <sys/mman.h>
+#ifdef __FreeBSD__
+#include <sys/param.h>
+#endif
 
 #if (JEMALLOC_VERSION_MAJOR >= 5) && defined(MADV_DONTDUMP)
 #define ROCKSDB_JEMALLOC_NODUMP_ALLOCATOR
+#define ROCKSDB_MADV_NODUMP MADV_DONTDUMP
+#elif defined(__FreeBSD__) && (__FreeBSD_version >= 1200000) && \
+    defined(MADV_NOCORE)
+// FreeBSD's libc malloc is jemalloc 5 since FreeBSD 12, and MADV_NOCORE is
+// its MADV_DONTDUMP.
+#define ROCKSDB_JEMALLOC_NODUMP_ALLOCATOR
+#define ROCKSDB_MADV_NODUMP MADV_NOCORE
 #endif  // (JEMALLOC_VERSION_MAJOR >= 5) && MADV_DONTDUMP
+
 #endif  // ROCKSDB_JEMALLOC && ROCKSDB_PLATFORM_POSIX
 
 namespace ROCKSDB_NAMESPACE {
