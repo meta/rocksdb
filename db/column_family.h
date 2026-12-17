@@ -629,16 +629,21 @@ class ColumnFamilyData {
   // Replaced Versions: the read state of snapshots that predate a whole-CF
   // replacement.
   //
-  // Background: DBImpl::TEST_ReplaceColumnFamilyFilesKeepHistory() replaces all
-  // SST files of this column family in one VersionEdit. It first flushes the
-  // memtables, so the Version just before the edit holds every write of this
-  // column family below the cutoff. The cutoff is one new sequence number
-  // that the replacement reserves; the files keep the base sequence number
-  // assignment (see ExternalSstFileIngestionJob::Run()). A snapshot with a
-  // sequence number below the cutoff must keep reading that old Version, so
-  // the column family keeps one entry {cutoff, Version} per replacement. The
-  // entry owns its own Version reference, separate from the references of
-  // reads and iterators, which still pin SuperVersions.
+  // Background: IngestExternalFiles(), or PrepareFileIngestion() followed by
+  // CommitFileIngestionHandles(), with atomic_replace_range = {nullptr,
+  // nullptr} and snapshot_consistency = true replaces all SST files of this
+  // column family in one VersionEdit; the edits of all column families of one
+  // commit (one call, or several prepared handles committed together) are
+  // written as one atomic group. It first flushes the memtables, so the Version
+  // just before the edit holds every write of this column family below the
+  // cutoff. The cutoff is one new sequence number that the replacement
+  // reserves; the files keep the normal sequence number rule of a whole-CF
+  // replacement (0, unless the files overlap each other; see
+  // ExternalSstFileIngestionJob::Run()). A snapshot with a sequence number
+  // below the cutoff must keep reading that old Version, so the column family
+  // keeps one entry {cutoff, Version} per replacement. The entry owns its own
+  // Version reference, separate from the references of reads and iterators,
+  // which still pin SuperVersions.
   //
   // Routing: a read at snapshot sequence number S uses the entry with the
   // smallest cutoff above S, or the SuperVersion the read holds if there is
