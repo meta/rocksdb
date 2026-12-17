@@ -248,7 +248,7 @@ void* JemallocNodumpAllocator::Alloc(extent_hooks_t* extent, void* new_addr,
   void* result = original_alloc(extent, new_addr, size, alignment, zero, commit,
                                 arena_ind);
   if (result != nullptr) {
-    int ret = madvise(result, size, MADV_DONTDUMP);
+    int ret = madvise(result, size, ROCKSDB_MADV_NODUMP);
     if (ret != 0) {
       fprintf(
           stderr,
