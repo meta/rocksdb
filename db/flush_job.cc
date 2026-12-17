@@ -270,10 +270,12 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   // that flush's output. A newer memtable would also make the MemPurge fall
   // back to a flush at its end. A flush requested before the pick (for example
   // a manual flush) finds these memtables picked, so this job writes the SST.
+  // Under atomic flush, only a job that flushes one column family by itself
+  // (see DBImpl::ScheduleFlushes()) mempurges.
   bool mempurge =
       (mempurge_threshold > 0.0) &&
       (flush_reason_ == FlushReason::kWriteBufferFull) && (!mems_.empty()) &&
-      !flush_requested_ && !(db_options_.atomic_flush) &&
+      !flush_requested_ && (!db_options_.atomic_flush || write_manifest_) &&
       lossless_cast<size_t>(cfd_->imm()->NumNotFlushed()) == mems_.size();
   if (mempurge) {
     // The decider only reads the picked immutable memtables, so it runs
@@ -322,6 +324,11 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   if (mempurge_s.ok()) {
     base_->Unref();
     s = Status::OK();
+  } else if (db_options_.atomic_flush && write_manifest_) {
+    // Writing these memtables alone would persist this column family ahead of
+    // the others, so they stay for an atomic flush of all column families.
+    base_->Unref();
+    s = Status::TryAgain("Memtables left for an atomic flush");
   } else {
     // This will release and re-acquire the mutex.
     s = WriteLevel0Table();
@@ -347,9 +354,8 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     cfd_->imm()->RollbackMemtableFlush(
         mems_, /*rollback_succeeding_memtables=*/!db_options_.atomic_flush);
   } else if (write_manifest_) {
-    assert(!db_options_.atomic_flush);
-    if (!db_options_.atomic_flush &&
-        flush_reason_ != FlushReason::kErrorRecovery &&
+    assert(!db_options_.atomic_flush || mempurge_s.ok());
+    if (flush_reason_ != FlushReason::kErrorRecovery &&
         flush_reason_ != FlushReason::kErrorRecoveryRetryFlush &&
         error_handler && !error_handler->GetBGError().ok() &&
         error_handler->IsBGWorkStopped()) {
@@ -739,6 +745,14 @@ Status FlushJob::MemPurge(MemTable** output) {
   // (see MemPurgeDecider()).
   if (s.ok() && cfd_->write_buffer_mgr()->enabled()) {
     s = Status::Aborted(Slice("The write buffer manager limits memory."));
+  }
+  // A pending atomic flush covers these memtables and must persist them. The
+  // output would not be covered (see
+  // MemTableList::HoldsOnlyFreeMemPurgeOutputs()), so a later mempurge could
+  // merge it with a newer memtable, beyond what that flush persists.
+  if (s.ok() && db_options_.atomic_flush &&
+      cfd_->imm()->GetLatestMemTableID(true /* for_atomic_flush */) != 0) {
+    s = Status::Aborted(Slice("A pending atomic flush covers the memtables."));
   }
   if (s.ok() && new_mem != nullptr && new_mem->NumEntries() > 0) {
     new_mem->SetID(mems_.back()->GetID());

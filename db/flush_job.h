@@ -81,9 +81,10 @@ class FlushJob {
   // Require db_mutex held.
   // Once PickMemTable() is called, either Run() or Cancel() has to be called.
   void PickMemTable();
-  // @param skip_since_bg_error If not nullptr and if atomic_flush=false,
-  // then it is set to true if flush installation is skipped and memtable
-  // is rolled back due to existing background error.
+  // @param skip_since_bg_error If not nullptr and if the job commits its own
+  // results (atomic_flush=false, or a job that only mempurges under atomic
+  // flush), then it is set to true if flush installation is skipped and
+  // memtable is rolled back due to existing background error.
   Status Run(LogsWithPrepTracker* prep_tracker = nullptr,
              FileMetaData* file_meta = nullptr,
              bool* switched_to_mempurge = nullptr,
@@ -153,10 +154,12 @@ class FlushJob {
   // Delete operations as well as Iterators and CompactionFilters.
   // For this early version, "MemPurge" is called by setting the
   // options.experimental_mempurge_threshold value as >0.0. When this is
-  // the case and atomic_flush is off, a flush of full memtables
+  // the case, a flush of full memtables
   // (kWriteBufferFull) that picks all of the immutable memtables goes through
   // the MemPurge process if MemPurgeDecider() estimates a small enough useful
-  // payload.
+  // payload. Under atomic flush, only the flush job of a column family switched
+  // alone (see DBImpl::ScheduleFlushes()) does, and when it does not mempurge,
+  // Run() returns TryAgain instead of writing the memtables to L0.
   // Therefore, we strongly recommend all users not to set this flag as true
   // given that the MemPurge process has not matured yet.
   Status MemPurge(MemTable** output);
