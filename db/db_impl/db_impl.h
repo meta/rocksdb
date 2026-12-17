@@ -1710,6 +1710,7 @@ class DBImpl : public DB
   void TEST_WaitForPeriodicTaskRun(const std::function<void()>& callback) const;
   SeqnoToTimeMapping TEST_GetSeqnoToTimeMapping() const;
   const autovector<uint64_t>& TEST_GetFilesToQuarantine() const;
+  bool TEST_IsFileQuarantined(uint64_t file_number) const;
   size_t TEST_EstimateInMemoryStatsHistorySize() const;
 
   uint64_t TEST_GetCurrentLogNumber() {

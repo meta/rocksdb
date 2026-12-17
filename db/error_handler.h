@@ -12,6 +12,7 @@
 #include "rocksdb/listener.h"
 #include "rocksdb/status.h"
 #include "util/autovector.h"
+#include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -187,6 +188,17 @@ class ErrorHandler {
     return files_to_quarantine_;
   }
 
+  // Returns true if `file_number` is in the quarantine. The rollback of a
+  // file ingestion handle uses it to check only its own files. A commit of
+  // several handles quarantines the files of all of them, and each handle
+  // rolls back on its own, so copying the whole list for each handle would
+  // cost (number of handles) x (number of files) under the DB mutex.
+  bool IsFileQuarantined(uint64_t file_number) const {
+    db_mutex_->AssertHeld();
+    assert(quarantined_file_set_.size() == files_to_quarantine_.size());
+    return quarantined_file_set_.count(file_number) != 0;
+  }
+
   void ClearFilesToQuarantine();
 
  private:
@@ -234,6 +246,11 @@ class ErrorHandler {
   // added to this vector while DB mutex was locked, this data structure is
   // unsorted.
   autovector<uint64_t> files_to_quarantine_;
+  // The same file numbers as `files_to_quarantine_`, which holds each number
+  // only once. The set gives constant-time lookups for IsFileQuarantined()
+  // and for skipping duplicates in AddFilesToQuarantine(). Purges copy the
+  // vector, so both are kept, and they change only together.
+  UnorderedSet<uint64_t> quarantined_file_set_;
 
   void SetBGErrorImpl(const Status& bg_err, BackgroundErrorReason reason,
                       bool wal_related, DBRecoverContext context,
