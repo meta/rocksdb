@@ -108,49 +108,6 @@ std::optional<std::pair<int64_t, int64_t>> PickAtomicReplaceRange(
   return candidates[thread->rand.Uniform(static_cast<int>(candidates.size()))];
 }
 
-// Turns off this thread's read and metadata-read error injection for the
-// lifetime of this object, then restores each switch to the state it had
-// before. VerifyDb() uses it around the secondary checks, which must not see
-// injected errors.
-class ScopedReadErrorInjectionOff {
- public:
-  explicit ScopedReadErrorInjectionOff(FaultInjectionTestFS* fs) : fs_(fs) {
-    if (fs_ != nullptr) {
-      read_was_on_ =
-          fs_->IsThreadLocalErrorInjectionEnabled(FaultInjectionIOType::kRead);
-      metadata_read_was_on_ = fs_->IsThreadLocalErrorInjectionEnabled(
-          FaultInjectionIOType::kMetadataRead);
-      fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
-      fs_->DisableThreadLocalErrorInjection(
-          FaultInjectionIOType::kMetadataRead);
-    }
-  }
-
-  ~ScopedReadErrorInjectionOff() {
-    if (fs_ == nullptr) {
-      return;
-    }
-    if (read_was_on_) {
-      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
-    }
-    if (metadata_read_was_on_) {
-      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kMetadataRead);
-    }
-  }
-
-  ScopedReadErrorInjectionOff(const ScopedReadErrorInjectionOff&) = delete;
-  ScopedReadErrorInjectionOff& operator=(const ScopedReadErrorInjectionOff&) =
-      delete;
-  ScopedReadErrorInjectionOff(ScopedReadErrorInjectionOff&&) = delete;
-  ScopedReadErrorInjectionOff& operator=(ScopedReadErrorInjectionOff&&) =
-      delete;
-
- private:
-  FaultInjectionTestFS* const fs_;
-  bool read_was_on_ = false;
-  bool metadata_read_was_on_ = false;
-};
-
 bool IsRetryableAtomicReplaceError(const Status& status) {
   return status.IsTryAgain() ||
          (status.IsInvalidArgument() &&
