@@ -200,7 +200,8 @@ Status DBImpl::TEST_AtomicFlushMemTables(
                              : WriteThreadJoinMode::kBlocking;
   return AtomicFlushMemTablesImpl(
       flush_opts, FlushReason::kTest, provided_candidate_cfds,
-      false /* entered_write_thread */, join_mode, nullptr /* made_progress */);
+      false /* entered_write_thread */, join_mode, nullptr /* made_progress */,
+      /*live_files_capture=*/nullptr);
 }
 
 void DBImpl::TEST_BeginWriteStall() {

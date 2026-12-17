@@ -86,6 +86,53 @@ IOStatus CommitIOStatus(const Status& commit_status) {
                                    : IOStatus::OK();
 }
 
+// Sets the background error after a flush failed because a blob direct write
+// file failed to sync or to seal. The flush does not call SetBGError() for
+// this error; this function sets it instead.
+//
+// A flush can hit two kinds of blob file errors. The flush passes the error
+// in `blob_error`:
+// 1. The blob sync that runs before the closed WALs are synced (see
+//    SyncBlobDirectWriteFiles()) fails. The error is the WAL sync status of
+//    SyncClosedWals() when it sets `blob_sync_failed_out`. A failed fsync of
+//    a blob directory with paranoid_checks=true does not set it (see below).
+// 2. The seal of a blob file of the flushed memtables fails. The error is the
+//    status of BlobFilePartitionManager::PrepareFlushAdditions(), which seals
+//    those files.
+//
+// Severity: the same as for a failed SST write in a flush, but at least
+// kFatalError (ErrorHandler::SetBGErrorAtLeastFatal()). So a corruption or a
+// data loss error stays kUnrecoverableError. A retryable or file-scoped error,
+// a NoSpace error, and any error with paranoid_checks=false (which
+// SetBGError() would map to a hard error with automatic recovery, or to
+// kNoError) become kFatalError: the DB stops, DB::Resume() fails, and the DB
+// must be reopened. Why the DB stops:
+// - The blob file holds the only copy of its values: the memtable and the WAL
+//   hold only BlobIndex entries. After a failed fsync, the OS can drop the
+//   unsynced bytes, so syncing the file again proves nothing. The writer keeps
+//   the failed sync error, and DeferredFile::seal_status keeps a failed seal
+//   error, so a retried flush of that memtable generation fails again.
+// - A failed fsync of the blob directory leaves nothing failed: the directory
+//   stays marked for a sync, so syncing it again is a real retry. So with
+//   paranoid_checks=true, the flush does not call this function for it and
+//   uses the normal SetBGError() mapping, as for a failed WAL sync (for
+//   example, a retryable error starts automatic recovery, whose flush syncs
+//   the directory again). With paranoid_checks=false, SetBGError() would map
+//   it to kNoError. A failed flush is not tried again by itself, so a caller
+//   that waits for the flush, such as a manual Flush() or the flush that
+//   Close() always runs with blob direct write, would wait forever.
+// Stopping the DB makes those callers return the error. The WALs are kept, and
+// the next open replays them. Replay reads each value that a record keeps in a
+// blob file that is not in the MANIFEST and checks it (see
+// BlobDirectWriteRecoveryResolver). Writes made with disableWAL=true have no
+// WAL record to replay: they survive the reopen only if a memtable flush
+// persisted them.
+void StopDBAfterBlobDirectWriteError(ErrorHandler* error_handler,
+                                     const Status& blob_error) {
+  error_handler->SetBGErrorAtLeastFatal(blob_error,
+                                        BackgroundErrorReason::kFlush);
+}
+
 }  // namespace
 
 bool DBImpl::EnoughRoomForCompaction(
@@ -184,11 +231,13 @@ bool DBImpl::ShouldRescheduleFlushRequestToRetainUDT(
 IOStatus DBImpl::SyncClosedWals(const WriteOptions& write_options,
                                 JobContext* job_context,
                                 VersionEdit* synced_wals,
-                                bool retry_failed_wals) {
+                                bool retry_failed_wals,
+                                bool* blob_sync_failed_out) {
   TEST_SYNC_POINT("DBImpl::SyncClosedWals:Start");
 
-  IOStatus io_s = SyncWalImpl(/*include_current_wal*/ false, write_options,
-                              job_context, synced_wals, retry_failed_wals);
+  IOStatus io_s =
+      SyncWalImpl(/*include_current_wal*/ false, write_options, job_context,
+                  synced_wals, retry_failed_wals, blob_sync_failed_out);
   if (!io_s.ok()) {
     TEST_SYNC_POINT("DBImpl::SyncClosedWals:Failed");
   } else {
@@ -271,6 +320,10 @@ Status DBImpl::FlushMemTableToOutputFile(
   Status s;
   bool need_cancel = false;
   IOStatus log_io_s = IOStatus::OK();
+  // Holds the error of a blob direct write file sync or seal in this flush, if
+  // there was one (see StopDBAfterBlobDirectWriteError()).
+  Status blob_direct_write_error;
+  bool blob_sync_failed = false;
   if (needs_to_sync_closed_wals) {
     // SyncClosedWals() may unlock and re-lock the wal_write_mutex multiple
     // times.
@@ -278,8 +331,11 @@ Status DBImpl::FlushMemTableToOutputFile(
     bool retry_failed_wals = error_handler_.CanRetryFailedWALWrites();
     mutex_.Unlock();
     log_io_s = SyncClosedWals(write_options, job_context, &synced_wals,
-                              retry_failed_wals);
+                              retry_failed_wals, &blob_sync_failed);
     mutex_.Lock();
+    if (blob_sync_failed) {
+      blob_direct_write_error = log_io_s;
+    }
     if (log_io_s.ok() && synced_wals.IsWalAddition()) {
       log_io_s = status_to_io_status(
           ApplyWALToManifest(read_options, write_options, &synced_wals));
@@ -287,8 +343,9 @@ Status DBImpl::FlushMemTableToOutputFile(
                                nullptr);
     }
 
-    if (!log_io_s.ok() && !log_io_s.IsShutdownInProgress() &&
-        !log_io_s.IsColumnFamilyDropped()) {
+    // A blob sync error is set by StopDBAfterBlobDirectWriteError() below.
+    if (!log_io_s.ok() && !blob_sync_failed &&
+        !log_io_s.IsShutdownInProgress() && !log_io_s.IsColumnFamilyDropped()) {
       error_handler_.SetBGError(log_io_s, BackgroundErrorReason::kFlush);
     }
   } else {
@@ -350,7 +407,9 @@ Status DBImpl::FlushMemTableToOutputFile(
           &write_path_garbages, &generation_blob_file_numbers);
       mutex_.Lock();
       if (!s.ok()) {
+        // A blob seal error. See StopDBAfterBlobDirectWriteError().
         prepared_blob_memtable_ids.clear();
+        blob_direct_write_error = s;
       } else if (!write_path_additions.empty()) {
         const auto& memtables = flush_job.GetMemTables();
         assert(generation_blob_file_numbers.size() == memtables.size());
@@ -461,8 +520,10 @@ Status DBImpl::FlushMemTableToOutputFile(
     }
   }
 
+  // A blob direct write error is set by StopDBAfterBlobDirectWriteError()
+  // below instead.
   if (!s.ok() && !s.IsShutdownInProgress() && !s.IsColumnFamilyDropped() &&
-      !skip_set_bg_error) {
+      !skip_set_bg_error && blob_direct_write_error.ok()) {
     if (log_io_s.ok()) {
       // Error while writing to MANIFEST.
       // In fact, versions_->io_status() can also be the result of renaming
@@ -486,6 +547,9 @@ Status DBImpl::FlushMemTableToOutputFile(
       assert(s == log_io_s);
       error_handler_.SetBGError(s, BackgroundErrorReason::kFlush);
     }
+  }
+  if (!blob_direct_write_error.ok()) {
+    StopDBAfterBlobDirectWriteError(&error_handler_, blob_direct_write_error);
   }
   // If flush ran smoothly and no mempurge happened
   // install new SST file path.
@@ -628,6 +692,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
   std::deque<bool> switched_to_mempurge(num_cfs, false);
   Status s;
   IOStatus log_io_s = IOStatus::OK();
+  // Holds the error of a blob direct write file sync or seal in this flush, if
+  // there was one (see StopDBAfterBlobDirectWriteError()).
+  Status blob_direct_write_error;
+  bool blob_sync_failed = false;
   assert(num_cfs == static_cast<int>(jobs.size()));
 
   for (int i = 0; i != num_cfs; ++i) {
@@ -645,15 +713,19 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     bool retry_failed_wals = error_handler_.CanRetryFailedWALWrites();
     mutex_.Unlock();
     log_io_s = SyncClosedWals(write_options, job_context, &synced_wals,
-                              retry_failed_wals);
+                              retry_failed_wals, &blob_sync_failed);
     mutex_.Lock();
+    if (blob_sync_failed) {
+      blob_direct_write_error = log_io_s;
+    }
     if (log_io_s.ok() && synced_wals.IsWalAddition()) {
       log_io_s = status_to_io_status(
           ApplyWALToManifest(read_options, write_options, &synced_wals));
     }
 
-    if (!log_io_s.ok() && !log_io_s.IsShutdownInProgress() &&
-        !log_io_s.IsColumnFamilyDropped()) {
+    // A blob sync error is set by StopDBAfterBlobDirectWriteError() below.
+    if (!log_io_s.ok() && !blob_sync_failed &&
+        !log_io_s.IsShutdownInProgress() && !log_io_s.IsColumnFamilyDropped()) {
       if (wals_total_size_.LoadRelaxed() > 0) {
         error_handler_.SetBGError(log_io_s, BackgroundErrorReason::kFlush);
       } else {
@@ -715,7 +787,9 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
           &write_path_garbages, &generation_blob_file_numbers);
       mutex_.Lock();
       if (!s.ok()) {
+        // A blob seal error. See StopDBAfterBlobDirectWriteError().
         prepared_blob_memtable_ids[i].clear();
+        blob_direct_write_error = s;
         break;
       }
       if (!write_path_additions.empty()) {
@@ -948,6 +1022,12 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         &logs_with_prep_tracker_, &mutex_, tmp_file_meta,
         committed_flush_jobs_info, &job_context->memtables_to_free,
         directories_.GetDbDir(), log_buffer);
+    // For the flush of a checkpoint or backup, record its live files right
+    // after the install, before any later flush can change them.
+    if (s.ok() && !bg_flush_args.empty() &&
+        bg_flush_args[0].live_files_capture_ != nullptr) {
+      CaptureLiveFilesWithLockHeld(bg_flush_args[0].live_files_capture_.get());
+    }
   }
 
   // Reserve a pending flush-completion notification for every CF that the
@@ -1099,7 +1179,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
 
   // Need to undo atomic flush if something went wrong, i.e. s is not OK and
   // it is not because of CF drop.
-  if (!s.ok() && !s.IsColumnFamilyDropped() && !skip_set_bg_error) {
+  // A blob direct write error is set by StopDBAfterBlobDirectWriteError()
+  // below instead.
+  if (!s.ok() && !s.IsColumnFamilyDropped() && !skip_set_bg_error &&
+      blob_direct_write_error.ok()) {
     if (log_io_s.ok()) {
       // Error while writing to MANIFEST.
       // In fact, versions_->io_status() can also be the result of renaming
@@ -1123,6 +1206,9 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
       assert(s == log_io_s);
       error_handler_.SetBGError(s, BackgroundErrorReason::kFlush);
     }
+  }
+  if (!blob_direct_write_error.ok()) {
+    StopDBAfterBlobDirectWriteError(&error_handler_, blob_direct_write_error);
   }
 
   return s;
@@ -3094,14 +3180,16 @@ Status DBImpl::AtomicFlushMemTables(
   return AtomicFlushMemTablesImpl(flush_options, flush_reason,
                                   provided_candidate_cfds, entered_write_thread,
                                   WriteThreadJoinMode::kBlocking,
-                                  nullptr /* made_progress */);
+                                  nullptr /* made_progress */,
+                                  /*live_files_capture=*/nullptr);
 }
 
 Status DBImpl::AtomicFlushMemTablesImpl(
     const FlushOptions& flush_options, FlushReason flush_reason,
     const autovector<ColumnFamilyData*>& provided_candidate_cfds,
     bool entered_write_thread, WriteThreadJoinMode join_mode,
-    bool* made_progress) {
+    bool* made_progress,
+    const std::shared_ptr<LiveFilesCapture>& live_files_capture) {
   if (made_progress != nullptr) {
     *made_progress = false;
   }
@@ -3198,6 +3286,22 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(flush_reason);
 
     SelectColumnFamiliesForAtomicFlush(&cfds, candidate_cfds, flush_reason);
+    // With allow_2pc, the checkpoint of a DB with blob direct write copies the
+    // WALs before the WAL that this flush switches to, so it needs a switch
+    // also when no memtable has data: a prepare section goes only to the WAL.
+    // See CaptureLiveFilesForBlobDirectWrite().
+    const bool force_wal_switch =
+        live_files_capture != nullptr && immutable_db_options_.allow_2pc;
+    if (force_wal_switch && cfds.empty()) {
+      cfds.push_back(default_cf_handle_->cfd());
+    }
+    if (cfds.empty() && live_files_capture != nullptr) {
+      // No column family has data in a memtable, and no write can run while
+      // this thread is in the write thread, so the current files hold every
+      // write. See CaptureLiveFilesForBlobDirectWrite().
+      RecordLiveFilesCaptureSwitchWithLockHeld(live_files_capture.get());
+      CaptureLiveFilesWithLockHeld(live_files_capture.get());
+    }
 
     unref_generated_candidates();
 
@@ -3205,7 +3309,8 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     bool switch_attempted = false;
     for (auto cfd : cfds) {
       if (cfd->mem()->IsEmpty() && cached_recoverable_state_empty_.load() &&
-          !IsRecoveryFlush(flush_reason)) {
+          !IsRecoveryFlush(flush_reason) &&
+          !(force_wal_switch && !switch_attempted && cfd == cfds.back())) {
         continue;
       }
       cfd->Ref();
@@ -3225,6 +3330,9 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     if (defer_wbm_accounting_refresh && switch_attempted) {
       UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
     }
+    if (s.ok() && live_files_capture != nullptr) {
+      RecordLiveFilesCaptureSwitchWithLockHeld(live_files_capture.get());
+    }
     if (s.ok()) {
       AssignAtomicFlushSeq(cfds);
       for (auto cfd : cfds) {
@@ -3240,6 +3348,7 @@ Status DBImpl::AtomicFlushMemTablesImpl(
         }
       }
       GenerateFlushRequest(cfds, flush_reason, &flush_req);
+      flush_req.live_files_capture = live_files_capture;
       if (EnqueuePendingFlush(flush_req) && made_progress != nullptr) {
         *made_progress = true;
       }
@@ -4936,7 +5045,8 @@ void DBImpl::BackgroundCallWBMFlush() {
       s = AtomicFlushMemTablesImpl(
           flush_options, FlushReason::kWriteBufferManager,
           {} /* provided_candidate_cfds */, false /* entered_write_thread */,
-          WriteThreadJoinMode::kNonBlocking, &made_progress);
+          WriteThreadJoinMode::kNonBlocking, &made_progress,
+          /*live_files_capture=*/nullptr);
     } else {
       s = FlushMemTableImpl(cfd_to_flush, flush_options,
                             FlushReason::kWriteBufferManager,
@@ -5062,6 +5172,7 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
       bg_flush_args.emplace_back(cfd, max_memtable_id,
                                  &(superversion_contexts.back()), flush_reason,
                                  flush_req.atomic_flush);
+      bg_flush_args.back().live_files_capture_ = flush_req.live_files_capture;
     }
     // `MaybeScheduleFlushOrCompaction` schedules as many `BackgroundCallFlush`
     // jobs as the number of `FlushRequest` in the `flush_queue_`, a.k.a

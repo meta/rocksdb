@@ -685,6 +685,12 @@ struct BackgroundJobPressure {
 // callback, which deadlocks a listener that serializes its callbacks with its
 // own mutex.
 //
+// With blob direct write (ColumnFamilyOptions::enable_blob_direct_write),
+// blob file callbacks and file I/O callbacks for blob direct write files can
+// run while the thread holds a lock of the DB's blob direct write files. A
+// write or a WAL sync of the same DB from such a callback can hang. See
+// enable_blob_direct_write for details.
+//
 // Otherwise, callback functions should not run for an extended period of
 // time before the function returns, because this will slow RocksDB.
 //
