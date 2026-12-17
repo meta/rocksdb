@@ -65,14 +65,16 @@ class Version;
 // while a SuperVersion is installed, ColumnFamilyData::UnrefAndTryDelete()
 // releases the installed SuperVersion and resets the thread-local SuperVersion
 // cache. From then on no SuperVersion is installed, and the only SuperVersion
-// left is the last one installed, which this iterator reads.
+// left is the last one installed, which this iterator holds (directly, or as
+// the base of a replaced Version view, see SuperVersion::view_base).
 //
 // Refresh() and auto-refresh therefore:
 //   1. Keep the iterator in place only while the SuperVersion number is
-//      unchanged. Then sv_ is the newest SuperVersion, so that path reads only
-//      sv_ and the column family's atomic SuperVersion number. It needs no
-//      column family reference and works whether or not a SuperVersion is
-//      installed.
+//      unchanged, sv_ is not a replaced Version view, and the snapshot, if any,
+//      has no replaced Version. Then sv_ is the newest SuperVersion, so that
+//      path reads only sv_ and the column family's atomic SuperVersion number.
+//      It needs no column family reference and works whether or not a
+//      SuperVersion is installed.
 //   2. Rebuild in DoRefresh(), which holds a temporary column family reference
 //      (RefreshColumnFamilyRef). A rebuild of a live column family uses the
 //      installed SuperVersion and the thread-local cache, which the release
@@ -84,10 +86,11 @@ class Version;
 //      see that the column family is dropped: the release from 2 to 1 may
 //      have happened before the temporary reference was taken, so the cache
 //      may be gone. They take the installed SuperVersion under the DB mutex,
-//      or sv_ if none is installed.
+//      or, if none is installed, sv_ or the base of sv_ when sv_ is a view.
 //   4. Reference the new SuperVersion before they release the old one. With
-//      no installed SuperVersion, the new SuperVersion is sv_ itself, and
-//      releasing the old iterator first could free it.
+//      no installed SuperVersion, the new SuperVersion is sv_ itself, or the
+//      base of sv_ when sv_ is a view, and releasing the old iterator first
+//      could free it.
 class ArenaWrappedDBIter : public Iterator {
  public:
   ArenaWrappedDBIter() = default;
@@ -231,10 +234,11 @@ class ArenaWrappedDBIter : public Iterator {
   void DestroyDBIterAndArena();
 
   // Returns a new reference to the SuperVersion that a rebuild reads: the
-  // installed SuperVersion, or sv_ for a dropped column family that has none
-  // left. For a live column family, it goes through the thread-local
-  // SuperVersion cache. For a dropped one, which may have lost that cache, it
-  // takes the DB mutex.
+  // installed SuperVersion, or, for a dropped column family that has none
+  // left, sv_ or the base of sv_ when sv_ is a replaced Version view. It
+  // never returns a view. For a live column family, it goes through the
+  // thread-local SuperVersion cache. For a dropped one, which may have lost
+  // that cache, it takes the DB mutex.
   // REQUIRES: the caller holds a RefreshColumnFamilyRef.
   SuperVersion* GetReferencedSuperVersionForRefresh();
 

@@ -1113,6 +1113,16 @@ class VersionEdit {
   }
   bool IsNoGroupCommit() const { return is_no_group_commit_; }
 
+  // Makes VersionSet::ProcessManifestWrites() never group this edit right
+  // after an edit without the mark, so the first writer of this LogAndApply()
+  // call leads its batch. Callers must not have more than one LogAndApply()
+  // call with marked edits queued at once, and the writers of one call must be
+  // all marked or all unmarked. Writers without the mark queued after it can
+  // still join. The flag is in memory only, like MarkNoGroupCommit():
+  // EncodeTo() does not write it.
+  void MarkLeadsManifestWrite() { leads_manifest_write_ = true; }
+  bool LeadsManifestWrite() const { return leads_manifest_write_; }
+
   void MarkAtomicGroup(uint32_t remaining_entries) {
     is_in_atomic_group_ = true;
     remaining_entries_ = remaining_entries;
@@ -1290,6 +1300,7 @@ class VersionEdit {
   bool is_in_atomic_group_ = false;
   bool is_no_manifest_write_dummy_ = false;
   bool is_no_group_commit_ = false;
+  bool leads_manifest_write_ = false;
   bool persist_user_defined_timestamps_ = true;
   bool has_subcompaction_progress_ = false;
   bool has_last_compacted_manifest_file_size_ = false;
