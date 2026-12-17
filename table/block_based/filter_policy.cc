@@ -1776,8 +1776,10 @@ BuiltinFilterBitsReader* BuiltinFilterPolicy::GetRibbonBitsReader(
   uint32_t num_blocks = static_cast<uint8_t>(contents.data()[len + 2]);
   num_blocks |= static_cast<uint8_t>(contents.data()[len + 3]) << 8;
   num_blocks |= static_cast<uint8_t>(contents.data()[len + 4]) << 16;
-  if (num_blocks < 2) {
-    // Not supported
+  // Standard128Ribbon uses 16-byte (128-bit) segments; require at least one
+  // full segment so SerializableInterleavedSolution has >= 1 column.
+  if (num_blocks < 2 || len < 16) {
+    // Not supported / corrupt
     // num_blocks == 1 is not used because num_starts == 1 is problematic
     // for the hashing scheme. num_blocks == 0 is unused because there's
     // already a concise encoding of an "always false" filter.
@@ -1840,6 +1842,11 @@ BuiltinFilterBitsReader* BuiltinFilterPolicy::GetBloomBitsReader(
 
   if (sub_impl_val == 0) {        // FastLocalBloom
     if (log2_block_bytes == 6) {  // Only block size supported for now
+      // FastLocalBloomImpl::HashMayMatchPrepared reads a full 64-byte cache
+      // line per probe; reject undersized filter payloads in release builds.
+      if (len < 64) {
+        return new AlwaysTrueFilter();
+      }
       return new FastLocalBloomBitsReader(contents.data(), num_probes, len);
     }
   }
