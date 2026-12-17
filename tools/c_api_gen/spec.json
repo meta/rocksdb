@@ -1442,6 +1442,7 @@
       "functions": [
         {
           "kind": "field_setter",
+          "struct": "BlockBasedOptions",
           "name": "rocksdb_block_based_options_set_data_block_hash_ratio",
           "receiver_type": "rocksdb_block_based_table_options_t*",
           "receiver_name": "options",
@@ -1451,6 +1452,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "BlockBasedOptions",
           "name": "rocksdb_block_based_options_set_top_level_index_pinning_tier",
           "receiver_type": "rocksdb_block_based_table_options_t*",
           "receiver_name": "options",
@@ -1461,6 +1463,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "BlockBasedOptions",
           "name": "rocksdb_block_based_options_set_partition_pinning_tier",
           "receiver_type": "rocksdb_block_based_table_options_t*",
           "receiver_name": "options",
@@ -1471,6 +1474,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "BlockBasedOptions",
           "name": "rocksdb_block_based_options_set_unpartitioned_pinning_tier",
           "receiver_type": "rocksdb_block_based_table_options_t*",
           "receiver_name": "options",
@@ -1610,6 +1614,7 @@
       "functions": [
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_compression_options_zstd_max_train_bytes",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1619,6 +1624,7 @@
         },
         {
           "kind": "field_getter",
+          "struct": "Options",
           "name": "rocksdb_options_get_compression_options_zstd_max_train_bytes",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1627,6 +1633,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_compression_options_use_zstd_dict_trainer",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1636,6 +1643,7 @@
         },
         {
           "kind": "field_getter",
+          "struct": "Options",
           "name": "rocksdb_options_get_compression_options_use_zstd_dict_trainer",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1644,6 +1652,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_compression_options_parallel_threads",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1653,6 +1662,7 @@
         },
         {
           "kind": "field_getter",
+          "struct": "Options",
           "name": "rocksdb_options_get_compression_options_parallel_threads",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1661,6 +1671,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_compression_options_max_dict_buffer_bytes",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1670,6 +1681,7 @@
         },
         {
           "kind": "field_getter",
+          "struct": "Options",
           "name": "rocksdb_options_get_compression_options_max_dict_buffer_bytes",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1678,6 +1690,7 @@
         },
         {
           "kind": "field_getter",
+          "struct": "Options",
           "name": "rocksdb_options_get_bottommost_compression_options_use_zstd_dict_trainer",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1686,6 +1699,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_use_fsync",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1695,6 +1709,7 @@
         },
         {
           "kind": "field_getter",
+          "struct": "Options",
           "name": "rocksdb_options_get_use_fsync",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1703,6 +1718,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_disable_auto_compactions",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1712,6 +1728,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_optimize_filters_for_hits",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",
@@ -1721,6 +1738,7 @@
         },
         {
           "kind": "field_setter",
+          "struct": "Options",
           "name": "rocksdb_options_set_report_bg_io_stats",
           "receiver_type": "rocksdb_options_t*",
           "receiver_name": "opt",

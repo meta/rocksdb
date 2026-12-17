@@ -56,6 +56,7 @@ public class BlockBasedTableConfig extends TableFormatConfig {
   /**
    * Constructor for use by C++ via JNI
    */
+  @SuppressWarnings("PMD.ConstructorCallsOverridableMethod")
   private BlockBasedTableConfig(final boolean cacheIndexAndFilterBlocks,
       final boolean cacheIndexAndFilterBlocksWithHighPriority,
       final boolean pinL0FilterAndIndexBlocksInCache, final boolean pinTopLevelIndexAndFilter,
