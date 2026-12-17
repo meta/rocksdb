@@ -5236,8 +5236,25 @@ TEST_F(TrieIndexFactoryTest, WrapperNextAndGetResultReturnsInternalKey) {
 
   ReadOptions ro;
   auto udi_iter = reader->NewIterator(ro);
+  MultiScanArgs ranges(BytewiseComparator());
+  ranges.insert(Slice("a"), Slice("d"));
   // Wrap the UDI iterator in the adapter that converts to InternalIterator.
   IndexFactoryIteratorWrapper wrapper(std::move(udi_iter));
+
+  // A caller can use only the handle and user key for several positions.
+  // The first request for an internal key must reflect the current position,
+  // even after Prepare() supplies new ranges.
+  wrapper.SeekToFirst();
+  ASSERT_TRUE(wrapper.Valid());
+  EXPECT_EQ(wrapper.user_key(), "a");
+  EXPECT_EQ(wrapper.value().handle.offset(), 0u);
+  wrapper.Next();
+  ASSERT_TRUE(wrapper.Valid());
+  EXPECT_EQ(wrapper.user_key(), "b");
+  wrapper.Prepare(&ranges);
+  EXPECT_EQ(wrapper.user_key(), "b");
+  InternalKey expected("b", 0, kTypeValue);
+  EXPECT_EQ(wrapper.key(), expected.Encode());
 
   // Seek to "a" -- constructs an internal key from user key "a".
   InternalKey seek_ikey;
