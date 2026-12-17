@@ -837,6 +837,12 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& _read_options,
     return NewErrorIterator(Status::NotSupported(
         "ReadTier::kPersistedData is not yet supported in iterators."));
   }
+  {
+    const Status s = ValidateColdestTemperatureToRead(read_options);
+    if (!s.ok()) {
+      return NewErrorIterator(s);
+    }
+  }
 
   assert(column_family);
   if (read_options.timestamp) {
@@ -984,6 +990,12 @@ Status DBImplSecondary::NewIteratorsImpl(
     }
     if (options.snapshot != nullptr) {
       return Status::NotSupported("snapshot not supported in secondary mode");
+    }
+    {
+      const Status s = ValidateColdestTemperatureToRead(options);
+      if (!s.ok()) {
+        return s;
+      }
     }
 
     auto* cf = column_families[i];

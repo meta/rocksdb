@@ -100,6 +100,12 @@ Iterator* DBImplReadOnly::NewIterator(const ReadOptions& _read_options,
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kDBIterator;
   }
+  {
+    const Status s = ValidateColdestTemperatureToRead(read_options);
+    if (!s.ok()) {
+      return NewErrorIterator(s);
+    }
+  }
   assert(column_family);
   if (read_options.timestamp) {
     const Status s =
@@ -185,6 +191,12 @@ Status DBImplReadOnly::NewIterators(
     if (options.tailing != tailing) {
       return Status::InvalidArgument(
           "All ReadOptions must use the same tailing setting");
+    }
+    {
+      const Status s = ValidateColdestTemperatureToRead(options);
+      if (!s.ok()) {
+        return s;
+      }
     }
 
     auto* cf = column_families[i];

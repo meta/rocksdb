@@ -335,6 +335,17 @@ Status UnknownBlobFileStatus(const VersionStorageInfo& vstorage,
 
 }  // namespace
 
+void Version::MarkKeysIncompleteForExcludedFile(MultiGetRange file_range) {
+  for (MultiGetRange::Iterator iter = file_range.begin();
+       iter != file_range.end(); ++iter) {
+    // The final pass of MultiGet() skips done keys, so report the counters
+    // of this key here, as Get() does.
+    iter->get_context->ReportCounters();
+    *iter->s = Status::Incomplete(kExcludedFileNeeded);
+    file_range.MarkKeyDone(iter);
+  }
+}
+
 // Class to help choose the next file to search for the particular key.
 // Searches and returns files level by level.
 // We can search level-by-level since entries never hop across
@@ -1543,6 +1554,13 @@ class LevelIterator final : public InternalIterator {
            !table_cache_open_options_.open_ephemeral_table_reader);
     CheckMayBeOutOfLowerBound();
     ClearRangeTombstoneIter();
+    if (!ShouldReadFileWithTemperature(read_options_,
+                                       file_meta.file_metadata->temperature)) {
+      // A file that ReadOptions::coldest_temperature_to_read excludes looks
+      // like an empty file with no range tombstones, so the table cache is
+      // never asked for it.
+      return NewEmptyInternalIterator<Slice>();
+    }
     return table_cache_->NewIterator(
         read_options_, file_options_, icomparator_, *file_meta.file_metadata,
         range_del_agg_, mutable_cf_options_,
@@ -2763,6 +2781,11 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
     if (level == 0) {
       const bool should_sample = should_sample_file_read();
       for (size_t file_index : file_indexes) {
+        if (!ShouldReadFileWithTemperature(
+                read_options,
+                file_level.files[file_index].file_metadata->temperature)) {
+          continue;
+        }
         AddTableIteratorForLevel(
             cfd_, read_options, soptions, mutable_cf_options_,
             merge_iter_builder, arena, file_level, level, file_index,
@@ -2776,6 +2799,11 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
     }
 
     if (file_indexes.size() == 1) {
+      if (!ShouldReadFileWithTemperature(read_options,
+                                         file_level.files[file_indexes.front()]
+                                             .file_metadata->temperature)) {
+        return;
+      }
       AddTableIteratorForLevel(cfd_, read_options, soptions,
                                mutable_cf_options_, merge_iter_builder, arena,
                                file_level, level, file_indexes.front(),
@@ -2824,6 +2852,10 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
     // Merge all level zero files together since they may overlap
     const bool should_sample = should_sample_file_read();
     for (size_t i = 0; i < file_level.num_files; i++) {
+      if (!ShouldReadFileWithTemperature(
+              read_options, file_level.files[i].file_metadata->temperature)) {
+        continue;
+      }
       AddTableIteratorForLevel(
           cfd_, read_options, soptions, mutable_cf_options_, merge_iter_builder,
           arena, file_level, level, i,
@@ -3325,6 +3357,13 @@ Status Version::ProcessBatch(
   }
   while (f) {
     MultiGetRange file_range = fp.CurrentFileRange();
+    if (!ShouldReadFileWithTemperature(read_options,
+                                       f->file_metadata->temperature)) {
+      // The keys of this file are done, so they do not go to `leftover`.
+      MarkKeysIncompleteForExcludedFile(file_range);
+      f = fp.GetNextFileInLevel();
+      continue;
+    }
     TableCache::TypedHandle* table_handle = nullptr;
     bool skip_filters = IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
                                         fp.IsHitFileLastInLevel());

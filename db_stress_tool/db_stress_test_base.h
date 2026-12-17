@@ -63,6 +63,30 @@ class ScanWitnessLog {
   bool wrapped_;
 };
 
+// Counts the reads that set ReadOptions::coldest_temperature_to_read (see
+// FLAGS_coldest_temperature_to_read_one_in), so a run shows that the option
+// was used and how often a point lookup returned Incomplete.
+struct DbStressColdestTemperatureCounters {
+  std::atomic<uint64_t> point_lookup_keys{0};
+  std::atomic<uint64_t> incomplete_keys{0};
+  std::atomic<uint64_t> iterator_scans{0};
+
+  void Print() const {
+    fprintf(stdout,
+            "coldest_temperature_to_read: point lookup keys=%" PRIu64
+            " incomplete=%" PRIu64 " iterator scans=%" PRIu64 "\n",
+            point_lookup_keys.load(std::memory_order_relaxed),
+            incomplete_keys.load(std::memory_order_relaxed),
+            iterator_scans.load(std::memory_order_relaxed));
+  }
+};
+
+inline DbStressColdestTemperatureCounters&
+GetDbStressColdestTemperatureCounters() {
+  static DbStressColdestTemperatureCounters counters;
+  return counters;
+}
+
 class StressTest {
  public:
   // Returns true if `error_s` should be treated as retryable rather than a real
@@ -431,6 +455,25 @@ class StressTest {
   std::vector<std::string> GetWhiteBoxKeys(ThreadState* thread, DB* db,
                                            ColumnFamilyHandle* cfh,
                                            size_t num_keys);
+
+  // With FLAGS_coldest_temperature_to_read_one_in, sets
+  // ReadOptions::coldest_temperature_to_read to a random valid temperature for
+  // about one read in N, where N is FLAGS_coldest_temperature_to_read_one_in.
+  // Returns true when it set the option.
+  static bool MaybeSetColdestTemperatureToRead(ThreadState* thread,
+                                               ReadOptions* read_opts);
+
+  // Returns kHot, kWarm, kCool, kCold or kIce, chosen at random.
+  static Temperature RandomColdestTemperatureToRead(ThreadState* thread);
+
+  // Seeks to each key with ReadOptions::coldest_temperature_to_read set and
+  // reads a few entries after it. The result is a partial view (the memtables
+  // and the included files), so it is not checked against the expected state.
+  // Returns the iterator status.
+  Status TestIterateWithColdestTemperatureToRead(
+      ThreadState* thread, const ReadOptions& read_opts,
+      const std::vector<int>& rand_column_families,
+      const std::vector<int64_t>& rand_keys);
 
   // Given a key K, this creates an iterator which scans to K and then
   // does a random sequence of Next/Prev operations.

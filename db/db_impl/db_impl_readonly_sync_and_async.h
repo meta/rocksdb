@@ -24,7 +24,10 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplReadOnly::GetImpl)
   // false result initialized by GetWithMetadata is definitive.
   get_impl_options.newer_version_present = nullptr;
 
-  Status s;
+  Status s = ValidateColdestTemperatureToRead(read_options);
+  if (!s.ok()) {
+    CO_RETURN s;
+  }
 
   if (read_options.timestamp) {
     s = FailIfTsMismatchCf(get_impl_options.column_family,

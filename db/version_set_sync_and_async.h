@@ -74,6 +74,17 @@ DEFINE_SYNC_AND_ASYNC(void, Version::Get)
     if (*max_covering_tombstone_seq > 0 && !continues_level) {
       break;
     }
+    // FilePicker returned this file, so the lookup needs to read it. A file
+    // that ReadOptions::coldest_temperature_to_read excludes is not read, so
+    // the lookup returns Incomplete instead.
+    if (!ShouldReadFileWithTemperature(read_options,
+                                       f->file_metadata->temperature)) {
+      if (db_statistics_ != nullptr) {
+        get_context.ReportCounters();
+      }
+      *status = Status::Incomplete(kExcludedFileNeeded);
+      CO_RETURN;
+    }
     if (get_context.sample()) {
       sample_file_read_inc(f->file_metadata);
     }
@@ -487,7 +498,10 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
       if (!use_async_io || fp.GetHitFileLevel() == 0 ||
           !fp.RemainingOverlapInLevel()) {
 #endif
-        if (f) {
+        if (f && !ShouldReadFileWithTemperature(
+                     read_options, f->file_metadata->temperature)) {
+          MarkKeysIncompleteForExcludedFile(fp.CurrentFileRange());
+        } else if (f) {
           bool skip_filters =
               IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
                               fp.IsHitFileLastInLevel());
@@ -513,6 +527,14 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
         std::vector<folly::coro::Task<Status>> mget_tasks;
         while (f != nullptr) {
           MultiGetRange file_range = fp.CurrentFileRange();
+          if (!ShouldReadFileWithTemperature(read_options,
+                                             f->file_metadata->temperature)) {
+            // The keys of this file are done, so no later file waits for
+            // them.
+            MarkKeysIncompleteForExcludedFile(file_range);
+            f = fp.GetNextFileInLevel();
+            continue;
+          }
           TableCache::TypedHandle* table_handle = nullptr;
           bool skip_filters =
               IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),

@@ -25,6 +25,11 @@
           "reason": "Needs pointer, slice, callback, or other non-trivial C binding policy that the simple generator cannot infer."
         },
         {
+          "field": "coldest_temperature_to_read",
+          "policy": "deferred",
+          "reason": "This option is experimental. A std::optional<Temperature> field needs set, clear, has and get C functions, which are not added yet."
+        },
+        {
           "field": "iterate_lower_bound",
           "policy": "manual",
           "reason": "Needs pointer, slice, callback, or other non-trivial C binding policy that the simple generator cannot infer."

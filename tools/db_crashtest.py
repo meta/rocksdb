@@ -656,6 +656,7 @@ default_params = {
     ),
     "enable_memtable_insert_with_hint_prefix_extractor": lambda: random.choice([0, 1]),
     "check_multiget_consistency": lambda: random.choice([0, 0, 0, 1]),
+    "coldest_temperature_to_read_one_in": lambda: random.choice([0, 0, 0, 100]),
     "check_multiget_entity_consistency": lambda: random.choice([0, 0, 0, 1]),
     "use_timed_put_one_in": lambda: random.choice([0] * 7 + [1, 5, 10]),
     "universal_max_read_amp": lambda: random.choice([-1] * 3 + [0, 4, 10]),
@@ -1437,6 +1438,10 @@ placement_by_key_params = {
     # atomic replace ingestion (see finalize_and_sanitize()).
     "merge_before_compaction_filter": lambda: random.choice([0, 1, 1]),
     "merge_before_filter_remove_deleted": lambda: random.choice([0, 0, 0, 1]),
+    # Some reads set a temperature cutoff. In this profile the last level is
+    # colder than the other levels, so a read with a hot cutoff skips the last
+    # level.
+    "coldest_temperature_to_read_one_in": lambda: random.choice([10, 100]),
 }
 
 
@@ -1451,6 +1456,7 @@ def sanitize_placement_by_key(dest_params):
         "default_write_temperature",
         "merge_before_compaction_filter",
         "merge_before_filter_remove_deleted",
+        "coldest_temperature_to_read_one_in",
     )
     for k, v in placement_by_key_params.items():
         if k not in randomized_keys:

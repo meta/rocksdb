@@ -356,6 +356,12 @@ Iterator* WritePreparedTxnDB::NewIterator(const ReadOptions& _read_options,
         "Can only call NewIterator with `ReadOptions::io_activity` is "
         "`Env::IOActivity::kUnknown` or `Env::IOActivity::kDBIterator`"));
   }
+  {
+    const Status s = ValidateColdestTemperatureToRead(_read_options);
+    if (!s.ok()) {
+      return NewErrorIterator(s);
+    }
+  }
   ReadOptions read_options(_read_options);
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kDBIterator;
@@ -439,6 +445,12 @@ Status WritePreparedTxnDB::NewIterators(
     if (options.read_tier == kPersistedTier) {
       return Status::NotSupported(
           "ReadTier::kPersistedData is not yet supported in iterators.");
+    }
+    {
+      const Status s = ValidateColdestTemperatureToRead(options);
+      if (!s.ok()) {
+        return s;
+      }
     }
     if (options.snapshot != snapshot) {
       return Status::InvalidArgument(
