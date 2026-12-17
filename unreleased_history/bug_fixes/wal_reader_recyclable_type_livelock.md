@@ -1,0 +1,1 @@
+Fixed an infinite loop when reading a WAL or MANIFEST file, for example in `DB::Open()` or `ldb dump_wal`, in which a record type that only a recycled log file can contain follows the first record of a file that is not recycled, as happens when corruption changes a record's type. Such a record is now reported as corruption, like a checksum mismatch.
