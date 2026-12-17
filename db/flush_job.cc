@@ -260,8 +260,15 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     prev_cpu_read_nanos = IOSTATS(cpu_read_nanos);
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
+  // MemPurgeDecider samples memtable entries through UniqueRandomSample() and
+  // parses them as encoded entries, which a key-owning rep does not provide.
+  // MemTable does not fall back to a skip list for MemPurge, so this check is
+  // the only production guard: skip MemPurge when any flushed memtable owns its
+  // keys.
   if ((mempurge_threshold > 0.0) &&
       (flush_reason_ == FlushReason::kWriteBufferFull) && (!mems_.empty()) &&
+      std::none_of(mems_.begin(), mems_.end(),
+                   [](const ReadOnlyMemTable* m) { return m->OwnsKeys(); }) &&
       MemPurgeDecider(mempurge_threshold) && !(db_options_.atomic_flush)) {
     cfd_->SetMempurgeUsed();
     mempurge_s = MemPurge();

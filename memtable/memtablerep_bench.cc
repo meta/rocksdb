@@ -610,6 +610,15 @@ int main(int argc, char** argv) {
       exit(1);
     }
   }
+  if (factory->OwnsKeys()) {
+    // The benchmarks insert encoded entries through Allocate(); a rep that
+    // owns its keys takes them through AllocateWithKey().
+    fprintf(stderr,
+            "memtablerep_bench does not support a memtablerep that owns its "
+            "keys: %s\n",
+            FLAGS_memtablerep.c_str());
+    exit(1);
+  }
 
   ROCKSDB_NAMESPACE::InternalKeyComparator internal_key_comp(
       ROCKSDB_NAMESPACE::BytewiseComparator());
