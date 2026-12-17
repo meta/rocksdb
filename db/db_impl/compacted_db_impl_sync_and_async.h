@@ -20,6 +20,9 @@ DEFINE_SYNC_AND_ASYNC(Status, CompactedDBImpl::Get)
         "Can only call Get with `ReadOptions::io_activity` is "
         "`Env::IOActivity::kUnknown` or `Env::IOActivity::kGet`");
   }
+  if (_read_options.coldest_temperature_to_read.has_value()) {
+    CO_RETURN Status::NotSupported(kColdestTemperatureToReadNotSupported);
+  }
   ReadOptions read_options(_read_options);
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kGet;
@@ -109,6 +112,8 @@ DEFINE_SYNC_AND_ASYNC(void, CompactedDBImpl::MultiGet)
     s = Status::InvalidArgument(
         "Can only call MultiGet with `ReadOptions::io_activity` is "
         "`Env::IOActivity::kUnknown` or `Env::IOActivity::kMultiGet`");
+  } else if (_read_options.coldest_temperature_to_read.has_value()) {
+    s = Status::NotSupported(kColdestTemperatureToReadNotSupported);
   }
 
   ReadOptions read_options(_read_options);

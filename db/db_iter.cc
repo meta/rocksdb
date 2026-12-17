@@ -107,8 +107,9 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
           GetIteratorPrefixMode(read_options, prefix_extractor_ != nullptr) !=
           IteratorPrefixMode::kPrefix),
       // Read-path range conversion assumes the scan can observe all interior
-      // live keys. table_filter can hide whole SSTs, and read tiers other than
-      // kReadAllTier can skip SSTs or uncached blocks. Legacy prefix iterators
+      // live keys. table_filter and coldest_temperature_to_read can hide whole
+      // SSTs from the scan, and read tiers other than kReadAllTier can skip
+      // SSTs or blocks that are not in the block cache. Legacy prefix iterators
       // without prefix_same_as_start do not guarantee complete scans, so
       // conversion must stay disabled for the iterator lifetime. With
       // user-defined timestamps, conversion is off for every read. A reader at
@@ -139,6 +140,7 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                   !(read_callback == nullptr && db_impl != nullptr &&
                     db_impl->seq_per_batch()) &&
                   !HasTableFilter(read_options) &&
+                  !read_options.coldest_temperature_to_read.has_value() &&
                   read_options.read_tier == kReadAllTier &&
                   (expect_total_order_inner_iter_ || prefix_same_as_start_)
               ? mutable_cf_options.min_tombstones_for_range_conversion

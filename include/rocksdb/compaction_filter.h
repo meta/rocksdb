@@ -179,6 +179,263 @@ class CompactionFilter : public Customizable {
     return MergeOrder::kFilterBeforeMerge;
   }
 
+  // Output placement by user key (EXPERIMENTAL)
+  //
+  // Background: with last_level_temperature, the last level of the LSM tree
+  // can live on cheaper, slower storage. Some applications know from the user
+  // key alone which keys are hot (read often). Output placement by user key
+  // lets such an application keep hot keys out of the last level, on the
+  // level above it (the "proximal level", num_levels - 2), without using
+  // preclude_last_level_data_seconds or write-time tracking.
+  //
+  // How it works: when a universal compaction writes to the last level, it
+  // calls GetOutputDecision() once for each user key that it writes, unless
+  // placement is off for that compaction (see the limits below and
+  // CompactionFilterFactory::GetOutputPlacementMode()). A key goes to the
+  // proximal level when the decision is kProximalLevel and the key is inside
+  // the key range that the compaction reserved for proximal output. All
+  // other keys go to the last level. All entries of one user key in a
+  // compaction (values, deletions, merge operands and merge results) go to the
+  // same level.
+  //
+  // Limits of the placement:
+  // * A compaction reserves the proximal key range only where writing to the
+  //   proximal level cannot overlap proximal files that are not part of the
+  //   compaction. Hot keys outside that range stay on the last level until a
+  //   later compaction covers them.
+  // * When any input file of a compaction has a range deletion, the whole
+  //   compaction writes every key to the last level, including hot keys read
+  //   from the proximal level. Range deletions are not split between levels
+  //   by user key. The rule also applies to a range tombstone that a
+  //   last-level file keeps for an old snapshot, to range tombstones that
+  //   scans create with min_tombstones_for_range_conversion, and to ingested
+  //   files that hold range deletions. So workloads that create range
+  //   deletions often, or that use DeleteRange and keep old snapshots, get
+  //   little placement.
+  // * When any input file of a compaction references blob files, the whole
+  //   compaction writes every key to the last level, because only the
+  //   last-level output counts blob garbage. Such references remain from an
+  //   earlier enable_blob_files = true setup and can stay for a long time. A
+  //   manual compaction with CompactRangeOptions::skip_missing_blob_files =
+  //   true also writes every key to the last level.
+  // * Flush and compactions that do not write to the last level do not call
+  //   GetOutputDecision().
+  // * A compaction whose inputs are all on the last level, while the proximal
+  //   level has files, has no proximal level. It writes every key to the last
+  //   level and does not call GetOutputDecision(). Placement by age
+  //   (preclude_last_level_data_seconds > 0) has the same rule.
+  // * External file ingestion has no placement promise.
+  // * While a compaction to the last level runs, it reserves the key range that
+  //   it can write to the proximal level. No overlapping compaction of newer
+  //   sorted runs into L1 or below is picked. Newer L0 runs can still be merged
+  //   within L0. CompactFiles() into L1 or below with an overlapping key range
+  //   returns Aborted while that compaction runs. An overlapping ingested file
+  //   goes to L0, or fails with fail_if_not_bottommost_level. With more than
+  //   one compaction thread, the reserved range can delay the merge of newer
+  //   runs. Placement by age (preclude_last_level_data_seconds > 0) has the
+  //   same rule.
+  // * With read_triggered_compaction_threshold > 0, a read-triggered compaction
+  //   of a proximal level file writes its hot keys back to the proximal level.
+  //   Point lookups (only the sampled ones) count a read for each file that
+  //   they search without finding a value for the key there. For example,
+  //   lookups of cold keys that fall between the hot keys of a proximal level
+  //   file count for that file, also with no snapshot. So the new file can be
+  //   picked again after more such reads, and each round rewrites the file and
+  //   the last-level files that overlap it. Placement by age
+  //   (preclude_last_level_data_seconds > 0) has the same repeat while the
+  //   file's entries are newer than the age cutoff or newer than the oldest
+  //   snapshot.
+  // * With a table properties collector that marks files for compaction
+  //   (NeedCompact()), the proximal level file that a compaction writes can
+  //   be marked and picked again. The compaction then repeats with no new
+  //   writes as long as the new file meets the collector's condition, and
+  //   each round rewrites the file and the last-level files that overlap it.
+  //   With CompactOnDeletionCollector, the repeat happens while a snapshot
+  //   keeps deletions of hot keys. Placement by age
+  //   (preclude_last_level_data_seconds > 0) has the same repeat while the
+  //   file's entries are newer than the age cutoff or newer than the oldest
+  //   snapshot.
+  // * When the data has both hot and cold keys, this mode keeps two sorted
+  //   runs, the proximal level and the last level, even when there is no
+  //   backlog. RocksDB counts each L0 file and each non-empty level below L0 as
+  //   one sorted run. level0_slowdown_writes_trigger and
+  //   level0_stop_writes_trigger (the write triggers) compare this count, and
+  //   the size-based compactions (by the size amplification, size ratio or
+  //   sorted run number rule) run only when it reaches
+  //   level0_file_num_compaction_trigger. When the size amplification and size
+  //   ratio rules pick nothing, the sorted run number rule is the size-based
+  //   rule that lowers the count. Its limits use three values:
+  //   - T is level0_file_num_compaction_trigger.
+  //   - W is the larger of compaction_options_universal.min_merge_width and 2.
+  //   - L is the run limit. L is T with the default max_read_amp (-1), and
+  //     max_read_amp when it is greater than 0. When max_read_amp = 0, L is T
+  //     with kCompactionStopStyleSimilarSize. With the default
+  //     kCompactionStopStyleTotalSize, RocksDB derives L from the size of the
+  //     largest sorted run, size_ratio and write_buffer_size, so L can be lower
+  //     than T and changes as the DB grows.
+  //   The rule can merge up to n - L + 1 sorted runs, where n is the number of
+  //   runs that it may pick: runs that no running compaction holds and that
+  //   have no file with a standalone range deletion marked for compaction. It
+  //   picks only when n - L + 1 and
+  //   compaction_options_universal.max_merge_width are both at least W, the
+  //   runs are next to each other in age order, and they do not overlap the
+  //   output of a running compaction. In this mode it also does not pick the
+  //   proximal and last runs alone. So set max_merge_width to at least W, and
+  //   set both write triggers to at least 3 (the two runs that this mode keeps
+  //   already count as 2) and greater than the larger of T - 1 and L + W - 2,
+  //   with some margin. For example, with T = 3, the default max_read_amp and
+  //   min_merge_width = 4, that larger value is 5. The margin is needed because
+  //   runs that the rule may not pick still count for the write triggers. With
+  //   lower settings, the rule may not pick before the count reaches a write
+  //   trigger, and writes to the whole DB can stay stopped until an option
+  //   change ends the stop, for example raising level0_stop_writes_trigger
+  //   above the current number of sorted runs with SetOptions(). Even with
+  //   these settings, writes can slow down or stop. DB::Flush() with the
+  //   default FlushOptions::allow_write_stall = false also waits while the
+  //   count is at least T and one more sorted run would make it reach a write
+  //   trigger. So at a count where the rule cannot pick, such a flush can wait
+  //   until an automatic flush or an option change ends the wait. To leave room
+  //   for such a flush, set both write triggers greater than the larger of T
+  //   and L + W - 1 (one more than the value above), with some margin, or set
+  //   allow_write_stall to true. Universal compaction without placement has the
+  //   same limits when no size-based compaction is picked, and placement by age
+  //   (preclude_last_level_data_seconds > 0) has them while the hot data is
+  //   young. This mode reaches them in more layouts, because it keeps two runs.
+  // * With level0_file_num_compaction_trigger = 2 (and the default
+  //   max_read_amp), the size ratio and sorted run number rules merge new L0
+  //   files with each other or into the proximal run. These rules do not write
+  //   to the last level while the proximal run is larger than the newer sorted
+  //   runs together by more than compaction_options_universal.size_ratio
+  //   percent. A compaction runs after each flush, so the newer sorted runs
+  //   stay at about one L0 file and hot data larger than that blocks the last
+  //   level. Each compaction by these rules that writes into the proximal run
+  //   rewrites the whole run, so the work of each compaction grows as new cold
+  //   keys collect there. With
+  //   compaction_options_universal.max_merge_width = 2, these rules never write
+  //   to the last level while the proximal level has files. New keys, hot or
+  //   cold, then stay on the proximal level until a periodic, manual,
+  //   delete-triggered or read-triggered compaction. So set
+  //   level0_file_num_compaction_trigger and
+  //   compaction_options_universal.max_merge_width to 3 or more in this mode.
+  // * New cold keys also stay on the levels above the last level until a
+  //   compaction that includes the last run moves them down. So plan the
+  //   storage of those levels for new cold keys too, not only for hot keys.
+  // * Proximal level files that a compaction to the last level writes use
+  //   that compaction's output compression, the same as its last level files
+  //   (bottommost_compression when set, otherwise the last level's entry in
+  //   compression_per_level, or compression when that list is empty). So hot
+  //   keys get the last level's compression, which can be slower to read.
+  //   Placement by age (preclude_last_level_data_seconds > 0) does the same.
+  //
+  // Changes to universal compaction in this mode:
+  // * Trivial moves into the last level are disabled, because a moved file
+  //   would keep its hot keys on the last level.
+  // * The last sorted run is left out of the size amplification check, as
+  //   with preclude_last_level_data_seconds > 0. Otherwise hot data larger
+  //   than max_size_amplification_percent of the cold data would trigger a
+  //   full compaction again and again.
+  // * The size ratio and sorted run number rules of universal compaction do not
+  //   pick a compaction of only the proximal sorted run and the last sorted
+  //   run. With placement on, such a compaction can split the keys into the
+  //   same two runs again, and then the rules would pick it again and again.
+  //   Cold keys that a compaction wrote to the proximal level move to the last
+  //   level only with a compaction that also includes a newer sorted run, a
+  //   periodic compaction, a manual compaction, a delete-triggered compaction
+  //   or a read-triggered compaction. With periodic compaction off
+  //   (periodic_compaction_seconds and ttl both 0), they can stay on the
+  //   proximal level until one of the others runs.
+  // * With a compaction service configured, a compaction runs locally when it
+  //   has a proximal level. These are most compactions into the last level,
+  //   including every full compaction. A compaction with a proximal level also
+  //   runs locally when an input has a range deletion or references blob files,
+  //   and then it writes every key to the last level. Remote workers do not
+  //   place output by user key. Other compactions of the column family can
+  //   still run remotely. Compaction service workers must use a compaction
+  //   filter or factory with the same output placement mode as the primary. A
+  //   worker whose filter or factory reports kByUserKey declines every job into
+  //   the last level for which its own options give a proximal level, also a
+  //   job from a primary without placement.
+  //
+  // Requirements. DB open, column family creation and SetOptions() return
+  // NotSupported in this mode when the column family uses any of these:
+  // * preclude_last_level_data_seconds > 0. Placement by age and by key
+  //   would need a combined rule.
+  // * Leveled or FIFO compaction. The mode is designed and tested only for
+  //   universal compaction, and its picker changes are universal only.
+  // * compaction_options_universal.incremental = true. Incremental size
+  //   amplification compacts proximal files into the last level without the
+  //   newer sorted runs, so it would rewrite the same files again and again.
+  // * num_levels < 3. The proximal level would be L0 or would not exist,
+  //   and placement never uses L0 as the proximal level.
+  // * allow_ingest_behind or cf_allow_ingest_behind. The last level is then
+  //   reserved for ingested files, so compactions never write to it.
+  // * enable_blob_files. Only the last-level output writes blob files and
+  //   counts blob garbage.
+  // * User-defined timestamps. The user key that a compaction passes then
+  //   includes the timestamp, so the entries of one key could get separate
+  //   decisions.
+  // They return InvalidArgument when the compaction filter and the factory
+  // report different modes. DB open and column family creation also return
+  // InvalidArgument when no compaction filter is set, the factory reports
+  // kByUserKey, and its ShouldFilterTableFileCreation(kCompaction) returns
+  // false.
+  enum class OutputPlacementMode {
+    // (Default) RocksDB does not call GetOutputDecision().
+    kDefault,
+    // RocksDB places compaction output by user key as described above.
+    kByUserKey,
+  };
+
+  // The output level that GetOutputDecision() chooses for a user key.
+  enum class OutputPlacement {
+    // The normal output level of the compaction (the last level).
+    kDefault,
+    // The proximal level, when the key is inside the reserved key range.
+    kProximalLevel,
+  };
+
+  // Decisions about where and how one user key is written by a compaction.
+  // GetOutputDecision() fills all fields in one call, so the filter parses
+  // each key only once. Each field has a default value that keeps the normal
+  // behavior.
+  struct OutputDecision {
+    OutputPlacement placement = OutputPlacement::kDefault;
+  };
+
+  // Returns the output placement mode of this filter. Must return the same
+  // value for the lifetime of the filter. Can be called concurrently, with or
+  // without the DB mutex, so it must be cheap, must not block, and must not
+  // call into the DB. Filter wrappers should forward this value and
+  // GetOutputDecision() to the wrapped filter to keep placement on. Wrappers
+  // that do not forward these methods, for example the DBWithTTL and legacy
+  // stacked BlobDB filters, turn placement off. With DBWithTTL, a column
+  // family that sets both a compaction filter and a factory in kByUserKey
+  // fails DB open with a mode mismatch, because only the filter is wrapped.
+  // For a filter created by a factory, placement needs both the factory and
+  // the filter to report kByUserKey, so a filter that reports kByUserKey from
+  // a factory that reports kDefault places no keys.
+  virtual OutputPlacementMode GetOutputPlacementMode() const {
+    return OutputPlacementMode::kDefault;
+  }
+
+  // Sets the output decisions for `user_key` in `*decision`. RocksDB calls it
+  // only in OutputPlacementMode::kByUserKey, before it writes the first entry
+  // of the key, with every field of `*decision` at its default value. Leaving
+  // a field unchanged keeps its default.
+  //
+  // The decision should depend only on `user_key`. If the answer for a key
+  // changes, the key moves when a later compaction to the last level
+  // rewrites it. A filter given in `compaction_filter` (not created
+  // by a factory) can be called from several threads at the same time, so
+  // this method must be thread-safe. A filter created by a factory is used by
+  // one thread only. It may reuse what it learned from a key in FilterV2,
+  // FilterV3 or FilterV4, but it must first check that the cached key equals
+  // `user_key`, because those methods are not called for every key (for
+  // example, not for deletions, and with the default merge order not for merge
+  // results).
+  virtual void GetOutputDecision(const Slice& /*user_key*/,
+                                 OutputDecision* /*decision*/) const {}
+
   // Value type of the key-value passed to the compaction filter's
   // FilterV2/V3/V4 methods.
   enum ValueType {
@@ -570,6 +827,26 @@ class CompactionFilterFactory : public Customizable {
   // and would offer the filter results that differ from compaction.
   virtual CompactionFilter::MergeOrder GetMergeOrder() const {
     return CompactionFilter::MergeOrder::kFilterBeforeMerge;
+  }
+
+  // Returns the output placement mode of filters created by this factory
+  // (see CompactionFilter::OutputPlacementMode). Same stability and
+  // concurrency requirements as CompactionFilter::GetOutputPlacementMode().
+  // With kByUserKey, a compaction that writes to the last level places output
+  // by user key only when the filter it creates also reports kByUserKey. When
+  // the factory returns a null filter, or a filter that reports kDefault, such
+  // a compaction (or that part of it, with subcompactions) writes all of its
+  // output to the last level. The same happens when
+  // ShouldFilterTableFileCreation(kCompaction) returns false for such a
+  // compaction, because then no filter is created for it. DB open and column
+  // family creation reject a factory that returns false at that time, so this
+  // happens only when the factory's answer changes later. The changes to
+  // universal compaction listed at CompactionFilter::OutputPlacementMode follow
+  // the mode that the factory reports, not the mode of the filters it creates.
+  // So they still apply when the factory creates no filter or a filter that
+  // reports kDefault.
+  virtual CompactionFilter::OutputPlacementMode GetOutputPlacementMode() const {
+    return CompactionFilter::OutputPlacementMode::kDefault;
   }
 
   ~CompactionFilterFactory() override = default;

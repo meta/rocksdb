@@ -108,6 +108,11 @@ class CompactionOptionsUniversal {
   // If true, try to limit compaction size under max_compaction_bytes.
   // This might cause higher write amplification, but can prevent some
   // problem caused by large compactions.
+  // Must be false when the compaction filter or its factory places output by
+  // user key (CompactionFilter::OutputPlacementMode::kByUserKey), because
+  // placement writes the hot keys back to the proximal level, so incremental
+  // size amplification would pick the same files again and again. DB open,
+  // column family creation and SetOptions() return NotSupported otherwise.
   // Default: false
   bool incremental;
 

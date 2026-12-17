@@ -968,6 +968,8 @@ class NonBatchedOpsStressTest : public StressTest {
     }
     bool read_older_ts = MaybeUseOlderTimestampForPointLookup(
         thread, read_ts_str, read_ts_slice, read_opts_copy);
+    const bool cutoff_set =
+        MaybeSetColdestTemperatureToRead(thread, &read_opts_copy);
 
     if (db_fault_injection_fs_) {
       db_fault_injection_fs_->GetAndResetInjectedThreadLocalErrorCount(
@@ -979,6 +981,10 @@ class NonBatchedOpsStressTest : public StressTest {
 
     const ExpectedValue pre_read_expected_value =
         thread->shared->Get(rand_column_families[0], rand_keys[0]);
+    if (cutoff_set) {
+      GetDbStressColdestTemperatureCounters().point_lookup_keys.fetch_add(
+          1, std::memory_order_relaxed);
+    }
     Status s = DbStressGet(db_, read_opts_copy, cfh, key, &from_db);
     const ExpectedValue post_read_expected_value =
         thread->shared->Get(rand_column_families[0], rand_keys[0]);
@@ -1049,6 +1055,12 @@ class NonBatchedOpsStressTest : public StressTest {
                   key.ToString(true).c_str(), rand_keys[0]);
         }
       }
+    } else if (cutoff_set && s.IsIncomplete()) {
+      // The lookup needs a table file that
+      // ReadOptions::coldest_temperature_to_read excludes, so there is no
+      // answer to verify.
+      GetDbStressColdestTemperatureCounters().incomplete_keys.fetch_add(
+          1, std::memory_order_relaxed);
     } else if (!IsRetryableOperationError(injected_error_count, s)) {
       thread->shared->SetVerificationFailure();
       fprintf(stderr, "error : Get() returns %s for key: %s (%" PRIi64 ").\n",
@@ -1095,6 +1107,11 @@ class NonBatchedOpsStressTest : public StressTest {
 
     // To appease clang analyzer
     const bool use_txn = FLAGS_use_txn;
+    // The cutoff (ReadOptions::coldest_temperature_to_read) is set only without
+    // a transaction. The transaction path below does not handle the Incomplete
+    // status that a read with the cutoff can return.
+    const bool cutoff_set =
+        !use_txn && MaybeSetColdestTemperatureToRead(thread, &readoptionscopy);
 
     // Create a transaction in order to write some data. The purpose is to
     // exercise WriteBatchWithIndex::MultiGetFromBatchAndDB. The transaction
@@ -1140,6 +1157,16 @@ class NonBatchedOpsStressTest : public StressTest {
       }
       DbStressMultiGet(db_, readoptionscopy, cfh, num_keys, keys.data(),
                        values.data(), statuses.data());
+      if (cutoff_set) {
+        auto& counters = GetDbStressColdestTemperatureCounters();
+        counters.point_lookup_keys.fetch_add(num_keys,
+                                             std::memory_order_relaxed);
+        for (const Status& key_status : statuses) {
+          if (key_status.IsIncomplete()) {
+            counters.incomplete_keys.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      }
       if (db_fault_injection_fs_) {
         injected_error_count = GetMinInjectedErrorCount(
             db_fault_injection_fs_->GetAndResetInjectedThreadLocalErrorCount(
@@ -1150,7 +1177,9 @@ class NonBatchedOpsStressTest : public StressTest {
         if (injected_error_count > 0) {
           int stat_nok_nfound = 0;
           for (const auto& s : statuses) {
-            if (!s.ok() && !s.IsNotFound()) {
+            // An Incomplete from the cutoff is not an injected error.
+            if (!s.ok() && !s.IsNotFound() &&
+                !(cutoff_set && s.IsIncomplete())) {
               stat_nok_nfound++;
             }
           }
@@ -1250,8 +1279,14 @@ class NonBatchedOpsStressTest : public StressTest {
       // own write check.
       Status tmp_s;
       std::string value;
+      // A MultiGet() with ReadOptions::coldest_temperature_to_read has no
+      // answer for a key whose lookup needs a table file that the option
+      // excludes, so there is nothing to compare and no Get() is needed.
+      const bool cutoff_incomplete = cutoff_set && s.IsIncomplete();
 
-      if (use_txn) {
+      if (cutoff_incomplete) {
+        // No Get() is needed (see above).
+      } else if (use_txn) {
         assert(txn);
         ThreadStatusUtil::SetThreadOperation(
             ThreadStatus::OperationType::OP_GET);
@@ -1259,17 +1294,27 @@ class NonBatchedOpsStressTest : public StressTest {
         ThreadStatusUtil::SetThreadOperation(
             ThreadStatus::OperationType::OP_MULTIGET);
       } else {
+        // The Get() reads without the cutoff, at the same snapshot as the
+        // MultiGet(). So it reads every file and gives the exact answer that a
+        // MultiGet() OK or NotFound with the cutoff must match.
+        ReadOptions get_options = readoptionscopy;
+        get_options.coldest_temperature_to_read.reset();
         ThreadStatusUtil::SetThreadOperation(
             ThreadStatus::OperationType::OP_GET);
-        tmp_s = DbStressGet(db_, readoptionscopy, cfh, key, &value);
+        tmp_s = DbStressGet(db_, get_options, cfh, key, &value);
         ThreadStatusUtil::SetThreadOperation(
             ThreadStatus::OperationType::OP_MULTIGET);
       }
+      // When the MultiGet() with the cutoff returned Incomplete, no Get() ran
+      // and tmp_s keeps its default OK status, so the first branch does not
+      // apply.
       if (!tmp_s.ok() && !tmp_s.IsNotFound()) {
         if (!IsTolerableNonInjectedRemoteIOError(tmp_s)) {
           fprintf(stderr, "Get error: %s\n", tmp_s.ToString().c_str());
           is_consistent = false;
         }
+      } else if (cutoff_incomplete) {
+        // There is nothing to compare (see above).
       } else if (!s.ok() && tmp_s.ok()) {
         fprintf(stderr,
                 "MultiGet(%d) returned different results with key %s. "
@@ -1325,6 +1370,8 @@ class NonBatchedOpsStressTest : public StressTest {
       } else if (s.IsMergeInProgress() && use_txn) {
         // With txn this is sometimes expected.
         thread->stats.AddGets(1, 1);
+      } else if (cutoff_set && s.IsIncomplete()) {
+        // Incomplete is allowed with the cutoff; see the comment above.
       } else if (!IsRetryableOperationError(injected_error_count, s)) {
         fprintf(stderr, "MultiGet error: %s\n", s.ToString().c_str());
         thread->stats.AddErrors(1);

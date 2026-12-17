@@ -174,6 +174,13 @@ class CompactedDBImpl : public DBImpl {
 
  private:
   friend class DB;
+  // Get() and MultiGet() read the one sorted run with their own file search,
+  // not with Version::Get() or Version::MultiGet(), where the temperature
+  // check is. So they do not support ReadOptions::coldest_temperature_to_read.
+  static constexpr const char* kColdestTemperatureToReadNotSupported =
+      "ReadOptions::coldest_temperature_to_read is not supported by Get() and "
+      "MultiGet() of a fully compacted DB opened read-only, because they do "
+      "not check file temperatures";
   inline size_t FindFile(const Slice& key);
   Status Init(const Options& options);
 

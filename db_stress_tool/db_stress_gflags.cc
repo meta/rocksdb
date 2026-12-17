@@ -1498,6 +1498,29 @@ DEFINE_uint32(merge_before_filter_change_one_in, 0,
               "With merge_before_compaction_filter, return kChangeValue with "
               "the same bytes for about 1 in N records. 0 disables it.");
 
+DEFINE_uint32(compaction_filter_placement_by_key, 0,
+              "With enable_compaction_filter, the stress compaction filter "
+              "places universal compaction output by user key "
+              "(CompactionFilter::OutputPlacementMode::kByUserKey). A key is "
+              "hot (kept out of the last level) by a fixed rule on its key "
+              "number: 0 = off, 1 = key_num % 3 == 0, 2 = (key_num / 64) % 3 "
+              "== 0 (hot ranges of 64 keys between cold ranges of 128 keys; "
+              "64 is an arbitrary size), 3 = every key, 4 = rule 1, but every "
+              "10th filter reports kDefault, so the subcompaction that uses it "
+              "writes everything to the last level.");
+
+DEFINE_uint32(coldest_temperature_to_read_one_in, 0,
+              "If set to N > 0, about one in N reads sets "
+              "ReadOptions::coldest_temperature_to_read to a random valid "
+              "temperature: Get, and MultiGet without use_txn, of the default "
+              "(non-batched) test, and iterator scans of every test. A point "
+              "lookup may then return Incomplete, which is allowed; OK and "
+              "NotFound are verified as usual. An iterator with the option is "
+              "a partial view, so only its status is checked. With "
+              "use_multiscan=1, every iterate operation uses MultiScan. "
+              "db_stress never sets the option for MultiScan or for the "
+              "iterator checks against the expected state.");
+
 DEFINE_bool(merge_before_filter_remove_deleted, false,
             "With merge_before_compaction_filter, remove records of keys that "
             "are deleted in the expected state, and skip them in full "
