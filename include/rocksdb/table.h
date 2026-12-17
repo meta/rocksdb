@@ -1017,14 +1017,11 @@ struct BlockBasedTableOptions {
   // On a compaction, output SST files are written to disk but not placed in the
   // block cache by default. With tiered or remote storage (e.g., HDFS, S3),
   // reading recently compacted data back incurs high latency.
-  // Enabling compaction warming avoids these cold reads. However, unlike flush
-  // output, it is hard to distinguish hot from cold blocks in compaction
-  // output, so warming all of it risks polluting the cache. To mitigate this,
-  // compaction-warmed blocks are inserted at BOTTOM priority (vs LOW for flush)
-  // so they are evicted first under cache pressure. Even so,
-  // kFlushAndCompaction is recommended only when most or all of the database is
-  // expected to reside in cache. For workloads where only a fraction of the
-  // data is hot, kFlushOnly is the safer choice.
+  // Warming every compaction block can evict useful data. Prefer kFlushOnly
+  // if most writes are read soon but little of the database fits in cache.
+  // kFlushAndWarmCompaction also tries to retain cached data across rewrites.
+  // Cache residency is a hint: flush warming and scans can cache cold blocks,
+  // and one cached input block can cause several output blocks to be cached.
   enum class PrepopulateBlockCache : char {
     // Disable prepopulate block cache.
     kDisable,
@@ -1033,6 +1030,12 @@ struct BlockBasedTableOptions {
     // Prepopulate blocks during flush and compaction. Flush-warmed blocks are
     // inserted at LOW priority, compaction-warmed blocks at BOTTOM priority.
     kFlushAndCompaction,
+    // Warm flush output as in kFlushOnly. During compaction, insert a data
+    // block at LOW priority if an entry comes directly from a block with a
+    // cache handle. Skip hints for merge results and iterator lookahead.
+    // Warm eligible metadata at LOW priority only for files with at least
+    // one such data block. No extra cache lookups are issued.
+    kFlushAndWarmCompaction,
   };
 
   PrepopulateBlockCache prepopulate_block_cache =

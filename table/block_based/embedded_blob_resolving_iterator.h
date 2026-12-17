@@ -197,6 +197,11 @@ class EmbeddedBlobResolvingIterator : public InternalIterator {
 
   uint64_t write_unix_time() const override { return iter_->write_unix_time(); }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return iter_->IsCurrentEntryFromCache();
+  }
+
   bool IsKeyPinned() const override {
     // The rewritten key is owned by this wrapper, so it is not pinned.
     if (key_resolved_) {

@@ -144,6 +144,11 @@ class SequenceIterWrapper : public InternalIterator {
 
   uint64_t NumItered() const { return num_itered_; }
   bool HasNumItered() const { return has_num_itered_; }
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return inner_iter_->IsCurrentEntryFromCache();
+  }
+
   bool IsDeleteRangeSentinelKey() const override {
     assert(Valid());
     return inner_iter_->IsDeleteRangeSentinelKey();
@@ -386,6 +391,14 @@ class CompactionIterator {
   bool IsCurrentKeyAlreadyScanned() const {
     assert(Valid());
     return at_next_ || merge_out_iter_.Valid();
+  }
+
+  // Merge and lookahead can leave input_ on an unrelated entry or at EOF.
+  // Only use a cache hint when the input still backs the current output.
+  bool IsCurrentEntryFromCache() const {
+    assert(Valid());
+    return !is_range_del_ && !IsCurrentKeyAlreadyScanned() && input_.Valid() &&
+           input_.IsCurrentEntryFromCache();
   }
 
   // Returns true if an earlier input entry for the current valid user key was

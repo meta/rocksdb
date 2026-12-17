@@ -73,6 +73,7 @@
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/fault_injection_fs.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -473,7 +474,9 @@ class PriorityTrackingCache : public CacheWrapper {
                 Handle** handle = nullptr, Priority priority = Priority::LOW,
                 const Slice& compressed_value = Slice(),
                 CompressionType type = kNoCompression) override {
-    insert_priorities_.push_back(priority);
+    const CacheEntryRole role =
+        helper != nullptr ? helper->role : CacheEntryRole::kMisc;
+    insert_priorities_.emplace_back(priority, role);
     return CacheWrapper::Insert(key, value, helper, charge, handle, priority,
                                 compressed_value, type);
   }
@@ -481,12 +484,21 @@ class PriorityTrackingCache : public CacheWrapper {
   void ResetPriorities() { insert_priorities_.clear(); }
 
   bool HasPriority(Priority p) const {
-    return std::find(insert_priorities_.begin(), insert_priorities_.end(), p) !=
-           insert_priorities_.end();
+    return std::any_of(insert_priorities_.begin(), insert_priorities_.end(),
+                       [p](const std::pair<Priority, CacheEntryRole>& e) {
+                         return e.first == p;
+                       });
+  }
+
+  bool HasPriorityForRole(Priority p, CacheEntryRole role) const {
+    return std::any_of(insert_priorities_.begin(), insert_priorities_.end(),
+                       [p, role](const std::pair<Priority, CacheEntryRole>& e) {
+                         return e.first == p && e.second == role;
+                       });
   }
 
  private:
-  std::vector<Priority> insert_priorities_;
+  std::vector<std::pair<Priority, CacheEntryRole>> insert_priorities_;
 };
 }  // namespace
 
@@ -541,6 +553,239 @@ TEST_F(DBBlockCacheTest, WarmCacheWithDataBlocksDuringCompaction) {
   ASSERT_EQ(value + "2", Get("key"));
   EXPECT_EQ(data_miss_before,
             options.statistics->getTickerCount(BLOCK_CACHE_DATA_MISS));
+}
+
+TEST_F(DBBlockCacheTest, WarmCacheSelectivelyDuringCompaction) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+  options.disable_auto_compactions = true;
+  options.compression = kNoCompression;
+
+  auto tracking_cache =
+      std::make_shared<PriorityTrackingCache>(NewLRUCache(1 << 25, 0, false));
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = tracking_cache;
+  table_options.block_size = 512;
+  // Keep Open()-time metadata outside block_cache so
+  // BLOCK_CACHE_{DATA,INDEX,FILTER}_ADD and priority tracking strictly observe
+  // BlockBasedTableBuilder's warming.
+  table_options.cache_index_and_filter_blocks = false;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  table_options.prepopulate_block_cache =
+      BlockBasedTableOptions::PrepopulateBlockCache::kFlushAndWarmCompaction;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  auto make_key = [](const char* prefix, int idx) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%s_%03d", prefix, idx);
+    return std::string(buf);
+  };
+  const std::string val(400, 'v');
+
+  // Part A: Mixed hot/cold compaction.
+  // Flush warming should still insert all flushed blocks at LOW priority.
+  tracking_cache->ResetPriorities();
+  for (int i = 0; i < 30; ++i) {
+    ASSERT_OK(Put(make_key("k", i), val));
+  }
+  ASSERT_OK(Flush());
+  EXPECT_TRUE(tracking_cache->HasPriority(Cache::Priority::LOW));
+  EXPECT_FALSE(tracking_cache->HasPriority(Cache::Priority::BOTTOM));
+
+  // Add an overlapping L0 SST so CompactRange performs a real merge compaction.
+  ASSERT_OK(Put(make_key("k", 0), val + "new"));
+  ASSERT_OK(Put(make_key("k", 29), val + "new"));
+  ASSERT_OK(Flush());
+
+  // Evict all blocks so the cache starts cold, then warm only 2 specific keys.
+  tracking_cache->EraseUnRefEntries();
+  ASSERT_EQ(val, Get(make_key("k", 5)));
+  ASSERT_EQ(val, Get(make_key("k", 20)));
+
+  auto* st = options.statistics.get();
+  st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD);
+  st->getAndResetTickerCount(BLOCK_CACHE_DATA_MISS);
+  st->getAndResetTickerCount(BLOCK_CACHE_DATA_HIT);
+  tracking_cache->ResetPriorities();
+
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForceOptimized;
+  ASSERT_OK(db_->CompactRange(cro, /*begin=*/nullptr, /*end=*/nullptr));
+
+  const uint64_t comp_data_adds =
+      st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD);
+  // Only the output data blocks containing the 2 hot keys should be warmed,
+  // not all ~30 blocks in the compacted SST.
+  EXPECT_GE(comp_data_adds, 2U);
+  EXPECT_LE(comp_data_adds, 4U);
+  EXPECT_TRUE(tracking_cache->HasPriorityForRole(Cache::Priority::LOW,
+                                                 CacheEntryRole::kDataBlock));
+  EXPECT_FALSE(tracking_cache->HasPriorityForRole(Cache::Priority::BOTTOM,
+                                                  CacheEntryRole::kDataBlock));
+  EXPECT_TRUE(tracking_cache->HasPriorityForRole(Cache::Priority::LOW,
+                                                 CacheEntryRole::kIndexBlock));
+  EXPECT_TRUE(tracking_cache->HasPriorityForRole(Cache::Priority::LOW,
+                                                 CacheEntryRole::kFilterBlock));
+
+  // Hot keys should hit the block cache with zero misses after compaction.
+  st->getAndResetTickerCount(BLOCK_CACHE_DATA_MISS);
+  st->getAndResetTickerCount(BLOCK_CACHE_DATA_HIT);
+  ASSERT_EQ(val, Get(make_key("k", 5)));
+  ASSERT_EQ(val, Get(make_key("k", 20)));
+  EXPECT_EQ(0U, st->getAndResetTickerCount(BLOCK_CACHE_DATA_MISS));
+  EXPECT_GE(st->getAndResetTickerCount(BLOCK_CACHE_DATA_HIT), 2U);
+
+  // Cold keys must not have been polluted into the block cache.
+  ReadOptions cache_only_ro;
+  cache_only_ro.read_tier = kBlockCacheTier;
+  std::string out;
+  for (int cold_idx : {1, 12, 25}) {
+    Status s = db_->Get(cache_only_ro, make_key("k", cold_idx), &out);
+    EXPECT_TRUE(s.IsIncomplete())
+        << "Expected cold key " << cold_idx << " not to be cached";
+  }
+
+  // Part B: A completely cold compaction (zero cached input blocks) must not
+  // insert any data, index, or filter blocks into the block cache.
+  DestroyAndReopen(options);
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_OK(Put(make_key("c", i), val));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(make_key("c", 0), val + "2"));
+  ASSERT_OK(Put(make_key("c", 19), val + "2"));
+  ASSERT_OK(Flush());
+
+  tracking_cache->EraseUnRefEntries();
+  st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD);
+  st->getAndResetTickerCount(BLOCK_CACHE_INDEX_ADD);
+  st->getAndResetTickerCount(BLOCK_CACHE_FILTER_ADD);
+  tracking_cache->ResetPriorities();
+
+  ASSERT_OK(db_->CompactRange(cro, /*begin=*/nullptr, /*end=*/nullptr));
+  EXPECT_EQ(0U, st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD));
+  EXPECT_EQ(0U, st->getAndResetTickerCount(BLOCK_CACHE_INDEX_ADD));
+  EXPECT_EQ(0U, st->getAndResetTickerCount(BLOCK_CACHE_FILTER_ADD));
+  EXPECT_FALSE(tracking_cache->HasPriorityForRole(Cache::Priority::LOW,
+                                                  CacheEntryRole::kDataBlock));
+  EXPECT_FALSE(tracking_cache->HasPriority(Cache::Priority::BOTTOM));
+}
+
+TEST_F(DBBlockCacheTest, WarmCacheSelectivelyWithDictAndParallelCompression) {
+  struct Config {
+    uint32_t parallel_threads;
+    uint32_t max_dict_bytes;
+  };
+  std::vector<Config> configs = {{4, 0}};
+  if (ZSTD_Supported()) {
+    configs.push_back({1, 4096});
+    configs.push_back({4, 4096});
+  }
+
+  auto make_key = [](int idx) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "pk_%03d", idx);
+    return std::string(buf);
+  };
+  const std::string val(600, 'x');
+
+  for (const auto& cfg : configs) {
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+    options.disable_auto_compactions = true;
+    options.compression = ZSTD_Supported() ? kZSTD : kNoCompression;
+    options.compression_opts.parallel_threads = cfg.parallel_threads;
+    options.compression_opts.max_dict_bytes = cfg.max_dict_bytes;
+    if (cfg.max_dict_bytes > 0) {
+      options.compression_opts.zstd_max_train_bytes = cfg.max_dict_bytes * 4;
+    }
+
+    auto cache = NewLRUCache(1 << 25, 0, false);
+    BlockBasedTableOptions table_options;
+    table_options.block_cache = cache;
+    table_options.block_size = 512;
+    table_options.cache_index_and_filter_blocks = true;
+    table_options.prepopulate_block_cache =
+        BlockBasedTableOptions::PrepopulateBlockCache::kFlushAndWarmCompaction;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    for (int i = 0; i < 30; ++i) {
+      ASSERT_OK(Put(make_key(i), val + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put(make_key(0), val + "u0"));
+    ASSERT_OK(Put(make_key(29), val + "u29"));
+    ASSERT_OK(Flush());
+
+    cache->EraseUnRefEntries();
+    ASSERT_EQ(val + "3", Get(make_key(3)));
+    ASSERT_EQ(val + "22", Get(make_key(22)));
+
+    auto* st = options.statistics.get();
+    st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD);
+
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction =
+        BottommostLevelCompaction::kForceOptimized;
+    ASSERT_OK(db_->CompactRange(cro, /*begin=*/nullptr, /*end=*/nullptr));
+
+    const uint64_t comp_data_adds =
+        st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD);
+    EXPECT_GE(comp_data_adds, 2U);
+    EXPECT_LE(comp_data_adds, 4U);
+
+    st->getAndResetTickerCount(BLOCK_CACHE_DATA_MISS);
+    ASSERT_EQ(val + "3", Get(make_key(3)));
+    ASSERT_EQ(val + "22", Get(make_key(22)));
+    EXPECT_EQ(0U, st->getAndResetTickerCount(BLOCK_CACHE_DATA_MISS));
+
+    ReadOptions cache_only_ro;
+    cache_only_ro.read_tier = kBlockCacheTier;
+    std::string out;
+    EXPECT_TRUE(db_->Get(cache_only_ro, make_key(1), &out).IsIncomplete());
+    EXPECT_TRUE(db_->Get(cache_only_ro, make_key(15), &out).IsIncomplete());
+  }
+}
+
+TEST_F(DBBlockCacheTest, SelectiveWarmingSkipsMergeLookahead) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.compression = kNoCompression;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(1 << 25, 0, false);
+  table_options.block_size = 512;
+  table_options.prepopulate_block_cache =
+      BlockBasedTableOptions::PrepopulateBlockCache::kFlushAndWarmCompaction;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  // Separate blocks. Only the key following the merge is cached. Reading
+  // its cache handle as a hint for the merge result would warm both.
+  const std::string base(600, 'b');
+  ASSERT_OK(Put("a", base));
+  ASSERT_OK(Put("b", base));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("a", "delta"));
+  ASSERT_OK(Flush());
+  table_options.block_cache->EraseUnRefEntries();
+  ASSERT_EQ(base, Get("b"));
+
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForceOptimized;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ReadOptions cache_only;
+  cache_only.read_tier = kBlockCacheTier;
+  std::string out;
+  EXPECT_TRUE(db_->Get(cache_only, "a", &out).IsIncomplete());
+  ASSERT_OK(db_->Get(cache_only, "b", &out));
+  EXPECT_EQ(base, out);
+  EXPECT_EQ(base + ",delta", Get("a"));
 }
 
 // This test cache data, index and filter blocks during flush.
@@ -702,6 +947,22 @@ TEST_F(DBBlockCacheTest, DynamicOptions) {
   ASSERT_OK(dbfull()->SetOptions(
       {{"block_based_table_factory",
         "{prepopulate_block_cache=kFlushAndCompaction;}"}}));
+
+  ASSERT_OK(Put(std::to_string(i), value));
+  ASSERT_OK(Flush());
+  // Flush warming still works
+  ASSERT_EQ(1, st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD));
+
+  ASSERT_EQ(value, Get(std::to_string(i)));
+  ASSERT_EQ(0, st->getAndResetTickerCount(BLOCK_CACHE_DATA_ADD));
+  ASSERT_EQ(0, st->getAndResetTickerCount(BLOCK_CACHE_DATA_MISS));
+  ASSERT_EQ(1, st->getAndResetTickerCount(BLOCK_CACHE_DATA_HIT));
+
+  // Switch to kFlushAndWarmCompaction
+  ++i;
+  ASSERT_OK(dbfull()->SetOptions(
+      {{"block_based_table_factory",
+        "{prepopulate_block_cache=kFlushAndWarmCompaction;}"}}));
 
   ASSERT_OK(Put(std::to_string(i), value));
   ASSERT_OK(Flush());
