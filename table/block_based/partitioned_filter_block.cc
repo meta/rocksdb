@@ -471,6 +471,9 @@ bool PartitionedFilterBlockReader::PrefixMayMatch(
     const Slice& prefix, const Slice* const const_ikey_ptr,
     GetContext* get_context, BlockCacheLookupContext* lookup_context,
     const ReadOptions& read_options) {
+  if (key_prefix_mapping() != nullptr) {
+    return true;
+  }
   assert(const_ikey_ptr != nullptr);
   return MayMatch(prefix, const_ikey_ptr, get_context, lookup_context,
                   read_options, &FullFilterBlockReader::PrefixMayMatch);
@@ -479,6 +482,9 @@ bool PartitionedFilterBlockReader::PrefixMayMatch(
 void PartitionedFilterBlockReader::PrefixesMayMatch(
     MultiGetRange* range, const SliceTransform* prefix_extractor,
     BlockCacheLookupContext* lookup_context, const ReadOptions& read_options) {
+  if (key_prefix_mapping() != nullptr) {
+    return;
+  }
   assert(prefix_extractor);
   MayMatch(range, prefix_extractor, lookup_context, read_options,
            &FullFilterBlockReader::PrefixesMayMatch);
@@ -499,7 +505,8 @@ void PartitionedFilterBlockReader::NewFilterPartitionIndexIterator(
       index_value_delta_escape());
 }
 
-BlockHandle PartitionedFilterBlockReader::SeekFilterPartitionHandle(
+std::optional<BlockHandle>
+PartitionedFilterBlockReader::SeekFilterPartitionHandle(
     IndexBlockIter* iter, const Slice& entry) const {
   iter->Seek(entry);
   if (UNLIKELY(!iter->Valid())) {
@@ -508,14 +515,19 @@ BlockHandle PartitionedFilterBlockReader::SeekFilterPartitionHandle(
     // is necessary for correct behavior. Otherwise it is unnecessary but safe.
     // Assuming this is an unlikely case for full key search, the performance
     // overhead should be negligible.
+    if (!iter->status().ok()) {
+      return std::nullopt;
+    }
     iter->SeekToLast();
+    if (!iter->status().ok() || !iter->Valid()) {
+      return std::nullopt;
+    }
   }
-  assert(iter->Valid());
-  BlockHandle fltr_blk_handle = iter->value().handle;
-  return fltr_blk_handle;
+  return iter->value().handle;
 }
 
-BlockHandle PartitionedFilterBlockReader::GetFilterPartitionHandle(
+std::optional<BlockHandle>
+PartitionedFilterBlockReader::GetFilterPartitionHandle(
     const CachableEntry<Block_kFilterPartitionIndex>& filter_block,
     const Slice& entry) const {
   IndexBlockIter iter;
@@ -560,7 +572,10 @@ bool PartitionedFilterBlockReader::MayMatch(
     const Slice& slice, const Slice* const_ikey_ptr, GetContext* get_context,
     BlockCacheLookupContext* lookup_context, const ReadOptions& read_options,
     FilterFunction filter_function) const {
-  if (!top_filter_entries_.empty() && const_ikey_ptr != nullptr) {
+  // Direct probes skip the logical-to-physical key conversion in
+  // FullFilterBlockReader::KeyMayMatch().
+  if (!top_filter_entries_.empty() && const_ikey_ptr != nullptr &&
+      key_prefix_mapping() == nullptr) {
     const TopFilterEntry& chosen =
         top_filter_entries_[FindTopFilterEntry(*const_ikey_ptr)];
     if (chosen.is_pinned) {
@@ -594,13 +609,17 @@ bool PartitionedFilterBlockReader::MayMatch(
     return true;
   }
 
-  auto filter_handle = GetFilterPartitionHandle(filter_block, *const_ikey_ptr);
-  if (UNLIKELY(filter_handle.size() == 0)) {  // key is out of range
+  const std::optional<BlockHandle> filter_handle =
+      GetFilterPartitionHandle(filter_block, *const_ikey_ptr);
+  if (!filter_handle) {
+    return true;
+  }
+  if (UNLIKELY(filter_handle->size() == 0)) {  // key is out of range
     return false;
   }
 
   CachableEntry<ParsedFullFilterBlock> filter_partition_block;
-  s = GetFilterPartitionBlock(nullptr /* prefetch_buffer */, filter_handle,
+  s = GetFilterPartitionBlock(nullptr /* prefetch_buffer */, *filter_handle,
                               get_context, lookup_context, read_options,
                               &filter_partition_block);
   if (UNLIKELY(!s.ok())) {
@@ -684,8 +703,12 @@ void PartitionedFilterBlockReader::MayMatch(
   // share block cache lookup and use full filter multiget on the partition
   // filter.
   for (auto iter = start_iter_same_handle; iter != range->end(); ++iter) {
-    BlockHandle this_filter_handle =
+    const std::optional<BlockHandle> match =
         SeekFilterPartitionHandle(&filter_index_iter, iter->ikey);
+    if (!match) {
+      return;  // Empty or unreadable routing is not a negative filter result.
+    }
+    const BlockHandle this_filter_handle = *match;
     if (!prev_filter_handle.IsNull() &&
         this_filter_handle != prev_filter_handle) {
       MultiGetRange subrange(*range, start_iter_same_handle, iter);
@@ -786,11 +809,17 @@ Status PartitionedFilterBlockReader::CacheDependencies(
   // Index partitions are assumed to be consecuitive. Prefetch them all.
   // Read the first block offset
   biter.SeekToFirst();
+  if (!biter.Valid()) {
+    return biter.status();
+  }
   BlockHandle handle = biter.value().handle;
   uint64_t prefetch_off = handle.offset();
 
   // Read the last block's offset
   biter.SeekToLast();
+  if (!biter.Valid()) {
+    return biter.status();
+  }
   handle = biter.value().handle;
   uint64_t last_off =
       handle.offset() + handle.size() + BlockBasedTable::kBlockTrailerSize;

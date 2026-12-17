@@ -19,6 +19,58 @@
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+
+// Filter entries contain physical user keys, not logical separator keys.
+bool MakePhysicalFilterKey(const SstKeyPrefixMapping& mapping,
+                           const Slice& logical_key,
+                           std::string* physical_key) {
+  if (!logical_key.starts_with(mapping.target_prefix)) {
+    return false;
+  }
+  physical_key->assign(mapping.source_prefix);
+  physical_key->append(logical_key.data() + mapping.target_prefix.size(),
+                       logical_key.size() - mapping.target_prefix.size());
+  return true;
+}
+
+void MatchMappedFilterKeys(MultiGetRange* range,
+                           const SstKeyPrefixMapping& mapping,
+                           FilterBitsReader* filter_bits_reader) {
+  std::array<std::string, MultiGetContext::MAX_BATCH_SIZE> physical_keys;
+  std::array<Slice, MultiGetContext::MAX_BATCH_SIZE> entries;
+  std::array<Slice*, MultiGetContext::MAX_BATCH_SIZE> keys;
+  std::array<bool, MultiGetContext::MAX_BATCH_SIZE> may_match = {{true}};
+  int num_keys = 0;
+  for (MultiGetRange::Iterator iter = range->begin(); iter != range->end();
+       ++iter) {
+    if (!MakePhysicalFilterKey(mapping, iter->ukey_without_ts,
+                               &physical_keys[num_keys])) {
+      range->SkipKey(iter);
+      continue;
+    }
+    entries[num_keys] = physical_keys[num_keys];
+    keys[num_keys] = &entries[num_keys];
+    ++num_keys;
+  }
+  if (num_keys == 0) {
+    return;
+  }
+
+  filter_bits_reader->MayMatch(num_keys, keys.data(), may_match.data());
+  int i = 0;
+  for (MultiGetRange::Iterator iter = range->begin(); iter != range->end();
+       ++iter, ++i) {
+    if (may_match[i]) {
+      PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
+    } else {
+      range->SkipKey(iter);
+      PERF_COUNTER_ADD(bloom_sst_miss_count, 1);
+    }
+  }
+}
+
+}  // namespace
 
 FullFilterBlockBuilder::FullFilterBlockBuilder(
     const SliceTransform* _prefix_extractor, bool whole_key_filtering,
@@ -102,6 +154,12 @@ bool FullFilterBlockReader::KeyMayMatch(const Slice& key,
   if (!whole_key_filtering()) {
     return true;
   }
+  const SstKeyPrefixMapping* const mapping = key_prefix_mapping();
+  if (mapping != nullptr) {
+    std::string physical_key;
+    return MakePhysicalFilterKey(*mapping, key, &physical_key) &&
+           MayMatch(physical_key, get_context, lookup_context, read_options);
+  }
   return MayMatch(key, get_context, lookup_context, read_options);
 }
 
@@ -136,6 +194,9 @@ bool FullFilterBlockReader::PrefixMayMatch(
     const Slice& prefix, const Slice* const /*const_ikey_ptr*/,
     GetContext* get_context, BlockCacheLookupContext* lookup_context,
     const ReadOptions& read_options) {
+  if (key_prefix_mapping() != nullptr) {
+    return true;
+  }
   return MayMatch(prefix, get_context, lookup_context, read_options);
 }
 
@@ -185,6 +246,9 @@ void FullFilterBlockReader::KeysMayMatch(
 void FullFilterBlockReader::PrefixesMayMatch(
     MultiGetRange* range, const SliceTransform* prefix_extractor,
     BlockCacheLookupContext* lookup_context, const ReadOptions& read_options) {
+  if (key_prefix_mapping() != nullptr) {
+    return;
+  }
   MayMatch(range, prefix_extractor, lookup_context, read_options);
 }
 
@@ -207,6 +271,12 @@ void FullFilterBlockReader::MayMatch(MultiGetRange* range,
       filter_block.GetValue()->filter_bits_reader();
 
   if (!filter_bits_reader) {
+    return;
+  }
+
+  if (const SstKeyPrefixMapping* mapping = key_prefix_mapping()) {
+    assert(prefix_extractor == nullptr);
+    MatchMappedFilterKeys(range, *mapping, filter_bits_reader);
     return;
   }
 

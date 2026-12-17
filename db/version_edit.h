@@ -128,8 +128,10 @@ enum NewFileCustomTag : uint32_t {
 
   // Forward incompatible (aka unignorable) fields
   kPathId,
+  kKeyPrefixMapping,
 };
 
+struct SstKeyPrefixMapping;
 class VersionSet;
 
 constexpr uint64_t kFileNumberMask = 0x3FFFFFFFFFFFFFFF;
@@ -273,6 +275,7 @@ struct FileMetaData {
   FileDescriptor fd;
   InternalKey smallest;  // Smallest internal key served by table
   InternalKey largest;   // Largest internal key served by table
+  std::shared_ptr<const SstKeyPrefixMapping> key_prefix_mapping;
 
   FileSampledStats stats;
 

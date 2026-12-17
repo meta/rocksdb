@@ -802,6 +802,8 @@ Status BlockBasedTableFactory::NewTableReader(
       table_options_, table_reader_options.internal_comparator, std::move(file),
       file_size, table_reader_options.block_protection_bytes_per_key,
       table_reader, table_reader_options.tail_size,
+      table_reader_options.key_prefix_mapping,
+      table_reader_options.mapped_column_family_id,
       shared_state_->table_reader_cache_res_mgr,
       shared_state_->readahead_cache_res_mgr,
       table_reader_options.prefix_extractor,

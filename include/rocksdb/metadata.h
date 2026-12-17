@@ -136,6 +136,8 @@ struct DataFileProvenance {
 
 // The metadata that describes an SST file. (Does not need to extend
 // LiveFileStorageInfo because SST files are always immutable.)
+struct SstKeyPrefixMapping;
+
 struct SstFileMetaData : public FileStorageInfo {
   SstFileMetaData() { file_type = kTableFile; }
 
@@ -182,6 +184,9 @@ struct SstFileMetaData : public FileStorageInfo {
     file_checksum = _file_checksum;
     file_checksum_func_name = _file_checksum_func_name;
   }
+
+  // Non-null when stored bytes use a different encoded prefix.
+  std::shared_ptr<const SstKeyPrefixMapping> key_prefix_mapping;
 
   SequenceNumber smallest_seqno = 0;  // Smallest sequence number in file.
   SequenceNumber largest_seqno = 0;   // Largest sequence number in file.

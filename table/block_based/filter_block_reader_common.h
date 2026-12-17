@@ -25,6 +25,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class BlockBasedTable;
 class FilePrefetchBuffer;
+struct SstKeyPrefixMapping;
 
 // Encapsulates common functionality for the various filter block reader
 // implementations. Provides access to the filter block regardless of whether
@@ -65,6 +66,7 @@ class FilterBlockReaderCommon : public FilterBlockReader {
 
   const BlockBasedTable* table() const { return table_; }
   const SliceTransform* table_prefix_extractor() const;
+  const SstKeyPrefixMapping* key_prefix_mapping() const;
   bool whole_key_filtering() const;
   bool cache_filter_blocks() const;
 
