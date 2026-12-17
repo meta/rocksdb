@@ -90,6 +90,15 @@ class ErrorHandler {
 
   Status GetRecoveryError() const { return recovery_error_; }
 
+  // Records `error` as the error of the running recovery without changing the
+  // background error. A recovery flush calls it when it gives up without
+  // reporting a background error, so that the recovery, which waits for that
+  // flush until it finishes or the recovery has an error, stops waiting and
+  // fails. Does nothing if no recovery runs or the recovery already has an
+  // error.
+  // REQUIRES: db mutex held
+  void SetRecoveryError(const IOStatus& error);
+
   // REQUIREs: db mutex held
   //
   // Returns non-OK status if encountered error during recovery.
@@ -99,6 +108,40 @@ class ErrorHandler {
   Status ClearBGError();
 
   bool IsDBStopped() { return is_db_stopped_.load(std::memory_order_acquire); }
+
+  // Whether SetBGError() handles `io_error` as a retryable IO error, which
+  // gives a background error that a recovery can clear: an error with data
+  // loss outside one file is unrecoverable, a NoSpace error goes to the
+  // SstFileManager, and otherwise a file-scope or retryable error is
+  // retryable.
+  static bool IsRetryableIOError(const IOStatus& io_error) {
+    const bool file_scope =
+        io_error.GetScope() == IOStatus::IOErrorScope::kIOErrorScopeFile;
+    if (io_error.ok() || (!file_scope && io_error.GetDataLoss())) {
+      return false;
+    }
+    return io_error.subcode() != IOStatus::SubCode::kNoSpace &&
+           (file_scope || io_error.GetRetryable());
+  }
+
+  // Whether `io_error` is an IOError that SetBGError() with reason
+  // kManifestWrite makes a hard error, which a recovery can clear: one that
+  // IsRetryableIOError() accepts, or a NoSpace error (see ErrorSeverityMap)
+  // that has file scope or is not marked as data loss. A status with another
+  // code is never accepted, although SetBGError() also treats it as
+  // retryable if it has the retryable flag or file scope. DB::Open() uses this
+  // as its policy for which MANIFEST write errors let the open go on.
+  static bool IsRecoverableManifestWriteError(const IOStatus& io_error) {
+    if (!io_error.IsIOError()) {
+      return false;
+    }
+    if (IsRetryableIOError(io_error)) {
+      return true;
+    }
+    return io_error.subcode() == IOStatus::SubCode::kNoSpace &&
+           (io_error.GetScope() == IOStatus::IOErrorScope::kIOErrorScopeFile ||
+            !io_error.GetDataLoss());
+  }
 
   bool IsBGWorkStopped() {
     assert(db_mutex_);
