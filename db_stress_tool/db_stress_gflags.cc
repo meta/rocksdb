@@ -1046,6 +1046,28 @@ DEFINE_int32(
     "universal compaction, ingest_external_file_width >= 2, no user-defined "
     "timestamps, and no acquired snapshots.");
 
+DEFINE_int32(
+    ingest_external_file_whole_cf_one_in, 0,
+    "If non-zero, once every N ingestion operations on average, replace all "
+    "SST files of one column family, or of a group of 2 to 4 column families "
+    "in one call, through IngestExternalFiles() (or PrepareFileIngestion() "
+    "and CommitFileIngestionHandles()) with atomic_replace_range = "
+    "{nullptr, nullptr} and snapshot_consistency = true. Snapshots taken "
+    "before the call must keep reading the old data of every column family "
+    "in the group. Only the non-batched stress test supports it. Requires "
+    "ingest_external_file_one_in > 0, max_key <= 1000000, max_key >> "
+    "log2_keys_per_lock < 8, no FIFO compaction, no inplace_update_support, "
+    "no user-defined timestamps, no stacked BlobDB, no WritePrepared or "
+    "WriteUnprepared transactions, and "
+    "ingest_external_file_atomic_replace_one_in = 0. Leveled compaction is "
+    "accepted for local runs, but a known bug lets an L0 trivial move pick a "
+    "file that the replacement marks as being compacted (debug builds "
+    "assert, and release builds fail the trivial move with Corruption, and "
+    "with the default paranoid_checks = true, writes stop until a reopen), so "
+    "db_crashtest.py runs this mode only with universal "
+    "compaction until that bug is fixed. The mode also turns off change_level "
+    "in TestCompactRange().");
+
 DEFINE_bool(
     ingest_external_file_with_embedded_blobs, false,
     "If true, external files for ingestion are written with embedded "

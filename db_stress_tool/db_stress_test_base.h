@@ -725,6 +725,13 @@ class StressTest {
   Options options_;
   SystemClock* clock_;
   std::vector<ColumnFamilyHandle*> column_families_;
+  // For whole-CF replacement (--ingest_external_file_whole_cf_one_in), this
+  // array holds, for each column family, the largest sequence number of a
+  // snapshot taken right before one of its replacements. A snapshot at or below
+  // this number was taken before a replacement of that column family, so
+  // MaybeReleaseSnapshots() counts its check as a check across a replacement.
+  std::unique_ptr<std::atomic<uint64_t>[]> whole_cf_before_seq_{
+      new std::atomic<uint64_t>[FLAGS_column_families]()};
   std::vector<std::string> column_family_names_;
   std::atomic<int> new_column_family_name_;
   int num_times_reopened_;

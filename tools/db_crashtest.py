@@ -363,6 +363,12 @@ default_params = {
     "ingest_external_file_prepare_commit_one_in": lambda: random.choice([0, 1, 2]),
     "ingest_external_file_use_file_info_one_in": lambda: random.choice([0, 1, 2]),
     "ingest_external_file_atomic_replace_one_in": lambda: random.choice([0, 5, 10]),
+    # One in N ingestions replaces whole column families and keeps the old
+    # data for older snapshots (see TestIngestWholeColumnFamilies() in
+    # no_batched_ops_stress.cc). With ingest_external_file_one_in = 1000, 1000
+    # gives about one call per 1000000 operations per thread; 0 keeps the mode
+    # off in two runs of three.
+    "ingest_external_file_whole_cf_one_in": lambda: random.choice([0, 0, 1000]),
     "ingest_external_file_with_embedded_blobs": lambda: random.choice([0, 1]),
     "test_ingest_standalone_range_deletion_one_in": lambda: random.choice([0, 5, 10]),
     "iterpercent": 10,
@@ -1499,6 +1505,7 @@ _INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS = (
     "check_multiget_entity_consistency",
     "compact_range_one_in",
     "disable_wal",
+    "ingest_external_file_whole_cf_one_in",
     "iterpercent",
     "lazy_entity_read_one_in",
     "manual_wal_flush_one_in",
@@ -2204,6 +2211,39 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("delrangepercent") == 0
     ):
         dest_params["test_ingest_standalone_range_deletion_one_in"] = 0
+    # Whole-CF replacement that keeps the old data for older snapshots:
+    # db_stress rejects most of these combinations (see the
+    # ingest_external_file_whole_cf_one_in checks in db_stress_tool.cc). The
+    # crash test also runs the mode only with universal compaction, as it does
+    # for atomic range replacement: in leveled compaction, an L0 trivial move
+    # can pick a file that a whole-CF replacement marks as being compacted (a
+    # known bug in the existing code); the mode stays universal-only until that
+    # bug is fixed. With rare ingestion the mode would almost never run, but its
+    # side effects (coarse key locks, no change_level, no atomic range
+    # replacement) would apply. The mode runs only with max_key at most
+    # 100000, where its window of 100000 keys covers the whole key space. A
+    # larger max_key, such as the 1000000 that the Makefile passes to TSAN
+    # crash runs, turns it off. The mode checks old snapshots, so it turns off
+    # atomic range replacement, which runs with snapshot_consistency = false.
+    if (
+        dest_params.get("ingest_external_file_one_in") == 0
+        or dest_params.get("ingest_external_file_one_in", 0) > 1000
+        or dest_params.get("max_key", 0) > 100000
+        or dest_params.get("compaction_style", 0) != 1
+        or dest_params.get("inplace_update_support", 0) == 1
+        or dest_params.get("test_batches_snapshots") == 1
+        or dest_params.get("test_cf_consistency") == 1
+        or dest_params.get("test_multi_ops_txns") == 1
+        or dest_params.get("user_timestamp_size", 0) > 0
+        or dest_params.get("use_blob_db") == 1
+        or (
+            dest_params.get("use_txn") == 1
+            and dest_params.get("txn_write_policy", 0) != 0
+        )
+    ):
+        dest_params["ingest_external_file_whole_cf_one_in"] = 0
+    elif dest_params.get("ingest_external_file_whole_cf_one_in", 0) > 0:
+        dest_params["ingest_external_file_atomic_replace_one_in"] = 0
     if (
         dest_params.get("ingest_external_file_one_in") == 0
         or (
@@ -2353,6 +2393,14 @@ def finalize_and_sanitize(src_params):
         max_key = max(1, dest_params["max_key"])
         log2_keys_per_lock = 0
         while max_key >> log2_keys_per_lock > 16:
+            log2_keys_per_lock += 1
+        dest_params["log2_keys_per_lock"] = log2_keys_per_lock
+    if dest_params.get("ingest_external_file_whole_cf_one_in", 0) > 0:
+        # Meet the key lock bound that db_stress checks for this mode (see
+        # the max_key >> log2_keys_per_lock check in db_stress_tool.cc).
+        max_key = max(1, dest_params["max_key"])
+        log2_keys_per_lock = dest_params.get("log2_keys_per_lock", 0)
+        while max_key >> log2_keys_per_lock >= 8:
             log2_keys_per_lock += 1
         dest_params["log2_keys_per_lock"] = log2_keys_per_lock
 
