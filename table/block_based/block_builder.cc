@@ -48,6 +48,7 @@
 #include "table/block_based/data_block_footer.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
+#include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -332,7 +333,7 @@ inline void BlockBuilder::AddWithLastKeyImpl(
   } else if (use_delta_encoding_ && !skip_delta_encoding) {
     // See how much sharing to do with previous string
     shared = static_cast<uint32_t>(
-        key_to_persist.difference_offset(last_key_persisted));
+        CommonPrefixLength(key_to_persist, last_key_persisted));
   }
 
   // Common-prefix feature: track the running common user-key prefix across all
@@ -362,7 +363,12 @@ inline void BlockBuilder::AddWithLastKeyImpl(
       // Restart entry (shared was forced to 0); recompute the real overlap.
       const Slice uk =
           is_user_key_ ? key_to_persist : ExtractUserKey(key_to_persist);
-      size_t common = Slice(first_key_prefix_).difference_offset(uk);
+#if defined(ROCKSDB_ENABLE_RVV_RESTART_PREFIX) && \
+    !defined(ROCKSDB_DISABLE_RVV_RESTART_PREFIX)
+      const size_t common = CommonPrefixLength(first_key_prefix_, uk);
+#else
+      const size_t common = Slice(first_key_prefix_).difference_offset(uk);
+#endif
       if (common < first_key_prefix_.size()) {
         first_key_prefix_.resize(common);
       }

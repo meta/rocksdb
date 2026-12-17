@@ -20,6 +20,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/data_structure.h"
@@ -31,10 +36,100 @@
 #include "test_util/testutil.h"
 #include "util/bit_fields.h"
 #include "util/cast_util.h"
+#include "util/random.h"
 #include "util/semaphore.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+static void CheckCommonPrefix(const Slice& left, const Slice& right) {
+  size_t expected = 0;
+  const size_t length = std::min(left.size(), right.size());
+  while (expected < length && left[expected] == right[expected]) {
+    ++expected;
+  }
+  ASSERT_EQ(expected, CommonPrefixLength(left, right));
+  ASSERT_EQ(expected, CommonPrefixLength(right, left));
+  ASSERT_EQ(expected, left.difference_offset(right));
+}
+
+TEST(SliceTest, CommonPrefixBoundaries) {
+  const size_t lengths[] = {0,   1,   7,   8,   15,  16,  31,
+                            32,  63,  64,  65,  127, 128, 129,
+                            255, 256, 257, 511, 512, 513, 1024};
+  const size_t alignments[] = {0, 1, 7, 15, 31};
+  CheckCommonPrefix(Slice(nullptr, 0), Slice(nullptr, 0));
+  for (size_t length : lengths) {
+    for (size_t left_alignment : alignments) {
+      for (size_t right_alignment : alignments) {
+        std::string left(length + left_alignment, '\x80');
+        std::string right(length + right_alignment, '\x80');
+        const Slice left_slice(left.data() + left_alignment, length);
+        const Slice right_slice(right.data() + right_alignment, length);
+        CheckCommonPrefix(left_slice, right_slice);
+        for (size_t position = 0; position < length; ++position) {
+          right[right_alignment + position] = '\xff';
+          CheckCommonPrefix(left_slice, right_slice);
+          right[right_alignment + position] = '\x80';
+        }
+        if (length != 0) {
+          CheckCommonPrefix(left_slice, Slice(right_slice.data(), length - 1));
+        }
+      }
+    }
+  }
+}
+
+TEST(SliceTest, CommonPrefixRandomized) {
+  const uint32_t seed = static_cast<uint32_t>(Env::Default()->NowMicros());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  fprintf(stderr, "CommonPrefixRandomized seed=%u\n", seed);
+  Random random(seed);
+  for (size_t iteration = 0; iteration < 10000; ++iteration) {
+    const size_t length = random.Uniform(8193);
+    const size_t left_alignment = random.Uniform(64);
+    const size_t right_alignment = random.Uniform(64);
+    std::string left(length + left_alignment, '\0');
+    std::string right(length + right_alignment, '\0');
+    for (size_t position = 0; position < length; ++position) {
+      const char value = static_cast<char>(random.Uniform(256));
+      left[left_alignment + position] = value;
+      right[right_alignment + position] = value;
+    }
+    if (length != 0 && random.OneIn(2)) {
+      right[right_alignment + random.Uniform(length)] ^= 1;
+    }
+    CheckCommonPrefix(Slice(left.data() + left_alignment, length),
+                      Slice(right.data() + right_alignment, length));
+  }
+}
+
+#if defined(__linux__)
+TEST(SliceTest, CommonPrefixGuardPages) {
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void* mapping = mmap(nullptr, 4 * page_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(MAP_FAILED, mapping);
+  char* memory = static_cast<char*>(mapping);
+  ASSERT_EQ(0, mprotect(memory + page_size, page_size, PROT_NONE));
+  ASSERT_EQ(0, mprotect(memory + 3 * page_size, page_size, PROT_NONE));
+  memset(memory, 0x80, page_size);
+  memset(memory + 2 * page_size, 0x80, page_size);
+  for (size_t length = 0; length <= std::min(page_size, size_t{1025});
+       ++length) {
+    const Slice left(memory + page_size - length, length);
+    const Slice right(memory + 3 * page_size - length, length);
+    CheckCommonPrefix(left, right);
+    if (length != 0) {
+      memory[3 * page_size - 1] = '\xff';
+      CheckCommonPrefix(left, right);
+      memory[3 * page_size - 1] = '\x80';
+      CheckCommonPrefix(left, Slice(right.data(), length - 1));
+    }
+  }
+  ASSERT_EQ(0, munmap(mapping, 4 * page_size));
+}
+#endif
 
 TEST(SliceTest, StringView) {
   std::string s = "foo";

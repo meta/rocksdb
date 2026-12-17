@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -38,6 +39,7 @@
 #include "table/internal_iterator.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/random.h"
 
@@ -2478,6 +2480,102 @@ TEST_F(BlockTest, SeparatedKVInvalidValuesSectionOffset) {
 }
 
 }  // namespace ROCKSDB_NAMESPACE
+
+namespace ROCKSDB_NAMESPACE {
+namespace {
+
+void CheckCommonPrefixRestartRoundTrip(int restart_interval) {
+  Random random(20261026);
+  for (size_t prefix : {0, 1, 7, 8, 63, 64, 65, 127, 128, 255, 1024}) {
+    for (bool separated : {false, true}) {
+      for (bool add_with_last_key : {false, true}) {
+        std::vector<std::string> keys;
+        std::vector<std::string> values;
+        for (size_t index = 0; index < 65; ++index) {
+          std::string key(prefix + 16, 'a');
+          key[prefix] =
+              index < lossless_cast<size_t>(restart_interval) ? 'a' : 'b';
+          for (size_t byte = 0; byte < 8; ++byte) {
+            key[key.size() - 8 + byte] = static_cast<char>(
+                (lossless_cast<uint64_t>(index) >> (8 * (7 - byte))) & 255);
+          }
+          AppendInternalKeyFooter(&key, 0, kTypeValue);
+          keys.push_back(key);
+          values.push_back(random.RandomString(index % 129));
+        }
+        BlockBuilder builder(restart_interval, true, false,
+                             BlockBasedTableOptions::kDataBlockBinarySearch,
+                             0.75, 0, true, false, separated, nullptr, -1.0,
+                             true);
+        std::string first_encoding;
+        for (size_t cycle = 0; cycle < 2; ++cycle) {
+          Slice previous;
+          for (size_t index = 0; index < keys.size(); ++index) {
+            if (add_with_last_key) {
+              builder.AddWithLastKey(keys[index], values[index], previous);
+            } else {
+              builder.Add(keys[index], values[index]);
+            }
+            previous = keys[index];
+          }
+          const Slice encoded = builder.Finish();
+          if (cycle == 0) {
+            first_encoding = encoded.ToString();
+          } else {
+            ASSERT_EQ(first_encoding, encoded.ToString());
+          }
+          BlockContents contents;
+          contents.data = encoded;
+          Block block(std::move(contents), 0, nullptr, restart_interval);
+          std::unique_ptr<DataBlockIter> iterator(block.NewDataIterator(
+              BytewiseComparator(), kDisableGlobalSequenceNumber));
+          iterator->SeekToFirst();
+          for (size_t index = 0; index < keys.size(); ++index) {
+            ASSERT_TRUE(iterator->Valid());
+            ASSERT_EQ(keys[index], iterator->key().ToString());
+            ASSERT_EQ(values[index], iterator->value().ToString());
+            iterator->Next();
+          }
+          ASSERT_FALSE(iterator->Valid());
+          ASSERT_OK(iterator->status());
+          for (size_t index = 0; index < keys.size(); ++index) {
+            iterator->Seek(keys[index]);
+            ASSERT_TRUE(iterator->Valid());
+            ASSERT_EQ(keys[index], iterator->key().ToString());
+            ASSERT_EQ(values[index], iterator->value().ToString());
+          }
+          iterator->SeekToLast();
+          for (size_t remaining = keys.size(); remaining > 0; --remaining) {
+            ASSERT_TRUE(iterator->Valid());
+            ASSERT_EQ(keys[remaining - 1], iterator->key().ToString());
+            ASSERT_EQ(values[remaining - 1], iterator->value().ToString());
+            iterator->Prev();
+          }
+          ASSERT_FALSE(iterator->Valid());
+          ASSERT_OK(iterator->status());
+          iterator.reset();
+          builder.Reset();
+        }
+      }
+    }
+  }
+}
+
+}
+
+TEST(CommonPrefixRestartTest, RestartEveryKey) {
+  CheckCommonPrefixRestartRoundTrip(1);
+}
+
+TEST(CommonPrefixRestartTest, Restart16) {
+  CheckCommonPrefixRestartRoundTrip(16);
+}
+
+TEST(CommonPrefixRestartTest, Restart32) {
+  CheckCommonPrefixRestartRoundTrip(32);
+}
+
+}
 
 int main(int argc, char** argv) {
   ROCKSDB_NAMESPACE::port::InstallStackTraceHandler();
