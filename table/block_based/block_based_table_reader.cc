@@ -1913,6 +1913,7 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
           rep_->file->file_name() +
           " -- cannot serve reads in the configured index_mode");
     }
+    bool unsupported_format = false;
     if (udi_block_handle.size() > 0) {
       // Read the block, and allocate on heap or pin in cache. The UDI block is
       // not compressed. RetrieveBlock will verify the checksum.
@@ -1946,6 +1947,7 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         udi_option.comparator = rep_->internal_comparator.user_comparator();
         s = table_options.user_defined_index_factory->NewReader(
             udi_option, rep_->udi_index_contents, udi_reader);
+        unsupported_format = s.IsNotSupported();
         if (s.ok()) {
           if (udi_reader) {
             // Primary UDI mode is purely config-driven. The
@@ -1991,8 +1993,9 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
       // ticked already or returned.
       RecordTick(rep_->ioptions.statistics.get(),
                  SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT);
-      if (!custom_index_required &&
-          (s.IsCorruption() || s.IsNotSupported() || s.IsInvalidArgument())) {
+      const bool unusable_block =
+          s.IsCorruption() || s.IsNotSupported() || s.IsInvalidArgument();
+      if (!custom_index_required && unusable_block) {
         ROCKS_LOG_ERROR(rep_->ioptions.logger,
                         "Failed to load the UDI block %s in file %s, falling "
                         "back to the standard index; %s",
@@ -2002,6 +2005,31 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         rep_->udi_block.Reset();
         s = Status::OK();
       } else {
+        if (unusable_block) {
+          // Only the table reader knows whether the SST has a fallback.
+          // An unsupported format comes from NewReader(). A failure to
+          // read the block itself says nothing about its format.
+          const char* way_out =
+              "this SST has no standard index to fall back to";
+          if (!requires_custom_reader) {
+            way_out =
+                "index_mode=kStandardDefault reads this SST through its "
+                "standard index. For leveled compaction, run CompactRange() "
+                "in that mode with bottommost_level_compaction=kForce to "
+                "rewrite the custom index block";
+          } else if (unsupported_format) {
+            way_out =
+                "this SST has no standard index to fall back to, so only a "
+                "release whose factory reads this block can open it";
+          }
+          // A factory can return a status with no message or an empty one.
+          const char* message = s.getState();
+          if (message == nullptr || *message == '\0') {
+            s = Status(s.code(), s.subcode(), s.severity(), way_out);
+          } else {
+            s = Status::CopyAppendMessage(s, "; ", way_out);
+          }
+        }
         ROCKS_LOG_ERROR(rep_->ioptions.logger,
                         "Failed to load the UDI block %s in file %s; the "
                         "configured index_mode has no usable fallback; %s",

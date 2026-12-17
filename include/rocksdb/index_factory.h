@@ -353,6 +353,13 @@ struct IndexFactoryOptions {
 //
 // Extends Customizable for string-based construction (CreateFromString),
 // options serialization, and Name()-based identification.
+//
+// A factory can override ValidateOptions() to reject options it does not
+// support. BlockBasedTableFactory calls it in every index mode except
+// kStandardOnly, which ignores the factory. It runs when DB::Open() and
+// CreateColumnFamily() validate the options, but not for SetOptions() or
+// SstFileWriter, so a factory that cannot build with an option should also
+// fail NewBuilder().
 // ---------------------------------------------------------------------------
 class IndexFactory : public Customizable {
  public:
@@ -360,7 +367,7 @@ class IndexFactory : public Customizable {
 
   static const char* Type() { return "UserDefinedIndexFactory"; }
 
-  // Create an IndexFactory from a string identifier (e.g., "trie").
+  // Create an IndexFactory from a string identifier (e.g., "trie_index").
   static Status CreateFromString(const ConfigOptions& config_options,
                                  const std::string& value,
                                  std::shared_ptr<IndexFactory>* factory);
@@ -375,6 +382,10 @@ class IndexFactory : public Customizable {
   }
 
   // Create a reader for an existing serialized index block.
+  // Return NotSupported for a block format this factory cannot read. The
+  // table reader uses that status to suggest a compatible release when the
+  // SST has no standard index. Return InvalidArgument for incompatible
+  // options, such as a comparator that the index does not support.
   // @param options         Configuration (comparator, etc.)
   // @param index_contents  Raw bytes of the serialized index. This Slice and
   //                        the bytes it references remain valid for the
