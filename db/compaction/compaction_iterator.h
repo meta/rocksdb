@@ -402,6 +402,12 @@ class CompactionIterator {
   bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
 
  private:
+  // Parses the current key of input_. Unlike ParseInternalKey(), it accepts
+  // the type kTypeMaxValid in a range tombstone start key of a bottommost
+  // compaction, because such a key exists only in memory (see
+  // NewCompactionMergingIterator()). Stored keys never have that type.
+  Status ParseInputKey(ParsedInternalKey* ikey) const;
+
   // Processes the input stream to find the next output
   void NextFromInput();
 

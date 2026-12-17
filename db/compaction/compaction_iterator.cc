@@ -1094,9 +1094,7 @@ bool CompactionIterator::ProcessDeletion(SequenceNumber prev_snapshot,
     //
     // Range tombstone start keys are skipped as they are not "real" keys.
     while (!IsPausingManualCompaction() && !IsShuttingDown() &&
-           input_.Valid() &&
-           (ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-                .ok()) &&
+           input_.Valid() && (ParseInputKey(&next_ikey).ok()) &&
            cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key) &&
            (prev_snapshot == 0 || input_.IsDeleteRangeSentinelKey() ||
             DefinitelyNotInSnapshot(next_ikey.sequence, prev_snapshot))) {
@@ -1104,9 +1102,7 @@ bool CompactionIterator::ProcessDeletion(SequenceNumber prev_snapshot,
     }
     // If you find you still need to output a row with this key, we need to
     // output the delete too
-    if (input_.Valid() &&
-        (ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-             .ok()) &&
+    if (input_.Valid() && (ParseInputKey(&next_ikey).ok()) &&
         cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key)) {
       validity_info_.SetValid(ValidContext::kKeepDel);
       at_next_ = true;
@@ -1115,6 +1111,21 @@ bool CompactionIterator::ProcessDeletion(SequenceNumber prev_snapshot,
     return false;
   }
   return true;
+}
+
+Status CompactionIterator::ParseInputKey(ParsedInternalKey* ikey) const {
+  const Slice key = input_.key();
+  if (input_.IsDeleteRangeSentinelKey() && key.size() >= kNumInternalBytes &&
+      ExtractValueType(key) == kTypeMaxValid) {
+    // The key is a range tombstone start key with the in-memory type
+    // kTypeMaxValid (see the comment at the declaration). This code decodes
+    // it, because ParseInternalKey() rejects that type.
+    UnPackSequenceAndType(ExtractInternalKeyFooter(key), &ikey->sequence,
+                          &ikey->type);
+    ikey->user_key = ExtractUserKey(key);
+    return Status::OK();
+  }
+  return ParseInternalKey(key, ikey, allow_data_in_errors_);
 }
 
 void CompactionIterator::NextFromInput() {
@@ -1134,7 +1145,8 @@ void CompactionIterator::NextFromInput() {
     iter_stats_.num_input_records++;
     is_range_del_ = input_.IsDeleteRangeSentinelKey();
 
-    Status pik_status = ParseInternalKey(key_, &ikey_, allow_data_in_errors_);
+    assert(key_ == input_.key());
+    Status pik_status = ParseInputKey(&ikey_);
     if (!pik_status.ok()) {
       iter_stats_.num_input_corrupt_records++;
 
@@ -1380,8 +1392,7 @@ void CompactionIterator::NextFromInput() {
       ParsedInternalKey next_ikey;
       AdvanceInputIterWithoutOutput();
       while (input_.Valid() && input_.IsDeleteRangeSentinelKey() &&
-             ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-                 .ok() &&
+             ParseInputKey(&next_ikey).ok() &&
              cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key)) {
         // skip range tombstone start keys with the same user key
         // since they are not "real" point keys.
@@ -1390,9 +1401,7 @@ void CompactionIterator::NextFromInput() {
 
       // Check whether the next key exists, is not corrupt, and is the same key
       // as the single delete.
-      if (input_.Valid() &&
-          ParseInternalKey(input_.key(), &next_ikey, allow_data_in_errors_)
-              .ok() &&
+      if (input_.Valid() && ParseInputKey(&next_ikey).ok() &&
           cmp_->EqualWithoutTimestamp(ikey_.user_key, next_ikey.user_key)) {
         assert(!input_.IsDeleteRangeSentinelKey());
 #ifndef NDEBUG
