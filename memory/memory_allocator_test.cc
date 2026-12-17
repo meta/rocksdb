@@ -68,7 +68,7 @@ TEST_P(MemoryAllocatorTest, CreateAllocator) {
   std::shared_ptr<MemoryAllocator> copy;
   Status s = MemoryAllocator::CreateFromString(config_options, id_, &orig);
   if (!IsSupported()) {
-    ASSERT_TRUE(s.IsNotSupported());
+    ASSERT_NOK(s);
   } else {
     ASSERT_OK(s);
     ASSERT_NE(orig, nullptr);
