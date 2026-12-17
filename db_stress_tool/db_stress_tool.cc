@@ -301,6 +301,12 @@ int db_stress_tool(int argc, char** argv) {
 
   // Handle --destroy_db_and_exit early
   if (FLAGS_destroy_db_and_exit) {
+    // An empty --db names no DB: the workload picks its DB directory from the
+    // Env further down, and DestroyAllDbs() would build its targets from the
+    // empty string, such as "/db_0". Fail before any destructive call.
+    if (FLAGS_db.empty()) {
+      return ReturnValidationError("--destroy_db_and_exit requires --db");
+    }
     return DestroyAllDbs();
   }
 

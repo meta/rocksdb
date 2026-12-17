@@ -2594,6 +2594,26 @@ def gen_cmd_params(args, unknown_params=None):
     return params
 
 
+def stress_cmd_tail(finalized_params, unknown_params, destroy_db_and_exit):
+    # The db_stress arguments after the generated flags, in both the workload
+    # and the cleanup command: the passed-through arguments, then flags whose
+    # values must win over them, also over values from --flagfile, --fromenv
+    # or --tryfromenv. gflags stops parsing flags at "--", so these flags go
+    # right before the first "--". gflags gives a string flag without "=value"
+    # the next argument as its value, so a passed-through one at the end takes
+    # --test_cf_lifecycle, in both commands, and never --destroy_db_and_exit.
+    args = list(unknown_params)
+    end = args.index("--") if "--" in args else len(args)
+    return (
+        args[:end]
+        + [
+            f"--test_cf_lifecycle={finalized_params.get('test_cf_lifecycle', 0)}",
+            f"--destroy_db_and_exit={destroy_db_and_exit}",
+        ]
+        + args[end:]
+    )
+
+
 def gen_cmd(params, unknown_params):
     finalzied_params = finalize_and_sanitize(params)
     num_dbs = finalzied_params.get("num_dbs", 1)
@@ -2612,14 +2632,6 @@ def gen_cmd(params, unknown_params):
         else:
             for i in range(num_dbs):
                 os.makedirs(os.path.join(ev_val, "db_" + str(i)), exist_ok=True)
-    unknown_params = list(unknown_params)
-    lifecycle_mode_arg = (
-        f"--test_cf_lifecycle={finalzied_params.get('test_cf_lifecycle', 0)}"
-    )
-    if "--" in unknown_params:
-        unknown_params.insert(unknown_params.index("--"), lifecycle_mode_arg)
-    else:
-        unknown_params.append(lifecycle_mode_arg)
     cmd = (
         [stress_cmd]
         + [
@@ -2648,7 +2660,7 @@ def gen_cmd(params, unknown_params):
             }
             and v is not None
         ]
-        + unknown_params
+        + stress_cmd_tail(finalzied_params, unknown_params, destroy_db_and_exit=0)
     )
     if finalzied_params.get("test_cf_lifecycle"):
         cmd.extend(
@@ -3039,21 +3051,24 @@ def sanitize_known_stderr(stdout, stderr, hit_timeout, finalized_params):
     return stdout, stderr
 
 
-def cleanup_after_success(db_arg, num_dbs=1):
+def cleanup_after_success(finalized_params, unknown_args):
     # Delegates to db_stress --destroy_db_and_exit so cleanup uses the same
-    # Env (local or remote) that created the DB.
-    # `db_arg` is the --db value (DB path for num_dbs=1, parent dir for num_dbs>1).
+    # Env (local or remote) and DB as the workload. `finalized_params` are the
+    # parameters of the last workload command, and `unknown_args` its
+    # passed-through db_stress arguments. Pass all of them, not only
+    # --env_uri / --fs_uri: a build can register other flags that configure
+    # the Env or FileSystem created from the URI (for example, the tenant of a
+    # remote storage plugin), and db_stress handles --destroy_db_and_exit
+    # before it uses most other flags. As in the workload command, --db and
+    # --num_dbs go before them, so that a passed-through value wins in both,
+    # and stress_cmd_tail() after them, so that gflags parses them the same
+    # way and --destroy_db_and_exit=1 wins.
     cleanup_cmd_parts = [
         stress_cmd,
-        "--destroy_db_and_exit=1",
-        "--db=" + db_arg,
-        "--num_dbs=" + str(num_dbs),
-    ]
-    # Pass through relevant arguments for remote DB access
-    for arg in remain_args:
-        if parse_remote_db_uri_arg(arg) is not None:
-            cleanup_cmd_parts.append(arg)
-    print("Running DB cleanup command - %s\n" % " ".join(cleanup_cmd_parts))
+        "--db=%s" % finalized_params["db"],
+        "--num_dbs=%s" % finalized_params.get("num_dbs", 1),
+    ] + stress_cmd_tail(finalized_params, unknown_args, destroy_db_and_exit=1)
+    print("Running DB cleanup command - %s\n" % shlex.join(cleanup_cmd_parts))
     ret = subprocess.call(cleanup_cmd_parts, env=stress_cmd_env())
     if ret != 0:
         print("ERROR: DB cleanup returned error %d\n" % ret)
@@ -3107,7 +3122,6 @@ def liveness_timeout(cmd_params):
 def liveness_main(args, unknown_args):
     cmd_params = gen_cmd_params(args, unknown_args)
     db_parent_dir = get_db_parent_dir("liveness")
-    num_dbs = cmd_params.get("num_dbs", 1)
 
     if not cmd_params.get("db"):
         cmd_params["db"] = db_parent_dir
@@ -3146,13 +3160,13 @@ def liveness_main(args, unknown_args):
             print("TEST FAILED. db_stress ignored SIGTERM on wrapper timeout\n")
             sys.exit(1)
         print("db_stress reached liveness wrapper duration\n")
-        cleanup_after_success(cmd_params["db"], num_dbs)
+        cleanup_after_success(finalized_params, unknown_args)
         return
     if retcode != 0:
         print("TEST FAILED. db_stress exited with code %d\n" % retcode)
         sys.exit(1)
 
-    cleanup_after_success(cmd_params["db"], num_dbs)
+    cleanup_after_success(finalized_params, unknown_args)
 
 
 def cf_lifecycle_iteration_overrides(iteration):
@@ -3199,7 +3213,6 @@ def cf_lifecycle_final_verification_failed(args, hit_timeout, retcode):
 def blackbox_crash_main(args, unknown_args):
     cmd_params = gen_cmd_params(args, unknown_args)
     db_parent_dir = get_db_parent_dir("blackbox")
-    num_dbs = cmd_params.get("num_dbs", 1)
 
     if not cmd_params.get("db"):
         cmd_params["db"] = db_parent_dir
@@ -3322,7 +3335,7 @@ def blackbox_crash_main(args, unknown_args):
         sys.exit(2)
 
     # we need to clean up after ourselves -- only do this on test success
-    cleanup_after_success(cmd_params["db"], num_dbs)
+    cleanup_after_success(finalized_params, unknown_args)
 
 
 # This python script runs db_stress multiple times. Some runs with
@@ -3331,7 +3344,6 @@ def whitebox_crash_main(args, unknown_args):
     cmd_params = gen_cmd_params(args, unknown_args)
     db_parent_dir = get_db_parent_dir("whitebox")
     ev_parent_dir = get_ev_parent_dir()
-    num_dbs = cmd_params.get("num_dbs", 1)
 
     if not cmd_params.get("db"):
         cmd_params["db"] = db_parent_dir
@@ -3357,6 +3369,7 @@ def whitebox_crash_main(args, unknown_args):
     prev_compaction_style = -1
     succeeded = True
     hit_timeout = False
+    finalized_params = None
     while time.time() < exit_time:
         apply_random_seed_per_iteration()
         if check_mode == 0:
@@ -3508,8 +3521,10 @@ def whitebox_crash_main(args, unknown_args):
 
     # If successfully finished or timed out (we currently treat timed out test as passing)
     # Clean up after ourselves
-    if succeeded or hit_timeout:
-        cleanup_after_success(cmd_params["db"], num_dbs)
+    if finalized_params is None:
+        print("No db_stress command ran, so there is no DB to clean up\n")
+    elif succeeded or hit_timeout:
+        cleanup_after_success(finalized_params, unknown_args)
 
 
 def main():
