@@ -151,6 +151,32 @@ class DBErrorHandlingFSTest : public DBTestBase {
     SyncPoint::GetInstance()->DisableProcessing();
   }
 
+  // Opens a new DB with automatic recovery and `listener`, and returns its
+  // options in `options`. Then a flush fails with a retryable error, and the
+  // automatic recovery succeeds. Its finished thread stays in the error handler
+  // until the next recovery start joins it.
+  void FailFlushAndAutoRecover(const std::shared_ptr<EventListener>& listener,
+                               Options* options) {
+    *options = GetDefaultOptions();
+    options->env = fault_env_.get();
+    options->create_if_missing = true;
+    options->listeners.emplace_back(listener);
+    options->max_bgerror_resume_count = 100;
+    options->bgerror_resume_retry_interval = 100000;  // 0.1 second
+    DestroyAndReopen(*options);
+
+    IOStatus error_msg = IOStatus::IOError("Retryable IO Error");
+    error_msg.SetRetryable(true);
+    WriteOptions wo = WriteOptions();
+    wo.disableWAL = true;
+    ASSERT_OK(Put(Key(1), "val1", wo));
+    HoldAutoRecovery();
+    SyncPoint::GetInstance()->EnableProcessing();
+    fault_fs_->SetFilesystemActive(false, error_msg);
+    ASSERT_EQ(Status::Code::kIOError, Flush().code());
+    ASSERT_NO_FATAL_FAILURE(ActivateFSAndRecover());
+  }
+
   std::shared_ptr<FaultInjectionTestFS> fault_fs_;
   std::unique_ptr<Env> fault_env_;
 };
@@ -2180,6 +2206,131 @@ TEST_F(DBErrorHandlingFSTest, MultipleRecoveryThreads) {
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
+  Destroy(options);
+}
+
+// Counts the automatic recoveries that end because the DB is closing. Every
+// recovery in the tests that use it begins after a retryable IOError.
+class ShutdownRecoveryEndCounter : public EventListener {
+ public:
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* /*auto_recovery*/) override {
+    EXPECT_EQ(Status::Code::kIOError, bg_error.code());
+  }
+  void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+    if (info.new_bg_error.IsShutdownInProgress()) {
+      count_.fetch_add(1);
+    }
+  }
+  int count() const { return count_.load(); }
+
+ private:
+  std::atomic<int> count_{0};
+};
+
+// A background error after an earlier automatic recovery joins the old
+// recovery thread with the DB mutex released, then starts a new recovery
+// thread. This test runs Close() in that window. Close() then finds no
+// recovery thread to join, so no new recovery thread may start: a thread that
+// is still joinable when the DB is destroyed calls std::terminate().
+TEST_F(DBErrorHandlingFSTest, CloseWhileJoiningPreviousRecoveryThread) {
+  std::shared_ptr<ShutdownRecoveryEndCounter> shutdown_ends =
+      std::make_shared<ShutdownRecoveryEndCounter>();
+  Options options;
+  ASSERT_NO_FATAL_FAILURE(FailFlushAndAutoRecover(shutdown_ends, &options));
+
+  IOStatus error_msg = IOStatus::IOError("Retryable IO Error");
+  error_msg.SetRetryable(true);
+  WriteOptions wo = WriteOptions();
+  wo.disableWAL = true;
+
+  // The second flush fails in the background. Its thread stops after it
+  // released the DB mutex to join the old recovery thread. Close() runs while
+  // that thread waits, and the thread goes on after Close() ended the
+  // automatic recovery.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"StartRecoverFromRetryableBGIOError:BeforeWaitingForOtherThread",
+        "CloseWhileJoiningPreviousRecoveryThread:BeforeClose"},
+       {"PostEndAutoRecovery",
+        "StartRecoverFromRetryableBGIOError:AfterWaitingForOtherThread"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  fault_fs_->SetFilesystemActive(false, error_msg);
+  ASSERT_OK(Put(Key(2), "val2", wo));
+  FlushOptions flush_opts;
+  flush_opts.wait = false;
+  ASSERT_OK(dbfull()->Flush(flush_opts));
+  TEST_SYNC_POINT("CloseWhileJoiningPreviousRecoveryThread:BeforeClose");
+  fault_fs_->SetFilesystemActive(true);
+  ASSERT_OK(db_->Close());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // The recovery that the second flush error began ends once, because the DB
+  // is closing. The first recovery ended with success.
+  ASSERT_EQ(1, shutdown_ends->count());
+
+  // The first value was flushed. The second value was written without the WAL,
+  // and its flush failed, so it is lost.
+  Close();
+  Reopen(options);
+  ASSERT_EQ("val1", Get(Key(1)));
+  Destroy(options);
+}
+
+// The same window as in CloseWhileJoiningPreviousRecoveryThread, but a failed
+// WAL write of a user write starts the new recovery. Close() waits on bg_cv_
+// until no recovery is in progress. Unlike a flush, the write does not signal
+// bg_cv_ after it ends the recovery that Close() cancelled, so the code that
+// ends that recovery must wake Close().
+TEST_F(DBErrorHandlingFSTest, CloseWokenWhenWriteErrorRecoveryEnds) {
+  std::shared_ptr<ShutdownRecoveryEndCounter> shutdown_ends =
+      std::make_shared<ShutdownRecoveryEndCounter>();
+  Options options;
+  ASSERT_NO_FATAL_FAILURE(FailFlushAndAutoRecover(shutdown_ends, &options));
+
+  IOStatus error_msg = IOStatus::IOError("Retryable IO Error");
+  error_msg.SetRetryable(true);
+
+  // The write's thread stops after it released the DB mutex to join the old
+  // recovery thread, and goes on after Close() ended the automatic recovery.
+  // Close() goes past its wait for the recovery only after the write
+  // returned, so the write does not run while the DB is torn down.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"StartRecoverFromRetryableBGIOError:BeforeWaitingForOtherThread",
+        "CloseWokenWhenWriteErrorRecoveryEnds:BeforeClose"},
+       {"PostEndAutoRecovery",
+        "StartRecoverFromRetryableBGIOError:AfterWaitingForOtherThread"},
+       {"CloseWokenWhenWriteErrorRecoveryEnds:WriteReturned",
+        "DBImpl::CloseHelper:AfterWaitForRecovery"}});
+
+  // The WAL write reports the error, but the WAL file stays healthy. So the
+  // close status shows only how the close itself went.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:AfterAddRecord",
+      [&](void* arg) { *static_cast<IOStatus*>(arg) = error_msg; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  port::Thread writer([&]() {
+    EXPECT_EQ(Status::Code::kIOError, Put(Key(2), "val2").code());
+    TEST_SYNC_POINT("CloseWokenWhenWriteErrorRecoveryEnds:WriteReturned");
+  });
+  TEST_SYNC_POINT("CloseWokenWhenWriteErrorRecoveryEnds:BeforeClose");
+  Status close_status = db_->Close();
+  writer.join();
+  ASSERT_OK(close_status);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // The recovery that the write error began ends once, because the DB is
+  // closing.
+  ASSERT_EQ(1, shutdown_ends->count());
+
+  Close();
+  Reopen(options);
+  ASSERT_EQ("val1", Get(Key(1)));
   Destroy(options);
 }
 

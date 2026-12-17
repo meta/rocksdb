@@ -1235,6 +1235,7 @@ Status DBImpl::CloseHelper() {
     bg_cv_.Wait();
   }
   mutex_.Unlock();
+  TEST_SYNC_POINT("DBImpl::CloseHelper:AfterWaitForRecovery");
 
   // Deregister before teardown and without mutex_ to preserve registry-to-DB
   // lock ordering.
