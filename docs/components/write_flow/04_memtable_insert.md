@@ -19,6 +19,8 @@ Every memtable entry is encoded as a contiguous byte sequence:
 | value | bytes | Raw value data |
 | checksum | 0 or 8 bytes | Present when `protection_bytes_per_key == 8` |
 
+**Key-owning reps (EXPERIMENTAL):** a rep whose `OwnsKeys()` returns true stores the internal key in its own structure. `Add()` then allocates with `AllocateWithKey()`, and the arena buffer holds only `value_size`, `value` and `checksum`. See the `MemTableRep::OwnsKeys()` comment in `include/rocksdb/memtablerep.h`.
+
 **Important:** Within the same user key, entries are sorted by descending sequence number (newest first). This ensures point lookups find the latest version immediately without scanning older versions.
 
 ## Data Structures
@@ -76,7 +78,7 @@ Step 2 - Check range tombstones via `MaxCoveringTombstoneSeqnum(user_key)` from 
 
 Step 3 - Check bloom filter (prefix or whole-key). On miss, return `false` immediately.
 
-Step 4 - Search the skiplist via `table_->Get(key, &saver, SaveValue)`. The `SaveValue` callback is invoked for each entry with matching user_key, newest first:
+Step 4 - Search the skiplist via `table_->Get(key, &saver, SaveValue<false>)` (for a key-owning rep, `table_->GetEntries(key, &saver, SaveValue<true>)`). The `SaveValue` callback is invoked for each entry with matching user_key, newest first:
 - `kTypeValue`: copy value, return found
 - `kTypeDeletion` / `kTypeSingleDeletion`: return not-found
 - `kTypeMerge`: accumulate operand via `MergeHelper`
