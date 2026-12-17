@@ -121,9 +121,11 @@ if(MSVC)
   endif()
 else()
   if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD" AND NOT CMAKE_SYSTEM_NAME MATCHES "kFreeBSD")
-    # FreeBSD has jemalloc as default malloc
-    # but it does not have all the jemalloc files in include/...
-    set(WITH_JEMALLOC ON)
+    # FreeBSD has jemalloc as default malloc, and <malloc_np.h> declares its
+    # non-standard APIs: nothing to find or link
+    if(WITH_JEMALLOC)
+      add_definitions(-DROCKSDB_JEMALLOC)
+    endif()
   else()
     if(WITH_JEMALLOC)
       find_package(JeMalloc REQUIRED)
