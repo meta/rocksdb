@@ -361,15 +361,29 @@ class MemTableList {
   // flushing.
   bool IsFlushPendingOrRunning() const;
 
-  // Returns true if every immutable memtable is the output of a MemPurge that
-  // no flush job has picked, including when there is none.
-  bool HoldsOnlyFreeMemPurgeOutputs() const {
+  // Returns true if no flush job has picked an immutable memtable and no
+  // pending atomic flush covers one, including when there is none. A pending
+  // atomic flush covers the memtables that AssignAtomicFlushSeq() marked for
+  // it.
+  bool HoldsOnlyFreeMemTables() const {
     for (ReadOnlyMemTable* m : current_->memlist_) {
-      if (m->flush_in_progress_ || !m->IsMemPurgeOutput()) {
+      if (m->flush_in_progress_ ||
+          m->atomic_flush_seqno_ != kMaxSequenceNumber) {
         return false;
       }
     }
     return true;
+  }
+
+  // Returns true if HoldsOnlyFreeMemTables() and every immutable memtable is
+  // the output of a MemPurge.
+  bool HoldsOnlyFreeMemPurgeOutputs() const {
+    for (ReadOnlyMemTable* m : current_->memlist_) {
+      if (!m->IsMemPurgeOutput()) {
+        return false;
+      }
+    }
+    return HoldsOnlyFreeMemTables();
   }
 
   // Returns the earliest memtables that needs to be flushed. The returned

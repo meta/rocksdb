@@ -3306,6 +3306,9 @@ Status DBImpl::TrimMemtableHistory(WriteContext* context) {
 Status DBImpl::ScheduleFlushes(WriteContext* context) {
   autovector<ColumnFamilyData*> cfds;
   FlushReason atomic_flush_reason = FlushReason::kWriteBufferFull;
+  // Under atomic flush, whether the full memtables are switched alone, each
+  // for a flush job that only mempurges.
+  bool mempurge_alone = false;
   if (immutable_db_options_.atomic_flush) {
     // Atomic flush has one request-level reason. Derive it only from CFs that
     // scheduled the flush, not from every CF selected into the atomic cut.
@@ -3316,11 +3319,40 @@ Status DBImpl::ScheduleFlushes(WriteContext* context) {
               FlushReason::kMemtableMaxRangeDeletions) {
         atomic_flush_reason = FlushReason::kMemtableMaxRangeDeletions;
       }
-      trigger_cfd->UnrefAndTryDelete();
+      cfds.push_back(trigger_cfd);
     }
-    SelectColumnFamiliesForAtomicFlush(&cfds);
-    for (auto cfd : cfds) {
-      cfd->Ref();
+    // A mempurge writes nothing to storage, so it needs no atomic flush of the
+    // other column families. It needs a skip list memtable, no write buffer
+    // manager that limits memory, and no pending or running flush of the
+    // column family. The output of a previous mempurge does not count as one,
+    // unless a pending atomic flush covers it: mempurged with a newer memtable,
+    // its data would get a memtable ID above what that flush persists. The
+    // switch must also not stop writes for too many memtables, which would
+    // block the writes that start the atomic flush if the job does not
+    // mempurge.
+    mempurge_alone =
+        !cfds.empty() && atomic_flush_reason == FlushReason::kWriteBufferFull;
+    for (ColumnFamilyData* cfd : cfds) {
+      mempurge_alone =
+          mempurge_alone && !cfd->IsDropped() && !cfd->mem()->IsEmpty() &&
+          cfd->GetLatestMutableCFOptions().experimental_mempurge_threshold >
+              0.0 &&
+          cfd->ioptions().memtable_factory->IsInstanceOf(
+              SkipListFactory::kClassName()) &&
+          !cfd->write_buffer_mgr()->enabled() && !cfd->queued_for_flush() &&
+          cfd->imm()->HoldsOnlyFreeMemPurgeOutputs() &&
+          cfd->imm()->NumNotFlushed() + 1 <
+              cfd->GetLatestMutableCFOptions().max_write_buffer_number;
+    }
+    if (!mempurge_alone) {
+      for (ColumnFamilyData* cfd : cfds) {
+        cfd->UnrefAndTryDelete();
+      }
+      cfds.clear();
+      SelectColumnFamiliesForAtomicFlush(&cfds);
+      for (auto cfd : cfds) {
+        cfd->Ref();
+      }
     }
   } else {
     ColumnFamilyData* tmp_cfd;
@@ -3366,7 +3398,7 @@ Status DBImpl::ScheduleFlushes(WriteContext* context) {
   }
 
   if (status.ok()) {
-    if (immutable_db_options_.atomic_flush) {
+    if (immutable_db_options_.atomic_flush && !mempurge_alone) {
       AssignAtomicFlushSeq(cfds);
       FlushRequest flush_req;
       flush_req.atomic_flush = true;
