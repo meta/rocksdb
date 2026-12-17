@@ -2184,6 +2184,27 @@ TEST_F(EnvPosixTest, SupportedOpsNoAsyncIOOnIOUringInitFailure) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+TEST_F(EnvPosixTest, SupportedOpsAsyncIOOnEachFileSystem) {
+  // A FileSystem that created its io_uring on a thread does not keep another
+  // from creating its own there.
+  std::shared_ptr<FileSystem> other_fs;
+  ASSERT_OK(
+      FileSystem::CreateFromString(ConfigOptions(), "posix://", &other_fs));
+  ASSERT_NE(other_fs.get(), FileSystem::Default().get());
+  int64_t supported_ops = 0;
+  int64_t other_supported_ops = 0;
+  std::thread t([&]() {
+    FileSystem::Default()->SupportedOps(supported_ops);
+    other_fs->SupportedOps(other_supported_ops);
+  });
+  t.join();
+  if ((supported_ops & (1 << FSSupportedOps::kAsyncIO)) == 0) {
+    ROCKSDB_GTEST_BYPASS("Needs io_uring");
+    return;
+  }
+  ASSERT_NE(other_supported_ops & (1 << FSSupportedOps::kAsyncIO), 0);
+}
+
 // The Posix FileSystem must report preallocation support regardless of build
 // configuration, so that space preallocated by another build is still freed.
 TEST_F(EnvPosixTest, PosixFileSystemReportsPreallocationSupported) {

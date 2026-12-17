@@ -1379,11 +1379,12 @@ class PosixFileSystem : public FileSystem {
       // io_uring actually works on the calling thread before advertising
       // kAsyncIO support. CreateIOUring() can fail per-thread even when the
       // constructor's one-time probe on the main thread succeeded (e.g. due to
-      // kernel resource limits or flag incompatibilities).
-      static thread_local bool io_uring_init_attempted = false;
+      // kernel resource limits or flag incompatibilities). A failure is not
+      // retried on this thread, by any instance.
+      static thread_local bool io_uring_init_failed = false;
       struct io_uring* iu = static_cast<struct io_uring*>(
           thread_local_async_read_io_urings_->Get());
-      if (iu == nullptr && !io_uring_init_attempted) {
+      if (iu == nullptr && !io_uring_init_failed) {
         iu = CreateIOUring();
         TEST_SYNC_POINT_CALLBACK("PosixFileSystem::SupportedOps:CreateIOUring",
                                  &iu);
@@ -1394,8 +1395,8 @@ class PosixFileSystem : public FileSystem {
                   "SupportedOps: failed to init io_uring, disabling async IO "
                   "support on thread %lu\n",
                   static_cast<unsigned long>(pthread_self()));
+          io_uring_init_failed = true;
         }
-        io_uring_init_attempted = true;
       }
       if (iu != nullptr) {
         supported_ops |= (1 << FSSupportedOps::kAsyncIO);
