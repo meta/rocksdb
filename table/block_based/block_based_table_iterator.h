@@ -440,6 +440,8 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
   // multiscan, so is_index_at_curr_block_ will be false.
   // Whether index is expected to match the current data_block_iter_.
   bool is_index_at_curr_block_ = true;
+  // Also set when Prepare() fails before it swaps out the original index.
+  bool index_iter_has_scan_ranges_ = false;
 
   // *** END States used by both regular scan and multiscan
 
@@ -467,6 +469,10 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
     multi_scan_status_ = Status::OK();
     if (original_index_iter_) {
       index_iter_ = std::move(original_index_iter_);
+    }
+    if (index_iter_has_scan_ranges_) {
+      index_iter_->Prepare(nullptr);
+      index_iter_has_scan_ranges_ = false;
     }
   }
 
