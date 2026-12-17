@@ -7,6 +7,13 @@
 
 #include <array>
 #include <memory>
+#include <type_traits>
+
+#if defined(__riscv_vector) && __riscv_xlen == 64 && __riscv_v_elen >= 64 && \
+    __riscv_v_min_vlen >= 128 && defined(ROCKSDB_ENABLE_RVV_RIBBON) &&       \
+    !defined(ROCKSDB_DISABLE_RVV_RIBBON)
+#include <riscv_vector.h>
+#endif
 
 #include "rocksdb/rocksdb_namespace.h"
 #include "util/math128.h"
@@ -966,6 +973,69 @@ bool SimpleFilterQuery(const typename FilterQueryHasher::Key& key,
 //   void StoreSegment(Index segment_num, CoeffRow data);
 // };
 
+#if defined(__riscv_vector) && __riscv_xlen == 64 && __riscv_v_elen >= 64 && \
+    __riscv_v_min_vlen >= 128 && defined(ROCKSDB_ENABLE_RVV_RIBBON) &&       \
+    !defined(ROCKSDB_DISABLE_RVV_RIBBON)
+template <typename BandingStorage>
+inline void BackSubstBlockRvv(typename BandingStorage::CoeffRow* state,
+                              typename BandingStorage::Index num_columns,
+                              const BandingStorage& bs,
+                              typename BandingStorage::Index start_slot) {
+  using CoeffRow = typename BandingStorage::CoeffRow;
+  using Index = typename BandingStorage::Index;
+  using ResultRow = typename BandingStorage::ResultRow;
+
+  std::array<uint64_t, 8> low;
+  std::array<uint64_t, 8> high;
+  for (Index column = 0; column < num_columns; ++column) {
+    low[column] = static_cast<uint64_t>(state[column]);
+    high[column] = static_cast<uint64_t>(state[column] >> 64);
+  }
+  const size_t lanes = __riscv_vsetvl_e64m4(num_columns);
+  vuint64m4_t low_state = __riscv_vle64_v_u64m4(low.data(), lanes);
+  vuint64m4_t high_state = __riscv_vle64_v_u64m4(high.data(), lanes);
+  const vuint64m4_t column_indices = __riscv_vid_v_u64m4(lanes);
+  for (Index row = start_slot + 128; row > start_slot;) {
+    --row;
+    CoeffRow coefficient;
+    ResultRow result;
+    bs.LoadRow(row, &coefficient, &result, true);
+    high_state = __riscv_vor_vv_u64m4(
+        __riscv_vsll_vx_u64m4(high_state, 1, lanes),
+        __riscv_vsrl_vx_u64m4(low_state, 63, lanes), lanes);
+    low_state = __riscv_vsll_vx_u64m4(low_state, 1, lanes);
+    vuint64m4_t parity = __riscv_vxor_vv_u64m4(
+        __riscv_vand_vx_u64m4(low_state, static_cast<uint64_t>(coefficient),
+                              lanes),
+        __riscv_vand_vx_u64m4(high_state,
+                              static_cast<uint64_t>(coefficient >> 64), lanes),
+        lanes);
+    parity = __riscv_vxor_vv_u64m4(
+        parity, __riscv_vsrl_vx_u64m4(parity, 32, lanes), lanes);
+    parity = __riscv_vxor_vv_u64m4(
+        parity, __riscv_vsrl_vx_u64m4(parity, 16, lanes), lanes);
+    parity = __riscv_vxor_vv_u64m4(
+        parity, __riscv_vsrl_vx_u64m4(parity, 8, lanes), lanes);
+    parity = __riscv_vxor_vv_u64m4(
+        parity, __riscv_vsrl_vx_u64m4(parity, 4, lanes), lanes);
+    parity = __riscv_vxor_vv_u64m4(
+        parity, __riscv_vsrl_vx_u64m4(parity, 2, lanes), lanes);
+    parity = __riscv_vxor_vv_u64m4(
+        parity, __riscv_vsrl_vx_u64m4(parity, 1, lanes), lanes);
+    const vuint64m4_t expected = __riscv_vsrl_vv_u64m4(
+        __riscv_vmv_v_x_u64m4(uint64_t{result}, lanes), column_indices, lanes);
+    const vuint64m4_t bit = __riscv_vand_vx_u64m4(
+        __riscv_vxor_vv_u64m4(parity, expected, lanes), 1, lanes);
+    low_state = __riscv_vor_vv_u64m4(low_state, bit, lanes);
+  }
+  __riscv_vse64_v_u64m4(low.data(), low_state, lanes);
+  __riscv_vse64_v_u64m4(high.data(), high_state, lanes);
+  for (Index column = 0; column < num_columns; ++column) {
+    state[column] = (CoeffRow{high[column]} << 64) | low[column];
+  }
+}
+#endif
+
 // A helper for InterleavedBackSubst.
 template <typename BandingStorage>
 inline void BackSubstBlock(typename BandingStorage::CoeffRow* state,
@@ -977,6 +1047,18 @@ inline void BackSubstBlock(typename BandingStorage::CoeffRow* state,
   using ResultRow = typename BandingStorage::ResultRow;
 
   constexpr auto kCoeffBits = static_cast<Index>(sizeof(CoeffRow) * 8U);
+
+#if defined(__riscv_vector) && __riscv_xlen == 64 && __riscv_v_elen >= 64 && \
+    __riscv_v_min_vlen >= 128 && defined(ROCKSDB_ENABLE_RVV_RIBBON) &&       \
+    !defined(ROCKSDB_DISABLE_RVV_RIBBON)
+  if constexpr (std::is_same<CoeffRow, Unsigned128>::value &&
+                sizeof(ResultRow) <= sizeof(uint64_t)) {
+    if (num_columns >= 6 && num_columns <= 8) {
+      BackSubstBlockRvv(state, num_columns, bs, start_slot);
+      return;
+    }
+  }
+#endif
 
   for (Index i = start_slot + kCoeffBits; i > start_slot;) {
     --i;

@@ -8,6 +8,7 @@
 #include "util/bloom_impl.h"
 #include "util/coding.h"
 #include "util/hash.h"
+#include "util/random.h"
 #include "util/ribbon_config.h"
 #include "util/ribbon_impl.h"
 #include "util/stop_watch.h"
@@ -1295,6 +1296,99 @@ TYPED_TEST(RibbonTypeParamTest, OptimizeHomogAtScale) {
     fprintf(stderr, "\n");
     target_overhead -= FLAGS_optimize_homog_granularity;
   } while (target_overhead > 1.0);
+}
+
+namespace {
+
+template <typename CoeffType, typename ResultType, typename IndexType>
+struct BackSubstProbeStorage {
+  using CoeffRow = CoeffType;
+  using ResultRow = ResultType;
+  using Index = IndexType;
+  std::array<CoeffRow, 512> coefficients;
+  std::array<ResultRow, 512> results;
+
+  void LoadRow(Index index, CoeffRow* coefficient, ResultRow* result,
+               bool) const {
+    *coefficient = coefficients[index];
+    *result = results[index];
+  }
+};
+
+template <typename Value>
+Value BackSubstRandomValue(ROCKSDB_NAMESPACE::Random* random) {
+  Value value = 0;
+  for (size_t byte = 0; byte < sizeof(Value); ++byte) {
+    value = (value << 8) | static_cast<uint8_t>(random->Next());
+  }
+  return value;
+}
+
+template <typename CoeffRow, typename ResultRow, typename Index>
+void CheckBackSubstBlock() {
+  ROCKSDB_NAMESPACE::Random random(20261025);
+  BackSubstProbeStorage<CoeffRow, ResultRow, Index> storage;
+  constexpr Index kCoeffBits = sizeof(CoeffRow) * 8;
+  for (size_t trial = 0; trial < 32; ++trial) {
+    for (size_t row = 0; row < storage.coefficients.size(); ++row) {
+      CoeffRow coefficient = BackSubstRandomValue<CoeffRow>(&random);
+      if (trial == 0) {
+        coefficient = 0;
+      } else if (trial == 1) {
+        coefficient = ~CoeffRow{0};
+      } else if (trial == 2) {
+        coefficient = CoeffRow{1} << (row % kCoeffBits);
+      }
+      storage.coefficients[row] = coefficient;
+      storage.results[row] = BackSubstRandomValue<ResultRow>(&random);
+    }
+    for (Index columns = 0; columns <= 16; ++columns) {
+      std::array<CoeffRow, 20> expected;
+      for (CoeffRow& value : expected) {
+        value = BackSubstRandomValue<CoeffRow>(&random);
+      }
+      std::array<CoeffRow, 20> actual = expected;
+      const size_t offset = 1 + trial % 2;
+      const Index start = trial == 0 ? 0 : 512 - kCoeffBits;
+      for (Index row = start + kCoeffBits; row > start;) {
+        --row;
+        for (Index column = 0; column < columns; ++column) {
+          CoeffRow next = expected[offset + column] << 1;
+          CoeffRow remaining = next & storage.coefficients[row];
+          unsigned bit = (storage.results[row] >> column) & 1;
+          while (remaining != 0) {
+            if ((remaining & 1) != 0) {
+              bit ^= 1;
+            }
+            remaining >>= 1;
+          }
+          expected[offset + column] = next | bit;
+        }
+      }
+      ROCKSDB_NAMESPACE::ribbon::BackSubstBlock(actual.data() + offset, columns,
+                                                storage, start);
+      ASSERT_EQ(expected, actual)
+          << "trial=" << trial << " columns=" << columns;
+    }
+  }
+}
+
+}
+
+TEST(RibbonTest, BackSubstBlock128Differential) {
+  CheckBackSubstBlock<ROCKSDB_NAMESPACE::Unsigned128, uint8_t, uint32_t>();
+}
+
+TEST(RibbonTest, BackSubstBlock128WideResultDifferential) {
+  CheckBackSubstBlock<ROCKSDB_NAMESPACE::Unsigned128, uint64_t, uint64_t>();
+}
+
+TEST(RibbonTest, BackSubstBlock64Differential) {
+  CheckBackSubstBlock<uint64_t, uint16_t, uint32_t>();
+}
+
+TEST(RibbonTest, BackSubstBlock32Differential) {
+  CheckBackSubstBlock<uint32_t, uint8_t, uint32_t>();
 }
 
 int main(int argc, char** argv) {
