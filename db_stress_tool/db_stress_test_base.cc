@@ -1874,6 +1874,23 @@ void StressTest::TrackExpectedState(SharedState* shared) {
   }
 }
 
+Status StressTest::ScanKeySet(DB* db, const ReadOptions& ropt,
+                              std::vector<bool>* key_set) {
+  // Used by --compare_full_db_state_snapshot. The scan reads the whole default
+  // column family. An injected read or metadata-read error during the scan can
+  // end it early, and then the key set of that snapshot cannot be checked. So
+  // the scan runs with both kinds of error injection off for this thread.
+  ScopedReadErrorInjectionOff no_read_errors(db_fault_injection_fs_.get());
+  std::unique_ptr<Iterator> iterator(db->NewIterator(ropt));
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    uint64_t key_val;
+    if (GetIntVal(iterator->key().ToString(), &key_val)) {
+      (*key_set)[key_val] = true;
+    }
+  }
+  return iterator->status();
+}
+
 Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
                               ThreadState::SnapshotState& snap_state) {
   Status s;
@@ -1927,14 +1944,14 @@ Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
     // When `prefix_extractor` is set, seeking to beginning and scanning
     // across prefixes are only supported with `total_order_seek` set.
     ropt.total_order_seek = true;
-    std::unique_ptr<Iterator> iterator(db->NewIterator(ropt));
     std::unique_ptr<std::vector<bool>> tmp_bitvec(
         new std::vector<bool>(FLAGS_max_key));
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      uint64_t key_val;
-      if (GetIntVal(iterator->key().ToString(), &key_val)) {
-        (*tmp_bitvec.get())[key_val] = true;
-      }
+    s = ScanKeySet(db, ropt, tmp_bitvec.get());
+    if (!s.ok()) {
+      // MaybeReleaseSnapshots() returns this status to OperateDb(), which
+      // passes it to ProcessStatus(). As with the point read above, an error
+      // that IsErrorInjectedAndRetryable() accepts is skipped.
+      return s;
     }
     if (!std::equal(snap_state.key_vec->begin(), snap_state.key_vec->end(),
                     tmp_bitvec.get()->begin())) {
@@ -5464,12 +5481,17 @@ void StressTest::TestAcquireSnapshot(ThreadState* thread,
     // When `prefix_extractor` is set, seeking to beginning and scanning
     // across prefixes are only supported with `total_order_seek` set.
     ropt.total_order_seek = true;
-    std::unique_ptr<Iterator> iterator(db_->NewIterator(ropt));
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      uint64_t key_val;
-      if (GetIntVal(iterator->key().ToString(), &key_val)) {
-        (*key_vec)[key_val] = true;
-      }
+    Status scan_s = ScanKeySet(db_, ropt, key_vec);
+    if (!scan_s.ok()) {
+      delete key_vec;
+      db_->ReleaseSnapshot(snapshot);
+      // The snapshot is released. ProcessStatus() fails the check unless
+      // IsErrorInjectedAndRetryable() accepts the error. ScanKeySet() turns
+      // off this thread's read and metadata-read error injection, so only a
+      // tolerated remote IO error is expected to be accepted here.
+      ProcessStatus(thread->shared, "Snapshot key set scan", scan_s,
+                    /*ignore_injected_error=*/true);
+      return;
     }
   }
 
