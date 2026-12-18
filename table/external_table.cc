@@ -14,6 +14,7 @@
 #include "db/dbformat.h"
 #include "db/pinned_iterators_manager.h"
 #include "db/range_tombstone_fragmenter.h"
+#include "db/seqno_to_time_mapping.h"
 #include "logging/logging.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/table.h"
@@ -27,6 +28,7 @@
 #include "table/range_del_block.h"
 #include "table/table_builder.h"
 #include "table/table_reader.h"
+#include "util/cast_util.h"
 #include "util/coro_utils.h"
 #include "util/string_util.h"
 
@@ -863,6 +865,8 @@ class ExternalTableBuilderAdapter : public TableBuilder {
                      "db_host_id property will not be set");
     }
     properties_.orig_file_number = topts.cur_file_num;
+    properties_.oldest_key_time = topts.oldest_key_time;
+    properties_.newest_key_time = topts.newest_key_time;
     properties_.comparator_name = topts.ioptions.user_comparator != nullptr
                                       ? topts.ioptions.user_comparator->Name()
                                       : "nullptr";
@@ -978,6 +982,12 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     // Approximate the data size
     properties_.data_size =
         properties_.raw_key_size + properties_.raw_value_size;
+    // As in BlockBasedTableBuilder, read the clock when finishing so that this
+    // time is no earlier than when any entry was added.
+    int64_t now = 0;
+    if (ioptions_.clock->GetCurrentTime(&now).ok()) {
+      properties_.file_creation_time = lossless_cast<uint64_t>(now);
+    }
 
     PropertyBlockBuilder property_block_builder;
     property_block_builder.AddTableProperty(properties_);
@@ -1047,6 +1057,11 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     properties.num_deletions = properties_.num_deletions;
     properties.num_range_deletions = properties_.num_range_deletions;
     properties.num_merge_operands = properties_.num_merge_operands;
+    properties.oldest_key_time = properties_.oldest_key_time;
+    properties.newest_key_time = properties_.newest_key_time;
+    properties.file_creation_time = properties_.file_creation_time;
+    properties.oldest_ancestor_time = properties_.oldest_ancestor_time;
+    properties.seqno_to_time_mapping = properties_.seqno_to_time_mapping;
     for (const auto& property : properties_.user_collected_properties) {
       properties.user_collected_properties.insert_or_assign(property.first,
                                                             property.second);
@@ -1060,6 +1075,13 @@ class ExternalTableBuilderAdapter : public TableBuilder {
 
   const char* GetFileChecksumFuncName() const override {
     return builder_->GetFileChecksumFuncName();
+  }
+
+  void SetSeqnoTimeTableProperties(const SeqnoToTimeMapping& relevant_mapping,
+                                   uint64_t oldest_ancestor_time) override {
+    assert(properties_.seqno_to_time_mapping.empty());
+    relevant_mapping.EncodeTo(properties_.seqno_to_time_mapping);
+    properties_.oldest_ancestor_time = oldest_ancestor_time;
   }
 
  private:
