@@ -681,11 +681,13 @@ class ExternalTableReaderAdapter : public TableReader {
   ExternalTableReaderAdapter(
       const InternalKeyComparator& internal_comparator,
       std::unique_ptr<ExternalTableReaderBase<Mode>>&& reader,
+      uint64_t file_size,
       std::shared_ptr<const TableProperties> table_properties,
       SequenceNumber global_seqno,
       std::unique_ptr<FragmentedRangeTombstoneList> fragmented_range_dels)
       : internal_comparator_(internal_comparator),
         reader_(std::move(reader)),
+        file_size_(file_size),
         table_properties_(std::move(table_properties)),
         global_seqno_(global_seqno),
         fragmented_range_dels_(std::move(fragmented_range_dels)) {}
@@ -739,14 +741,26 @@ class ExternalTableReaderAdapter : public TableReader {
         fragmented_range_dels_, internal_comparator_, read_seqno, timestamp);
   }
 
-  uint64_t ApproximateOffsetOf(const ReadOptions&, const Slice&,
-                               TableReaderCaller) override {
-    return 0;
+  // VersionSet subtracts offsets from the file size, so results are capped at
+  // the file size.
+  uint64_t ApproximateOffsetOf(const ReadOptions& read_options,
+                               const Slice& key,
+                               TableReaderCaller /*caller*/) override {
+    IterKey stored_key;
+    return std::min(reader_->ApproximateOffsetOf(
+                        read_options, ToExternalLookupKey(key, &stored_key)),
+                    file_size_);
   }
 
-  uint64_t ApproximateSize(const ReadOptions&, const Slice&, const Slice&,
-                           TableReaderCaller) override {
-    return 0;
+  uint64_t ApproximateSize(const ReadOptions& read_options, const Slice& start,
+                           const Slice& end,
+                           TableReaderCaller /*caller*/) override {
+    IterKey stored_start;
+    IterKey stored_end;
+    return std::min(reader_->ApproximateSize(
+                        read_options, ToExternalLookupKey(start, &stored_start),
+                        ToExternalLookupKey(end, &stored_end)),
+                    file_size_);
   }
 
   void SetupForCompaction() override {}
@@ -775,8 +789,28 @@ class ExternalTableReaderAdapter : public TableReader {
   }
 
  private:
+  // Returns `internal_key` in the form that the external reader's Get()
+  // receives, using `stored_key` when the key must be rewritten.
+  Slice ToExternalLookupKey(const Slice& internal_key,
+                            IterKey* stored_key) const {
+    if constexpr (Mode == ExternalTableMode::kOnlyZeroSeqnoAndPuts) {
+      return ExtractUserKey(internal_key);
+    } else {
+      Slice lookup_key = internal_key;
+      const Status status = SetExternalTableGlobalSeqnoLookupKey(
+          &lookup_key, global_seqno_, kValueTypeForSeek, stored_key);
+      if (!status.ok()) {
+        // RocksDB only passes well-formed internal keys.
+        assert(false);
+        return internal_key;
+      }
+      return lookup_key;
+    }
+  }
+
   const InternalKeyComparator& internal_comparator_;
   std::unique_ptr<ExternalTableReaderBase<Mode>> reader_;
+  const uint64_t file_size_;
   std::shared_ptr<const TableProperties> table_properties_;
   const SequenceNumber global_seqno_;
   std::shared_ptr<FragmentedRangeTombstoneList> fragmented_range_dels_;
@@ -1241,7 +1275,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
     }
 
     table_reader->reset(new ExternalTableReaderAdapter<Mode>(
-        topts.internal_comparator, std::move(reader),
+        topts.internal_comparator, std::move(reader), file_size,
         std::move(table_properties), global_seqno,
         std::move(fragmented_range_dels)));
     return Status::OK();

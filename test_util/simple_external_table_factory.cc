@@ -400,6 +400,7 @@ SimpleExternalTableReader<Mode>::SimpleExternalTableReader(
 
   Slice records(contents.data(), static_cast<size_t>(range_deletion_offset));
   while (!records.empty()) {
+    entry_offsets_.push_back(range_deletion_offset - records.size());
     uint32_t key_size = 0;
     uint32_t value_size = 0;
     if (!GetFixed32(&records, &key_size) ||
@@ -449,11 +450,7 @@ Status SimpleExternalTableReader<Mode>::Get(
   if (read_options.verify_checksums && !checksum_status_.ok()) {
     return checksum_status_;
   }
-  auto iter = std::lower_bound(
-      entries_.begin(), entries_.end(), key,
-      [this](const auto& entry, const Slice& lookup_key) {
-        return key_comparator_->Compare(entry.first, lookup_key) < 0;
-      });
+  auto iter = FindFirstAtOrAfter(key);
   if constexpr (Mode == ExternalTableMode::kOnlyZeroSeqnoAndPuts) {
     if (iter == entries_.end() ||
         key_comparator_->Compare(iter->first, key) != 0) {
@@ -526,6 +523,26 @@ Status SimpleExternalTableReader<Mode>::VerifyChecksum(
   std::string contents;
   Status status = ReadContents(read_options, &contents);
   return status.ok() ? VerifyContentsChecksum(contents) : status;
+}
+
+template <ExternalTableMode Mode>
+uint64_t SimpleExternalTableReader<Mode>::ApproximateOffsetOf(
+    const ReadOptions& /*read_options*/, const Slice& key) {
+  const auto iter = FindFirstAtOrAfter(key);
+  if (iter == entries_.end()) {
+    return file_size_;
+  }
+  return entry_offsets_[static_cast<size_t>(iter - entries_.begin())];
+}
+
+template <ExternalTableMode Mode>
+SimpleExternalTableEntries::const_iterator
+SimpleExternalTableReader<Mode>::FindFirstAtOrAfter(const Slice& key) const {
+  return std::lower_bound(entries_.begin(), entries_.end(), key,
+                          [this](const auto& entry, const Slice& lookup_key) {
+                            return key_comparator_->Compare(entry.first,
+                                                            lookup_key) < 0;
+                          });
 }
 
 template <ExternalTableMode Mode>

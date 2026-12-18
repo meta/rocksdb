@@ -30,8 +30,9 @@
 // by optional RocksDB range-deletion and properties blocks and a footer
 // describing those blocks and the checksum. Readers materialize the records in
 // memory and use either the user or internal-key comparator according to Mode.
-// The file is immutable after Finish(), so ingestion must not rewrite its
-// global sequence number.
+// The approximate offset of a key is the exact offset of the first record at or
+// after it, or the file size past the last record. The file is immutable after
+// Finish(), so ingestion must not rewrite its global sequence number.
 //
 // File layout:
 //
@@ -88,8 +89,13 @@ class SimpleExternalTableReader : public ExternalTableReaderBase<Mode> {
                                uint64_t* size) override;
   std::shared_ptr<const TableProperties> GetTableProperties() const override;
   Status VerifyChecksum(const ReadOptions& read_options) override;
+  uint64_t ApproximateOffsetOf(const ReadOptions& read_options,
+                               const Slice& key) override;
 
  private:
+  // Returns the first entry whose key is at or after `key`.
+  SimpleExternalTableEntries::const_iterator FindFirstAtOrAfter(
+      const Slice& key) const;
   Status ReadContents(const ReadOptions& read_options,
                       std::string* contents) const;
   Status DecodeFooter(const Slice& contents, uint64_t* range_deletion_size,
@@ -103,6 +109,8 @@ class SimpleExternalTableReader : public ExternalTableReaderBase<Mode> {
   const Comparator* user_comparator_;
   const bool verify_checksums_;
   SimpleExternalTableEntries entries_;
+  // File offset of the record of each entry.
+  std::vector<uint64_t> entry_offsets_;
   std::string range_deletion_block_;
   std::string properties_block_;
   uint64_t properties_offset_ = 0;
