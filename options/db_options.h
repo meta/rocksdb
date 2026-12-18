@@ -99,6 +99,7 @@ struct ImmutableDBOptions {
   bool two_write_queues;
   bool manual_wal_flush;
   CompressionType wal_compression;
+  bool use_blog_format_for_wals;
   bool use_blog_format_for_blobs;
   ChecksumType blog_checksum;
   bool background_close_inactive_wals;

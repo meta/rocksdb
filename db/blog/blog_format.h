@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,7 +32,8 @@ enum BlogRecordType : uint8_t {
   // --- Blog meta records (0x01-0x0F) ---
   kBlogIgnorablePropertiesRecord = 0x01,  // ignorable named properties
                                           // (diagnostic/debugging data)
-  // 0x02-0x0F: reserved for future blog meta record types
+  kBlogUserDefinedTimestampSizeRecord = 0x02,
+  // 0x03-0x0F: reserved for future blog meta record types
 
   // --- Body records (0x10-0x7F) ---
   kBlogBlobRecord = 0x10,
@@ -65,6 +67,10 @@ static constexpr size_t kBlogFileMagicSize = 12;
 
 // Fixed header size in bytes (before property section).
 static constexpr size_t kBlogFileFixedHeaderSize = 40;
+
+// Byte offset of the property-section-size field (bytes [32-35]) within the
+// fixed header.
+static constexpr size_t kBlogFilePropertySectionSizeOffset = 32;
 
 // Escape sequence: 6 random bytes + 4 derived bytes.
 static constexpr size_t kBlogEscapeSequenceSize = 10;
@@ -107,11 +113,11 @@ static constexpr size_t kBlogBlockTrailerSize = 5;
 // allocations while opening a file. Includes the enclosing block trailer.
 static constexpr uint32_t kBlogMaxPropertySectionSize = 16 * 1024 * 1024;
 
-// Writers always keep record starts 4-byte aligned. They may optionally pad
-// farther to stronger alignments for flush/sync friendliness.
+// Record starts are 4-byte aligned. The padding before a record (or after
+// the header property section) is at most kBlogMaxPaddingSize bytes; readers
+// treat a longer run of padding bytes followed by more data as damage.
 static constexpr uint32_t kBlogMinRecordAlignment = 4;
-static constexpr uint32_t kBlogFlushFriendlyAlignment = 512;
-static constexpr uint32_t kBlogPageFriendlyAlignment = 4096;
+static constexpr uint32_t kBlogMaxPaddingSize = 4;
 
 // Compute the canonical on-disk size of a blog record (framing + payload +
 // trailer + 4-byte-alignment padding) given the payload size and whether
@@ -182,8 +188,8 @@ static constexpr size_t kBlogEstimatedFooterSize = 128;
 
 // kStreamingCompressionSentinel (0x7F) is defined in compression_type.h
 // and used in blog record trailers to indicate streaming compression.
-// A record with kNoCompression in the trailer remains individually
-// uncompressed even when streaming is active (dynamic on/off).
+// A record with kNoCompression in the trailer is stored uncompressed and is
+// not part of the stream, even when streaming is active.
 
 // --- Named Properties ---
 
@@ -216,6 +222,7 @@ inline bool IsBlogIgnorableProperty(const Slice& name) {
 inline bool IsKnownBlogRecordType(BlogRecordType type) {
   switch (type) {
     case kBlogIgnorablePropertiesRecord:
+    case kBlogUserDefinedTimestampSizeRecord:
     case kBlogBlobRecord:
     case kBlogPreambleStartRecord:
     case kBlogWriteBatchRecord:
@@ -493,7 +500,6 @@ struct BlogPadding {
   uint32_t count = 0;
 
   BlogPadding(uint8_t last_meaningful_byte, size_t current_offset,
-              uint32_t alignment = kBlogMinRecordAlignment,
               bool prefer_0xff_when_legal = false);
 
   // Append padding to a string (convenience for non-hot paths).
@@ -501,9 +507,11 @@ struct BlogPadding {
 };
 
 // Compute the number of padding bytes needed after a record or header section
-// ending at `current_offset`, rounded up to `alignment`.
+// ending at `current_offset`: up to the next 4-byte-aligned offset, and at
+// least one byte after a trailing 0x00/0xFF. Never more than
+// kBlogMaxPaddingSize.
 uint32_t ComputeBlogPaddingLength(uint8_t last_meaningful_byte,
-                                  uint64_t current_offset, uint32_t alignment);
+                                  uint64_t current_offset);
 
 // Returns the pad byte to use. For trailing 0x00/0xFF bytes the opposite value
 // is required; otherwise either 0x00 or 0xFF is legal, with 0x00 preferred by
@@ -528,6 +536,36 @@ uint32_t ComputeBlogRecordChecksum(ChecksumType type, const char* data,
                                    size_t data_size, char compression_type_byte,
                                    uint32_t base_context_checksum,
                                    uint64_t payload_file_offset);
+
+// Incrementally computes the same value as ComputeBlogRecordChecksum, for
+// writers that emit a record payload in chunks without buffering it first.
+// The checksum type and incarnation ID are fixed for the file and set at
+// construction; Init() starts each record's checksum with its payload file
+// offset, Update() folds in payload bytes in file order, and Finalize()
+// covers the trailing compression_type byte and returns the value the record
+// trailer stores. The hash state is allocated once and reused across records.
+class BlogRecordChecksumWriter {
+ public:
+  BlogRecordChecksumWriter(ChecksumType type, uint32_t incarnation_id);
+  ~BlogRecordChecksumWriter();
+
+  BlogRecordChecksumWriter(BlogRecordChecksumWriter&&);
+  BlogRecordChecksumWriter& operator=(BlogRecordChecksumWriter&&);
+
+  BlogRecordChecksumWriter(const BlogRecordChecksumWriter&) = delete;
+  BlogRecordChecksumWriter& operator=(const BlogRecordChecksumWriter&) = delete;
+
+  void Init(uint64_t payload_file_offset);
+  void Update(const char* data, size_t size);
+  uint32_t Finalize(char compression_type_byte);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+  ChecksumType type_;
+  uint32_t incarnation_id_;
+  uint64_t payload_file_offset_ = 0;
+};
 
 // Verify a blog record's 5-byte trailer (compression_type + checksum).
 // payload points to the record payload of payload_size bytes; the trailer

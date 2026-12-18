@@ -14,6 +14,8 @@
 #include <mutex>
 #include <thread>
 
+#include "db/blog/blog_format.h"
+#include "db/blog/blog_reader.h"
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
 #include "db/legacy_wal_writer.h"
@@ -21,6 +23,7 @@
 #include "db/manifest_ops.h"
 #include "db/version_edit.h"
 #include "db/wal_iterator_impl.h"
+#include "db/write_batch_internal.h"
 #include "file/sequence_file_reader.h"
 #include "options/options_helper.h"
 #include "port/port.h"
@@ -218,6 +221,106 @@ class DBWALTestBase : public DBTestBase {
                           Slice(wrong_log_number, sizeof(wrong_log_number)),
                           IOOptions(), nullptr));
     ASSERT_OK(file->Close(IOOptions(), nullptr));
+  }
+
+  // Reads the min/maxSequence footer properties of a sealed blog WAL file.
+  // Returns NotFound if the file has no footer properties record or no
+  // sequence range (e.g. it holds no sequence-consuming records).
+  Status ReadBlogWalFooterSequenceRange(const std::string& fname,
+                                        uint64_t* min_sequence,
+                                        uint64_t* max_sequence) {
+    assert(min_sequence != nullptr);
+    assert(max_sequence != nullptr);
+    std::unique_ptr<FSSequentialFile> file;
+    FileOptions file_options;
+    Status s = env_->GetFileSystem()->NewSequentialFile(fname, file_options,
+                                                        &file, /*dbg=*/nullptr);
+    if (!s.ok()) {
+      return s;
+    }
+    auto file_reader =
+        std::make_unique<SequentialFileReader>(std::move(file), fname);
+    BlogFileReader reader(std::move(file_reader), /*reporter=*/nullptr,
+                          /*verify_checksums=*/true);
+    BlogFileHeader header;
+    s = reader.ReadHeader(&header);
+    if (!s.ok()) {
+      return s;
+    }
+    BlogRecordType type;
+    Slice record;
+    std::string scratch;
+    while ((s = reader.ReadRecord(&type, &record, &scratch)).ok()) {
+      if (type != kBlogFooterPropertiesRecord) {
+        continue;
+      }
+      BlogFileFooterProperties properties;
+      s = properties.DecodeFrom(record);
+      if (!s.ok()) {
+        return s;
+      }
+      bool found_min = false;
+      bool found_max = false;
+      for (const auto& [name, value] : properties.properties) {
+        Slice encoded(value);
+        if (name == "minSequence") {
+          if (!GetPrefixVarint64(&encoded, min_sequence) || !encoded.empty()) {
+            return Status::Corruption("bad minSequence encoding");
+          }
+          found_min = true;
+        } else if (name == "maxSequence") {
+          if (!GetPrefixVarint64(&encoded, max_sequence) || !encoded.empty()) {
+            return Status::Corruption("bad maxSequence encoding");
+          }
+          found_max = true;
+        }
+      }
+      if (!found_min || !found_max) {
+        return Status::NotFound("sequence range absent from footer");
+      }
+      return Status::OK();
+    }
+    if (s.IsNotFound()) {
+      return Status::NotFound("no footer properties record");
+    }
+    return s;
+  }
+
+  // Creates a live blog WAL reusing a retired larger WAL file, so the
+  // recycled file starts with a stale tail. Requires recycle_log_file_num > 0
+  // in options. Uses TEST_SwitchMemtable (not TEST_SwitchWAL) so rotation is
+  // deterministic and schedules no background flushes.
+  void CreateRecycledBlogWal(const Options& options, std::string* fname,
+                             uint64_t* log_number) {
+    Options setup_options = options;
+    // Recycling is sanitized away under Tolerate/Absolute; PIT keeps it.
+    setup_options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    DestroyAndReopen(setup_options);
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_OK(Put("bulk" + std::to_string(i), std::string(500, 'x')));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    JobContext job_context(0);
+    dbfull()->TEST_LockMutex();
+    dbfull()->FindObsoleteFiles(&job_context, true /* force */);
+    dbfull()->TEST_UnlockMutex();
+    dbfull()->PurgeObsoleteFiles(job_context);
+    job_context.Clean();
+    ASSERT_OK(Put("key2", "value2"));
+    ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    ASSERT_OK(Put("key3", "value3"));
+    ASSERT_OK(Put("key3b", "value3b"));
+    // GetSortedWalFiles reads WAL contents, which requires blog WAL read
+    // support. ListWalNumbers parses file names only and yields the same log
+    // numbers.
+    const std::vector<uint64_t> wal_numbers = ListWalNumbers();
+    ASSERT_EQ(wal_numbers.size(), 2);
+    *log_number = wal_numbers.back();
+    *fname = LogFileName(dbname_, *log_number);
+    uint64_t size = 0;
+    ASSERT_OK(env_->GetFileSize(*fname, &size));
+    ASSERT_GT(size, 50 * 1024);
   }
 
 #if defined(ROCKSDB_PLATFORM_POSIX)
@@ -559,6 +662,8 @@ class DBWALTestWithTimestamp
                                     bool avoid_flush_during_recovery = false) {
     Options default_options = CurrentOptions();
     default_options.create_if_missing = false;
+    default_options.use_blog_format_for_wals =
+        ts_options.use_blog_format_for_wals;
     default_options.allow_concurrent_memtable_write =
         persist_udt ? true : false;
     default_options.avoid_flush_during_recovery = avoid_flush_during_recovery;
@@ -1626,6 +1731,29 @@ TEST_F(DBWALTest, GetCurrentWalFile) {
   } while (ChangeWalOptions());
 }
 
+TEST_F(DBWALTest, BlogWalOptionRejectedAtOpen) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "value"));
+  Close();
+
+  options.use_blog_format_for_wals = true;
+  Status s = TryReopen(options);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+
+  options.use_blog_format_for_wals = false;
+  Reopen(options);
+  ASSERT_EQ("value", Get("key"));
+  Close();
+
+  // Also for a new DB.
+  ASSERT_OK(DestroyDB(dbname_, options));
+  options.use_blog_format_for_wals = true;
+  s = TryReopen(options);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+}
+
 TEST_F(DBWALTest, RecoveryWithLogDataForSomeCFs) {
   // Test for regression of WAL cleanup missing files that don't contain data
   // for every column family.
@@ -2274,7 +2402,8 @@ class RecoveryTestHelper {
           db_options.recycle_log_file_num > 0, /*manual_flush=*/false,
           db_options.wal_compression, /*track_and_verify_wals=*/false,
           /*initial_block_offset=*/0);
-      ASSERT_OK(log_writer->AddCompressionTypeRecord(WriteOptions()));
+      ASSERT_OK(
+          log_writer->WriteFileStart(WriteOptions(), PredecessorWALInfo()));
       current_log_writer.reset(log_writer);
 
       WriteBatch batch;
@@ -4893,6 +5022,68 @@ TEST_F(DBWALTest, AsyncWalPrecreateConsumesReadyFile) {
   ASSERT_EQ(0, options.statistics->getTickerCount(WAL_PRECREATE_WAITED));
 }
 
+namespace {
+// Controls WAL direct writes, and whether ReopenWritableFile is supported.
+class WalIOTestFS : public FileSystemWrapper {
+ public:
+  explicit WalIOTestFS(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+  const char* Name() const override { return "WalIOTestFS"; }
+  FileOptions OptimizeForLogWrite(const FileOptions& options,
+                                  const DBOptions& db_options) const override {
+    FileOptions result =
+        FileSystemWrapper::OptimizeForLogWrite(options, db_options);
+    result.use_direct_writes = direct_io;
+    return result;
+  }
+  IOStatus ReopenWritableFile(const std::string& fname,
+                              const FileOptions& file_opts,
+                              std::unique_ptr<FSWritableFile>* result,
+                              IODebugContext* dbg) override {
+    if (!reopen_supported) {
+      return IOStatus::NotSupported("ReopenWritableFile");
+    }
+    return target()->ReopenWritableFile(fname, file_opts, result, dbg);
+  }
+  bool direct_io = false;
+  bool reopen_supported = true;
+};
+}  // namespace
+
+TEST_F(DBWALTest, LegacyWalCloseAfterMemtableFailureTruncatesWithoutReopen) {
+  std::shared_ptr<WalIOTestFS> fs =
+      std::make_shared<WalIOTestFS>(Env::Default()->GetFileSystem());
+  fs->reopen_supported = false;
+  std::unique_ptr<Env> wal_env = NewCompositeEnv(fs);
+  Defer close_db([&] { Close(); });
+  Options options = CurrentOptions();
+  options.env = wal_env.get();
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("good", "value"));
+  std::unique_ptr<LogFile> wal;
+  ASSERT_OK(dbfull()->GetCurrentWalFile(&wal));
+  const std::string wal_name = LogFileName(dbname_, wal->LogNumber());
+  std::string good_prefix;
+  ASSERT_OK(ReadFileToString(wal_env.get(), wal_name, &good_prefix));
+
+  // A batch for an unknown column family appends to the WAL, then fails
+  // memtable insert, recording a truncate back to the pre-write size.
+  WriteBatch bad;
+  ASSERT_OK(
+      WriteBatchInternal::Put(&bad, /*column_family_id=*/100, "bad", "value"));
+  ASSERT_TRUE(db_->Write(WriteOptions(), &bad).IsInvalidArgument());
+  std::string with_bad;
+  ASSERT_OK(ReadFileToString(wal_env.get(), wal_name, &with_bad));
+  ASSERT_GT(with_bad.size(), good_prefix.size());
+
+  Close();
+  std::string contents;
+  ASSERT_OK(ReadFileToString(wal_env.get(), wal_name, &contents));
+  ASSERT_EQ(contents, good_prefix);
+}
+
 TEST_F(DBWALTest, AsyncWalPrecreateRecoveryToleratesActualFutureWal) {
   Options options = CurrentOptions();
   options.env = env_;
@@ -4967,7 +5158,7 @@ TEST_F(DBWALTest, AsyncWalPrecreateDeletesFileOnStartFailure) {
   TEST_SYNC_POINT(
       "DBWALTest::AsyncWalPrecreateDeletesFileOnStartFailure:PrecreateDone");
   SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::StartWALFile:AfterCompressionTypeRecord", [](void* arg) {
+      "DBImpl::StartWALFile:AfterWriteFileStart", [](void* arg) {
         *static_cast<IOStatus*>(arg) =
             IOStatus::IOError("injected async WAL start failure");
       });
@@ -5035,7 +5226,7 @@ class UnstartedWalTestHelper {
     }
     EXPECT_GT(precreated_wal, db->TEST_GetCurrentLogNumber());
     SyncPoint::GetInstance()->SetCallBack(
-        "DBImpl::StartWALFile:AfterCompressionTypeRecord", [](void* arg) {
+        "DBImpl::StartWALFile:AfterWriteFileStart", [](void* arg) {
           IOStatus error = IOStatus::IOError("injected WAL start failure");
           error.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFile);
           error.SetRetryable(true);
@@ -5043,7 +5234,7 @@ class UnstartedWalTestHelper {
         });
     EXPECT_TRUE(db->TEST_SwitchMemtable().IsIOError());
     SyncPoint::GetInstance()->ClearCallBack(
-        "DBImpl::StartWALFile:AfterCompressionTypeRecord");
+        "DBImpl::StartWALFile:AfterWriteFileStart");
     return precreated_wal;
   }
 

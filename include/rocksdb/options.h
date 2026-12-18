@@ -1646,12 +1646,23 @@ struct DBOptions {
   // file.
   bool manual_wal_flush = false;
 
-  // If enabled WAL records will be compressed before they are written. Only
-  // ZSTD (= kZSTD) is supported (until streaming support is adapted for other
-  // compression types). Compressed WAL records will be read in supported
+  // If enabled WAL records will be compressed before they are written. For
+  // legacy WALs, only ZSTD (= kZSTD) is supported (until streaming support
+  // is adapted for other compression types); other types are silently
+  // disabled. Blog-format WALs (`use_blog_format_for_wals`) use per-record
+  // block compression instead and support any type accepted by the
+  // compression manager. Compressed WAL records will be read in supported
   // versions (>= RocksDB 7.4.0 for ZSTD) regardless of this setting when
   // the WAL is read.
   CompressionType wal_compression = kNoCompression;
+
+  // If true, new WAL files use the blog file format instead of the legacy
+  // log format.
+  //
+  // Not supported yet: DB::Open returns NotSupported while this is true.
+  //
+  // Default: false
+  bool use_blog_format_for_wals = false;
 
   // If true, new blob files use the blog file format instead of the legacy
   // blob log format. The blog format provides context checksums and a

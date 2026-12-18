@@ -261,7 +261,8 @@ void WriteBlogBlobFile(
                             manager_to_use->CompatibilityName());
   }
 
-  BlogFileWriter blog_writer(std::move(file_writer), blog_header);
+  BlogFileWriter blog_writer(std::move(file_writer), blog_header,
+                             BlogUnspecifiedSizeRecords::kAllowed);
   ASSERT_OK(blog_writer.WriteHeader(WriteOptions()));
 
   std::vector<GrowableBuffer> compressed_blobs(num);
@@ -1784,8 +1785,6 @@ TEST_F(BlobFileReaderTest, BlogFormatGetBlobWithNoncanonicalWriterFeatures) {
   config.unspecified_size_record_one_in = 1;
   config.inject_auxiliary_record_one_in = 1;
   config.max_auxiliary_payload_bytes = 8;
-  config.extra_padding_512b_one_in = 1;
-  config.extra_padding_4k_one_in = 0;
   config.prefer_padding_with_0xff_one_in = 1;
   TEST_BlogNoncanonicalConfigScope config_scope(config);
 

@@ -1738,6 +1738,8 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       WalFileNumberSize& wal_file_number_size =
           *(wal_context.wal_file_number_size);
       CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
+      // Pipelined writes are incompatible with seq_per_batch_, so the key
+      // count is the sequence consumption.
       IOStatus io_s = WriteGroupToWAL(wal_write_group, wal_context.writer,
                                       wal_used, wal_context.need_wal_sync,
                                       wal_context.need_wal_dir_sync,
@@ -2482,7 +2484,10 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
     io_s = MaybeAddWalSeqnoGapFiller(write_options, log_writer, sequence);
   }
   if (io_s.ok()) {
-    io_s = log_writer->AddRecord(write_options, log_entry, sequence);
+    // `seq_inc` is the number of sequence numbers consumed by this record,
+    // so the writer can track the record's last sequence
+    // (`sequence + seq_inc - 1`) for the footer, rather than just its first.
+    io_s = log_writer->AddRecord(write_options, log_entry, sequence, seq_inc);
   }
   TEST_SYNC_POINT_CALLBACK("DBImpl::WriteToWAL:AfterAddRecord", &io_s);
   // After a failed write, what recovery will read back is unknown
@@ -2513,8 +2518,10 @@ IOStatus DBImpl::MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
   WriteBatch filler;
   WriteBatchInternal::SetSequence(&filler, expected_seq);
   TEST_SYNC_POINT("DBImpl::MaybeAddWalSeqnoGapFiller:Add");
-  return log_writer->AddRecord(
-      write_options, WriteBatchInternal::Contents(&filler), expected_seq);
+  // The filler consumes no sequence numbers.
+  return log_writer->AddRecord(write_options,
+                               WriteBatchInternal::Contents(&filler),
+                               expected_seq, /*num_sequences=*/0);
 }
 
 IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
@@ -3512,7 +3519,7 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
     if (!logs_.empty()) {
       WalWriter* cur_log_writer = logs_.back().writer;
       info = PredecessorWALInfo(cur_log_writer->get_log_number(),
-                                cur_log_writer->file()->GetFileSize(),
+                                cur_log_writer->GetVerificationSize(),
                                 cur_log_writer->GetLastSeqnoRecorded());
     }
     wal_write_mutex_.Unlock();

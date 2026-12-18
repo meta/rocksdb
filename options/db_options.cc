@@ -459,6 +459,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, wal_compression),
           OptionType::kCompressionType, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"use_blog_format_for_wals",
+         {offsetof(struct ImmutableDBOptions, use_blog_format_for_wals),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"use_blog_format_for_blobs",
          {offsetof(struct ImmutableDBOptions, use_blog_format_for_blobs),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -878,6 +882,7 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       two_write_queues(options.two_write_queues),
       manual_wal_flush(options.manual_wal_flush),
       wal_compression(options.wal_compression),
+      use_blog_format_for_wals(options.use_blog_format_for_wals),
       use_blog_format_for_blobs(options.use_blog_format_for_blobs),
       blog_checksum(options.blog_checksum),
       background_close_inactive_wals(options.background_close_inactive_wals),
@@ -1065,6 +1070,8 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                    manual_wal_flush);
   ROCKS_LOG_HEADER(log, "            Options.wal_compression: %d",
                    wal_compression);
+  ROCKS_LOG_HEADER(log, "      Options.use_blog_format_for_wals: %d",
+                   use_blog_format_for_wals);
   ROCKS_LOG_HEADER(log, "    Options.use_blog_format_for_blobs: %d",
                    use_blog_format_for_blobs);
   ROCKS_LOG_HEADER(log, "            Options.blog_checksum: %d", blog_checksum);
