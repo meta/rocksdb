@@ -42,7 +42,7 @@ Status AppendBlobRefreshRetryFailure(const Status& stale_status,
     return retry_status;
   }
   return Status::CopyAppendMessage(
-      stale_status, "; refresh retry failed: ", retry_status.ToString());
+      stale_status, "; ", "refresh retry failed: " + retry_status.ToString());
 }
 
 // Runs read(reader) against the blob-file reader for `file_number`. On a

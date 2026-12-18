@@ -2544,6 +2544,9 @@ class DBImpl : public DB
                               ColumnFamilyData* cfd, SuperVersion** sv,
                               SequenceNumber* snapshot);
 
+  static Status WrapOptionsPersistenceError(const Status& s,
+                                            const Slice& prefix);
+
   struct CompactionState;
   struct PrepickedCompaction;
   struct PurgeFileInfo;
