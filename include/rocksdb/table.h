@@ -1360,6 +1360,14 @@ class TableFactory : public Customizable {
   // and compaction can verify output counts. num_entries includes range
   // deletions. Custom table factories can opt in by overriding this method.
   virtual bool IsRecordCountSupported() const { return false; }
+
+  // Returns whether tables built by this factory record the file-time table
+  // properties oldest_ancestor_time, file_creation_time, oldest_key_time and
+  // newest_key_time, as block-based tables do. Column families whose factory
+  // returns true get the same `ttl` and `periodic_compaction_seconds` defaults
+  // as block-based tables (see advanced_options.h). Custom table factories can
+  // opt in by overriding this method.
+  virtual bool IsFileTimeRecordingSupported() const { return false; }
 };
 
 // Create a special table factory that can open either of the supported

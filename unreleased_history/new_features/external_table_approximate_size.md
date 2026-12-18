@@ -1,0 +1,1 @@
+External table readers can report approximate offsets and sizes through new `ExternalTableReaderBase::ApproximateOffsetOf()` and `ApproximateSize()` methods, so `DB::GetApproximateSizes()` no longer counts a key range that starts or ends inside an external table file as empty.
