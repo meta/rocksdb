@@ -806,6 +806,56 @@ class DBImpl : public DB
   Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) override;
 
+  // Internal entry point for tests, not part of the public API. It checks
+  // that every arg is a whole-CF replacement with snapshot consistency and
+  // then calls IngestExternalFiles(), which handles such a request: it
+  // replaces all SST files of each column family in `args` as one atomic
+  // group, and a snapshot taken before the call keeps reading the replaced
+  // files of every column family in the group. See
+  // ColumnFamilyData::AddReplacedVersion().
+  //
+  // Requires atomic_replace_range with both bounds unset and
+  // options.snapshot_consistency = true in every arg. Returns NotSupported for
+  // allow_db_generated_files, user-defined timestamps, FIFO compaction, and a
+  // DB with a snapshot checker (WritePrepared and WriteUnprepared
+  // transactions), and on read-only and secondary instances; returns
+  // InvalidArgument for ingest_behind. Like the base replacement, it fails
+  // with InvalidArgument while a compaction runs in the column family.
+  //
+  // The replacement reserves one new sequence number, the cutoff, shared by
+  // every column family of the group. The files keep the normal sequence
+  // number rule of a whole-CF replacement (0, unless the files overlap each
+  // other); ExternalSstFileIngestionJob::Run() explains the rule and why.
+  //
+  // Get, MultiGet, new iterators, Refresh(snapshot) and auto-refresh with an
+  // explicit ReadOptions::snapshot below the cutoff read the replaced files
+  // (tailing iterators ignore the snapshot and are not routed). Reads without a
+  // snapshot read the current state. A read at an explicit snapshot below the
+  // cutoff (a routed read) that asks for newer-version metadata reports a newer
+  // version for every key of the routed column family (see GetImpl()). A
+  // transaction whose snapshot is older than the replacement gets Busy for keys
+  // of the column family that it first validates after the replacement (an
+  // optimistic one can get TryAgain). Keys locked or validated before the
+  // replacement are not checked again. The legacy stacked BlobDB iterator
+  // (BlobDBImpl::NewIterator()) is not routed when it is created, so
+  // BlobDBImpl rejects this request in IngestExternalFiles() and
+  // PrepareFileIngestion(). Calling this method directly on the DBImpl under a
+  // stacked BlobDB skips that rejection. A BlobDB iterator created after this
+  // call at an older snapshot first reads the current files at that snapshot:
+  // the replacement files that keep sequence number 0, and none of the files
+  // numbered after the cutoff. An automatic refresh with the snapshot after the
+  // next SuperVersion install routes it to the replaced files, so one scan can
+  // return data from both.
+  Status ReplaceColumnFamilyFilesKeepHistory(
+      const std::vector<IngestExternalFileArg>& args);
+
+  // True for an arg that is a whole-CF replacement with snapshot
+  // consistency: atomic_replace_range with both bounds unset and
+  // snapshot_consistency = true. CheckReplaceKeepHistory() and the stacked
+  // BlobDB both use this rule to recognize the mode.
+  static bool IsWholeColumnFamilyReplaceWithSnapshotConsistency(
+      const IngestExternalFileArg& arg);
+
   using DB::CreateColumnFamilyWithImport;
   Status CreateColumnFamilyWithImport(
       const ColumnFamilyOptions& options, const std::string& column_family_name,
@@ -1067,6 +1117,11 @@ class DBImpl : public DB
   // then *timestamp will be set to the stored timestamp for the latest
   // operation on this key.
   // If no key is found, *found_record_for_key will be set to false.
+  //
+  // If a whole-CF replacement that keeps its replaced Version has a cutoff
+  // above `lower_bound_seq` (see ColumnFamilyData::AddReplacedVersion()),
+  // returns OK without a lookup, with *found_record_for_key true and *seq set
+  // to the newest cutoff, also for a key that was never written.
   //
   // Note: If cache_only=false, it is possible for *seq to be set to 0 if
   // the sequence number has been cleared from the record.  If the caller is
@@ -1335,6 +1390,19 @@ class DBImpl : public DB
   // SuperVersionMissesIngestion()).
   SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
                                                     SuperVersion* sv);
+
+  // Returns a read view of the replaced Version of `cfd` that serves a read
+  // at the explicit snapshot sequence number `snapshot_seq`, or nullptr if the
+  // current SuperVersion serves it (see
+  // ColumnFamilyData::NewReplacedVersionView()). `base_sv` is a SuperVersion
+  // of `cfd` that the caller holds. Takes the DB mutex only if the column
+  // family has a replaced Version that may serve the read. The view is freed
+  // like any SuperVersion reference that is not in the thread-local slot:
+  // CleanupSuperVersion(), or CleanupIteratorSuperVersion() when an iterator
+  // or a pinned result holds it.
+  SuperVersion* GetReplacedVersionView(ColumnFamilyData* cfd,
+                                       SequenceNumber snapshot_seq,
+                                       SuperVersion* base_sv);
 
   // DeleteFilesInRanges() and FIFO compaction drop SST files of `cfd` without
   // a new sequence number. A dropped file can hold point tombstones that hide
@@ -2519,6 +2587,30 @@ class DBImpl : public DB
   friend class CompactionServiceTest_PreservedOptionsRemoteCompaction_Test;
 #endif
 
+  // Decides if `args` is a group of whole-CF replacements that keep the
+  // replaced Versions: every arg has atomic_replace_range with both bounds
+  // unset and snapshot_consistency = true. Returns NotSupported when only
+  // some args are such replacements. For such a group, it also returns
+  // NotSupported on a read-only instance and for allow_db_generated_files,
+  // user-defined timestamps and a DB with a snapshot checker. The per-arg
+  // checks of PrepareFileIngestion() reject the other unsupported cases, such
+  // as FIFO compaction.
+  // Sets `*keep_replaced_version` to true only for such a group. Runs after
+  // the request-level checks of PrepareFileIngestion() and before its per-arg
+  // checks.
+  Status CheckReplaceKeepHistory(const std::vector<IngestExternalFileArg>& args,
+                                 bool* keep_replaced_version);
+
+  // Drops the replaced Versions that no snapshot reads any more, in all column
+  // families. The files that become obsolete are deleted by the next
+  // obsolete-file purge, for example at the end of the next flush or
+  // compaction. Requires the DB mutex.
+  void DropUnusedReplacedVersions();
+
+  // Recomputes num_replaced_versions_ from the column families in the column
+  // family set. Requires the DB mutex.
+  void RecountReplacedVersions();
+
   // Same as HasAnyBlobDirectWriteColumnFamily(), but requires `mutex_` held.
   bool HasAnyBlobDirectWriteColumnFamilyWithLockHeld();
   // Returns true if any BDW column family still owns blob files that have not
@@ -3671,6 +3763,8 @@ class DBImpl : public DB
   // Updates compaction state after the oldest snapshot advances and also
   // reconciles `installed_cfd`, when non-null, if its Version has not processed
   // the current oldest snapshot yet. Requires mutex_.
+  // When a snapshot was released, it also drops the replaced Versions that no
+  // snapshot reads any more.
   void UpdateOldestSnapshotAndScheduleWork(SequenceNumber oldest_snapshot,
                                            uint64_t snapshot_release_count,
                                            ColumnFamilyData* installed_cfd);
@@ -3936,6 +4030,14 @@ class DBImpl : public DB
   // obtained from the ColumnFamilyData, whereas true indicates they are thread
   // local.
   //
+  // With `route_by_snapshot` and an explicit snapshot, a column family whose
+  // replaced Version serves the snapshot gets a view (see
+  // ColumnFamilyData::AddReplacedVersion()). Then every SuperVersion is an
+  // independent reference, `*sv_from_thread_local` is false (also for one
+  // column family), and the caller frees each one as an independent reference.
+  // MultiGet passes true. NewIterators() passes false for tailing iterators,
+  // which ignore the snapshot.
+  //
   // A non-OK status will be returned if for a column family that enables
   // user-defined timestamp feature, the specified `ReadOptions.timestamp`
   // attemps to read collapsed history.
@@ -3943,8 +4045,8 @@ class DBImpl : public DB
   Status MultiCFSnapshot(const ReadOptions& read_options,
                          ReadCallback* callback,
                          IterDerefFuncType iter_deref_func, T* cf_list,
-                         bool extra_sv_ref, SequenceNumber* snapshot,
-                         bool* sv_from_thread_local);
+                         bool extra_sv_ref, bool route_by_snapshot,
+                         SequenceNumber* snapshot, bool* sv_from_thread_local);
 
   // The actual implementation of the batching MultiGet. The caller is expected
   // to have acquired the SuperVersion and pass in a snapshot sequence number
@@ -4603,6 +4705,14 @@ class DBImpl : public DB
   // ingestion is installed at a time. MultiCFSnapshot() explains why a read
   // needs it and how it uses it.
   std::atomic<uint64_t> ingestion_state_counter_{0};
+
+  // Total number of replaced Version entries in the column families of the
+  // column family set (see ColumnFamilyData::AddReplacedVersion()). Guarded
+  // by the DB mutex and written by RecountReplacedVersions(). While it is
+  // 0, the drop after a snapshot release does no work. The count can stay too
+  // high after a dropped column family is freed, never too low; the next drop
+  // recomputes it.
+  size_t num_replaced_versions_ = 0;
 
   WalManager wal_manager_;
 

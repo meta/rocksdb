@@ -239,6 +239,18 @@ struct SuperVersion {
   // Version number of the current SuperVersion
   uint64_t version_number = 0;
   WriteStallCondition write_stall_condition = WriteStallCondition::kNormal;
+
+  // True for a per-read view of a replaced Version, which lives as long as
+  // the read or iterator that holds it (see
+  // ColumnFamilyData::NewReplacedVersionView()). A view reads only the SST
+  // and blob files of the old Version: its `mem` and `imm` are nullptr, and it
+  // is the only SuperVersion with a null `mem`. So code that can get a view
+  // must check this flag or a null `mem` before it uses them. An iterator
+  // over a view gets no active memtable, and DBImpl never caches a view in
+  // the thread-local slot. It sits here to use the padding after
+  // write_stall_condition.
+  bool is_replaced_version_view = false;
+
   // Each time `full_history_ts_low` collapses history, a new SuperVersion is
   // installed. This field tracks the effective `full_history_ts_low` for that
   // SuperVersion, to be used by read APIs for sanity checks. This field is
@@ -249,6 +261,16 @@ struct SuperVersion {
   // An immutable snapshot of the DB's seqno to time mapping, usually shared
   // between SuperVersions.
   std::shared_ptr<const SeqnoToTimeMapping> seqno_to_time_mapping{nullptr};
+
+  // For a view: the SuperVersion it was built from, on which the view holds a
+  // reference. An iterator over the view refreshes to it when its column
+  // family is dropped and has no installed SuperVersion left (see
+  // ArenaWrappedDBIter::GetReferencedSuperVersionForRefresh()), as an
+  // iterator does with its own SuperVersion.
+  SuperVersion* view_base = nullptr;
+  // Set by Cleanup() when the view held the last reference to view_base.
+  // Deleted with the view, so its memtables are freed outside the DB mutex.
+  SuperVersion* view_base_to_delete = nullptr;
 
   // should be called outside the mutex
   SuperVersion() = default;
@@ -604,6 +626,90 @@ class ColumnFamilyData {
     }
   }
 
+  // Replaced Versions: the read state of snapshots that predate a whole-CF
+  // replacement.
+  //
+  // Background: IngestExternalFiles(), or PrepareFileIngestion() followed by
+  // CommitFileIngestionHandles(), with atomic_replace_range = {nullptr,
+  // nullptr} and snapshot_consistency = true replaces all SST files of this
+  // column family in one VersionEdit; the edits of all column families of one
+  // commit (one call, or several prepared handles committed together) are
+  // written as one atomic group. It first flushes the memtables, so the Version
+  // just before the edit holds every write of this column family below the
+  // cutoff. The cutoff is one new sequence number that the replacement
+  // reserves; the files keep the normal sequence number rule of a whole-CF
+  // replacement (0, unless the files overlap each other; see
+  // ExternalSstFileIngestionJob::Run()). A snapshot with a sequence number
+  // below the cutoff must keep reading that old Version, so the column family
+  // keeps one entry {cutoff, Version} per replacement. The entry owns its own
+  // Version reference, separate from the references of reads and iterators,
+  // which still pin SuperVersions.
+  //
+  // Routing: a read at snapshot sequence number S uses the entry with the
+  // smallest cutoff above S, or the SuperVersion the read holds if there is
+  // none.
+  //
+  // Lifecycle: an entry is added as pending before the MANIFEST write (for
+  // transactions, see CommitFileIngestionHandles()). A failed MANIFEST write
+  // removes it. After the new SuperVersion is installed, the entry is no
+  // longer pending, and the drop pass removes it once no snapshot is in its
+  // interval [previous cutoff, cutoff), also for a dropped column family. The
+  // pass runs at the end of a replacement and at the next DB mutex holder that
+  // processes snapshot releases (see
+  // DBImpl::UpdateOldestSnapshotAndScheduleWork()). All entries are dropped at
+  // DB close.
+  //
+  // Reads at a snapshot in the interval of a pending entry are also routed to
+  // it. They would get the same data from their own SuperVersion, because the
+  // replacement always leads its own MANIFEST write (see
+  // VersionEdit::MarkLeadsManifestWrite()), so no SuperVersion with the new
+  // files is installed before the cutoff is published. The routing makes
+  // those reads report newer versions (see GetImpl()).
+  //
+  // All functions below require the DB mutex, except MaxReplacedCutoff() and
+  // MayReadReplacedVersion().
+
+  // Adds a pending entry and takes a reference on `version`.
+  void AddReplacedVersion(SequenceNumber cutoff, Version* version);
+
+  // Removes the entry of a replacement that failed before it was published.
+  void RemoveReplacedVersion(SequenceNumber cutoff);
+
+  // Marks the entry as published after its SuperVersion is installed.
+  void PublishReplacedVersion(SequenceNumber cutoff);
+
+  // Drops every published entry with no snapshot in its interval.
+  // `snapshots` is in ascending order.
+  void DropUnusedReplacedVersions(const std::vector<SequenceNumber>& snapshots);
+
+  // Drops all entries.
+  void DropAllReplacedVersions();
+
+  size_t NumReplacedVersions() const { return replaced_versions_.size(); }
+  SequenceNumber MaxReplacedCutoff() const {
+    return max_replaced_cutoff_.load(std::memory_order_acquire);
+  }
+
+  // Returns a new read view of the old Version for a read at `read_seq`, or
+  // nullptr if `read_seq` is at or above every cutoff. The view is a
+  // SuperVersion that holds the old Version and no memtable (see
+  // SuperVersion::is_replaced_version_view). It holds one reference. It is
+  // freed like any SuperVersion reference outside the thread-local slot, and
+  // must never be put in that slot.
+  //
+  // `base_sv` is a SuperVersion of this column family that the caller holds,
+  // never a view. The view copies the options of `base_sv`, except the prefix
+  // extractor, which comes from the replaced Version. It also copies the
+  // seqno-to-time mapping and the number of `base_sv`, and holds a reference
+  // on it (see SuperVersion::view_base).
+  SuperVersion* NewReplacedVersionView(SequenceNumber read_seq,
+                                       SuperVersion* base_sv);
+
+  // This check takes no lock. Returns false if no entry can serve `read_seq`.
+  bool MayReadReplacedVersion(SequenceNumber read_seq) const {
+    return read_seq < max_replaced_cutoff_.load(std::memory_order_acquire);
+  }
+
   // Only intended for use by DBImpl::InstallSuperVersion() and variants
   void InstallSuperVersion(SuperVersionContext* sv_context,
                            InstrumentedMutex* db_mutex,
@@ -765,6 +871,10 @@ class ColumnFamilyData {
 
   std::vector<std::string> GetDbPaths() const;
 
+  // Recomputes max_replaced_cutoff_ from replaced_versions_. Requires the DB
+  // mutex.
+  void UpdateMaxReplacedCutoff();
+
   uint32_t id_;
   const std::string name_;
   Version* dummy_versions_;  // Head of circular doubly-linked list of versions.
@@ -823,6 +933,17 @@ class ColumnFamilyData {
   // number (release), so a reader that sees an ingested sequence number also
   // sees this value.
   RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
+
+  // See AddReplacedVersion(). Ordered by cutoff. Guarded by the DB mutex.
+  struct ReplacedVersion {
+    SequenceNumber cutoff;
+    Version* version;
+    bool pending;
+  };
+  std::vector<ReplacedVersion> replaced_versions_;
+  // The largest cutoff in replaced_versions_, or 0 if it is empty. Written
+  // under the DB mutex before the entry can serve a read.
+  std::atomic<SequenceNumber> max_replaced_cutoff_{0};
 
   // Thread's local copy of SuperVersion pointer
   // This needs to be destructed before mutex_

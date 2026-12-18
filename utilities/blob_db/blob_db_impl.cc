@@ -2044,6 +2044,44 @@ std::pair<bool, int64_t> BlobDBImpl::DeleteObsoleteFiles(bool aborted) {
   return std::make_pair(!aborted, -1);
 }
 
+namespace {
+Status RejectWholeColumnFamilyReplaceWithSnapshotConsistency(
+    const std::vector<IngestExternalFileArg>& args) {
+  for (const auto& arg : args) {
+    if (DBImpl::IsWholeColumnFamilyReplaceWithSnapshotConsistency(arg)) {
+      return Status::NotSupported(
+          "Stacked BlobDB does not support atomic_replace_range with "
+          "snapshot_consistency: its iterator does not support reading the "
+          "replaced data at an older snapshot");
+    }
+  }
+  return Status::OK();
+}
+}  // namespace
+
+Status BlobDBImpl::IngestExternalFiles(
+    const std::vector<IngestExternalFileArg>& args) {
+  Status s = RejectWholeColumnFamilyReplaceWithSnapshotConsistency(args);
+  if (!s.ok()) {
+    return s;
+  }
+  return BlobDB::IngestExternalFiles(args);
+}
+
+Status BlobDBImpl::PrepareFileIngestion(
+    const std::vector<IngestExternalFileArg>& args,
+    std::unique_ptr<FileIngestionHandle>* handle) {
+  Status s = RejectWholeColumnFamilyReplaceWithSnapshotConsistency(args);
+  if (!s.ok()) {
+    // On failure, *handle is reset, as PrepareFileIngestion() promises.
+    if (handle != nullptr) {
+      handle->reset();
+    }
+    return s;
+  }
+  return BlobDB::PrepareFileIngestion(args, handle);
+}
+
 Iterator* BlobDBImpl::NewIterator(const ReadOptions& _read_options) {
   if (_read_options.io_activity != Env::IOActivity::kUnknown &&
       _read_options.io_activity != Env::IOActivity::kDBIterator) {
