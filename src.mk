@@ -488,6 +488,7 @@ TOOLS_MAIN_SOURCES =                                                    \
 BENCH_MAIN_SOURCES =                                                    \
   cache/cache_bench.cc                                                  \
   db/range_del_aggregator_bench.cc                                      \
+  db/wal_reader_bench.cc                                                \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
   tools/db_bench.cc                                                     \
