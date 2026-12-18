@@ -3,21 +3,33 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <thread>
 #include <utility>
 
 #include "db/db_test_util.h"
+#include "db/snapshot_impl.h"
 #include "db/version_edit.h"
 #include "file/filename.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/lazy_wide_columns.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/utilities/debug.h"
+#include "rocksdb/utilities/optimistic_transaction_db.h"
+#include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/utilities/write_batch_with_index.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -25,6 +37,10 @@
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
 #include "utilities/fault_injection_env.h"
+
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -2518,6 +2534,3012 @@ TEST_F(ExternalSSTFileBasicTest,
   ASSERT_EQ("NOT_FOUND", Get("a"));
   ASSERT_EQ("new-c", Get("c"));
   ASSERT_OK(dbfull()->TEST_GetBGError());
+}
+
+namespace {
+using KVs = std::vector<std::pair<std::string, std::string>>;
+
+// Writes `kvs` (in key order) into a new SST file at `path`.
+Status WriteSstFile(const Options& options, const std::string& path,
+                    const KVs& kvs) {
+  SstFileWriter writer(EnvOptions(), options);
+  Status s = writer.Open(path);
+  for (const auto& [key, value] : kvs) {
+    if (s.ok()) {
+      s = writer.Put(key, value);
+    }
+  }
+  if (s.ok()) {
+    s = writer.Finish();
+  }
+  return s;
+}
+
+// Replaces all SST files of `cfh` with the file at `path`, keeping the old
+// files for older snapshots.
+Status ReplaceKeepHistory(DBImpl* db, ColumnFamilyHandle* cfh,
+                          const std::string& path) {
+  IngestExternalFileArg arg;
+  arg.column_family = cfh;
+  arg.external_files = {path};
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  return db->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+}
+
+size_t NumReplacedVersions(DBImpl* db, ColumnFamilyHandle* cfh) {
+  InstrumentedMutexLock l(db->mutex());
+  return static_cast_with_check<ColumnFamilyHandleImpl>(cfh)
+      ->cfd()
+      ->NumReplacedVersions();
+}
+
+// ReleaseSnapshot() takes no DB mutex, so it leaves the drop of unused
+// replaced Versions to the next DB mutex holder that processes snapshot
+// releases. WaitForCompact() is one of them. The purge then deletes the files
+// of the dropped Versions.
+void DropAfterRelease(DBImpl* db) {
+  ASSERT_OK(db->WaitForCompact(WaitForCompactOptions()));
+  db->TEST_DeleteObsoleteFiles();
+  ASSERT_OK(db->TEST_WaitForPurge());
+}
+
+std::vector<std::string> LiveSstFiles(DB* db, ColumnFamilyHandle* cfh) {
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(cfh, &meta);
+  std::vector<std::string> files;
+  for (const auto& level : meta.levels) {
+    for (const auto& file : level.files) {
+      files.push_back(file.directory + "/" + file.relative_filename);
+    }
+  }
+  return files;
+}
+}  // namespace
+
+// A snapshot taken before a whole-CF replacement keeps reading the old data,
+// including a key that only the old data has, and does not see a key that
+// only the replacement has. Newer snapshots and reads without a snapshot read
+// the replacement and later writes. Another column family is not affected.
+TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryGetRoutesBySnapshot) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  CreateAndReopenWithCF({"other"}, options);
+
+  ASSERT_OK(Put(0, "a", "old-a"));
+  ASSERT_OK(Put(0, "b", "old-b"));
+  ASSERT_OK(Flush(0));
+  // Unflushed write: the replacement flushes it into the old data.
+  ASSERT_OK(Put(0, "m", "old-m"));
+  ASSERT_OK(Put(1, "x", "other-x"));
+  const std::vector<std::string> old_files =
+      LiveSstFiles(db_.get(), handles_[0]);
+  ASSERT_EQ(1U, old_files.size());
+
+  const Snapshot* s1 = db_->GetSnapshot();
+
+  const std::string replacement = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(
+      WriteSstFile(options, replacement, {{"b", "new-b"}, {"c", "new-c"}}));
+
+  // The public API still rejects snapshot_consistency for a replacement.
+  IngestExternalFileArg arg;
+  arg.column_family = handles_[0];
+  arg.external_files = {replacement};
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  ASSERT_TRUE(arg.options.snapshot_consistency);
+  Status s = db_->IngestExternalFiles({arg});
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], replacement));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  // The cutoff C is the first sequence number after s1. The replacement
+  // reserves it; the file keeps the base sequence number 0. A snapshot taken
+  // now is at exactly C.
+  const SequenceNumber cutoff = s1->GetSequenceNumber() + 1;
+  ASSERT_EQ(cutoff, db_->GetLatestSequenceNumber());
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  for (const auto& file : live) {
+    if (file.column_family_name == kDefaultColumnFamilyName) {
+      ASSERT_EQ(0U, file.smallest_seqno);
+      ASSERT_EQ(0U, file.largest_seqno);
+    }
+  }
+  const Snapshot* s_cutoff = db_->GetSnapshot();
+  ASSERT_EQ(cutoff, s_cutoff->GetSequenceNumber());
+  ASSERT_OK(Put(0, "d", "post-d"));
+  const Snapshot* s2 = db_->GetSnapshot();
+
+  // Exactly at the cutoff: the replacement, without later writes.
+  ASSERT_EQ("NOT_FOUND", Get(0, "a", s_cutoff));
+  ASSERT_EQ("new-b", Get(0, "b", s_cutoff));
+  ASSERT_EQ("NOT_FOUND", Get(0, "d", s_cutoff));
+  db_->ReleaseSnapshot(s_cutoff);
+
+  // A routed read reports a newer version (the replacement) and returns the
+  // old value. A read that is not routed tracks as in base.
+  {
+    ReadOptions ro;
+    ro.snapshot = s1;
+    OutputMetadata metadata;
+    metadata.WantNewerVersionPresent();
+    std::string value;
+    ASSERT_OK(db_->GetWithMetadata(ro, handles_[0], "b", &value, &metadata));
+    ASSERT_EQ("old-b", value);
+    ASSERT_TRUE(metadata.newer_version_present.value());
+    ro.snapshot = s2;
+    metadata.WantNewerVersionPresent();
+    ASSERT_OK(db_->GetWithMetadata(ro, handles_[0], "b", &value, &metadata));
+    ASSERT_EQ("new-b", value);
+    ASSERT_FALSE(metadata.newer_version_present.value());
+  }
+
+  // Old snapshot: old data only.
+  ASSERT_EQ("old-a", Get(0, "a", s1));
+  ASSERT_EQ("old-b", Get(0, "b", s1));
+  ASSERT_EQ("old-m", Get(0, "m", s1));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c", s1));
+  ASSERT_EQ("NOT_FOUND", Get(0, "d", s1));
+  ASSERT_EQ("other-x", Get(1, "x", s1));
+
+  // New snapshot and latest: replacement plus later writes.
+  for (const Snapshot* snap : {s2, static_cast<const Snapshot*>(nullptr)}) {
+    SCOPED_TRACE(snap == nullptr ? "latest" : "s2");
+    ASSERT_EQ("NOT_FOUND", Get(0, "a", snap));
+    ASSERT_EQ("new-b", Get(0, "b", snap));
+    ASSERT_EQ("new-c", Get(0, "c", snap));
+    ASSERT_EQ("post-d", Get(0, "d", snap));
+    ASSERT_EQ("NOT_FOUND", Get(0, "m", snap));
+    ASSERT_EQ("other-x", Get(1, "x", snap));
+  }
+
+  // The old file stays while s1 lives, and is deleted after.
+  ASSERT_OK(env_->FileExists(old_files[0]));
+  db_->ReleaseSnapshot(s2);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_OK(env_->FileExists(old_files[0]));
+  db_->ReleaseSnapshot(s1);
+  // The release itself drops nothing.
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  // The old file is deleted.
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files[0]).code());
+  ASSERT_EQ("new-b", Get(0, "b"));
+}
+
+// Without a snapshot, the replaced Version is dropped at once. The
+// replacement still gets a new sequence number, the cutoff.
+TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryWithoutSnapshot) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "old-a"));
+  ASSERT_OK(Flush());
+  const std::vector<std::string> old_files =
+      LiveSstFiles(db_.get(), db_->DefaultColumnFamily());
+  ASSERT_EQ(1U, old_files.size());
+  const SequenceNumber last_seq = db_->GetLatestSequenceNumber();
+
+  const std::string replacement = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(WriteSstFile(options, replacement, {{"b", "new-b"}}));
+  ASSERT_OK(
+      ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), replacement));
+
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), db_->DefaultColumnFamily()));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files[0]).code());
+  // The cutoff is reserved and published, and survives a reopen; the file
+  // keeps sequence number 0.
+  ASSERT_EQ(last_seq + 1, db_->GetLatestSequenceNumber());
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  ASSERT_EQ(1U, live.size());
+  ASSERT_EQ(0U, live[0].smallest_seqno);
+  ASSERT_EQ(0U, live[0].largest_seqno);
+  ASSERT_EQ("NOT_FOUND", Get("a"));
+  ASSERT_EQ("new-b", Get("b"));
+  Reopen(options);
+  ASSERT_GE(db_->GetLatestSequenceNumber(), last_seq + 1);
+  ASSERT_EQ("new-b", Get("b"));
+}
+
+// With allow_blocking_flush = false, the replacement fails when only an
+// immutable memtable has data (its flush is held), because the replaced
+// Version must hold every write below the cutoff. The column family keeps its
+// state, and no entry is added.
+TEST_F(ExternalSSTFileBasicTest,
+       ReplaceKeepHistoryNoBlockingFlushWithImmutableMemtable) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "old-a"));
+  ASSERT_OK(Flush());
+
+  // Hold the background flush until the replacement has returned.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"ExternalSSTFileBasicTest::NoBlockingFlush:Returned",
+        "DBImpl::BGWorkFlush"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("i", "old-i"));
+  FlushOptions no_wait;
+  no_wait.wait = false;
+  ASSERT_OK(db_->Flush(no_wait));
+  const Snapshot* s1 = db_->GetSnapshot();
+
+  const std::string replacement = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(WriteSstFile(options, replacement, {{"b", "new-b"}}));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {replacement};
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  arg.options.allow_blocking_flush = false;
+  const Status s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
+  TEST_SYNC_POINT("ExternalSSTFileBasicTest::NoBlockingFlush:Returned");
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->ClearTrace();
+
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code());
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), db_->DefaultColumnFamily()));
+  ASSERT_EQ("old-a", Get("a", s1));
+  ASSERT_EQ("old-i", Get("i", s1));
+  ASSERT_EQ("old-a", Get("a"));
+  ASSERT_EQ("old-i", Get("i"));
+  ASSERT_EQ("NOT_FOUND", Get("b"));
+  db_->ReleaseSnapshot(s1);
+}
+
+// Data that is only in an immutable memtable (its flush is held) must be
+// flushed before the replacement: the old snapshot reads it, and the held
+// flush does not add an old file to the new Version.
+TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryFlushesImmutableMemtable) {
+  auto run = [&](bool atomic_flush) {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.atomic_flush = atomic_flush;
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("a", "old-a"));
+    ASSERT_OK(Flush());
+
+    // Hold the background flush until the replacement has decided to flush.
+    bool need_flush = false;
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBImpl::IngestExternalFile:NeedFlush", "DBImpl::BGWorkFlush"}});
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::IngestExternalFile:NeedFlush",
+        [&](void* arg) { need_flush = *static_cast<bool*>(arg); });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    ASSERT_OK(Put("i", "old-i"));
+    FlushOptions no_wait;
+    no_wait.wait = false;
+    ASSERT_OK(db_->Flush(no_wait));
+    const Snapshot* s1 = db_->GetSnapshot();
+
+    const std::string replacement = sst_files_dir_ + "replacement.sst";
+    ASSERT_OK(WriteSstFile(options, replacement, {{"b", "new-b"}}));
+    ASSERT_OK(
+        ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), replacement));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->ClearTrace();
+    ASSERT_TRUE(need_flush);
+
+    ASSERT_EQ("old-a", Get("a", s1));
+    ASSERT_EQ("old-i", Get("i", s1));
+    ASSERT_EQ("NOT_FOUND", Get("b", s1));
+    ASSERT_EQ("NOT_FOUND", Get("i"));
+    ASSERT_EQ("new-b", Get("b"));
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+    ASSERT_EQ(1U, LiveSstFiles(db_.get(), db_->DefaultColumnFamily()).size());
+    ASSERT_EQ("NOT_FOUND", Get("i"));
+    db_->ReleaseSnapshot(s1);
+  };
+  for (bool atomic_flush : {false, true}) {
+    SCOPED_TRACE(atomic_flush ? "atomic_flush" : "no atomic_flush");
+    ASSERT_NO_FATAL_FAILURE(run(atomic_flush));
+  }
+}
+
+// Repeated replacements keep one Version per interval that a live snapshot
+// needs. Each snapshot reads the state of its own interval.
+TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRepeated) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+
+  ASSERT_OK(Put("k", "v0"));
+  ASSERT_OK(Put("only0", "x"));
+  ASSERT_OK(Flush());
+  const Snapshot* s0 = db_->GetSnapshot();
+  const Snapshot* s0b = db_->GetSnapshot();
+
+  const std::string file1 = sst_files_dir_ + "r1.sst";
+  ASSERT_OK(WriteSstFile(options, file1, {{"k", "v1"}, {"only1", "x"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), cf, file1));
+  const Snapshot* s1 = db_->GetSnapshot();
+
+  const std::string file2 = sst_files_dir_ + "r2.sst";
+  ASSERT_OK(WriteSstFile(options, file2, {{"k", "v2"}, {"only2", "x"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), cf, file2));
+  ASSERT_EQ(2U, NumReplacedVersions(dbfull(), cf));
+
+  auto check_s0 = [&](const Snapshot* snap) {
+    ASSERT_EQ("v0", Get("k", snap));
+    ASSERT_EQ("x", Get("only0", snap));
+    ASSERT_EQ("NOT_FOUND", Get("only1", snap));
+    ASSERT_EQ("NOT_FOUND", Get("only2", snap));
+  };
+  check_s0(s0);
+  check_s0(s0b);
+  ASSERT_EQ("v1", Get("k", s1));
+  ASSERT_EQ("NOT_FOUND", Get("only0", s1));
+  ASSERT_EQ("x", Get("only1", s1));
+  ASSERT_EQ("NOT_FOUND", Get("only2", s1));
+  ASSERT_EQ("v2", Get("k"));
+  ASSERT_EQ("NOT_FOUND", Get("only1"));
+  ASSERT_EQ("x", Get("only2"));
+
+  // The first interval still has s0b.
+  db_->ReleaseSnapshot(s0);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(2U, NumReplacedVersions(dbfull(), cf));
+  // Dropping the second interval keeps the routing of s0b correct.
+  db_->ReleaseSnapshot(s1);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), cf));
+  check_s0(s0b);
+  db_->ReleaseSnapshot(s0b);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), cf));
+  ASSERT_EQ(1U, LiveSstFiles(db_.get(), cf).size());
+  ASSERT_EQ("v2", Get("k"));
+}
+
+TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
+  Options options = CurrentOptions();
+  // FIFO compaction needs max_open_files = -1.
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "old-a"));
+  ASSERT_OK(Flush());
+  const std::string replacement = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(WriteSstFile(options, replacement, {{"b", "new-b"}}));
+
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {replacement};
+  arg.atomic_replace_range = {{"a", "z"}};
+  Status s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  arg.options.snapshot_consistency = false;
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+
+  arg.options.snapshot_consistency = true;
+  arg.options.allow_db_generated_files = true;
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  arg.options.allow_db_generated_files = false;
+
+  // User-defined timestamps.
+  ColumnFamilyOptions udt_options(options);
+  udt_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  ColumnFamilyHandle* udt_cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(udt_options, "udt", &udt_cf));
+  arg.column_family = udt_cf;
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_OK(db_->DropColumnFamily(udt_cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(udt_cf));
+
+  // FIFO compaction.
+  ColumnFamilyOptions fifo_options(options);
+  fifo_options.compaction_style = kCompactionStyleFIFO;
+  ColumnFamilyHandle* fifo_cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(fifo_options, "fifo", &fifo_cf));
+  arg.column_family = fifo_cf;
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_OK(db_->DropColumnFamily(fifo_cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(fifo_cf));
+  arg.column_family = db_->DefaultColumnFamily();
+
+  // ingest_behind.
+  arg.options.ingest_behind = true;
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  arg.options.ingest_behind = false;
+
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), db_->DefaultColumnFamily()));
+  ASSERT_EQ("old-a", Get("a"));
+
+  // WritePrepared transactions use a snapshot checker.
+  Close();
+  TransactionDBOptions txn_db_options;
+  txn_db_options.write_policy = TxnDBWritePolicy::WRITE_PREPARED;
+  TransactionDB* txn_db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, txn_db_options, dbname_, &txn_db));
+  arg.column_family = txn_db->DefaultColumnFamily();
+  s = static_cast_with_check<DBImpl>(txn_db->GetRootDB())
+          ->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  delete txn_db;
+
+  // Read-only and secondary instances.
+  std::unique_ptr<DB> ro_db;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &ro_db));
+  arg.column_family = ro_db->DefaultColumnFamily();
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
+  s = static_cast_with_check<DBImpl>(ro_db.get())
+          ->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  // The entry point rejects it (not a later step), before anything is
+  // written to the primary's directory.
+  ASSERT_NE(std::string::npos, s.ToString().find("read-only or secondary"))
+      << s.ToString();
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  ASSERT_EQ(current_before, current_after);
+  ro_db.reset();
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  std::unique_ptr<DB> secondary_db;
+  ASSERT_OK(DB::OpenAsSecondary(secondary_options, dbname_,
+                                dbname_ + "_secondary", &secondary_db));
+  arg.column_family = secondary_db->DefaultColumnFamily();
+  s = static_cast_with_check<DBImpl>(secondary_db.get())
+          ->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_NE(std::string::npos, s.ToString().find("read-only or secondary"))
+      << s.ToString();
+  secondary_db.reset();
+}
+
+// A dropped column family keeps its replaced Versions, so a snapshot read
+// through its handle still returns the data at the snapshot.
+TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryDropColumnFamily) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "a", "old-a"));
+  ASSERT_OK(Flush(1));
+  const std::vector<std::string> old_files =
+      LiveSstFiles(db_.get(), handles_[1]);
+  ASSERT_EQ(1U, old_files.size());
+  const Snapshot* s1 = db_->GetSnapshot();
+
+  const std::string replacement = sst_files_dir_ + "replacement.sst";
+  ASSERT_OK(WriteSstFile(options, replacement, {{"b", "new-b"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], replacement));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ("old-a", Get(1, "a", s1));
+
+  ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+  ASSERT_EQ("old-a", Get(1, "a", s1));
+  ASSERT_EQ("NOT_FOUND", Get(1, "b", s1));
+  ASSERT_EQ("NOT_FOUND", Get(1, "a"));
+  ASSERT_EQ("new-b", Get(1, "b"));
+  ASSERT_OK(env_->FileExists(old_files[0]));
+  db_->ReleaseSnapshot(s1);
+  // The entry of the dropped column family is dropped like any other, and
+  // the purge deletes its old file.
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files[0]).code());
+}
+
+// Fixture for the read-path tests of a whole-CF replacement that keeps the
+// replaced Version. Prepare() builds this state for the tests that call it:
+//   default CF before the replacement: a=old-a, b=old-b (flushed)
+//   default CF replacement:            b=new-b, c=new-c
+//   "other" CF:                        x=other-x (memtable)
+// s1 is a snapshot taken before the replacement.
+class ExternalSSTFileReplaceKeepHistoryTest : public ExternalSSTFileBasicTest {
+ protected:
+  void Prepare(Options options) {
+    options.disable_auto_compactions = true;
+    CreateAndReopenWithCF({"other"}, options);
+    ASSERT_OK(Put(0, "a", "old-a"));
+    ASSERT_OK(Put(0, "b", "old-b"));
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(Put(1, "x", "other-x"));
+    old_files_ = LiveSstFiles(db_.get(), handles_[0]);
+    ASSERT_EQ(1U, old_files_.size());
+    s1_ = db_->GetSnapshot();
+    replacement_ = sst_files_dir_ + "replacement.sst";
+    ASSERT_OK(
+        WriteSstFile(options, replacement_, {{"b", "new-b"}, {"c", "new-c"}}));
+  }
+
+  void Replace() {
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], replacement_));
+  }
+
+  // Reads `iter` from the first key and returns its entries as "key=value;"
+  // pairs.
+  static std::string Scan(Iterator* iter) {
+    std::string seen;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      seen += iter->key().ToString() + "=" + iter->value().ToString() + ";";
+    }
+    EXPECT_OK(iter->status());
+    return seen;
+  }
+
+  ReadOptions AtS1() const {
+    ReadOptions ro;
+    ro.snapshot = s1_;
+    return ro;
+  }
+
+  const std::string kOldScan = "a=old-a;b=old-b;";
+  const std::string kNewScan = "b=new-b;c=new-c;";
+  std::vector<std::string> old_files_;
+  std::string replacement_;
+  const Snapshot* s1_ = nullptr;
+};
+
+// Get, GetEntity and GetMergeOperands route by snapshot, also in a column
+// family with a merge operator.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, GetRoutingWithMergeOperator) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "v0"));
+  ASSERT_OK(Merge("a", "m1"));
+  ASSERT_OK(Flush());
+  const Snapshot* s1 = db_->GetSnapshot();
+  const std::string file = sst_files_dir_ + "merge.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"a", "new"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+  ASSERT_OK(Merge("a", "m2"));
+
+  ASSERT_EQ("v0,m1", Get("a", s1));
+  ASSERT_EQ("new,m2", Get("a"));
+
+  ReadOptions ro;
+  ro.snapshot = s1;
+  PinnableWideColumns columns;
+  ASSERT_OK(db_->GetEntity(ro, db_->DefaultColumnFamily(), "a", &columns));
+  ASSERT_EQ(WideColumns({{kDefaultWideColumnName, "v0,m1"}}),
+            columns.columns());
+
+  std::vector<PinnableSlice> operands(4);
+  GetMergeOperandsOptions merge_opts;
+  merge_opts.expected_max_number_of_operands = 4;
+  int num_operands = 0;
+  ASSERT_OK(db_->GetMergeOperands(ro, db_->DefaultColumnFamily(), "a",
+                                  operands.data(), &merge_opts, &num_operands));
+  // The flush merged the old operands into one value.
+  ASSERT_EQ(1, num_operands);
+  ASSERT_EQ("v0,m1", operands[0]);
+  ASSERT_OK(db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                  "a", operands.data(), &merge_opts,
+                                  &num_operands));
+  ASSERT_EQ(2, num_operands);
+  ASSERT_EQ("new", operands[0]);
+  ASSERT_EQ("m2", operands[1]);
+  db_->ReleaseSnapshot(s1);
+}
+
+// MultiGet at s1 reads the old state of the replaced column family: vector and
+// batched multi-CF MultiGet, with and without async_io, where the other column
+// family reads its current state, and single-CF batched MultiGet, also with
+// newer-version metadata. At latest it reads the replacement.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, MultiGetMultiCF) {
+  Prepare(CurrentOptions());
+  Replace();
+  const std::vector<std::string> keys = {"a", "b", "c", "x"};
+  const std::vector<std::string> old_expected = {"old-a", "old-b", "NOT_FOUND",
+                                                 "other-x"};
+  const std::vector<std::string> new_expected = {"NOT_FOUND", "new-b", "new-c",
+                                                 "other-x"};
+  const std::vector<int> cfs = {0, 0, 0, 1};
+  for (bool batched : {false, true}) {
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(std::string(batched ? "batched" : "vector") +
+                   (async ? " async" : ""));
+      ASSERT_EQ(old_expected, MultiGet(cfs, keys, s1_, batched, async));
+      ASSERT_EQ(new_expected, MultiGet(cfs, keys, nullptr, batched, async));
+    }
+  }
+
+  // Single column family batched MultiGet.
+  std::array<Slice, 3> slices{Slice("a"), Slice("b"), Slice("c")};
+  std::array<PinnableSlice, 3> values;
+  std::array<Status, 3> statuses;
+  db_->MultiGet(AtS1(), handles_[0], slices.size(), slices.data(),
+                values.data(), statuses.data());
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old-a", values[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("old-b", values[1]);
+  ASSERT_EQ(Status::Code::kNotFound, statuses[2].code())
+      << statuses[2].ToString();
+
+  // As for Get, a routed MultiGet reports a newer version for every key and
+  // returns the old values.
+  MultiGetOutputMetadata metadata;
+  metadata.WantNewerVersionPresent();
+  db_->MultiGetWithMetadata(AtS1(), handles_[0], slices.size(), slices.data(),
+                            values.data(), statuses.data(), &metadata);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old-a", values[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("old-b", values[1]);
+  ASSERT_EQ(Status::Code::kNotFound, statuses[2].code())
+      << statuses[2].ToString();
+  ASSERT_EQ(std::vector<uint8_t>({1, 1, 1}),
+            metadata.newer_version_present.value());
+  db_->ReleaseSnapshot(s1_);
+}
+
+// Newer-version metadata at a snapshot older than the replacement. The
+// replacement counts as a later write for every key of the replaced column
+// family, so each of its keys reports true. The flag never comes from the
+// view: the view holds only the old state, so it would report false for "a"
+// and "b". Keys of the column family that is not replaced track as in base,
+// also in the same MultiGet. The input lists the other column family first,
+// but MultiGet sorts keys by column family ID, so the replaced default column
+// family is still read first; ReplaceNonFirstColumnFamily covers the other
+// order.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, NewerVersionMetadata) {
+  Prepare(CurrentOptions());
+  Replace();
+  // A later write in each column family.
+  ASSERT_OK(Put(0, "b", "post-b"));
+  ASSERT_OK(Put(1, "y", "other-y"));
+
+  auto get = [&](int cf, const std::string& key, std::string* result) {
+    OutputMetadata metadata;
+    metadata.WantNewerVersionPresent();
+    std::string value;
+    Status s =
+        db_->GetWithMetadata(AtS1(), handles_[cf], key, &value, &metadata);
+    *result = s.IsNotFound() ? "NOT_FOUND" : s.ok() ? value : s.ToString();
+    return metadata.newer_version_present.value();
+  };
+  std::string value;
+  // Replaced column family: the old values, each with a newer version.
+  ASSERT_TRUE(get(0, "a", &value));
+  ASSERT_EQ("old-a", value);
+  ASSERT_TRUE(get(0, "b", &value));
+  ASSERT_EQ("old-b", value);
+  ASSERT_TRUE(get(0, "c", &value));
+  ASSERT_EQ("NOT_FOUND", value);
+  // Other column family: base tracking.
+  ASSERT_FALSE(get(1, "x", &value));
+  ASSERT_EQ("other-x", value);
+  ASSERT_TRUE(get(1, "y", &value));
+  ASSERT_EQ("NOT_FOUND", value);
+
+  std::array<ColumnFamilyHandle*, 5> cfs{handles_[1], handles_[0], handles_[1],
+                                         handles_[0], handles_[0]};
+  std::array<Slice, 5> keys{Slice("x"), Slice("a"), Slice("y"), Slice("b"),
+                            Slice("c")};
+  std::array<PinnableSlice, 5> values;
+  std::array<Status, 5> statuses;
+  MultiGetOutputMetadata metadata;
+  metadata.WantNewerVersionPresent();
+  db_->MultiGetWithMetadata(AtS1(), cfs.size(), cfs.data(), keys.data(),
+                            values.data(), statuses.data(), &metadata);
+  std::vector<std::string> result;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    result.push_back(statuses[i].IsNotFound() ? "NOT_FOUND"
+                     : statuses[i].ok()       ? values[i].ToString()
+                                              : statuses[i].ToString());
+  }
+  ASSERT_EQ(std::vector<std::string>(
+                {"other-x", "old-a", "NOT_FOUND", "old-b", "NOT_FOUND"}),
+            result);
+  ASSERT_EQ(std::vector<uint8_t>({0, 1, 1, 1, 1}),
+            metadata.newer_version_present.value());
+
+  // A snapshot after the replacement is not routed: base tracking.
+  const Snapshot* s2 = db_->GetSnapshot();
+  ASSERT_OK(Put(0, "c", "post-c"));
+  ReadOptions ro;
+  ro.snapshot = s2;
+  for (const char* key : {"b", "c"}) {
+    SCOPED_TRACE(key);
+    OutputMetadata single;
+    single.WantNewerVersionPresent();
+    ASSERT_OK(db_->GetWithMetadata(ro, handles_[0], key, &value, &single));
+    ASSERT_EQ(std::string(key) == "c", single.newer_version_present.value());
+  }
+  db_->ReleaseSnapshot(s2);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// A multi-CF MultiGet without a snapshot that races with the replacement
+// sees one state: here the replacement runs after the read took its
+// sequence number and before it referenced the SuperVersions, so the base
+// ingestion retry gives the new state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, MultiGetRaceNoSnapshot) {
+  Prepare(CurrentOptions());
+  bool replaced = false;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::MultiCFSnapshot::BeforeRefSV",
+                                        [&](void*) {
+                                          if (!replaced) {
+                                            replaced = true;
+                                            Replace();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const std::vector<std::string> values =
+      MultiGet({0, 0, 0, 1}, {"a", "b", "c", "x"}, nullptr, /*batched=*/true);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(replaced);
+  ASSERT_EQ(
+      std::vector<std::string>({"NOT_FOUND", "new-b", "new-c", "other-x"}),
+      values);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// The lazy batched MultiGetEntity shares one SuperVersion across the batch;
+// at s1 it is the view of the old state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, MultiGetEntityLazy) {
+  Options options = CurrentOptions();
+  options.max_open_files = -1;
+  Prepare(options);
+  Replace();
+  std::array<Slice, 3> slices{Slice("a"), Slice("b"), Slice("c")};
+  std::array<Status, 3> statuses;
+  LazyWideColumnsBatch batch;
+  db_->MultiGetEntityLazy(AtS1(), handles_[0], slices.size(), slices.data(),
+                          &batch, statuses.data());
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ(Status::Code::kNotFound, statuses[2].code())
+      << statuses[2].ToString();
+  ASSERT_EQ(3U, batch.size());
+  ASSERT_EQ("old-a", batch[0][0].inline_value()->ToString());
+  ASSERT_EQ("old-b", batch[1][0].inline_value()->ToString());
+  batch.Reset();
+  db_->ReleaseSnapshot(s1_);
+}
+
+// A view must never be cached in the thread-local SuperVersion slot: reads
+// at latest on the same thread after a read at s1 see the replacement.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, NoThreadLocalLeak) {
+  Prepare(CurrentOptions());
+  Replace();
+  auto check_latest = [&]() {
+    ASSERT_EQ("NOT_FOUND", Get(0, "a"));
+    ASSERT_EQ("new-c", Get(0, "c"));
+  };
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_EQ("old-a", Get(0, "a", s1_));
+    check_latest();
+    std::array<Slice, 1> slices{Slice("a")};
+    std::array<PinnableSlice, 1> values;
+    std::array<Status, 1> statuses;
+    db_->MultiGet(AtS1(), handles_[0], 1, slices.data(), values.data(),
+                  statuses.data());
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ("old-a", values[0]);
+    check_latest();
+    std::unique_ptr<Iterator> iter(db_->NewIterator(AtS1(), handles_[0]));
+    ASSERT_EQ(kOldScan, Scan(iter.get()));
+    iter.reset();
+    check_latest();
+  }
+  db_->ReleaseSnapshot(s1_);
+}
+
+// A Get without a snapshot that races with the replacement keeps its own
+// SuperVersion and returns a value of one state. In a column family with a
+// merge operator, the base ingestion retry gives the new state.
+//
+// The replacement runs on the reading thread while Get() holds the
+// thread-local SuperVersion slot. That works only because the file number
+// reservation of the ingestion installs a SuperVersion, which clears the
+// slot, before the ingestion references a SuperVersion itself.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, GetRaceNoSnapshot) {
+  for (bool with_merge : {false, true}) {
+    SCOPED_TRACE(with_merge ? "merge" : "no merge");
+    Options options = CurrentOptions();
+    if (with_merge) {
+      options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    }
+    DestroyAndReopen(options);
+    Prepare(options);
+    bool replaced = false;
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::GetImpl:1", [&](void*) {
+      if (!replaced) {
+        replaced = true;
+        Replace();
+      }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const std::string value = Get(0, "b");
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_TRUE(replaced);
+    if (with_merge) {
+      ASSERT_EQ("new-b", value);
+    } else {
+      ASSERT_TRUE(value == "old-b" || value == "new-b") << value;
+    }
+    ASSERT_EQ("new-b", Get(0, "b"));
+    db_->ReleaseSnapshot(s1_);
+  }
+}
+
+// A view has no memtable, and an iterator over it gets no active memtable, so
+// it converts no range tombstone into the column family's memtable.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ViewNoMemtableEffects) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.min_tombstones_for_range_conversion = 2;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_OK(Put("k" + std::to_string(i + 10), "v"));
+  }
+  ASSERT_OK(Flush());
+  for (int i = 0; i < 19; ++i) {
+    ASSERT_OK(Delete("k" + std::to_string(i + 10)));
+  }
+  ASSERT_OK(Flush());
+  const Snapshot* s1 = db_->GetSnapshot();
+  const std::string file = sst_files_dir_ + "r.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"z", "new"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+
+  ReadOptions ro;
+  ro.snapshot = s1;
+  std::unique_ptr<Iterator> iter(
+      db_->NewIterator(ro, db_->DefaultColumnFamily()));
+  ASSERT_EQ("k29=v;", Scan(iter.get()));
+  iter.reset();
+
+  // An iterator with an active memtable would try to convert the run of
+  // deletes, and add one of these tickers whether or not the memtable takes
+  // the range tombstone. An iterator over the view has no active memtable, so
+  // it adds neither. The view itself has no memtable.
+  ASSERT_EQ(0, options.statistics->getTickerCount(
+                   READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(0, options.statistics->getTickerCount(
+                   READ_PATH_RANGE_TOMBSTONES_DISCARDED));
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(db_->DefaultColumnFamily())
+          ->cfd();
+  SuperVersion* current = cfd->GetReferencedSuperVersion(dbfull());
+  SuperVersion* view =
+      dbfull()->GetReplacedVersionView(cfd, s1->GetSequenceNumber(), current);
+  ASSERT_NE(nullptr, view);
+  ASSERT_EQ(nullptr, view->mem);
+  ASSERT_EQ(nullptr, view->imm);
+  dbfull()->CleanupSuperVersion(current);
+  dbfull()->CleanupSuperVersion(view);
+  db_->ReleaseSnapshot(s1);
+}
+
+// A routed read reads only the SST and blob files of the old Version: its view
+// has no memtable. In this example, the old state is two flushed files: one
+// with a, b1 and b2, and one with the range tombstone [b1, b2), which hides b1.
+// After the replacement (new-a only), unflushed writes add b1 and d without the
+// WAL. At s1, Get and single-CF MultiGet see a and b2 from the old files at
+// every read tier (they ignore kMemtableTier), and the tombstone still hides
+// b1. GetEntity, a MultiGet over two column families, an iterator and
+// Refresh(s1) see the same state with the default read tier. A kMemtableTier
+// iterator at s1 finds nothing. The test runs with a skip list and a hash skip
+// list memtable, and with and without async_io.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, RoutedReadSstOnly) {
+  for (bool hash_skip_list : {false, true}) {
+    for (bool async_io : {false, true}) {
+      SCOPED_TRACE("hash_skip_list=" + std::to_string(hash_skip_list) +
+                   " async_io=" + std::to_string(async_io));
+      Options options = CurrentOptions();
+      options.disable_auto_compactions = true;
+      // kBlockCacheTier reads need the blocks in a block cache. Set one, so
+      // the test does not depend on the default table options of the build.
+      BlockBasedTableOptions table_options;
+      table_options.block_cache = NewLRUCache(size_t{8} << 20);
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      if (hash_skip_list) {
+        options.allow_concurrent_memtable_write = false;
+        options.prefix_extractor.reset(NewFixedPrefixTransform(1));
+        options.memtable_factory.reset(NewHashSkipListRepFactory());
+      }
+      DestroyAndReopen(options);
+      CreateAndReopenWithCF({"other"}, options);
+      ASSERT_OK(Put(0, "a", "old-a"));
+      ASSERT_OK(Put(0, "b1", "old-b1"));
+      ASSERT_OK(Put(0, "b2", "old-b2"));
+      ASSERT_OK(Flush(0));
+      ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[0], "b1", "b2"));
+      ASSERT_OK(Flush(0));
+      ASSERT_OK(Put(1, "x", "other-x"));
+      const Snapshot* s1 = db_->GetSnapshot();
+      const std::string file = sst_files_dir_ + "r.sst";
+      ASSERT_OK(WriteSstFile(options, file, {{"a", "new-a"}}));
+      ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], file));
+      WriteOptions no_wal;
+      no_wal.disableWAL = true;
+      ASSERT_OK(db_->Put(no_wal, handles_[0], "b1", "new-b1"));
+      ASSERT_OK(db_->Put(no_wal, handles_[0], "d", "new-d"));
+
+      const std::vector<std::string> keys = {"a", "b1", "b2", "d"};
+      const std::vector<std::string> expected = {"old-a", "", "old-b2", ""};
+      // kMemtableTier: Get and MultiGet ignore it, as in base, and read the
+      // old files.
+      for (ReadTier tier :
+           {kReadAllTier, kPersistedTier, kBlockCacheTier, kMemtableTier}) {
+        SCOPED_TRACE("read_tier=" + std::to_string(tier));
+        ReadOptions ro;
+        ro.snapshot = s1;
+        ro.async_io = async_io;
+        ro.read_tier = tier;
+        for (size_t i = 0; i < keys.size(); ++i) {
+          std::string value;
+          Status s = db_->Get(ro, handles_[0], keys[i], &value);
+          if (expected[i].empty()) {
+            ASSERT_EQ(Status::Code::kNotFound, s.code())
+                << keys[i] << ": " << s.ToString();
+          } else {
+            // The kReadAllTier pass reads first, so the blocks are cached
+            // for kBlockCacheTier.
+            ASSERT_OK(s);
+            ASSERT_EQ(expected[i], value);
+          }
+        }
+        std::vector<Slice> key_slices(keys.begin(), keys.end());
+        std::vector<PinnableSlice> values(keys.size());
+        std::vector<Status> statuses(keys.size());
+        db_->MultiGet(ro, handles_[0], keys.size(), key_slices.data(),
+                      values.data(), statuses.data());
+        for (size_t i = 0; i < keys.size(); ++i) {
+          if (expected[i].empty()) {
+            ASSERT_EQ(Status::Code::kNotFound, statuses[i].code()) << keys[i];
+          } else {
+            ASSERT_OK(statuses[i]);
+            ASSERT_EQ(expected[i], values[i].ToString());
+          }
+        }
+      }
+
+      ReadOptions ro;
+      ro.snapshot = s1;
+      ro.async_io = async_io;
+      ro.total_order_seek = true;
+      PinnableWideColumns columns;
+      ASSERT_OK(db_->GetEntity(ro, handles_[0], "a", &columns));
+      ASSERT_EQ(WideColumns({{kDefaultWideColumnName, "old-a"}}),
+                columns.columns());
+
+      // A MultiGet over two column families: only the default one is routed.
+      std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+      std::vector<Slice> two_keys = {"a", "x"};
+      std::vector<PinnableSlice> two_values(2);
+      std::vector<Status> two_statuses(2);
+      db_->MultiGet(ro, 2, cfs.data(), two_keys.data(), two_values.data(),
+                    two_statuses.data());
+      ASSERT_OK(two_statuses[0]);
+      ASSERT_EQ("old-a", two_values[0].ToString());
+      ASSERT_OK(two_statuses[1]);
+      ASSERT_EQ("other-x", two_values[1].ToString());
+
+      // Iterators: the old files with the tombstone, then Refresh(s1), then
+      // Refresh() to the latest state, which includes the memtable.
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+      ASSERT_EQ("a=old-a;b2=old-b2;", Scan(iter.get()));
+      ASSERT_OK(iter->Refresh(s1));
+      ASSERT_EQ("a=old-a;b2=old-b2;", Scan(iter.get()));
+      ASSERT_OK(iter->Refresh());
+      ASSERT_EQ("a=new-a;b1=new-b1;d=new-d;", Scan(iter.get()));
+      iter.reset();
+
+      // A kMemtableTier iterator at s1 reads no file and finds nothing.
+      ReadOptions mem_ro = ro;
+      mem_ro.read_tier = kMemtableTier;
+      SetPerfLevel(PerfLevel::kEnableCount);
+      get_perf_context()->Reset();
+      iter.reset(db_->NewIterator(mem_ro, handles_[0]));
+      iter->SeekToFirst();
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+      EXPECT_EQ(0, get_perf_context()->block_read_count);
+      EXPECT_EQ(0, get_perf_context()->block_cache_hit_count);
+      SetPerfLevel(PerfLevel::kDisable);
+      iter.reset();
+      db_->ReleaseSnapshot(s1);
+    }
+  }
+}
+
+// A routed read uses the prefix extractor of the replaced Version, so a later
+// SetOptions() of the prefix extractor does not apply to it, as for an iterator
+// created before the SetOptions(). In this example, the old state is two L0
+// files written with the prefix extractor fixed:2 and a Bloom filter: one with
+// ab1 and ac1, and one with ac2. After the replacement, SetOptions() clears the
+// prefix extractor. An iterator at s1 with prefix_same_as_start seeks "ab" and
+// returns only ab1, by the old extractor.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, RoutedReadUsesReplacedOptions) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(2));
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("ab1", "old-ab1"));
+  ASSERT_OK(Put("ac1", "old-ac1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("ac2", "old-ac2"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("2", FilesPerLevel());
+  const Snapshot* s1 = db_->GetSnapshot();
+  const std::string file = sst_files_dir_ + "r.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"ab1", "new-ab1"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+  ASSERT_OK(dbfull()->SetOptions({{"prefix_extractor", "nullptr"}}));
+
+  ReadOptions ro;
+  ro.snapshot = s1;
+  ro.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+  std::string result;
+  for (iter->Seek("ab"); iter->Valid(); iter->Next()) {
+    result += iter->key().ToString() + "=" + iter->value().ToString() + ";";
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ("ab1=old-ab1;", result);
+  iter.reset();
+  db_->ReleaseSnapshot(s1);
+}
+
+// A routed read takes its options, except the prefix extractor, from the
+// caller's SuperVersion, together with its seqno-to-time mapping.
+// SuperVersion::Init() checks in debug builds that the options and the mapping
+// agree on time tracking (preserve_internal_time_seconds). In this example,
+// SetOptions() turns time tracking on (0 to 3600 seconds) or off (3600 to 0)
+// after the replacement, and a Get and an iterator at s1 still read the old
+// state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest,
+       RoutedReadAfterTimeTrackingChange) {
+  const std::vector<std::pair<uint64_t, std::string>> changes = {{0, "3600"},
+                                                                 {3600, "0"}};
+  for (const auto& [before, after] : changes) {
+    SCOPED_TRACE("preserve_internal_time_seconds " + std::to_string(before) +
+                 " to " + after);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.preserve_internal_time_seconds = before;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "old-a"));
+    ASSERT_OK(Flush());
+    const Snapshot* s1 = db_->GetSnapshot();
+    const std::string file = sst_files_dir_ + "r.sst";
+    ASSERT_OK(WriteSstFile(options, file, {{"a", "new-a"}}));
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+    ASSERT_OK(
+        dbfull()->SetOptions({{"preserve_internal_time_seconds", after}}));
+
+    ReadOptions ro;
+    ro.snapshot = s1;
+    std::string value;
+    ASSERT_OK(db_->Get(ro, "a", &value));
+    ASSERT_EQ("old-a", value);
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("old-a", iter->value().ToString());
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+    iter.reset();
+    ASSERT_EQ("new-a", Get("a"));
+    db_->ReleaseSnapshot(s1);
+  }
+}
+
+// An iterator created before the replacement keeps its SuperVersion from
+// before the replacement, with or without a snapshot. An iterator at s1
+// created after the replacement reads the old state too. The old file stays
+// while a reader needs it.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, PinnedIterators) {
+  Prepare(CurrentOptions());
+  std::unique_ptr<Iterator> latest_before(
+      db_->NewIterator(ReadOptions(), handles_[0]));
+  std::unique_ptr<Iterator> s1_before(db_->NewIterator(AtS1(), handles_[0]));
+  Replace();
+  std::unique_ptr<Iterator> s1_after(db_->NewIterator(AtS1(), handles_[0]));
+  std::unique_ptr<Iterator> latest_after(
+      db_->NewIterator(ReadOptions(), handles_[0]));
+
+  ASSERT_EQ(kOldScan, Scan(latest_before.get()));
+  ASSERT_EQ(kOldScan, Scan(s1_before.get()));
+  ASSERT_EQ(kOldScan, Scan(s1_after.get()));
+  ASSERT_EQ(kNewScan, Scan(latest_after.get()));
+  s1_after->Seek("c");
+  ASSERT_FALSE(s1_after->Valid());
+  ASSERT_OK(s1_after->status());
+
+  // Without s1, the pinned iterator alone keeps the old file.
+  s1_before.reset();
+  s1_after.reset();
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_OK(env_->FileExists(old_files_[0]));
+  ASSERT_EQ(kOldScan, Scan(latest_before.get()));
+  latest_before.reset();
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
+  ASSERT_EQ(kNewScan, Scan(latest_after.get()));
+}
+
+// A tailing iterator ignores its snapshot and reads the latest state, also
+// through NewIterators() with a snapshot below a cutoff.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, TailingIgnoresSnapshot) {
+  Prepare(CurrentOptions());
+  Replace();
+  ReadOptions ro = AtS1();
+  ro.tailing = true;
+  std::vector<Iterator*> iters;
+  ASSERT_OK(db_->NewIterators(ro, {handles_[0], handles_[1]}, &iters));
+  ASSERT_EQ(2U, iters.size());
+  std::unique_ptr<Iterator> tailing(iters[0]);
+  std::unique_ptr<Iterator> other(iters[1]);
+  ASSERT_EQ(kNewScan, Scan(tailing.get()));
+  ASSERT_EQ("x=other-x;", Scan(other.get()));
+  std::unique_ptr<Iterator> single(db_->NewIterator(ro, handles_[0]));
+  ASSERT_EQ(kNewScan, Scan(single.get()));
+  tailing.reset();
+  other.reset();
+  single.reset();
+  db_->ReleaseSnapshot(s1_);
+}
+
+// Refresh() moves to the current state; Refresh(snapshot) routes by that
+// snapshot, also for an iterator that was created at latest after the
+// replacement.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, Refresh) {
+  Prepare(CurrentOptions());
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[0]));
+  Replace();
+  const Snapshot* s2 = db_->GetSnapshot();
+
+  ASSERT_EQ(kOldScan, Scan(iter.get()));
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(kNewScan, Scan(iter.get()));
+  ASSERT_OK(iter->Refresh(s1_));
+  ASSERT_EQ(kOldScan, Scan(iter.get()));
+  ASSERT_OK(iter->Refresh(s2));
+  ASSERT_EQ(kNewScan, Scan(iter.get()));
+  ASSERT_OK(iter->Refresh(s1_));
+  ASSERT_EQ(kOldScan, Scan(iter.get()));
+  // From a view back to latest.
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(kNewScan, Scan(iter.get()));
+
+  std::unique_ptr<Iterator> after(db_->NewIterator(ReadOptions(), handles_[0]));
+  ASSERT_EQ(kNewScan, Scan(after.get()));
+  ASSERT_OK(after->Refresh(s1_));
+  ASSERT_EQ(kOldScan, Scan(after.get()));
+
+  iter.reset();
+  after.reset();
+  db_->ReleaseSnapshot(s2);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// An iterator that refreshes from the latest state to a view and back still
+// converts runs of point tombstones into range tombstones in the active
+// memtable (min_tombstones_for_range_conversion). The rebuild onto the view
+// has no active memtable, so DoRefresh() keeps the setting for the next
+// rebuild.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, RefreshKeepsTombstoneConversion) {
+  Options options = CurrentOptions();
+  options.statistics = CreateDBStatistics();
+  options.min_tombstones_for_range_conversion = 3;
+  Prepare(options);
+  Replace();
+  for (const char* key : {"d1", "d2", "d3", "d4", "d5"}) {
+    ASSERT_OK(Delete(0, key));
+  }
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[0]));
+  ASSERT_OK(iter->Refresh(s1_));
+  ASSERT_EQ(kOldScan, Scan(iter.get()));
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ(0, options.statistics->getTickerCount(
+                   READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  ASSERT_EQ(kNewScan, Scan(iter.get()));
+  ASSERT_EQ(1, options.statistics->getTickerCount(
+                   READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  iter.reset();
+  db_->ReleaseSnapshot(s1_);
+}
+
+// An auto-refreshing iterator at s1 keeps reading the old state when the
+// replacement happens during its scan, and rebuilds once per SuperVersion
+// change, not on every operation.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, AutoRefreshWithSnapshot) {
+  Prepare(CurrentOptions());
+  int rebuilds = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ArenaWrappedDBIter::DoRefresh:AfterRefSV", [&](void*) { ++rebuilds; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ReadOptions ro = AtS1();
+  ro.auto_refresh_iterator_with_snapshot = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("a", iter->key());
+  Replace();
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("b", iter->key());
+  ASSERT_EQ("old-b", iter->value());
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(1, rebuilds);
+  for (int i = 0; i < 3; ++i) {
+    iter->Seek("a");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("old-a", iter->value());
+    iter->Seek("c");
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  ASSERT_EQ(1, rebuilds);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  iter.reset();
+  db_->ReleaseSnapshot(s1_);
+}
+
+// Refresh of an iterator on a dropped column family with no handle left
+// (base db_iterator_test RefreshAfterCfDropAndHandleDestroy), when the
+// iterator reads a replaced Version view. Destroying the last handle removes
+// the installed SuperVersion unless something else still holds the column
+// family. A view holds the SuperVersion it was built from, so Refresh() to
+// latest goes back to that SuperVersion, as in base, and Refresh(s1) builds a
+// new view from it. The cases vary:
+// - when the iterator becomes a view: by Refresh(s1) after the handle is
+//   gone, or at creation at s1, before the drop;
+// - a flush of the column family after the iterator was created, so the
+//   iterator holds an older SuperVersion than the installed one;
+// - auto-refresh with the snapshot, which rebuilds the view after the flush;
+// - background_purge_on_iterator_cleanup, so the purge thread frees the
+//   iterator's view and its base.
+// Run under ASAN to check the lifetimes.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest,
+       RefreshAfterDropAndHandleDestroy) {
+  struct Case {
+    const char* name;
+    bool view_before_drop;
+    bool flush_before_drop;
+    bool auto_refresh;
+    bool background_purge;
+  };
+  const std::vector<Case> cases = {
+      {"view after drop", false, false, false, false},
+      {"view before drop", true, false, false, false},
+      {"view after drop, older sv", false, true, false, false},
+      {"view before drop, older sv", true, true, false, false},
+      {"auto-refresh, older sv", true, true, true, false},
+      {"view after drop, background purge", false, false, false, true},
+      {"view before drop, older sv, background purge", true, true, false, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Prepare(CurrentOptions());
+    // Replace the "other" column family; s1 keeps its old state.
+    const std::string file = sst_files_dir_ + "other.sst";
+    ASSERT_OK(WriteSstFile(CurrentOptions(), file, {{"y", "new-y"}}));
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], file));
+    ReadOptions ro;
+    if (c.view_before_drop) {
+      ro.snapshot = s1_;
+    }
+    ro.auto_refresh_iterator_with_snapshot = c.auto_refresh;
+    ro.background_purge_on_iterator_cleanup = c.background_purge;
+    const std::string old_scan = "x=other-x;";
+    std::string latest_scan = "y=new-y;";
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[1]));
+    ASSERT_EQ(c.view_before_drop ? old_scan : latest_scan, Scan(iter.get()));
+    if (c.flush_before_drop) {
+      ASSERT_OK(Put(1, "w", "post-w"));
+      ASSERT_OK(Flush(1));
+      latest_scan = "w=post-w;" + latest_scan;
+    }
+    ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(handles_[1]));
+    handles_.pop_back();
+    if (c.auto_refresh) {
+      // The flush installed a newer SuperVersion, so the scan rebuilds the
+      // iterator at s1.
+      ASSERT_EQ(old_scan, Scan(iter.get()));
+    }
+    ASSERT_OK(iter->Refresh(s1_));
+    ASSERT_EQ(old_scan, Scan(iter.get()));
+    ASSERT_OK(iter->Refresh());
+    ASSERT_EQ(latest_scan, Scan(iter.get()));
+    ASSERT_OK(iter->Refresh(s1_));
+    ASSERT_EQ(old_scan, Scan(iter.get()));
+    iter.reset();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    db_->ReleaseSnapshot(s1_);
+    DestroyAndReopen(CurrentOptions());
+  }
+}
+
+// MultiGet ignores ReadOptions::tailing, so a MultiGet with tailing = true at
+// s1 is routed like any other.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, MultiGetTailingIsRouted) {
+  Prepare(CurrentOptions());
+  Replace();
+  ReadOptions ro = AtS1();
+  ro.tailing = true;
+  std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[0],
+                                          handles_[1]};
+  std::vector<Slice> keys = {"a", "c", "x"};
+  std::vector<std::string> values;
+  std::vector<Status> statuses = db_->MultiGet(ro, cfs, keys, &values);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old-a", values[0]);
+  ASSERT_EQ(Status::Code::kNotFound, statuses[1].code());
+  ASSERT_OK(statuses[2]);
+  ASSERT_EQ("other-x", values[2]);
+  std::array<PinnableSlice, 3> pinned;
+  std::array<Status, 3> batched;
+  db_->MultiGet(ro, keys.size(), cfs.data(), keys.data(), pinned.data(),
+                batched.data());
+  ASSERT_OK(batched[0]);
+  ASSERT_EQ("old-a", pinned[0]);
+  ASSERT_EQ(Status::Code::kNotFound, batched[1].code());
+  db_->ReleaseSnapshot(s1_);
+}
+
+// The other read paths at s1: single-CF MultiGetEntity and
+// WriteBatchWithIndex MultiGet (both through MultiGetWithCallbackImpl()),
+// KeyMayExist, and non-tailing NewIterators over two column families.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, OtherReadPaths) {
+  Prepare(CurrentOptions());
+  Replace();
+  std::array<Slice, 2> keys{Slice("a"), Slice("c")};
+  std::array<PinnableWideColumns, 2> entities;
+  std::array<Status, 2> statuses;
+  db_->MultiGetEntity(AtS1(), handles_[0], keys.size(), keys.data(),
+                      entities.data(), statuses.data());
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(WideColumns({{kDefaultWideColumnName, "old-a"}}),
+            entities[0].columns());
+  ASSERT_EQ(Status::Code::kNotFound, statuses[1].code());
+
+  WriteBatchWithIndex wbwi;
+  ASSERT_OK(wbwi.Put(handles_[0], "z", "batch-z"));
+  std::array<Slice, 3> wkeys{Slice("a"), Slice("c"), Slice("z")};
+  std::array<PinnableSlice, 3> wvalues;
+  std::array<Status, 3> wstatuses;
+  wbwi.MultiGetFromBatchAndDB(db_.get(), AtS1(), handles_[0], wkeys.size(),
+                              wkeys.data(), wvalues.data(), wstatuses.data(),
+                              /*sorted_input=*/false);
+  ASSERT_OK(wstatuses[0]);
+  ASSERT_EQ("old-a", wvalues[0]);
+  ASSERT_EQ(Status::Code::kNotFound, wstatuses[1].code());
+  ASSERT_OK(wstatuses[2]);
+  ASSERT_EQ("batch-z", wvalues[2]);
+
+  std::string value;
+  bool value_found = false;
+  ASSERT_TRUE(db_->KeyMayExist(AtS1(), handles_[0], "a", &value, &value_found));
+  if (value_found) {
+    ASSERT_EQ("old-a", value);
+  }
+
+  std::vector<Iterator*> iters;
+  ASSERT_OK(db_->NewIterators(AtS1(), {handles_[0], handles_[1]}, &iters));
+  std::unique_ptr<Iterator> it0(iters[0]);
+  std::unique_ptr<Iterator> it1(iters[1]);
+  ASSERT_EQ(kOldScan, Scan(it0.get()));
+  ASSERT_EQ("x=other-x;", Scan(it1.get()));
+  it0.reset();
+  it1.reset();
+
+  // A kPersistedTier multi-CF MultiGet takes the DB mutex path of
+  // MultiCFSnapshot() and is routed too.
+  ReadOptions persisted = AtS1();
+  persisted.read_tier = kPersistedTier;
+  std::vector<std::string> pvalues;
+  std::vector<Status> pstatuses =
+      db_->MultiGet(persisted, {handles_[0], handles_[0], handles_[1]},
+                    {"a", "c", "x"}, &pvalues);
+  ASSERT_OK(pstatuses[0]);
+  ASSERT_EQ("old-a", pvalues[0]);
+  ASSERT_EQ(Status::Code::kNotFound, pstatuses[1].code());
+  db_->ReleaseSnapshot(s1_);
+}
+
+// A replacement that keeps the replaced Version always leads its own MANIFEST
+// write. If another writer (here a flush of "other") wrote the replacement's
+// edit for it, a third thread could install a SuperVersion with the new files
+// before the cutoff is published. A read without a snapshot would then see the
+// new files, and a snapshot taken right after it would get a number below the
+// cutoff and read the old Version. In this example the flush is the MANIFEST
+// leader:
+//   1. the replacement reserves its file numbers and waits at BeforeJobsRun;
+//   2. the flush becomes the leader and, before it groups writers, waits
+//      until the replacement has queued its commit;
+//   3. if the replacement's commit is written by the flush, the replacement
+//      wakes up as a follower; there SetOptions() installs a SuperVersion of
+//      the default column family, a Get without a snapshot reads the new
+//      value, and a Get at a snapshot taken right after must read it too.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ReplacementLeadsManifestWrite) {
+  Options options = CurrentOptions();
+  Prepare(options);
+  db_->ReleaseSnapshot(s1_);
+
+  std::atomic<bool> armed{false};
+  std::thread::id flush_thread;
+  std::thread::id replace_thread;
+  std::promise<void> replace_reserved;
+  std::promise<void> leader_waiting;
+  std::promise<void> replace_queued;
+  bool replace_queued_set = false;
+  bool wait_timed_out = false;
+  bool replace_was_follower = false;
+  std::string latest_value;
+  std::string snapshot_value;
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeJobsRun:0", [&](void*) {
+        if (replace_thread != std::thread::id()) {
+          return;
+        }
+        replace_thread = std::this_thread::get_id();
+        replace_reserved.set_value();
+        if (leader_waiting.get_future().wait_for(std::chrono::minutes(5)) !=
+            std::future_status::ready) {
+          wait_timed_out = true;
+        }
+      });
+  // The flush is the leader. It waits, without the DB mutex, until the
+  // replacement has queued its commit, and then groups the queued writers.
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+        if (!armed.load() || flush_thread != std::thread::id()) {
+          return;
+        }
+        flush_thread = std::this_thread::get_id();
+        auto* mu = static_cast<InstrumentedMutex*>(arg);
+        mu->Unlock();
+        leader_waiting.set_value();
+        if (replace_queued.get_future().wait_for(std::chrono::minutes(5)) !=
+            std::future_status::ready) {
+          wait_timed_out = true;
+        }
+        mu->Lock();
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        if (!armed.load() || replace_queued_set ||
+            replace_thread != std::this_thread::get_id()) {
+          return;
+        }
+        replace_queued_set = true;
+        replace_queued.set_value();
+      });
+  // Runs only for a writer whose edit another writer committed.
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+        if (!armed.load() || replace_thread != std::this_thread::get_id() ||
+            replace_was_follower) {
+          return;
+        }
+        replace_was_follower = true;
+        auto* mu = static_cast<InstrumentedMutex*>(arg);
+        mu->Unlock();
+        port::Thread reader([&]() {
+          ASSERT_OK(db_->SetOptions(
+              handles_[0], {{"level0_file_num_compaction_trigger", "5"}}));
+          latest_value = Get(0, "b");
+          const Snapshot* snapshot = db_->GetSnapshot();
+          snapshot_value = Get(0, "b", snapshot);
+          db_->ReleaseSnapshot(snapshot);
+        });
+        reader.join();
+        mu->Lock();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // EXPECT, not ASSERT, until the thread is joined: returning with a joinable
+  // thread would abort the test binary.
+  port::Thread replacer([&]() { Replace(); });
+  EXPECT_EQ(std::future_status::ready,
+            replace_reserved.get_future().wait_for(std::chrono::minutes(5)));
+  armed.store(true);
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  EXPECT_OK(db_->Flush(flush_options, handles_[1]));
+  replacer.join();
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_FALSE(wait_timed_out);
+  ASSERT_NE(std::thread::id(), flush_thread);
+  if (replace_was_follower) {
+    // A snapshot taken after a read of the new value must read it too.
+    ASSERT_EQ("new-b", latest_value);
+    ASSERT_EQ("new-b", snapshot_value);
+  }
+  ASSERT_FALSE(replace_was_follower);
+  ASSERT_EQ("new-b", Get(0, "b"));
+  ASSERT_EQ("other-x", Get(1, "x"));
+}
+
+// The other order: the replacement leads, and a writer without the mark (here
+// a CompactFiles() of "other") joins its batch as a follower. The leader keeps
+// the DB mutex from the MANIFEST apply until it has published its cutoff, so a
+// follower that wakes up already sees the published cutoff: a Get without a
+// snapshot and a Get at a snapshot taken right after both read the new value.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, WriterJoinsReplacementBatch) {
+  Options options = CurrentOptions();
+  Prepare(options);
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_OK(Flush(1));
+  std::vector<std::string> other_files;
+  {
+    std::vector<LiveFileMetaData> live;
+    db_->GetLiveFilesMetaData(&live);
+    for (const LiveFileMetaData& file : live) {
+      if (file.column_family_name == "other") {
+        other_files.push_back(file.name);
+      }
+    }
+  }
+  ASSERT_EQ(1U, other_files.size());
+
+  std::atomic<bool> armed{false};
+  std::atomic<bool> commit_started{false};
+  std::thread::id replace_thread;
+  std::thread::id compact_thread;
+  std::promise<void> compact_queued;
+  bool leader_waited = false;
+  bool wait_timed_out = false;
+  bool compact_was_follower = false;
+  std::string latest_value;
+  std::string snapshot_value;
+  port::Thread compactor;
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply", [&](void*) {
+        if (armed.load()) {
+          replace_thread = std::this_thread::get_id();
+          commit_started.store(true);
+        }
+      });
+  // The replacement is the leader. Before it groups writers, it starts a
+  // CompactFiles() of "other" and waits until that writer is queued.
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+        if (!commit_started.load() || leader_waited ||
+            replace_thread != std::this_thread::get_id()) {
+          return;
+        }
+        leader_waited = true;
+        auto* mu = static_cast<InstrumentedMutex*>(arg);
+        mu->Unlock();
+        compactor = port::Thread([&]() {
+          ASSERT_OK(db_->CompactFiles(CompactionOptions(), handles_[1],
+                                      other_files, /*output_level=*/1));
+        });
+        if (compact_queued.get_future().wait_for(std::chrono::minutes(5)) !=
+            std::future_status::ready) {
+          wait_timed_out = true;
+        }
+        mu->Lock();
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        if (!commit_started.load() || !leader_waited ||
+            compact_thread != std::thread::id() ||
+            replace_thread == std::this_thread::get_id()) {
+          return;
+        }
+        compact_thread = std::this_thread::get_id();
+        compact_queued.set_value();
+      });
+  // Runs only for a writer whose edit another writer committed.
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+        if (!commit_started.load() || compact_was_follower ||
+            compact_thread != std::this_thread::get_id()) {
+          return;
+        }
+        compact_was_follower = true;
+        auto* mu = static_cast<InstrumentedMutex*>(arg);
+        mu->Unlock();
+        port::Thread reader([&]() {
+          latest_value = Get(0, "b");
+          const Snapshot* snapshot = db_->GetSnapshot();
+          snapshot_value = Get(0, "b", snapshot);
+          db_->ReleaseSnapshot(snapshot);
+        });
+        reader.join();
+        mu->Lock();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  armed.store(true);
+  Replace();
+  if (compactor.joinable()) {
+    compactor.join();
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_FALSE(wait_timed_out);
+  ASSERT_TRUE(leader_waited);
+  ASSERT_TRUE(compact_was_follower);
+  ASSERT_EQ("new-b", latest_value);
+  ASSERT_EQ("new-b", snapshot_value);
+  ASSERT_EQ("other-x", Get(1, "x"));
+}
+
+// A replacement keeps the replaced Version also when no snapshot exists when
+// it starts. In this example, no snapshot exists at the call, and a snapshot
+// is taken while the replacement writes the MANIFEST, when the DB mutex is
+// released. That snapshot gets the last sequence number before the cutoff, so
+// after the install it reads the old state: old-a and old-b, and no c.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest,
+       SnapshotInManifestWriteWithoutEarlierSnapshot) {
+  Prepare(CurrentOptions());
+  db_->ReleaseSnapshot(s1_);
+  uint64_t num_snapshots = 0;
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+  ASSERT_EQ(0U, num_snapshots);
+  const SequenceNumber before = db_->GetLatestSequenceNumber();
+  const Snapshot* in_window = nullptr;
+  // Other MANIFEST writes happen before the replacement's own (for example,
+  // the file number reservation), so arm at the replacement's LogAndApply().
+  bool armed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack("VersionSet::LogAndApply:WriteManifest",
+                                        [&](void*) {
+                                          if (armed) {
+                                            armed = false;
+                                            in_window = db_->GetSnapshot();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Replace();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_NE(nullptr, in_window);
+  ASSERT_EQ(before, in_window->GetSequenceNumber());
+
+  ASSERT_EQ("old-a", Get(0, "a", in_window));
+  ASSERT_EQ("old-b", Get(0, "b", in_window));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c", in_window));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ("new-b", Get(0, "b"));
+  db_->ReleaseSnapshot(in_window);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+}
+
+// Only the "other" column family (ID 1) is replaced, so a multi-CF read lists
+// a column family without a view (default, ID 0) before the routed one.
+// MultiCFSnapshot() must still route every later column family: NewIterators()
+// and the kPersistedTier MultiGet (DB mutex path) hold independent
+// SuperVersion references, so they skip a column family without a view and go
+// on to the next. A MultiGet with newer-version metadata reads the routed
+// column family after the default one, so its routed branch must use the key
+// range of that column family.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ReplaceNonFirstColumnFamily) {
+  Options options = CurrentOptions();
+  Prepare(options);
+  const std::string file = sst_files_dir_ + "other.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"y", "new-y"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], file));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[1]));
+
+  std::vector<Iterator*> iters;
+  ASSERT_OK(db_->NewIterators(AtS1(), {handles_[0], handles_[1]}, &iters));
+  std::unique_ptr<Iterator> it0(iters[0]);
+  std::unique_ptr<Iterator> it1(iters[1]);
+  ASSERT_EQ(kOldScan, Scan(it0.get()));
+  ASSERT_EQ("x=other-x;", Scan(it1.get()));
+  it0.reset();
+  it1.reset();
+
+  ReadOptions persisted = AtS1();
+  persisted.read_tier = kPersistedTier;
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      db_->MultiGet(persisted, {handles_[0], handles_[1], handles_[1]},
+                    {"a", "x", "y"}, &values);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old-a", values[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("other-x", values[1]);
+  ASSERT_EQ(Status::Code::kNotFound, statuses[2].code());
+
+  // The same keys with newer-version metadata. MultiGet sorts keys by column
+  // family ID, so here the routed column family is the second group of
+  // sorted keys: its keys report a newer version, and "a" in the default
+  // column family, which has no later write, does not.
+  std::array<ColumnFamilyHandle*, 3> meta_cfs{handles_[0], handles_[1],
+                                              handles_[1]};
+  std::array<Slice, 3> meta_keys{Slice("a"), Slice("x"), Slice("y")};
+  std::array<PinnableSlice, 3> meta_values;
+  std::array<Status, 3> meta_statuses;
+  MultiGetOutputMetadata metadata;
+  metadata.WantNewerVersionPresent();
+  db_->MultiGetWithMetadata(AtS1(), meta_cfs.size(), meta_cfs.data(),
+                            meta_keys.data(), meta_values.data(),
+                            meta_statuses.data(), &metadata);
+  ASSERT_OK(meta_statuses[0]);
+  ASSERT_EQ("old-a", meta_values[0].ToString());
+  ASSERT_OK(meta_statuses[1]);
+  ASSERT_EQ("other-x", meta_values[1].ToString());
+  ASSERT_EQ(Status::Code::kNotFound, meta_statuses[2].code());
+  ASSERT_EQ(std::vector<uint8_t>({0, 1, 1}),
+            metadata.newer_version_present.value());
+
+  // Reads without a snapshot see the replacement of "other".
+  ASSERT_EQ("NOT_FOUND", Get(1, "x"));
+  ASSERT_EQ("new-y", Get(1, "y"));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+}
+
+// Two column families keep entries at the same time. In this example, s0 is
+// below every cutoff and s1 is between the two cutoffs of "other":
+//   1. take s0; replace default (cutoff C1); replace "other" (cutoff C2);
+//   2. take s1; replace "other" again (cutoff C3), so C1 < C2 <= s1 < C3.
+// Releasing s1, and the next processing of releases, must drop the middle
+// entry of "other" and delete its file. In one pass, the drop pass checks each
+// interval of both column families with the original previous cutoff of that
+// column family.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, TwoColumnFamilyHistory) {
+  Options options = CurrentOptions();
+  Prepare(options);
+  const Snapshot* s0 = s1_;
+  Replace();
+  const std::string other1 = sst_files_dir_ + "other1.sst";
+  ASSERT_OK(WriteSstFile(options, other1, {{"y", "y1"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], other1));
+  const std::vector<std::string> middle_files =
+      LiveSstFiles(db_.get(), handles_[1]);
+  ASSERT_EQ(1U, middle_files.size());
+  const Snapshot* s1 = db_->GetSnapshot();
+  const std::string other2 = sst_files_dir_ + "other2.sst";
+  ASSERT_OK(WriteSstFile(options, other2, {{"y", "y2"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], other2));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(2U, NumReplacedVersions(dbfull(), handles_[1]));
+
+  ASSERT_EQ("other-x", Get(1, "x", s0));
+  ASSERT_EQ("NOT_FOUND", Get(1, "y", s0));
+  ASSERT_EQ("NOT_FOUND", Get(1, "x", s1));
+  ASSERT_EQ("y1", Get(1, "y", s1));
+  ASSERT_EQ("y2", Get(1, "y"));
+
+  db_->ReleaseSnapshot(s1);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(middle_files[0]).code());
+  ASSERT_EQ("old-a", Get(0, "a", s0));
+  ASSERT_EQ("other-x", Get(1, "x", s0));
+
+  db_->ReleaseSnapshot(s0);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+}
+
+// A pinned single-key GetEntityLazy() result keeps the old Version after its
+// snapshot is released. The old file is deleted when the result goes, also
+// with avoid_unnecessary_blocking_io (background purge).
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, LazyPinOutlivesSnapshot) {
+  for (bool avoid_blocking_io : {false, true}) {
+    SCOPED_TRACE(avoid_blocking_io ? "avoid_unnecessary_blocking_io"
+                                   : "default");
+    Options options = CurrentOptions();
+    options.max_open_files = -1;
+    options.avoid_unnecessary_blocking_io = avoid_blocking_io;
+    DestroyAndReopen(options);
+    Prepare(options);
+    Replace();
+    {
+      LazyWideColumns lazy;
+      ASSERT_OK(db_->GetEntityLazy(AtS1(), handles_[0], "a", &lazy));
+      ASSERT_EQ("old-a", lazy[0].inline_value()->ToString());
+      db_->ReleaseSnapshot(s1_);
+      ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+      ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+      ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      ASSERT_OK(env_->FileExists(old_files_[0]));
+      ASSERT_EQ("old-a", lazy[0].inline_value()->ToString());
+    }
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
+  }
+}
+
+// The replacement files keep the base sequence number assignment, so
+// allow_global_seqno = false works for files that do not overlap each other.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, NoGlobalSeqnoWorks) {
+  Prepare(CurrentOptions());
+  IngestExternalFileArg arg;
+  arg.column_family = handles_[0];
+  arg.external_files = {replacement_};
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  arg.options.allow_global_seqno = false;
+  ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ("NOT_FOUND", Get(0, "a"));
+  ASSERT_EQ("new-c", Get(0, "c"));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c", s1_));
+  db_->ReleaseSnapshot(s1_);
+}
+
+// Replacement files that overlap each other get sequence numbers after the
+// cutoff, as in the base replacement. No snapshot can be at the cutoff then,
+// because the published sequence number goes from C-1 to the largest file
+// sequence number. Reads at C-1 and after the replacement are unchanged, and
+// the last sequence number covers the files after a reopen.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, OverlappingReplacementFiles) {
+  Options options = CurrentOptions();
+  Prepare(options);
+  const SequenceNumber cutoff = s1_->GetSequenceNumber() + 1;
+  const std::string file1 = sst_files_dir_ + "o1.sst";
+  const std::string file2 = sst_files_dir_ + "o2.sst";
+  ASSERT_OK(WriteSstFile(options, file1, {{"b", "new-b1"}, {"c", "new-c"}}));
+  ASSERT_OK(WriteSstFile(options, file2, {{"b", "new-b2"}, {"d", "new-d"}}));
+  IngestExternalFileArg arg;
+  arg.column_family = handles_[0];
+  arg.external_files = {file1, file2};
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg));
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  SequenceNumber max_file_seqno = 0;
+  for (const auto& file : live) {
+    if (file.column_family_name == kDefaultColumnFamilyName) {
+      // The files overlap each other, so every file gets a sequence number
+      // after the cutoff.
+      ASSERT_GT(file.smallest_seqno, cutoff);
+      max_file_seqno = std::max(max_file_seqno, file.largest_seqno);
+    }
+  }
+  ASSERT_GT(max_file_seqno, cutoff);
+  ASSERT_EQ(max_file_seqno, db_->GetLatestSequenceNumber());
+  const Snapshot* s_after = db_->GetSnapshot();
+  ASSERT_EQ("old-b", Get(0, "b", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(0, "d", s1_));
+  ASSERT_EQ("new-b2", Get(0, "b", s_after));
+  ASSERT_EQ("new-c", Get(0, "c", s_after));
+  ASSERT_EQ("new-b2", Get(0, "b"));
+  db_->ReleaseSnapshot(s_after);
+  db_->ReleaseSnapshot(s1_);
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_GE(db_->GetLatestSequenceNumber(), max_file_seqno);
+  ASSERT_EQ("new-b2", Get(0, "b"));
+  ASSERT_EQ("new-d", Get(0, "d"));
+}
+
+// The last sequence number covers every file sequence number after a crash
+// with no later write: replacement files that overlap each other get numbers
+// after the cutoff. Checked for the keep-history replacement, the base
+// whole-CF replacement and a plain ingestion.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, OverlapLastSequenceAfterCrash) {
+  for (int mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE(mode == 0   ? "keep-history replacement"
+                 : mode == 1 ? "base whole-CF replacement"
+                             : "plain ingestion");
+    Options options = CurrentOptions();
+    options.env = fault_injection_test_env_.get();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "old-a"));
+    ASSERT_OK(Put("b", "old-b"));
+    ASSERT_OK(Flush());
+    // FaultInjectionTestEnv refuses to create a file that already exists, so
+    // each mode writes its own files.
+    const std::string file1 =
+        sst_files_dir_ + "o1_" + std::to_string(mode) + ".sst";
+    const std::string file2 =
+        sst_files_dir_ + "o2_" + std::to_string(mode) + ".sst";
+    ASSERT_OK(WriteSstFile(options, file1, {{"b", "new-b1"}, {"c", "new-c"}}));
+    ASSERT_OK(WriteSstFile(options, file2, {{"b", "new-b2"}, {"d", "new-d"}}));
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.external_files = {file1, file2};
+    if (mode == 0) {
+      arg.atomic_replace_range = {{nullptr, nullptr}};
+      ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg));
+    } else {
+      if (mode == 1) {
+        arg.atomic_replace_range = {{nullptr, nullptr}};
+        arg.options.snapshot_consistency = false;
+      }
+      ASSERT_OK(db_->IngestExternalFiles({arg}));
+    }
+    SequenceNumber max_file_seqno = 0;
+    std::vector<LiveFileMetaData> live;
+    db_->GetLiveFilesMetaData(&live);
+    for (const auto& file : live) {
+      max_file_seqno = std::max(max_file_seqno, file.largest_seqno);
+    }
+    ASSERT_GT(max_file_seqno, 0U);
+    // Crash with no later write. The file system is off while the DB
+    // closes, so Close() cannot write or delete files.
+    fault_injection_test_env_->SetFilesystemActive(false);
+    Close();
+    ASSERT_OK(fault_injection_test_env_->DropUnsyncedFileData());
+    fault_injection_test_env_->SetFilesystemActive(true);
+    Reopen(options);
+    EXPECT_GE(db_->GetLatestSequenceNumber(), max_file_seqno);
+    ASSERT_EQ("new-b2", Get("b"));
+    Close();
+  }
+}
+
+// With leveled automatic compaction, repeated replacements after the old
+// snapshot is released all succeed, and no bottommost compaction runs: the
+// replacement files keep sequence number 0, so there is nothing to zero, and
+// no such compaction can block the next replacement.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, RepeatedAfterRelease) {
+  class ReasonListener : public EventListener {
+   public:
+    void OnCompactionBegin(DB*, const CompactionJobInfo& info) override {
+      if (info.compaction_reason == CompactionReason::kBottommostFiles) {
+        bottommost_.fetch_add(1);
+      }
+    }
+    std::atomic<int> bottommost_{0};
+  };
+  std::shared_ptr<ReasonListener> listener = std::make_shared<ReasonListener>();
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.listeners = {listener};
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "v0"));
+  ASSERT_OK(Flush());
+  for (int i = 1; i <= 5; ++i) {
+    SCOPED_TRACE("replacement " + std::to_string(i));
+    const Snapshot* snap = db_->GetSnapshot();
+    const std::string file = sst_files_dir_ + "r" + std::to_string(i) + ".sst";
+    ASSERT_OK(WriteSstFile(options, file, {{"a", "v" + std::to_string(i)}}));
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+    ASSERT_EQ("v" + std::to_string(i - 1), Get("a", snap));
+    // A later write and the release make every replacement file older than
+    // the oldest snapshot, and the flush recomputes the bottommost files
+    // marked for compaction.
+    ASSERT_OK(Put("w" + std::to_string(i), "x"));
+    db_->ReleaseSnapshot(snap);
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  }
+  ASSERT_EQ(0, listener->bottommost_.load());
+  ASSERT_EQ("v5", Get("a"));
+}
+
+// A transaction whose snapshot predates the replacement gets a conflict on
+// a key that the replacement wrote and on a key that it removed, so it
+// cannot write over the replacement with data it read from the old state.
+// A transaction whose snapshot is after the replacement commits.
+// Pessimistic (WriteCommitted) and optimistic.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, TransactionConflict) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  const std::string file = sst_files_dir_ + "r.sst";
+  auto prepare_files = [&]() {
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "old-a"));
+    ASSERT_OK(Put("b", "old-b"));
+    ASSERT_OK(Flush());
+    // The replacement writes b and removes a.
+    ASSERT_OK(WriteSstFile(options, file, {{"b", "new-b"}}));
+    Close();
+  };
+  ASSERT_NO_FATAL_FAILURE(prepare_files());
+  {
+    TransactionDB* txn_db = nullptr;
+    ASSERT_OK(
+        TransactionDB::Open(options, TransactionDBOptions(), dbname_, &txn_db));
+    std::unique_ptr<TransactionDB> owner(txn_db);
+    TransactionOptions txn_options;
+    txn_options.set_snapshot = true;
+    std::unique_ptr<Transaction> old_txn(
+        txn_db->BeginTransaction(WriteOptions(), txn_options));
+    ASSERT_OK(
+        ReplaceKeepHistory(static_cast_with_check<DBImpl>(txn_db->GetRootDB()),
+                           txn_db->DefaultColumnFamily(), file));
+    ReadOptions ro;
+    ro.snapshot = old_txn->GetSnapshot();
+    std::string value;
+    for (const char* key : {"a", "b"}) {
+      SCOPED_TRACE(key);
+      ASSERT_OK(old_txn->Get(ro, key, &value));
+      ASSERT_EQ(std::string("old-") + key, value);
+      Status s = old_txn->GetForUpdate(ro, key, &value);
+      ASSERT_EQ(Status::Code::kBusy, s.code()) << s.ToString();
+    }
+    old_txn.reset();
+    std::unique_ptr<Transaction> new_txn(
+        txn_db->BeginTransaction(WriteOptions(), txn_options));
+    ro.snapshot = new_txn->GetSnapshot();
+    ASSERT_OK(new_txn->GetForUpdate(ro, "b", &value));
+    ASSERT_EQ("new-b", value);
+    ASSERT_OK(new_txn->Put("b", "txn-b"));
+    ASSERT_OK(new_txn->Commit());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(prepare_files());
+  {
+    OptimisticTransactionDB* otxn_db = nullptr;
+    ASSERT_OK(OptimisticTransactionDB::Open(options, dbname_, &otxn_db));
+    std::unique_ptr<OptimisticTransactionDB> owner(otxn_db);
+    OptimisticTransactionOptions txn_options;
+    txn_options.set_snapshot = true;
+    // One transaction per key, both with a snapshot before the replacement.
+    std::vector<std::unique_ptr<Transaction>> old_txns;
+    for (const char* key : {"a", "b"}) {
+      old_txns.emplace_back(
+          otxn_db->BeginTransaction(WriteOptions(), txn_options));
+      ReadOptions ro;
+      ro.snapshot = old_txns.back()->GetSnapshot();
+      std::string value;
+      ASSERT_OK(old_txns.back()->GetForUpdate(ro, key, &value));
+    }
+    ASSERT_OK(ReplaceKeepHistory(
+        static_cast_with_check<DBImpl>(otxn_db->GetBaseDB()->GetRootDB()),
+        otxn_db->DefaultColumnFamily(), file));
+    for (size_t i = 0; i < old_txns.size(); ++i) {
+      SCOPED_TRACE(i == 0 ? "a" : "b");
+      ASSERT_OK(old_txns[i]->Put(i == 0 ? "a" : "b", "txn"));
+      Status s = old_txns[i]->Commit();
+      ASSERT_EQ(Status::Code::kBusy, s.code()) << s.ToString();
+    }
+    old_txns.clear();
+    std::unique_ptr<Transaction> new_txn(
+        otxn_db->BeginTransaction(WriteOptions(), txn_options));
+    ReadOptions ro;
+    ro.snapshot = new_txn->GetSnapshot();
+    std::string value;
+    ASSERT_OK(new_txn->GetForUpdate(ro, "b", &value));
+    ASSERT_OK(new_txn->Put("b", "txn-b"));
+    ASSERT_OK(new_txn->Commit());
+  }
+  Reopen(options);
+  ASSERT_EQ("txn-b", Get("b"));
+  ASSERT_EQ("NOT_FOUND", Get("a"));
+}
+
+// The conflict check reads the newest cutoff once. Here the release of the
+// last old snapshot is processed right after that read, which drops the
+// entry, while an optimistic transaction without a snapshot validates. The
+// transaction still gets Busy for the key that a normal write changed after it
+// was read. If the cutoff were read again after the drop, the check would skip
+// the lookup and lose that write.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, TransactionCutoffReadOnce) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v0"));
+  ASSERT_OK(Flush());
+  const std::string file = sst_files_dir_ + "r.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"z", "new-z"}}));
+  Close();
+  OptimisticTransactionDB* otxn_db = nullptr;
+  ASSERT_OK(OptimisticTransactionDB::Open(options, dbname_, &otxn_db));
+  std::unique_ptr<OptimisticTransactionDB> owner(otxn_db);
+  // s0 keeps the entry alive until the validation reads the cutoff.
+  const Snapshot* s0 = otxn_db->GetSnapshot();
+  std::unique_ptr<Transaction> txn(otxn_db->BeginTransaction(
+      WriteOptions(), OptimisticTransactionOptions()));
+  std::string value;
+  ASSERT_OK(txn->GetForUpdate(ReadOptions(), "k", &value));
+  ASSERT_OK(ReplaceKeepHistory(
+      static_cast_with_check<DBImpl>(otxn_db->GetBaseDB()->GetRootDB()),
+      otxn_db->DefaultColumnFamily(), file));
+  // A normal write after the replacement, which the transaction did not see.
+  ASSERT_OK(otxn_db->Put(WriteOptions(), "k", "w"));
+  bool released = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::GetLatestSequenceForKey:AfterReadCutoff", [&](void*) {
+        if (!released) {
+          released = true;
+          otxn_db->ReleaseSnapshot(s0);
+          DBImpl* db_impl =
+              static_cast_with_check<DBImpl>(otxn_db->GetBaseDB()->GetRootDB());
+          // Process the release as the next DB mutex holder would. This
+          // drops the entry after the cutoff was read.
+          EXPECT_OK(db_impl->WaitForCompact(WaitForCompactOptions()));
+          EXPECT_EQ(
+              0U, NumReplacedVersions(db_impl, otxn_db->DefaultColumnFamily()));
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(txn->Put("k", "txn"));
+  const Status s = txn->Commit();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(released);
+  ASSERT_EQ(Status::Code::kBusy, s.code()) << s.ToString();
+  txn.reset();
+  ASSERT_OK(otxn_db->Get(ReadOptions(), "k", &value));
+  ASSERT_EQ("w", value);
+}
+
+// An optimistic transaction whose snapshot predates the replacement, with a
+// write in the memtable before the replacement (so the replacement flushes).
+// OptimisticTransactionDB keeps memtable history, so the memtable check still
+// covers the transaction's snapshot and does not return TryAgain. The
+// replaced-Version check makes the commit get Busy.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, TransactionConflictAfterFlush) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("b", "old-b"));
+  const std::string file = sst_files_dir_ + "r.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"b", "new-b"}}));
+  Close();
+  OptimisticTransactionDB* otxn_db = nullptr;
+  ASSERT_OK(OptimisticTransactionDB::Open(options, dbname_, &otxn_db));
+  std::unique_ptr<OptimisticTransactionDB> owner(otxn_db);
+  ASSERT_OK(otxn_db->Put(WriteOptions(), "m", "in-memtable"));
+  OptimisticTransactionOptions txn_options;
+  txn_options.set_snapshot = true;
+  std::unique_ptr<Transaction> txn(
+      otxn_db->BeginTransaction(WriteOptions(), txn_options));
+  ReadOptions ro;
+  ro.snapshot = txn->GetSnapshot();
+  std::string value;
+  ASSERT_OK(txn->GetForUpdate(ro, "b", &value));
+  ASSERT_OK(ReplaceKeepHistory(
+      static_cast_with_check<DBImpl>(otxn_db->GetBaseDB()->GetRootDB()),
+      otxn_db->DefaultColumnFamily(), file));
+  ASSERT_OK(txn->Put("b", "txn"));
+  const Status s = txn->Commit();
+  ASSERT_EQ(Status::Code::kBusy, s.code()) << s.ToString();
+  txn.reset();
+}
+
+namespace {
+// Counts the files in `dir` whose name ends with `suffix`.
+size_t CountFilesOnDisk(Env* env, const std::string& dir,
+                        const std::string& suffix) {
+  std::vector<std::string> children;
+  EXPECT_OK(env->GetChildren(dir, &children));
+  size_t count = 0;
+  for (const auto& name : children) {
+    if (name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::set<uint64_t> LiveSstFileNumbers(DB* db, ColumnFamilyHandle* cfh) {
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(cfh, &meta);
+  std::set<uint64_t> numbers;
+  for (const auto& level : meta.levels) {
+    for (const auto& file : level.files) {
+      numbers.insert(file.file_number);
+    }
+  }
+  return numbers;
+}
+
+// The sequence numbers of all entries of `key` in `cfh`, newest first.
+std::vector<SequenceNumber> KeySequences(DB* db, ColumnFamilyHandle* cfh,
+                                         const std::string& key) {
+  std::vector<KeyVersion> versions;
+  EXPECT_OK(GetAllKeyVersions(db, cfh, OptSlice(Slice(key)),
+                              OptSlice(Slice(key)), 100, &versions));
+  std::vector<SequenceNumber> seqs;
+  for (const auto& v : versions) {
+    seqs.push_back(v.sequence);
+  }
+  return seqs;
+}
+}  // namespace
+
+// Three replacements with live snapshots in several intervals, released out
+// of order. Each snapshot reads the state of its own interval, including
+// negative lookups, and after each release only the intervals that still
+// have a snapshot keep their files on disk. The column family's file list
+// (GetColumnFamilyMetaData()) shows only the current files.
+//
+// State i (i = 0..3) is {k = v<i>, only<i> = x}. State 0 is written and
+// flushed; state i (i >= 1) is the result of replacement i. Snapshot s<i> is
+// taken in state i.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, RepeatedIntervalsOutOfOrder) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+  ASSERT_OK(Put("k", "v0"));
+  ASSERT_OK(Put("only0", "x"));
+  ASSERT_OK(Flush());
+
+  std::vector<const Snapshot*> snaps;
+  std::vector<std::set<uint64_t>> state_files;
+  for (int i = 0; i <= 3; ++i) {
+    if (i > 0) {
+      const std::string file =
+          sst_files_dir_ + "r" + std::to_string(i) + ".sst";
+      ASSERT_OK(WriteSstFile(
+          options, file,
+          {{"k", "v" + std::to_string(i)}, {"only" + std::to_string(i), "x"}}));
+      ASSERT_OK(ReplaceKeepHistory(dbfull(), cf, file));
+    }
+    state_files.push_back(LiveSstFileNumbers(db_.get(), cf));
+    snaps.push_back(db_->GetSnapshot());
+  }
+  // s0, s1 and s2 each lie in the interval of one replacement, so all three
+  // replaced Versions are kept. s3 reads the current state.
+  ASSERT_EQ(3U, NumReplacedVersions(dbfull(), cf));
+
+  auto check_state = [&](int i) {
+    const Snapshot* snap = snaps[i];
+    ASSERT_EQ("v" + std::to_string(i), Get("k", snap));
+    for (int j = 0; j <= 3; ++j) {
+      ASSERT_EQ(i == j ? "x" : "NOT_FOUND",
+                Get("only" + std::to_string(j), snap));
+    }
+    ReadOptions ro;
+    ro.snapshot = snap;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro, cf));
+    ASSERT_EQ("k=v" + std::to_string(i) + ";only" + std::to_string(i) + "=x;",
+              Scan(iter.get()));
+  };
+  auto check_files = [&](const std::vector<int>& live_states) {
+    // Drop the unused intervals and delete their files.
+    ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+    std::set<uint64_t> expected = state_files[3];
+    for (int i : live_states) {
+      expected.insert(state_files[i].begin(), state_files[i].end());
+    }
+    // Only the current files are in the file list of the column family.
+    ASSERT_EQ(state_files[3], LiveSstFileNumbers(db_.get(), cf));
+    // On disk: the current files plus those of the kept intervals.
+    ASSERT_EQ(expected.size(), CountFilesOnDisk(env_, dbname_, ".sst"));
+    for (uint64_t number : expected) {
+      ASSERT_OK(env_->FileExists(MakeTableFileName(dbname_, number)));
+    }
+  };
+  for (int i = 0; i <= 3; ++i) {
+    SCOPED_TRACE("state " + std::to_string(i));
+    ASSERT_NO_FATAL_FAILURE(check_state(i));
+  }
+  ASSERT_NO_FATAL_FAILURE(check_files({0, 1, 2}));
+
+  // Release order: s1, s3, s0, s2.
+  db_->ReleaseSnapshot(snaps[1]);
+  ASSERT_NO_FATAL_FAILURE(check_state(0));
+  ASSERT_NO_FATAL_FAILURE(check_state(2));
+  ASSERT_NO_FATAL_FAILURE(check_files({0, 2}));
+  db_->ReleaseSnapshot(snaps[3]);
+  ASSERT_NO_FATAL_FAILURE(check_files({0, 2}));
+  db_->ReleaseSnapshot(snaps[0]);
+  ASSERT_NO_FATAL_FAILURE(check_state(2));
+  ASSERT_NO_FATAL_FAILURE(check_files({2}));
+  db_->ReleaseSnapshot(snaps[2]);
+  ASSERT_NO_FATAL_FAILURE(check_files({}));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), cf));
+}
+
+// A race while the replacement writes the MANIFEST (with the DB mutex
+// released): an unrelated snapshot is released, a drop pass runs, and then a
+// new snapshot gets a sequence number below the cutoff. The pending entry must
+// survive the drop pass, so the new snapshot reads the old state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, SnapshotRaceAtManifestWrite) {
+  Prepare(CurrentOptions());
+  // Only the snapshot taken in the window may keep the entry alive.
+  db_->ReleaseSnapshot(s1_);
+  const Snapshot* unrelated = db_->GetSnapshot();
+  const SequenceNumber before = unrelated->GetSequenceNumber();
+  const Snapshot* in_window = nullptr;
+  std::atomic<int> drop_passes{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::DropUnusedReplacedVersions:Start",
+      [&](void*) { drop_passes.fetch_add(1); });
+  // Other MANIFEST writes happen before the replacement's own (for example,
+  // the file number reservation), so arm at the replacement's LogAndApply().
+  bool armed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (!armed) {
+          return;
+        }
+        armed = false;
+        // The DB mutex is released here. ReleaseSnapshot() runs no drop;
+        // WaitForCompact() processes the release and runs the drop pass,
+        // which must keep the pending entry. Prepare() turns automatic
+        // compactions off and no flush is requested, so WaitForCompact() has
+        // no job to wait for. A flush or compaction here would wait for this
+        // MANIFEST write, and the test would hang.
+        const int drops_before = drop_passes.load();
+        db_->ReleaseSnapshot(unrelated);
+        ASSERT_OK(dbfull()->WaitForCompact(WaitForCompactOptions()));
+        // The drop pass ran inside the window.
+        ASSERT_GT(drop_passes.load(), drops_before);
+        ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+        in_window = db_->GetSnapshot();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Replace();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(armed);
+  ASSERT_NE(nullptr, in_window);
+  ASSERT_EQ(before, in_window->GetSequenceNumber());
+
+  ASSERT_EQ("old-a", Get(0, "a", in_window));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c", in_window));
+  // in_window alone keeps the old state.
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ("old-b", Get(0, "b", in_window));
+  db_->ReleaseSnapshot(in_window);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+}
+
+// A pessimistic transaction whose snapshot predates the replacement calls
+// GetForUpdate() on a key while the replacement writes the MANIFEST (with the
+// DB mutex released). The replacement adds its pending entry before that
+// write, so the conflict check already sees the new cutoff and returns Busy.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, TransactionInManifestWindow) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "old-a"));
+  ASSERT_OK(Flush());
+  const std::string file = sst_files_dir_ + "r.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"b", "new-b"}}));
+  Close();
+  TransactionDB* txn_db = nullptr;
+  ASSERT_OK(
+      TransactionDB::Open(options, TransactionDBOptions(), dbname_, &txn_db));
+  std::unique_ptr<TransactionDB> owner(txn_db);
+  TransactionOptions txn_options;
+  txn_options.set_snapshot = true;
+  std::unique_ptr<Transaction> old_txn(
+      txn_db->BeginTransaction(WriteOptions(), txn_options));
+  ReadOptions ro;
+  ro.snapshot = old_txn->GetSnapshot();
+  // Other MANIFEST writes happen before the replacement's own (for example,
+  // the file number reservation), so arm at the replacement's LogAndApply().
+  // The DB mutex is released at WriteManifest, so the lock manager and the
+  // conflict check can run here. The conflict check may take the DB mutex to
+  // reference the current SuperVersion.
+  bool armed = false;
+  bool ran = false;
+  Status in_window;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (!armed) {
+          return;
+        }
+        armed = false;
+        ran = true;
+        std::string value;
+        in_window = old_txn->GetForUpdate(ro, "a", &value);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(
+      ReplaceKeepHistory(static_cast_with_check<DBImpl>(txn_db->GetRootDB()),
+                         txn_db->DefaultColumnFamily(), file));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(ran);
+  ASSERT_EQ(Status::Code::kBusy, in_window.code()) << in_window.ToString();
+  old_txn.reset();
+}
+
+// Four threads take a snapshot, read and release it in a loop while the
+// main thread runs 20 replacements. Every read returns the state of the
+// interval that its snapshot is in: a Get, a multi-CF MultiGet, and some
+// iterators, new at the snapshot or refreshed to it. State i is
+// {k = v<i>, only<i> = x}.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ConcurrentAcquireRelease) {
+  const uint32_t seed = static_cast<uint32_t>(env_->NowMicros());
+  SCOPED_TRACE("seed " + std::to_string(seed));
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "k", "v0"));
+  ASSERT_OK(Put(0, "only0", "x"));
+  ASSERT_OK(Flush(0));
+
+  constexpr int kReplacements = 20;
+  constexpr int kThreads = 4;
+  struct Observation {
+    SequenceNumber seq;
+    std::string k;
+    // Set only when this round made the iterator.
+    std::optional<std::string> scan;
+    std::string multiget_k;
+    std::optional<std::string> refresh_scan;
+    // The number of finished replacements before the reads.
+    int replacements_before;
+  };
+  std::atomic<int> replacements_done{0};
+  std::vector<std::vector<Observation>> observed(kThreads);
+  std::array<std::atomic<bool>, kThreads> first_read{};
+  // Set when reader 0 holds its first snapshot.
+  std::atomic<bool> reader0_snapshot{false};
+  std::atomic<bool> done{false};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < kThreads; ++t) {
+    readers.emplace_back([&, t]() {
+      SCOPED_TRACE("seed " + std::to_string(seed + t));
+      Random rnd(seed + t);
+      int n = 0;
+      while (!done.load()) {
+        // A write per snapshot spreads the snapshot sequence numbers.
+        EXPECT_OK(db_->Put(WriteOptions(), handles_[1],
+                           "token" + std::to_string(t), std::to_string(n++)));
+        const Snapshot* snap = db_->GetSnapshot();
+        if (t == 0) {
+          reader0_snapshot.store(true);
+          // Reader 0 holds its snapshot until a replacement finishes, so
+          // some of its reads are routed to a replaced Version.
+          const int before = replacements_done.load();
+          while (!done.load() && replacements_done.load() == before) {
+            std::this_thread::yield();
+          }
+        }
+        ReadOptions ro;
+        ro.snapshot = snap;
+        Observation obs;
+        obs.seq = snap->GetSequenceNumber();
+        obs.replacements_before = replacements_done.load();
+        PinnableSlice value;
+        Status s = db_->Get(ro, handles_[0], "k", &value);
+        obs.k = s.ok() ? value.ToString() : s.ToString();
+        if (rnd.OneIn(2)) {
+          std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+          obs.scan = Scan(iter.get());
+        }
+        // A MultiGet over both column families at the same snapshot. Only
+        // the default column family is replaced.
+        const std::string token = "token" + std::to_string(t);
+        std::array<ColumnFamilyHandle*, 2> cfs{handles_[0], handles_[1]};
+        std::array<Slice, 2> keys{Slice("k"), Slice(token)};
+        std::array<PinnableSlice, 2> values;
+        std::array<Status, 2> statuses;
+        db_->MultiGet(ro, cfs.size(), cfs.data(), keys.data(), values.data(),
+                      statuses.data());
+        obs.multiget_k =
+            statuses[0].ok() ? values[0].ToString() : statuses[0].ToString();
+        EXPECT_OK(statuses[1]);
+        EXPECT_EQ(std::to_string(n - 1), values[1].ToString());
+        // An iterator at the latest state refreshed to the snapshot.
+        if (rnd.OneIn(2)) {
+          std::unique_ptr<Iterator> iter(
+              db_->NewIterator(ReadOptions(), handles_[0]));
+          EXPECT_OK(iter->Refresh(snap));
+          obs.refresh_scan = Scan(iter.get());
+        }
+        db_->ReleaseSnapshot(snap);
+        observed[t].push_back(std::move(obs));
+        first_read[t].store(true);
+      }
+    });
+  }
+  // Join the readers on every return: a joinable thread at the end of the
+  // test would abort the test binary.
+  Defer join_readers([&]() {
+    done.store(true);
+    for (auto& reader : readers) {
+      if (reader.joinable()) {
+        reader.join();
+      }
+    }
+  });
+
+  // Start the replacements only after readers 1..3 have read once and reader
+  // 0 holds a snapshot, so the reads overlap the replacements. Reader 0 waits
+  // for a replacement.
+  while (true) {
+    size_t started = 0;
+    for (int t = 1; t < kThreads; ++t) {
+      started += first_read[t].load() ? 1 : 0;
+    }
+    if (started == kThreads - 1 && reader0_snapshot.load()) {
+      break;
+    }
+    std::this_thread::yield();
+  }
+  // cutoffs[i - 1] is the cutoff of replacement i, read when its entry is added
+  // (the DB mutex is held there, and the newest cutoff is the new one).
+  std::vector<SequenceNumber> cutoffs;
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(handles_[0])->cfd();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { cutoffs.push_back(cfd->MaxReplacedCutoff()); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (int i = 1; i <= kReplacements; ++i) {
+    const std::string file = sst_files_dir_ + "r" + std::to_string(i) + ".sst";
+    ASSERT_OK(WriteSstFile(
+        options, file,
+        {{"k", "v" + std::to_string(i)}, {"only" + std::to_string(i), "x"}}));
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], file));
+    ASSERT_EQ(static_cast<size_t>(i), cutoffs.size());
+    replacements_done.store(i);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  done.store(true);
+  for (auto& reader : readers) {
+    reader.join();
+  }
+
+  size_t num_observed = 0;
+  size_t num_older = 0;
+  for (const auto& per_thread : observed) {
+    for (const Observation& obs : per_thread) {
+      ++num_observed;
+      const int state = static_cast<int>(
+          std::upper_bound(cutoffs.begin(), cutoffs.end(), obs.seq) -
+          cutoffs.begin());
+      SCOPED_TRACE("seq " + std::to_string(obs.seq));
+      // A read whose snapshot is below the cutoff of a replacement that
+      // finished before the reads started was routed to a replaced Version.
+      num_older += state < obs.replacements_before ? 1 : 0;
+      ASSERT_EQ("v" + std::to_string(state), obs.k);
+      ASSERT_EQ("v" + std::to_string(state), obs.multiget_k);
+      const std::string expected_scan = "k=v" + std::to_string(state) +
+                                        ";only" + std::to_string(state) + "=x;";
+      if (obs.scan.has_value()) {
+        ASSERT_EQ(expected_scan, *obs.scan);
+      }
+      if (obs.refresh_scan.has_value()) {
+        ASSERT_EQ(expected_scan, *obs.refresh_scan);
+      }
+    }
+  }
+  ASSERT_GT(num_observed, 0U);
+  // Some reads were routed.
+  ASSERT_GT(num_older, 0U);
+  // The test leaks no Versions or files.
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  ASSERT_EQ(live.size(), CountFilesOnDisk(env_, dbname_, ".sst"));
+  ASSERT_EQ(1U, LiveSstFileNumbers(db_.get(), handles_[0]).size());
+}
+
+// ReleaseSnapshot() takes no DB mutex, also below a cutoff: here the test
+// thread holds the DB mutex while it releases the old snapshot. The drop runs
+// at the next DB mutex holder that processes snapshot releases, and only when
+// a replaced Version exists.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ReleaseWithoutDbMutex) {
+  Prepare(CurrentOptions());
+  std::atomic<int> drop_calls{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::DropUnusedReplacedVersions:Start",
+      [&](void*) { drop_calls.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // No replaced Version exists yet, so no drop runs.
+  db_->ReleaseSnapshot(db_->GetSnapshot());
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0, drop_calls.load());
+  Replace();
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  const int after_replace = drop_calls.load();
+  // s1 is below the cutoff. The release must not wait for the DB mutex.
+  dbfull()->TEST_LockMutex();
+  db_->ReleaseSnapshot(s1_);
+  dbfull()->TEST_UnlockMutex();
+  ASSERT_EQ(after_replace, drop_calls.load());
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(after_replace + 1, drop_calls.load());
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// Code that RocksDB runs with the DB mutex held releases a snapshot older
+// than the replacement. Listener callbacks can do that: ReFitLevel() calls
+// OnStallConditionsChanged() with the DB mutex held. Here a sync point in
+// ReFitLevel(), also under the DB mutex, stands in for the callback, because
+// a stall change at that point needs a compaction setup that the refit of
+// one file cannot give. The release must not take the DB mutex, or the
+// thread would lock it twice and hang. The sync point runs before the refit
+// installs its SuperVersion, so that install processes the release and drops
+// the entry. A release from a real OnStallConditionsChanged() callback runs
+// after the install, so the next DB mutex holder that processes releases
+// drops the entry. The purge at the end of the next flush deletes the old
+// file.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ReleaseUnderDbMutexInRefit) {
+  Options options = CurrentOptions();
+  options.num_levels = 7;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "old-a"));
+  ASSERT_OK(Flush());
+  const Snapshot* s1 = db_->GetSnapshot();
+  const std::vector<std::string> old_files =
+      LiveSstFiles(db_.get(), db_->DefaultColumnFamily());
+  ASSERT_EQ(1U, old_files.size());
+  const std::string file = sst_files_dir_ + "r.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"b", "new-b"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), db_->DefaultColumnFamily()));
+  ASSERT_EQ("old-a", Get("a", s1));
+
+  bool released = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::ReFitLevel:PostRegisterCompaction", [&](void*) {
+        dbfull()->mutex()->AssertHeld();
+        db_->ReleaseSnapshot(s1);
+        released = true;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  CompactRangeOptions cro;
+  cro.change_level = true;
+  cro.target_level = 1;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(released);
+  ASSERT_EQ("0,1", FilesPerLevel());
+  // The SuperVersion install of the refit processed the release and dropped
+  // the entry.
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), db_->DefaultColumnFamily()));
+  ASSERT_OK(env_->FileExists(old_files[0]));
+
+  // The purge at the end of the next flush deletes the old file. Flush()
+  // returns once the flush is installed; its purge runs afterwards.
+  ASSERT_OK(Put("c", "post-c"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files[0]).code());
+  ASSERT_EQ("new-b", Get("b"));
+}
+
+// The coroutine reads at an old snapshot read the old state. The test calls
+// DBImpl::MultiGetCoroutine(), GetCoroutine() and GetEntityCoroutine()
+// directly. They run the coroutine builds of MultiGetCommon() and GetImpl(),
+// which hold independent SuperVersion references (kExtraSvRef for
+// MultiGet, GetReferencedSuperVersion() for Get), so routing frees each
+// reference with CleanupSuperVersion(). The test also reads through the
+// DBTestBase helpers with use_coroutine, which call CoroDB::CoGet() and
+// CoMultiGet(). Those run the coroutine reads on the file system's read
+// executor, and fall back to the synchronous reads when there is none. Only
+// a coroutine build (USE_COROUTINES) has this path.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, MultiGetCoroutine) {
+#if USE_COROUTINES
+  Prepare(CurrentOptions());
+  Replace();
+  auto multi_get = [&](const Snapshot* snap) {
+    ReadOptions ro;
+    ro.snapshot = snap;
+    std::array<ColumnFamilyHandle*, 4> cfs{handles_[0], handles_[0],
+                                           handles_[0], handles_[1]};
+    std::array<Slice, 4> keys{Slice("a"), Slice("b"), Slice("c"), Slice("x")};
+    std::array<PinnableSlice, 4> values;
+    std::array<Status, 4> statuses;
+    folly::coro::blockingWait(dbfull()->MultiGetCoroutine(
+        ro, keys.size(), cfs.data(), keys.data(), values.data(),
+        /*timestamps=*/nullptr, statuses.data(), /*sorted_input=*/false));
+    std::vector<std::string> result;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      result.push_back(statuses[i].IsNotFound() ? "NOT_FOUND"
+                       : statuses[i].ok()       ? values[i].ToString()
+                                                : statuses[i].ToString());
+    }
+    return result;
+  };
+  auto get = [&](const Snapshot* snap, ColumnFamilyHandle* cf,
+                 const std::string& key) {
+    ReadOptions ro;
+    ro.snapshot = snap;
+    PinnableSlice value;
+    const Status s = folly::coro::blockingWait(
+        dbfull()->GetCoroutine(ro, cf, key, &value, /*timestamp=*/nullptr));
+    return s.IsNotFound() ? std::string("NOT_FOUND")
+                          : (s.ok() ? value.ToString() : s.ToString());
+  };
+  ASSERT_EQ(
+      std::vector<std::string>({"old-a", "old-b", "NOT_FOUND", "other-x"}),
+      multi_get(s1_));
+  ASSERT_EQ("old-a", get(s1_, handles_[0], "a"));
+  ASSERT_EQ("NOT_FOUND", get(s1_, handles_[0], "c"));
+  ASSERT_EQ("new-c", get(nullptr, handles_[0], "c"));
+  {
+    ReadOptions ro;
+    ro.snapshot = s1_;
+    PinnableWideColumns columns;
+    ASSERT_OK(folly::coro::blockingWait(
+        dbfull()->GetEntityCoroutine(ro, handles_[0], "b", &columns)));
+    ASSERT_EQ("old-b", columns.columns()[0].value());
+  }
+  ASSERT_EQ(
+      std::vector<std::string>({"NOT_FOUND", "new-b", "new-c", "other-x"}),
+      multi_get(nullptr));
+  // A read at latest after the routed one still gets the current state, so
+  // no view was cached.
+  ASSERT_EQ("new-c", Get(0, "c"));
+
+  // Now replace "other" too. At s2, taken between the two replacements,
+  // default (listed first) has no view and "other" has one, so routing must
+  // go on past default.
+  const Snapshot* s2 = db_->GetSnapshot();
+  const std::string file = sst_files_dir_ + "other.sst";
+  ASSERT_OK(WriteSstFile(CurrentOptions(), file, {{"y", "new-y"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], file));
+  ASSERT_EQ(
+      std::vector<std::string>({"NOT_FOUND", "new-b", "new-c", "other-x"}),
+      multi_get(s2));
+  ASSERT_EQ("other-x", get(s2, handles_[1], "x"));
+  ASSERT_EQ("NOT_FOUND", get(s2, handles_[1], "y"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c", s1_, /*use_coroutine=*/true));
+  ASSERT_EQ(
+      std::vector<std::string>({"old-a", "old-b", "NOT_FOUND", "other-x"}),
+      MultiGet({0, 0, 0, 1}, {"a", "b", "c", "x"}, s1_, /*batched=*/true,
+               /*async=*/false, /*use_coroutine=*/true));
+  ASSERT_EQ(
+      std::vector<std::string>({"NOT_FOUND", "new-b", "new-c", "NOT_FOUND"}),
+      multi_get(nullptr));
+  db_->ReleaseSnapshot(s2);
+  db_->ReleaseSnapshot(s1_);
+#else
+  ROCKSDB_GTEST_SKIP("Needs a coroutine build (USE_COROUTINES)");
+#endif  // USE_COROUTINES
+}
+
+// Close() with a snapshot below a cutoff returns Aborted, as for any
+// unreleased snapshot, and the DB stays usable. After the release, Close()
+// and reopen give the new state and the old files are gone. Destroying the
+// DB object with the snapshot still open drops the replaced Versions too.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, CloseWithHistory) {
+  Options options = CurrentOptions();
+  Prepare(options);
+  Replace();
+  Status s = db_->Close();
+  ASSERT_EQ(Status::Code::kAborted, s.code()) << s.ToString();
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  db_->ReleaseSnapshot(s1_);
+  Close();
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ("NOT_FOUND", Get(0, "a"));
+  ASSERT_EQ("new-b", Get(0, "b"));
+  ASSERT_EQ("other-x", Get(1, "x"));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
+
+  // The DB destructor runs while a snapshot keeps a replaced Version.
+  const std::vector<std::string> kept_files =
+      LiveSstFiles(db_.get(), handles_[0]);
+  ASSERT_EQ(1U, kept_files.size());
+  const Snapshot* s2 = db_->GetSnapshot();
+  const std::string file = sst_files_dir_ + "r2.sst";
+  ASSERT_OK(WriteSstFile(options, file, {{"e", "newer-e"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], file));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_OK(env_->FileExists(kept_files[0]));
+  Close();
+  // The DB destructor (the fixture's Close()) dropped the entry before its
+  // obsolete-file scan, so the kept file is gone before any reopen.
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(kept_files[0]).code());
+  // The DB is gone, so the snapshot object can only be freed directly.
+  delete static_cast<const SnapshotImpl*>(s2);
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ("NOT_FOUND", Get(0, "b"));
+  ASSERT_EQ("newer-e", Get(0, "e"));
+  ASSERT_EQ(LiveSstFiles(db_.get(), handles_[0]).size() +
+                LiveSstFiles(db_.get(), handles_[1]).size(),
+            CountFilesOnDisk(env_, dbname_, ".sst"));
+}
+
+// An iterator at s1 keeps reading the old state after s1 is released. Its
+// view holds a read reference on the old Version, so the old file is
+// deleted only when the iterator is destroyed. The ReadOptions comment asks
+// callers to keep the snapshot alive while the iterator lives; this test
+// checks robustness, as DBRangeDelTest.ReleaseSnapshotAfterIteratorCreation
+// does.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, IteratorOutlivesSnapshot) {
+  Prepare(CurrentOptions());
+  Replace();
+  std::unique_ptr<Iterator> iter(db_->NewIterator(AtS1(), handles_[0]));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_OK(env_->FileExists(old_files_[0]));
+  ASSERT_EQ(kOldScan, Scan(iter.get()));
+  iter.reset();
+  // The purge runs when the iterator frees its view.
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
+}
+
+// Old values in blob files stay readable at s1, and their blob files are
+// deleted after s1 is released, when the release is processed and the purge
+// runs.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, BlobFiles) {
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  Prepare(options);
+  ASSERT_EQ(1U, CountFilesOnDisk(env_, dbname_, ".blob"));
+  Replace();
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("old-b", Get(0, "b", s1_));
+  ASSERT_EQ("new-b", Get(0, "b"));
+  ASSERT_EQ(1U, CountFilesOnDisk(env_, dbname_, ".blob"));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, CountFilesOnDisk(env_, dbname_, ".blob"));
+}
+
+// A bottommost compaction of the new state while s1 lives. The new data
+// keeps sequence number 0 (the replacement gave it no number), and s1 still
+// reads the old state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, CompactionWithOldSnapshot) {
+  Prepare(CurrentOptions());
+  Replace();
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, handles_[0], nullptr, nullptr));
+  ASSERT_EQ(std::vector<SequenceNumber>{0},
+            KeySequences(db_.get(), handles_[0], "c"));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c", s1_));
+  ASSERT_EQ("new-c", Get(0, "c"));
+  db_->ReleaseSnapshot(s1_);
+}
+
+// The new data has sequence number 0 while a snapshot in an older interval
+// (s0) still lives: in the normal visibility rule, an entry with sequence
+// number 0 is visible to every snapshot. Reads at s0 never consult the new
+// Version, so the negative lookups at s0 stay NotFound (Get, MultiGet and
+// Seek). This is the main safety argument of the replacement.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, SeqZeroNewDataWithOldSnapshot) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+  ASSERT_OK(Put("k", "v0"));
+  ASSERT_OK(Flush());
+  const Snapshot* s0 = db_->GetSnapshot();
+  const std::string file1 = sst_files_dir_ + "r1.sst";
+  ASSERT_OK(WriteSstFile(options, file1, {{"k", "v1"}, {"only1", "x"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), cf, file1));
+  const Snapshot* s1 = db_->GetSnapshot();
+  const std::string file2 = sst_files_dir_ + "r2.sst";
+  ASSERT_OK(WriteSstFile(options, file2, {{"k", "v2"}, {"only2", "x"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), cf, file2));
+
+  db_->ReleaseSnapshot(s1);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, cf, nullptr, nullptr));
+  ASSERT_EQ(std::vector<SequenceNumber>{0},
+            KeySequences(db_.get(), cf, "only2"));
+
+  ASSERT_EQ("v0", Get("k", s0));
+  ASSERT_EQ("NOT_FOUND", Get("only1", s0));
+  ASSERT_EQ("NOT_FOUND", Get("only2", s0));
+  ASSERT_EQ(std::vector<std::string>({"v0", "NOT_FOUND", "NOT_FOUND"}),
+            MultiGet({"k", "only1", "only2"}, s0));
+  ReadOptions ro;
+  ro.snapshot = s0;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro, cf));
+  iter->Seek("only");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  iter.reset();
+
+  db_->ReleaseSnapshot(s0);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ("v2", Get("k"));
+  ASSERT_EQ("x", Get("only2"));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), cf));
+}
+
+// Automatic compaction after a replacement runs on the new state only and
+// never picks a replaced file. The test runs with leveled and with universal
+// compaction.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, AutoCompactionAfterReplacement) {
+  class InputListener : public EventListener {
+   public:
+    void OnCompactionBegin(DB*, const CompactionJobInfo& info) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& input : info.input_file_infos) {
+        inputs_.insert(input.file_number);
+      }
+    }
+    std::set<uint64_t> Inputs() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return inputs_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::set<uint64_t> inputs_;
+  };
+  for (auto style : {kCompactionStyleLevel, kCompactionStyleUniversal}) {
+    SCOPED_TRACE(style == kCompactionStyleLevel ? "leveled" : "universal");
+    auto listener = std::make_shared<InputListener>();
+    Options options = CurrentOptions();
+    options.compaction_style = style;
+    options.level0_file_num_compaction_trigger = 2;
+    options.listeners = {listener};
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "old-a"));
+    ASSERT_OK(Flush());
+    const std::set<uint64_t> old_numbers =
+        LiveSstFileNumbers(db_.get(), db_->DefaultColumnFamily());
+    const Snapshot* s1 = db_->GetSnapshot();
+    const std::string file = sst_files_dir_ + "r.sst";
+    ASSERT_OK(WriteSstFile(options, file, {{"b", "new-b"}}));
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), db_->DefaultColumnFamily(), file));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_OK(Put("w" + std::to_string(i), "x"));
+      ASSERT_OK(Flush());
+    }
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    const std::set<uint64_t> inputs = listener->Inputs();
+    ASSERT_FALSE(inputs.empty());
+    for (uint64_t number : old_numbers) {
+      ASSERT_EQ(0U, inputs.count(number));
+    }
+    ASSERT_EQ("old-a", Get("a", s1));
+    ASSERT_EQ("NOT_FOUND", Get("w0", s1));
+    ASSERT_EQ("new-b", Get("b"));
+    ASSERT_EQ("x", Get("w2"));
+    db_->ReleaseSnapshot(s1);
+  }
+}
+
+// A flush of writes after the replacement, while s1 lives, keeps the
+// older values that a newer snapshot needs. s1 still reads the old state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest,
+       FlushAfterReplacementWithOldSnapshot) {
+  Prepare(CurrentOptions());
+  Replace();
+  ASSERT_OK(Put(0, "d", "d1"));
+  const Snapshot* s_after = db_->GetSnapshot();
+  ASSERT_OK(Put(0, "d", "d2"));
+  ASSERT_OK(Flush(0));
+  ASSERT_EQ("d1", Get(0, "d", s_after));
+  ASSERT_EQ("d2", Get(0, "d"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "d", s1_));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  db_->ReleaseSnapshot(s_after);
+  db_->ReleaseSnapshot(s1_);
 }
 
 TEST_F(ExternalSSTFileBasicTest, AtomicReplaceRangeDeletesReplacedFiles) {

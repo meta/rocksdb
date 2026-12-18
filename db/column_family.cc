@@ -541,6 +541,7 @@ SuperVersion::~SuperVersion() {
   for (auto td : to_delete) {
     delete td;
   }
+  delete view_base_to_delete;
 }
 
 SuperVersion* SuperVersion::Ref() {
@@ -557,11 +558,23 @@ bool SuperVersion::Unref() {
 
 void SuperVersion::Cleanup() {
   assert(refs.load(std::memory_order_relaxed) == 0);
+  // Release the base of a view first. The view still holds its column family
+  // reference, so the base's cleanup cannot free the column family.
+  if (view_base != nullptr) {
+    if (view_base->Unref()) {
+      view_base->Cleanup();
+      view_base_to_delete = view_base;
+    }
+    view_base = nullptr;
+  }
   // Since this SuperVersion object is being deleted,
   // decrement reference to the immutable MemtableList
-  // this SV object was pointing to.
-  imm->Unref(&to_delete);
-  ReadOnlyMemTable* m = mem->Unref();
+  // this SV object was pointing to. A replaced Version view has no memtable
+  // (see is_replaced_version_view).
+  if (imm != nullptr) {
+    imm->Unref(&to_delete);
+  }
+  ReadOnlyMemTable* m = mem != nullptr ? mem->Unref() : nullptr;
   if (m != nullptr) {
     auto* memory_usage = current->cfd()->imm()->current_memory_usage();
     assert(*memory_usage >= m->ApproximateMemoryUsage());
@@ -583,8 +596,12 @@ void SuperVersion::Init(
   full_history_ts_low = cfd->GetFullHistoryTsLow();
   seqno_to_time_mapping = std::move(new_seqno_to_time_mapping);
   cfd->Ref();
-  mem->Ref();
-  imm->Ref();
+  // A replaced Version view has no memtable (see is_replaced_version_view).
+  assert((mem == nullptr) == (imm == nullptr));
+  if (mem != nullptr) {
+    mem->Ref();
+    imm->Ref();
+  }
   current->Ref();
   refs.store(1, std::memory_order_relaxed);
 
@@ -787,6 +804,9 @@ ColumnFamilyData::~ColumnFamilyData() {
     column_family_set_->RemoveColumnFamily(this);
   }
 
+  // DBImpl drops the entries when no snapshot needs them and at close. This
+  // covers a column family that is freed before either happens.
+  DropAllReplacedVersions();
   if (current_ != nullptr) {
     current_->Unref();
   }
@@ -830,6 +850,105 @@ ColumnFamilyData::~ColumnFamilyData() {
 void ColumnFamilyData::SetBlobPartitionManager(
     std::shared_ptr<BlobFilePartitionManager> mgr) {
   blob_partition_manager_ = std::move(mgr);
+}
+
+void ColumnFamilyData::UpdateMaxReplacedCutoff() {
+  max_replaced_cutoff_.store(
+      replaced_versions_.empty() ? 0 : replaced_versions_.back().cutoff,
+      std::memory_order_release);
+}
+
+void ColumnFamilyData::AddReplacedVersion(SequenceNumber cutoff,
+                                          Version* version) {
+  // Each replacement reserves a new cutoff above all earlier ones.
+  assert(replaced_versions_.empty() ||
+         replaced_versions_.back().cutoff < cutoff);
+  version->Ref();
+  replaced_versions_.push_back({cutoff, version, /*pending=*/true});
+  UpdateMaxReplacedCutoff();
+}
+
+void ColumnFamilyData::RemoveReplacedVersion(SequenceNumber cutoff) {
+  assert(!replaced_versions_.empty());
+  assert(replaced_versions_.back().cutoff == cutoff);
+  assert(replaced_versions_.back().pending);
+  (void)cutoff;
+  replaced_versions_.back().version->Unref();
+  replaced_versions_.pop_back();
+  UpdateMaxReplacedCutoff();
+}
+
+void ColumnFamilyData::PublishReplacedVersion(SequenceNumber cutoff) {
+  assert(!replaced_versions_.empty());
+  assert(replaced_versions_.back().cutoff == cutoff);
+  (void)cutoff;
+  replaced_versions_.back().pending = false;
+}
+
+void ColumnFamilyData::DropUnusedReplacedVersions(
+    const std::vector<SequenceNumber>& snapshots) {
+  // An entry serves the snapshots in [previous cutoff, cutoff). Decide for
+  // every entry before removing any, so each interval uses the original
+  // previous cutoff.
+  std::vector<bool> keep(replaced_versions_.size());
+  SequenceNumber lower = 0;
+  for (size_t i = 0; i < replaced_versions_.size(); ++i) {
+    const ReplacedVersion& entry = replaced_versions_[i];
+    std::vector<SequenceNumber>::const_iterator it =
+        std::lower_bound(snapshots.begin(), snapshots.end(), lower);
+    keep[i] = entry.pending || (it != snapshots.end() && *it < entry.cutoff);
+    lower = entry.cutoff;
+  }
+  size_t out = 0;
+  for (size_t i = 0; i < replaced_versions_.size(); ++i) {
+    if (keep[i]) {
+      replaced_versions_[out++] = replaced_versions_[i];
+    } else {
+      replaced_versions_[i].version->Unref();
+    }
+  }
+  replaced_versions_.resize(out);
+  UpdateMaxReplacedCutoff();
+}
+
+void ColumnFamilyData::DropAllReplacedVersions() {
+  for (const ReplacedVersion& entry : replaced_versions_) {
+    entry.version->Unref();
+  }
+  replaced_versions_.clear();
+  UpdateMaxReplacedCutoff();
+}
+
+SuperVersion* ColumnFamilyData::NewReplacedVersionView(SequenceNumber read_seq,
+                                                       SuperVersion* base_sv) {
+  assert(!base_sv->is_replaced_version_view);
+  std::vector<ReplacedVersion>::iterator it = std::upper_bound(
+      replaced_versions_.begin(), replaced_versions_.end(), read_seq,
+      [](SequenceNumber seq, const ReplacedVersion& entry) {
+        return seq < entry.cutoff;
+      });
+  if (it == replaced_versions_.end()) {
+    return nullptr;
+  }
+  // The prefix extractor comes from the replaced Version, so DBIter and the
+  // Version's iterators use the same one, as for an iterator created before a
+  // later SetOptions(). The other options, the seqno-to-time mapping and the
+  // number come from the caller's SuperVersion, not from super_version_: a
+  // dropped column family with no handle left has no installed SuperVersion.
+  // SuperVersion::Init() checks that the options and the mapping agree on
+  // time tracking.
+  auto* view = new SuperVersion();
+  view->mutable_cf_options = base_sv->mutable_cf_options;
+  view->mutable_cf_options.prefix_extractor =
+      it->version->GetMutableCFOptions().prefix_extractor;
+  view->Init(this, /*new_mem=*/nullptr, /*new_imm=*/nullptr, it->version,
+             base_sv->seqno_to_time_mapping);
+  // The caller's number keeps iterator auto-refresh from rebuilding the
+  // iterator on every operation.
+  view->version_number = base_sv->version_number;
+  view->is_replaced_version_view = true;
+  view->view_base = base_sv->Ref();
+  return view;
 }
 
 bool ColumnFamilyData::UnrefAndTryDelete() {
@@ -1466,6 +1585,8 @@ SuperVersion* ColumnFamilyData::GetThreadLocalSuperVersion(DBImpl* db) {
 
 bool ColumnFamilyData::ReturnThreadLocalSuperVersion(SuperVersion* sv) {
   assert(sv != nullptr);
+  // A replaced Version view must never be cached in the thread-local slot.
+  assert(!sv->is_replaced_version_view);
   // Put the SuperVersion back
   void* expected = SuperVersion::kSVInUse;
   if (local_sv_->CompareAndSwap(static_cast<void*>(sv), expected)) {
