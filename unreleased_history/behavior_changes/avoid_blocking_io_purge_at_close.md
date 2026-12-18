@@ -1,0 +1,1 @@
+With `avoid_unnecessary_blocking_io`, `EnableFileDeletions()` deletes obsolete files in the background, and closing the DB no longer waits to delete obsolete files: files still waiting for deletion stay on disk until the next `DB::Open()` deletes them.

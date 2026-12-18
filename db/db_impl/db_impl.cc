@@ -1450,6 +1450,15 @@ Status DBImpl::CloseHelper() {
     bg_cv_.Wait();
   }
 
+  // Files still in purge_files_ stay on disk for the next DB::Open().
+  if (immutable_db_options_.sst_file_manager && !own_sfm_) {
+    auto* sfm = static_cast_with_check<SstFileManagerImpl>(
+        immutable_db_options_.sst_file_manager.get());
+    for (const auto& entry : purge_files_) {
+      sfm->OnUntrackFile(entry.second.fname).PermitUncheckedError();
+    }
+  }
+
   // Table cache may have table handles holding blocks from the block cache.
   // We need to release them before the block cache is destroyed. The block
   // cache may be destroyed inside versions_.reset(), when column family data
@@ -3257,7 +3266,12 @@ void DBImpl::BackgroundCallPurge() {
 
   // Can't use iterator to go over purge_files_ because inside the loop we're
   // unlocking the mutex that protects purge_files_.
-  while (!purge_files_.empty()) {
+  // With avoid_unnecessary_blocking_io, Close() does not wait for these
+  // deletions: files still queued at shutdown are no longer referenced, as
+  // after a crash, so the full scan in the next DB::Open() deletes them.
+  while (!purge_files_.empty() &&
+         !(immutable_db_options_.avoid_unnecessary_blocking_io &&
+           shutting_down_.load(std::memory_order_acquire))) {
     auto it = purge_files_.begin();
     // Need to make a copy of the PurgeFilesInfo before unlocking the mutex.
     PurgeFileInfo purge_file = it->second;
