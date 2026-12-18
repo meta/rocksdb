@@ -98,7 +98,10 @@ class DBWALTestBase : public DBTestBase {
 
   // Reads the current MANIFEST, open or not: its file number, and whether any
   // of its edits records kBlogWalsMayExist.
-  void ReadCurrentManifest(uint64_t* number, bool* has_blog_marker) {
+  // Also adds to `*blog_wal_files`, if not null, the blob files that its
+  // edits record as blog WAL files (blob_direct_write_v2).
+  void ReadCurrentManifest(uint64_t* number, bool* has_blog_marker,
+                           std::set<uint64_t>* blog_wal_files) {
     std::string current;
     ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current));
     ASSERT_FALSE(current.empty());
@@ -123,6 +126,11 @@ class DBWALTestBase : public DBTestBase {
       VersionEdit edit;
       ASSERT_OK(edit.DecodeFrom(record));
       *has_blog_marker = *has_blog_marker || edit.HasBlogWalsMayExist();
+      for (const BlobFileAddition& addition : edit.GetBlobFileAdditions()) {
+        if (blog_wal_files != nullptr && addition.IsBlogWalFile()) {
+          blog_wal_files->insert(addition.GetBlobFileNumber());
+        }
+      }
     }
   }
 
@@ -130,7 +138,8 @@ class DBWALTestBase : public DBTestBase {
   void AssertBlogWalsMarker(bool expected) {
     uint64_t number = 0;
     bool has_blog_marker = false;
-    ASSERT_NO_FATAL_FAILURE(ReadCurrentManifest(&number, &has_blog_marker));
+    ASSERT_NO_FATAL_FAILURE(ReadCurrentManifest(&number, &has_blog_marker,
+                                                /*blog_wal_files=*/nullptr));
     ASSERT_EQ(expected, has_blog_marker);
     if (db_ != nullptr) {
       ASSERT_EQ(expected, dbfull()->GetVersionSet()->blog_wals_may_exist());
@@ -140,7 +149,8 @@ class DBWALTestBase : public DBTestBase {
   uint64_t CurrentManifestNumber() {
     uint64_t number = 0;
     bool has_blog_marker = false;
-    EXPECT_NO_FATAL_FAILURE(ReadCurrentManifest(&number, &has_blog_marker));
+    EXPECT_NO_FATAL_FAILURE(ReadCurrentManifest(&number, &has_blog_marker,
+                                                /*blog_wal_files=*/nullptr));
     return number;
   }
 
@@ -11382,6 +11392,41 @@ TEST_F(DBWALBlobDirectWriteV2Test, NewWalsAreBlogFormatLogs) {
   Reopen(options);
   ASSERT_EQ("v0", Get("k0"));
   ASSERT_EQ("v1", Get("k1"));
+  Close();
+}
+
+// With the option off, an open clears the blog WAL marker once no WAL from
+// before it is live, even while a former WAL remains as a blob file: the new
+// MANIFEST records that file with its blog WAL field, which releases without
+// blob_direct_write_v2 cannot decode, so they still refuse to open the DB.
+TEST_F(DBWALBlobDirectWriteV2Test, OptionOffClearsMarkerKeepsBlogWalFile) {
+  Options options = BlogWalOptions(/*blob_direct_write_v2=*/true);
+  options.enable_blob_files = true;
+  options.min_blob_size = 64;
+  DestroyAndReopen(options);
+  const std::string value(500, 'v');
+  ASSERT_OK(Put("k", value));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_NO_FATAL_FAILURE(AssertBlogWalsMarker(true));
+
+  options.blob_direct_write_v2 = false;
+  options.use_blog_format_for_wals = false;
+  Reopen(options);
+  ASSERT_EQ(Get("k"), value);
+  ASSERT_NO_FATAL_FAILURE(AssertBlogWalsMarker(false));
+  ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(&meta);
+  ASSERT_EQ(meta.blob_files.size(), 1U);
+  ASSERT_EQ(meta.blob_files[0].blob_file_number, blog_number);
+  ASSERT_EQ(meta.blob_files[0].blob_file_name, BlobFileName("", blog_number));
+  uint64_t number = 0;
+  bool has_blog_marker = false;
+  std::set<uint64_t> blog_wal_files;
+  ASSERT_NO_FATAL_FAILURE(
+      ReadCurrentManifest(&number, &has_blog_marker, &blog_wal_files));
+  ASSERT_EQ(blog_wal_files, std::set<uint64_t>{blog_number});
   Close();
 }
 

@@ -61,11 +61,15 @@ class BlobFileCache {
   // metadata is expected to be sealed.
   //
   // When `expected_meta` is non-null, a freshly opened reader is verified
-  // against it (physical size, format, schema version, file identity) before
-  // caching; a mismatch returns Corruption and the reader is not cached.
+  // against it (physical size, format, schema version, file identity; for a
+  // promoted blog WAL file, that the file covers its logical body size) before
+  // caching; a mismatch returns Corruption and the reader is not cached. A
+  // promoted blog WAL file is opened in wal_dir (see SetBlogFileRegistry()).
   // Readers served from the cache were verified when opened and are not
-  // re-verified. Pass null for files without MANIFEST metadata (e.g.
-  // in-flight direct-write files) to skip verification.
+  // re-verified, except that a promoted blog WAL file's cached reader, possibly
+  // opened while the file was still growing, refreshes its size in place to
+  // cover the logical body size. Pass null for files without MANIFEST metadata
+  // (e.g. in-flight direct-write files) to skip verification.
   Status GetBlobFileReader(const ReadOptions& read_options,
                            const BlobFileOpenInfo& blob_file,
                            CompressionManager* configured_compression_manager,
@@ -108,16 +112,18 @@ class BlobFileCache {
       std::unique_ptr<BlobFileReader>* blob_file_reader,
       CacheHandleGuard<BlobFileReader>* cached_blob_file_reader);
 
-  // Makes numbers registered in `registry` open as wal_dir/NNNNNN.log files
-  // instead of blob files of this column family. Set once, before readers may
-  // need it; `registry` must outlive this cache.
+  // Makes numbers registered in `registry` open as files in wal_dir
+  // (BlogFileRegistry::GetPath()) instead of blob files of this column family.
+  // Set once, before readers may need it; `registry` must outlive this cache.
   void SetBlogFileRegistry(const BlogFileRegistry* registry) {
     blog_file_registry_.store(registry, std::memory_order_release);
   }
 
-  // Updates a reader whose file may still grow (BlobFileReader::MayGrow())
-  // to the file's current size.
-  Status RefreshFileSize(BlobFileReader* blob_file_reader) const;
+  // Updates a reader of `blob_file_number` whose file may still grow
+  // (BlobFileReader::MayGrow()) to the file's current size, or to its
+  // registered logical body size once it no longer grows.
+  Status RefreshFileSize(uint64_t blob_file_number,
+                         BlobFileReader* blob_file_reader) const;
 
   // Called when a blob file is obsolete to ensure it is removed from the cache
   // to avoid effectively leaking the open file and assicated memory
@@ -129,6 +135,13 @@ class BlobFileCache {
   }
 
  private:
+  // For a promoted blog WAL file (`expected_meta` of one), refreshes the size
+  // of the cached `*blob_file_reader` in place if it does not cover the logical
+  // body size yet; Corruption, with the guard reset, if the file does not.
+  Status CheckCachedReaderCoversMetadata(
+      const SharedBlobFileMetaData* expected_meta,
+      CacheHandleGuard<BlobFileReader>* blob_file_reader) const;
+
   Status OpenBlobFileReader(const ReadOptions& read_options,
                             const BlobFileOpenInfo& blob_file,
                             CompressionManager* configured_compression_manager,

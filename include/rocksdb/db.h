@@ -2507,6 +2507,11 @@ class DB {
   // but no obsolete files will be deleted. To resume file deletions, each
   // call to DisableFileDeletions() must be matched by a subsequent call to
   // EnableFileDeletions(). For more details, see EnableFileDeletions().
+  //
+  // Names of live WAL-backed blob files (DBOptions::blob_direct_write_v2)
+  // are stable while file deletions are disabled; otherwise a live
+  // WAL-backed file may change from NNNNNN.log to NNNNNN.blob: resolve it by
+  // number.
   virtual Status DisableFileDeletions() = 0;
 
   // Resume deleting obsolete files, following up on `DisableFileDeletions()`.
@@ -2610,6 +2615,7 @@ class DB {
 
   // Obtains the LSM-tree meta data of the specified column family of the DB,
   // including metadata for each live table (SST) file in that column family.
+  // See DisableFileDeletions() for when blob file names are stable.
   virtual void GetColumnFamilyMetaData(ColumnFamilyHandle* /*column_family*/,
                                        ColumnFamilyMetaData* /*metadata*/) {}
 
@@ -2651,7 +2657,8 @@ class DB {
   // NOTE: Although GetLiveFiles() followed by GetSortedWalFiles() can generate
   // a lossless backup, GetLiveFilesStorageInfo() is strongly recommended
   // instead, because it ensures a single consistent view of all files is
-  // captured in one call.
+  // captured in one call. See DisableFileDeletions() for when blob file names
+  // are stable.
   virtual Status GetLiveFiles(std::vector<std::string>&,
                               uint64_t* manifest_file_size,
                               bool flush_memtable = true) = 0;

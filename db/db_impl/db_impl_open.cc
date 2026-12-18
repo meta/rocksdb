@@ -8,9 +8,11 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include <algorithm>
 #include <cinttypes>
+#include <map>
 #include <memory>
 
 #include "db/blob/blob_file_partition_manager.h"
+#include "db/blob/blob_garbage_meter.h"
 #include "db/blog_wal_reader.h"
 #include "db/blog_wal_writer.h"
 #include "db/builder.h"
@@ -42,6 +44,30 @@
 #include "util/udt_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+// Opens `fname` for random reads with `file_options`. If that fails, returns
+// InvalidArgument with `direct_io_unsupported` when the open succeeds without
+// direct reads, or with the error of the failed open otherwise.
+Status VerifyFileOptionsSupported(FileSystem* fs, const std::string& fname,
+                                  FileOptions file_options,
+                                  const char* direct_io_unsupported) {
+  std::unique_ptr<FSRandomAccessFile> file;
+  IOStatus s = fs->NewRandomAccessFile(fname, file_options, &file, nullptr);
+  if (s.ok()) {
+    return Status::OK();
+  }
+  std::string error_str = s.ToString();
+  // Check if unsupported Direct I/O is the root cause
+  file_options.use_direct_reads = false;
+  s = fs->NewRandomAccessFile(fname, file_options, &file, nullptr);
+  if (s.ok()) {
+    return Status::InvalidArgument(direct_io_unsupported);
+  }
+  return Status::InvalidArgument("Found options incompatible with filesystem",
+                                 error_str.c_str());
+}
+}  // namespace
+
 Options SanitizeOptions(const std::string& dbname, const Options& src,
                         bool read_only, Status* logger_creation_s) {
   auto db_options =
@@ -614,7 +640,6 @@ Status DBImpl::Recover(
     }
     // Verify compatibility of file_options_ and filesystem
     {
-      std::unique_ptr<FSRandomAccessFile> idfile;
       FileOptions customized_fs(file_options_);
       customized_fs.use_direct_reads |=
           immutable_db_options_.use_direct_io_for_flush_and_compaction ||
@@ -625,19 +650,11 @@ Status DBImpl::Recover(
       // in manifest_path; tag the open with the type of the file it opens.
       customized_fs.io_options.type =
           manifest_path.empty() ? IOType::kMetadata : IOType::kManifest;
-      s = fs_->NewRandomAccessFile(fname, customized_fs, &idfile, nullptr);
+      s = VerifyFileOptionsSupported(
+          fs_.get(), fname, customized_fs,
+          "Direct I/O is not supported by the specified DB.");
       if (!s.ok()) {
-        std::string error_str = s.ToString();
-        // Check if unsupported Direct I/O is the root cause
-        customized_fs.use_direct_reads = false;
-        s = fs_->NewRandomAccessFile(fname, customized_fs, &idfile, nullptr);
-        if (s.ok()) {
-          return Status::InvalidArgument(
-              "Direct I/O is not supported by the specified DB.");
-        } else {
-          return Status::InvalidArgument(
-              "Found options incompatible with filesystem", error_str.c_str());
-        }
+        return s;
       }
     }
   } else if (immutable_db_options_.UsesBestEffortsRecoveryPath()) {
@@ -701,6 +718,26 @@ Status DBImpl::Recover(
   }
   if (!s.ok()) {
     return s;
+  }
+
+  {
+    // blog WAL files promoted before this open were registered from the
+    // MANIFEST.
+    s = blog_file_registry_.FinishManifestRecovery(
+        versions_->current_blog_wal_blob_files());
+    if (!s.ok()) {
+      return s;
+    }
+    // Whatever the options say, so that blob indexes into blog WAL files
+    // resolve, including during recovery flushes (merges and compaction
+    // filters read blob values).
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      cfd->SetBlogFileRegistry(&blog_file_registry_);
+    }
+    s = RollForwardBlogWalRenames(read_only);
+    if (!s.ok()) {
+      return s;
+    }
   }
 
   if (s.ok() && !read_only) {
@@ -1575,8 +1612,8 @@ Status DBImpl::ProcessLogFile(
         record, reader, running_ts_sz, wal_number, fname, read_only, job_id,
         logFileDropped, &reporter, &record_checksum, &last_seqno_observed,
         next_sequence, stop_replay_for_corruption, &status,
-        stop_replay_by_wal_filter, version_edits, flushed,
-        &blog_wal_registered);
+        stop_replay_by_wal_filter, version_edits, flushed, &blog_wal_registered,
+        recovery_ctx);
 
     if (!process_status.ok()) {
       return process_status;
@@ -1595,14 +1632,12 @@ Status DBImpl::ProcessLogFile(
                  "Recovered to log #%" PRIu64 " next seq #%" PRIu64, wal_number,
                  *next_sequence);
 
-  // Replayed BlobIndex entries reference the WAL holding their batch, so
-  // only a WAL that memtable entries read after a blob record came from is
-  // registered (see RestoreAliveLogFiles()). Read-only instances have no
-  // `recovery_ctx` and register no files.
+  // Registered during replay (RegisterReplayedBlogFile()). Its replayed
+  // records end here: every replayed BlobIndex into it lies below.
   if (recovery_ctx != nullptr && blog_wal_registered) {
     assert(reader);
-    recovery_ctx->blog_blob_compression_names_[wal_number] =
-        reader->GetBlobCompressionCompatibilityName().ToString();
+    blog_file_registry_.SetLogicalBodySize(
+        wal_number, reader->GetVerificationSize(/*physical_file_size=*/0));
   }
 
   if (status.ok()) {
@@ -1696,7 +1731,7 @@ Status DBImpl::ProcessLogRecord(
     bool* stop_replay_for_corruption, Status* status,
     bool* stop_replay_by_wal_filter,
     std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-    bool* blog_wal_registered) {
+    bool* blog_wal_registered, RecoveryContext* recovery_ctx) {
   assert(reporter);
   assert(last_seqno_observed);
   assert(stop_replay_for_corruption);
@@ -1757,6 +1792,7 @@ Status DBImpl::ProcessLogRecord(
   assert(status->ok());
 
   assert(process_status.ok());
+  replaying_after_blob_records_ = reader->HasReadBlobRecords();
   process_status = InsertLogRecordToMemtable(
       batch_to_use, wal_number, next_sequence, &has_valid_writes, read_only);
   if (immutable_db_options_.blob_direct_write_v2 &&
@@ -1769,9 +1805,19 @@ Status DBImpl::ProcessLogRecord(
   // inserted before the failure, and kSkipAnyCorruptedRecords then goes on.
   // Only a batch read after a blob record can hold BlobIndex entries into
   // the WAL, so a WAL with none (any WAL without blob_direct_write_v2) is
-  // never registered.
-  if (has_valid_writes && reader->HasReadBlobRecords()) {
+  // never registered. Read-only instances have no `recovery_ctx` and
+  // register no files.
+  if (has_valid_writes && !*blog_wal_registered &&
+      reader->HasReadBlobRecords() && recovery_ctx != nullptr) {
     *blog_wal_registered = true;
+    // Before a recovery flush can read blob values from it.
+    Status register_status =
+        RegisterReplayedBlogFile(wal_number, *reader, recovery_ctx);
+    if (!register_status.ok()) {
+      // Fails the open, whatever happened to the insert.
+      process_status = std::move(register_status);
+      return process_status;
+    }
   }
   MaybeIgnoreError(&process_status);
   // We are treating this as a failure while reading since we read valid
@@ -1784,7 +1830,7 @@ Status DBImpl::ProcessLogRecord(
 
   process_status = MaybeWriteLevel0TableForRecovery(
       has_valid_writes, read_only, wal_number, job_id, next_sequence,
-      version_edits, flushed);
+      version_edits, flushed, recovery_ctx);
 
   return process_status;
 }
@@ -1896,7 +1942,8 @@ Status DBImpl::InsertLogRecordToMemtable(WriteBatch* batch_to_use,
 Status DBImpl::MaybeWriteLevel0TableForRecovery(
     bool has_valid_writes, bool read_only, uint64_t wal_number, int job_id,
     SequenceNumber const* const next_sequence,
-    std::unordered_map<int, VersionEdit>* version_edits, bool* flushed) {
+    std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+    RecoveryContext* recovery_ctx) {
   assert(next_sequence);
   assert(version_edits);
   assert(flushed);
@@ -1916,7 +1963,8 @@ Status DBImpl::MaybeWriteLevel0TableForRecovery(
       auto iter = version_edits->find(cfd->GetID());
       assert(iter != version_edits->end());
       VersionEdit* edit = &iter->second;
-      status = WriteLevel0TableForRecovery(job_id, cfd, cfd->mem(), edit);
+      status = WriteLevel0TableForRecovery(job_id, cfd, cfd->mem(), edit,
+                                           recovery_ctx);
       if (!status.ok()) {
         // Reflect errors immediately so that conditions like full
         // file-systems cause the DB::Open() to fail.
@@ -2101,6 +2149,11 @@ Status DBImpl::MaybeFlushFinalMemtableOrRestoreActiveLogFiles(
   // them later
   bool data_seen = false;
   if (!read_only) {
+    assert(recovery_ctx != nullptr);
+    status = SyncReplayedBlogFiles(*recovery_ctx);
+    if (!status.ok()) {
+      return status;
+    }
     // no need to refcount since client still doesn't have access
     // to the DB and can not drop column families while we iterate
     const WalNumber max_wal_number = wal_numbers.back();
@@ -2128,7 +2181,8 @@ Status DBImpl::MaybeFlushFinalMemtableOrRestoreActiveLogFiles(
         // being full), we flush at the end. Otherwise we'll need to record
         // where we were on last flush, which make the logic complicated.
         if (flushed || !immutable_db_options_.avoid_flush_during_recovery) {
-          status = WriteLevel0TableForRecovery(job_id, cfd, cfd->mem(), edit);
+          status = WriteLevel0TableForRecovery(job_id, cfd, cfd->mem(), edit,
+                                               recovery_ctx);
           if (!status.ok()) {
             // Recovery failed
             break;
@@ -2150,6 +2204,15 @@ Status DBImpl::MaybeFlushFinalMemtableOrRestoreActiveLogFiles(
       // with numbers `<= max_wal_number` (includes this one) to be ignored
       if (flushed || cfd->mem()->GetFirstSequenceNumber() == 0) {
         edit->SetLogNumber(max_wal_number + 1);
+      }
+    }
+    if (status.ok() && flushed) {
+      status = AddRecoveryFlushBlogFilesToEdits(*recovery_ctx, version_edits);
+      // The replayed WALs are obsolete; one that recovery flushes recorded as
+      // a blob file stays, referenced by its Versions once the edits are
+      // applied, and is renamed by the first purge.
+      for (uint64_t blog_file_number : recovery_ctx->replayed_blog_files_) {
+        blog_file_registry_.EndWalRole(blog_file_number);
       }
     }
     if (status.ok()) {
@@ -2291,9 +2354,16 @@ Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers,
       versions_->MinLogNumberWithUnflushedData();
   const bool preallocation_supported = fs_->IsPreallocationSupported();
   for (auto wal_number : wal_numbers) {
+    const bool registered_during_replay =
+        std::find(recovery_ctx.replayed_blog_files_.begin(),
+                  recovery_ctx.replayed_blog_files_.end(),
+                  wal_number) != recovery_ctx.replayed_blog_files_.end();
     if (!allow_2pc() && wal_number < min_wal_with_unflushed_data) {
       // In non-2pc mode, the WAL files not backing unflushed data are not
       // alive, thus should not be added to the alive_wal_files_.
+      if (registered_during_replay) {
+        blog_file_registry_.EndWalRole(wal_number);
+      }
       continue;
     }
     // We preallocate space for wals, but then after a crash and restart, those
@@ -2309,28 +2379,179 @@ Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers,
     }
     wals_total_size_.FetchAddRelaxed(log.size);
     alive_wal_files_.push_back(log);
-    const std::unordered_map<uint64_t, std::string>::const_iterator it =
-        recovery_ctx.blog_blob_compression_names_.find(wal_number);
-    if (it != recovery_ctx.blog_blob_compression_names_.end()) {
-      // Replayed memtables may hold BlobIndex entries into this file.
-      s = GetWalBlobCompressionManager(
-          it->second,
-          LogFileName(immutable_db_options_.GetWalDir(), wal_number),
-          /*manager=*/nullptr);
+    if (!registered_during_replay &&
+        blog_file_registry_.HasEverRegisteredBlogFile() &&
+        blog_file_registry_.IsBlogFile(wal_number)) {
+      // Recorded as a blob file before this open, and still a WAL; no
+      // memtable entry came from it. Takes the WAL's reference only.
+      s = blog_file_registry_.AddReplayedBlogFile(wal_number,
+                                                  BlogFileRegistry::FileInfo());
       if (!s.ok()) {
         break;
       }
-      TEST_SYNC_POINT_CALLBACK("DBImpl::RestoreAliveLogFiles:RegisterBlog",
-                               &wal_number);
-      blog_file_registry_.AddBlogFile(wal_number);
     }
   }
   return s;
 }
 
+Status DBImpl::RollForwardBlogWalRenames(bool read_only) {
+  if (!blog_file_registry_.HasEverRegisteredBlogFile()) {
+    return Status::OK();
+  }
+  std::vector<uint64_t> file_numbers;
+  blog_file_registry_.GetBlogFileNumbers(&file_numbers);
+  const uint64_t min_log_number_to_keep = versions_->min_log_number_to_keep();
+  const std::string& wal_dir = immutable_db_options_.GetWalDir();
+  std::vector<uint64_t> to_rename;
+  for (uint64_t file_number : file_numbers) {
+    if (file_number >= min_log_number_to_keep) {
+      continue;
+    }
+    // No longer a WAL, so NNNNNN.blob, unless a crash came between the
+    // MANIFEST edit that ended its WAL role and the rename, or, for a
+    // read-only instance, the owner has not renamed it yet (file deletions
+    // disabled there).
+    bool exists = false;
+    Status s = BlogFileNameExists(LogFileName(wal_dir, file_number), &exists);
+    if (!s.ok()) {
+      return s;
+    }
+    if (exists) {
+      if (!read_only) {
+        to_rename.push_back(file_number);
+      }
+      continue;
+    }
+    if (!read_only) {
+      const std::string blob_path = BlobFileName(wal_dir, file_number);
+      s = BlogFileNameExists(blob_path, &exists);
+      if (!s.ok()) {
+        return s;
+      }
+      if (!exists) {
+        // As for other missing blob files, whatever paranoid_checks is, the
+        // open goes on and reads of the file fail.
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "Missing blob file that was a WAL: %s",
+                       blob_path.c_str());
+      }
+    }
+    blog_file_registry_.MarkRenamed(file_number);
+  }
+  // The DB is not open yet, so file deletions cannot be disabled.
+  return RenameFormerBlogWals(to_rename, /*fenced=*/false,
+                              /*renamed_any_out=*/nullptr)
+             ? Status::OK()
+             : Status::IOError(
+                   "Failed to rename former WALs to blob files (see info log)");
+}
+
+Status DBImpl::BlogFileNameExists(const std::string& path, bool* exists) const {
+  assert(exists != nullptr);
+  const IOStatus s = fs_->FileExists(path, IOOptions(), /*dbg=*/nullptr);
+  *exists = s.ok();
+  if (s.ok() || s.IsNotFound() || s.IsPathNotFound()) {
+    return Status::OK();
+  }
+  return s;
+}
+
+Status DBImpl::RegisterReplayedBlogFile(uint64_t wal_number,
+                                        const WalReader& reader,
+                                        RecoveryContext* recovery_ctx) {
+  assert(recovery_ctx != nullptr);
+  BlogFileRegistry::FileInfo info;
+  info.schema_version = reader.GetSchemaVersion();
+  info.file_identity = reader.GetFileIdentity().ToString();
+  info.blob_compression_compatibility_name =
+      reader.GetBlobCompressionCompatibilityName().ToString();
+  // Replayed memtable entries may reference blobs in this file.
+  Status s = GetWalBlobCompressionManager(
+      info.blob_compression_compatibility_name,
+      LogFileName(immutable_db_options_.GetWalDir(), wal_number),
+      /*manager=*/nullptr);
+  if (!s.ok()) {
+    return s;
+  }
+  TEST_SYNC_POINT_CALLBACK("DBImpl::RecoverLogFiles:RegisterBlog", &wal_number);
+  s = blog_file_registry_.AddReplayedBlogFile(wal_number, std::move(info));
+  if (s.ok()) {
+    recovery_ctx->replayed_blog_files_.push_back(wal_number);
+  }
+  return s;
+}
+
+Status DBImpl::SyncReplayedBlogFiles(const RecoveryContext& recovery_ctx) {
+  const FileOptions file_options = fs_->OptimizeForLogWrite(
+      file_options_,
+      BuildDBOptions(immutable_db_options_, mutable_db_options_));
+  for (uint64_t blog_file_number : recovery_ctx.replayed_blog_files_) {
+    IOStatus io_s = fs_->SyncFile(
+        LogFileName(immutable_db_options_.GetWalDir(), blog_file_number),
+        file_options, IOOptions(), immutable_db_options_.use_fsync,
+        /*dbg=*/nullptr);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
+  if (recovery_ctx.replayed_blog_files_.empty()) {
+    return Status::OK();
+  }
+  // The crashed process may not have synced the directory entries either.
+  // Nothing else syncs wal_dir before the recovery edits are committed (the
+  // recovery flush syncs only its SSTs' directory).
+  return directories_.GetWalDir()->FsyncWithDirOptions(
+      IOOptions(), /*dbg=*/nullptr,
+      DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+}
+
+Status DBImpl::AddRecoveryFlushBlogFilesToEdits(
+    const RecoveryContext& recovery_ctx,
+    std::unordered_map<int, VersionEdit>* version_edits) {
+  assert(version_edits != nullptr);
+  for (const auto& [key, flow] : recovery_ctx.recovery_flush_blog_file_flows_) {
+    // As at a regular flush (FlushJob::PreparePromotedBlogFile()): only a
+    // file that the column family's SSTs reference, counting everything its
+    // flushed memtables held for it.
+    if (flow.out_count == 0) {
+      continue;
+    }
+    const uint32_t cf_id = key.first;
+    const uint64_t blog_file_number = key.second;
+    BlogFileRegistry::FileInfo info;
+    if (!blog_file_registry_.GetFileInfo(blog_file_number, &info) ||
+        info.logical_body_size == 0) {
+      return Status::Corruption("Cannot promote replayed blog WAL #" +
+                                std::to_string(blog_file_number) +
+                                ": it is not registered with a body size");
+    }
+    const std::unordered_map<int, VersionEdit>::iterator edit_it =
+        version_edits->find(lossless_cast<int>(cf_id));
+    assert(edit_it != version_edits->end());
+    VersionEdit& edit = edit_it->second;
+    BlobFileAddition addition(blog_file_number, flow.in_count, flow.in_bytes,
+                              /*checksum_method=*/std::string(),
+                              /*checksum_value=*/std::string(),
+                              /*physical_blob_file_size=*/0,
+                              info.schema_version,
+                              std::move(info.file_identity));
+    addition.SetBlogWalFile(
+        info.logical_body_size,
+        std::move(info.blob_compression_compatibility_name));
+    edit.AddBlobFile(std::move(addition));
+    if (flow.in_count > flow.out_count) {
+      edit.AddBlobFileGarbage(blog_file_number, flow.in_count - flow.out_count,
+                              flow.in_bytes - flow.out_bytes);
+    }
+  }
+  return Status::OK();
+}
+
 Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
-                                           MemTable* mem, VersionEdit* edit) {
+                                           MemTable* mem, VersionEdit* edit,
+                                           RecoveryContext* recovery_ctx) {
   mutex_.AssertHeld();
+  assert(recovery_ctx != nullptr);
   assert(cfd);
   assert(cfd->imm());
   // The immutable memtable list must be empty.
@@ -2437,6 +2658,16 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           dbname_ /* db_name */);
       Version* version = cfd->current();
       version->Ref();
+      // A replayed memtable may hold BlobIndex entries into the blog WAL files
+      // it was replayed from; meter them to record those files as blob files.
+      std::unique_ptr<BlobGarbageMeter> blob_garbage_meter;
+      if (mem->ReferencesBlogFiles()) {
+        blob_garbage_meter = std::make_unique<BlobGarbageMeter>(
+            immutable_db_options_.use_blog_format_for_blobs,
+            BlobGarbageMeter::CollectBlobFileSchemaVersions(
+                version->storage_info()));
+        blob_garbage_meter->SetBlogFileRegistry(&blog_file_registry_);
+      }
       TableProperties temp_table_proerties;
       s = BuildTable(
           dbname_, versions_.get(), immutable_db_options_, tboptions,
@@ -2450,8 +2681,27 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           &temp_table_proerties /* table_properties */, write_hint,
           nullptr /*full_history_ts_low*/, &blob_callback_, version,
           nullptr /* memtable_payload_bytes */,
-          nullptr /* memtable_garbage_bytes */, &flush_stats);
+          nullptr /* memtable_garbage_bytes */, &flush_stats,
+          blob_garbage_meter.get());
       version->Unref();
+      if (s.ok() && blob_garbage_meter != nullptr) {
+        // Combined over all recovery flushes of the column family into one
+        // BlobFileAddition per file once replay has finished
+        // (AddRecoveryFlushBlogFilesToEdits()).
+        for (const auto& [blob_file_number, flow] :
+             blob_garbage_meter->flows()) {
+          if (!blog_file_registry_.IsBlogFile(blob_file_number)) {
+            continue;
+          }
+          RecoveryContext::BlogFileFlow& total =
+              recovery_ctx->recovery_flush_blog_file_flows_[std::make_pair(
+                  cfd->GetID(), blob_file_number)];
+          total.in_count += flow.GetInFlow().GetCount();
+          total.in_bytes += flow.GetInFlow().GetBytes();
+          total.out_count += flow.GetOutFlow().GetCount();
+          total.out_bytes += flow.GetOutFlow().GetBytes();
+        }
+      }
       LogFlush(immutable_db_options_.info_log);
       ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                       "[%s] [WriteLevel0TableForRecovery]"
@@ -2543,12 +2793,13 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
     flush_stats.num_output_files = 1;
   }
 
-  const auto& blobs = edit->GetBlobFileAdditions();
-  for (const auto& blob : blobs) {
+  for (const BlobFileAddition& blob : edit->GetBlobFileAdditions()) {
+    // Promoted blog WAL files are added after replay, and were written by the
+    // write path anyway.
+    assert(!blob.IsBlogWalFile());
     flush_stats.bytes_written_blob += blob.GetTotalBlobBytes();
+    ++flush_stats.num_output_files_blob;
   }
-
-  flush_stats.num_output_files_blob = static_cast<int>(blobs.size());
 
   cfd->internal_stats()->AddCompactionStats(level, Env::Priority::USER,
                                             flush_stats);
@@ -3067,7 +3318,8 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     if (s.ok()) {
       impl->alive_wal_files_.emplace_back(impl->cur_wal_number_);
       if (impl->immutable_db_options_.blob_direct_write_v2) {
-        impl->blog_file_registry_.AddBlogFile(impl->cur_wal_number_);
+        impl->blog_file_registry_.AddCreatedBlogFile(
+            impl->cur_wal_number_, CreatedBlogFileInfo(*new_log));
       }
       // In WritePrepared there could be gap in sequence numbers. This breaks
       // the trick we use in kPointInTimeRecovery which assumes the first seq in
@@ -3111,6 +3363,29 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
           }
         }
       }
+    }
+    if (s.ok() && impl->immutable_db_options_.use_direct_reads &&
+        !impl->wal_in_db_path_ &&
+        impl->blog_file_registry_.HasEverRegisteredBlogFile() &&
+        (impl->blog_file_registry_.HasReferencedBlogFile() ||
+         recovery_ctx.RecordsReplayedBlogFile())) {
+      // Blob reads open blog WAL files in wal_dir with direct I/O (see
+      // BlobFileCache::OpenBlobFileReader()), so wal_dir must support it as
+      // the DB directory must. That is needed while such a file stays
+      // readable, whether or not blob_direct_write_v2 is still on: the WAL
+      // just created with it, a file the current Versions record as a blob
+      // file, a replayed WAL that stays alive, or one that the recovery edits
+      // are about to record as a blob file. Files only the MANIFEST's history
+      // recorded, and replayed WALs that recovery flushed without keeping,
+      // are unreferenced and need no check. The new WAL is the one file
+      // known to exist.
+      FileOptions probe_options(impl->file_options_);
+      probe_options.io_options.type = IOType::kWAL;
+      s = VerifyFileOptionsSupported(
+          impl->fs_.get(),
+          LogFileName(impl->immutable_db_options_.GetWalDir(), new_log_number),
+          probe_options,
+          "Direct I/O is not supported by the specified wal_dir.");
     }
   }
   if (s.ok()) {

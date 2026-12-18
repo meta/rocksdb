@@ -321,6 +321,14 @@ Status DBImpl::IngestWBWIAsMemtable(
   assert(assigned_seqno.lower_bound > versions_->LastSequence());
   autovector<ReadOnlyMemTable*> memtables;
   autovector<ColumnFamilyData*> cfds;
+  // Each WriteContext below dies under the DB mutex, so it hands its table
+  // cache evictions over to be run after the mutex is released.
+  autovector<uint64_t> blob_file_readers_to_evict;
+  Defer evict_blob_file_readers([this, &blob_file_readers_to_evict]() {
+    for (uint64_t file_number : blob_file_readers_to_evict) {
+      TableCache::Evict(table_cache_.get(), file_number);
+    }
+  });
   InstrumentedMutexLock lock(&mutex_);
   ColumnFamilySet* cf_set = versions_->GetColumnFamilySet();
 
@@ -420,6 +428,10 @@ Status DBImpl::IngestWBWIAsMemtable(
                                    false /* refresh_wbm_accounting */)
               : SwitchMemtable(cfds[i], &write_context);
     }
+    for (uint64_t file_number : write_context.blob_file_readers_to_evict_) {
+      blob_file_readers_to_evict.push_back(file_number);
+    }
+    write_context.blob_file_readers_to_evict_.clear();
     if (!s.ok()) {
       // SwitchMemtable() can only fail if a new WAL is to be created, this
       // should only happen for the first call to SwitchMemtable(). log will
@@ -3939,6 +3951,28 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
       }
     }
     if (s.ok()) {
+      if (!logs_.empty() && blog_file_registry_.HasEverRegisteredBlogFile() &&
+          blog_file_registry_.IsBlogFile(cur_wal_number_)) {
+        // No longer appended to, so its body is final (the footer that
+        // Close() may still write is not part of it).
+        blog_file_registry_.SetLogicalBodySize(
+            cur_wal_number_, logs_.back().GetBlogLogicalBodySize());
+        if (immutable_db_options_.use_direct_reads) {
+          // A cached reader opened while the WAL grew reads buffered (see
+          // BlobFileCache::OpenBlobFileReader()); the next one reads direct.
+          // The entry is erased with the WriteContext, after the DB mutex is
+          // released, whichever reader it holds by then.
+          // Two buffered windows remain, both closed by the eviction at the
+          // rename to a blob file: a reader opened concurrently with this
+          // switch, after its open saw no final body size, can be cached
+          // after that erase; and readers opened during recovery replay,
+          // before the body size of the replayed WAL is set, are not evicted
+          // here.
+          context->table_cache_ = table_cache_.get();
+          context->blob_file_readers_to_evict_.push_back(cur_wal_number_);
+          TEST_SYNC_POINT("DBImpl::SwitchMemtable:WalReaderEvictionDeferred");
+        }
+      }
       cur_wal_number_ = new_log_number;
       versions_->SetCurrentWalNumber(cur_wal_number_);
       wal_empty_ = true;
@@ -3946,7 +3980,8 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
       logs_.emplace_back(cur_wal_number_, new_log);
       alive_wal_files_.emplace_back(cur_wal_number_);
       if (immutable_db_options_.blob_direct_write_v2) {
-        blog_file_registry_.AddBlogFile(cur_wal_number_);
+        blog_file_registry_.AddCreatedBlogFile(cur_wal_number_,
+                                               CreatedBlogFileInfo(*new_log));
       }
     }
   }

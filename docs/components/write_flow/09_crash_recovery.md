@@ -10,7 +10,7 @@ When RocksDB opens a database, it recovers un-flushed writes by replaying WAL re
 
 Step 1 - **Read MANIFEST**: `VersionSet::Recover()` reads the MANIFEST file to reconstruct the LSM state (which SST files exist, their levels, and the last flushed sequence number).
 
-Step 2 - **Scan WAL directory**: Find all `.log` files, sorted by log number. Filter out stale WALs based on the MANIFEST state. If `track_and_verify_wals_in_manifest` is enabled, `WalSet` provides additional integrity verification.
+Step 2 - **Scan WAL directory**: Find all `.log` files, sorted by log number. (Before that, a read-write open finishes renaming the former WALs that the MANIFEST records as blob files, `blob_direct_write_v2`, to `.blob`.) Filter out stale WALs based on the MANIFEST state. If `track_and_verify_wals_in_manifest` is enabled, `WalSet` provides additional integrity verification.
 
 Step 3 - **Replay each WAL** (in log_number order): For each WAL file:
 - `log::Reader::ReadRecord()` reassembles logical records from 32 KB block fragments

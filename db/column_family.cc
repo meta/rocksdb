@@ -788,6 +788,10 @@ ColumnFamilyData::~ColumnFamilyData() {
   }
 
   if (current_ != nullptr) {
+    // No longer counted in DB-wide blob file properties.
+    current_->version_set()->SwitchCurrentBlogWalBlobFiles(
+        current_->storage_info()->GetBlogWalBlobFiles(),
+        VersionStorageInfo::BlogWalBlobFiles());
     current_->Unref();
   }
 

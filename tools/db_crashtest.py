@@ -1806,6 +1806,27 @@ def finalize_and_sanitize(src_params):
         dest_params["allow_setting_blob_options_dynamically"] = 0
         dest_params["enable_blob_direct_write"] = 0
 
+    # Drop once backups and checkpoints handle WALs
+    # recorded as blob files. db_stress rejects these combinations too. Such files
+    # outlive the iteration that wrote them, including iterations that turn
+    # blob_direct_write_v2 or blob files off, so this follows what any
+    # iteration of the run may choose (gen_cmd_params() fixes
+    # blob_direct_write_v2 per run), not this iteration's choice. Must run
+    # before the remote compaction rules below, which would otherwise turn
+    # other options off in a run that ends with remote compaction off.
+    def may_be_set_in_run(key):
+        value = src_params.get(key, 0)
+        return callable(value) or bool(value)
+
+    if may_be_set_in_run("blob_direct_write_v2") and (
+        may_be_set_in_run("enable_blob_files")
+        or may_be_set_in_run("allow_setting_blob_options_dynamically")
+    ):
+        dest_params["backup_one_in"] = 0
+        dest_params["checkpoint_one_in"] = 0
+        dest_params["test_secondary"] = 0
+        dest_params["remote_compaction_worker_threads"] = 0
+
     # Remote Compaction Incompatible Tests and Features
     if dest_params.get("remote_compaction_worker_threads", 0) > 0:
         # Disable Incompatible Ones
@@ -2448,15 +2469,13 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("inplace_update_support", 0)
     ):
         dest_params["blob_direct_write_v2"] = 0
-    # Drop once memtables holding blob indexes into blog WALs can be flushed.
-    # With blob files enabled, blob_direct_write_v2 separates values into the
-    # WAL, and the flushes of a stress run would lose them. db_stress rejects
-    # this combination too.
+    # FaultInjectionTestFS keeps unsynced appends in memory, while reads of
+    # values separated into the active blog WAL need them in the file.
     if dest_params.get("blob_direct_write_v2", 0) and (
         dest_params.get("enable_blob_files", 0)
         or dest_params.get("allow_setting_blob_options_dynamically", 0)
     ):
-        dest_params["blob_direct_write_v2"] = 0
+        dest_params["sync_fault_injection"] = 0
 
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on
@@ -2559,6 +2578,12 @@ def gen_cmd_params(args, unknown_params=None):
         # Single-level universal has a lot of special logic. num_levels must
         # not shrink between runs of a series.
         params["num_levels"] = 1
+
+    # Fixed for the whole run: the DB, with any blog WAL files that
+    # blob_direct_write_v2 records as blob files, carries over between
+    # iterations (see finalize_and_sanitize()).
+    if callable(params.get("blob_direct_write_v2")):
+        params["blob_direct_write_v2"] = params["blob_direct_write_v2"]()
 
     # Reserve a small fraction of ordinary crash-test invocations for the
     # file-scoped WAL recovery state machine. Do this after merging command

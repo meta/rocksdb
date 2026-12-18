@@ -2477,12 +2477,20 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
   for (const auto& meta : vstorage->GetBlobFiles()) {
     assert(meta);
 
+    // A blog WAL file stays in wal_dir, under its current name.
+    const bool blog_wal_file = meta->IsBlogWalFile();
+    const BlogFileRegistry* const blog_file_registry =
+        blog_wal_file ? vset_->blog_file_registry() : nullptr;
     cf_meta->blob_files.emplace_back(
-        meta->GetBlobFileNumber(), BlobFileName("", meta->GetBlobFileNumber()),
-        ioptions.cf_paths.front().path, meta->GetBlobFileSize(),
-        meta->GetTotalBlobCount(), meta->GetTotalBlobBytes(),
-        meta->GetGarbageBlobCount(), meta->GetGarbageBlobBytes(),
-        meta->GetChecksumMethod(), meta->GetChecksumValue());
+        meta->GetBlobFileNumber(),
+        blog_file_registry != nullptr
+            ? blog_file_registry->GetPath("", meta->GetBlobFileNumber())
+            : BlobFileName("", meta->GetBlobFileNumber()),
+        blog_wal_file ? ioptions.GetWalDir() : ioptions.cf_paths.front().path,
+        meta->GetBlobFileSize(), meta->GetTotalBlobCount(),
+        meta->GetTotalBlobBytes(), meta->GetGarbageBlobCount(),
+        meta->GetGarbageBlobBytes(), meta->GetChecksumMethod(),
+        meta->GetChecksumValue());
     ++cf_meta->blob_file_count;
     cf_meta->blob_file_size += meta->GetBlobFileSize();
   }
@@ -4533,6 +4541,10 @@ void VersionStorageInfo::AddBlobFile(
          (blob_files_.back() && blob_files_.back()->GetBlobFileNumber() <
                                     blob_file_meta->GetBlobFileNumber()));
 
+  if (blob_file_meta->IsBlogWalFile()) {
+    blog_wal_blob_files_.emplace_back(blob_file_meta->GetBlobFileNumber(),
+                                      blob_file_meta->GetBlobFileSize());
+  }
   blob_files_.emplace_back(std::move(blob_file_meta));
 }
 
@@ -6050,6 +6062,8 @@ Status VersionSet::Close(FSDirectory* db_dir, InstrumentedMutex* mu) {
 VersionSet::~VersionSet() {
   // Must clean up column families to make all files "obsolete"
   column_family_set_.reset();
+  assert(current_blog_wal_blob_files_.empty());
+  assert(duplicate_blog_wal_blob_files_ == 0);
 
   for (auto& file : obsolete_files_) {
     // NOTE: DB is shutting down, so file is probably not obsolete, just
@@ -6238,18 +6252,83 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   assert(v->refs_ == 0);
   Version* current = column_family_data->current();
   assert(v != current);
+  VersionStorageInfo::BlogWalBlobFileChanges* const changes =
+      v->storage_info()->GetBlogWalBlobFileChanges();
+  if (current != nullptr && changes->base == current->storage_info()) {
+    SwitchCurrentBlogWalBlobFiles(changes->removed, changes->added);
+  } else {
+    SwitchCurrentBlogWalBlobFiles(
+        current != nullptr ? current->storage_info()->GetBlogWalBlobFiles()
+                           : VersionStorageInfo::BlogWalBlobFiles(),
+        v->storage_info()->GetBlogWalBlobFiles());
+  }
+  *changes = VersionStorageInfo::BlogWalBlobFileChanges();
   if (current != nullptr) {
     assert(current->refs_ > 0);
     current->Unref();
   }
   column_family_data->SetCurrent(v);
   v->Ref();
+  assert(CurrentBlogWalBlobFilesMatch());
 
   // Append to linked list
   v->prev_ = column_family_data->dummy_versions()->prev_;
   v->next_ = column_family_data->dummy_versions();
   v->prev_->next_ = v;
   v->next_->prev_ = v;
+}
+
+void VersionSet::SwitchCurrentBlogWalBlobFiles(
+    const VersionStorageInfo::BlogWalBlobFiles& removed,
+    const VersionStorageInfo::BlogWalBlobFiles& added) {
+  size_t i = 0;
+  size_t j = 0;
+  while (i < removed.size() || j < added.size()) {
+    TEST_SYNC_POINT("VersionSet::SwitchCurrentBlogWalBlobFiles:File");
+    if (j == added.size() ||
+        (i < removed.size() && removed[i].first < added[j].first)) {
+      const UnorderedMap<uint64_t, uint32_t>::iterator it =
+          current_blog_wal_blob_files_.find(removed[i].first);
+      assert(it != current_blog_wal_blob_files_.end());
+      if (--it->second == 0) {
+        current_blog_wal_blob_files_.erase(it);
+      } else {
+        --duplicate_blog_wal_blob_files_;
+        duplicate_blog_wal_blob_file_bytes_ -= removed[i].second;
+      }
+      ++i;
+    } else if (i == removed.size() || added[j].first < removed[i].first) {
+      if (++current_blog_wal_blob_files_[added[j].first] > 1) {
+        ++duplicate_blog_wal_blob_files_;
+        duplicate_blog_wal_blob_file_bytes_ += added[j].second;
+      }
+      ++j;
+    } else {
+      ++i;
+      ++j;
+    }
+  }
+}
+
+bool VersionSet::CurrentBlogWalBlobFilesMatch() {
+  UnorderedMap<uint64_t, uint32_t> files;
+  uint64_t duplicates = 0;
+  uint64_t duplicate_bytes = 0;
+  for (ColumnFamilyData* cfd : *column_family_set_) {
+    if (cfd->current() == nullptr) {
+      continue;
+    }
+    for (const std::pair<uint64_t, uint64_t>& file :
+         cfd->current()->storage_info()->GetBlogWalBlobFiles()) {
+      if (++files[file.first] > 1) {
+        ++duplicates;
+        duplicate_bytes += file.second;
+      }
+    }
+  }
+  return files == current_blog_wal_blob_files_ &&
+         duplicates == duplicate_blog_wal_blob_files_ &&
+         duplicate_bytes == duplicate_blog_wal_blob_file_bytes_;
 }
 
 Status VersionSet::ProcessManifestWrites(
@@ -8633,11 +8712,17 @@ Status VersionSet::WriteCurrentStateToManifest(
 
         const uint64_t blob_file_number = meta->GetBlobFileNumber();
 
-        edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
-                         meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
-                         meta->GetChecksumValue(),
-                         meta->GetPhysicalBlobFileSize(),
-                         meta->GetSchemaVersion(), meta->GetFileIdentity());
+        BlobFileAddition blob_file_addition(
+            blob_file_number, meta->GetTotalBlobCount(),
+            meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
+            meta->GetChecksumValue(), meta->GetPhysicalBlobFileSize(),
+            meta->GetSchemaVersion(), meta->GetFileIdentity());
+        if (meta->IsBlogWalFile()) {
+          blob_file_addition.SetBlogWalFile(
+              meta->GetLogicalBodySize(),
+              meta->GetSharedMeta()->GetBlobCompressionCompatibilityName());
+        }
+        edit.AddBlobFile(std::move(blob_file_addition));
         if (meta->GetGarbageBlobCount() > 0) {
           edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
                                   meta->GetGarbageBlobBytes());

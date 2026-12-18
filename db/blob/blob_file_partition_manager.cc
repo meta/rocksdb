@@ -1034,7 +1034,7 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
       !IsBlogPayloadWithinFile(blob_idx.offset(), blob_idx.size(),
                                blob_reader->GetFileSize())) {
     // The cached reader saw the file before this blob was appended.
-    s = blob_file_cache->RefreshFileSize(blob_reader);
+    s = blob_file_cache->RefreshFileSize(blob_idx.file_number(), blob_reader);
     if (!s.ok()) {
       return s;
     }

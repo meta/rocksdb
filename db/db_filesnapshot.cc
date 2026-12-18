@@ -461,6 +461,22 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
     }
   }
 
+  uint64_t options_number = versions_->options_file_number();
+  if (options_number != 0) {
+    // A concurrent SetOptions() may otherwise delete this OPTIONS file before
+    // its size is read below, even when the caller has not disabled deletions.
+    DisableFileDeletionsWithLock().PermitUncheckedError();
+    // The snapshot starts here: the call may wait for a rename, releasing the
+    // mutex.
+    options_number = versions_->options_file_number();
+  }
+  const auto unlock = [&]() {
+    if (options_number != 0) {
+      --disable_delete_obsolete_files_;
+    }
+    mutex_.Unlock();
+  };
+
   // Make a set of all of the live table and blob files
   for (auto cfd : *versions_->GetColumnFamilySet()) {
     if (cfd->IsDropped()) {
@@ -543,7 +559,7 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   // drop; either way the checkpoint would silently omit it, violating the
   // caller's contract that the checkpoint contains the requested CFs.
   if (cf_subset && !unseen_include_cf_ids.empty()) {
-    mutex_.Unlock();
+    unlock();
     return Status::InvalidArgument(
         "Requested column family id was not live at checkpoint time");
   }
@@ -582,20 +598,13 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   if (cf_subset && !excluded_cf_ids->empty()) {
     Status manifest_s = versions_->GetManifestAppendBoundary(&manifest_size);
     if (!manifest_s.ok()) {
-      mutex_.Unlock();
+      unlock();
       return manifest_s;
     }
   }
-  const uint64_t options_number = versions_->options_file_number();
   const uint64_t min_log_num = MinLogNumberToKeep();
   // Ensure consistency with manifest for track_and_verify_wals_in_manifest
   const uint64_t max_log_num = cur_wal_number_;
-
-  if (options_number != 0) {
-    // A concurrent SetOptions() may otherwise delete this OPTIONS file before
-    // its size is read below, even when the caller has not disabled deletions.
-    DisableFileDeletionsWithLock().PermitUncheckedError();
-  }
   mutex_.Unlock();
 
   uint64_t options_size = 0;

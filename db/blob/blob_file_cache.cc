@@ -63,7 +63,7 @@ Status BlobFileCache::GetBlobFileReader(
   TypedHandle* handle = cache_.Lookup(key);
   if (handle) {
     *blob_file_reader = cache_.Guard(handle);
-    return Status::OK();
+    return CheckCachedReaderCoversMetadata(expected_meta, blob_file_reader);
   }
 
   TEST_SYNC_POINT("BlobFileCache::GetBlobFileReader:DoubleCheck");
@@ -74,7 +74,7 @@ Status BlobFileCache::GetBlobFileReader(
   handle = cache_.Lookup(key);
   if (handle) {
     *blob_file_reader = cache_.Guard(handle);
-    return Status::OK();
+    return CheckCachedReaderCoversMetadata(expected_meta, blob_file_reader);
   }
 
   assert(immutable_options_);
@@ -113,6 +113,29 @@ Status BlobFileCache::GetBlobFileReader(
   *blob_file_reader = cache_.Guard(handle);
 
   return Status::OK();
+}
+
+Status BlobFileCache::CheckCachedReaderCoversMetadata(
+    const SharedBlobFileMetaData* expected_meta,
+    CacheHandleGuard<BlobFileReader>* blob_file_reader) const {
+  if (expected_meta == nullptr || !expected_meta->IsBlogWalFile()) {
+    return Status::OK();
+  }
+  // A reader cached while the file was still the active WAL may have seen
+  // only part of the body that its promotion recorded.
+  BlobFileReader* const reader = blob_file_reader->GetValue();
+  const uint64_t logical_body_size = expected_meta->GetLogicalBodySize();
+  Status s;
+  if (reader->GetFileSize() < logical_body_size) {
+    s = RefreshFileSize(expected_meta->GetBlobFileNumber(), reader);
+    if (s.ok()) {
+      s = reader->VerifyCoversLogicalBodySize(logical_body_size);
+    }
+  }
+  if (!s.ok()) {
+    blob_file_reader->Reset();
+  }
+  return s;
 }
 
 Status BlobFileCache::OpenBlobFileReaderUncached(
@@ -188,19 +211,48 @@ Status BlobFileCache::OpenBlobFileReader(
     }
   }
 
-  // A number registered in the BlogFileRegistry names a live blog-format WAL
-  // holding blob records: never sealed as a blob file, and possibly still
-  // being appended to. It is wal_dir/NNNNNN.log, and the manager that decodes
-  // its blob records is the one registered with it.
+  // A blog-format WAL holding blob records is never sealed as a blob file:
+  // it stays in wal_dir (wal_dir/NNNNNN.log while a WAL, possibly still
+  // appended to; wal_dir/NNNNNN.blob after). A promoted one is known from its
+  // MANIFEST metadata; an unpromoted one only from the BlogFileRegistry,
+  // which also keeps every promoted one registered.
   const BlogFileRegistry* const blog_file_registry =
       blog_file_registry_.load(std::memory_order_acquire);
   const bool blog_wal_file =
-      blog_file_registry != nullptr && expected_meta == nullptr &&
-      blog_file_registry->IsBlogFile(blob_file.file_number);
+      expected_meta != nullptr
+          ? expected_meta->IsBlogWalFile()
+          : blog_file_registry != nullptr &&
+                blog_file_registry->IsBlogFile(blob_file.file_number);
   std::string file_path;
   if (blog_wal_file) {
-    file_path =
-        LogFileName(immutable_options_->GetWalDir(), blob_file.file_number);
+    if (blog_file_registry == nullptr) {
+      // Secondary instances, remote compaction workers, DB followers
+      // (OpenAsFollower()) and offline tools.
+      return Status::NotSupported(
+          "Blob file #" + std::to_string(blob_file.file_number) +
+          " is a WAL (blob_direct_write_v2), which this instance does not "
+          "read");
+    }
+    if (!blog_file_registry->IsBlogFile(blob_file.file_number)) {
+      return Status::Corruption("Blog WAL file #" +
+                                std::to_string(blob_file.file_number) +
+                                " recorded as a blob file is not registered");
+    }
+    file_path = blog_file_registry->GetPath(immutable_options_->GetWalDir(),
+                                            blob_file.file_number);
+    uint64_t logical_body_size = 0;
+    if (file_options.use_direct_reads && expected_meta == nullptr &&
+        !blog_file_registry->GetLogicalBodySize(blob_file.file_number,
+                                                &logical_body_size)) {
+      // The final body size is not known yet: the file is the active WAL, or
+      // a WAL that recovery is still replaying. The active WAL is typically
+      // appended to through the page cache, where a direct read would first
+      // write back the dirty range it covers. DBImpl::SwitchMemtable() evicts
+      // the reader of a former active WAL once its body is final; the rename
+      // to NNNNNN.blob (DBImpl::RenameFormerBlogWals()) evicts the reader of
+      // a former active WAL and that of a replayed WAL alike.
+      file_options.use_direct_reads = false;
+    }
   } else {
     const std::vector<DbPath>& cf_paths = immutable_options_->cf_paths;
     assert(!cf_paths.empty());
@@ -214,6 +266,19 @@ Status BlobFileCache::OpenBlobFileReader(
       open_read_options, file_options, blob_file.file_number, file_path,
       blog_wal_file, configured_compression_manager,
       /*skip_footer_validation=*/blog_wal_file, blob_file_reader);
+  if (blog_wal_file && (s.IsNotFound() || s.IsPathNotFound())) {
+    // Renamed from NNNNNN.log to NNNNNN.blob since the path was resolved:
+    // try the other name.
+    const std::string& wal_dir = immutable_options_->GetWalDir();
+    const std::string log_path = LogFileName(wal_dir, blob_file.file_number);
+    file_path = file_path == log_path
+                    ? BlobFileName(wal_dir, blob_file.file_number)
+                    : log_path;
+    s = OpenAndFinishBlobFileReader(
+        read_options, file_options, blob_file.file_number, file_path,
+        blog_wal_file, configured_compression_manager,
+        /*skip_footer_validation=*/true, blob_file_reader);
+  }
   // A file with MANIFEST metadata is expected to be sealed, so a footer
   // validation failure stands; the footer-skip retry is only for blob files
   // without metadata (e.g. in-flight direct-write files).
@@ -230,6 +295,11 @@ Status BlobFileCache::OpenBlobFileReader(
                 expected_meta->GetPhysicalBlobFileSize(),
                 expected_meta->GetSchemaVersion(),
                 expected_meta->GetFileIdentity());
+    if (s.ok() && blog_wal_file) {
+      s = (*blob_file_reader)
+              ->VerifyCoversLogicalBodySize(
+                  expected_meta->GetLogicalBodySize());
+    }
   }
   if (!s.ok()) {
     // Leave the output empty on failure, matching BlobFileReader::Create.
@@ -370,10 +440,19 @@ Status BlobFileCache::RefreshBlobFileReader(
   return Status::OK();
 }
 
-Status BlobFileCache::RefreshFileSize(BlobFileReader* blob_file_reader) const {
+Status BlobFileCache::RefreshFileSize(uint64_t blob_file_number,
+                                      BlobFileReader* blob_file_reader) const {
   assert(blob_file_reader != nullptr);
   assert(immutable_options_);
-  return blob_file_reader->RefreshFileSize(immutable_options_->fs.get());
+  const BlogFileRegistry* const blog_file_registry =
+      blog_file_registry_.load(std::memory_order_acquire);
+  // No path I/O for a file that no longer grows (and may be renamed).
+  return blob_file_reader->RefreshFileSize(
+      immutable_options_->fs.get(), [&](uint64_t* final_size) {
+        return blog_file_registry != nullptr &&
+               blog_file_registry->GetLogicalBodySize(blob_file_number,
+                                                      final_size);
+      });
 }
 
 void BlobFileCache::Evict(uint64_t blob_file_number) {

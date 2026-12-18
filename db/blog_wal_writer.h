@@ -92,6 +92,9 @@ class BlogWalWriter final : public WalWriter {
   SequenceNumber GetLastSeqnoRecorded() const override;
   uint64_t GetVerificationSize() const override;
 
+  // The header this writer writes (or wrote) at the start of the file.
+  const BlogFileHeader& header() const { return header_; }
+
  private:
   friend class BlogWriterTest;
 

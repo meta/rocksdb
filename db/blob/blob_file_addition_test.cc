@@ -9,6 +9,8 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "db/blog/blog_format.h"
 #include "rocksdb/slice.h"
@@ -95,6 +97,85 @@ TEST_F(BlobFileAdditionTest, NonLegacyFormatDescriptorAndPhysicalSize) {
   ASSERT_EQ(blob_file_addition.GetFileIdentity(), file_identity);
 
   TestEncodeDecode(blob_file_addition);
+}
+
+TEST_F(BlobFileAdditionTest, BlogWalFile) {
+  const std::string file_identity("0123456789", kBlobFileIdentitySize);
+  for (const std::string& blob_compression_compatibility_name :
+       {std::string(), std::string("SomeCompressionManager")}) {
+    BlobFileAddition blob_file_addition(
+        /*blob_file_number=*/42, /*total_blob_count=*/3,
+        /*total_blob_bytes=*/3000, /*checksum_method=*/"",
+        /*checksum_value=*/"", /*physical_blob_file_size=*/0,
+        kBlogCurrentSchemaVersion, file_identity);
+    ASSERT_FALSE(blob_file_addition.IsBlogWalFile());
+    blob_file_addition.SetBlogWalFile(/*logical_body_size=*/4096,
+                                      blob_compression_compatibility_name);
+    ASSERT_TRUE(blob_file_addition.IsBlogWalFile());
+    ASSERT_EQ(blob_file_addition.GetLogicalBodySize(), 4096);
+    ASSERT_EQ(blob_file_addition.GetBlobCompressionCompatibilityName(),
+              blob_compression_compatibility_name);
+    TestEncodeDecode(blob_file_addition);
+  }
+}
+
+TEST_F(BlobFileAdditionTest, BlogWalFileDecodeErrors) {
+  constexpr uint32_t kPhysicalBlobFileSizeTag = 1;
+  constexpr uint32_t kFormatDescriptorTag = 1 << 6;
+  constexpr uint32_t kBlogWalFileTag = (1 << 6) + 1;
+  std::string format_descriptor;
+  format_descriptor.push_back(static_cast<char>(kBlogCurrentSchemaVersion));
+  format_descriptor.append("0123456789", kBlobFileIdentitySize);
+  auto blog_wal_file_field = [](uint64_t logical_body_size) {
+    std::string field;
+    PutVarint64(&field, logical_body_size);
+    PutLengthPrefixedSlice(&field, "SomeCompressionManager");
+    return field;
+  };
+  auto physical_size_field = []() {
+    std::string field;
+    PutVarint64(&field, 5000);
+    return field;
+  };
+  struct Case {
+    const char* name;
+    std::vector<std::pair<uint32_t, std::string>> fields;
+  };
+  const std::vector<Case> cases = {
+      {"no format descriptor", {{kBlogWalFileTag, blog_wal_file_field(4096)}}},
+      {"duplicate",
+       {{kFormatDescriptorTag, format_descriptor},
+        {kBlogWalFileTag, blog_wal_file_field(4096)},
+        {kBlogWalFileTag, blog_wal_file_field(4096)}}},
+      {"zero body size",
+       {{kFormatDescriptorTag, format_descriptor},
+        {kBlogWalFileTag, blog_wal_file_field(0)}}},
+      {"malformed",
+       {{kFormatDescriptorTag, format_descriptor},
+        {kBlogWalFileTag, blog_wal_file_field(4096) + "x"}}},
+      {"physical size after",
+       {{kFormatDescriptorTag, format_descriptor},
+        {kBlogWalFileTag, blog_wal_file_field(4096)},
+        {kPhysicalBlobFileSizeTag, physical_size_field()}}},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    std::string encoded;
+    PutVarint64(&encoded, /*blob_file_number=*/42);
+    PutVarint64(&encoded, /*total_blob_count=*/3);
+    PutVarint64(&encoded, /*total_blob_bytes=*/3000);
+    PutLengthPrefixedSlice(&encoded, Slice());
+    PutLengthPrefixedSlice(&encoded, Slice());
+    for (const auto& [tag, value] : c.fields) {
+      PutVarint32(&encoded, tag);
+      PutLengthPrefixedSlice(&encoded, value);
+    }
+    PutVarint32(&encoded, 0);
+    BlobFileAddition blob_file_addition;
+    Slice input(encoded);
+    const Status s = blob_file_addition.DecodeFrom(&input);
+    ASSERT_EQ(s.code(), Status::Code::kCorruption) << s.ToString();
+  }
 }
 
 TEST_F(BlobFileAdditionTest, DecodeErrors) {
@@ -241,7 +322,8 @@ TEST_F(BlobFileAdditionTest, ForwardIncompatibleCustomField) {
       "BlobFileAddition::EncodeTo::CustomFields", [&](void* arg) {
         std::string* output = static_cast<std::string*>(arg);
 
-        constexpr uint32_t forward_incompatible_tag = (1 << 6) + 1;
+        // Not assigned to any field.
+        constexpr uint32_t forward_incompatible_tag = (1 << 6) + 31;
         PutVarint32(output, forward_incompatible_tag);
 
         PutLengthPrefixedSlice(output, "foobar");

@@ -87,6 +87,41 @@ Status DecodeFormatDescriptor(Slice* input, uint8_t* schema_version,
   return Status::OK();
 }
 
+Status DecodeBlogWalFile(Slice* input, BlobFileAddition* blob_file_addition) {
+  assert(input != nullptr);
+  assert(blob_file_addition != nullptr);
+
+  if (blob_file_addition->IsBlogWalFile()) {
+    return Status::Corruption("BlobFileAddition",
+                              "Duplicate blog WAL file field");
+  }
+
+  uint64_t logical_body_size = 0;
+  Slice blob_compression_compatibility_name;
+  if (!GetVarint64(input, &logical_body_size) ||
+      !GetLengthPrefixedSlice(input, &blob_compression_compatibility_name) ||
+      !input->empty()) {
+    return Status::Corruption("BlobFileAddition",
+                              "Malformed blog WAL file field");
+  }
+  if (logical_body_size == 0) {
+    return Status::Corruption("BlobFileAddition",
+                              "Blog WAL file with zero logical body size");
+  }
+  if (blob_file_addition->GetSchemaVersion() == kLegacyBlobFileSchemaVersion ||
+      blob_file_addition->GetPhysicalBlobFileSize() != 0 ||
+      !blob_file_addition->GetChecksumMethod().empty()) {
+    return Status::Corruption(
+        "BlobFileAddition",
+        "Blog WAL file field requires a preceding blog format descriptor and "
+        "no physical size or checksum");
+  }
+
+  blob_file_addition->SetBlogWalFile(
+      logical_body_size, blob_compression_compatibility_name.ToString());
+  return Status::OK();
+}
+
 Status ValidateDecodedBlobFileAddition(
     const BlobFileAddition& blob_file_addition) {
   if (blob_file_addition.GetPhysicalBlobFileSize() != 0 &&
@@ -106,6 +141,11 @@ Status ValidateDecodedBlobFileAddition(
   if (blob_file_addition.GetFileIdentity().size() != kBlobFileIdentitySize) {
     return Status::Corruption("BlobFileAddition",
                               "Malformed blob file identity length");
+  }
+  if (blob_file_addition.IsBlogWalFile() &&
+      blob_file_addition.GetPhysicalBlobFileSize() != 0) {
+    return Status::Corruption(
+        "BlobFileAddition", "Blog WAL file cannot carry a physical file size");
   }
 
   return Status::OK();
@@ -127,6 +167,7 @@ enum BlobFileAddition::CustomFieldTags : uint32_t {
 
   // Add forward incompatible fields here
   kFormatDescriptor = 1 << 6,
+  kBlogWalFile,
 };
 
 void BlobFileAddition::EncodeTo(std::string* output) const {
@@ -149,6 +190,16 @@ void BlobFileAddition::EncodeTo(std::string* output) const {
     encoded_format_descriptor.push_back(lossless_cast<char>(schema_version_));
     encoded_format_descriptor.append(file_identity_);
     PutLengthPrefixedSlice(output, encoded_format_descriptor);
+  }
+
+  // After the format descriptor, which decoding it requires.
+  if (IsBlogWalFile()) {
+    PutVarint32(output, kBlogWalFile);
+    std::string encoded_blog_wal_file;
+    PutVarint64(&encoded_blog_wal_file, logical_body_size_);
+    PutLengthPrefixedSlice(&encoded_blog_wal_file,
+                           blob_compression_compatibility_name_);
+    PutLengthPrefixedSlice(output, encoded_blog_wal_file);
   }
 
   // Encode any custom fields here. The format to use is a Varint32 tag (see
@@ -222,6 +273,14 @@ Status BlobFileAddition::DecodeFrom(Slice* input) {
       continue;
     }
 
+    if (custom_field_tag == kBlogWalFile) {
+      Status s = DecodeBlogWalFile(&custom_field_value, this);
+      if (!s.ok()) {
+        return s;
+      }
+      continue;
+    }
+
     if (custom_field_tag & kForwardIncompatibleMask) {
       return Status::Corruption(
           class_name, "Forward incompatible custom field encountered");
@@ -257,7 +316,10 @@ bool operator==(const BlobFileAddition& lhs, const BlobFileAddition& rhs) {
          lhs.GetChecksumValue() == rhs.GetChecksumValue() &&
          lhs.GetPhysicalBlobFileSize() == rhs.GetPhysicalBlobFileSize() &&
          lhs.GetSchemaVersion() == rhs.GetSchemaVersion() &&
-         lhs.GetFileIdentity() == rhs.GetFileIdentity();
+         lhs.GetFileIdentity() == rhs.GetFileIdentity() &&
+         lhs.GetLogicalBodySize() == rhs.GetLogicalBodySize() &&
+         lhs.GetBlobCompressionCompatibilityName() ==
+             rhs.GetBlobCompressionCompatibilityName();
 }
 
 bool operator!=(const BlobFileAddition& lhs, const BlobFileAddition& rhs) {
@@ -282,6 +344,12 @@ std::ostream& operator<<(std::ostream& os,
        << " file_identity: "
        << Slice(blob_file_addition.GetFileIdentity()).ToString(/* hex */ true);
   }
+  if (blob_file_addition.IsBlogWalFile()) {
+    os << " blog_wal_file_logical_body_size: "
+       << blob_file_addition.GetLogicalBodySize()
+       << " blob_compression_compatibility_name: "
+       << blob_file_addition.GetBlobCompressionCompatibilityName();
+  }
 
   return os;
 }
@@ -302,6 +370,12 @@ JSONWriter& operator<<(JSONWriter& jw,
     jw << "SchemaVersion" << uint32_t{blob_file_addition.GetSchemaVersion()}
        << "FileIdentity"
        << Slice(blob_file_addition.GetFileIdentity()).ToString(/* hex */ true);
+  }
+  if (blob_file_addition.IsBlogWalFile()) {
+    jw << "BlogWalFileLogicalBodySize"
+       << blob_file_addition.GetLogicalBodySize()
+       << "BlobCompressionCompatibilityName"
+       << blob_file_addition.GetBlobCompressionCompatibilityName();
   }
 
   return jw;

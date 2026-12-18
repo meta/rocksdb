@@ -17,6 +17,7 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+class ColumnFamilyData;
 class ColumnFamilySet;
 class DBImpl;
 class WalWriter;
@@ -87,10 +88,15 @@ class BlogBlobSeparator {
  private:
   class Transformer;
 
-  const BlogBlobColumnFamilySettings* GetSettings(uint32_t column_family_id);
+  // Sets `*column_family` to the column family `column_family_id` (null if
+  // none).
+  const BlogBlobColumnFamilySettings* GetSettings(
+      uint32_t column_family_id, ColumnFamilyData** column_family);
   // Writes `value` as a blob record and encodes its BlobIndex into
-  // `blob_index`.
-  Status WriteBlob(const BlogBlobColumnFamilySettings& settings,
+  // `blob_index`. `cfd` is the column family of the entry, whose memtable the
+  // write group inserts into, and `settings` its settings.
+  Status WriteBlob(ColumnFamilyData* cfd,
+                   const BlogBlobColumnFamilySettings& settings,
                    const Slice& value, std::string* blob_index);
   Status AppendPut(WriteBatch* batch, uint32_t column_family_id,
                    const Slice& key, const Slice& value, bool* separated);
@@ -109,6 +115,8 @@ class BlogBlobSeparator {
   uint32_t cached_cf_id_ = 0;
   bool has_cached_settings_ = false;
   const BlogBlobColumnFamilySettings* cached_settings_ = nullptr;
+  // The column family of `cached_settings_` while they are non-null.
+  ColumnFamilyData* cached_cfd_ = nullptr;
   std::string blob_index_buf_;
   std::string entity_buf_;
 };

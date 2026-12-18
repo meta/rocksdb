@@ -18,6 +18,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class BlobIndex;
 struct ParsedInternalKey;
+class BlogFileRegistry;
 class Slice;
 class VersionStorageInfo;
 
@@ -109,6 +110,13 @@ class BlobGarbageMeter {
                             BlobFileSchemaVersions blob_file_schema_versions =
                                 BlobFileSchemaVersions());
 
+  // Sizes references to files missing from the schema versions it was
+  // given by their schema version in `blog_file_registry`, if registered
+  // there, looked up once per file.
+  void SetBlogFileRegistry(const BlogFileRegistry* blog_file_registry) {
+    blog_file_registry_ = blog_file_registry;
+  }
+
   Status ProcessInFlow(const Slice& key, const Slice& value);
   Status ProcessOutFlow(const Slice& key, const Slice& value);
 
@@ -133,6 +141,7 @@ class BlobGarbageMeter {
     BlobGarbageMeter meter(/*use_blog_format=*/false,
                            blob_file_schema_versions_);
     meter.default_blob_file_schema_version_ = default_blob_file_schema_version_;
+    meter.blog_file_registry_ = blog_file_registry_;
     return meter;
   }
 
@@ -154,6 +163,7 @@ class BlobGarbageMeter {
                                      const Slice& value, bool is_inflow);
 
   uint8_t default_blob_file_schema_version_;
+  const BlogFileRegistry* blog_file_registry_ = nullptr;
   BlobFileSchemaVersions blob_file_schema_versions_;
   std::unordered_map<uint64_t, BlobInOutFlow> flows_;
 };

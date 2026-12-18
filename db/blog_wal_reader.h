@@ -32,7 +32,7 @@ class SequentialFileReader;
 class StreamingUncompress;
 
 // Sets `*manager` (if not null) to the manager that decodes the blob records
-// of `file_name`, a blog-format WAL whose header
+// of `file_name`, a blog-format WAL or WAL-backed blob file whose header
 // declares `declared_name` as its BlobCompressionCompatibilityName: null if
 // it declares none, the built-in manager if it declares that one. Any other
 // name returns NotSupported: blob_direct_write_v2 compresses blob records
@@ -86,6 +86,8 @@ class BlogWalReader final : public WalReader {
     return blob_compression_compatibility_name_;
   }
   bool HasReadBlobRecords() const override { return read_blob_records_; }
+  Slice GetFileIdentity() const override { return file_identity_; }
+  uint8_t GetSchemaVersion() const override { return schema_version_; }
 
  private:
   // Outcome requested by a record handler: stop replay (ReadRecord returns
@@ -193,6 +195,8 @@ class BlogWalReader final : public WalReader {
   UnorderedMap<uint32_t, size_t> recorded_cf_to_ts_sz_;
   // Set from the header once it is accepted.
   std::string blob_compression_compatibility_name_;
+  std::string file_identity_;
+  uint8_t schema_version_ = 0;
   std::string uncompressed_record_;
   // Set when the header declares cross-record streaming compression.
   std::unique_ptr<StreamingUncompress> streaming_uncompress_;
