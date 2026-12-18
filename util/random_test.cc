@@ -16,6 +16,18 @@
 
 using ROCKSDB_NAMESPACE::Random;
 
+TEST(RandomTest, SeedEqualToModulus) {
+  Random from_constructor(0x7fffffff);
+  Random from_reset(42);
+  from_reset.Reset(0xffffffff);
+  Random expected(1);
+  for (int i = 0; i < 3; ++i) {
+    const uint32_t next = expected.Next();
+    EXPECT_EQ(next, from_constructor.Next());
+    EXPECT_EQ(next, from_reset.Next());
+  }
+}
+
 TEST(RandomTest, Uniform) {
   const int average = 20;
   for (uint32_t seed : {0, 1, 2, 37, 4096}) {
