@@ -887,7 +887,8 @@ struct AdvancedColumnFamilyOptions {
   //
   // FIFO: Files with all keys older than TTL will be deleted. TTL is only
   //    supported if option max_open_files is set to -1. With table formats
-  //    other than block based table, a file's age comes from its creation
+  //    that do not record file times in table properties (see
+  //    `periodic_compaction_seconds`), a file's age comes from its creation
   //    time in the MANIFEST. So a file that FIFO rewrites (intra-L0 or
   //    temperature change compaction) counts from the rewrite, and a file
   //    without a creation time (such as one written before RocksDB 6.6) stops
@@ -942,8 +943,9 @@ struct AdvancedColumnFamilyOptions {
   // files using old format.
   //
   // A file's age is computed from its file_creation_time or, if that is not
-  // known, its oldest_ancestor_time. Both are recorded in the MANIFEST, and
-  // block based tables also store them in table properties. If neither is
+  // known, its oldest_ancestor_time. Both are recorded in the MANIFEST. Block
+  // based tables, and external tables whose implementation keeps RocksDB's
+  // properties block, also store them in table properties. If neither is
   // known, the age is based on the file's last modified time (given by the
   // underlying Env).
   //

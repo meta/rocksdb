@@ -1104,7 +1104,7 @@ full_external_table_params = {
     # WAL-disabled WBWI state can be lost on a crash before the ingested
     # memtable is flushed, which the expected-state recovery cannot reconstruct.
     "ingest_wbwi_one_in": 0,
-    # Full external tables do not persist sequence-number-to-time mappings.
+    # Time-based tiering is not yet validated with full external tables.
     "preclude_last_level_data_seconds": 0,
     "preserve_internal_time_seconds": 0,
     # Remote-compaction workers reconstruct factories by name, but this test

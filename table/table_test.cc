@@ -9786,6 +9786,88 @@ TEST_F(ExternalTableTest, ApproximateSizesCappedAtFileSize) {
   EXPECT_EQ(size, 0);
 }
 
+// Flush and compaction outputs record the file-time table properties, which
+// survive reopening and are what RepairDB() restores to the MANIFEST.
+TEST_F(ExternalTableTest, FullModeRecordsFileTimes) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+  int64_t start_time = 0;
+  ASSERT_OK(env_->GetCurrentTime(&start_time));
+
+  // Checks every live file's time properties against its MANIFEST times.
+  const auto check_file_times = [&](size_t expected_num_files) {
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(files.size(), expected_num_files);
+    for (const LiveFileMetaData& file : files) {
+      SCOPED_TRACE(file.relative_filename);
+      const auto iter =
+          properties.find(file.directory + "/" + file.relative_filename);
+      ASSERT_NE(iter, properties.end());
+      const TableProperties& file_properties = *iter->second;
+      EXPECT_GT(file.oldest_ancester_time, 0);
+      EXPECT_EQ(file_properties.oldest_ancestor_time,
+                file.oldest_ancester_time);
+      EXPECT_GE(file_properties.file_creation_time, start_time);
+      EXPECT_GE(file_properties.newest_key_time, start_time);
+    }
+  };
+
+  // Overlapping files, so that compaction rewrites them instead of moving.
+  ASSERT_OK(Put("a", "1"));
+  ASSERT_OK(Put("c", "3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "2"));
+  ASSERT_OK(Flush());
+  check_file_times(/*expected_num_files=*/2);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  check_file_times(/*expected_num_files=*/1);
+  Reopen(options);
+  check_file_times(/*expected_num_files=*/1);
+  Close();
+  ASSERT_OK(RepairDB(dbname_, options));
+  Reopen(options);
+  check_file_times(/*expected_num_files=*/1);
+  ASSERT_EQ(Get("a"), "1");
+  ASSERT_EQ(Get("b"), "2");
+  ASSERT_EQ(Get("c"), "3");
+}
+
+TEST_F(ExternalTableTest, BasicModeRecordsFileCreationTime) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  Reopen(options);
+  int64_t start_time = 0;
+  ASSERT_OK(env_->GetCurrentTime(&start_time));
+  const std::string file_path = dbname_ + "/external.immutable";
+  SstFileWriter writer(EnvOptions(options), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put("a", "1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  EXPECT_GE(properties.begin()->second->file_creation_time, start_time);
+}
+
 TEST_F(ExternalTableTest, FullModePropagatesCollectorCompactionMark) {
   if (encrypted_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
