@@ -433,12 +433,17 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
     }
   }
 
-  bool is_block_based_table = (result.table_factory->IsInstanceOf(
-      TableFactory::kBlockBasedTableName()));
+  // The 30-day defaults of ttl and periodic_compaction_seconds apply to the
+  // table formats that record file times, as block-based tables do. Other
+  // formats get no time-based compactions unless they set one.
+  const bool records_file_times =
+      result.table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName()) ||
+      result.table_factory->IsFileTimeRecordingSupported();
 
   const uint64_t kAdjustedTtl = 30 * 24 * 60 * 60;
   if (result.ttl == kDefaultTtl) {
-    if (is_block_based_table) {
+    if (records_file_times) {
       // FIFO also requires max_open_files=-1, which is checked in
       // ValidateOptions().
       result.ttl = kAdjustedTtl;
@@ -452,12 +457,12 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
     if ((result.compaction_filter != nullptr ||
          result.compaction_filter_factory != nullptr) &&
         result.periodic_compaction_seconds == kDefaultPeriodicCompSecs &&
-        is_block_based_table) {
+        records_file_times) {
       result.periodic_compaction_seconds = kAdjustedPeriodicCompSecs;
     }
   } else if (result.compaction_style == kCompactionStyleUniversal) {
     if (result.periodic_compaction_seconds == kDefaultPeriodicCompSecs &&
-        is_block_based_table) {
+        records_file_times) {
       result.periodic_compaction_seconds = kAdjustedPeriodicCompSecs;
     }
   } else if (result.compaction_style == kCompactionStyleFIFO) {

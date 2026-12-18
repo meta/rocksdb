@@ -1209,7 +1209,8 @@ class ExternalTableFactoryAdapter : public TableFactory {
       std::shared_ptr<ExternalTableFactoryBase<Mode>> inner)
       : inner_(std::move(inner)),
         supports_range_deletions_(inner_->IsDeleteRangeSupported()),
-        supports_table_builder_(inner_->IsTableBuilderSupported()) {
+        supports_table_builder_(inner_->IsTableBuilderSupported()),
+        supports_file_time_recording_(inner_->IsFileTimeRecordingSupported()) {
     RegisterOptions(&options_,
                     &GetExternalTableFactoryAdapterOptionsTypeInfo());
   }
@@ -1228,6 +1229,10 @@ class ExternalTableFactoryAdapter : public TableFactory {
 
   bool IsRecordCountSupported() const override { return true; }
 
+  bool IsFileTimeRecordingSupported() const override {
+    return supports_file_time_recording_;
+  }
+
   bool IsInstanceOf(const std::string& name) const override {
     return name == kClassName() || TableFactory::IsInstanceOf(name);
   }
@@ -1240,6 +1245,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
     if (status.ok()) {
       supports_range_deletions_ = inner_->IsDeleteRangeSupported();
       supports_table_builder_ = inner_->IsTableBuilderSupported();
+      supports_file_time_recording_ = inner_->IsFileTimeRecordingSupported();
     }
     return status;
   }
@@ -1344,6 +1350,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
   // holding the DB mutex.
   bool supports_range_deletions_;
   bool supports_table_builder_;
+  bool supports_file_time_recording_;
 };
 
 template <ExternalTableMode Mode>
