@@ -151,6 +151,8 @@ class DBErrorHandlingFSTest : public DBTestBase {
     SyncPoint::GetInstance()->DisableProcessing();
   }
 
+  void CheckFatalRecoveryErrorOverrideAllowsRetryAndRecovery(bool clear_to_ok);
+
   std::shared_ptr<FaultInjectionTestFS> fault_fs_;
   std::unique_ptr<Env> fault_env_;
 };
@@ -2751,6 +2753,8 @@ class DBManifestErrorQuarantineTest : public DBErrorHandlingFSTest {
   }
 
   void CheckDirectClearWritesNewManifest(bool set_options_between);
+  void CheckFatalManifestWriteErrorOverrideAllowsRetryAndRecovery(
+      bool direct_clear);
   void CheckRecoveryReportsOwnManifestWriteError(bool automatic);
   void CheckCompactionCommitReportsOwnError(bool compact_files);
 
@@ -3448,6 +3452,146 @@ TEST_F(DBManifestErrorQuarantineTest, DirectClearStopsOnFatalManifestError) {
   EXPECT_EQ("val1", Get(Key(1)));
   EXPECT_EQ("val2", Get(Key(2)));
   Destroy(options);
+}
+
+// During SstFileManager-driven recovery (either direct-clear from a soft
+// NoSpace error or ResumeImpl() from a hard NoSpace error), if creating the
+// replacement MANIFEST fails with an IOStatus carrying kFatalError and an
+// EventListener downgrades *bg_error to kHardError, RecoverFromBGError() must
+// cap its returned severity to bg_error_.severity() so SstFileManagerImpl
+// retries instead of dropping the DB while recovery_in_prog_ remains true.
+void DBManifestErrorQuarantineTest::
+    CheckFatalManifestWriteErrorOverrideAllowsRetryAndRecovery(
+        bool direct_clear) {
+  if (mem_env_ != nullptr) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mock environment");
+    return;
+  }
+
+  class DowngradeManifestErrorListener : public EventListener {
+   public:
+    explicit DowngradeManifestErrorListener(FaultInjectionTestFS* fault_fs)
+        : fault_fs_(fault_fs) {}
+
+    void OnBackgroundError(BackgroundErrorReason reason,
+                           Status* bg_error) override {
+      if (reason == BackgroundErrorReason::kManifestWrite &&
+          bg_error->severity() >= Status::Severity::kFatalError) {
+        fault_fs_->SetFilesystemActive(true);
+        handled_fatal_manifest_error_.store(true);
+        *bg_error = Status(*bg_error, Status::Severity::kHardError);
+      }
+    }
+
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      EXPECT_FALSE(bg_error.ok());
+    }
+
+    void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+      if (info.new_bg_error.ok()) {
+        recovery_succeeded_.Set();
+      }
+    }
+
+    bool HandledFatalManifestError() const {
+      return handled_fatal_manifest_error_.load();
+    }
+    bool WaitForRecovery() { return recovery_succeeded_.Wait(); }
+
+   private:
+    FaultInjectionTestFS* fault_fs_;
+    std::atomic<bool> handled_fatal_manifest_error_{false};
+    TestEvent recovery_succeeded_;
+  };
+
+  std::shared_ptr<DowngradeManifestErrorListener> listener =
+      std::make_shared<DowngradeManifestErrorListener>(fault_fs_.get());
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.listeners.emplace_back(listener);
+  options.sst_file_manager.reset(NewSstFileManager(fault_env_.get()));
+  ASSERT_NO_FATAL_FAILURE(OpenWithTwoL0Files(options));
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NO_FATAL_FAILURE(FailPromoteL0());
+  const uint64_t old_manifest = dbfull()->TEST_Current_Manifest_FileNo();
+
+  std::atomic<int> recovery_attempts{0};
+  ThreadHold first_attempt;
+  TestEvent second_attempt;
+  Defer cleanup([this, &first_attempt]() {
+    first_attempt.Release();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+  });
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "SstFileManagerImpl::ErrorCleared", [&](void*) {
+        const int attempt = recovery_attempts.fetch_add(1);
+        if (attempt == 0) {
+          first_attempt.Hold();
+        } else if (attempt == 1) {
+          second_attempt.Set();
+        }
+      });
+
+  IOStatus fatal_manifest_err = status_to_io_status(
+      Status(IOStatus::IOError("Fatal replacement manifest error"),
+             Status::Severity::kFatalError));
+  ASSERT_EQ(Status::Severity::kFatalError, fatal_manifest_err.severity());
+  fault_fs_->SetFilesystemActive(false, fatal_manifest_err);
+
+  if (direct_clear) {
+    dbfull()->TEST_SetBGError(IOStatus::NoSpace("injected compaction error"),
+                              BackgroundErrorReason::kCompaction);
+  } else {
+    dbfull()->TEST_SetBGError(IOStatus::NoSpace("injected flush error"),
+                              BackgroundErrorReason::kFlush);
+  }
+
+  ASSERT_TRUE(first_attempt.WaitUntilHeld());
+  ASSERT_TRUE(listener->HandledFatalManifestError());
+  const Status bg_err = dbfull()->TEST_GetBGError();
+  EXPECT_EQ(Status::Code::kIOError, bg_err.code()) << bg_err.ToString();
+  EXPECT_EQ(Status::Severity::kHardError, bg_err.severity());
+  const Status recovery_err = dbfull()->TEST_GetRecoveryError();
+  EXPECT_EQ(Status::Code::kIOError, recovery_err.code())
+      << recovery_err.ToString();
+  EXPECT_EQ(Status::Severity::kHardError, recovery_err.severity());
+  ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+
+  first_attempt.Release();
+  ASSERT_TRUE(listener->WaitForRecovery());
+  ASSERT_TRUE(second_attempt.Wait());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+  EXPECT_TRUE(GetQuarantine().empty());
+  EXPECT_GT(dbfull()->TEST_Current_Manifest_FileNo(), old_manifest);
+  ASSERT_OK(Put(Key(3), "val3"));
+  ASSERT_OK(db_->Close());
+
+  ReopenAndCheckTwoL0FilesData(options);
+}
+
+TEST_F(DBManifestErrorQuarantineTest,
+       DirectClearFatalManifestErrorLoweredByListenerAllowsRetryAndRecovery) {
+  CheckFatalManifestWriteErrorOverrideAllowsRetryAndRecovery(
+      /*direct_clear=*/true);
+}
+
+TEST_F(DBManifestErrorQuarantineTest,
+       ResumeFatalManifestErrorLoweredByListenerAllowsRetryAndRecovery) {
+  CheckFatalManifestWriteErrorOverrideAllowsRetryAndRecovery(
+      /*direct_clear=*/false);
 }
 
 // The direct clear writes a new MANIFEST and runs a purge, and both release
@@ -8596,6 +8740,310 @@ TEST_F(DBErrorHandlingFSTest, AtomicFlushErrorRecoveryTwoCFs) {
   ASSERT_EQ("v0b", Get(0, Key(1)));
   ASSERT_EQ("v1", Get(1, Key(0)));
   Close();
+}
+
+// During SstFileManager-driven recovery from a hard NoSpace error, if a
+// recovery flush hits a fatal I/O error and EventListener::OnBackgroundError()
+// either downgrades it to a non-fatal kHardError or clears it to Status::OK(),
+// recovery_error_ must remain non-OK with non-fatal severity so
+// WaitForFlushMemTables() does not hang, SstFileManagerImpl retries, and
+// automatic recovery succeeds.
+void DBErrorHandlingFSTest::
+    CheckFatalRecoveryErrorOverrideAllowsRetryAndRecovery(bool clear_to_ok) {
+  if (mem_env_ != nullptr) {
+    ROCKSDB_GTEST_SKIP("Test requires non-mock environment");
+    return;
+  }
+
+  class OverrideFatalErrorListener : public EventListener {
+   public:
+    OverrideFatalErrorListener(FaultInjectionTestFS* fault_fs, bool clear_to_ok)
+        : fault_fs_(fault_fs), clear_to_ok_(clear_to_ok) {}
+
+    void OnBackgroundError(BackgroundErrorReason reason,
+                           Status* bg_error) override {
+      if (reason == BackgroundErrorReason::kFlush ||
+          reason == BackgroundErrorReason::kFlushNoWAL) {
+        fault_fs_->SetFilesystemActive(true);
+        if (bg_error->severity() >= Status::Severity::kFatalError) {
+          handled_fatal_error_.store(true);
+          if (clear_to_ok_) {
+            *bg_error = Status::OK();
+          } else {
+            *bg_error = Status(*bg_error, Status::Severity::kHardError);
+          }
+        }
+      }
+    }
+
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      EXPECT_FALSE(bg_error.ok());
+    }
+
+    void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+      if (info.new_bg_error.ok()) {
+        recovery_succeeded_.Set();
+      }
+    }
+
+    bool HandledFatalError() const { return handled_fatal_error_.load(); }
+    bool WaitForRecovery() { return recovery_succeeded_.Wait(); }
+
+   private:
+    FaultInjectionTestFS* fault_fs_;
+    const bool clear_to_ok_;
+    std::atomic<bool> handled_fatal_error_{false};
+    TestEvent recovery_succeeded_;
+  };
+
+  std::shared_ptr<OverrideFatalErrorListener> listener =
+      std::make_shared<OverrideFatalErrorListener>(fault_fs_.get(),
+                                                   clear_to_ok);
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.listeners.emplace_back(listener);
+  options.sst_file_manager.reset(NewSstFileManager(fault_env_.get()));
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put(Key(1), "val1"));
+
+  std::atomic<int> flush_attempt{0};
+  std::atomic<int> recovery_attempts{0};
+  ThreadHold first_attempt;
+  TestEvent second_attempt;
+  Defer cleanup([this, &first_attempt]() {
+    first_attempt.Release();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+  });
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeFinishBuildTable", [&](void*) {
+        const int attempt = flush_attempt.fetch_add(1);
+        if (attempt == 0) {
+          fault_fs_->SetFilesystemActive(false, IOStatus::NoSpace("No space"));
+        } else if (attempt == 1) {
+          fault_fs_->SetFilesystemActive(
+              false, IOStatus::IOError("Fatal recovery flush error"));
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "SstFileManagerImpl::ErrorCleared", [&](void*) {
+        const int attempt = recovery_attempts.fetch_add(1);
+        if (attempt == 0) {
+          first_attempt.Hold();
+        } else if (attempt == 1) {
+          second_attempt.Set();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status flush_s = Flush();
+  ASSERT_EQ(Status::Code::kIOError, flush_s.code()) << flush_s.ToString();
+  ASSERT_EQ(Status::SubCode::kNoSpace, flush_s.subcode()) << flush_s.ToString();
+
+  // First SstFileManager recovery attempt hit the fatal flush error, which the
+  // listener downgraded to kHardError or cleared to Status::OK().
+  // WaitForFlushMemTables() must not hang, bg_error_ remains kHardError, and
+  // recovery remains in progress for the retry.
+  ASSERT_TRUE(first_attempt.WaitUntilHeld());
+  ASSERT_TRUE(listener->HandledFatalError());
+  ASSERT_EQ(2, flush_attempt.load());
+  Status bg_err = dbfull()->TEST_GetBGError();
+  ASSERT_EQ(Status::Code::kIOError, bg_err.code()) << bg_err.ToString();
+  ASSERT_EQ(Status::SubCode::kNoSpace, bg_err.subcode()) << bg_err.ToString();
+  ASSERT_EQ(Status::Severity::kHardError, bg_err.severity());
+  const Status recovery_err = dbfull()->TEST_GetRecoveryError();
+  EXPECT_EQ(Status::Code::kIOError, recovery_err.code())
+      << recovery_err.ToString();
+  if (clear_to_ok) {
+    EXPECT_EQ(Status::Severity::kNoError, recovery_err.severity());
+  } else {
+    EXPECT_EQ(Status::Severity::kHardError, recovery_err.severity());
+  }
+  ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+
+  // Release the first attempt so SstFileManagerImpl retries and recovers.
+  first_attempt.Release();
+  ASSERT_TRUE(listener->WaitForRecovery());
+  ASSERT_TRUE(second_attempt.Wait());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+
+  ASSERT_EQ(3, flush_attempt.load());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+
+  // Verify writes and flushes succeed after automatic recovery.
+  ASSERT_OK(Put(Key(2), "val2"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_->Close());
+  Close();
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("val1", Get(Key(1)));
+  ASSERT_EQ("val2", Get(Key(2)));
+  Destroy(options);
+}
+
+TEST_F(DBErrorHandlingFSTest,
+       FatalRecoveryErrorLoweredByListenerAllowsRetryAndRecovery) {
+  CheckFatalRecoveryErrorOverrideAllowsRetryAndRecovery(/*clear_to_ok=*/false);
+}
+
+TEST_F(DBErrorHandlingFSTest,
+       FatalRecoveryErrorClearedByListenerAllowsRetryAndRecovery) {
+  CheckFatalRecoveryErrorOverrideAllowsRetryAndRecovery(/*clear_to_ok=*/true);
+}
+
+// Verify that ErrorHandler::recovery_error_generation_ prevents a late
+// EventListener::OnBackgroundError() callback from overwriting a newer
+// recovery attempt's recovery_error_ after NotifyOnBackgroundError() releases
+// and re-acquires db_mutex_.
+TEST_F(DBErrorHandlingFSTest,
+       RecoveryErrorGenerationPreventsStaleListenerOverwrite) {
+  class StaleRecoveryListener : public EventListener {
+   public:
+    explicit StaleRecoveryListener(FaultInjectionTestFS* fault_fs)
+        : fault_fs_(fault_fs) {}
+
+    void SetDB(DBImpl* db) { db_ = db; }
+
+    void OnBackgroundError(BackgroundErrorReason reason,
+                           Status* bg_error) override {
+      if ((reason == BackgroundErrorReason::kFlush ||
+           reason == BackgroundErrorReason::kFlushNoWAL) &&
+          bg_error->subcode() == Status::SubCode::kNoSpace &&
+          !held_stale_error_.exchange(true)) {
+        fault_fs_->SetFilesystemActive(true);
+        // Wake WaitForFlushMemTables() so attempt 1 fails with the step-1
+        // recovery_error_ and attempt 2 resets recovery_error_ while this
+        // callback remains blocked.
+        db_->TEST_SignalAllBgCv();
+        stale_listener_hold_.Hold();
+      }
+    }
+
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      EXPECT_FALSE(bg_error.ok());
+    }
+
+    void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+      if (info.new_bg_error.ok()) {
+        recovery_succeeded_.Set();
+      }
+    }
+
+    bool WaitUntilStaleListenerHeld() {
+      return stale_listener_hold_.WaitUntilHeld();
+    }
+    void ReleaseStaleListener() { stale_listener_hold_.Release(); }
+    bool WaitForRecovery() { return recovery_succeeded_.Wait(); }
+
+   private:
+    FaultInjectionTestFS* fault_fs_;
+    DBImpl* db_ = nullptr;
+    std::atomic<bool> held_stale_error_{false};
+    ThreadHold stale_listener_hold_;
+    TestEvent recovery_succeeded_;
+  };
+
+  std::shared_ptr<StaleRecoveryListener> listener =
+      std::make_shared<StaleRecoveryListener>(fault_fs_.get());
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.max_bgerror_resume_count = 2;
+  options.bgerror_resume_retry_interval = 1;
+  options.listeners.emplace_back(listener);
+  DestroyAndReopen(options);
+  listener->SetDB(dbfull());
+
+  ASSERT_OK(Put(Key(1), "val1"));
+
+  std::atomic<int> flush_attempt{0};
+  std::atomic<int> resume_attempt{0};
+  ThreadHold before_start;
+  TestEvent attempt2_before_wait;
+  TestEvent attempt2_flush_checked;
+  Defer cleanup([this, &before_start, &listener]() {
+    before_start.Release();
+    listener->ReleaseStaleListener();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+  });
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "RecoverFromRetryableBGIOError:BeforeStart",
+      [&](void*) { before_start.Hold(); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::ResumeImpl:BeforeWaitForBackgroundWork", [&](void*) {
+        if (resume_attempt.fetch_add(1) == 1) {
+          attempt2_before_wait.Set();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeFinishBuildTable", [&](void*) {
+        const int attempt = flush_attempt.fetch_add(1);
+        if (attempt == 0) {
+          IOStatus stale_err = IOStatus::NoSpace("Stale recovery flush error");
+          stale_err.SetRetryable(true);
+          fault_fs_->SetFilesystemActive(false, stale_err);
+        } else if (attempt == 1) {
+          EXPECT_OK(dbfull()->TEST_GetRecoveryError());
+          attempt2_flush_checked.Set();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  IOStatus initial_err = IOStatus::IOError("Initial retryable flush error");
+  initial_err.SetRetryable(true);
+  dbfull()->TEST_SetBGError(initial_err, BackgroundErrorReason::kFlush);
+
+  ASSERT_TRUE(before_start.WaitUntilHeld());
+  before_start.Release();
+
+  // Attempt 1's HandleKnownErrors() recorded recovery_error_ in step 1 and is
+  // now held inside OnBackgroundError(). Meanwhile, attempt 1 failed and
+  // attempt 2 reset recovery_error_ to OK (advancing
+  // recovery_error_generation_) before blocking in WaitForBackgroundWork().
+  ASSERT_TRUE(listener->WaitUntilStaleListenerHeld());
+  ASSERT_TRUE(attempt2_before_wait.Wait());
+  ASSERT_TRUE(dbfull()->TEST_IsRecoveryInProgress());
+  ASSERT_OK(dbfull()->TEST_GetRecoveryError());
+
+  // Release the stale listener. Its generation no longer matches attempt 2's,
+  // so it must not overwrite attempt 2's recovery_error_, allowing attempt 2
+  // to complete and recover cleanly.
+  listener->ReleaseStaleListener();
+  ASSERT_TRUE(attempt2_flush_checked.Wait());
+  ASSERT_TRUE(listener->WaitForRecovery());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs_->SetFilesystemActive(true);
+
+  ASSERT_EQ(2, flush_attempt.load());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_OK(dbfull()->TEST_GetRecoveryError());
+  ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+
+  ASSERT_OK(Put(Key(2), "val2"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_->Close());
+  Close();
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ("val1", Get(Key(1)));
+  ASSERT_EQ("val2", Get(Key(2)));
+  Destroy(options);
 }
 
 INSTANTIATE_TEST_CASE_P(DBErrorHandlingFSTest, DBErrorHandlingFencingTest,

@@ -1,0 +1,1 @@
+Copying or moving an `IOStatus` now preserves its `Status::severity()` and resets moved-from metadata consistently with `Status`. When background error recovery fails, the status returned by `DB::Resume()`, `DB::Flush()`, or passed to `EventListener::OnErrorRecoveryEnd()` can now carry the error's severity instead of always reporting `kNoError`.

@@ -23,6 +23,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/data_structure.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/status.h"
@@ -384,6 +385,244 @@ TEST(StatusTest, Update) {
       s.UpdateIfOk(Status()).UpdateIfOk(notf).UpdateIfOk(inc).IsNotFound());
   ASSERT_TRUE(s.IsNotFound());
 }
+
+namespace {
+
+IOStatus MakeDetailedIOStatus() {
+  IOStatus s = status_to_io_status(Status(Status::kIOError, Status::kNoSpace,
+                                          Status::kFatalError, "io failure"));
+  s.SetRetryable(true);
+  s.SetDataLoss(true);
+  s.SetScope(IOStatus::kIOErrorScopeFile);
+  return s;
+}
+
+void AssertDetailedIOStatus(const IOStatus& s) {
+  ASSERT_EQ(s.code(), Status::kIOError);
+  ASSERT_EQ(s.subcode(), Status::kNoSpace);
+  ASSERT_EQ(s.severity(), Status::kFatalError);
+  ASSERT_TRUE(s.GetRetryable());
+  ASSERT_TRUE(s.GetDataLoss());
+  ASSERT_EQ(s.GetScope(), IOStatus::kIOErrorScopeFile);
+  ASSERT_NE(s.getState(), nullptr);
+  ASSERT_EQ(std::strcmp(s.getState(), "io failure"), 0);
+}
+
+void AssertResetIOStatus(const IOStatus& s) {
+  ASSERT_TRUE(s.ok());
+  ASSERT_EQ(s.code(), Status::kOk);
+  ASSERT_EQ(s.subcode(), Status::kNone);
+  ASSERT_EQ(s.severity(), Status::kNoError);
+  ASSERT_FALSE(s.GetRetryable());
+  ASSERT_FALSE(s.GetDataLoss());
+  ASSERT_EQ(s.GetScope(), IOStatus::kIOErrorScopeFileSystem);
+  ASSERT_EQ(s.getState(), nullptr);
+}
+
+#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
+class CheckedStateIOStatus : public IOStatus {
+ public:
+  CheckedStateIOStatus() = default;
+  explicit CheckedStateIOStatus(IOStatus&& s) noexcept
+      : IOStatus(std::move(s)) {}
+  CheckedStateIOStatus(const CheckedStateIOStatus&) = default;
+  CheckedStateIOStatus& operator=(const CheckedStateIOStatus&) = default;
+  CheckedStateIOStatus(CheckedStateIOStatus&&) noexcept = default;
+  CheckedStateIOStatus& operator=(CheckedStateIOStatus&&) noexcept = default;
+
+  bool IsChecked() const { return checked_; }
+};
+
+CheckedStateIOStatus MakeUncheckedFatalIOStatus() {
+  return CheckedStateIOStatus(MakeDetailedIOStatus());
+}
+#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
+
+}  // namespace
+
+TEST(StatusTest, IOStatusCopyAndMovePreservesMetadata) {
+  IOStatus orig = MakeDetailedIOStatus();
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(orig));
+
+  // Copy constructor preserves all Status/IOStatus metadata and deep-copies
+  // state_. Mutate the copy to verify independence.
+  IOStatus copied(orig);
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(copied));
+  ASSERT_NE(copied.getState(), orig.getState());
+  copied.SetScope(IOStatus::kIOErrorScopeRange);
+  ASSERT_EQ(copied.GetScope(), IOStatus::kIOErrorScopeRange);
+  ASSERT_EQ(orig.GetScope(), IOStatus::kIOErrorScopeFile);
+
+  // Copy assignment preserves all metadata and deep-copies state_.
+  IOStatus copy_assigned = IOStatus::Corruption("stale");
+  copy_assigned = orig;
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(copy_assigned));
+  ASSERT_NE(copy_assigned.getState(), orig.getState());
+
+  // Self-copy assignment is a no-op and preserves all metadata.
+  IOStatus* const self_copy_ptr = &copy_assigned;
+  copy_assigned = *self_copy_ptr;
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(copy_assigned));
+
+  // Move constructor transfers metadata/state_ and resets the moved-from
+  // IOStatus.
+  IOStatus move_ctor_src(orig);
+  const char* const ctor_src_state = move_ctor_src.getState();
+  IOStatus moved_ctor(std::move(move_ctor_src));
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(moved_ctor));
+  ASSERT_EQ(moved_ctor.getState(), ctor_src_state);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertResetIOStatus(move_ctor_src));  // NOLINT(bugprone-use-after-move)
+
+  // Move assignment transfers metadata/state_ and resets the moved-from
+  // IOStatus.
+  IOStatus move_assign_src(orig);
+  const char* const assign_src_state = move_assign_src.getState();
+  IOStatus move_assigned = IOStatus::Corruption("stale");
+  move_assigned.SetScope(IOStatus::kIOErrorScopeRange);
+  move_assigned = std::move(move_assign_src);
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(move_assigned));
+  ASSERT_EQ(move_assigned.getState(), assign_src_state);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertResetIOStatus(move_assign_src));  // NOLINT(bugprone-use-after-move)
+
+  // Self-move assignment is a no-op and preserves all metadata.
+  IOStatus* const self_move_ptr = &move_assigned;
+  move_assigned = std::move(*self_move_ptr);
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(move_assigned));
+}
+
+#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
+TEST(StatusTest, IOStatusCopyAndMoveCheckedState) {
+  // Copy constructor: marks source checked, leaves destination unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    const bool src_before = src.IsChecked();
+    CheckedStateIOStatus dst(src);
+    const bool src_after = src.IsChecked();
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code = src.code();
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kIOError);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Copy assignment: marks source checked, resets destination to unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus dst = MakeUncheckedFatalIOStatus();
+    const Status::Code dst_initial_code = dst.code();
+    const bool src_before = src.IsChecked();
+    const bool dst_before = dst.IsChecked();
+    dst = src;
+    const bool src_after = src.IsChecked();
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code = src.code();
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_EQ(dst_initial_code, Status::kIOError);
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(dst_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kIOError);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Self-copy assignment preserves checked_ state (unchecked and checked).
+  {
+    CheckedStateIOStatus unchecked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const unchecked_ptr = &unchecked;
+    const bool before = unchecked.IsChecked();
+    unchecked = *unchecked_ptr;
+    const bool after = unchecked.IsChecked();
+    const Status::Severity sev = unchecked.severity();
+    ASSERT_FALSE(before);
+    ASSERT_FALSE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+  {
+    CheckedStateIOStatus checked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const checked_ptr = &checked;
+    const Status::Code initial_code = checked.code();
+    const bool before = checked.IsChecked();
+    checked = *checked_ptr;
+    const bool after = checked.IsChecked();
+    const Status::Severity sev = checked.severity();
+    ASSERT_EQ(initial_code, Status::kIOError);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+
+  // Move constructor: marks source checked, leaves destination unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    const bool src_before = src.IsChecked();
+    CheckedStateIOStatus dst(std::move(src));
+    const bool src_after = src.IsChecked();  // NOLINT(bugprone-use-after-move)
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code =
+        src.code();  // NOLINT(bugprone-use-after-move)
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kOk);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Move assignment: marks source checked, resets destination to unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus dst = MakeUncheckedFatalIOStatus();
+    const Status::Code dst_initial_code = dst.code();
+    const bool src_before = src.IsChecked();
+    const bool dst_before = dst.IsChecked();
+    dst = std::move(src);
+    const bool src_after = src.IsChecked();  // NOLINT(bugprone-use-after-move)
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code =
+        src.code();  // NOLINT(bugprone-use-after-move)
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_EQ(dst_initial_code, Status::kIOError);
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(dst_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kOk);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Self-move assignment preserves checked_ state (unchecked and checked).
+  {
+    CheckedStateIOStatus unchecked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const unchecked_ptr = &unchecked;
+    const bool before = unchecked.IsChecked();
+    unchecked = std::move(*unchecked_ptr);
+    const bool after = unchecked.IsChecked();
+    const Status::Severity sev = unchecked.severity();
+    ASSERT_FALSE(before);
+    ASSERT_FALSE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+  {
+    CheckedStateIOStatus checked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const checked_ptr = &checked;
+    const Status::Code initial_code = checked.code();
+    const bool before = checked.IsChecked();
+    checked = std::move(*checked_ptr);
+    const bool after = checked.IsChecked();
+    const Status::Severity sev = checked.severity();
+    ASSERT_EQ(initial_code, Status::kIOError);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+}
+#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
 
 // ***************************************************************** //
 // Unit test for lossless_cast
