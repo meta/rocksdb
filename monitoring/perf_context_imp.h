@@ -37,6 +37,7 @@ inline PerfContext& GetPerfContextFast() {
 #define PERF_TIMER_STOP(metric)
 #define PERF_TIMER_START(metric)
 #define PERF_TIMER_GUARD(metric)
+#define PERF_TIMER_GUARD_ACROSS_SUSPENSION(metric)
 #define PERF_TIMER_GUARD_WITH_CLOCK(metric, clock)
 #define PERF_CPU_TIMER_GUARD(metric, clock)
 #define PERF_CONDITIONAL_TIMER_FOR_MUTEX_GUARD(metric, condition, stats, \
@@ -56,6 +57,12 @@ inline PerfContext& GetPerfContextFast() {
 // Declare and set start time of the timer
 #define PERF_TIMER_GUARD(metric)                                          \
   PerfStepTimer perf_step_timer_##metric(&(GetPerfContextFast().metric)); \
+  perf_step_timer_##metric.Start();
+
+// PERF_TIMER_GUARD for a span that includes a coroutine suspension
+#define PERF_TIMER_GUARD_ACROSS_SUSPENSION(metric)        \
+  PerfStepTimerAcrossSuspension perf_step_timer_##metric( \
+      [] { return &(GetPerfContextFast().metric); });     \
   perf_step_timer_##metric.Start();
 
 // Declare and set start time of the timer

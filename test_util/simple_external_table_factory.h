@@ -21,8 +21,11 @@
 #include "rocksdb/table_properties.h"
 
 #if USE_COROUTINES
+#include "folly/CancellationToken.h"
 #include "folly/coro/Coroutine.h"
+#include "folly/coro/CurrentExecutor.h"
 #include "rocksdb/coro_external_table.h"
+#include "test_util/sync_point.h"
 #endif
 
 // Test-only external table implementation shared by basic and full modes. It
@@ -78,6 +81,12 @@ class SimpleExternalTableReader : public ExternalTableReaderBase<Mode> {
                                          const Slice& key,
                                          const SliceTransform* prefix_extractor,
                                          GetArgument result) override {
+    // Used only by the sync point, which release builds compile out.
+    [[maybe_unused]] const folly::CancellationToken& cancel_token =
+        co_await folly::coro::co_current_cancellation_token;
+    TEST_SYNC_POINT_CALLBACK(
+        "SimpleExternalTableReader::GetCoroutine",
+        const_cast<folly::CancellationToken*>(&cancel_token));
     co_await folly::coro::co_reschedule_on_current_executor;
     co_return Get(read_options, key, prefix_extractor, result);
   }

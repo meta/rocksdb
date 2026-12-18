@@ -85,4 +85,43 @@ class PerfStepTimer {
   Statistics* statistics_;
 };
 
+// A wall-clock PerfStepTimer for a span that includes a coroutine suspension.
+// The coroutine can resume on another thread, which then holds the request's
+// stats, so the timer looks up its metric in the stopping thread's TLS.
+class PerfStepTimerAcrossSuspension {
+ public:
+  explicit PerfStepTimerAcrossSuspension(uint64_t* (*metric)())
+      : clock_(perf_level >= PerfLevel::kEnableTimeExceptForMutex
+                   ? SystemClock::Default().get()
+                   : nullptr),
+        metric_(metric) {}
+
+  PerfStepTimerAcrossSuspension(const PerfStepTimerAcrossSuspension&) = delete;
+  PerfStepTimerAcrossSuspension& operator=(
+      const PerfStepTimerAcrossSuspension&) = delete;
+  PerfStepTimerAcrossSuspension(PerfStepTimerAcrossSuspension&&) = delete;
+  PerfStepTimerAcrossSuspension& operator=(PerfStepTimerAcrossSuspension&&) =
+      delete;
+
+  ~PerfStepTimerAcrossSuspension() { Stop(); }
+
+  void Start() {
+    if (clock_ != nullptr) {
+      start_ = clock_->NowNanos();
+    }
+  }
+
+  void Stop() {
+    if (start_ != 0) {
+      *metric_() += clock_->NowNanos() - start_;
+      start_ = 0;
+    }
+  }
+
+ private:
+  SystemClock* const clock_;
+  uint64_t start_ = 0;
+  uint64_t* (*const metric_)();
+};
+
 }  // namespace ROCKSDB_NAMESPACE

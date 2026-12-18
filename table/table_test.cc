@@ -98,6 +98,11 @@
 #include "util/string_util.h"
 #include "utilities/memory_allocators.h"
 #include "utilities/merge_operators.h"
+#if USE_COROUTINES
+#include "folly/CancellationToken.h"
+#include "folly/coro/BlockingWait.h"
+#include "rocksdb/coro_db.h"
+#endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -9877,6 +9882,52 @@ TEST_F(ExternalTableTest, SstReaderTest) {
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
+
+#if USE_COROUTINES
+TEST_F(ExternalTableTest, SstReaderCoGetPassesCancellationToken) {
+  if (encrypted_env_ || mem_env_) {
+    ROCKSDB_GTEST_SKIP("Needs the posix FileSystem");
+    return;
+  }
+  Options options = GetDefaultOptions();
+  // SpecialEnv's FileSystem has no read executor, without which CoGet() reads
+  // synchronously and never runs the table's coroutine Get().
+  options.env = Env::Default();
+  options.read_io_executor_threads = 1;
+  options.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  const std::string file = test::PerThreadDBPath("sst_reader_cancellation");
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("a", "val_a"));
+  ASSERT_OK(writer.Finish());
+  SstFileReader reader(options);
+  ASSERT_OK(reader.Open(file));
+  if (options.env->GetFileSystem()->GetReadExecutor() == nullptr) {
+    ROCKSDB_GTEST_SKIP("Needs a read executor");
+    return;
+  }
+
+  // CoGet() awaited off the read EventBase runs the external table's
+  // coroutine Get() with the awaiting coroutine's cancellation token.
+  bool cancellable = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "SimpleExternalTableReader::GetCoroutine", [&](void* arg) {
+        cancellable =
+            static_cast<folly::CancellationToken*>(arg)->canBeCancelled();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  folly::CancellationSource cancel;
+  std::string value;
+  const Status s = folly::coro::blockingWait(folly::coro::co_withCancellation(
+      cancel.getToken(), CoroDB::CoGet(&reader, ReadOptions(), "a", &value)));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(s);
+  ASSERT_EQ(value, "val_a");
+  ASSERT_TRUE(cancellable);
+}
+#endif  // USE_COROUTINES
 
 TEST_F(ExternalTableTest, PropertiesBlockErrorPropagates) {
   if (encrypted_env_) {

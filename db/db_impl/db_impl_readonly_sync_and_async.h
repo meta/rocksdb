@@ -134,7 +134,7 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplReadOnly::GetImpl)
         &is_blob_index, get_impl_options.value_found);
     RecordTick(stats_, MEMTABLE_HIT);
   } else {
-    PERF_TIMER_GUARD(get_from_output_files_time);
+    CO_PERF_TIMER_GUARD(get_from_output_files_time);
     CO_AWAIT(super_version->current->Get, read_options, lkey,
              get_impl_options.value, get_impl_options.columns, ts, &s,
              &merge_context, &max_covering_tombstone_seq, &pinned_iters_mgr,

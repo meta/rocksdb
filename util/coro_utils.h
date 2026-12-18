@@ -77,8 +77,16 @@ constexpr bool using_coroutines() { return false; }
 #undef DEFINE_SYNC_AND_ASYNC
 #undef CO_AWAIT
 #undef CO_RETURN
+#undef CO_PERF_TIMER_GUARD
+#undef CO_IOSTATS_TIMER_GUARD
 
 #if defined(WITH_COROUTINES) && defined(USE_COROUTINES)
+
+// For a timer around a CO_AWAIT: a coroutine can resume on another thread,
+// which then holds the request's stats.
+#define CO_PERF_TIMER_GUARD(metric) PERF_TIMER_GUARD_ACROSS_SUSPENSION(metric)
+#define CO_IOSTATS_TIMER_GUARD(metric) \
+  IOSTATS_TIMER_GUARD_ACROSS_SUSPENSION(metric)
 
 // This macro should be used in the beginning of the function
 // definition. The declaration should have been done using one of the
@@ -107,6 +115,9 @@ constexpr bool using_coroutines() { return false; }
 #define CO_RETURN co_return
 
 #elif defined(WITHOUT_COROUTINES)
+
+#define CO_PERF_TIMER_GUARD(metric) PERF_TIMER_GUARD(metric)
+#define CO_IOSTATS_TIMER_GUARD(metric) IOSTATS_TIMER_GUARD(metric)
 
 // This macro should be used in the beginning of the function
 // definition. The declaration should have been done using one of the

@@ -36,6 +36,12 @@ extern thread_local IOStatsContext iostats_context;
   PerfStepTimer iostats_step_timer_##metric(&(iostats_context.metric)); \
   iostats_step_timer_##metric.Start();
 
+// IOSTATS_TIMER_GUARD for a span that includes a coroutine suspension
+#define IOSTATS_TIMER_GUARD_ACROSS_SUSPENSION(metric)        \
+  PerfStepTimerAcrossSuspension iostats_step_timer_##metric( \
+      [] { return &(iostats_context.metric); });             \
+  iostats_step_timer_##metric.Start();
+
 // Declare and set start time of the timer
 #define IOSTATS_CPU_TIMER_GUARD(metric, clock)         \
   PerfStepTimer iostats_step_timer_##metric(           \
@@ -57,6 +63,7 @@ extern thread_local IOStatsContext iostats_context;
 #define IOSTATS_SET_DISABLE(disable)
 
 #define IOSTATS_TIMER_GUARD(metric)
+#define IOSTATS_TIMER_GUARD_ACROSS_SUSPENSION(metric)
 #define IOSTATS_CPU_TIMER_GUARD(metric, clock) static_cast<void>(clock)
 
 #endif  // !NIOSTATS_CONTEXT
