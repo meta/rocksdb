@@ -107,6 +107,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Task.h"
 #include "folly/executors/IOExecutor.h"
+#include "folly/executors/IOThreadPoolExecutor.h"
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/Liburing.h"
 #include "rocksdb/coro_db.h"
@@ -3040,6 +3041,99 @@ TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
   if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) > 0) {
     ROCKSDB_GTEST_SKIP("Needs io_uring");
   }
+}
+
+TEST_F(DBBasicTest, AsyncReadsWhileReadExecutorShrinks) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  // A fresh FileSystem, so shrinking its read executor affects no other test.
+  std::shared_ptr<FileSystem> fs;
+  ASSERT_OK(FileSystem::CreateFromString(ConfigOptions(), "posix://", &fs));
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  Options options = CurrentOptions();
+  options.env = env.get();
+  options.read_io_executor_threads = 1;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  Defer close_db([this]() { Close(); });
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  auto* executor = static_cast_with_check<folly::IOThreadPoolExecutor>(
+      fs->GetReadExecutor());
+  // Each read reads the data block from the file.
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+  class Callback final : public DB::AsyncCallback {
+   public:
+    void OnComplete() override { completed = true; }
+    bool completed = false;
+  };
+
+  // A read that picked the EventBase of a thread the executor then stops runs
+  // there before the thread destroys the EventBase.
+  Callback callback;
+  bool completed_before_destruction = false;
+  std::promise<void> destroying;
+  std::thread shrink;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DB::GetAsync:AfterPickReadEventBase", [&](void* arg) {
+        auto* event_base = static_cast<folly::EventBase*>(arg);
+        event_base->runOnDestructionStart([&] { destroying.set_value(); });
+        event_base->runOnDestruction(
+            [&] { completed_before_destruction = callback.completed; });
+        shrink = std::thread([executor] { executor->setNumThreads(0); });
+        destroying.get_future().wait();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status status;
+  std::string value;
+  db_->GetAsync(read_options, "key", &value, status, callback);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(shrink.joinable());
+  shrink.join();
+  ASSERT_TRUE(completed_before_destruction);
+  ASSERT_OK(status);
+  ASSERT_EQ(value, "value");
+
+  // Without threads, reads run synchronously.
+  value.clear();
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(db_.get(), read_options, "key", &value)));
+  ASSERT_EQ(value, "value");
+
+  // After its EventBase loop ends, a stopping thread destroys the EventBase,
+  // which runs destruction callbacks and the work still queued there, such as
+  // tasks added to the executor. A read started then reads synchronously
+  // rather than use that EventBase.
+  fs->SetReadIOExecutorThreads(1);
+  folly::EventBase* event_base = executor->getEventBase();
+  // A read on the thread makes it remember its EventBase.
+  const uint64_t fallback_count =
+      TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK);
+  value.clear();
+  ASSERT_OK(folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(event_base),
+      CoroDB::CoGet(db_.get(), read_options, "key", &value))));
+  if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) >
+      fallback_count) {
+    ROCKSDB_GTEST_SKIP("Needs io_uring");
+    return;
+  }
+  Callback late_callback;
+  value.clear();
+  event_base->runOnDestruction([&] {
+    db_->GetAsync(read_options, "key", &value, status, late_callback);
+  });
+  executor->setNumThreads(0);
+  ASSERT_TRUE(late_callback.completed);
+  ASSERT_OK(status);
+  ASSERT_EQ(value, "value");
+  // No file read went to the EventBase being destroyed.
+  ASSERT_EQ(TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK),
+            fallback_count);
 }
 
 TEST_F(DBBasicTest, CoroutineReadsStartInlineOnReadExecutor) {

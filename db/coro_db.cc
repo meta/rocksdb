@@ -67,20 +67,27 @@ folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
                              SyncRead sync_read) {
   auto* current_executor = co_await folly::coro::co_current_executor;
   auto [reader, read_executor] = get_reader();
-  folly::EventBase* read_event_base = PickReadEventBase(read_executor);
   CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-  if (read_event_base == nullptr) {
-    CoroutineStatsContextScope stats_scope(
-        WithoutAsyncReadCPUTime(std::move(stats_config)), env);
-    co_return sync_read();
+  // A read awaited on the calling thread's own EventBase needs no token of its
+  // own: the awaiting coroutine's executor holds one.
+  const OwnReadEventBase& own = CurrentThreadOwnReadEventBase();
+  folly::Executor::KeepAlive<folly::EventBase> read_event_base;
+  if (own.executor != read_executor || own.event_base != current_executor) {
+    read_event_base = PickReadEventBase(read_executor);
+    if (!read_event_base) {
+      CoroutineStatsContextScope stats_scope(
+          WithoutAsyncReadCPUTime(std::move(stats_config)), env);
+      co_return sync_read();
+    }
+    if (read_event_base.get() != current_executor) {
+      co_return co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
+          std::move(read_event_base),
+          RunReadTask<T>(std::move(stats_config), env, std::move(read),
+                         reader)));
+    }
   }
-  if (current_executor == read_event_base) {
-    CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
-    co_return co_await folly::coro::co_nothrow(read(reader));
-  }
-  co_return co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-      folly::Executor::getKeepAliveToken(read_event_base),
-      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader)));
+  CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
+  co_return co_await folly::coro::co_nothrow(read(reader));
 }
 }  // namespace
 
