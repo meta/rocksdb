@@ -138,10 +138,12 @@ bool ShouldKeepFooterlessBlobFile(FileSystem* fs,
   const uint64_t tail_offset = file_size - BlobLogFooter::kSize;
   const size_t skip = static_cast<size_t>((uint64_t{4} - tail_offset % 4) % 4);
   const char* const escape_sequence = header.data() + 16;
-  return !VerifyBlogFooterLocator(
-      footer_slice.data() + skip, footer_slice.size() - skip,
-      tail_offset + skip, escape_sequence,
-      static_cast<ChecksumType>(header[13]), DecodeFixed32(escape_sequence));
+  return !VerifyBlogFooterLocator(footer_slice.data() + skip,
+                                  footer_slice.size() - skip,
+                                  tail_offset + skip, escape_sequence,
+                                  static_cast<ChecksumType>(header[13]),
+                                  DecodeFixed32(escape_sequence))
+              .ok();
 }
 
 }  // namespace

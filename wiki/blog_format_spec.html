@@ -73,14 +73,14 @@
 <tr><td>16</td><td>10</td><td>Escape sequence: bytes [0-5] random (byte[0] not 0x00/0xFF), bytes [6-9] = lower32(XXH3_64bits_withSeed(bytes[0-5], seed)), where seed is <code>kBlogEscapeSeqSeed</code>, plus the log number for WAL files (compact record type WriteBatch). First 4 bytes also serve as incarnation ID (little-endian via DecodeFixed32).</td></tr>
 <tr><td>26</td><td>6</td><td>Reserved (zero)</td></tr>
 <tr><td>32</td><td>4</td><td>Property section size (uint32 LE) -- includes 5-byte trailer</td></tr>
-<tr><td>36</td><td>4</td><td>Fixed header checksum -- covers bytes [0, 36)</td></tr>
+<tr><td>36</td><td>4</td><td>Fixed header checksum -- covers bytes [0, 36). Computed with the checksum type of byte 13, or with XXH3 when that is 0 (none), so the header always has a real checksum.</td></tr>
 </table>
 
 <h3>Header Property Section</h3>
 
 <p>Immediately follows the fixed header. Contains only <strong>required (uppercase) named properties</strong> that the reader must recognize or reject the file. Ignorable (lowercase) properties are stored in separate <a href="#s-ign-props">ignorable properties records</a> in the body. Encoded as:</p>
 <pre>[name_len: prefix_varint32] [name: name_len bytes] [value_len: prefix_varint32] [value: value_len bytes] ...</pre>
-<p>Followed by a 5-byte trailer: <code>[compression_type: 1B][checksum: 4B]</code> (same as block-based table). The checksum covers the property data + compression_type, with a context checksum modifier using the incarnation ID at offset <code>kBlogFileFixedHeaderSize</code>. The section may be empty (trailer only) when no required properties are set.</p>
+<p>Followed by a 5-byte trailer: <code>[compression_type: 1B][checksum: 4B]</code> (same as block-based table). The checksum covers the property data + compression_type, with a context checksum modifier using the incarnation ID at offset <code>kBlogFileFixedHeaderSize</code>, and uses the same checksum type as the fixed header checksum (XXH3 when byte 13 is 0). The section may be empty (trailer only) when no required properties are set.</p>
 
 <p>After the property section, arbitrarily long padding (0x00 or 0xFF, differing from the last meaningful byte) aligns the first record's escape sequence. This supports stronger alignment requirements (flush/sync boundaries) or recycling files of all zeros.</p>
 
@@ -155,6 +155,8 @@
 <tr><td>0xFD-0xFE</td><td></td><td><em>Reserved</em></td></tr>
 <tr><td>0xFF</td><td><code>kBlogFooterLocatorRecord</code></td><td>Footer locator with relative offsets. Must be the last record in the file.</td></tr>
 </table>
+
+<p>Footer record types are not forward compatible: a writer that emits a new footer record type must also bump the schema version, and a reader rejects a footer locator that lists a footer record type it does not know (returns <code>NotSupported</code>).</p>
 
 <h3>Format Selection</h3>
 <p>The record format is determined by the prefix-varint-encoded length field:</p>
@@ -247,7 +249,7 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 <h2 id="s6">Context Checksums</h2>
 
 <div class="decision">
-<strong>Decision (adopted from SST format_version=6):</strong> Each record's checksum incorporates a 32-bit <strong>incarnation ID</strong> (first 4 bytes of the escape sequence). Uses <code>ChecksumModifierForContext(incarnation_id, record_offset)</code> -- the same mechanism as block-based SST files.
+<strong>Decision (adopted from SST format_version=6):</strong> Each record checksum incorporates a 32-bit <strong>incarnation ID</strong> (first 4 bytes of the escape sequence). Prefix and trivial-record checksums use <code>ChecksumModifierForContext(incarnation_id, record_offset)</code>. Payload trailer checksums use <code>ChecksumModifierForContext(incarnation_id, payload_offset)</code>, allowing a random-access blob reader to verify <code>[payload][trailer]</code> without reading the record prefix. This is the same mechanism as block-based SST files.
 </div>
 
 <p>Context checksums provide defense-in-depth for recycling detection and general data integrity verification with zero per-record overhead.</p>
@@ -261,7 +263,7 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 
 <ol>
   <li><strong>Footer index records</strong> (0xF0): Large metadata like sparse indexes for range queries. Zero or more per file.</li>
-  <li><strong>Footer properties record</strong> (0xF8): Named properties (same encoding as header properties, but the full record format's own trailer provides integrity). At most one per file.</li>
+  <li><strong>Footer properties record</strong> (0xF8): Named properties (same encoding as header properties, but the full record format's own trailer provides integrity). At most one per file. The encoded properties plus the record's 5-byte trailer must not exceed <code>kBlogMaxPropertySectionSize</code> (16 MiB), matching the header property-section limit.</li>
   <li><strong>Footer file checksum info</strong> (0xFC): Placeholder for future use. Would contain a dump of the full file checksum state, allowing the file checksum to be inferred from just reading the tail of the file.</li>
   <li><strong>Footer locator record</strong> (0xFF): Must be the <strong>last record</strong>. Contains relative offsets (in 4-byte units) to other footer records, sequential relative to each other in reverse order.</li>
 </ol>
