@@ -83,6 +83,7 @@
 #include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/wide_columns.h"
 #include "rocksdb/write_batch.h"
+#include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
 #include "tools/simulated_hybrid_file_system.h"
@@ -2152,6 +2153,13 @@ DEFINE_bool(avoid_flush_during_shutdown,
 DEFINE_int64(multiread_stride, 0,
              "Stride length for the keys in a MultiGet batch");
 DEFINE_bool(multiread_batched, false, "Use the new MultiGet API");
+DEFINE_bool(multiread_for_update, false,
+            "Use batched Transaction::MultiGetForUpdate for multireadrandom; "
+            "requires transaction_db or optimistic_transaction_db, and "
+            "multiread_batched. Each batch is rolled back; optimistic "
+            "commit-time conflict validation is not measured");
+DEFINE_bool(multiread_sorted_input, false,
+            "Sort multireadrandom keys before batched MultiGetForUpdate");
 DEFINE_int32(coro_jobs_per_thread, 1,
              "For readrandomcoroutine and multireadrandomcoroutine: number of "
              "concurrent coroutine jobs per executor thread. Each job does the "
@@ -2348,6 +2356,46 @@ static bool IsTolerableIOError(const Status& s) {
   return FLAGS_tolerate_io_errors_for_remote_dbs &&
          (!FLAGS_env_uri.empty() || !FLAGS_fs_uri.empty()) && s.IsIOError() &&
          !status_to_io_status(Status(s)).GetDataLoss();
+}
+
+// A benchmark may end in a [W<warmups>-X<repeats>] suffix.
+static size_t BenchmarkNameEnd(const std::string& name) {
+  return !name.empty() && name.back() == ']' ? name.find('[') : name.size();
+}
+
+// Return whether a workload uses MultiGetForUpdate and needs its options
+// checked before the target DB is touched.
+static bool ValidateMultiReadForUpdateFlags() {
+  if (!FLAGS_multiread_for_update) {
+    return false;
+  }
+  const bool valid_read_options =
+      (FLAGS_transaction_db || FLAGS_optimistic_transaction_db) &&
+      !FLAGS_readonly && FLAGS_multiread_batched && !FLAGS_read_with_metadata &&
+      FLAGS_user_timestamp_size <= 0;
+  std::stringstream benchmarks(FLAGS_benchmarks);
+  std::string name;
+  bool uses_multiread_for_update = false;
+  while (std::getline(benchmarks, name, ',')) {
+    const size_t name_end = BenchmarkNameEnd(name);
+    if (name_end == std::string::npos) {
+      continue;
+    }
+    const Slice workload(name.data(), name_end);
+    const bool uses_multiread =
+        workload == "multireadrandom" || workload == "multireadwhilewriting";
+    if (workload == "multireadentity" ||
+        workload == "multireadrandomentitylazy" ||
+        (!valid_read_options && uses_multiread)) {
+      fprintf(stderr,
+              "multiread_for_update requires transaction_db or "
+              "optimistic_transaction_db, and multiread_batched, without "
+              "readonly, entities, metadata, or timestamps\n");
+      db_bench_exit(1);
+    }
+    uses_multiread_for_update |= uses_multiread;
+  }
+  return uses_multiread_for_update;
 }
 
 }  // namespace
@@ -2889,6 +2937,7 @@ class Stats {
   uint64_t last_report_done_ = 0;
   uint64_t next_report_ = 0;
   uint64_t bytes_ = 0;
+  std::optional<uint64_t> aborted_batches_;
   uint64_t last_op_finish_ = 0;
   uint64_t last_report_finish_ = 0;
   OperationHistograms hist_;
@@ -2903,6 +2952,12 @@ class Stats {
   UnownedPtr<IntervalStatsReporter> interval_stats_reporter_;
   friend class CombinedStats;
   friend class IntervalStatsReporter;
+
+  uint64_t ReportedOps() const {
+    // Transactional multireads report actual ops, even when all batches abort.
+    // Benchmarks that do not count operations report elapsed time per run.
+    return aborted_batches_ ? done_ : std::max<uint64_t>(done_, 1);
+  }
 
   void InitializeIntervalHistograms() {
     if (interval_stats_ == nullptr) {
@@ -3033,6 +3088,7 @@ class Stats {
     done_ = 0;
     last_report_done_ = 0;
     bytes_ = 0;
+    aborted_batches_.reset();
     seconds_ = 0;
     start_ = clock_->NowMicros();
     sine_interval_ = clock_->NowMicros();
@@ -3062,6 +3118,9 @@ class Stats {
 
     done_ += other.done_;
     bytes_ += other.bytes_;
+    if (other.aborted_batches_) {
+      aborted_batches_ = aborted_batches_.value_or(0) + *other.aborted_batches_;
+    }
     seconds_ += other.seconds_;
     if (other.start_ < start_) {
       start_ = other.start_;
@@ -3286,13 +3345,9 @@ class Stats {
 
   void AddBytes(int64_t n) { bytes_ += n; }
 
-  void Report(const Slice& name) {
-    // Pretend at least one op was done in case we are running a benchmark
-    // that does not call FinishedOps().
-    if (done_ < 1) {
-      done_ = 1;
-    }
+  void SetAbortedBatches(uint64_t n) { aborted_batches_ = n; }
 
+  void Report(const Slice& name) {
     std::string extra;
     double elapsed = (finish_ - start_) * 1e-6;
     if (bytes_ > 0) {
@@ -3304,19 +3359,25 @@ class Stats {
       extra = rate;
     }
     AppendWithSpace(&extra, message_);
+    if (aborted_batches_) {
+      AppendWithSpace(&extra, "(aborted batches: " +
+                                  std::to_string(*aborted_batches_) + ")");
+    }
     if (has_perf_context_) {
       AppendWithSpace(
           &extra, std::string("PERF_CONTEXT:\n") + perf_context_.ToString());
       AppendWithSpace(&extra, std::string("IOSTATS_CONTEXT:\n") +
                                   iostats_context_.ToString());
     }
-    double throughput = (double)done_ / elapsed;
+    const uint64_t num_ops = ReportedOps();
+    const double throughput = num_ops > 0 ? num_ops / elapsed : 0.0;
+    const double micros_per_op = num_ops > 0 ? seconds_ * 1e6 / num_ops : 0.0;
 
     fprintf(stdout,
             "%-12s : %11.3f micros/op %ld ops/sec %.3f seconds %" PRIu64
             " operations;%s%s\n",
-            name.ToString().c_str(), seconds_ * 1e6 / done_, (long)throughput,
-            elapsed, done_, (extra.empty() ? "" : " "), extra.c_str());
+            name.ToString().c_str(), micros_per_op, (long)throughput, elapsed,
+            num_ops, (extra.empty() ? "" : " "), extra.c_str());
     if (FLAGS_histogram) {
       for (auto it = hist_.begin(); it != hist_.end(); ++it) {
         fprintf(stdout, "Microseconds per %s:\n%s\n",
@@ -3413,16 +3474,10 @@ void IntervalStatsReporter::ReportAndReset(uint64_t now) {
 class CombinedStats {
  public:
   void AddStats(const Stats& stat) {
-    uint64_t total_ops = stat.done_;
+    const uint64_t total_ops = stat.ReportedOps();
     uint64_t total_bytes_ = stat.bytes_;
-    double elapsed;
-
-    if (total_ops < 1) {
-      total_ops = 1;
-    }
-
-    elapsed = (stat.finish_ - stat.start_) * 1e-6;
-    throughput_ops_.emplace_back(total_ops / elapsed);
+    const double elapsed = (stat.finish_ - stat.start_) * 1e-6;
+    throughput_ops_.emplace_back(total_ops > 0 ? total_ops / elapsed : 0.0);
 
     if (total_bytes_ > 0) {
       double mbs = (total_bytes_ / 1048576.0);
@@ -3874,6 +3929,7 @@ class Benchmark {
   WriteOptions write_options_;
   std::shared_ptr<ROCKSDB_NAMESPACE::IndexFactory> udi_factory_;
   Options open_options_;  // keep options around to properly destroy db later
+  std::unique_ptr<Options> checked_file_options_;
   TraceOptions trace_options_;
   TraceOptions block_cache_trace_options_;
   int64_t reads_;
@@ -3882,6 +3938,7 @@ class Benchmark {
   int64_t writes_;
   int64_t readwrites_;
   int64_t merge_keys_;
+  const bool uses_multiread_for_update_;
   bool report_file_operations_;
   bool use_blob_db_;       // Stacked BlobDB
   bool read_operands_;     // read via GetMergeOperands()
@@ -4491,7 +4548,7 @@ class Benchmark {
   }
 
  public:
-  Benchmark()
+  explicit Benchmark(bool uses_multiread_for_update)
       : cache_(NewCache(FLAGS_cache_size)),
         compressed_cache_(NewCache(FLAGS_compressed_cache_size)),
         prefix_extractor_(FLAGS_prefix_size != 0
@@ -4512,6 +4569,7 @@ class Benchmark {
                 ? FLAGS_num
                 : ((FLAGS_writes > FLAGS_reads) ? FLAGS_writes : FLAGS_reads)),
         merge_keys_(FLAGS_merge_keys < 0 ? FLAGS_num : FLAGS_merge_keys),
+        uses_multiread_for_update_(uses_multiread_for_update),
         report_file_operations_(FLAGS_report_file_operations),
         use_blob_db_(FLAGS_use_blob_db),  // Stacked BlobDB
         read_operands_(false),
@@ -4539,6 +4597,8 @@ class Benchmark {
       fprintf(stderr, "prefix size is larger than key size");
       db_bench_exit(1);
     }
+
+    PreloadMultiReadForUpdateOptions();
 
     std::vector<std::string> files;
     FLAGS_env->GetChildren(FLAGS_db, &files);
@@ -4827,15 +4887,15 @@ class Benchmark {
 
       int num_repeat = 1;
       int num_warmup = 0;
-      if (!name.empty() && *name.rbegin() == ']') {
-        auto it = name.find('[');
-        if (it == std::string::npos) {
-          fprintf(stderr, "unknown benchmark arguments '%s'\n", name.c_str());
-          ErrorExit();
-        }
-        std::string args = name.substr(it + 1);
+      const size_t name_end = BenchmarkNameEnd(name);
+      if (name_end == std::string::npos) {
+        fprintf(stderr, "unknown benchmark arguments '%s'\n", name.c_str());
+        ErrorExit();
+      }
+      if (name_end != name.size()) {
+        std::string args = name.substr(name_end + 1);
         args.resize(args.size() - 1);
-        name.resize(it);
+        name.resize(name_end);
 
         std::string bench_arg;
         std::stringstream args_stream(args);
@@ -5194,6 +5254,7 @@ class Benchmark {
       }
 
       if (fresh_db) {
+        PreloadMultiReadForUpdateOptions();
         DbStateMutationGuard mutation(this);
         if (FLAGS_use_existing_db) {
           fprintf(stdout, "%-12s : skipped (--use_existing_db is true)\n",
@@ -5836,6 +5897,21 @@ class Benchmark {
       thread->stats.AddMessage("(decompression failure: " + s.ToString() + ")");
     } else {
       thread->stats.AddBytes(bytes);
+    }
+  }
+
+  void PreloadMultiReadForUpdateOptions() {
+    if (!uses_multiread_for_update_ || FLAGS_options_file.empty()) {
+      return;
+    }
+    checked_file_options_ = std::make_unique<Options>();
+    InitializeOptionsFromFile(checked_file_options_.get());
+    const Comparator* comparator = checked_file_options_->comparator;
+    if (comparator != nullptr && comparator->timestamp_size() != 0) {
+      fprintf(stderr,
+              "multiread_for_update does not support a timestamped "
+              "comparator from --options_file\n");
+      db_bench_exit(1);
     }
   }
 
@@ -6753,7 +6829,14 @@ class Benchmark {
   }
 
   void Open(Options* opts, ToolHooks& hooks) {
-    const bool initialized_from_file = InitializeOptionsFromFile(opts);
+    bool initialized_from_file = checked_file_options_ != nullptr;
+    if (initialized_from_file) {
+      // Use the same options that were checked before DB cleanup.
+      *opts = std::move(*checked_file_options_);
+      checked_file_options_.reset();
+    } else {
+      initialized_from_file = InitializeOptionsFromFile(opts);
+    }
     if (!initialized_from_file) {
       InitializeOptionsFromFlags(opts);
     }
@@ -8422,6 +8505,10 @@ class Benchmark {
   // Calls MultiGet over a list of keys from a random distribution.
   // Returns the total number of keys found.
   void MultiReadRandom(ThreadState* thread) {
+    // db_bench_tool validates multiread_for_update before opening the DB.
+    assert(!FLAGS_multiread_for_update || FLAGS_multiread_batched);
+    const bool takes_locks =
+        FLAGS_multiread_for_update && !FLAGS_optimistic_transaction_db;
     if (multiread_entity_ && user_timestamp_size_ > 0) {
       fprintf(stderr, "multireadentity does not support user timestamps\n");
       db_bench_exit(1);
@@ -8454,6 +8541,7 @@ class Benchmark {
     int64_t bytes = 0;
     int64_t num_multireads = 0;
     int64_t found = 0;
+    uint64_t aborted_batches = 0;
     ReadOptions options = read_options_;
     std::vector<Slice> keys;
     std::vector<std::unique_ptr<const char[]>> key_guards;
@@ -8483,7 +8571,9 @@ class Benchmark {
 
     auto duration = thread->shared->MakeDuration(FLAGS_duration, reads_);
     while (!duration.Done(entries_per_batch_)) {
-      DB* db = SelectDB(thread);
+      bool batch_aborted = false;
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
       if (FLAGS_multiread_stride) {
         int64_t key = GetRandomKey(&thread->rand);
         if ((key + (entries_per_batch_ - 1) * FLAGS_multiread_stride) >=
@@ -8623,7 +8713,38 @@ class Benchmark {
           }
         }
       } else {
-        if (FLAGS_read_with_metadata) {
+        if (FLAGS_multiread_for_update) {
+          if (FLAGS_multiread_sorted_input) {
+            const Comparator* comparator =
+                db->DefaultColumnFamily()->GetComparator();
+            std::sort(keys.begin(), keys.end(),
+                      [comparator](const Slice& a, const Slice& b) {
+                        return comparator->Compare(a, b) < 0;
+                      });
+          }
+          std::unique_ptr<Transaction> txn;
+          if (FLAGS_optimistic_transaction_db) {
+            txn.reset(
+                db_with_cfh->opt_txn_db->BeginTransaction(write_options_));
+          } else {
+            auto* txn_db = static_cast_with_check<TransactionDB>(db);
+            TransactionOptions txn_options;
+            txn_options.lock_timeout = FLAGS_transaction_lock_timeout;
+            txn.reset(txn_db->BeginTransaction(write_options_, txn_options));
+          }
+          txn->MultiGetForUpdate(
+              options, db->DefaultColumnFamily(), keys.size(), keys.data(),
+              pin_values, stat_list.data(), FLAGS_multiread_sorted_input);
+          const Status s = txn->Rollback();
+          if (!s.ok()) {
+            fprintf(stderr, "Transaction rollback failed: %s\n",
+                    s.ToString().c_str());
+            thread->shared->SetFatal(s, "MultiReadRandom rollback failed");
+            break;
+          }
+          TEST_SYNC_POINT_CALLBACK("Benchmark::MultiReadRandom:TxnReadStatus",
+                                   stat_list.data());
+        } else if (FLAGS_read_with_metadata) {
           MultiGetOutputMetadata output_metadata;
           output_metadata.WantNewerVersionPresent();
           if (user_timestamp_size_ > 0) {
@@ -8639,17 +8760,39 @@ class Benchmark {
 
         read += entries_per_batch_;
         num_multireads++;
+        bool fatal_read_error = false;
         for (int64_t i = 0; i < entries_per_batch_; ++i) {
-          if (stat_list[i].ok()) {
+          const Status& status = stat_list[i];
+          if (status.ok()) {
             bytes +=
                 keys[i].size() + pin_values[i].size() + user_timestamp_size_;
             ++found;
-          } else if (!stat_list[i].IsNotFound()) {
-            // Tolerated IO error: skip this key and continue.
-            HandleBenchmarkIOError(stat_list[i], "MultiGet returned an error");
+          } else if (takes_locks &&
+                     (status.IsDeadlock() ||
+                      (status.IsTimedOut() &&
+                       (status.subcode() == Status::kLockTimeout ||
+                        status.subcode() == Status::kMutexTimeout)))) {
+            // The lock failure is copied to every key. Rollback above releases
+            // any locks already acquired.
+            if (i == 0) {
+              ++aborted_batches;
+              batch_aborted = true;
+            }
+          } else if (!status.IsNotFound()) {
+            if (FLAGS_multiread_for_update && !IsTolerableIOError(status)) {
+              if (!fatal_read_error) {
+                thread->shared->SetFatal(status, /*msg=*/{});
+                fatal_read_error = true;
+              }
+            } else {
+              HandleBenchmarkIOError(status, "MultiGet returned an error");
+            }
           }
           stat_list[i] = Status::OK();
           pin_values[i].Reset();
+        }
+        if (fatal_read_error) {
+          break;
         }
       }
       if (thread->shared->read_rate_limiter.get() != nullptr &&
@@ -8658,7 +8801,12 @@ class Benchmark {
             256 * entries_per_batch_, Env::IO_HIGH, nullptr /* stats */,
             RateLimiter::OpType::kRead);
       }
-      thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kRead);
+      if (!batch_aborted) {
+        thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kRead);
+      } else if (FLAGS_histogram) {
+        // Keep time spent on an aborted batch out of the next sample.
+        thread->stats.ResetLastOpTime();
+      }
     }
 
     char msg[100];
@@ -8666,6 +8814,9 @@ class Benchmark {
              read);
     thread->stats.AddBytes(bytes);
     thread->stats.AddMessage(msg);
+    if (FLAGS_multiread_for_update) {
+      thread->stats.SetAbortedBatches(aborted_batches);
+    }
   }
 
 #if USE_COROUTINES
@@ -12237,6 +12388,9 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     db_bench_exit(0);
   }
 
+  // Benchmark construction can clean or destroy the target DB.
+  const bool uses_multiread_for_update = ValidateMultiReadForUpdateFlags();
+
   if (!FLAGS_seed) {
     uint64_t now = FLAGS_env->GetSystemClock()->NowMicros();
     seed_base = static_cast<int64_t>(now);
@@ -12305,7 +12459,7 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     db_bench_exit(1);
   }
 
-  ROCKSDB_NAMESPACE::Benchmark benchmark;
+  ROCKSDB_NAMESPACE::Benchmark benchmark(uses_multiread_for_update);
   benchmark.Run(hooks);
 
   if (FLAGS_print_malloc_stats) {

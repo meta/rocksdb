@@ -9,11 +9,17 @@
 
 #include "rocksdb/db_bench_tool.h"
 
+#include <algorithm>
+#include <memory>
+
 #include "db/db_impl/db_impl.h"
 #include "options/options_parser.h"
 #include "rocksdb/utilities/options_util.h"
+#include "rocksdb/utilities/transaction_db.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/defer.h"
 #include "util/random.h"
 
 #ifdef GFLAGS
@@ -23,6 +29,20 @@ namespace ROCKSDB_NAMESPACE {
 namespace {
 static const int kMaxArgCount = 100;
 static const size_t kArgBufferSize = 100000;
+
+struct BenchExit {
+  int status;
+};
+
+class ThrowingExitHooks : public DefaultHooks {
+ public:
+  void Exit(int status) override { throw BenchExit{status}; }
+};
+
+struct BenchResult {
+  int status;
+  std::string stderr_output;
+};
 }  // namespace
 
 class DBBenchTest : public testing::Test {
@@ -53,6 +73,18 @@ class DBBenchTest : public testing::Test {
       argv_[argc_++] = arg_buffer_ + cursor_;
       cursor_ += arg.size() + 1;
     }
+  }
+
+  BenchResult RunDbBenchCapturingError() {
+    ThrowingExitHooks hooks;
+    int status;
+    testing::internal::CaptureStderr();
+    try {
+      status = db_bench_tool(argc(), argv(), hooks);
+    } catch (const BenchExit& e) {
+      status = e.status;
+    }
+    return {status, testing::internal::GetCapturedStderr()};
   }
 
   // Gets the default options for this test/db_bench.
@@ -153,7 +185,228 @@ class DBBenchTest : public testing::Test {
   Random rnd_;
 };
 
-namespace {}  // namespace
+TEST_F(DBBenchTest, MultiReadForUpdateLockFailures) {
+  GFLAGS_NAMESPACE::FlagSaver flag_saver;
+  db_path_ += "_lock_failures";
+  wal_path_ += "_lock_failures";
+  Options options;
+  options.create_if_missing = true;
+  options.wal_dir = wal_path_;
+  ASSERT_OK(DestroyDB(db_path_, options));
+  const std::string key = "locked";
+  {
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(options, db_path_, &db));
+    ASSERT_OK(db->Put(WriteOptions(), key, "value"));
+  }
+
+  class LockHoldingHooks : public DefaultHooks {
+   public:
+    using DefaultHooks::OpenTransactionDB;
+    Status OpenTransactionDB(const Options& options,
+                             const TransactionDBOptions& txn_options,
+                             const std::string& name,
+                             TransactionDB** dbptr) override {
+      Status s =
+          DefaultHooks::OpenTransactionDB(options, txn_options, name, dbptr);
+      if (!s.ok()) {
+        return s;
+      }
+      std::unique_ptr<Transaction> blocker(
+          (*dbptr)->BeginTransaction(WriteOptions()));
+      std::string value;
+      s = blocker->GetForUpdate(ReadOptions(), "locked", &value);
+      if (!s.ok()) {
+        return s;
+      }
+      s = blocker->SetName("db_bench_lock_holder");
+      if (!s.ok()) {
+        return s;
+      }
+      // TransactionDB deletes registered named transactions during teardown,
+      // keeping this lock held throughout the benchmark.
+      blocker.release();
+      ++opens;
+      return Status::OK();
+    }
+    unsigned opens = 0;
+  } hooks;
+
+  ResetArgs();
+  AppendArgs({"./db_bench", "--benchmarks=multireadrandom[X2]",
+              "--use_existing_db=1", "--use_existing_keys=true", "--num=1",
+              "--reads=20", "--threads=2", "--num_multi_db=1", "--batch_size=2",
+              "--transaction_db=true", "--optimistic_transaction_db=false",
+              "--multiread_batched=true", "--multiread_for_update=true",
+              "--transaction_lock_timeout=0", "--compression_type=none",
+              "--db=" + db_path_, "--wal_dir=" + wal_path_});
+  testing::internal::CaptureStdout();
+  const int result = db_bench_tool(argc(), argv(), hooks);
+  const std::string output = testing::internal::GetCapturedStdout();
+  ASSERT_EQ(result, 0);
+  ASSERT_EQ(hooks.opens, 1U);
+  ASSERT_NE(output.find("(0 of 20 found)"), std::string::npos) << output;
+  // Each run has two workers that abort ten batches apiece.
+  const char* abort_total = "(aborted batches: 20)";
+  const size_t first_total = output.find(abort_total);
+  ASSERT_NE(first_total, std::string::npos) << output;
+  ASSERT_NE(first_total, output.rfind(abort_total)) << output;
+  ASSERT_NE(output.find(" 0 ops/sec "), std::string::npos) << output;
+  ASSERT_NE(output.find(" 0 operations;"), std::string::npos) << output;
+  ASSERT_NE(output.find("multireadrandom [MEDIAN 2 runs] : 0 ops/sec"),
+            std::string::npos)
+      << output;
+}
+
+TEST_F(DBBenchTest, MultiReadForUpdateInvalidFlagsLeaveDBUnchanged) {
+  GFLAGS_NAMESPACE::FlagSaver flag_saver;
+  const Options options = GetDefaultOptions();
+  const std::string options_file = test_path_ + "/OPTIONS_bench";
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), DBOptions(options),
+                                  {kDefaultColumnFamilyName},
+                                  {ColumnFamilyOptions(options)}, options_file,
+                                  options.env->GetFileSystem().get()));
+  ColumnFamilyOptions timestamped_cf(options);
+  timestamped_cf.comparator = BytewiseComparatorWithU64Ts();
+  const std::string timestamped_options_file = test_path_ + "/OPTIONS_ts";
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), DBOptions(options),
+                                  {kDefaultColumnFamilyName}, {timestamped_cf},
+                                  timestamped_options_file,
+                                  options.env->GetFileSystem().get()));
+  {
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(options, db_path_, &db));
+    ASSERT_OK(db->Put(WriteOptions(), "existing", "value"));
+  }
+
+  std::vector<std::string> before;
+  ASSERT_OK(options.env->GetChildren(db_path_, &before));
+  std::sort(before.begin(), before.end());
+  struct TestCase {
+    bool use_existing_db;
+    bool read_only;
+    bool timestamped_options;
+  };
+  const TestCase cases[] = {{true, false, false},
+                            {false, false, false},
+                            {true, true, false},
+                            {false, false, true}};
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.use_existing_db);
+    SCOPED_TRACE(test_case.read_only);
+    SCOPED_TRACE(test_case.timestamped_options);
+    ResetArgs();
+    AppendArgs(
+        {"./db_bench",
+         test_case.read_only || test_case.timestamped_options
+             ? "--benchmarks=multireadrandom"
+             : "--benchmarks=fillseq,multireadrandom[W1-X2]",
+         "--num=2", "--reads=2", "--threads=1", "--batch_size=2",
+         "--num_multi_db=1", "--multiread_batched=true",
+         "--multiread_for_update=true",
+         test_case.read_only ? "--transaction_db=true"
+                             : "--transaction_db=false",
+         test_case.read_only ? "--readonly=true" : "--readonly=false",
+         test_case.timestamped_options ? "--optimistic_transaction_db=true"
+                                       : "--optimistic_transaction_db=false",
+         "--user_timestamp_size=0", "--db=" + db_path_, "--wal_dir=",
+         "--options_file=" + (test_case.timestamped_options
+                                  ? timestamped_options_file
+                                  : options_file),
+         "--compression_type=none", "--fatal_shutdown_watchdog_seconds=0",
+         test_case.use_existing_db ? "--use_existing_db=true"
+                                   : "--use_existing_db=false"});
+    const BenchResult result = RunDbBenchCapturingError();
+    ASSERT_EQ(result.status, 1) << result.stderr_output;
+    ASSERT_NE(result.stderr_output.find(
+                  test_case.timestamped_options
+                      ? "timestamped comparator from --options_file"
+                      : "multiread_for_update requires"),
+              std::string::npos)
+        << result.stderr_output;
+    std::vector<std::string> after;
+    ASSERT_OK(options.env->GetChildren(db_path_, &after));
+    std::sort(after.begin(), after.end());
+    ASSERT_EQ(before, after);
+  }
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::OpenForReadOnly(options, db_path_, &db));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "existing", &value));
+  ASSERT_EQ(value, "value");
+}
+
+TEST_F(DBBenchTest, MultiReadForUpdateReportsReadTimeout) {
+  GFLAGS_NAMESPACE::FlagSaver flag_saver;
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  const char* point = "Benchmark::MultiReadRandom:TxnReadStatus";
+  sync_point->SetCallBack(point, [](void* arg) {
+    // A read timeout has no lock timeout subcode.
+    Status* status = static_cast<Status*>(arg);
+    EXPECT_OK(*status);
+    *status = Status::TimedOut("injected read timeout");
+  });
+  sync_point->EnableProcessing();
+  Defer cleanup([&] {
+    sync_point->DisableProcessing();
+    sync_point->ClearCallBack(point);
+  });
+
+  for (bool optimistic : {false, true}) {
+    SCOPED_TRACE(optimistic);
+    ResetArgs();
+    AppendArgs(
+        {"./db_bench", "--benchmarks=fillseq,multireadrandom", "--num=16",
+         "--reads=2", "--threads=1", "--batch_size=2", "--db=" + db_path_,
+         "--wal_dir=", "--options_file=", "--num_multi_db=1",
+         "--use_existing_db=false", "--multiread_batched=true",
+         "--multiread_for_update=true", "--compression_type=none",
+         "--fatal_shutdown_watchdog_seconds=0",
+         std::string("--transaction_db=") + (optimistic ? "false" : "true"),
+         std::string("--optimistic_transaction_db=") +
+             (optimistic ? "true" : "false")});
+    const BenchResult result = RunDbBenchCapturingError();
+    ASSERT_EQ(result.status, 1) << result.stderr_output;
+    ASSERT_NE(result.stderr_output.find("injected read timeout"),
+              std::string::npos)
+        << result.stderr_output;
+  }
+}
+
+TEST_F(DBBenchTest, MultiReadForUpdateOptimistic) {
+  GFLAGS_NAMESPACE::FlagSaver flag_saver;
+  const Options options = GetDefaultOptions();
+  const std::string options_file = test_path_ + "/OPTIONS_bench";
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), DBOptions(options),
+                                  {kDefaultColumnFamilyName},
+                                  {ColumnFamilyOptions(options)}, options_file,
+                                  options.env->GetFileSystem().get()));
+  // Opening a DB gives optimistic_transaction_db precedence when both flags
+  // are enabled. Exercise that case with multiple DBs to check DB selection.
+  for (bool pessimistic : {false, true}) {
+    SCOPED_TRACE(pessimistic ? "both flags, multiple DBs" : "optimistic only");
+    ResetArgs();
+    AppendArgs(
+        {"./db_bench", "--benchmarks=fillseq,multireadrandom",
+         "--use_existing_db=0", "--num=16", "--reads=20", "--threads=2",
+         "--batch_size=4", "--optimistic_transaction_db=true",
+         std::string("--transaction_db=") + (pessimistic ? "true" : "false"),
+         std::string("--num_multi_db=") + (pessimistic ? "2" : "1"),
+         "--multiread_batched=true", "--multiread_for_update=true",
+         std::string("--multiread_sorted_input=") +
+             (pessimistic ? "true" : "false"),
+         "--compression_type=none", "--db=" + db_path_,
+         "--options_file=" + (pessimistic ? "" : options_file),
+         "--wal_dir=" + wal_path_});
+    testing::internal::CaptureStdout();
+    const int result = db_bench_tool(argc(), argv());
+    const std::string output = testing::internal::GetCapturedStdout();
+    ASSERT_EQ(result, 0);
+    ASSERT_NE(output.find("(20 of 20 found)"), std::string::npos) << output;
+    ASSERT_NE(output.find("(aborted batches: 0)"), std::string::npos) << output;
+    ASSERT_NE(output.find(" 40 operations;"), std::string::npos) << output;
+  }
+}
 
 TEST_F(DBBenchTest, OptionsFile) {
   const std::string kOptionsFileName = test_path_ + "/OPTIONS_test";

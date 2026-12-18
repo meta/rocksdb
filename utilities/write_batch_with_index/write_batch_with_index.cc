@@ -860,11 +860,11 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
   }
 
   // Did not find key in batch OR could not resolve Merges.  Try DB.
-  static_cast_with_check<DBImpl>(db->GetRootDB())
-      ->PrepareMultiGetKeys(sorted_keys.size(), sorted_input, &sorted_keys);
-  static_cast_with_check<DBImpl>(db->GetRootDB())
-      ->MultiGetWithCallback(read_options, column_family, callback,
-                             &sorted_keys);
+  // Read all DB keys together and apply the value size limit to that read.
+  DBImpl* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+  db_impl->PrepareMultiGetKeys(sorted_keys.size(), sorted_input, &sorted_keys);
+  db_impl->MultiGetWithCallback(read_options, column_family, callback,
+                                &sorted_keys);
 
   for (const auto& merge : merges) {
     if (merge.s->ok() || merge.s->IsNotFound()) {  // DB lookup succeeded

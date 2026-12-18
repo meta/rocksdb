@@ -3,6 +3,8 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <array>
+
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
@@ -20,6 +22,122 @@ INSTANTIATE_TEST_CASE_P(
                        /*enable_indexing=*/::testing::Bool(),
                        /*use_per_key_point_lock_mgr=*/::testing::Bool(),
                        /*deadlock_timeout_us=*/::testing::Values(0, 1000)));
+
+TEST_P(WriteCommittedTxnWithTsTest, BatchedMultiGetForUpdateTimestamp) {
+  ColumnFamilyOptions cf_options;
+  cf_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  ColumnFamilyHandle* cf = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "timestamped", &cf));
+  delete cf;
+  std::vector<ColumnFamilyDescriptor> cf_descs;
+  cf_descs.emplace_back(kDefaultColumnFamilyName, options);
+  cf_descs.emplace_back("timestamped", cf_options);
+  ASSERT_OK(ReOpenNoDelete(cf_descs, &handles_));
+
+  struct TestCase {
+    TxnTimestamp validation_timestamp = kMaxTxnTimestamp;
+    TxnTimestamp read_timestamp = 0;  // Zero means no ReadOptions timestamp.
+    bool enable_validation = false;
+    bool truncate_timestamp = false;
+    Status::Code expected = Status::Code::kOk;
+    bool sorted_input = true;
+    bool check_fallback = false;
+    bool below_history = false;
+  };
+  const TestCase cases[] = {
+      {25, 0, true, false, Status::Code::kOk, false, true},
+      {25, 25, true, false, Status::Code::kOk},
+      {25, 23, true, false, Status::Code::kInvalidArgument, true, true},
+      {kMaxTxnTimestamp, 25, true, false, Status::Code::kInvalidArgument},
+      {25, 25, true, true, Status::Code::kInvalidArgument},
+      {23, 23, true, false, Status::Code::kBusy},
+      {kMaxTxnTimestamp, 0, false, false, Status::Code::kOk},
+      {kMaxTxnTimestamp, kMaxTxnTimestamp, false, false, Status::Code::kOk},
+      {25, 25, false, false, Status::Code::kInvalidArgument},
+      {25, 25, true, false, Status::Code::kInvalidArgument, true, false, true},
+  };
+  for (const TestCase& test_case : cases) {
+    SCOPED_TRACE(test_case.enable_validation);
+    SCOPED_TRACE(test_case.validation_timestamp);
+    SCOPED_TRACE(test_case.read_timestamp);
+    SCOPED_TRACE(test_case.below_history);
+    txn_db_options.enable_udt_validation = test_case.enable_validation;
+    ASSERT_OK(ReOpenNoDelete(cf_descs, &handles_));
+    {
+      std::unique_ptr<Transaction> writer(
+          NewTxn(WriteOptions(), TransactionOptions()));
+      ASSERT_OK(writer->Put(handles_[1], "key", "value"));
+      ASSERT_OK(writer->SetCommitTimestamp(24));
+      ASSERT_OK(writer->Commit());
+    }
+    if (test_case.below_history) {
+      std::string history_low;
+      PutFixed64(&history_low, 26);
+      ASSERT_OK(db->IncreaseFullHistoryTsLow(handles_[1], history_low));
+      // Install a SuperVersion reflecting the new history bound.
+      ASSERT_OK(db->Flush(FlushOptions(), handles_[1]));
+    }
+    for (bool fallback : {false, true}) {
+      if (fallback && !test_case.check_fallback) {
+        continue;
+      }
+      SCOPED_TRACE(fallback);
+      std::unique_ptr<Transaction> txn(
+          NewTxn(WriteOptions(), TransactionOptions()));
+      if (test_case.validation_timestamp != kMaxTxnTimestamp) {
+        ASSERT_OK(
+            txn->SetReadTimestampForValidation(test_case.validation_timestamp));
+      }
+      ReadOptions read_options;
+      read_options.io_activity = Env::IOActivity::kMultiGet;
+      std::string ts_buf;
+      PutFixed64(&ts_buf, test_case.read_timestamp);
+      if (test_case.truncate_timestamp) {
+        ts_buf.pop_back();
+      }
+      Slice timestamp(ts_buf);
+      if (test_case.read_timestamp != 0) {
+        read_options.timestamp = &timestamp;
+      }
+      const bool sorted = test_case.sorted_input;
+      const std::array<Slice, 2> keys = {sorted ? "key" : "missing",
+                                         sorted ? "missing" : "key"};
+      std::array<PinnableSlice, 2> values;
+      std::array<Status, 2> statuses;
+      if (fallback) {
+        txn->Transaction::MultiGetForUpdate(
+            read_options, handles_[1], keys.size(), keys.data(), values.data(),
+            statuses.data(), false);
+      } else {
+        txn->MultiGetForUpdate(read_options, handles_[1], keys.size(),
+                               keys.data(), values.data(), statuses.data(),
+                               sorted);
+      }
+      const size_t found = sorted ? 0 : 1;
+      const size_t missing = 1 - found;
+      ASSERT_EQ(statuses[found].code(), test_case.expected);
+      if (test_case.expected == Status::Code::kOk) {
+        ASSERT_EQ(values[found].ToString(), "value");
+        ASSERT_EQ(statuses[missing].code(), Status::Code::kNotFound);
+      } else {
+        ASSERT_EQ(statuses[missing].code(), test_case.expected);
+        if (test_case.expected == Status::Code::kInvalidArgument) {
+          // Argument mismatches fail before locking. The history check happens
+          // during the DB read, after the keys have been locked and tracked.
+          ASSERT_EQ(txn->GetNumKeys(),
+                    test_case.below_history ? keys.size() : 0);
+          std::unique_ptr<Transaction> other(
+              NewTxn(WriteOptions(), TransactionOptions()));
+          ASSERT_EQ(other->Put(handles_[1], "key", "other").code(),
+                    test_case.below_history ? Status::Code::kTimedOut
+                                            : Status::Code::kOk);
+          ASSERT_OK(other->Rollback());
+        }
+      }
+      ASSERT_OK(txn->Rollback());
+    }
+  }
+}
 
 TEST_P(WriteCommittedTxnWithTsTest, SanityChecks) {
   ASSERT_OK(ReOpenNoDelete());
