@@ -88,6 +88,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct MutableDBOptions, max_total_wal_size),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"max_blog_wal_file_size",
+         {offsetof(struct MutableDBOptions, max_blog_wal_file_size),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"delete_obsolete_files_period_micros",
          {offsetof(struct MutableDBOptions,
                    delete_obsolete_files_period_micros),
@@ -1178,6 +1182,7 @@ MutableDBOptions::MutableDBOptions(const DBOptions& options)
     : writable_file_max_buffer_size(options.writable_file_max_buffer_size),
       delayed_write_rate(options.delayed_write_rate),
       max_total_wal_size(options.max_total_wal_size),
+      max_blog_wal_file_size(options.max_blog_wal_file_size),
       delete_obsolete_files_period_micros(
           options.delete_obsolete_files_period_micros),
       mutex_hold_log_threshold_us(options.mutex_hold_log_threshold_us),
@@ -1227,6 +1232,8 @@ void MutableDBOptions::Dump(Logger* log) const {
                    delayed_write_rate);
   ROCKS_LOG_HEADER(log, "            Options.max_total_wal_size: %" PRIu64,
                    max_total_wal_size);
+  ROCKS_LOG_HEADER(log, "        Options.max_blog_wal_file_size: %" PRIu64,
+                   max_blog_wal_file_size);
   ROCKS_LOG_HEADER(
       log, "            Options.delete_obsolete_files_period_micros: %" PRIu64,
       delete_obsolete_files_period_micros);

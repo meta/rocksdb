@@ -482,6 +482,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "use_fsync=true;"
       "use_adaptive_mutex=false;"
       "max_total_wal_size=4295005604;"
+      "max_blog_wal_file_size=4295005605;"
       "compaction_readahead_size=0;"
       "keep_log_file_num=4890;"
       "skip_stats_update_on_db_open=false;"

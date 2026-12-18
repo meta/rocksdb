@@ -178,6 +178,7 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.read_io_executor_threads =
       immutable_db_options.read_io_executor_threads;
   options.max_total_wal_size = mutable_db_options.max_total_wal_size;
+  options.max_blog_wal_file_size = mutable_db_options.max_blog_wal_file_size;
   options.statistics = immutable_db_options.statistics;
   options.use_fsync = immutable_db_options.use_fsync;
   options.db_paths = immutable_db_options.db_paths;

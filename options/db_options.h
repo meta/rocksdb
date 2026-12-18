@@ -162,6 +162,7 @@ struct MutableDBOptions {
   size_t writable_file_max_buffer_size;
   uint64_t delayed_write_rate;
   uint64_t max_total_wal_size;
+  uint64_t max_blog_wal_file_size;
   uint64_t delete_obsolete_files_period_micros;
   uint64_t mutex_hold_log_threshold_us;
   size_t stats_history_buffer_size;

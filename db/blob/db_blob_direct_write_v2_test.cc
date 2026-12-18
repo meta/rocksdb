@@ -7683,6 +7683,877 @@ TEST_F(DBBlobDirectWriteV2Test, FullPurgeKeepsBlobFileBeingWritten) {
   }
 }
 
+// max_blog_wal_file_size: the active blog WAL stops growing at about the cap.
+class DBBlobDirectWriteV2FlushTriggerTest
+    : public DBBlobDirectWriteV2PromotionTest {
+ protected:
+  static constexpr size_t kValueSize = 1024;
+  // Room for one write group of a single kValueSize value (record framing
+  // and preamble included) and a footer written at close.
+  static constexpr uint64_t kGroupAndFooterSlack = kValueSize + 1024;
+
+  // Counts the memtable switches the cap triggers.
+  class CapSwitchCounter {
+   public:
+    CapSwitchCounter() {
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::SwitchFullBlogWal",
+          [this](void*) { count_.fetch_add(1, std::memory_order_relaxed); });
+      SyncPoint::GetInstance()->EnableProcessing();
+    }
+    ~CapSwitchCounter() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+    size_t count() const { return count_.load(std::memory_order_relaxed); }
+
+   private:
+    std::atomic<size_t> count_{0};
+  };
+
+  // Records the reason and column family of every flush.
+  class FlushReasonListener : public EventListener {
+   public:
+    void OnFlushBegin(DB* /*db*/, const FlushJobInfo& info) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      flushes_.emplace_back(info.cf_name, info.flush_reason);
+    }
+    // Number of flushes of `cf_name` (any column family if empty) with
+    // `reason`.
+    size_t Count(const std::string& cf_name, FlushReason reason) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      size_t n = 0;
+      for (const auto& [name, r] : flushes_) {
+        if ((cf_name.empty() || name == cf_name) && r == reason) {
+          ++n;
+        }
+      }
+      return n;
+    }
+    size_t Total() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return flushes_.size();
+    }
+
+   private:
+    std::mutex mutex_;
+    std::vector<std::pair<std::string, FlushReason>> flushes_;
+  };
+
+  Options CapOptions(uint64_t cap) {
+    Options options = PromotionOptions();
+    options.max_blog_wal_file_size = cap;
+    listener_ = std::make_shared<FlushReasonListener>();
+    options.listeners.push_back(listener_);
+    return options;
+  }
+
+  // Sizes of the WALs, and of the WALs renamed to blob files, in the DB
+  // directory, by number.
+  std::map<uint64_t, uint64_t> BlogSizes() {
+    std::vector<std::string> children;
+    EXPECT_OK(env_->GetChildren(dbname_, &children));
+    std::map<uint64_t, uint64_t> sizes;
+    for (const std::string& child : children) {
+      uint64_t number = 0;
+      FileType type;
+      if (ParseFileName(child, &number, &type) &&
+          (type == kWalFile || type == kBlobFile)) {
+        EXPECT_OK(env_->GetFileSize(dbname_ + "/" + child, &sizes[number]));
+      }
+    }
+    return sizes;
+  }
+
+  // Asserts that every blog WAL but the active one reached `cap`, and that none
+  // grew more than `slack` (a write group and a footer) past it.
+  void AssertBlogSizesBounded(uint64_t cap, uint64_t slack) {
+    const uint64_t active = dbfull()->TEST_LogfileNumber();
+    for (const auto& [number, size] : BlogSizes()) {
+      ASSERT_LT(size, cap + slack) << number;
+      if (number != active) {
+        ASSERT_GE(size, cap) << number;
+      }
+    }
+  }
+
+  // Puts `count` kValueSize values into column family `cf` (an index into
+  // handles_, or the default column family while handles_ is empty) under
+  // keys `prefix`<i>.
+  void PutValues(int cf, const std::string& prefix, int count,
+                 std::map<std::string, std::string>* expected) {
+    ColumnFamilyHandle* const column_family =
+        handles_.empty() ? db_->DefaultColumnFamily() : handles_[cf];
+    Random rnd(301 + count + cf);
+    for (int i = 0; i < count; ++i) {
+      const std::string key = prefix + std::to_string(i);
+      (*expected)[key] = rnd.RandomString(kValueSize);
+      ASSERT_OK(db_->Put(WriteOptions(), column_family, key, (*expected)[key]));
+    }
+  }
+
+  std::shared_ptr<FlushReasonListener> listener_;
+};
+
+// Many writes: every closed blog WAL reached the cap and stopped within one
+// write group past it and became a blob file; the flushes report
+// FlushReason::kWalFull, and the values read back before and after reopen.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, CapBoundsBlogSize) {
+  constexpr uint64_t kCap = 32 * 1024;
+  Options options = CapOptions(kCap);
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+
+  std::map<std::string, std::string> expected;
+  PutValues(0, "k", 400, &expected);
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+
+  // 400 KiB of values over 32 KiB files.
+  ASSERT_GE(switches.count(), 10U);
+  ASSERT_LE(switches.count(), 14U);
+  // One flush job may take several of the switched memtables.
+  const size_t flushes = listener_->Total();
+  ASSERT_GE(flushes, 1U);
+  ASSERT_LE(flushes, switches.count());
+  ASSERT_EQ(listener_->Count("default", FlushReason::kWalFull), flushes);
+  AssertBlogSizesBounded(kCap, kGroupAndFooterSlack);
+  // Each closed blog WAL is a blob file now.
+  ASSERT_EQ(BlobFiles(db_->DefaultColumnFamily()).size(), switches.count());
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+
+  Reopen(options);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// A cap of 1 byte gives every write group its own blog WAL, including a group
+// of several writers.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, TinyCapOneWriteGroupPerFile) {
+  Options options = CapOptions(1);
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+
+  std::map<std::string, std::string> expected;
+  std::set<uint64_t> files;
+  Random rnd(7);
+  for (int i = 0; i < 5; ++i) {
+    const std::string key = "single" + std::to_string(i);
+    expected[key] = rnd.RandomString(kValueSize);
+    ASSERT_OK(Put(key, expected[key]));
+    AssertSeparatedIntoActiveWal(db_->DefaultColumnFamily(), key);
+    files.insert(dbfull()->TEST_LogfileNumber());
+  }
+  ASSERT_EQ(files.size(), 5U);
+  ASSERT_EQ(switches.count(), 4U);
+
+  // One group of four writers shares one file.
+  const uint64_t before_group = dbfull()->TEST_LogfileNumber();
+  constexpr int kWriters = 4;
+  std::map<std::string, std::string> group_expected;
+  for (const Status& s : WriteInOneGroup(kWriters, &group_expected)) {
+    ASSERT_OK(s);
+  }
+  const uint64_t group_file = dbfull()->TEST_LogfileNumber();
+  ASSERT_NE(group_file, before_group);
+  // Writers 0, 2 and 3 used Put and batch writes; 1 used PutEntity.
+  for (int t : {0, 2, 3}) {
+    BlobIndex blob_index;
+    ASSERT_TRUE(GetStoredBlobIndex(db_->DefaultColumnFamily(),
+                                   "key" + std::to_string(t), &blob_index));
+    ASSERT_EQ(blob_index.file_number(), group_file);
+  }
+  expected.insert(group_expected.begin(), group_expected.end());
+
+  ASSERT_OK(Put("last", "v"));
+  expected["last"] = "v";
+  ASSERT_NE(dbfull()->TEST_LogfileNumber(), group_file);
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+  Reopen(options);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// SetDBOptions() changes the cap from the next write group on, lowering and
+// raising it, and persists it.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, SetDBOptionsAppliesAtNextWrite) {
+  Options options = CapOptions(0);
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+
+  std::map<std::string, std::string> expected;
+  PutValues(0, "a", 64, &expected);
+  const uint64_t first = dbfull()->TEST_LogfileNumber();
+  ASSERT_EQ(switches.count(), 0U);
+  ASSERT_GT(BlogSizes()[first], 64 * kValueSize);
+
+  // Lowered below the current size: the next write group switches first.
+  ASSERT_OK(dbfull()->SetDBOptions({{"max_blog_wal_file_size", "16384"}}));
+  ASSERT_EQ(dbfull()->GetDBOptions().max_blog_wal_file_size, 16384U);
+  ASSERT_EQ(dbfull()->TEST_LogfileNumber(), first);
+  ASSERT_EQ(switches.count(), 0U);
+  expected["b"] = std::string(kValueSize, 'b');
+  ASSERT_OK(Put("b", expected["b"]));
+  ASSERT_EQ(switches.count(), 1U);
+  const uint64_t second = dbfull()->TEST_LogfileNumber();
+  ASSERT_NE(second, first);
+  AssertSeparatedIntoActiveWal(db_->DefaultColumnFamily(), "b");
+
+  // Raised above what the file reaches: no further switch.
+  ASSERT_OK(dbfull()->SetDBOptions({{"max_blog_wal_file_size", "1048576"}}));
+  PutValues(0, "c", 64, &expected);
+  ASSERT_EQ(switches.count(), 1U);
+  ASSERT_EQ(dbfull()->TEST_LogfileNumber(), second);
+
+  // Lowered again to below the current size, then back to 0 (no cap) before
+  // the next write: that write does not switch.
+  ASSERT_OK(dbfull()->SetDBOptions({{"max_blog_wal_file_size", "1024"}}));
+  ASSERT_OK(dbfull()->SetDBOptions({{"max_blog_wal_file_size", "0"}}));
+  PutValues(0, "d", 8, &expected);
+  ASSERT_EQ(switches.count(), 1U);
+  ASSERT_EQ(dbfull()->TEST_LogfileNumber(), second);
+
+  ASSERT_OK(dbfull()->SetDBOptions({{"max_blog_wal_file_size", "65536"}}));
+  DBOptions loaded;
+  ConfigOptions config_options;
+  config_options.env = env_;
+  std::vector<ColumnFamilyDescriptor> cf_descs;
+  ASSERT_OK(LoadLatestOptions(config_options, dbname_, &loaded, &cf_descs));
+  ASSERT_EQ(loaded.max_blog_wal_file_size, 65536U);
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// Column families sharing the active blog WAL: a switch at the cap covers every
+// column family whose memtable holds data, and none whose memtable is empty.
+// Each records the closed blog WAL as its blob file.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, ColumnFamiliesShareFullBlog) {
+  constexpr uint64_t kCap = 64 * 1024;
+  Options options = CapOptions(kCap);
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  CapSwitchCounter switches;
+
+  std::array<std::map<std::string, std::string>, 4> expected;
+  const uint64_t blog = dbfull()->TEST_LogfileNumber();
+  // "one" and "two" fill the file together; "three" writes only a small
+  // inline value; the default column family writes nothing.
+  ASSERT_OK(Put(3, "small", "s"));
+  expected[3]["small"] = "s";
+  int i = 0;
+  while (dbfull()->TEST_LogfileNumber() == blog) {
+    const int cf = 1 + (i % 2);
+    const std::string key = "k" + std::to_string(i++);
+    expected[cf][key] = std::string(kValueSize, cf == 1 ? 'b' : 'c');
+    ASSERT_OK(Put(cf, key, expected[cf][key]));
+  }
+  ASSERT_EQ(switches.count(), 1U);
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  for (const char* name : {"one", "two", "three"}) {
+    ASSERT_EQ(listener_->Count(name, FlushReason::kWalFull), 1U) << name;
+  }
+  ASSERT_EQ(listener_->Total(), 3U);
+  for (int cf : {1, 2}) {
+    std::map<uint64_t, BlobMetaData> files = BlobFiles(handles_[cf]);
+    ASSERT_EQ(files.size(), 1U);
+    ASSERT_EQ(files.count(blog), 1U);
+  }
+  ASSERT_TRUE(BlobFiles(handles_[3]).empty());
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 0);
+  // The closed blog WAL is no longer a live WAL; only the Versions of "one" and
+  // "two" reference it.
+  ASSERT_EQ(BlogReferences(blog), 2U);
+  AssertBlogSizesBounded(kCap, kGroupAndFooterSlack);
+  for (int cf = 0; cf < 4; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+  ReopenWithColumnFamilies({"default", "one", "two", "three"}, options);
+  for (int cf = 0; cf < 4; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+}
+
+// With atomic_flush, a switch at the cap flushes the column families with
+// data as one atomic flush.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, AtomicFlush) {
+  constexpr uint64_t kCap = 64 * 1024;
+  Options options = CapOptions(kCap);
+  options.atomic_flush = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  CapSwitchCounter switches;
+  std::atomic<int> atomic_flush_installs{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AtomicFlushMemTablesToOutputFiles:WaitToCommit",
+      [&](void*) { atomic_flush_installs.fetch_add(1); });
+
+  std::array<std::map<std::string, std::string>, 4> expected;
+  const uint64_t blog = dbfull()->TEST_LogfileNumber();
+  int i = 0;
+  while (dbfull()->TEST_LogfileNumber() == blog) {
+    const int cf = 1 + (i % 2);
+    const std::string key = "k" + std::to_string(i++);
+    expected[cf][key] = std::string(kValueSize, cf == 1 ? 'b' : 'c');
+    ASSERT_OK(Put(cf, key, expected[cf][key]));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(switches.count(), 1U);
+  ASSERT_EQ(atomic_flush_installs.load(), 1);
+  for (const char* name : {"one", "two"}) {
+    ASSERT_EQ(listener_->Count(name, FlushReason::kWalFull), 1U) << name;
+  }
+  ASSERT_EQ(listener_->Total(), 2U);
+  for (int cf : {1, 2}) {
+    ASSERT_EQ(BlobFiles(handles_[cf]).count(blog), 1U);
+  }
+  AssertBlogSizesBounded(kCap, kGroupAndFooterSlack);
+  for (int cf = 0; cf < 4; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+  ReopenWithColumnFamilies({"default", "one", "two", "three"}, options);
+  for (int cf = 0; cf < 4; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+}
+
+// A WAL holding only records that skip the memtable still rotates at the
+// cap, by switching the default column family's empty memtable.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, WalOnlyRecordsRotateWal) {
+  for (bool atomic_flush : {false, true}) {
+    SCOPED_TRACE("atomic_flush=" + std::to_string(atomic_flush));
+    constexpr uint64_t kCap = 16 * 1024;
+    Options options = CapOptions(kCap);
+    options.atomic_flush = atomic_flush;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"one"}, options);
+    CapSwitchCounter switches;
+
+    const uint64_t blog = dbfull()->TEST_LogfileNumber();
+    int writes = 0;
+    while (dbfull()->TEST_LogfileNumber() == blog) {
+      WriteBatch batch;
+      ASSERT_OK(batch.PutLogData(std::string(kValueSize, 'l')));
+      ASSERT_OK(db_->Write(WriteOptions(), &batch));
+      ASSERT_LT(++writes, 100);
+    }
+    ASSERT_EQ(switches.count(), 1U);
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(listener_->Count("default", FlushReason::kWalFull), 1U);
+    ASSERT_EQ(listener_->Total(), 1U);
+    AssertBlogSizesBounded(kCap, kGroupAndFooterSlack);
+    // The next write does not switch again.
+    ASSERT_OK(Put(1, "k", std::string(kValueSize, 'k')));
+    ASSERT_EQ(switches.count(), 1U);
+    ASSERT_EQ(Get(1, "k"), std::string(kValueSize, 'k'));
+  }
+}
+
+// Whichever trigger fires first switches memtables; a switch by
+// write_buffer_size or max_total_wal_size starts a new WAL, so the cap does
+// not switch again for the old one.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, OtherTriggersFireFirst) {
+  {
+    SCOPED_TRACE("write_buffer_size");
+    // Inline values fill the memtable before the WAL reaches the cap.
+    Options options = CapOptions(1 << 20);
+    options.write_buffer_size = 64 * 1024;
+    options.min_blob_size = 1 << 20;
+    DestroyAndReopen(options);
+    CapSwitchCounter switches;
+    std::map<std::string, std::string> expected;
+    PutValues(0, "k", 400, &expected);
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(switches.count(), 0U);
+    ASSERT_GE(listener_->Count("default", FlushReason::kWriteBufferFull), 1U);
+    ASSERT_EQ(listener_->Count("", FlushReason::kWalFull), 0U);
+    VerifyContents(db_->DefaultColumnFamily(), expected);
+  }
+  {
+    SCOPED_TRACE("cap before write_buffer_size");
+    // Same memtable size, separated values: the cap fires first.
+    Options options = CapOptions(64 * 1024);
+    options.write_buffer_size = 64 * 1024;
+    DestroyAndReopen(options);
+    CapSwitchCounter switches;
+    std::map<std::string, std::string> expected;
+    PutValues(0, "k", 400, &expected);
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_GT(switches.count(), 2U);
+    ASSERT_GE(listener_->Count("default", FlushReason::kWalFull), 1U);
+    ASSERT_EQ(listener_->Count("", FlushReason::kWriteBufferFull), 0U);
+    AssertBlogSizesBounded(64 * 1024, kGroupAndFooterSlack);
+    VerifyContents(db_->DefaultColumnFamily(), expected);
+  }
+  {
+    SCOPED_TRACE("max_total_wal_size");
+    // With two column families, max_total_wal_size below the cap switches
+    // memtables before the cap does.
+    constexpr uint64_t kCap = 1 << 20;
+    Options options = CapOptions(kCap);
+    options.max_total_wal_size = 32 * 1024;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"one"}, options);
+    CapSwitchCounter switches;
+    std::map<std::string, std::string> expected;
+    // max_total_wal_size does not switch while the flush releasing the
+    // oldest WAL runs, so waiting for each flush makes the switches
+    // independent of flush timing: one per max_total_wal_size of writes.
+    Random rnd(301);
+    for (int i = 0; i < 200; ++i) {
+      const std::string key = "k" + std::to_string(i);
+      expected[key] = rnd.RandomString(kValueSize);
+      ASSERT_OK(Put(1, key, expected[key]));
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    }
+    ASSERT_EQ(switches.count(), 0U);
+    ASSERT_GE(listener_->Count("one", FlushReason::kWalFull), 1U);
+    // Each WAL max_total_wal_size closed became a blob file of "one".
+    ASSERT_GE(BlobFiles(handles_[1]).size(), 3U);
+    for (const auto& [number, size] : BlogSizes()) {
+      ASSERT_LT(size, kCap) << number;
+    }
+    VerifyContents(handles_[1], expected);
+  }
+}
+
+// The option does nothing without blob_direct_write_v2: blog-format .log
+// WALs are not capped.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, IgnoredWithoutBlobDirectWriteV2) {
+  Options options = CapOptions(1);
+  options.blob_direct_write_v2 = false;
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+  const uint64_t wal = dbfull()->TEST_LogfileNumber();
+  std::map<std::string, std::string> expected;
+  PutValues(0, "k", 50, &expected);
+  ASSERT_EQ(switches.count(), 0U);
+  ASSERT_EQ(dbfull()->TEST_LogfileNumber(), wal);
+  ASSERT_EQ(listener_->Total(), 0U);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// Replay at DB::Open does not apply the cap, and the WAL created at open
+// starts empty, so the first write after reopen does not switch.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, NotAppliedDuringReplay) {
+  for (bool avoid_flush_during_recovery : {false, true}) {
+    SCOPED_TRACE("avoid_flush_during_recovery=" +
+                 std::to_string(avoid_flush_during_recovery));
+    Options options = CapOptions(0);
+    options.avoid_flush_during_recovery = avoid_flush_during_recovery;
+    DestroyAndReopen(options);
+    std::map<std::string, std::string> expected;
+    PutValues(0, "k", 100, &expected);
+    const uint64_t replayed = dbfull()->TEST_LogfileNumber();
+
+    options.max_blog_wal_file_size = 8 * 1024;
+    CapSwitchCounter switches;
+    Reopen(options);
+    ASSERT_EQ(switches.count(), 0U);
+    ASSERT_GT(BlogSizes()[replayed], 100 * kValueSize);
+    VerifyContents(db_->DefaultColumnFamily(), expected);
+    const uint64_t created_at_open = dbfull()->TEST_LogfileNumber();
+    ASSERT_NE(created_at_open, replayed);
+    expected["after"] = std::string(kValueSize, 'x');
+    ASSERT_OK(Put("after", expected["after"]));
+    ASSERT_EQ(switches.count(), 0U);
+    ASSERT_EQ(dbfull()->TEST_LogfileNumber(), created_at_open);
+    VerifyContents(db_->DefaultColumnFamily(), expected);
+  }
+}
+
+// Switches at the cap obey the existing write stall conditions: with flushes
+// held, they stop at max_write_buffer_number and writes stall, as a full
+// memtable would.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, CapSwitchesRespectMemtableStall) {
+  constexpr uint64_t kCap = 8 * 1024;
+  Options options = CapOptions(kCap);
+  options.max_write_buffer_number = 2;
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+
+  test::SleepingBackgroundTask sleeping_task;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &sleeping_task,
+                 Env::Priority::HIGH);
+  sleeping_task.WaitUntilSleeping();
+
+  WriteOptions no_slowdown;
+  no_slowdown.no_slowdown = true;
+  std::map<std::string, std::string> expected;
+  Status s;
+  int i = 0;
+  for (; i < 100; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    const std::string value(kValueSize, 'v');
+    s = db_->Put(no_slowdown, key, value);
+    if (!s.ok()) {
+      break;
+    }
+    expected[key] = value;
+  }
+  ASSERT_EQ(s.code(), Status::Code::kIncomplete) << s.ToString();
+  // The second switch made the immutable memtable count reach
+  // max_write_buffer_number, which stopped the write that triggered it.
+  ASSERT_EQ(switches.count(), 2U);
+  ASSERT_TRUE(dbfull()->TEST_write_controler().IsStopped());
+
+  sleeping_task.WakeUp();
+  sleeping_task.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(Put("after", "a"));
+  expected["after"] = "a";
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// Where the cap does not fire, it changes no stall counter: the same
+// workload stalls the same way with the cap at its default and with no cap.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, StallCountersUnchangedBelowCap) {
+  std::map<std::string, std::string> counters[2];
+  for (int run = 0; run < 2; ++run) {
+    Options options =
+        CapOptions(run == 0 ? 0 : Options().max_blog_wal_file_size);
+    options.write_buffer_size = 32 * 1024;
+    options.max_write_buffer_number = 2;
+    options.min_blob_size = 1 << 20;
+    DestroyAndReopen(options);
+    CapSwitchCounter switches;
+
+    test::SleepingBackgroundTask sleeping_task;
+    env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &sleeping_task,
+                   Env::Priority::HIGH);
+    sleeping_task.WaitUntilSleeping();
+    WriteOptions no_slowdown;
+    no_slowdown.no_slowdown = true;
+    Status s;
+    int writes = 0;
+    for (; writes < 1000; ++writes) {
+      s = db_->Put(no_slowdown, "k" + std::to_string(writes),
+                   std::string(kValueSize, 'v'));
+      if (!s.ok()) {
+        break;
+      }
+    }
+    ASSERT_EQ(s.code(), Status::Code::kIncomplete) << s.ToString();
+    sleeping_task.WakeUp();
+    sleeping_task.WaitUntilDone();
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(switches.count(), 0U);
+    ASSERT_TRUE(db_->GetMapProperty(DB::Properties::kCFWriteStallStats,
+                                    &counters[run]));
+    counters[run]["writes"] = std::to_string(writes);
+  }
+  ASSERT_EQ(counters[0], counters[1]);
+  ASSERT_NE(counters[0]["memtable-limit-stops"], "0");
+}
+
+// Frequent switches under concurrent load: concurrent writers into three
+// column families with a small cap, background flushes promoting the closed
+// files, and GC compaction afterwards. Blog file sizes stay bounded and every
+// value reads back throughout, after GC, and after reopen.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, InvariantsUnderFrequentSwitches) {
+  constexpr uint64_t kCap = 16 * 1024;
+  Options options = CapOptions(kCap);
+  options.enable_blob_garbage_collection = true;
+  options.blob_garbage_collection_age_cutoff = 1.0;
+  options.max_background_flushes = 2;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one", "two"}, options);
+  CapSwitchCounter switches;
+
+  constexpr int kThreads = 6;
+  constexpr int kWritesPerThread = 150;
+  std::array<std::map<std::string, std::string>, kThreads> written;
+  std::vector<std::thread> threads;
+  std::atomic<bool> failed{false};
+  const uint32_t seed = static_cast<uint32_t>(env_->NowMicros());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      Random rnd(seed + t);
+      for (int i = 0; i < kWritesPerThread && !failed.load(); ++i) {
+        const std::string key =
+            "t" + std::to_string(t) + "_" + std::to_string(i);
+        const std::string value =
+            rnd.RandomString(i % 4 == 0 ? 16 : 256 + rnd.Uniform(2048));
+        if (!db_->Put(WriteOptions(), handles_[t % 3], key, value).ok()) {
+          failed.store(true);
+          return;
+        }
+        written[t][key] = value;
+        // Read back a recent write, through whatever file holds it now.
+        PinnableSlice result;
+        if (!db_->Get(ReadOptions(), handles_[t % 3], key, &result).ok() ||
+            result != value) {
+          failed.store(true);
+          return;
+        }
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  ASSERT_FALSE(failed.load());
+  ASSERT_GT(switches.count(), 20U);
+
+  std::array<std::map<std::string, std::string>, 3> expected;
+  for (int t = 0; t < kThreads; ++t) {
+    expected[t % 3].insert(written[t].begin(), written[t].end());
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  // A write group holds up to one value of at most 2.3 KiB per writer.
+  AssertBlogSizesBounded(kCap, kThreads * (2304 + 1024));
+  for (int cf = 0; cf < 3; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+  for (int cf = 0; cf < 3; ++cf) {
+    CompactWithGarbageCollection(handles_[cf]);
+  }
+  for (int cf = 0; cf < 3; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+  ReopenWithColumnFamilies({"default", "one", "two"}, options);
+  for (int cf = 0; cf < 3; ++cf) {
+    VerifyContents(handles_[cf], expected[cf]);
+  }
+}
+
+// A failed switch at the cap fails the write that triggered it and stops
+// writes, as a failed switch by any other trigger does; the full blog WAL does
+// not grow meanwhile, and after Resume() the cap applies again.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, FailedSwitchStopsWrites) {
+  constexpr uint64_t kCap = 16 * 1024;
+  Options options = CapOptions(kCap);
+  options.max_bgerror_resume_count = 0;
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+  std::atomic<bool> inject{true};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SwitchMemtable:AfterCreateWAL", [&](void* arg) {
+        if (inject.exchange(false)) {
+          IOStatus error = IOStatus::IOError("injected");
+          error.SetRetryable(true);
+          *static_cast<IOStatus*>(arg) = error;
+        }
+      });
+
+  const uint64_t blog = dbfull()->TEST_LogfileNumber();
+  std::map<std::string, std::string> expected;
+  Random rnd(11);
+  Status s;
+  for (int i = 0; i < 100 && s.ok(); ++i) {
+    const std::string key = "k" + std::to_string(i);
+    const std::string value = rnd.RandomString(kValueSize);
+    s = Put(key, value);
+    if (s.ok()) {
+      expected[key] = value;
+    }
+  }
+  ASSERT_EQ(s.code(), Status::Code::kIOError) << s.ToString();
+  ASSERT_EQ(switches.count(), 1U);
+  ASSERT_EQ(dbfull()->TEST_LogfileNumber(), blog);
+  ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kHardError);
+  const uint64_t full_size = BlogSizes()[blog];
+  ASSERT_GE(full_size, kCap);
+  ASSERT_EQ(Put("stopped", "v").code(), Status::Code::kIOError);
+  ASSERT_EQ(switches.count(), 1U);
+  ASSERT_EQ(BlogSizes()[blog], full_size);
+
+  ASSERT_OK(db_->Resume());
+  ASSERT_NE(dbfull()->TEST_LogfileNumber(), blog);
+  PutValues(0, "after", 40, &expected);
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_GE(switches.count(), 3U);
+  AssertBlogSizesBounded(kCap, kGroupAndFooterSlack);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+  Reopen(options);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// A recycled blog WAL is capped by the bytes written into it since it was
+// reused, not by the size the old file had.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, RecycledBlogFileCapped) {
+  constexpr uint64_t kCap = 16 * 1024;
+  Options options = CapOptions(kCap);
+  options.recycle_log_file_num = 4;
+  // Inline values: a closed blog WAL holds no blob and becomes recyclable once
+  // its memtable is flushed.
+  options.min_blob_size = 1 << 20;
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+  std::atomic<int> reused{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CreateWAL:BeforeReuseWritableFile1",
+      [&](void*) { reused.fetch_add(1); });
+
+  std::map<std::string, std::string> expected;
+  Random rnd(13);
+  uint64_t file = dbfull()->TEST_LogfileNumber();
+  int writes_in_file = 0;
+  for (int i = 0; i < 150; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    expected[key] = rnd.RandomString(kValueSize);
+    ASSERT_OK(Put(key, expected[key]));
+    if (dbfull()->TEST_LogfileNumber() == file) {
+      ++writes_in_file;
+      continue;
+    }
+    // Each file, new or reused, took about kCap of values before the cap
+    // switched away from it.
+    ASSERT_GE(writes_in_file, static_cast<int>(kCap / kValueSize) - 1) << i;
+    file = dbfull()->TEST_LogfileNumber();
+    writes_in_file = 1;
+    // Make the closed file recyclable before the next switch.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  }
+  ASSERT_GE(switches.count(), 7U);
+  ASSERT_GE(reused.load(), 3);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+  Reopen(options);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// With streaming WAL compression the cap applies to the compressed bytes in
+// the file.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, StreamingCompressedBlogCapped) {
+  if (!ZSTD_Streaming_Supported()) {
+    ROCKSDB_GTEST_SKIP("Requires ZSTD streaming");
+    return;
+  }
+  constexpr uint64_t kCap = 16 * 1024;
+  Options options = CapOptions(kCap);
+  options.wal_compression = kZSTD;
+  options.blog_wal_streaming_compression = true;
+  options.min_blob_size = 1 << 20;
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+
+  // Compressible inline values: 2 MiB before compression would switch more
+  // than 100 times uncompressed.
+  constexpr int kWrites = 2048;
+  std::map<std::string, std::string> expected;
+  for (int i = 0; i < kWrites; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    expected[key] = std::string(kValueSize, static_cast<char>('a' + i % 26));
+    ASSERT_OK(Put(key, expected[key]));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_GE(switches.count(), 1U);
+  ASSERT_LT(switches.count(), kWrites * kValueSize / kCap / 4);
+  AssertBlogSizesBounded(kCap, kGroupAndFooterSlack);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+  Reopen(options);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// SetDBOptions() changing the cap while writers run: every file stops within
+// one write group of the larger cap, and every write reads back.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, ConcurrentSetDBOptions) {
+  constexpr uint64_t kSmallCap = 8 * 1024;
+  constexpr uint64_t kLargeCap = 32 * 1024;
+  Options options = CapOptions(kSmallCap);
+  DestroyAndReopen(options);
+  CapSwitchCounter switches;
+
+  std::atomic<bool> stop{false};
+  std::thread setter([&]() {
+    for (int i = 0; !stop.load(); ++i) {
+      const uint64_t cap = i % 2 == 0 ? kLargeCap : kSmallCap;
+      EXPECT_OK(dbfull()->SetDBOptions(
+          {{"max_blog_wal_file_size", std::to_string(cap)}}));
+      std::this_thread::yield();
+    }
+  });
+  constexpr int kThreads = 4;
+  constexpr int kWritesPerThread = 200;
+  std::array<std::map<std::string, std::string>, kThreads> written;
+  std::vector<std::thread> writers;
+  const uint32_t seed = static_cast<uint32_t>(env_->NowMicros());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  for (int t = 0; t < kThreads; ++t) {
+    writers.emplace_back([&, t]() {
+      Random rnd(seed + t);
+      for (int i = 0; i < kWritesPerThread; ++i) {
+        const std::string key =
+            "t" + std::to_string(t) + "_" + std::to_string(i);
+        const std::string value = rnd.RandomString(kValueSize);
+        ASSERT_OK(db_->Put(WriteOptions(), key, value));
+        written[t][key] = value;
+      }
+    });
+  }
+  for (std::thread& writer : writers) {
+    writer.join();
+  }
+  stop.store(true);
+  setter.join();
+
+  ASSERT_GE(switches.count(), 10U);
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  const uint64_t active = dbfull()->TEST_LogfileNumber();
+  for (const auto& [number, size] : BlogSizes()) {
+    ASSERT_LT(size, kLargeCap + kThreads * kGroupAndFooterSlack) << number;
+    if (number != active) {
+      ASSERT_GE(size, kSmallCap) << number;
+    }
+  }
+  std::map<std::string, std::string> expected;
+  for (const auto& w : written) {
+    expected.insert(w.begin(), w.end());
+  }
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+  Reopen(options);
+  VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// blog WALs closed by the cap but not yet flushed when the DB closes (with
+// avoid_flush_during_shutdown) are all replayed at the next open.
+TEST_F(DBBlobDirectWriteV2FlushTriggerTest, UnflushedSwitchesReplayed) {
+  for (bool avoid_flush_during_recovery : {false, true}) {
+    SCOPED_TRACE("avoid_flush_during_recovery=" +
+                 std::to_string(avoid_flush_during_recovery));
+    constexpr uint64_t kCap = 16 * 1024;
+    Options options = CapOptions(kCap);
+    options.avoid_flush_during_shutdown = true;
+    options.avoid_flush_during_recovery = avoid_flush_during_recovery;
+    options.max_write_buffer_number = 16;
+    DestroyAndReopen(options);
+    ASSERT_OK(db_->PauseBackgroundWork());
+    std::map<std::string, std::string> expected;
+    size_t num_switches = 0;
+    {
+      CapSwitchCounter switches;
+      PutValues(0, "k", 100, &expected);
+      num_switches = switches.count();
+    }
+    ASSERT_GE(num_switches, 5U);
+    ASSERT_EQ(listener_->Total(), 0U);
+    ASSERT_TRUE(BlobFiles(db_->DefaultColumnFamily()).empty());
+    const std::map<uint64_t, uint64_t> blogs = BlogSizes();
+    ASSERT_EQ(blogs.size(), num_switches + 1);
+
+    Reopen(options);
+    VerifyContents(db_->DefaultColumnFamily(), expected);
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    if (!avoid_flush_during_recovery) {
+      // The recovery flush made each replayed blog WAL a blob file.
+      std::map<uint64_t, BlobMetaData> files =
+          BlobFiles(db_->DefaultColumnFamily());
+      ASSERT_EQ(files.size(), blogs.size());
+      for (const auto& [number, size] : blogs) {
+        ASSERT_EQ(files.count(number), 1U) << number;
+      }
+    }
+    Reopen(options);
+    VerifyContents(db_->DefaultColumnFamily(), expected);
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
