@@ -6458,6 +6458,13 @@ Status VersionSet::ProcessManifestWrites(
         // nor for an edit marked with MarkNoGroupCommit()
         break;
       }
+      if (next->LeadsManifestWrite() &&
+          !last_writer->edit_list.front()->LeadsManifestWrite()) {
+        // An edit marked with MarkLeadsManifestWrite() starts its own batch.
+        // The writers of its LogAndApply() call are queued together and are
+        // all marked, so they stay in that batch.
+        break;
+      }
     }
     if (!batch_apply_status.ok()) {
       for (auto v : versions) {
