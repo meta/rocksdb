@@ -1113,6 +1113,17 @@ class VersionEdit {
   }
   bool IsNoGroupCommit() const { return is_no_group_commit_; }
 
+  // Set by VersionSet::ProcessManifestWrites(), with the DB mutex held, on
+  // the edits of every writer in a batch whose MANIFEST or CURRENT write
+  // failed, whatever the status code, also a writer whose column family was
+  // dropped while it waited. The record may already be on disk, so the outcome
+  // of the commit is unknown. The caller of LogAndApply() reads it to tell a
+  // failed MANIFEST write of its own commit from a failure before any MANIFEST
+  // I/O, and from an older failure that VersionSet::io_status() still holds.
+  // The flag is in memory only: EncodeTo() does not write it.
+  void MarkManifestWriteFailed() { manifest_write_failed_ = true; }
+  bool ManifestWriteFailed() const { return manifest_write_failed_; }
+
   void MarkAtomicGroup(uint32_t remaining_entries) {
     is_in_atomic_group_ = true;
     remaining_entries_ = remaining_entries;
@@ -1290,6 +1301,7 @@ class VersionEdit {
   bool is_in_atomic_group_ = false;
   bool is_no_manifest_write_dummy_ = false;
   bool is_no_group_commit_ = false;
+  bool manifest_write_failed_ = false;
   bool persist_user_defined_timestamps_ = true;
   bool has_subcompaction_progress_ = false;
   bool has_last_compacted_manifest_file_size_ = false;
