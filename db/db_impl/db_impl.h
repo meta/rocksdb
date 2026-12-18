@@ -750,6 +750,12 @@ class DBImpl : public DB
       SubsetCheckpointOptionsSnapshot* options_snapshot,
       LiveFilesPinRequest* pin_request);
 
+  // Returns Corruption if a WAL in needed_wal_numbers (WALs that a state
+  // captured by GetLiveFilesStorageInfoImpl() still needs) is missing from
+  // listed_wal_files and still alive. REQUIRES: db mutex not held.
+  Status CheckNeededWalsListed(const std::vector<uint64_t>& needed_wal_numbers,
+                               const VectorWalPtr& listed_wal_files);
+
   // Appends kColumnFamilyDrop records to the MANIFEST file at manifest_path for
   // the given column family ids. Used by Checkpoint to make a subset-CF
   // checkpoint's copied MANIFEST consistent with the reduced file set. Operates
