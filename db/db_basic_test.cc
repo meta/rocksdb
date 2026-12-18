@@ -8255,6 +8255,52 @@ TEST_F(DBBasicTest, DisallowMemtableWrite) {
   EXPECT_EQ(TryReopen(options_disallow).code(), Status::Code::kInvalidArgument);
 }
 
+TEST_F(DBBasicTest, DisallowMemtableWriteWithTimestamp) {
+  // Like DisallowMemtableWrite, but for the WriteBatch overloads that take an
+  // explicit timestamp, which validate the column family in a separate path.
+  Options options = GetDefaultOptions();
+  options.create_if_missing = true;
+  options.comparator = BytewiseComparatorWithU64Ts();
+  Options options_disallow = options;
+  options_disallow.disallow_memtable_writes = true;
+
+  DestroyAndReopen(options);
+  CreateColumnFamilies({"allow"}, options);
+  CreateColumnFamilies({"disallow"}, options_disallow);
+  ReopenWithColumnFamilies({"default", "allow", "disallow"},
+                           {options, options, options_disallow});
+  ColumnFamilyHandle* allow_cf = handles_[1];
+  ColumnFamilyHandle* disallow_cf = handles_[2];
+
+  const std::string ts(sizeof(uint64_t), '\0');
+  const std::vector<std::function<Status(WriteBatch&, ColumnFamilyHandle*)>>
+      ops = {
+          [&](WriteBatch& wb, ColumnFamilyHandle* cf) {
+            return wb.Put(cf, "k", ts, "v");
+          },
+          [&](WriteBatch& wb, ColumnFamilyHandle* cf) {
+            return wb.Delete(cf, "k", ts);
+          },
+          [&](WriteBatch& wb, ColumnFamilyHandle* cf) {
+            return wb.SingleDelete(cf, "k", ts);
+          },
+          [&](WriteBatch& wb, ColumnFamilyHandle* cf) {
+            return wb.DeleteRange(cf, "a", "z", ts);
+          },
+          [&](WriteBatch& wb, ColumnFamilyHandle* cf) {
+            return wb.Merge(cf, "k", ts, "v");
+          },
+      };
+  for (size_t i = 0; i < ops.size(); ++i) {
+    SCOPED_TRACE("op " + std::to_string(i));
+    WriteBatch wb;
+    ASSERT_OK(ops[i](wb, allow_cf));
+    ASSERT_EQ(ops[i](wb, disallow_cf).code(), Status::Code::kInvalidArgument);
+    // The rejected operation must not have been added to the batch.
+    ASSERT_EQ(wb.Count(), 1u);
+  }
+}
+
 // TODO: re-enable after we provide finer-grained control for WAL tracking to
 // meet the needs of different use cases, durability levels and recovery modes.
 TEST_F(DBBasicTest, DISABLED_ManualWalSync) {
