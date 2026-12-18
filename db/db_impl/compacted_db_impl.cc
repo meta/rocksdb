@@ -144,6 +144,10 @@ Status CompactedDBImpl::Init(const Options& options) {
   if (vstorage->num_non_empty_levels() == 0) {
     return Status::NotSupported("no file exists");
   }
+  // The lookups here do not resolve BlobIndex entries.
+  if (!vstorage->GetBlobFiles().empty()) {
+    return Status::NotSupported("blob files exist");
+  }
   const LevelFilesBrief& l0 = vstorage->LevelFilesBrief(0);
   // L0 should not have files
   if (l0.num_files > 1) {
