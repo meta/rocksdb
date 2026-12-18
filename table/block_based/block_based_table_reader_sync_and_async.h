@@ -333,7 +333,7 @@ DEFINE_SYNC_AND_ASYNC(TBlockIter*, BlockBasedTable::NewDataBlockIterator)(
   using IterBlocklike =
       std::conditional_t<std::is_same_v<TBlockIter, DataBlockIter>, Block_kData,
                          Block_kIndex>;
-  PERF_TIMER_GUARD(new_table_block_iter_nanos);
+  CO_PERF_TIMER_GUARD(new_table_block_iter_nanos);
 
   TBlockIter* iter = input_iter != nullptr ? input_iter : new TBlockIter;
   if (!s.ok()) {

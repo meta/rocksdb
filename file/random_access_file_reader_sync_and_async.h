@@ -40,6 +40,9 @@ namespace ROCKSDB_NAMESPACE {
 //    on the coroutine's executor EventBase (CurrentThreadReadEventBase()),
 //    without a trip through the EventBase loop, and otherwise through that
 //    executor.
+// In a CallerExecutorRead, a thread that does not run its read EventBase
+// leaves the submission to the CallerExecutorRead, which submits on that
+// EventBase when the step ends.
 // It must be awaited in a folly::coro::Task, whose co_await supplies the
 // executor through viaIfAsync() and the async stack frame through
 // co_withAsyncStack.
@@ -104,13 +107,18 @@ class SubmitMultiReadAsync {
     // set above to the last completion, which reads them in OnReadDone().
     pending_.store(num_fs_reqs_ + 1, std::memory_order_relaxed);
     folly::deactivateAsyncStackFrame(*async_frame_);
-    for (size_t i = 0; i < num_fs_reqs_; ++i) {
-      if (!file_->SubmitReadAsync(
-              fs_reqs_[i], opts_,
-              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
-        RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
-      }
+    CallerExecutorRead* caller_executor_read = CallerExecutorRead::Current();
+    if (caller_executor_read != nullptr &&
+        !caller_executor_read->read_event_base()->inRunningEventBaseThread()) {
+      // The default FileSystem submits reads only on a read EventBase. The
+      // coroutine resumes in a later step of the read.
+      caller_executor_read->DeferSubmit([this] {
+        Submit();
+        OnReadDone();
+      });
+      return true;
     }
+    Submit();
     if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       // Every read completed during submission.
       folly::activateAsyncStackFrame(*stack_root, *async_frame_);
@@ -122,6 +130,16 @@ class SubmitMultiReadAsync {
   void await_resume() const noexcept {}
 
  private:
+  void Submit() {
+    for (size_t i = 0; i < num_fs_reqs_; ++i) {
+      if (!file_->SubmitReadAsync(
+              fs_reqs_[i], opts_,
+              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
+        RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
+      }
+    }
+  }
+
   void OnReadDone() {
     if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
       return;
@@ -207,7 +225,7 @@ DEFINE_SYNC_AND_ASYNC(void, RandomAccessFileReader::Read)
                  GetFileReadHistograms(stats_, opts.io_activity),
                  (stats_ != nullptr) ? &elapsed : nullptr, true /*overwrite*/,
                  true /*delay_enabled*/);
-    IOSTATS_TIMER_GUARD(read_nanos);
+    CO_IOSTATS_TIMER_GUARD(read_nanos);
     if (use_direct_io() && is_aligned == false) {
       size_t aligned_offset =
           TruncateToPageBoundary(alignment, static_cast<size_t>(offset));
@@ -465,7 +483,7 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
                  GetFileReadHistograms(stats_, opts.io_activity),
                  (stats_ != nullptr) ? &elapsed : nullptr, true /*overwrite*/,
                  true /*delay_enabled*/);
-    IOSTATS_TIMER_GUARD(read_nanos);
+    CO_IOSTATS_TIMER_GUARD(read_nanos);
 
     FSReadRequest* fs_reqs = read_reqs;
     size_t num_fs_reqs = num_reqs;

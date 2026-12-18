@@ -39,13 +39,23 @@ class SstFileReader;
 // started.
 //
 // The reads in this interface, including those of an SstFileReader, run
-// native coroutine reads on an EventBase of the FileSystem's read executor
-// (FileSystem::GetReadExecutor()). When awaited by a coroutine whose executor
-// is one of those EventBases, a read runs on that EventBase without
-// rescheduling, and a read that needs no I/O does not give up the EventBase:
-// other work on it waits until the awaiting coroutine yields. The reads use
-// the synchronous DB or SstFileReader API when native coroutine reads or a
-// read executor are unavailable.
+// native coroutine reads with the FileSystem's read executor
+// (FileSystem::GetReadExecutor()), and use the synchronous DB or SstFileReader
+// API when native coroutine reads or a read executor are unavailable. A native
+// read runs on the awaiting coroutine's executor:
+// * On an EventBase of the read executor, it runs without rescheduling, and a
+//   read that needs no I/O does not give up the EventBase: other work on it
+//   waits until the awaiting coroutine yields.
+// * On any other executor, it runs in steps. The first runs on the awaiting
+//   thread, which a read that needs no I/O does not leave. A step submits
+//   file reads on an EventBase of the read executor, together when it reads
+//   several files at once, as a MultiGet does. When they complete, the read
+//   continues in a step added to the awaiting coroutine's executor, and the
+//   step where the read ends resumes the awaiting coroutine. The steps of one
+//   read, such as those of the per-file reads of a MultiGet, run one at a
+//   time.
+// The blocking work described for DB::GetAsync() blocks the thread running the
+// read.
 //
 // STATS:
 // CoGet() and CoMultiGet() populate TLS with stats for only that operation.
@@ -56,7 +66,20 @@ class SstFileReader;
 // They can resume their callers on a different thread, so reading TLS after
 // awaiting them is not valid. To consume coroutine stats, override the
 // protected CoroStackableDB hook and copy the TLS values immediately after
-// awaiting the wrapped operation, before suspending again.
+// awaiting the wrapped operation, before suspending again. The hook's code
+// after that await can run on a different thread than its code before it, so
+// get the TLS contexts (get_perf_context(), get_iostats_context()) after the
+// await rather than through pointers taken before it. A read that continues
+// on another thread can overwrite that thread's TLS stats, and leaves its
+// stats configuration disabled. A configuration a hook sets for the wrapped
+// operation is guaranteed to cover it only until the operation first
+// suspends, for example to wait for a file read. A read with stats then
+// continues with the configuration captured when it started.
+// For a read whose awaiting coroutine's executor is not an EventBase of the
+// read executor, timers that span a wait for a file read, such as
+// SST_READ_MICROS, the FILE_READ_* histograms, read_nanos, block_read_time
+// and get_from_output_files_time, also count the time from the completion of
+// the file read until a thread of that executor continues the read.
 //
 // Stats are generally more expensive in coroutine APIs than sync counterpart
 // due to request context overhead. For optimal performance when stats are not

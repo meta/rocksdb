@@ -58,6 +58,7 @@
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/io_status.h"
+#include "rocksdb/iostats_context.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/metadata.h"
@@ -107,9 +108,11 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Task.h"
 #include "folly/executors/IOExecutor.h"
+#include "folly/executors/IOThreadPoolExecutor.h"
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/Liburing.h"
 #include "rocksdb/coro_db.h"
+#include "rocksdb/utilities/coro_stackable_db.h"
 #endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
@@ -3200,6 +3203,176 @@ TEST_F(DBBasicTest, CoroutineGetCountsDataBlockCacheAccessOnce) {
   ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_MISS), 1);
   ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_ADD), 1);
   ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_HIT), 1);
+}
+
+TEST_F(DBBasicTest, CoroutineReadsRunOnCallerExecutor) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  Options options = CurrentOptions();
+  // SpecialEnv's FileSystem has no read executor.
+  options.env = Env::Default();
+  options.disable_auto_compactions = true;
+  // Opens each table file when it is added, so the reads below read only data
+  // blocks.
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  // The synchronous fallbacks would also pass the checks below.
+  ASSERT_NE(db_->GetCoroDB(), nullptr);
+  ASSERT_NE(db_->GetFileSystem()->GetReadExecutor(), nullptr);
+  // One key per L1 file, so CoMultiGet() reads the files concurrently.
+  for (const std::string key : {"a", "b", "c"}) {
+    ASSERT_OK(Put(key, "value_" + key));
+    ASSERT_OK(Flush());
+  }
+  MoveFilesToLevel(1);
+  ASSERT_EQ(NumTableFilesAtLevel(1), 3);
+  ASSERT_OK(Put("d", "value_d"));
+
+  // Any executor other than a read EventBase, such as a CPU pool.
+  folly::IOThreadPoolExecutor caller_executor(2);
+  auto on_caller_executor = [&caller_executor] {
+    return caller_executor.getEventBase()->isInEventBaseThread();
+  };
+  bool memtable_read_stayed_on_thread = false;
+  bool get_resumed_on_caller_executor = false;
+  bool multi_get_resumed_on_caller_executor = false;
+  uint64_t get_block_reads = 0;
+  uint64_t multi_get_block_reads = 0;
+  Status memtable_status;
+  Status get_status;
+  std::string memtable_value;
+  std::string value;
+  std::vector<std::string> values;
+  std::vector<Status> statuses;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      &caller_executor, [&]() -> folly::coro::Task<void> {
+        // A read that needs no I/O completes on the awaiting thread.
+        const std::thread::id thread_id = std::this_thread::get_id();
+        memtable_status = co_await CoroDB::CoGet(db_.get(), ReadOptions(), "d",
+                                                 &memtable_value);
+        memtable_read_stayed_on_thread =
+            std::this_thread::get_id() == thread_id;
+        // Reads of data blocks resume on the caller executor, not on the read
+        // EventBase that completes the file reads, with their stats in TLS.
+        // Applications get no such guarantee (see STATS in coro_db.h).
+        SetPerfLevel(PerfLevel::kEnableCount);
+        get_status =
+            co_await CoroDB::CoGet(db_.get(), ReadOptions(), "a", &value);
+        get_resumed_on_caller_executor = on_caller_executor();
+        get_block_reads = get_perf_context()->block_read_count;
+        SetPerfLevel(PerfLevel::kEnableCount);
+        statuses = co_await CoroDB::CoMultiGet(db_.get(), ReadOptions(),
+                                               {"b", "c"}, &values);
+        multi_get_resumed_on_caller_executor = on_caller_executor();
+        multi_get_block_reads = get_perf_context()->block_read_count;
+      }()));
+  ASSERT_OK(memtable_status);
+  ASSERT_EQ(memtable_value, "value_d");
+  ASSERT_TRUE(memtable_read_stayed_on_thread);
+  ASSERT_OK(get_status);
+  ASSERT_EQ(value, "value_a");
+  ASSERT_TRUE(get_resumed_on_caller_executor);
+  ASSERT_EQ(get_block_reads, 1);
+  ASSERT_EQ(statuses.size(), 2);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ(values, (std::vector<std::string>{"value_b", "value_c"}));
+  ASSERT_TRUE(multi_get_resumed_on_caller_executor);
+  ASSERT_EQ(multi_get_block_reads, 2);
+}
+
+TEST_F(DBBasicTest, CoroutineReadStatsAcrossThreads) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  Options options = CurrentOptions();
+  // SpecialEnv's FileSystem has no read executor.
+  options.env = Env::Default();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(ReadOnlyReopen(options));
+  // The synchronous fallback would not resume on another thread.
+  ASSERT_NE(db_->GetFileSystem()->GetReadExecutor(), nullptr);
+  // Each read reads the data block from the file.
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+
+  // Runs each function on the other of its two threads, starting with
+  // `first`, so a read that waits for its data block resumes on a different
+  // thread than it started on, and resumes the awaiting coroutine there with
+  // its stats in TLS.
+  class AlternatingExecutor final : public folly::Executor {
+   public:
+    void add(folly::Func func) override {
+      (next_.fetch_add(1) % 2 == 0 ? first : second_).add(std::move(func));
+    }
+
+    folly::IOThreadPoolExecutor first{1};
+
+   private:
+    folly::IOThreadPoolExecutor second_{1};
+    std::atomic<uint64_t> next_{0};
+  };
+
+  // A read-only DB's read keeps the time its SST read took in its stats.
+  {
+    AlternatingExecutor caller_executor;
+    Status status;
+    std::string value;
+    uint64_t get_from_output_files_time = 0;
+    folly::coro::blockingWait(folly::coro::co_withExecutor(
+        &caller_executor, [&]() -> folly::coro::Task<void> {
+          SetPerfLevel(PerfLevel::kEnableTime);
+          status =
+              co_await CoroDB::CoGet(db_.get(), read_options, "key", &value);
+          get_from_output_files_time =
+              get_perf_context()->get_from_output_files_time;
+        }()));
+    ASSERT_OK(status);
+    ASSERT_EQ(value, "value");
+    ASSERT_GT(get_from_output_files_time, 0);
+  }
+
+  // For a read without stats, when a CoroStackableDB hook turns timing on, as
+  // a sampling profiler does, and the read then moves to another thread, the
+  // thread it started on is left with stats disabled.
+  class TimingDB final : public CoroStackableDB {
+   public:
+    using CoroStackableDB::CoroStackableDB;
+
+   protected:
+    folly::coro::Task<Status> GetCoroutine(const ReadOptions& options,
+                                           ColumnFamilyHandle* column_family,
+                                           const Slice& key,
+                                           PinnableSlice* value,
+                                           std::string* timestamp) override {
+      SetPerfLevel(PerfLevel::kEnableTime);
+      co_return co_await CoroStackableDB::GetCoroutine(options, column_family,
+                                                       key, value, timestamp);
+    }
+  } timing_db(std::shared_ptr<DB>(db_.get(), [](DB*) {}));
+  AlternatingExecutor caller_executor;
+  Status status;
+  std::string value;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      &caller_executor, [&]() -> folly::coro::Task<void> {
+        SetPerfLevel(PerfLevel::kDisable);
+        get_iostats_context()->disable_iostats = true;
+        status =
+            co_await CoroDB::CoGet(&timing_db, read_options, "key", &value);
+      }()));
+  ASSERT_OK(status);
+  ASSERT_EQ(value, "value");
+  ASSERT_EQ(folly::coro::blockingWait(folly::coro::co_withExecutor(
+                &caller_executor.first,
+                []() -> folly::coro::Task<PerfLevel> {
+                  co_return GetPerfLevel();
+                }())),
+            PerfLevel::kDisable);
 }
 #else
 INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,

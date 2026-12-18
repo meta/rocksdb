@@ -12,10 +12,13 @@
 #include <cassert>
 #include <coroutine>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "folly/CancellationToken.h"
 #include "folly/Executor.h"
+#include "folly/Try.h"
 #include "folly/coro/Coroutine.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/Nothrow.h"
@@ -48,20 +51,102 @@ std::pair<CoroDB*, folly::IOExecutor*> GetCoroReader(DB* db) {
           file_system == nullptr ? nullptr : file_system->GetReadExecutor()};
 }
 
-// Awaits `read(reader)` with `stats_config` as the coroutine stats context.
+// Awaits `read(reader)` with `stats_config` as the coroutine stats context, as
+// the read of a CallerExecutorRead.
 template <typename T, typename Read, typename Reader>
 folly::coro::Task<T> RunReadTask(CoroutineStatsConfig stats_config, Env* env,
                                  Read read, Reader* reader) {
   CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
+  assert(CallerExecutorRead::Current() != nullptr);
+  CallerExecutorRead::Current()->SetStats(&stats_scope);
   co_return co_await folly::coro::co_nothrow(read(reader));
 }
 
+// Awaits `task`, the read, on the awaiting coroutine's executor through a
+// CallerExecutorRead: inline until the read waits for file reads, which it
+// submits on `read_event_base`, and then in steps on that executor.
+template <typename T>
+class RunOnCallerExecutor {
+ public:
+  RunOnCallerExecutor(folly::coro::Task<T> task,
+                      folly::EventBase* read_event_base)
+      : task_(std::move(task)), read_event_base_(read_event_base) {}
+
+  // Moved only before it is awaited.
+  RunOnCallerExecutor(RunOnCallerExecutor&& other) noexcept
+      : task_(std::move(other.task_)),
+        read_event_base_(other.read_event_base_),
+        executor_(std::move(other.executor_)),
+        cancel_token_(std::move(other.cancel_token_)) {}
+  RunOnCallerExecutor& operator=(RunOnCallerExecutor&&) = delete;
+  ~RunOnCallerExecutor() = default;
+
+  RunOnCallerExecutor&& viaIfAsync(
+      folly::Executor::KeepAlive<> executor) && noexcept {
+    executor_ = std::move(executor);
+    return std::move(*this);
+  }
+
+  // Passes the awaiting coroutine's cancellation token on to the read.
+  friend RunOnCallerExecutor&& co_withCancellation(
+      const folly::CancellationToken& cancel_token,
+      RunOnCallerExecutor&& awaitable) noexcept {
+    awaitable.cancel_token_ = cancel_token;
+    return std::move(awaitable);
+  }
+
+  // Saves and restores the awaiting coroutine's AsyncStackFrame itself.
+  friend RunOnCallerExecutor&& tag_invoke(
+      folly::cpo_t<folly::coro::co_withAsyncStack>,
+      RunOnCallerExecutor&& awaitable) noexcept {
+    return std::move(awaitable);
+  }
+
+  bool await_ready() const noexcept { return false; }
+
+  // noexcept: the read may run on another thread once it is started.
+  template <typename Promise>
+  bool await_suspend(std::coroutine_handle<Promise> caller) noexcept {
+    assert(executor_);
+    folly::AsyncStackFrame& caller_frame = caller.promise().getAsyncFrame();
+    folly::AsyncStackRoot* stack_root = caller_frame.getStackRoot();
+    folly::deactivateAsyncStackFrame(caller_frame);
+    CallerExecutorRead& read =
+        read_.emplace(std::move(executor_), read_event_base_);
+    if (read.RunFirstStep(caller, &caller_frame, [this, &read] {
+          folly::coro::co_withExecutor(folly::Executor::getKeepAliveToken(read),
+                                       std::move(task_))
+              .startInlineUnsafe(
+                  [this, &read](folly::Try<T>&& result) {
+                    result_ = std::move(result);
+                    read.Finish();
+                  },
+                  std::move(cancel_token_));
+        })) {
+      return true;
+    }
+    folly::activateAsyncStackFrame(*stack_root, caller_frame);
+    return false;
+  }
+
+  T await_resume() { return std::move(result_).value(); }
+
+ private:
+  folly::coro::Task<T> task_;
+  folly::EventBase* const read_event_base_;
+  folly::Executor::KeepAlive<> executor_;
+  folly::CancellationToken cancel_token_;
+  std::optional<CallerExecutorRead> read_;
+  folly::Try<T> result_;
+};
+
 // Runs a CoroDB read. When the task starts, `get_reader()` returns the object
 // that runs native coroutine reads and their read executor. The task runs
-// `sync_read()` when there is no read EventBase, otherwise `read(reader)` on a
-// read EventBase, inline when the awaiting coroutine's executor is that
-// EventBase. CoroDB functions return this task rather than await it, so it
-// adds no coroutine frame; an inline read also skips the RunReadTask() frame.
+// `sync_read()` when there is no read EventBase. Otherwise it runs
+// `read(reader)` inline when the awaiting coroutine's executor is a read
+// EventBase, and through RunOnCallerExecutor when it is not. CoroDB functions
+// return this task rather than await it, so it adds no coroutine frame; an
+// inline read also skips the RunReadTask() frame.
 template <typename T, typename GetReader, typename Read, typename SyncRead>
 folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
                              SyncRead sync_read) {
@@ -78,9 +163,9 @@ folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
     CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
     co_return co_await folly::coro::co_nothrow(read(reader));
   }
-  co_return co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-      folly::Executor::getKeepAliveToken(read_event_base),
-      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader)));
+  co_return co_await RunOnCallerExecutor<T>(
+      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader),
+      read_event_base);
 }
 }  // namespace
 

@@ -464,7 +464,7 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   TEST_SYNC_POINT("DBImpl::GetImpl:PostMemTableGet:1");
   PinnedIteratorsManager pinned_iters_mgr;
   if (!done) {
-    PERF_TIMER_GUARD(get_from_output_files_time);
+    CO_PERF_TIMER_GUARD(get_from_output_files_time);
     CO_AWAIT(
         sv->current->Get, read_options, lkey, get_impl_options.value,
         get_impl_options.columns, timestamp, &s, &merge_context,
@@ -643,7 +643,7 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
       }
     }
     if (lookup_current) {
-      PERF_TIMER_GUARD(get_from_output_files_time);
+      CO_PERF_TIMER_GUARD(get_from_output_files_time);
       CO_AWAIT(super_version->current->MultiGet, read_options, &range,
                callback);
     }

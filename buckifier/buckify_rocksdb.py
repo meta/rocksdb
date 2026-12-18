@@ -269,7 +269,10 @@ def generate_buck(repo_path, deps_map):
         src_mk.get("BENCH_LIB_SOURCES", [])
         + src_mk.get("ANALYZER_LIB_SOURCES", [])
         + ["test_util/testutil.cc"],
-        [":rocksdb_lib"],
+        [
+            ":rocksdb_lib",
+            "fbsource//xplat/folly/executors:cpu_thread_pool_executor",
+        ],
         headers=[
             "test_util/testutil.h",
             "tools/block_cache_analyzer/block_cache_trace_analyzer.h",
