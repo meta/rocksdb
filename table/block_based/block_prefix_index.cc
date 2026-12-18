@@ -6,6 +6,7 @@
 #include "table/block_based/block_prefix_index.h"
 
 #include <cassert>
+#include <limits>
 #include <vector>
 
 #include "memory/arena.h"
@@ -167,6 +168,12 @@ Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
   auto meta_pos = prefix_meta;
   Status s;
   Builder builder;
+  // Builder::Finish() sizes the block array with uint32_t arithmetic: for each
+  // bucket it adds up the declared block counts (merging two adjacent spans
+  // adds one more block) plus one slot for the count itself. Keeping that bound
+  // in 64 bits here stops a corrupted meta block from wrapping it, which would
+  // leave the allocation shorter than what Finish() goes on to write into it.
+  uint64_t block_array_bound = 0;
 
   while (!meta_pos.empty()) {
     uint32_t prefix_size = 0;
@@ -182,6 +189,19 @@ Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
     if (pos + prefix_size > prefixes.size()) {
       s = Status::Corruption(
           "Corrupted prefix meta block: size inconsistency.");
+      break;
+    }
+    // A prefix spans at least one block, and its last block has to be a
+    // representable restart index.
+    if (num_blocks == 0 ||
+        num_blocks - 1 > std::numeric_limits<uint32_t>::max() - entry_index) {
+      s = Status::Corruption("Corrupted prefix meta block: bad block range.");
+      break;
+    }
+    block_array_bound += uint64_t{num_blocks} + 2;
+    if (block_array_bound >= std::numeric_limits<uint32_t>::max()) {
+      s = Status::Corruption(
+          "Corrupted prefix meta block: block count too large.");
       break;
     }
     Slice prefix(prefixes.data() + pos, prefix_size);
