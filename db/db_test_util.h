@@ -1063,6 +1063,8 @@ class DBTestBase : public testing::Test {
     kUnorderedWrite,
     kBlockBasedTableWithBinarySearchWithFirstKeyIndex,
     kSortedHash,
+    // blog WALs (blob_direct_write_v2)
+    kBlobDirectWriteV2,
     // This must be the last line
     kEnd,
   };

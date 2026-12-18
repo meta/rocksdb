@@ -567,6 +567,7 @@ default_params = {
     "wal_compression": lambda: random.choice(["none", "zstd"]),
     "use_blog_format_for_wals": lambda: random.choice([0, 1]),
     "blog_wal_streaming_compression": lambda: random.choice([0, 1]),
+    "blob_direct_write_v2": lambda: random.choice([0, 0, 0, 1]),
     "use_blog_format_for_blobs": lambda: random.choice([0, 1]),
     "blog_checksum": lambda: random.choice(
         ["kNoChecksum", "kCRC32c", "kxxHash", "kxxHash64", "kXXH3"]
@@ -2421,6 +2422,27 @@ def finalize_and_sanitize(src_params):
             dest_params["index_mode"] = 1
         if dest_params.get("read_index", -1) > 0:
             dest_params["read_index"] = -1
+
+    # DB::Open rejects WAL archival with blob_direct_write_v2.
+    if dest_params.get("blob_direct_write_v2", 0):
+        dest_params["WAL_ttl_seconds"] = 0
+        dest_params["WAL_size_limit_MB"] = 0
+    # DB::Open rejects blob_direct_write_v2 with these settings. Runs after the
+    # sanitization above, which can turn some of them on.
+    if dest_params.get("blob_direct_write_v2", 0) and (
+        not dest_params.get("use_blog_format_for_wals", 0)
+        or dest_params.get("enable_pipelined_write", 0)
+        or dest_params.get("unordered_write", 0)
+        or dest_params.get("two_write_queues", 0)
+        or dest_params.get("manual_wal_flush_one_in", 0) > 0
+        or (
+            dest_params.get("use_txn", 0)
+            and not dest_params.get("use_optimistic_txn", 0)
+        )
+        or dest_params.get("enable_blob_direct_write", 0)
+        or dest_params.get("experimental_mempurge_threshold", 0) > 0
+    ):
+        dest_params["blob_direct_write_v2"] = 0
 
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on

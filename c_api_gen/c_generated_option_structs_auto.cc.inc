@@ -723,6 +723,15 @@ unsigned char rocksdb_options_get_blog_wal_streaming_compression(
   return opt->rep.blog_wal_streaming_compression;
 }
 
+void rocksdb_options_set_blob_direct_write_v2(rocksdb_options_t* opt,
+                                              unsigned char v) {
+  opt->rep.blob_direct_write_v2 = v;
+}
+
+unsigned char rocksdb_options_get_blob_direct_write_v2(rocksdb_options_t* opt) {
+  return opt->rep.blob_direct_write_v2;
+}
+
 void rocksdb_options_set_use_blog_format_for_blobs(rocksdb_options_t* opt,
                                                    unsigned char v) {
   opt->rep.use_blog_format_for_blobs = v;

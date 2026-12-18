@@ -248,6 +248,38 @@ Status DBImpl::ValidateOptions(
 }
 
 Status DBImpl::ValidateOptions(const DBOptions& db_options) {
+  if (db_options.blob_direct_write_v2) {
+    if (!db_options.use_blog_format_for_wals) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 requires use_blog_format_for_wals=true");
+    }
+    if (db_options.enable_pipelined_write) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support enable_pipelined_write");
+    }
+    if (db_options.unordered_write) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support unordered_write");
+    }
+    if (db_options.two_write_queues) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support two_write_queues");
+    }
+    if (db_options.manual_wal_flush) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support manual_wal_flush");
+    }
+    if (db_options.allow_2pc) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support allow_2pc");
+    }
+    if (db_options.WAL_ttl_seconds > 0 || db_options.WAL_size_limit_MB > 0) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support WAL archival "
+          "(WAL_ttl_seconds or WAL_size_limit_MB)");
+    }
+  }
+
   if (db_options.blog_wal_streaming_compression &&
       !db_options.use_blog_format_for_wals) {
     return Status::NotSupported(

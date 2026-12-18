@@ -587,7 +587,9 @@ TEST_F(RepairTest, SeparateWalDir) {
 
     ReopenWithSstIdVerify();
     ASSERT_OK(dbfull()->GetSortedWalFiles(wal_files));
-    ASSERT_EQ(wal_files.size(), 0);
+    // Only the new, empty WAL remains; a blog-format one is listed because it
+    // starts with a header.
+    ASSERT_EQ(wal_files.size(), options.use_blog_format_for_wals ? 1 : 0);
     {
       uint64_t total_ssts_size;
       std::unordered_map<std::string, uint64_t> sst_files;
