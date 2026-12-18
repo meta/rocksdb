@@ -14,6 +14,7 @@
 #include "db/dbformat.h"
 #include "db/pinned_iterators_manager.h"
 #include "db/range_tombstone_fragmenter.h"
+#include "db/seqno_to_time_mapping.h"
 #include "logging/logging.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/table.h"
@@ -27,6 +28,7 @@
 #include "table/range_del_block.h"
 #include "table/table_builder.h"
 #include "table/table_reader.h"
+#include "util/cast_util.h"
 #include "util/coro_utils.h"
 #include "util/string_util.h"
 
@@ -681,11 +683,13 @@ class ExternalTableReaderAdapter : public TableReader {
   ExternalTableReaderAdapter(
       const InternalKeyComparator& internal_comparator,
       std::unique_ptr<ExternalTableReaderBase<Mode>>&& reader,
+      uint64_t file_size,
       std::shared_ptr<const TableProperties> table_properties,
       SequenceNumber global_seqno,
       std::unique_ptr<FragmentedRangeTombstoneList> fragmented_range_dels)
       : internal_comparator_(internal_comparator),
         reader_(std::move(reader)),
+        file_size_(file_size),
         table_properties_(std::move(table_properties)),
         global_seqno_(global_seqno),
         fragmented_range_dels_(std::move(fragmented_range_dels)) {}
@@ -739,14 +743,26 @@ class ExternalTableReaderAdapter : public TableReader {
         fragmented_range_dels_, internal_comparator_, read_seqno, timestamp);
   }
 
-  uint64_t ApproximateOffsetOf(const ReadOptions&, const Slice&,
-                               TableReaderCaller) override {
-    return 0;
+  // VersionSet subtracts offsets from the file size, so results are capped at
+  // the file size.
+  uint64_t ApproximateOffsetOf(const ReadOptions& read_options,
+                               const Slice& key,
+                               TableReaderCaller /*caller*/) override {
+    IterKey stored_key;
+    return std::min(reader_->ApproximateOffsetOf(
+                        read_options, ToExternalLookupKey(key, &stored_key)),
+                    file_size_);
   }
 
-  uint64_t ApproximateSize(const ReadOptions&, const Slice&, const Slice&,
-                           TableReaderCaller) override {
-    return 0;
+  uint64_t ApproximateSize(const ReadOptions& read_options, const Slice& start,
+                           const Slice& end,
+                           TableReaderCaller /*caller*/) override {
+    IterKey stored_start;
+    IterKey stored_end;
+    return std::min(reader_->ApproximateSize(
+                        read_options, ToExternalLookupKey(start, &stored_start),
+                        ToExternalLookupKey(end, &stored_end)),
+                    file_size_);
   }
 
   void SetupForCompaction() override {}
@@ -775,8 +791,28 @@ class ExternalTableReaderAdapter : public TableReader {
   }
 
  private:
+  // Returns `internal_key` in the form that the external reader's Get()
+  // receives, using `stored_key` when the key must be rewritten.
+  Slice ToExternalLookupKey(const Slice& internal_key,
+                            IterKey* stored_key) const {
+    if constexpr (Mode == ExternalTableMode::kOnlyZeroSeqnoAndPuts) {
+      return ExtractUserKey(internal_key);
+    } else {
+      Slice lookup_key = internal_key;
+      const Status status = SetExternalTableGlobalSeqnoLookupKey(
+          &lookup_key, global_seqno_, kValueTypeForSeek, stored_key);
+      if (!status.ok()) {
+        // RocksDB only passes well-formed internal keys.
+        assert(false);
+        return internal_key;
+      }
+      return lookup_key;
+    }
+  }
+
   const InternalKeyComparator& internal_comparator_;
   std::unique_ptr<ExternalTableReaderBase<Mode>> reader_;
+  const uint64_t file_size_;
   std::shared_ptr<const TableProperties> table_properties_;
   const SequenceNumber global_seqno_;
   std::shared_ptr<FragmentedRangeTombstoneList> fragmented_range_dels_;
@@ -829,6 +865,8 @@ class ExternalTableBuilderAdapter : public TableBuilder {
                      "db_host_id property will not be set");
     }
     properties_.orig_file_number = topts.cur_file_num;
+    properties_.oldest_key_time = topts.oldest_key_time;
+    properties_.newest_key_time = topts.newest_key_time;
     properties_.comparator_name = topts.ioptions.user_comparator != nullptr
                                       ? topts.ioptions.user_comparator->Name()
                                       : "nullptr";
@@ -944,6 +982,12 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     // Approximate the data size
     properties_.data_size =
         properties_.raw_key_size + properties_.raw_value_size;
+    // As in BlockBasedTableBuilder, read the clock when finishing so that this
+    // time is no earlier than when any entry was added.
+    int64_t now = 0;
+    if (ioptions_.clock->GetCurrentTime(&now).ok()) {
+      properties_.file_creation_time = lossless_cast<uint64_t>(now);
+    }
 
     PropertyBlockBuilder property_block_builder;
     property_block_builder.AddTableProperty(properties_);
@@ -1013,6 +1057,11 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     properties.num_deletions = properties_.num_deletions;
     properties.num_range_deletions = properties_.num_range_deletions;
     properties.num_merge_operands = properties_.num_merge_operands;
+    properties.oldest_key_time = properties_.oldest_key_time;
+    properties.newest_key_time = properties_.newest_key_time;
+    properties.file_creation_time = properties_.file_creation_time;
+    properties.oldest_ancestor_time = properties_.oldest_ancestor_time;
+    properties.seqno_to_time_mapping = properties_.seqno_to_time_mapping;
     for (const auto& property : properties_.user_collected_properties) {
       properties.user_collected_properties.insert_or_assign(property.first,
                                                             property.second);
@@ -1026,6 +1075,13 @@ class ExternalTableBuilderAdapter : public TableBuilder {
 
   const char* GetFileChecksumFuncName() const override {
     return builder_->GetFileChecksumFuncName();
+  }
+
+  void SetSeqnoTimeTableProperties(const SeqnoToTimeMapping& relevant_mapping,
+                                   uint64_t oldest_ancestor_time) override {
+    assert(properties_.seqno_to_time_mapping.empty());
+    relevant_mapping.EncodeTo(properties_.seqno_to_time_mapping);
+    properties_.oldest_ancestor_time = oldest_ancestor_time;
   }
 
  private:
@@ -1153,7 +1209,8 @@ class ExternalTableFactoryAdapter : public TableFactory {
       std::shared_ptr<ExternalTableFactoryBase<Mode>> inner)
       : inner_(std::move(inner)),
         supports_range_deletions_(inner_->IsDeleteRangeSupported()),
-        supports_table_builder_(inner_->IsTableBuilderSupported()) {
+        supports_table_builder_(inner_->IsTableBuilderSupported()),
+        supports_file_time_recording_(inner_->IsFileTimeRecordingSupported()) {
     RegisterOptions(&options_,
                     &GetExternalTableFactoryAdapterOptionsTypeInfo());
   }
@@ -1172,6 +1229,10 @@ class ExternalTableFactoryAdapter : public TableFactory {
 
   bool IsRecordCountSupported() const override { return true; }
 
+  bool IsFileTimeRecordingSupported() const override {
+    return supports_file_time_recording_;
+  }
+
   bool IsInstanceOf(const std::string& name) const override {
     return name == kClassName() || TableFactory::IsInstanceOf(name);
   }
@@ -1184,6 +1245,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
     if (status.ok()) {
       supports_range_deletions_ = inner_->IsDeleteRangeSupported();
       supports_table_builder_ = inner_->IsTableBuilderSupported();
+      supports_file_time_recording_ = inner_->IsFileTimeRecordingSupported();
     }
     return status;
   }
@@ -1241,7 +1303,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
     }
 
     table_reader->reset(new ExternalTableReaderAdapter<Mode>(
-        topts.internal_comparator, std::move(reader),
+        topts.internal_comparator, std::move(reader), file_size,
         std::move(table_properties), global_seqno,
         std::move(fragmented_range_dels)));
     return Status::OK();
@@ -1288,6 +1350,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
   // holding the DB mutex.
   bool supports_range_deletions_;
   bool supports_table_builder_;
+  bool supports_file_time_recording_;
 };
 
 template <ExternalTableMode Mode>

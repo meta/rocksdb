@@ -124,10 +124,24 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
 
     s = ReadFooterFromFile(opts, file_.get(), *fs, &prefetch_buffer, file_size,
                            &footer);
-  }
-  if (s.ok()) {
-    magic_number = footer.table_magic_number();
-    block_trailer_size_ = static_cast<uint32_t>(footer.GetBlockTrailerSize());
+    if (s.ok()) {
+      magic_number = footer.table_magic_number();
+      block_trailer_size_ = static_cast<uint32_t>(footer.GetBlockTrailerSize());
+    }
+    // The caller's table factory may recognize a format that the footer does
+    // not identify.
+    if (!s.IsIOError() && !(s.ok() && IsSupportedMagicNumber(magic_number)) &&
+        !IsMagicNumberDispatched(*options_.table_factory)) {
+      bool matches = false;
+      const Status probe_status = options_.table_factory->FileIsValidTable(
+          opts, *AsFSRandomAccessFile(file_.get()), file_size, &matches);
+      if (probe_status.ok() && matches) {
+        return OpenWithConfiguredTableFactory(file_size);
+      }
+      if (!probe_status.ok() && !probe_status.IsNotSupported()) {
+        return probe_status;
+      }
+    }
   }
 
   if (s.ok()) {
@@ -186,6 +200,41 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
                        &table_reader_);
   }
   return s;
+}
+
+bool SstFileDumper::IsSupportedMagicNumber(uint64_t table_magic_number) {
+  return table_magic_number == kBlockBasedTableMagicNumber ||
+         table_magic_number == kPlainTableMagicNumber ||
+         table_magic_number == kLegacyPlainTableMagicNumber ||
+         table_magic_number == kCuckooTableMagicNumber;
+}
+
+bool SstFileDumper::IsMagicNumberDispatched(const TableFactory& factory) {
+  return factory.IsInstanceOf(TableFactory::kBlockBasedTableName()) ||
+         factory.IsInstanceOf(TableFactory::kPlainTableName()) ||
+         factory.IsInstanceOf(TableFactory::kCuckooTableName());
+}
+
+Status SstFileDumper::OpenWithConfiguredTableFactory(uint64_t file_size) {
+  if (!silent_) {
+    fprintf(stdout, "Sst file format: %s\n", options_.table_factory->Name());
+  }
+  // The format is opaque here, so the comparator comes from the caller's
+  // options rather than from table properties.
+  internal_comparator_ = InternalKeyComparator(options_.comparator);
+  Status s = NewTableReader(ioptions_, soptions_, internal_comparator_,
+                            file_size, &table_reader_);
+  if (!s.ok()) {
+    return s;
+  }
+  const std::shared_ptr<const TableProperties> properties =
+      table_reader_->GetTableProperties();
+  if (properties == nullptr) {
+    return Status::Corruption("Table reader has no table properties",
+                              file_name_);
+  }
+  table_properties_ = std::make_unique<TableProperties>(*properties);
+  return Status::OK();
 }
 
 Status SstFileDumper::NewTableReader(

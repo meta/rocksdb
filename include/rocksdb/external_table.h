@@ -331,6 +331,32 @@ class ExternalTableReaderBase : public ExternalTableReaderLookupBase<Mode> {
     return Status::OK();
   }
 
+  // Returns the approximate offset, in bytes from the start of the file, of
+  // the data for `key`. `key` has the form that Get() receives (a user key in
+  // basic mode, an internal key in full mode) and need not be in the file. A
+  // key before the first entry should map to about 0, and a key after the last
+  // entry to about the file size. DB::GetApproximateSizes(), and flush and
+  // compaction when they weigh range deletions, use these offsets for key
+  // ranges that start or end inside the file. The default returns 0, which
+  // counts such ranges as empty. RocksDB treats a result above the file size
+  // as the file size. Must be safe to call concurrently with other reads, and
+  // should avoid I/O when the metadata it needs is cached.
+  virtual uint64_t ApproximateOffsetOf(const ReadOptions& /*read_options*/,
+                                       const Slice& /*key*/) {
+    return 0;
+  }
+
+  // Returns the approximate number of bytes of the file holding keys in
+  // [start, end), with keys in the form that ApproximateOffsetOf() takes.
+  // The default returns the difference of the two ApproximateOffsetOf()
+  // values, or 0 if the end offset is not after the start offset.
+  virtual uint64_t ApproximateSize(const ReadOptions& read_options,
+                                   const Slice& start, const Slice& end) {
+    const uint64_t start_offset = ApproximateOffsetOf(read_options, start);
+    const uint64_t end_offset = ApproximateOffsetOf(read_options, end);
+    return end_offset > start_offset ? end_offset - start_offset : 0;
+  }
+
   // Returns the non-owning native coroutine interface, or nullptr when this
   // reader does not support it. The returned pointer must not outlive this
   // reader.
@@ -632,6 +658,14 @@ class ExternalTableFactoryBase : public Customizable {
   // reads files written elsewhere returns false; see
   // TableFactory::IsTableBuilderSupported() for what RocksDB then requires.
   virtual bool IsTableBuilderSupported() const { return true; }
+
+  // Returns whether this factory's files keep RocksDB's properties block, so
+  // that the file times RocksDB records there survive: the builder's
+  // PutPropertiesBlock() stores the block and the reader's
+  // GetPropertiesBlock() returns it. Returning true also gives column families
+  // using this factory the `ttl` and `periodic_compaction_seconds` defaults of
+  // block-based tables; see TableFactory::IsFileTimeRecordingSupported().
+  virtual bool IsFileTimeRecordingSupported() const { return false; }
 };
 
 using ExternalTableFactory =

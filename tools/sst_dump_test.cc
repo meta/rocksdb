@@ -35,6 +35,7 @@
 #include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
+#include "rocksdb/external_table.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/io_status.h"
@@ -53,6 +54,7 @@
 #include "table/block_based/block_based_table_factory.h"
 #include "table/sst_file_dumper.h"
 #include "table/table_builder.h"
+#include "test_util/simple_external_table_factory.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -705,6 +707,50 @@ TEST_F(SSTDumpToolTest, RawOutput) {
   ASSERT_EQ(kNumKey, key_count);
 
   raw_file.close();
+
+  cleanup(opts, file_path);
+}
+
+// A format that sst_dump does not recognize is read through the caller's table
+// factory when that factory recognizes the file.
+TEST_F(SSTDumpToolTest, CallerTableFactory) {
+  Options opts;
+  opts.env = env();
+  opts.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  const std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path);
+
+  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
+                       /*readahead_size=*/1024, /*verify_checksum=*/true,
+                       /*output_hex=*/false, /*decode_blob_index=*/false,
+                       EnvOptions());
+  ASSERT_OK(dumper.getStatus());
+  // Reading every entry also checks their count against table properties.
+  ASSERT_OK(dumper.ReadSequential(/*print_kv=*/false, /*read_num_limit=*/0,
+                                  /*has_from=*/false, /*from_key=*/"",
+                                  /*has_to=*/false, /*to_key=*/""));
+  ASSERT_EQ(dumper.GetReadNumber(), kNumKey);
+  ASSERT_OK(dumper.VerifyChecksum());
+
+  for (const char* command : {"--command=scan", "--command=verify",
+                              "--show_properties", "--command=identify"}) {
+    SCOPED_TRACE(command);
+    char* usage[3];
+    auto cleanup_usage = CleanupUsage{usage};
+    PopulateCommandArgs(file_path, command, usage);
+    SSTDumpTool tool;
+    ASSERT_TOOL_PASS(tool.Run(3, usage, opts));
+  }
+
+  // Without the factory, nothing recognizes the file.
+  Options default_opts;
+  default_opts.env = env();
+  char* usage[3];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=scan", usage);
+  SSTDumpTool tool;
+  ASSERT_TOOL_FAIL(tool.Run(3, usage, default_opts));
 
   cleanup(opts, file_path);
 }

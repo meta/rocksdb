@@ -1,0 +1,1 @@
+`SSTDumpTool::Run()` keeps a table factory passed in `Options` that is not block-based, and opens files whose format sst_dump does not recognize through it when `TableFactory::FileIsValidTable()` recognizes them, so tools built with a custom or external table factory can inspect its files.

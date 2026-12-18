@@ -25,12 +25,14 @@
 #include "port/stack_trace.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/external_table.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/stats_history.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/options_util.h"
 #include "test_util/mock_time_env.h"
+#include "test_util/simple_external_table_factory.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "util/cast_util.h"
@@ -1264,6 +1266,46 @@ TEST_F(DBOptionsTest, SanitizeTtlDefault) {
   options.ttl = 100;
   Reopen(options);
   ASSERT_EQ(100, dbfull()->GetOptions().ttl);
+}
+
+// Table formats that record file times get the 30-day defaults of ttl and
+// periodic_compaction_seconds, as block-based tables do; others get 0.
+TEST_F(DBOptionsTest, SanitizeTimeDefaultsFollowFileTimeRecording) {
+  class FileTimeRecordingExternalTableFactory
+      : public SimpleFullExternalTableFactory {
+   public:
+    bool IsFileTimeRecordingSupported() const override { return true; }
+  };
+  constexpr uint64_t kThirtyDays = 30 * 24 * 60 * 60;
+  const std::vector<std::pair<std::shared_ptr<TableFactory>, uint64_t>>
+      factories = {
+          {std::shared_ptr<TableFactory>(NewBlockBasedTableFactory()),
+           kThirtyDays},
+          {NewExternalTableFactory(
+               std::make_shared<FileTimeRecordingExternalTableFactory>()),
+           kThirtyDays},
+          {NewExternalTableFactory(
+               std::make_shared<SimpleFullExternalTableFactory>()),
+           0},
+      };
+  for (const CompactionStyle style :
+       {kCompactionStyleLevel, kCompactionStyleUniversal}) {
+    for (size_t i = 0; i < factories.size(); ++i) {
+      SCOPED_TRACE("compaction style " + std::to_string(style) + ", factory " +
+                   std::to_string(i));
+      Options options;
+      options.env = CurrentOptions().env;
+      options.compaction_style = style;
+      // Leveled compaction defaults periodic compaction only with a filter.
+      options.compaction_filter_factory =
+          std::make_shared<test::ChanglingCompactionFilterFactory>("test");
+      options.table_factory = factories[i].first;
+      Reopen(options);
+      ASSERT_EQ(dbfull()->GetOptions().ttl, factories[i].second);
+      ASSERT_EQ(dbfull()->GetOptions().periodic_compaction_seconds,
+                factories[i].second);
+    }
+  }
 }
 
 TEST_F(DBOptionsTest, SanitizeFIFOPeriodicCompaction) {

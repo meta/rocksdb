@@ -8617,6 +8617,52 @@ class ExternalTableTest : public DBTestBase {
     SimpleExternalTableFactory simple_factory_;
     mutable PinnedSimpleExternalTableReader* last_reader_ = nullptr;
   };
+
+  // Reads SimpleFullExternalTableFactory files but reports offsets and sizes
+  // beyond any file size.
+  class OverestimatingFullExternalTableFactory
+      : public SimpleFullExternalTableFactory {
+   public:
+    Status NewTableReader(
+        const ReadOptions& read_options, const std::string& /*file_path*/,
+        const ExternalTableOptions& table_options,
+        std::unique_ptr<FSRandomAccessFile>&& file, uint64_t file_size,
+        std::unique_ptr<FullExternalTableReader>* table_reader) const override {
+      auto reader = std::make_unique<Reader>(read_options, table_options,
+                                             std::move(file), file_size);
+      Status status = reader->status();
+      if (status.ok()) {
+        *table_reader = std::move(reader);
+      }
+      return status;
+    }
+
+   private:
+    class Reader : public SimpleExternalTableReader<ExternalTableMode::kFull> {
+     public:
+      using SimpleExternalTableReader<
+          ExternalTableMode::kFull>::SimpleExternalTableReader;
+
+      uint64_t ApproximateOffsetOf(const ReadOptions& /*read_options*/,
+                                   const Slice& /*key*/) override {
+        return std::numeric_limits<uint64_t>::max();
+      }
+
+      uint64_t ApproximateSize(const ReadOptions& /*read_options*/,
+                               const Slice& /*start*/,
+                               const Slice& /*end*/) override {
+        return std::numeric_limits<uint64_t>::max();
+      }
+    };
+  };
+
+  // Returns the size of the only live table file.
+  uint64_t OnlyLiveFileSize() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    EXPECT_EQ(files.size(), 1);
+    return files.empty() ? 0 : files[0].size;
+  }
 };
 
 class ExternalTablePointReadTest : public ExternalTableTest,
@@ -9653,6 +9699,173 @@ TEST_F(ExternalTableTest, FullModeDBMultiScanWithGlobalSeqno) {
       multiple_ranges_expected = {
           {"a", "new-a"}, {"b", "new-b"}, {"d", "new-d"}, {"e", "new-e"}};
   ASSERT_EQ(scan(multiple_ranges), multiple_ranges_expected);
+}
+
+// A range that starts or ends inside an external table file is sized from the
+// reader's offsets, in the key form of each mode.
+TEST_F(ExternalTableTest, ApproximateSizesInsideFile) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  constexpr int kNumKeys = 100;
+  const std::string value(100, 'v');
+  for (const bool full_mode : {false, true}) {
+    SCOPED_TRACE(full_mode ? "full mode" : "basic mode");
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    if (full_mode) {
+      options.table_factory = NewExternalTableFactory(
+          std::make_shared<SimpleFullExternalTableFactory>());
+    } else {
+      options.table_factory = NewExternalTableFactory(
+          std::make_shared<SimpleExternalTableFactory>());
+    }
+    DestroyAndReopen(options);
+    if (full_mode) {
+      for (int i = 0; i < kNumKeys; ++i) {
+        ASSERT_OK(Put(Key(i), value));
+      }
+      ASSERT_OK(Flush());
+    } else {
+      // Basic mode writes only sequence-zero Puts, which ingestion provides.
+      const std::string file_path = dbname_ + "/external.immutable";
+      SstFileWriter writer(EnvOptions(options), options);
+      ASSERT_OK(writer.Open(file_path));
+      for (int i = 0; i < kNumKeys; ++i) {
+        ASSERT_OK(writer.Put(Key(i), value));
+      }
+      ASSERT_OK(writer.Finish());
+      ASSERT_OK(
+          db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+    }
+    const uint64_t file_size = OnlyLiveFileSize();
+    // Each record is [key size][value size][key][value], and full-mode keys
+    // are internal keys.
+    const uint64_t record_size = 2 * sizeof(uint32_t) + Key(0).size() +
+                                 (full_mode ? kNumInternalBytes : 0) +
+                                 value.size();
+
+    uint64_t size = 0;
+    ASSERT_OK(Size(Key(10), Key(20), &size));
+    EXPECT_EQ(size, 10 * record_size);
+    ASSERT_OK(Size("a", Key(30), &size));
+    EXPECT_EQ(size, 30 * record_size);
+    ASSERT_OK(Size(Key(90), "z", &size));
+    EXPECT_EQ(size, file_size - 90 * record_size);
+    ASSERT_OK(Size("a", "z", &size));
+    EXPECT_EQ(size, file_size);
+  }
+}
+
+TEST_F(ExternalTableTest, ApproximateSizesCappedAtFileSize) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<OverestimatingFullExternalTableFactory>());
+  Reopen(options);
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Put(Key(i), "value"));
+  }
+  ASSERT_OK(Flush());
+  const uint64_t file_size = OnlyLiveFileSize();
+
+  uint64_t size = 0;
+  ASSERT_OK(Size(Key(2), Key(4), &size));
+  EXPECT_EQ(size, file_size);
+  ASSERT_OK(Size("a", Key(4), &size));
+  EXPECT_EQ(size, file_size);
+  ASSERT_OK(Size(Key(4), "z", &size));
+  EXPECT_EQ(size, 0);
+}
+
+// Flush and compaction outputs record the file-time table properties, which
+// survive reopening and are what RepairDB() restores to the MANIFEST.
+TEST_F(ExternalTableTest, FullModeRecordsFileTimes) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+  int64_t start_time = 0;
+  ASSERT_OK(env_->GetCurrentTime(&start_time));
+
+  // Checks every live file's time properties against its MANIFEST times.
+  const auto check_file_times = [&](size_t expected_num_files) {
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(files.size(), expected_num_files);
+    for (const LiveFileMetaData& file : files) {
+      SCOPED_TRACE(file.relative_filename);
+      const auto iter =
+          properties.find(file.directory + "/" + file.relative_filename);
+      ASSERT_NE(iter, properties.end());
+      const TableProperties& file_properties = *iter->second;
+      EXPECT_GT(file.oldest_ancester_time, 0);
+      EXPECT_EQ(file_properties.oldest_ancestor_time,
+                file.oldest_ancester_time);
+      EXPECT_GE(file_properties.file_creation_time, start_time);
+      EXPECT_GE(file_properties.newest_key_time, start_time);
+    }
+  };
+
+  // Overlapping files, so that compaction rewrites them instead of moving.
+  ASSERT_OK(Put("a", "1"));
+  ASSERT_OK(Put("c", "3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "2"));
+  ASSERT_OK(Flush());
+  check_file_times(/*expected_num_files=*/2);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  check_file_times(/*expected_num_files=*/1);
+  Reopen(options);
+  check_file_times(/*expected_num_files=*/1);
+  Close();
+  ASSERT_OK(RepairDB(dbname_, options));
+  Reopen(options);
+  check_file_times(/*expected_num_files=*/1);
+  ASSERT_EQ(Get("a"), "1");
+  ASSERT_EQ(Get("b"), "2");
+  ASSERT_EQ(Get("c"), "3");
+}
+
+TEST_F(ExternalTableTest, BasicModeRecordsFileCreationTime) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  Reopen(options);
+  int64_t start_time = 0;
+  ASSERT_OK(env_->GetCurrentTime(&start_time));
+  const std::string file_path = dbname_ + "/external.immutable";
+  SstFileWriter writer(EnvOptions(options), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put("a", "1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  EXPECT_GE(properties.begin()->second->file_creation_time, start_time);
 }
 
 TEST_F(ExternalTableTest, FullModePropagatesCollectorCompactionMark) {
