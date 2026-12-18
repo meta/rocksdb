@@ -7693,6 +7693,8 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   if (seq > versions_->LastSequence()) {
     return Status::NotFound("Requested sequence not yet written in the db");
   }
+  // Values separated into blog-format WALs (blob_direct_write_v2) are
+  // delivered; a WAL renamed to a blob file has left the history.
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 

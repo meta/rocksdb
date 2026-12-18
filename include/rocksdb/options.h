@@ -1757,17 +1757,56 @@ struct DBOptions {
   // not.
   //
   // Recovery: damaged blob records found during replay are handled like any
-  // damaged WAL record; under `kSkipAnyCorruptedRecords` the batch referencing
-  // them is still replayed, and reading an affected value returns Corruption.
-  // After a WAL write error that leaves a WAL with blob records unsyncable,
-  // flushes that would record it (including the one DB::Resume() starts) fail
-  // with NotSupported; reopen the DB to recover.
+  // damaged WAL record, and a batch is checked whole before any of its entries
+  // is inserted: no recovery mode keeps part of a batch whose blob records are
+  // lost, except that under `kSkipAnyCorruptedRecords` only the entries whose
+  // blob cannot be resolved are dropped (a wide-column entity whole) and
+  // reported, and the batch's other entries are replayed. After a WAL write
+  // error that leaves a WAL with blob records unsyncable, flushes that would
+  // record it (including the one DB::Resume() starts) fail with NotSupported;
+  // reopen the DB to recover.
   //
-  // History: iterators returned by GetUpdatesSince() deliver separated values
-  // as their BlobIndex entries, not the values.
+  // History: iterators returned by GetUpdatesSince() see separated values, read
+  // from the WAL's blob records, not BlobIndex entries. The history includes a
+  // WAL while it is named NNNNNN.log. Once its role as a WAL ends, it may be
+  // renamed to NNNNNN.blob at any time (not while file deletions are disabled),
+  // and from then on it is not in the history, as a WAL deleted when its role
+  // ends is not. There is no TTL- or size-based retention, as WAL archival is
+  // not supported with this option (below). WALs archived before this option
+  // was enabled stay listed and readable; with archival off, nothing purges
+  // them. Turning this option off and WAL archival on does not combine them:
+  // the history over WALs written while this option was on is then unspecified,
+  // and they may be omitted.
   //
-  // Other APIs: BackupEngine, Checkpoint, GetLiveFiles() and
-  // GetLiveFilesStorageInfo() do not handle WALs recorded as blob files yet.
+  // Other APIs: GetLiveFilesStorageInfo() lists a WAL recorded as a blob file
+  // once, as FileType kBlobFile in the WAL directory under its current name,
+  // with the size a copy needs; BackupEngine backs it up even with
+  // `backup_log_files` false (keeping file deletions disabled for the copy
+  // while WAL-backed blob files exist), and Checkpoint copies or links it.
+  // GetSortedWalFiles() does not list it once it is renamed; while its rename
+  // is pending (for example after a failed rename) it keeps the name NNNNNN.log
+  // and may still be listed. GetLiveFiles() and BackupEngine return
+  // NotSupported while such a file exists if the WAL directory is not the DB
+  // directory. Restoring a backup into a DB configured with a separate
+  // `wal_dir` places WAL-backed blob files in the DB directory rather than
+  // `wal_dir`, so reads of those files fail with IOError unless the files are
+  // moved into `wal_dir`. Read-only instances handle these files. With a
+  // `compaction_service`, a compaction whose input files may reference one runs
+  // locally: one whose input files reference a blob file numbered at or below
+  // the column family's newest WAL-backed blob file. As each flush records a
+  // WAL as a blob file, in practice nearly all compactions of a column family
+  // using this option whose input files reference blob files run locally.
+  // Remote compaction workers do not read these files. Secondary instances do
+  // not handle them either: OpenAsSecondary() and TryCatchUpWithPrimary()
+  // return NotSupported while the current Version of a column family records a
+  // WAL as a blob file, or at a tailed batch with an entry that replay inserts
+  // (its column family is not flushed past the WAL) referencing blob records in
+  // its own WAL. DB followers (OpenAsFollower()) return NotSupported for reads
+  // of such files. RepairDB() returns NotSupported, changing nothing, while the
+  // WAL directory holds a WAL with blob records or with batches that reference
+  // blob records in it, or a blob file whose blog-format header says it was a
+  // WAL or fails its checksum. As with `enable_blob_files`, RepairDB() does not
+  // recover blob files written by blob garbage collection.
   //
   // Unsupported combinations: requires `use_blog_format_for_wals` to be true.
   // DB::Open returns NotSupported if it is combined with
@@ -1788,7 +1827,13 @@ struct DBOptions {
   // FindObsoleteFiles() ends their WAL role only once the 2PC-aware minimum
   // log number passes them.
   // `wal_filter` and `paranoid_checks=false` are not supported with this
-  // option: DB::Open returns NotSupported for either combination.
+  // option: DB::Open returns NotSupported for either combination. With this
+  // option off (also for a read-only open), DB::Open returns NotSupported,
+  // persisting nothing, until those WALs are flushed: with a `wal_filter`, if
+  // it replays a batch with any entry referencing blob records in its own WAL;
+  // with `paranoid_checks=false`, if such an entry is one that replay inserts
+  // (not of a column family flushed past the WAL). WALs written with this
+  // option that hold only inline values replay as usual.
   //
   // With `use_direct_reads`, blob values are read with direct I/O from WALs no
   // longer written to (not from the active WAL), so DB::Open returns

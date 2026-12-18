@@ -1812,27 +1812,6 @@ def finalize_and_sanitize(src_params):
         dest_params["allow_setting_blob_options_dynamically"] = 0
         dest_params["enable_blob_direct_write"] = 0
 
-    # Drop once backups and checkpoints handle WALs
-    # recorded as blob files. db_stress rejects these combinations too. Such files
-    # outlive the iteration that wrote them, including iterations that turn
-    # blob_direct_write_v2 or blob files off, so this follows what any
-    # iteration of the run may choose (gen_cmd_params() fixes
-    # blob_direct_write_v2 per run), not this iteration's choice. Must run
-    # before the remote compaction rules below, which would otherwise turn
-    # other options off in a run that ends with remote compaction off.
-    def may_be_set_in_run(key):
-        value = src_params.get(key, 0)
-        return callable(value) or bool(value)
-
-    if may_be_set_in_run("blob_direct_write_v2") and (
-        may_be_set_in_run("enable_blob_files")
-        or may_be_set_in_run("allow_setting_blob_options_dynamically")
-    ):
-        dest_params["backup_one_in"] = 0
-        dest_params["checkpoint_one_in"] = 0
-        dest_params["test_secondary"] = 0
-        dest_params["remote_compaction_worker_threads"] = 0
-
     # Remote Compaction Incompatible Tests and Features
     if dest_params.get("remote_compaction_worker_threads", 0) > 0:
         # Disable Incompatible Ones
@@ -2453,10 +2432,14 @@ def finalize_and_sanitize(src_params):
         if dest_params.get("read_index", -1) > 0:
             dest_params["read_index"] = -1
 
-    # DB::Open rejects WAL archival with blob_direct_write_v2.
+    # DB::Open rejects WAL archival with blob_direct_write_v2. Secondary
+    # instances refuse a DB whose WALs back blob files, which an earlier
+    # iteration of the run may leave even if this one turns
+    # blob_direct_write_v2 off below.
     if dest_params.get("blob_direct_write_v2", 0):
         dest_params["WAL_ttl_seconds"] = 0
         dest_params["WAL_size_limit_MB"] = 0
+        dest_params["test_secondary"] = 0
     # Settings DB::Open rejects with blob_direct_write_v2; inplace_update_support
     # is excluded whole because db_stress may set an inplace_callback. Runs
     # after the sanitization above, which can turn some of them on.

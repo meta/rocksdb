@@ -68,6 +68,7 @@
 #include "port/lang.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/system_clock.h"
+#include "test_util/sync_point.h"
 #include "util/aligned_storage.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
@@ -2052,6 +2053,15 @@ Status WriteBatch::VerifyChecksum() const {
 
 namespace {
 
+// Whether replay from WAL `wal_number` inserts the entries of
+// `column_family_id`: the column family exists and has not been flushed past
+// the WAL (as MemTableInserter::SeekToColumnFamily() decides in recovery).
+bool ReplaysColumnFamily(ColumnFamilyMemTables* memtables, uint64_t wal_number,
+                         uint32_t column_family_id) {
+  return memtables->Seek(column_family_id) &&
+         wal_number >= memtables->GetLogNumber();
+}
+
 class MemTableInserter : public WriteBatch::Handler {
   SequenceNumber sequence_;
   ColumnFamilyMemTables* const cf_mems_;
@@ -2070,6 +2080,10 @@ class MemTableInserter : public WriteBatch::Handler {
   bool* has_valid_writes_;
   // Optional; see WriteBatchInternal::InsertInto() for the contract.
   std::unordered_set<uint32_t>* selected_cf_ids_;
+  // Replay only; null on the write path.
+  WalBlobReplay* wal_blob_replay_ = nullptr;
+  // The next entry of wal_blob_replay_->references to insert.
+  size_t next_wal_blob_reference_ = 0;
   // On some (!) platforms just default creating
   // a map is too expensive in the Write() path as they
   // cause memory allocations though unused.
@@ -2244,6 +2258,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   void set_log_number_ref(uint64_t log) { log_number_ref_ = log; }
+  void set_wal_blob_replay(WalBlobReplay* replay) { wal_blob_replay_ = replay; }
   void set_prot_info(const WriteBatch::ProtectionInfo* prot_info) {
     prot_info_ = prot_info;
     prot_info_idx_ = 0;
@@ -2313,38 +2328,39 @@ class MemTableInserter : public WriteBatch::Handler {
     return true;
   }
 
-  // With blob_direct_write_v2, replayed blob references (a value that does
-  // not decode in full has none) must name the WAL they are replayed from or
-  // be inlined. Any other is left by blob direct write (v1), whose files the
-  // MANIFEST lists only after a clean close.
-  Status CheckReplayedBlobReferences(ValueType value_type,
-                                     const Slice& value) const {
-    const auto check = [this](const BlobIndex& blob_index) {
-      if (blob_index.IsInlined() ||
-          NamesWal(blob_index, recovering_log_number_)) {
-        return Status::OK();
-      }
-      return Status::NotSupported(
-          "WAL holds blob direct write (enable_blob_direct_write) references "
-          "not registered in the MANIFEST; reopen with "
-          "enable_blob_direct_write and close cleanly before enabling "
-          "blob_direct_write_v2");
-    };
-    BlobIndex blob_index;
-    WideColumns columns;
-    std::vector<std::pair<size_t, BlobIndex>> blob_columns;
-    Status s = value_type == kTypeWideColumnEntity
-                   ? DecodeEntityBlobColumns(value, &columns, &blob_columns)
-                   : blob_index.DecodeFrom(value);
-    if (!s.ok()) {
-      // A value that does not decode is replayed as written.
+  // Classifies the entries of `batch`, a replayed WAL record, before any of
+  // them is inserted (ClassifyWalBlobReferences()), skipping column families
+  // as SeekToColumnFamily() does. Fails the batch before its first insert on
+  // a reference to another file with blob_direct_write_v2 (blob direct write
+  // data, whose files the MANIFEST lists only after a clean close), or on an
+  // unresolved reference unless replay drops such entries. PutCFImpl()
+  // applies the classification.
+  Status ClassifyReplayedBlobReferences(const WriteBatch& batch) {
+    const bool v2 =
+        db_ != nullptr && db_->immutable_db_options().blob_direct_write_v2;
+    if (wal_blob_replay_ == nullptr && !v2) {
       return Status::OK();
     }
-    if (value_type != kTypeWideColumnEntity) {
-      return check(blob_index);
-    }
-    for (size_t i = 0; s.ok() && i < blob_columns.size(); ++i) {
-      s = check(blob_columns[i].second);
+    TEST_SYNC_POINT("MemTableInserter::ClassifyReplayedBlobReferences");
+    // Without a WalBlobReplay (a legacy-format WAL), every reference resolves
+    // and nothing applies the classification.
+    std::vector<WalBlobReference> references;
+    Status s = ClassifyWalBlobReferences(
+        batch.Data(), recovering_log_number_,
+        wal_blob_replay_ != nullptr ? wal_blob_replay_->blobs : nullptr, v2,
+        [this](uint32_t column_family_id) {
+          return ReplaysColumnFamily(cf_mems_, recovering_log_number_,
+                                     column_family_id);
+        },
+        wal_blob_replay_ != nullptr ? &wal_blob_replay_->references
+                                    : &references);
+    for (size_t i = 0; s.ok() && wal_blob_replay_ != nullptr &&
+                       !wal_blob_replay_->drop_unresolved &&
+                       i < wal_blob_replay_->references.size();
+         ++i) {
+      if (!wal_blob_replay_->references[i].unresolved.empty()) {
+        s = Status::Corruption(wal_blob_replay_->references[i].unresolved);
+      }
     }
     return s;
   }
@@ -2379,28 +2395,33 @@ class MemTableInserter : public WriteBatch::Handler {
       return ret_status;
     }
     assert(ret_status.ok());
-    if (UNLIKELY(recovering_log_number_ != 0) &&
-        (value_type == kTypeBlobIndex || value_type == kTypeWideColumnEntity) &&
-        db_ != nullptr && db_->immutable_db_options().blob_direct_write_v2) {
-      ret_status = CheckReplayedBlobReferences(value_type, value);
-      if (!ret_status.ok()) {
+    if (wal_blob_replay_ != nullptr &&
+        next_wal_blob_reference_ < wal_blob_replay_->references.size() &&
+        wal_blob_replay_->references[next_wal_blob_reference_].value_begin ==
+            value.data()) {
+      const std::string& unresolved =
+          wal_blob_replay_->references[next_wal_blob_reference_++].unresolved;
+      if (!unresolved.empty()) {
+        if (!wal_blob_replay_->drop_unresolved) {
+          return Status::Corruption(unresolved);
+        }
+        wal_blob_replay_->dropped.push_back("column family " +
+                                            std::to_string(column_family_id) +
+                                            ": Corruption: " + unresolved);
+        MaybeAdvanceSeq(false /* batch_boundary */);
         return ret_status;
       }
+      if (wal_blob_replay_->on_first_reference) {
+        ret_status = wal_blob_replay_->on_first_reference();
+        wal_blob_replay_->on_first_reference = nullptr;
+        if (!ret_status.ok()) {
+          return ret_status;
+        }
+      }
+      cf_mems_->GetMemTable()->MarkReferencesBlogFiles();
     }
 
     MemTable* mem = cf_mems_->GetMemTable();
-    bool has_blob_columns = false;
-    if (UNLIKELY(recovering_log_number_ != 0) && db_ != nullptr &&
-        db_->ReplayingAfterBlobRecords() &&
-        (value_type == kTypeBlobIndex ||
-         (value_type == kTypeWideColumnEntity &&
-          WideColumnSerialization::HasBlobColumns(value, has_blob_columns)
-              .ok() &&
-          has_blob_columns))) {
-      // Only blob_direct_write_v2 writes blob records, and in a WAL that it
-      // wrote, every BlobIndex and blob column references the WAL.
-      mem->MarkReferencesBlogFiles();
-    }
     auto* moptions = mem->GetImmutableMemTableOptions();
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
@@ -3444,6 +3465,45 @@ Status WriteBatchInternal::InsertInto(
     inserter.PostProcess();
   }
   return s;
+}
+
+Status WriteBatchInternal::InsertInto(
+    const WriteBatch* batch, ColumnFamilyMemTables* memtables,
+    FlushScheduler* flush_scheduler,
+    TrimHistoryScheduler* trim_history_scheduler, uint64_t log_number, DB* db,
+    SequenceNumber* next_seq, bool* has_valid_writes, bool seq_per_batch,
+    bool batch_per_txn, std::unordered_set<uint32_t>* selected_cf_ids,
+    WalBlobReplay* wal_blob_replay) {
+  MemTableInserter inserter(
+      Sequence(batch), memtables, flush_scheduler, trim_history_scheduler,
+      /*ignore_missing_column_families=*/true, log_number, db,
+      /*concurrent_memtable_writes=*/false, batch->prot_info_.get(),
+      has_valid_writes, seq_per_batch, batch_per_txn,
+      /*hint_per_batch=*/false, selected_cf_ids);
+  inserter.set_wal_blob_replay(wal_blob_replay);
+  Status s = inserter.ClassifyReplayedBlobReferences(*batch);
+  if (!s.ok()) {
+    return s;
+  }
+  s = batch->Iterate(&inserter);
+  *next_seq = inserter.sequence();
+  return s;
+}
+
+bool WriteBatchInternal::ReplayInsertsWalReference(
+    const Slice& record, uint64_t wal_number,
+    ColumnFamilyMemTables* memtables) {
+  std::vector<WalBlobReference> references;
+  return record.size() >= kHeader &&
+         ClassifyWalBlobReferences(
+             record, wal_number, /*blobs=*/nullptr, /*reject_foreign=*/false,
+             [&](uint32_t column_family_id) {
+               return ReplaysColumnFamily(memtables, wal_number,
+                                          column_family_id);
+             },
+             &references)
+             .ok() &&
+         !references.empty();
 }
 
 namespace {

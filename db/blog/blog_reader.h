@@ -147,6 +147,12 @@ class BlogFileReader {
 
   // End of the last accepted non-footer trailer, or the header trailer.
   uint64_t body_end_offset() const { return body_end_offset_; }
+  // File offset of `payload`, as the last successful ReadRecord() returned
+  // it; valid until the next call. For a blob record this is the offset a
+  // BlobIndex records (BlogFileWriter::AddBlobRecord()).
+  uint64_t PayloadFileOffset(const Slice& payload) const {
+    return window_.FileOffsetOf(payload.data());
+  }
   SequentialFileReader* file() { return window_.file(); }
   const BlogFileHeader& header() const { return header_; }
 

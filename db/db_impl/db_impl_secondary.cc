@@ -12,6 +12,7 @@
 
 #include "db/arena_wrapped_db_iter.h"
 #include "db/blob/blob_fetcher.h"
+#include "db/blog_wal_reader.h"
 #include "db/db_impl/db_impl_metadata.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -445,6 +446,10 @@ Status DBImplSecondary::RecoverLogFiles(
     auto it = log_readers_.find(log_number);
     assert(it != log_readers_.end());
     WalReader* reader = it->second->reader_.get();
+    if (reader != nullptr) {
+      // Non-null GetPreambleBlobs() for blog-format WALs.
+      reader->SetRetainPreambleBlobs(WalBlobRetention::kOffsets);
+    }
     Status* wal_read_status = it->second->status_;
     assert(wal_read_status);
     // Manually update the file number allocation counter in VersionSet.
@@ -485,6 +490,16 @@ Status DBImplSecondary::RecoverLogFiles(
       SequenceNumber seq_of_batch = WriteBatchInternal::Sequence(&batch);
       std::vector<uint32_t> column_family_ids;
       status = CollectColumnFamilyIdsFromWriteBatch(batch, &column_family_ids);
+      if (status.ok() && reader->GetPreambleBlobs() != nullptr &&
+          WriteBatchInternal::ReplayInsertsWalReference(
+              batch.Data(), log_number, column_family_memtables_.get())) {
+        // Reported below, so that every later catch-up fails too, until the
+        // primary has flushed the WAL.
+        status = Status::NotSupported(
+            "Secondary instances do not support WAL #" +
+            std::to_string(log_number) +
+            ", which holds values written with blob_direct_write_v2");
+      }
       if (status.ok()) {
         for (const auto id : column_family_ids) {
           ColumnFamilyData* cfd =
@@ -529,9 +544,8 @@ Status DBImplSecondary::RecoverLogFiles(
         status = WriteBatchInternal::InsertInto(
             &batch, column_family_memtables_.get(),
             nullptr /* flush_scheduler */, nullptr /* trim_history_scheduler*/,
-            true, log_number, this, false /* concurrent_memtable_writes */,
-            next_sequence, &has_valid_writes, seq_per_batch_, batch_per_txn_,
-            &selected_cf_ids);
+            log_number, this, next_sequence, &has_valid_writes, seq_per_batch_,
+            batch_per_txn_, &selected_cf_ids, /*wal_blob_replay=*/nullptr);
         // A 2PC commit marker names no column family yet replays its prepared
         // batch into the memtables, so the recorded WAL would lag the committed
         // data and the gate would drop it. Mark them changed too, or a
@@ -580,6 +594,29 @@ Status DBImplSecondary::RecoverLogFiles(
     }
   }
   return status;
+}
+
+Status DBImplSecondary::CheckNoBlogWalBlobFiles() {
+  mutex_.AssertHeld();
+  if (versions_->current_blog_wal_blob_files().empty()) {
+    return Status::OK();
+  }
+  TEST_SYNC_POINT("DBImplSecondary::CheckNoBlogWalBlobFiles:Scan");
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped() || cfd->current() == nullptr) {
+      continue;
+    }
+    const VersionStorageInfo::BlogWalBlobFiles& blog_wal_blob_files =
+        cfd->current()->storage_info()->GetBlogWalBlobFiles();
+    if (!blog_wal_blob_files.empty()) {
+      return Status::NotSupported(
+          "Secondary instances do not support WAL-backed blob files "
+          "(blob_direct_write_v2): column family [" +
+          cfd->GetName() + "] records blob file #" +
+          std::to_string(blog_wal_blob_files.front().first));
+    }
+  }
+  return Status::OK();
 }
 
 void DBImplSecondary::SealActiveMemtable(ColumnFamilyData* cfd,
@@ -1093,6 +1130,9 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
                                         manifest_reader_status_.get(),
                                         &cfds_changed,
                                         /*files_to_delete=*/nullptr);
+    if (s.ok()) {
+      s = CheckNoBlogWalBlobFiles();
+    }
 
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "Last sequence is %" PRIu64,
                    static_cast<uint64_t>(versions_->LastSequence()));
@@ -1165,7 +1205,8 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
         const bool needs_super_version =
             sealed ||
             cfd->imm()->HasOldMemTablesToRemove(installed_log_number) ||
-            cfds_changed.count(cfd) > 0;
+            cfds_changed.count(cfd) > 0 || cfd->GetSuperVersion() == nullptr ||
+            cfd->GetSuperVersion()->current != cfd->current();
         if (!needs_super_version) {
           continue;
         }
@@ -1329,6 +1370,9 @@ Status DBImplSecondary::OpenAsSecondaryImpl(
   // WAL recovery is optional: DB::OpenAsSecondary() needs it to replay
   // memtable data, while DB::OpenAndCompact() skips it since remote
   // compaction only needs LSM state from MANIFEST.
+  if (s.ok() && recover_wal) {
+    s = impl->CheckNoBlogWalBlobFiles();
+  }
   if (s.ok() && recover_wal) {
     std::unordered_set<ColumnFamilyData*> cfds_changed;
     s = impl->FindAndRecoverLogFiles(&cfds_changed, &job_context);

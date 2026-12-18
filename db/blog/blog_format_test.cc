@@ -203,6 +203,45 @@ TEST_F(BlogFormatTest, WalEscapeSequenceBindsLogNumber) {
   }
 }
 
+TEST_F(BlogFormatTest, FullRecordPrefixEndsAt) {
+  BlogFileHeader header;
+  header.compact_record_type = kBlogWriteBatchRecord;
+  header.GenerateWalFromUniqueId("db-id", "0123456789ABCDEFGHIJ",
+                                 /*log_number=*/7);
+  // The WAL a recycled file becomes carries another escape sequence.
+  BlogFileHeader recycled;
+  recycled.compact_record_type = kBlogWriteBatchRecord;
+  recycled.GenerateWalFromUniqueId("db-id", "0123456789ABCDEFGHIJ",
+                                   /*log_number=*/8);
+  Random rnd(301);
+  for (uint64_t length :
+       {uint64_t{100}, uint64_t{1} << 21, uint64_t{1} << 28, uint64_t{1} << 35,
+        uint64_t{1} << 42, uint64_t{1} << 49, kBlogUnspecifiedSize}) {
+    SCOPED_TRACE("length=" + std::to_string(length));
+    char varint[kMaxPrefixVarint64Length];
+    const size_t varint_len = lossless_cast<size_t>(
+        EncodePrefixVarint64<kBlogCompactVarintMaxBytes + 1>(varint, length) -
+        varint);
+    const size_t prefix_size =
+        kBlogEscapeSequenceSize + varint_len + kBlogFullFormatPrefixRestSize;
+    // Bytes of the previous record, which the check must ignore.
+    std::string window = rnd.RandomString(
+        static_cast<int>(kBlogMaxFullRecordPrefixSize - prefix_size));
+    window.append(header.escape_sequence, kBlogEscapeSequenceSize);
+    window.append(varint, varint_len);
+    window.append(rnd.RandomString(kBlogFullFormatPrefixRestSize));
+    ASSERT_EQ(window.size(), kBlogMaxFullRecordPrefixSize);
+    ASSERT_TRUE(BlogFullRecordPrefixEndsAt(window.data(), window.size(),
+                                           header.escape_sequence));
+    ASSERT_FALSE(BlogFullRecordPrefixEndsAt(window.data(), window.size(),
+                                            recycled.escape_sequence));
+    // A payload that does not start right after the prefix.
+    const std::string shifted = window.substr(1) + "x";
+    ASSERT_FALSE(BlogFullRecordPrefixEndsAt(shifted.data(), shifted.size(),
+                                            header.escape_sequence));
+  }
+}
+
 TEST_F(BlogFormatTest, NonWalHeaderRejectsWalBoundEscapeSequence) {
   BlogFileHeader header;
   header.compact_record_type = kBlogWriteBatchRecord;

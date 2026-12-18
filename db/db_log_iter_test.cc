@@ -1341,6 +1341,43 @@ TEST_F(DBWalIteratorTest, ArchivedWalOpenErrors) {
   ASSERT_TRUE(iter->status().IsIOError()) << iter->status().ToString();
   ASSERT_FALSE(iter->status().IsPathNotFound());
 }
+
+// A WAL missing from the history, as one deleted once its role as a WAL
+// ends: in the middle of the requested range, the run ends at the gap it
+// leaves; at the requested start, the iterator silently starts at the next
+// available batch (after logging that the start sequence was not found).
+TEST_F(DBWalIteratorTest, MissingWalInHistory) {
+  Options options = OptionsForLogIterTest();
+  DestroyAndReopen(options);
+  // Sequence numbers 1, 2 and 3, each in its own WAL, archived by the flush.
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_OK(Put(Key(i), DummyString(16)));
+    ASSERT_OK(Flush());
+  }
+  VectorWalPtr wals;
+  ASSERT_OK(db_->GetSortedWalFiles(wals));
+  std::string missing;
+  for (const std::unique_ptr<WalFile>& wal : wals) {
+    if (wal->StartSequence() == 2) {
+      missing = dbname_ + wal->PathName();
+    }
+  }
+  ASSERT_FALSE(missing.empty());
+  ASSERT_OK(env_->DeleteFile(missing));
+
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(dbfull()->GetUpdatesSince(1, &iter));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->GetBatch().sequence, 1U);
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_EQ(iter->status().code(), Status::Code::kNotFound);
+  ASSERT_EQ(iter->status().ToString(), "NotFound: Gap in sequence numbers");
+
+  ASSERT_OK(dbfull()->GetUpdatesSince(2, &iter));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->GetBatch().sequence, 3U);
+}
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

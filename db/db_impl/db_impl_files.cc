@@ -644,6 +644,23 @@ void DBImpl::MaybeRecycleOrDeleteObsoleteWal(uint64_t wal_number,
   }
 }
 
+void DBImpl::GetBlogBlobFiles(std::map<uint64_t, uint64_t>* blog_blob_files) {
+  mutex_.AssertHeld();
+  assert(blog_blob_files != nullptr);
+  if (!blog_file_registry_.HasEverRegisteredBlogFile()) {
+    return;
+  }
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    // The size of a blog WAL blob file is its logical body size.
+    const VersionStorageInfo::BlogWalBlobFiles& files =
+        cfd->current()->storage_info()->GetBlogWalBlobFiles();
+    blog_blob_files->insert(files.begin(), files.end());
+  }
+}
+
 bool DBImpl::RenameFormerBlogWals(const std::vector<uint64_t>& file_numbers,
                                   bool fenced, bool* renamed_any_out) {
   const std::string& wal_dir = immutable_db_options_.GetWalDir();

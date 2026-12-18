@@ -9,6 +9,8 @@
 
 #pragma once
 #include <array>
+#include <functional>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -28,6 +30,47 @@ namespace ROCKSDB_NAMESPACE {
 class MemTable;
 class FlushScheduler;
 class ColumnFamilyData;
+class BlogPreambleBlobs;
+
+// An entry of a replayed WriteBatch with a reference to the batch's WAL.
+// References are listed in batch order.
+struct WalBlobReference {
+  // Borrowed pointer to the start of the entry's encoded value in the batch,
+  // used only to match the entry at insertion. The batch bytes must not
+  // change between classification and insertion.
+  const char* value_begin;
+  // Why the blob records before the batch do not resolve every reference of
+  // the entry (empty if they do).
+  std::string unresolved;
+};
+
+// How replay of a WAL record treats the entries that reference the WAL
+// (blob_direct_write_v2): BlobIndex entries and entity blob columns naming
+// it. Values that do not decode are not references.
+//
+// ProcessLogRecord() creates it for a blog-format WAL. InsertInto()
+// classifies the whole batch before any entry is inserted
+// (ClassifyWalBlobReferences()), counting only column families that replay
+// inserts into. PutCFImpl() consumes the classification in order: it drops an
+// unresolved entry only with `drop_unresolved` (kSkipAnyCorruptedRecords),
+// keeping its sequence number, and calls `on_first_reference` before the
+// first resolved one. A registration error from `on_first_reference` fails
+// recovery in every recovery mode.
+struct WalBlobReplay {
+  // The blob records of the preamble before the batch; null if the reader
+  // retains none (a legacy-format WAL), so that every reference resolves.
+  const BlogPreambleBlobs* blobs = nullptr;
+  // An entry with a reference that no blob record resolves (an entity whole)
+  // is skipped, keeping its sequence number, and described in `dropped`;
+  // otherwise replay fails with Corruption before inserting any entry.
+  bool drop_unresolved = false;
+  // If set, called (then cleared) before the first entry with a resolved
+  // reference is inserted; its failure fails the replay.
+  std::function<Status()> on_first_reference;
+  std::vector<std::string> dropped;
+  // The classification of the batch being replayed.
+  std::vector<WalBlobReference> references;
+};
 
 class ColumnFamilyMemTables {
  public:
@@ -228,6 +271,28 @@ class WriteBatchInternal {
       SequenceNumber* next_seq = nullptr, bool* has_valid_writes = nullptr,
       bool seq_per_batch = false, bool batch_per_txn = true,
       std::unordered_set<uint32_t>* selected_cf_ids = nullptr);
+
+  // Replay of a WAL record from WAL `log_number`, by recovery or a secondary
+  // instance: as the single-batch form, ignoring missing column families and
+  // with `wal_blob_replay` (may be null) deciding references to the WAL.
+  static Status InsertInto(const WriteBatch* batch,
+                           ColumnFamilyMemTables* memtables,
+                           FlushScheduler* flush_scheduler,
+                           TrimHistoryScheduler* trim_history_scheduler,
+                           uint64_t log_number, DB* db,
+                           SequenceNumber* next_seq, bool* has_valid_writes,
+                           bool seq_per_batch, bool batch_per_txn,
+                           std::unordered_set<uint32_t>* selected_cf_ids,
+                           WalBlobReplay* wal_blob_replay);
+
+  // Whether replaying the WriteBatch record `record`, read from WAL
+  // `wal_number`, into `memtables` inserts an entry with a reference to the
+  // WAL: the references that the classification before insertion applies to
+  // (ClassifyWalBlobReferences()), skipping the column families that do not
+  // exist or are flushed past the WAL.
+  static bool ReplayInsertsWalReference(const Slice& record,
+                                        uint64_t wal_number,
+                                        ColumnFamilyMemTables* memtables);
 
   static Status InsertInto(WriteThread::Writer* writer, SequenceNumber sequence,
                            ColumnFamilyMemTables* memtables,

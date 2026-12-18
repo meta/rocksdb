@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "db/blob/blob_index.h"
+#include "db/blog_wal_reader.h"
 #include "db/column_family.h"
 #include "db/db_test_util.h"
 #include "db/memtable.h"
@@ -165,6 +166,53 @@ static std::string PrintContents(WriteBatch* b,
 }
 
 class WriteBatchTest : public testing::Test {};
+
+// Replay skips an entry whose reference to the replayed WAL no blob record
+// resolves, consuming the sequence number the entry would have: the next
+// sequence number equals that of replaying the entry, with one sequence per
+// key and one per batch (seq_per_batch).
+TEST_F(WriteBatchTest, ReplaySkipKeepsSequenceNumbers) {
+  constexpr uint64_t kWal = 7;
+  std::string lost;
+  BlobIndex::EncodeBlob(&lost, kWal, /*offset=*/100, /*size=*/10,
+                        kNoCompression);
+  for (bool seq_per_batch : {false, true}) {
+    SCOPED_TRACE("seq_per_batch=" + std::to_string(seq_per_batch));
+    SequenceNumber next[2] = {0, 0};
+    for (int dropped = 0; dropped < 2; ++dropped) {
+      WriteBatch batch;
+      ASSERT_OK(WriteBatchInternal::Put(&batch, 0, "a", "va"));
+      ASSERT_OK(dropped ? WriteBatchInternal::PutBlobIndex(&batch, 0, "b", lost)
+                        : WriteBatchInternal::Put(&batch, 0, "b", "vb"));
+      ASSERT_OK(WriteBatchInternal::Put(&batch, 0, "c", "vc"));
+      WriteBatchInternal::SetSequence(&batch, 100);
+      InternalKeyComparator cmp(BytewiseComparator());
+      Options options;
+      options.memtable_factory = std::make_shared<SkipListFactory>();
+      ImmutableOptions ioptions(options);
+      WriteBufferManager wb(options.db_write_buffer_size);
+      MemTable* mem = new MemTable(cmp, ioptions, MutableCFOptions(options),
+                                   &wb, kMaxSequenceNumber, 0, nullptr);
+      mem->Ref();
+      ColumnFamilyMemTablesDefault cf_mems(mem);
+      const BlogPreambleBlobs no_blobs;
+      WalBlobReplay replay;
+      replay.blobs = &no_blobs;
+      replay.drop_unresolved = true;
+      bool has_valid_writes = false;
+      ASSERT_OK(WriteBatchInternal::InsertInto(
+          &batch, &cf_mems, nullptr, nullptr, kWal, nullptr, &next[dropped],
+          &has_valid_writes, seq_per_batch, /*batch_per_txn=*/true, nullptr,
+          &replay));
+      ASSERT_EQ(replay.dropped.size(), static_cast<size_t>(dropped));
+      ASSERT_EQ(mem->NumEntries(), 3u - dropped);
+      delete mem->Unref();
+    }
+    ASSERT_EQ(next[1], next[0]);
+    // With seq_per_batch only batch boundaries (none here) advance it.
+    ASSERT_EQ(next[0], seq_per_batch ? 100u : 103u);
+  }
+}
 
 TEST_F(WriteBatchTest, Empty) {
   WriteBatch batch;

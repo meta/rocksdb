@@ -93,6 +93,20 @@ Status DBImpl::GetLiveFiles(std::vector<std::string>& ret,
     }
     cfd->current()->AddLiveFiles(&live_table_files, &live_blob_files);
   }
+  // Blob files that were WALs (blob_direct_write_v2) stay in wal_dir, under
+  // their current name, and may be shared by column families.
+  std::map<uint64_t, uint64_t> blog_blob_files;
+  GetBlogBlobFiles(&blog_blob_files);
+  if (!blog_blob_files.empty() &&
+      !immutable_db_options_.IsWalDirSameAsDBPath(dbname_)) {
+    mutex_.Unlock();
+    return Status::NotSupported(
+        "GetLiveFiles() names files relative to the DB directory, but blob "
+        "file " +
+        blog_file_registry_.GetPath(immutable_db_options_.GetWalDir(),
+                                    blog_blob_files.begin()->first) +
+        " is in a different wal_dir; use GetLiveFilesStorageInfo()");
+  }
 
   ret.clear();
   ret.reserve(live_table_files.size() + live_blob_files.size() +
@@ -105,7 +119,12 @@ Status DBImpl::GetLiveFiles(std::vector<std::string>& ret,
   }
 
   for (const auto& blob_file_number : live_blob_files) {
-    ret.emplace_back(BlobFileName("", blob_file_number));
+    if (blog_blob_files.count(blob_file_number) == 0) {
+      ret.emplace_back(BlobFileName("", blob_file_number));
+    }
+  }
+  for (const auto& blog_blob_file : blog_blob_files) {
+    ret.emplace_back(blog_file_registry_.GetPath("", blog_blob_file.first));
   }
 
   ret.emplace_back(CurrentFileName(""));
@@ -477,6 +496,11 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
     mutex_.Unlock();
   };
 
+  // blog WALs that column families record as blob files
+  // (blob_direct_write_v2), by number, with their logical body sizes. Each is
+  // listed once below, after the WAL listing, which may also include it.
+  std::map<uint64_t, uint64_t> blog_blob_files;
+
   // Make a set of all of the live table and blob files
   for (auto cfd : *versions_->GetColumnFamilySet()) {
     if (cfd->IsDropped()) {
@@ -526,6 +550,12 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
     const auto& blob_files = vsi.GetBlobFiles();
     for (const auto& meta : blob_files) {
       assert(meta);
+
+      if (meta->IsBlogWalFile()) {
+        blog_blob_files.emplace(meta->GetBlobFileNumber(),
+                                meta->GetLogicalBodySize());
+        continue;
+      }
 
       results.emplace_back();
       LiveFileStorageInfo& info = results.back();
@@ -741,17 +771,33 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   // that has changes after the last flush.
   auto wal_dir = immutable_db_options_.GetWalDir();
   for (size_t i = 0; s.ok() && i < wal_count; ++i) {
+    const uint64_t wal_number = live_wal_files[i]->LogNumber();
+    const std::map<uint64_t, uint64_t>::const_iterator blog_blob_file =
+        blog_blob_files.find(wal_number);
+    if (blog_blob_file != blog_blob_files.end() && wal_number < min_log_num) {
+      // No longer replayed, not renamed yet: listed below as a blob file
+      // only.
+      continue;
+    }
     if ((live_wal_files[i]->Type() == kAliveLogFile) &&
-        (!flush_memtable || live_wal_files[i]->LogNumber() >= min_log_num) &&
-        live_wal_files[i]->LogNumber() <= max_log_num) {
+        (!flush_memtable || wal_number >= min_log_num) &&
+        wal_number <= max_log_num) {
       results.emplace_back();
       LiveFileStorageInfo& info = results.back();
       auto f = live_wal_files[i]->PathName();
       assert(!f.empty() && f[0] == '/');
       info.relative_filename = f.substr(1);
       info.directory = wal_dir;
-      info.file_number = live_wal_files[i]->LogNumber();
+      info.file_number = wal_number;
       info.file_type = kWalFile;
+      if (blog_blob_file != blog_blob_files.end()) {
+        // Also still replayed for some column family: copied under the WAL
+        // rules below, which cover the size the MANIFEST may record as
+        // synced for it (track_and_verify_wals_in_manifest), but listed as
+        // the blob file it also is, so that copies never skip it as a WAL.
+        info.file_type = kBlobFile;
+        blog_blob_files.erase(blog_blob_file);
+      }
       if (recycling_log_files) {
         info.size = live_wal_files[i]->SizeFileBytes();
         // Recyclable WAL files must be copied instead of hard linked
@@ -779,6 +825,35 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
         info.file_checksum_func_name = kUnknownFileChecksumFuncName;
         info.file_checksum = kUnknownFileChecksum;
       }
+    }
+  }
+
+  // Blob files only. One still named as a WAL is copied up to its logical
+  // body size, which everything that reads it needs; bytes past it
+  // (alignment padding, a best-effort footer written at close) may still
+  // change, so it is never linked. One renamed to NNNNNN.blob was closed
+  // before, so it is immutable and handled whole, like any blob file.
+  for (const auto& [blog_file_number, logical_body_size] : blog_blob_files) {
+    results.emplace_back();
+    LiveFileStorageInfo& info = results.back();
+    info.relative_filename =
+        blog_file_registry_.GetPath("", blog_file_number).substr(1);
+    info.directory = wal_dir;
+    info.file_number = blog_file_number;
+    info.file_type = kBlobFile;
+    info.size = logical_body_size;
+    info.trim_to_size = true;
+    uint64_t number = 0;
+    FileType type = kTempFile;
+    if (s.ok() && ParseFileName(info.relative_filename, &number, &type) &&
+        type == kBlobFile) {
+      s = fs_->GetFileSize(wal_dir + "/" + info.relative_filename, IOOptions(),
+                           &info.size, /*dbg=*/nullptr);
+      info.trim_to_size = false;
+    }
+    if (opts.include_checksum_info) {
+      info.file_checksum_func_name = kUnknownFileChecksumFuncName;
+      info.file_checksum = kUnknownFileChecksum;
     }
   }
 

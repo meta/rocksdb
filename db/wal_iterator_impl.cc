@@ -8,6 +8,7 @@
 #include <cinttypes>
 #include <limits>
 
+#include "db/blog_wal_reader.h"
 #include "db/write_batch_internal.h"
 #include "file/sequence_file_reader.h"
 #include "util/defer.h"
@@ -149,8 +150,50 @@ bool WalIteratorImpl::TryOpenLogReader() {
       return false;
     }
     pending_log_reader_.reset();
+    if (current_log_reader_ != nullptr) {
+      InitLogReader();
+    }
   }
   return current_log_reader_ != nullptr;
+}
+
+void WalIteratorImpl::InitLogReader() {
+  assert(current_log_reader_ != nullptr);
+  // The values of BlobIndex entries into the WAL are in the blob records
+  // before each batch; keep them to deliver the values.
+  current_log_reader_->SetRetainPreambleBlobs(WalBlobRetention::kPayloads);
+  get_blob_decompressor_ = nullptr;
+}
+
+Status WalIteratorImpl::MaybeExpandBlobIndexes(
+    std::unique_ptr<WriteBatch>* batch) {
+  assert(current_log_reader_ != nullptr);
+  const BlogPreambleBlobs* blobs = current_log_reader_->GetPreambleBlobs();
+  if (blobs == nullptr) {
+    return Status::OK();
+  }
+  // The batch's references decide, not whether a blob record was read: damaged
+  // or zeroed blob records (a zero run longer than kBlogMaxPaddingSize, 4
+  // bytes, is reported as corruption by BlogReader rather than skipped as
+  // padding) can leave a batch referencing blobs that were never retained.
+  const uint64_t wal_number = current_log_reader_->GetLogNumber();
+  WriteBatch expanded;
+  bool references_wal = false;
+  Status s = ResolveWalBlobReferences(
+      **batch, wal_number, *blobs,
+      [this](Decompressor** decompressor) {
+        if (!get_blob_decompressor_) {
+          get_blob_decompressor_ = NewWalBlobDecompressorGetter(
+              *current_log_reader_,
+              "WAL #" + std::to_string(current_log_reader_->GetLogNumber()));
+        }
+        return get_blob_decompressor_(decompressor);
+      },
+      &expanded, &references_wal);
+  if (s.ok() && references_wal) {
+    *batch = std::make_unique<WriteBatch>(std::move(expanded));
+  }
+  return s;
 }
 
 void WalIteratorImpl::SeekToStartSequence(uint64_t start_file_index,
@@ -402,6 +445,17 @@ void WalIteratorImpl::UpdateCurrentWriteBatch(const Slice& record) {
     return;
   }
 
+  // Batches before the starting sequence are only skipped.
+  if (batch_last_sequence >= starting_sequence_number_) {
+    s = MaybeExpandBlobIndexes(&batch);
+    if (!s.ok()) {
+      is_valid_ = false;
+      current_status_ = s;
+      reporter_.Info(current_status_.ToString().c_str());
+      return;
+    }
+  }
+
   current_batch_seq_ = batch_sequence;
   current_last_seq_ = batch_last_sequence;
   // currentBatchSeq_ can only change here
@@ -494,6 +548,9 @@ Status WalIteratorImpl::OpenLogReader(const WalFile* log_file) {
       /*track_and_verify_wals=*/false, /*stop_replay_for_corruption=*/false,
       std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
       /*buffered=*/false, &pending_log_reader_);
+  if (current_log_reader_ != nullptr) {
+    InitLogReader();
+  }
   return Status::OK();
 }
 }  // namespace ROCKSDB_NAMESPACE

@@ -22,6 +22,8 @@
 #include "db/db_test_util.h"
 #include "db/log_format.h"
 #include "db/version_set.h"
+#include "db/wal_reader.h"
+#include "db/write_batch_internal.h"
 #include "db/write_controller.h"
 #include "env/composite_env_wrapper.h"
 #include "file/file_util.h"
@@ -87,17 +89,22 @@ struct DumpWalResult {
   std::string err;
 };
 
-DumpWalResult RunDumpWal(const Options& options, const std::string& wal_path) {
+DumpWalResult RunDumpWal(const Options& options, const std::string& wal_path,
+                         bool print_value) {
   const std::string wal_arg = "--walfile=" + wal_path;
-  const char* argv[] = {"./ldb", "dump_wal", wal_arg.c_str()};
+  const char* argv[] = {"./ldb", "dump_wal", wal_arg.c_str(), "--print_value"};
   DumpWalResult result;
   ::testing::internal::CaptureStdout();
   ::testing::internal::CaptureStderr();
-  result.rc =
-      LDBCommandRunner::RunCommand(3, argv, options, LDBOptions(), nullptr);
+  result.rc = LDBCommandRunner::RunCommand(print_value ? 4 : 3, argv, options,
+                                           LDBOptions(), nullptr);
   result.err = ::testing::internal::GetCapturedStderr();
   result.out = ::testing::internal::GetCapturedStdout();
   return result;
+}
+
+DumpWalResult RunDumpWal(const Options& options, const std::string& wal_path) {
+  return RunDumpWal(options, wal_path, /*print_value=*/false);
 }
 
 bool DumpHasKey(const DumpWalResult& result, const std::string& key) {
@@ -172,6 +179,241 @@ TEST_F(LdbCmdTest, DumpPastCorruptedWalRecord) {
     EXPECT_TRUE(DumpHasKey(result, "key3"));
     ASSERT_OK(DestroyDB(dbname, options));
   }
+}
+
+// dump_wal prints the BlobIndex of a value separated into a blog WAL
+// (blob_direct_write_v2) and, with --print_value, the value, for a plain Put
+// and for a blob column of an entity.
+TEST_F(LdbCmdTest, DumpWalPrintsSeparatedValues) {
+  Options options;
+  options.env = TryLoadCustomOrDefaultEnv();
+  options.create_if_missing = true;
+  options.use_blog_format_for_wals = true;
+  options.blob_direct_write_v2 = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 64;
+  options.avoid_flush_during_recovery = true;
+  const std::string dbname =
+      test::PerThreadDBPath(options.env, "ldb_blog_separated_value_test");
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  const std::string value(200, 'v');
+  const std::string column_value(300, 'c');
+  ASSERT_OK(db->Put(WriteOptions(), "separated", value));
+  ASSERT_OK(db->PutEntity(WriteOptions(), db->DefaultColumnFamily(), "entity",
+                          {{"big", column_value}, {"small", "s"}}));
+  std::unique_ptr<WalFile> wal;
+  ASSERT_OK(db->GetCurrentWalFile(&wal));
+  const std::string blog_path = dbname + wal->PathName();
+  ASSERT_OK(db->Close());
+  db.reset();
+
+  DumpWalResult result = RunDumpWal(options, blog_path);
+  EXPECT_EQ(result.rc, 0) << result.err;
+  EXPECT_NE(result.out.find("PUT_BLOB_INDEX(0) : "), std::string::npos)
+      << result.out;
+  EXPECT_NE(result.out.find("[blob ref]"), std::string::npos) << result.out;
+  EXPECT_EQ(result.out.find(Slice(value).ToString(/*hex=*/true)),
+            std::string::npos);
+
+  const std::string wal_arg = "--walfile=" + blog_path;
+  const char* argv[] = {"./ldb", "dump_wal", wal_arg.c_str(), "--print_value"};
+  ::testing::internal::CaptureStdout();
+  ::testing::internal::CaptureStderr();
+  const int rc =
+      LDBCommandRunner::RunCommand(4, argv, options, LDBOptions(), nullptr);
+  const std::string err = ::testing::internal::GetCapturedStderr();
+  const std::string out = ::testing::internal::GetCapturedStdout();
+  EXPECT_EQ(rc, 0) << err;
+  EXPECT_NE(out.find("PUT_BLOB_INDEX(0) : "), std::string::npos) << out;
+  EXPECT_NE(out.find(Slice(value).ToString(/*hex=*/true)), std::string::npos)
+      << out;
+  EXPECT_NE(out.find(Slice(column_value).ToString(/*hex=*/true)),
+            std::string::npos)
+      << out;
+  ASSERT_OK(DestroyDB(dbname, options));
+}
+
+// dump_wal --print_value prints no value from a WAL that declares a blob
+// compression manager other than the built-in one, even an uncompressed
+// one, and fails.
+TEST_F(LdbCmdTest, DumpWalRefusesCustomDeclarationOfUncompressedBlobs) {
+  Options options;
+  options.env = TryLoadCustomOrDefaultEnv();
+  options.create_if_missing = true;
+  options.use_blog_format_for_wals = true;
+  options.blob_direct_write_v2 = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 64;
+  options.blob_compression_type = kNoCompression;
+  options.avoid_flush_during_recovery = true;
+  const std::string dbname =
+      test::PerThreadDBPath(options.env, "ldb_blog_custom_declaration_test");
+  ASSERT_OK(DestroyDB(dbname, options));
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CreateWAL:BlobCompressionCompatibilityName",
+      [](void* arg) { *static_cast<std::string*>(arg) = "BdwV2TestManager"; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  const std::string value(200, 'v');
+  ASSERT_OK(db->Put(WriteOptions(), "separated", value));
+  std::unique_ptr<WalFile> wal;
+  ASSERT_OK(db->GetCurrentWalFile(&wal));
+  const std::string blog_path = dbname + wal->PathName();
+  ASSERT_OK(db->Close());
+  db.reset();
+
+  const DumpWalResult result =
+      RunDumpWal(options, blog_path, /*print_value=*/true);
+  EXPECT_NE(result.rc, 0);
+  EXPECT_NE(result.out.find("BdwV2TestManager"), std::string::npos)
+      << result.out;
+  EXPECT_EQ(result.out.find(Slice(value).ToString(/*hex=*/true)),
+            std::string::npos)
+      << result.out;
+  ASSERT_OK(DestroyDB(dbname, options));
+}
+
+// dump_wal creates the decoder getter of a WAL's blob records at the first
+// value it prints: a blog WAL whose batches reference none of them creates
+// none.
+TEST_F(LdbCmdTest, DumpWalCreatesBlobDecoderGetterAtFirstReference) {
+  for (bool separate : {false, true}) {
+    SCOPED_TRACE("separate=" + std::to_string(separate));
+    Options options;
+    options.env = TryLoadCustomOrDefaultEnv();
+    options.create_if_missing = true;
+    options.use_blog_format_for_wals = true;
+    options.blob_direct_write_v2 = true;
+    options.enable_blob_files = true;
+    options.min_blob_size = 64;
+    options.avoid_flush_during_recovery = true;
+    const std::string dbname =
+        test::PerThreadDBPath(options.env, "ldb_blog_decoder_test");
+    ASSERT_OK(DestroyDB(dbname, options));
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(options, dbname, &db));
+    ASSERT_OK(
+        db->Put(WriteOptions(), "key", std::string(separate ? 200 : 10, 'v')));
+    std::unique_ptr<WalFile> wal;
+    ASSERT_OK(db->GetCurrentWalFile(&wal));
+    const std::string blog_path = dbname + wal->PathName();
+    ASSERT_OK(db->Close());
+    db.reset();
+
+    int getters = 0;
+    SyncPoint::GetInstance()->SetCallBack("NewWalBlobDecompressorGetter",
+                                          [&](void*) { ++getters; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const DumpWalResult result =
+        RunDumpWal(options, blog_path, /*print_value=*/true);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    EXPECT_EQ(result.rc, 0) << result.out;
+    EXPECT_EQ(getters, separate ? 1 : 0);
+    ASSERT_OK(DestroyDB(dbname, options));
+  }
+}
+
+// An entity that does not decode (accepted by a write, as without
+// blob_direct_write_v2) is printed as written by dump_wal --print_value, and
+// the dump goes on.
+TEST_F(LdbCmdTest, DumpWalPrintsUndecodableEntityRaw) {
+  Options options;
+  options.env = TryLoadCustomOrDefaultEnv();
+  options.create_if_missing = true;
+  options.use_blog_format_for_wals = true;
+  options.blob_direct_write_v2 = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 64;
+  options.avoid_flush_during_shutdown = true;
+  const std::string dbname =
+      test::PerThreadDBPath(options.env, "ldb_blog_undecodable_entity_test");
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  WriteBatch batch;
+  std::string garbage(100, 'g');
+  garbage[0] = '\x7f';  // unsupported wide column version
+  ASSERT_OK(WriteBatchInternal::PutEntitySerialized(&batch, 0, "bad", garbage));
+  ASSERT_OK(db->Write(WriteOptions(), &batch));
+  ASSERT_OK(db->Put(WriteOptions(), "after", "a"));
+  std::unique_ptr<WalFile> wal;
+  ASSERT_OK(db->GetCurrentWalFile(&wal));
+  const std::string blog_path = dbname + wal->PathName();
+  ASSERT_OK(db->Close());
+  db.reset();
+
+  const DumpWalResult result =
+      RunDumpWal(options, blog_path, /*print_value=*/true);
+  EXPECT_EQ(result.rc, 0) << result.err;
+  EXPECT_NE(result.out.find(Slice(garbage).ToString(/*hex=*/true)),
+            std::string::npos)
+      << result.out;
+  EXPECT_TRUE(DumpHasKey(result, "after")) << result.out;
+  ASSERT_OK(DestroyDB(dbname, options));
+}
+
+// dump_wal reports an entry whose blob record is lost in its row and goes on
+// with the rest of the WAL, then exits failed; values are printed only with
+// --print_value.
+TEST_F(LdbCmdTest, DumpBlogWalContinuesAfterDamagedBlob) {
+  Options options;
+  options.env = TryLoadCustomOrDefaultEnv();
+  options.create_if_missing = true;
+  options.use_blog_format_for_wals = true;
+  options.blob_direct_write_v2 = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 64;
+  options.avoid_flush_during_recovery = true;
+  const std::string dbname =
+      test::PerThreadDBPath(options.env, "ldb_blog_damaged_blob_test");
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  const std::string damaged(200, 'd');
+  const std::string healthy(300, 'h');
+  ASSERT_OK(db->Put(WriteOptions(), "damaged", damaged));
+  ASSERT_OK(db->Put(WriteOptions(), "after", healthy));
+  std::unique_ptr<WalFile> wal;
+  ASSERT_OK(db->GetCurrentWalFile(&wal));
+  const std::string blog_path = dbname + wal->PathName();
+  ASSERT_OK(db->Close());
+  db.reset();
+  std::string contents;
+  ASSERT_OK(ReadFileToString(options.env, blog_path, &contents));
+  const size_t pos = contents.find(damaged);
+  ASSERT_NE(pos, std::string::npos);
+  contents[pos + 10] ^= 0x55;
+  ASSERT_OK(WriteStringToFile(options.env, contents, blog_path, /*sync=*/true));
+
+  for (bool print_value : {false, true}) {
+    SCOPED_TRACE("print_value=" + std::to_string(print_value));
+    // Payloads are retained only to print values.
+    WalBlobRetention retention = WalBlobRetention::kNone;
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlogWalReader::SetRetainPreambleBlobs",
+        [&](void* arg) { retention = *static_cast<WalBlobRetention*>(arg); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const DumpWalResult result = RunDumpWal(options, blog_path, print_value);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    EXPECT_EQ(retention, print_value ? WalBlobRetention::kPayloads
+                                     : WalBlobRetention::kOffsets);
+    EXPECT_NE(result.rc, 0);
+    EXPECT_NE(result.out.find("error: "), std::string::npos) << result.out;
+    EXPECT_TRUE(DumpHasKey(result, "damaged"));
+    EXPECT_TRUE(DumpHasKey(result, "after"));
+    EXPECT_EQ(result.out.find(Slice(healthy).ToString(/*hex=*/true)) !=
+                  std::string::npos,
+              print_value)
+        << result.out;
+  }
+  ASSERT_OK(DestroyDB(dbname, options));
 }
 
 TEST_F(LdbCmdTest, DumpRecycledLegacyWalReportsNoCorruption) {

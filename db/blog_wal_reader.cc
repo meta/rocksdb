@@ -5,14 +5,20 @@
 
 #include "db/blog_wal_reader.h"
 
+#include <algorithm>
 #include <cassert>
 #include <utility>
 #include <vector>
 
+#include "db/blob/blob_index.h"
 #include "db/blog/blog_format.h"
 #include "db/blog/blog_reader.h"
 #include "db/dbformat.h"
 #include "db/wide/wide_column_serialization.h"
+#include "db/write_batch_internal.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/write_batch.h"
+#include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
 #include "util/udt_util.h"
@@ -66,6 +72,97 @@ BlogWalReader::BlogWalReader(
 
 BlogWalReader::~BlogWalReader() = default;
 
+void BlogPreambleBlobs::Clear() {
+  records_.clear();
+  data_.clear();
+}
+
+void BlogPreambleBlobs::Add(uint64_t payload_offset,
+                            CompressionType compression_type,
+                            const Slice& payload, WalBlobRetention retention) {
+  assert(records_.empty() || records_.back().payload_offset < payload_offset);
+  records_.push_back(
+      Record{payload_offset, data_.size(), payload.size(), compression_type});
+  if (retention == WalBlobRetention::kPayloads) {
+    data_.append(payload.data(), payload.size());
+  }
+}
+
+bool BlogPreambleBlobs::Find(uint64_t payload_offset, uint64_t payload_size,
+                             Slice* payload,
+                             CompressionType* compression_type) const {
+  const std::vector<Record>::const_iterator it =
+      std::lower_bound(records_.begin(), records_.end(), payload_offset,
+                       [](const Record& record, uint64_t offset) {
+                         return record.payload_offset < offset;
+                       });
+  if (it == records_.end() || it->payload_offset != payload_offset ||
+      it->size != payload_size) {
+    return false;
+  }
+  if (payload != nullptr) {
+    assert(it->data_offset + it->size <= data_.size());
+    *payload = Slice(data_.data() + it->data_offset, it->size);
+  }
+  if (compression_type != nullptr) {
+    *compression_type = it->compression_type;
+  }
+  return true;
+}
+
+Status GetWalBlobValue(uint64_t wal_number, const BlobIndex& blob_index,
+                       const BlogPreambleBlobs& blobs,
+                       const WalBlobDecompressorGetter& get_decompressor,
+                       std::string* value) {
+  Slice payload;
+  CompressionType compression_type = kNoCompression;
+  if (!blobs.Find(blob_index.offset(), blob_index.size(),
+                  value != nullptr ? &payload : nullptr, &compression_type)) {
+    return Status::Corruption(
+        "No blob record of WAL #" + std::to_string(wal_number) +
+        " before its WriteBatch matches " + blob_index.DebugString(true));
+  }
+  if (compression_type != blob_index.compression()) {
+    return Status::Corruption(
+        "Blob record of WAL #" + std::to_string(wal_number) +
+        " is compressed differently than " + blob_index.DebugString(true));
+  }
+  if (value == nullptr) {
+    return Status::OK();
+  }
+  const bool compressed = compression_type != kNoCompression;
+  Decompressor* decompressor = nullptr;
+  Status s = get_decompressor
+                 ? get_decompressor(compressed ? &decompressor : nullptr)
+                 : Status::OK();
+  if (!s.ok()) {
+    return s;
+  }
+  if (!compressed) {
+    value->assign(payload.data(), payload.size());
+    return Status::OK();
+  }
+  if (decompressor == nullptr) {
+    return Status::Corruption("Blob record of WAL #" +
+                              std::to_string(wal_number) +
+                              " is compressed, but the WAL declares no blob "
+                              "compression manager");
+  }
+  Decompressor::Args args;
+  args.compression_type = compression_type;
+  args.compressed_data = payload;
+  s = decompressor->ExtractUncompressedSize(args);
+  if (s.ok()) {
+    value->resize(args.uncompressed_size);
+    s = decompressor->DecompressBlock(args, value->data());
+  }
+  if (!s.ok()) {
+    return Status::Corruption("Cannot decompress blob record of WAL #" +
+                              std::to_string(wal_number) + ": " + s.ToString());
+  }
+  return s;
+}
+
 Status GetWalBlobCompressionManager(
     const Slice& declared_name, const std::string& file_name,
     std::shared_ptr<CompressionManager>* manager) {
@@ -84,6 +181,214 @@ Status GetWalBlobCompressionManager(
   return Status::OK();
 }
 
+WalBlobDecompressorGetter NewWalBlobDecompressorGetter(const WalReader& reader,
+                                                       std::string wal_name) {
+  struct State {
+    bool checked = false;
+    std::shared_ptr<CompressionManager> manager;
+    std::shared_ptr<Decompressor> decompressor;
+  };
+  TEST_SYNC_POINT("NewWalBlobDecompressorGetter");
+  std::shared_ptr<State> state = std::make_shared<State>();
+  return [&reader, wal_name = std::move(wal_name),
+          state](Decompressor** decompressor) {
+    if (!state->checked) {
+      Status s = GetWalBlobCompressionManager(
+          reader.GetBlobCompressionCompatibilityName(), wal_name,
+          &state->manager);
+      if (!s.ok()) {
+        return s;
+      }
+      state->checked = true;
+    }
+    if (decompressor != nullptr) {
+      if (state->decompressor == nullptr && state->manager != nullptr) {
+        state->decompressor = state->manager->GetDecompressor();
+      }
+      *decompressor = state->decompressor.get();
+    }
+    return Status::OK();
+  };
+}
+
+namespace {
+
+// Appends to `rep` a WriteBatch record of `type`, or of `cf_type` outside the
+// default column family.
+void AppendRecord(ValueType type, ValueType cf_type, uint32_t column_family_id,
+                  const Slice& key, const Slice& value, std::string* rep) {
+  if (column_family_id == 0) {
+    rep->push_back(lossless_cast<char>(type));
+  } else {
+    rep->push_back(lossless_cast<char>(cf_type));
+    PutVarint32(rep, column_family_id);
+  }
+  PutLengthPrefixedSlice(rep, key);
+  PutLengthPrefixedSlice(rep, value);
+}
+
+// Serializes into `*entity` the deserialized entity `columns`, taking the
+// values of its blob columns that name WAL `wal_number` from `blobs`.
+Status ExpandEntity(
+    uint64_t wal_number, const BlogPreambleBlobs& blobs,
+    const WalBlobDecompressorGetter& get_decompressor, WideColumns& columns,
+    const std::vector<std::pair<size_t, BlobIndex>>& blob_columns,
+    std::string* entity) {
+  std::vector<std::pair<size_t, BlobIndex>> other_blob_columns;
+  std::vector<std::string> values(blob_columns.size());
+  for (size_t i = 0; i < blob_columns.size(); ++i) {
+    const BlobIndex& blob_index = blob_columns[i].second;
+    if (!NamesWal(blob_index, wal_number)) {
+      other_blob_columns.push_back(blob_columns[i]);
+      continue;
+    }
+    Status s = GetWalBlobValue(wal_number, blob_index, blobs, get_decompressor,
+                               &values[i]);
+    if (!s.ok()) {
+      return s;
+    }
+    WideColumn& column = columns[blob_columns[i].first];
+    column = WideColumn(column.name(), values[i]);
+  }
+  return other_blob_columns.empty()
+             ? WideColumnSerialization::Serialize(columns, *entity)
+             : WideColumnSerialization::SerializeV2(columns, other_blob_columns,
+                                                    *entity);
+}
+
+// The parser of the references to WAL `wal_number` in the WriteBatch record
+// `record`, in one pass that copies nothing before the first reference. The
+// pointers given select the mode:
+//
+//   mode        given                output           early exit  malformed
+//   classify    classified, replays  *classified      none        OK
+//               (blobs optional)
+//   expand      expanded, blobs      *expanded        none        error, if
+//                                                                 after a
+//                                                                 reference
+//   detect      none of these        *references_wal  at the      OK
+//                                                     first
+//                                                     reference
+//
+// classify is ClassifyWalBlobReferences() (the only mode that uses
+// `reject_foreign`), expand is ResolveWalBlobReferences(), and detect is
+// BatchReferencesWal(). A malformed record whose result is OK is left to the
+// consumer, as for any malformed batch.
+Status ResolveRecords(const Slice& record, uint64_t wal_number,
+                      const BlogPreambleBlobs* blobs,
+                      const WalBlobDecompressorGetter& get_decompressor,
+                      bool reject_foreign,
+                      const std::function<bool(uint32_t)>* replays,
+                      std::vector<WalBlobReference>* classified,
+                      WriteBatch* expanded, bool* references_wal) {
+  assert((classified != nullptr) == (replays != nullptr));
+  assert(classified == nullptr || expanded == nullptr);
+  assert(expanded == nullptr || blobs != nullptr);
+  assert(classified != nullptr || expanded != nullptr || blobs == nullptr);
+  assert(classified != nullptr || !reject_foreign);
+  *references_wal = false;
+  Slice input(record);
+  input.remove_prefix(WriteBatchInternal::kHeader);
+  const char* copied = record.data();
+  std::string rep;
+  while (!input.empty()) {
+    const char* const entry = input.data();
+    char tag = 0;
+    uint32_t column_family = 0;
+    uint64_t write_unix_time = 0;
+    Slice key;
+    Slice value;
+    Slice blob;
+    Slice xid;
+    Status s = ReadRecordFromWriteBatch(&input, &tag, &column_family, &key,
+                                        &value, &blob, &xid, &write_unix_time);
+    if (!s.ok()) {
+      // Left to the consumer, as for any malformed batch.
+      return *references_wal ? s : Status::OK();
+    }
+    const bool entity = tag == kTypeWideColumnEntity ||
+                        tag == kTypeColumnFamilyWideColumnEntity;
+    BlobIndex blob_index;
+    WideColumns columns;
+    std::vector<std::pair<size_t, BlobIndex>> blob_columns;
+    if (entity) {
+      if (!DecodeEntityBlobColumns(value, &columns, &blob_columns).ok()) {
+        continue;
+      }
+    } else if ((tag != kTypeBlobIndex && tag != kTypeColumnFamilyBlobIndex) ||
+               !blob_index.DecodeFrom(value).ok()) {
+      continue;
+    }
+    bool names_wal = !entity && NamesWal(blob_index, wal_number);
+    bool foreign = !entity && !names_wal && !blob_index.IsInlined();
+    for (const auto& blob_column : blob_columns) {
+      const bool names = NamesWal(blob_column.second, wal_number);
+      names_wal |= names;
+      foreign |= !names && !blob_column.second.IsInlined();
+    }
+    foreign &= reject_foreign;
+    if (classified != nullptr) {
+      if ((!names_wal && !foreign) || !(*replays)(column_family)) {
+        continue;
+      }
+      if (foreign) {
+        return Status::NotSupported(
+            "WAL holds blob direct write (enable_blob_direct_write) "
+            "references not registered in the MANIFEST; reopen with "
+            "enable_blob_direct_write and close cleanly before enabling "
+            "blob_direct_write_v2");
+      }
+      Status resolution =
+          blobs != nullptr && !entity
+              ? GetWalBlobValue(wal_number, blob_index, *blobs,
+                                /*get_decompressor=*/nullptr, /*value=*/nullptr)
+              : Status::OK();
+      for (size_t i = 0;
+           blobs != nullptr && resolution.ok() && i < blob_columns.size();
+           ++i) {
+        if (NamesWal(blob_columns[i].second, wal_number)) {
+          resolution = GetWalBlobValue(wal_number, blob_columns[i].second,
+                                       *blobs, /*get_decompressor=*/nullptr,
+                                       /*value=*/nullptr);
+        }
+      }
+      classified->push_back(WalBlobReference{
+          value.data(),
+          resolution.ok() ? std::string() : resolution.getState()});
+      continue;
+    }
+    if (!names_wal) {
+      continue;
+    }
+    *references_wal = true;
+    if (expanded == nullptr) {
+      return Status::OK();
+    }
+    std::string resolved;
+    s = entity ? ExpandEntity(wal_number, *blobs, get_decompressor, columns,
+                              blob_columns, &resolved)
+               : GetWalBlobValue(wal_number, blob_index, *blobs,
+                                 get_decompressor, &resolved);
+    if (!s.ok()) {
+      return s;
+    }
+    rep.append(copied, lossless_cast<size_t>(entry - copied));
+    copied = input.data();
+    AppendRecord(
+        entity ? kTypeWideColumnEntity : kTypeValue,
+        entity ? kTypeColumnFamilyWideColumnEntity : kTypeColumnFamilyValue,
+        column_family, key, resolved, &rep);
+  }
+  if (*references_wal) {
+    rep.append(copied,
+               lossless_cast<size_t>(record.data() + record.size() - copied));
+    return WriteBatchInternal::SetContents(expanded, rep);
+  }
+  return Status::OK();
+}
+
+}  // namespace
+
 Status DecodeEntityBlobColumns(
     const Slice& entity, WideColumns* columns,
     std::vector<std::pair<size_t, BlobIndex>>* blob_columns) {
@@ -95,11 +400,54 @@ Status DecodeEntityBlobColumns(
   return WideColumnSerialization::Deserialize(entity, *columns, blob_columns);
 }
 
+bool BatchReferencesWal(const Slice& record, uint64_t wal_number) {
+  bool references_wal = false;
+  return record.size() >= WriteBatchInternal::kHeader &&
+         ResolveRecords(record, wal_number, /*blobs=*/nullptr,
+                        /*get_decompressor=*/nullptr, /*reject_foreign=*/false,
+                        /*replays=*/nullptr, /*classified=*/nullptr,
+                        /*expanded=*/nullptr, &references_wal)
+             .ok() &&
+         references_wal;
+}
+
+Status ResolveWalBlobReferences(
+    const WriteBatch& batch, uint64_t wal_number,
+    const BlogPreambleBlobs& blobs,
+    const WalBlobDecompressorGetter& get_decompressor, WriteBatch* expanded,
+    bool* references_wal) {
+  assert(expanded != nullptr);
+  assert(references_wal != nullptr);
+  TEST_SYNC_POINT("ResolveWalBlobReferences");
+  return ResolveRecords(batch.Data(), wal_number, &blobs, get_decompressor,
+                        /*reject_foreign=*/false, /*replays=*/nullptr,
+                        /*classified=*/nullptr, expanded, references_wal);
+}
+
+Status ClassifyWalBlobReferences(const Slice& record, uint64_t wal_number,
+                                 const BlogPreambleBlobs* blobs,
+                                 bool reject_foreign,
+                                 const std::function<bool(uint32_t)>& replays,
+                                 std::vector<WalBlobReference>* references) {
+  assert(references != nullptr);
+  references->clear();
+  bool references_wal = false;
+  return ResolveRecords(record, wal_number, blobs,
+                        /*get_decompressor=*/nullptr, reject_foreign, &replays,
+                        references, /*expanded=*/nullptr, &references_wal);
+}
+
 bool BlogWalReader::ReadRecord(Slice* record, std::string* scratch,
                                WALRecoveryMode wal_recovery_mode,
                                uint64_t* record_checksum) {
   scratch->clear();
   record->clear();
+  if (batch_delivered_) {
+    // The caller is done with the batch the previous call delivered. Blob
+    // records read before an end of input stay for the batch after them.
+    preamble_blobs_.Clear();
+    batch_delivered_ = false;
+  }
   if (eof_) {
     UnmarkEOF();
   }
@@ -133,11 +481,21 @@ bool BlogWalReader::ReadRecord(Slice* record, std::string* scratch,
     // through BlobIndex entries; WAL readers deliver only the batches. A
     // preamble that no batch follows (an interrupted write) carries nothing
     // to replay. Damage to blob records is handled like damage to any other
-    // record, and a batch whose blobs were lost to it is still delivered: a
-    // read of such a blob fails with Corruption.
+    // record, and a batch whose blobs were lost to it is still delivered;
+    // consumers resolve its references per entry.
     if (record_type == kBlogPreambleStartRecord ||
         record_type == kBlogBlobRecord) {
       read_blob_records_ = true;
+      if (blob_retention_ != WalBlobRetention::kNone) {
+        if (record_type == kBlogPreambleStartRecord) {
+          // An earlier preamble that no batch followed is not this one.
+          preamble_blobs_.Clear();
+        } else {
+          preamble_blobs_.Add(blog_reader_->PayloadFileOffset(*record),
+                              record_compression_type, *record,
+                              blob_retention_);
+        }
+      }
       continue;
     }
     if (record_type == kBlogUserDefinedTimestampSizeRecord) {
@@ -183,6 +541,7 @@ bool BlogWalReader::ReadRecord(Slice* record, std::string* scratch,
     }
     last_record_offset_ = record_offset;
     first_record_read_ = true;
+    batch_delivered_ = true;
     return true;
   }
 }

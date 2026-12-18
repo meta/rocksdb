@@ -1241,40 +1241,68 @@ class DBCrashTestTest(unittest.TestCase):
         params = db_crashtest.gen_cmd_params(self.build_mode_args("blackbox"))
         self.assertIn(params["blob_direct_write_v2"], (0, 1))
 
-    def test_finalize_blob_direct_write_v2_run_level_guards(self):
+    def test_finalize_blob_direct_write_v2_with_copies_and_remote(self):
         db_crashtest = self.load_db_crashtest()
-        guarded = {
-            "backup_one_in": 1000,
-            "checkpoint_one_in": 1000,
-            "remote_compaction_worker_threads": 2,
+        bdwv2 = {
+            "blob_direct_write_v2": 1,
+            "use_blog_format_for_wals": 1,
+            "enable_blob_files": 1,
+            "enable_pipelined_write": 0,
+            "unordered_write": 0,
+            "two_write_queues": 0,
+            "manual_wal_flush_one_in": 0,
+            "enable_blob_direct_write": 0,
+            "experimental_mempurge_threshold": 0,
+            # Drawn once per module load. inplace_update_support turns off
+            # sync_fault_injection and remote compaction, and the trie index
+            # modes turn off backups and secondary instances.
+            "inplace_update_support": 0,
+            "use_trie_index": 0,
+            "compression_manager": "none",
         }
-        # Turned off for this iteration (pipelined writes), or without blob
-        # files in it, but other iterations of the run may record blog
-        # WALs as blob files.
-        for overrides in [
-            {"enable_blob_files": 1, "enable_pipelined_write": 1},
-            {"enable_blob_files": lambda: 0, "enable_pipelined_write": 0},
-        ]:
-            with self.subTest(overrides=overrides):
+        # Backups and checkpoints read blog WALs recorded as blob files, with
+        # power-loss simulation on. Secondary instances and WAL archival do
+        # not support them; any compression manager does (blob records in WALs
+        # use the built-in one).
+        for compression_manager in ["none", "mixed", "randommixed", "custom"]:
+            with self.subTest(compression_manager=compression_manager):
                 params = self.build_params(
                     db_crashtest.default_params,
                     dict(
-                        guarded,
-                        blob_direct_write_v2=1,
-                        use_blog_format_for_wals=1,
-                        **overrides,
+                        bdwv2,
+                        backup_one_in=1000,
+                        checkpoint_one_in=1000,
+                        test_secondary=1,
+                        WAL_ttl_seconds=60,
+                        WAL_size_limit_MB=1,
+                        remote_compaction_worker_threads=0,
+                        sync_fault_injection=1,
+                        compression_manager=compression_manager,
                     ),
                 )
                 finalized = db_crashtest.finalize_and_sanitize(params)
-                for key in guarded:
-                    self.assertEqual(0, finalized[key], key)
-                self.assertEqual(0, finalized["test_secondary"])
+                for key, value in [
+                    ("blob_direct_write_v2", 1),
+                    ("enable_blob_files", 1),
+                    ("backup_one_in", 1000),
+                    ("checkpoint_one_in", 1000),
+                    ("test_secondary", 0),
+                    ("WAL_ttl_seconds", 0),
+                    ("WAL_size_limit_MB", 0),
+                    ("sync_fault_injection", 1),
+                ]:
+                    self.assertEqual(value, finalized[key], key)
 
-        # FaultInjectionTestFS serves unsynced data to random-access reads of
-        # the active blog WAL, so power-loss simulation stays on, also in an
-        # iteration that drew remote compaction (the default randomizes it).
+        # Nor does inplace_update_support.
+        params = self.build_params(
+            db_crashtest.default_params, dict(bdwv2, inplace_update_support=1)
+        )
+        finalized = db_crashtest.finalize_and_sanitize(params)
+        self.assertEqual(0, finalized["blob_direct_write_v2"])
+
+        # So do remote compaction workers; only the remote compaction rules
+        # turn options off.
         for remote_compaction_worker_threads in [
-            0,
             8,
             db_crashtest.default_params["remote_compaction_worker_threads"],
         ]:
@@ -1283,87 +1311,22 @@ class DBCrashTestTest(unittest.TestCase):
             ):
                 params = self.build_params(
                     db_crashtest.default_params,
-                    {
-                        "blob_direct_write_v2": 1,
-                        "use_blog_format_for_wals": 1,
-                        "enable_blob_files": 1,
-                        "enable_pipelined_write": 0,
-                        "unordered_write": 0,
-                        "two_write_queues": 0,
-                        "manual_wal_flush_one_in": 0,
-                        "enable_blob_direct_write": 0,
-                        "experimental_mempurge_threshold": 0,
-                        "remote_compaction_worker_threads": (
+                    dict(
+                        bdwv2,
+                        backup_one_in=1000,
+                        remote_compaction_worker_threads=(
                             remote_compaction_worker_threads
                         ),
-                        "sync_fault_injection": 1,
-                    },
+                    ),
                 )
+                random.seed(301)
                 finalized = db_crashtest.finalize_and_sanitize(params)
                 self.assertEqual(1, finalized["blob_direct_write_v2"])
-                self.assertEqual(0, finalized["remote_compaction_worker_threads"])
-                self.assertEqual(1, finalized["sync_fault_injection"])
-
-    def test_finalize_blob_direct_write_v2_guard_precedes_remote_compaction(self):
-        db_crashtest = self.load_db_crashtest()
-        # Options the remote compaction rules turn off.
-        remote_compaction_incompatible = [
-            "inplace_update_support",
-            "checkpoint_one_in",
-            "use_timed_put_one_in",
-            "test_secondary",
-            "mmap_read",
-            "skip_stats_update_on_db_open",
-            "open_metadata_write_fault_one_in",
-            "open_metadata_read_fault_one_in",
-            "open_write_fault_one_in",
-            "open_read_fault_one_in",
-            "sync_fault_injection",
-        ]
-
-        def finalize(remote_compaction_worker_threads):
-            params = self.build_params(
-                db_crashtest.default_params,
-                {
-                    "blob_direct_write_v2": 1,
-                    "use_blog_format_for_wals": 1,
-                    "enable_blob_files": 1,
-                    "enable_pipelined_write": 0,
-                    "unordered_write": 0,
-                    "two_write_queues": 0,
-                    "manual_wal_flush_one_in": 0,
-                    "enable_blob_direct_write": 0,
-                    "experimental_mempurge_threshold": 0,
-                    "skip_stats_update_on_db_open": 1,
-                    "open_metadata_write_fault_one_in": 8,
-                    "open_metadata_read_fault_one_in": 8,
-                    "open_write_fault_one_in": 16,
-                    "open_read_fault_one_in": 32,
-                    "sync_fault_injection": 1,
-                    "remote_compaction_worker_threads": (
-                        remote_compaction_worker_threads
-                    ),
-                },
-            )
-            random.seed(301)
-            return db_crashtest.finalize_and_sanitize(params)
-
-        baseline = finalize(0)
-        self.assertEqual(0, baseline["remote_compaction_worker_threads"])
-        self.assertEqual(16, baseline["open_write_fault_one_in"])
-        # The default randomizes remote compaction per iteration.
-        for remote_compaction_worker_threads in [
-            8,
-            db_crashtest.default_params["remote_compaction_worker_threads"],
-        ]:
-            with self.subTest(
-                remote_compaction_worker_threads=remote_compaction_worker_threads
-            ):
-                finalized = finalize(remote_compaction_worker_threads)
-                self.assertEqual(1, finalized["blob_direct_write_v2"])
-                self.assertEqual(0, finalized["remote_compaction_worker_threads"])
-                for key in remote_compaction_incompatible:
-                    self.assertEqual(baseline[key], finalized[key], key)
+                self.assertEqual(1000, finalized["backup_one_in"])
+                if remote_compaction_worker_threads == 8:
+                    self.assertEqual(8, finalized["remote_compaction_worker_threads"])
+                    self.assertEqual(0, finalized["checkpoint_one_in"])
+                    self.assertEqual(0, finalized["test_secondary"])
 
     def test_finalize_blog_wal_streaming_compression(self):
         db_crashtest = self.load_db_crashtest()
@@ -2040,6 +2003,8 @@ class DBCrashTestTest(unittest.TestCase):
                         "partition_filters": 1,
                         "backup_one_in": 1000,
                         "test_secondary": 1,
+                        # blob_direct_write_v2 turns test_secondary off.
+                        "blob_direct_write_v2": 0,
                         "remote_compaction_worker_threads": 0,
                         "format_version": 2,
                     },

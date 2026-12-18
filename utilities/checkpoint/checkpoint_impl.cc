@@ -688,11 +688,14 @@ Status CheckpointImpl::CreateCustomCheckpoint(
     }
   }
 
-  // Verify that everything except WAL files are in same directory
-  // (db_paths / cf_paths not supported)
+  // Verify that everything except WALs, and blob files that were WALs
+  // (blob_direct_write_v2) in the WAL directory, are in same directory
+  // (db_paths / cf_paths not supported).
+  const std::string wal_dir = db_->GetDBOptions().wal_dir;
   std::unordered_set<std::string> dirs;
   for (auto& info : infos) {
-    if (info.file_type != kWalFile) {
+    if (info.file_type != kWalFile &&
+        !(info.file_type == kBlobFile && info.directory == wal_dir)) {
       dirs.insert(info.directory);
     }
   }

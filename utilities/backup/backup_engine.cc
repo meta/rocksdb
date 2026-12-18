@@ -741,6 +741,10 @@ class BackupEngineImpl {
   // directories
   std::unique_ptr<FSDirectory> backup_directory_;
   std::unique_ptr<FSDirectory> shared_directory_;
+  // shared_checksum/ when share_files_with_checksum is false: created for the
+  // first blob file still named as a WAL shared (always with checksum
+  // naming).
+  std::unique_ptr<FSDirectory> shared_checksum_directory_;
   std::unique_ptr<FSDirectory> meta_directory_;
   std::unique_ptr<FSDirectory> private_directory_;
 
@@ -1259,6 +1263,12 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
   bool table_and_blob_files_pinned = false;
   DBOptions db_options = db->GetDBOptions();
   Statistics* stats = db_options.statistics.get();
+  // Restore places blob files in the DB directory, not in a separate wal_dir
+  // where blob files that were WALs (blob_direct_write_v2) belong.
+  const ImmutableDBOptions immutable_db_options(db_options);
+  const std::string& wal_dir = immutable_db_options.GetWalDir();
+  const bool blob_files_in_separate_wal_dir_unsupported =
+      !immutable_db_options.IsWalDirSameAsDBPath(db->GetName());
   if (io_s.ok()) {
     CheckpointImpl checkpoint(db);
     uint64_t sequence_number = 0;
@@ -1289,10 +1299,29 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
       if (type == kWalFile && !options_.backup_log_files) {
         return IOStatus::OK();
       }
+      if (type == kBlobFile && blob_files_in_separate_wal_dir_unsupported &&
+          src_dirname == wal_dir) {
+        return IOStatus::NotSupported(
+            "Blob file that was a WAL in a wal_dir other than the DB "
+            "directory (blob_direct_write_v2): " +
+            fname);
+      }
       Log(options_.info_log, "add file for backup %s", fname.c_str());
+      // A WAL that column families record as a blob file
+      // (blob_direct_write_v2) is backed up even without log files, and
+      // only up to the listed size: bytes past it may still change, so
+      // the listed size, not the file's, names and checks the copy. Once
+      // renamed to a blob file it is an ordinary one.
+      uint64_t number = 0;
+      FileType name_type = kTempFile;
+      const bool blog_blob_file = type == kBlobFile &&
+                                  ParseFileName(fname, &number, &name_type) &&
+                                  name_type == kWalFile;
       uint64_t size_bytes = 0;
       IOStatus io_st;
-      if (type == kTableFile || type == kBlobFile) {
+      if (blog_blob_file) {
+        size_bytes = size_limit_bytes;
+      } else if (type == kTableFile || type == kBlobFile) {
         io_st = db_fs_->GetFileSize(src_dirname + "/" + fname, io_options_,
                                     &size_bytes, nullptr);
         if (!io_st.ok()) {
@@ -1344,7 +1373,11 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
           new_backup_id, options_.share_table_files && is_table_or_blob,
           src_dirname, fname, src_env_options, rate_limiter, type, size_bytes,
           db_options.statistics.get(), size_limit_bytes,
-          options_.share_files_with_checksum && is_table_or_blob,
+          // A blob file still named as a WAL is shared only under checksum
+          // naming (which includes the size): its listed size may change
+          // until it is renamed.
+          (options_.share_files_with_checksum || blog_blob_file) &&
+              is_table_or_blob,
           options.progress_callback, "" /* contents */, checksum_func_name,
           checksum_val, src_temperature);
       return io_st;
@@ -1471,8 +1504,9 @@ IOStatus BackupEngineImpl::CreateNewBackupWithMetadata(
     io_s = backup_fs_->NewDirectory(private_dir, io_options_,
                                     &backup_private_directory, nullptr);
     for (FSDirectory* dir :
-         {shared_directory_.get(), backup_private_directory.get(),
-          private_directory_.get(), backup_directory_.get()}) {
+         {shared_directory_.get(), shared_checksum_directory_.get(),
+          backup_private_directory.get(), private_directory_.get(),
+          backup_directory_.get()}) {
       if (!io_s.ok()) {
         break;
       }
@@ -2181,6 +2215,19 @@ IOStatus BackupEngineImpl::AddBackupFileWorkItem(
   }
 
   // Step 1: Prepare the relative path to destination
+  if (shared && shared_checksum && !options_.share_files_with_checksum &&
+      shared_checksum_directory_ == nullptr) {
+    // A blob file still named as a WAL, shared under checksum naming only.
+    const std::string dir = GetAbsolutePath(GetSharedFileWithChecksumRel());
+    IOStatus io_s = backup_fs_->CreateDirIfMissing(dir, io_options_, nullptr);
+    if (io_s.ok()) {
+      io_s = backup_fs_->NewDirectory(dir, io_options_,
+                                      &shared_checksum_directory_, nullptr);
+    }
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
   if (shared && shared_checksum) {
     if (GetNamingNoFlags() != BackupEngineOptions::kLegacyCrc32cAndFileSize &&
         file_type != kBlobFile) {

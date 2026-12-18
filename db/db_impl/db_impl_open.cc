@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_garbage_meter.h"
@@ -23,6 +24,7 @@
 #include "db/periodic_task_scheduler.h"
 #include "db/version_util.h"
 #include "db/wal_reader.h"
+#include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
@@ -1718,6 +1720,10 @@ Status DBImpl::InitializeLogReader(
       true /*checksum*/, wal_number,
       immutable_db_options_.track_and_verify_wals, stop_replay_for_corruption,
       min_wal_number, predecessor_wal_info, /*buffered=*/false, &pending_open);
+  if (reader != nullptr) {
+    // To resolve references to the WAL.
+    reader->SetRetainPreambleBlobs(WalBlobRetention::kOffsets);
+  }
   return status;
 }
 
@@ -1779,6 +1785,27 @@ Status DBImpl::ProcessLogRecord(
     return process_status;
   }
 
+  // A WalFilter sees the batch as written, so it must never see a BlobIndex
+  // into the WAL, whatever column family the entry belongs to: such a batch
+  // fails the open before the filter sees it. paranoid_checks=false keeps
+  // what a batch inserts up to an error, but a batch whose replayed entries
+  // reference the WAL must be validated whole first; entries of column
+  // families flushed past the WAL are not replayed, so theirs do not count.
+  // Legacy-format WALs hold no such references.
+  if (reader->GetPreambleBlobs() != nullptr &&
+      ((immutable_db_options_.wal_filter != nullptr &&
+        BatchReferencesWal(batch_to_use->Data(), wal_number)) ||
+       (!immutable_db_options_.paranoid_checks &&
+        WriteBatchInternal::ReplayInsertsWalReference(
+            batch_to_use->Data(), wal_number,
+            column_family_memtables_.get())))) {
+    return Status::NotSupported(
+        std::string(immutable_db_options_.wal_filter != nullptr
+                        ? "wal_filter"
+                        : "paranoid_checks=false") +
+        " is not supported with " + fname +
+        ", which holds values written with blob_direct_write_v2");
+  }
   // For the default case of wal_filter == nullptr, always performs no-op
   // and returns true.
   if (!InvokeWalFilterIfNeededOnWalRecord(wal_number, fname, *reporter, *status,
@@ -1792,32 +1819,33 @@ Status DBImpl::ProcessLogRecord(
   assert(status->ok());
 
   assert(process_status.ok());
-  replaying_after_blob_records_ = reader->HasReadBlobRecords();
+  WalBlobReplay wal_blob_replay;
+  wal_blob_replay.blobs = reader->GetPreambleBlobs();
+  wal_blob_replay.drop_unresolved = immutable_db_options_.wal_recovery_mode ==
+                                    WALRecoveryMode::kSkipAnyCorruptedRecords;
+  Status register_status;
+  if (!*blog_wal_registered && wal_blob_replay.blobs != nullptr) {
+    // Registered at the first replayed reference to the WAL, before a
+    // recovery flush can read blob values from it. Read-only instances have
+    // no `recovery_ctx`; their memtables still read the file.
+    wal_blob_replay.on_first_reference = [&]() {
+      *blog_wal_registered = true;
+      register_status =
+          RegisterReplayedBlogFile(wal_number, *reader, recovery_ctx);
+      return register_status;
+    };
+  }
   process_status = InsertLogRecordToMemtable(
-      batch_to_use, wal_number, next_sequence, &has_valid_writes, read_only);
-  if (immutable_db_options_.blob_direct_write_v2 &&
-      process_status.IsNotSupported()) {
-    // A blob reference the option cannot resolve: fails the open in every
-    // recovery mode.
+      batch_to_use, wal_number, next_sequence, &has_valid_writes, read_only,
+      wal_blob_replay.blobs != nullptr ? &wal_blob_replay : nullptr);
+  if (!register_status.ok() || (immutable_db_options_.blob_direct_write_v2 &&
+                                process_status.IsNotSupported())) {
+    // A failed registration (which the insert returns), or a blob reference
+    // the option cannot resolve: fails the open in every recovery mode.
     return process_status;
   }
-  // Before the error check: a batch that fails part-way keeps the entries
-  // inserted before the failure, and kSkipAnyCorruptedRecords then goes on.
-  // Only a batch read after a blob record can hold BlobIndex entries into
-  // the WAL, so a WAL with none (any WAL without blob_direct_write_v2) is
-  // never registered. Read-only instances have no `recovery_ctx` and
-  // register no files.
-  if (has_valid_writes && !*blog_wal_registered &&
-      reader->HasReadBlobRecords() && recovery_ctx != nullptr) {
-    *blog_wal_registered = true;
-    // Before a recovery flush can read blob values from it.
-    Status register_status =
-        RegisterReplayedBlogFile(wal_number, *reader, recovery_ctx);
-    if (!register_status.ok()) {
-      // Fails the open, whatever happened to the insert.
-      process_status = std::move(register_status);
-      return process_status;
-    }
+  for (const std::string& what : wal_blob_replay.dropped) {
+    reporter->Corruption(record.size(), Status::Corruption(what));
   }
   MaybeIgnoreError(&process_status);
   // We are treating this as a failure while reading since we read valid
@@ -1894,8 +1922,8 @@ void DBImpl::MaybeReviseStopReplayForCorruption(
 Status DBImpl::InsertLogRecordToMemtable(WriteBatch* batch_to_use,
                                          uint64_t wal_number,
                                          SequenceNumber* next_sequence,
-                                         bool* has_valid_writes,
-                                         bool read_only) {
+                                         bool* has_valid_writes, bool read_only,
+                                         WalBlobReplay* wal_blob_replay) {
   // If column family was not found, it might mean that the WAL write
   // batch references to the column family that was dropped after the
   // insert. We don't want to fail the whole write batch in that case --
@@ -1905,9 +1933,9 @@ Status DBImpl::InsertLogRecordToMemtable(WriteBatch* batch_to_use,
   assert(has_valid_writes);
   Status status = WriteBatchInternal::InsertInto(
       batch_to_use, column_family_memtables_.get(), &flush_scheduler_,
-      &trim_history_scheduler_, true, wal_number, this,
-      false /* concurrent_memtable_writes */, next_sequence, has_valid_writes,
-      seq_per_batch_, batch_per_txn_);
+      &trim_history_scheduler_, wal_number, this, next_sequence,
+      has_valid_writes, seq_per_batch_, batch_per_txn_,
+      /*selected_cf_ids=*/nullptr, wal_blob_replay);
 
   // Check WriteBufferManager global limit during recovery.
   // When multiple RocksDB instances share a WriteBufferManager, a recovering
@@ -2208,6 +2236,8 @@ Status DBImpl::MaybeFlushFinalMemtableOrRestoreActiveLogFiles(
     }
     if (status.ok() && flushed) {
       status = AddRecoveryFlushBlogFilesToEdits(*recovery_ctx, version_edits);
+    }
+    if (status.ok() && (flushed || !data_seen)) {
       // The replayed WALs are obsolete; one that recovery flushes recorded as
       // a blob file stays, referenced by its Versions once the edits are
       // applied, and is renamed by the first purge.
@@ -2459,7 +2489,6 @@ Status DBImpl::BlogFileNameExists(const std::string& path, bool* exists) const {
 Status DBImpl::RegisterReplayedBlogFile(uint64_t wal_number,
                                         const WalReader& reader,
                                         RecoveryContext* recovery_ctx) {
-  assert(recovery_ctx != nullptr);
   BlogFileRegistry::FileInfo info;
   info.schema_version = reader.GetSchemaVersion();
   info.file_identity = reader.GetFileIdentity().ToString();
@@ -2475,7 +2504,7 @@ Status DBImpl::RegisterReplayedBlogFile(uint64_t wal_number,
   }
   TEST_SYNC_POINT_CALLBACK("DBImpl::RecoverLogFiles:RegisterBlog", &wal_number);
   s = blog_file_registry_.AddReplayedBlogFile(wal_number, std::move(info));
-  if (s.ok()) {
+  if (s.ok() && recovery_ctx != nullptr) {
     recovery_ctx->replayed_blog_files_.push_back(wal_number);
   }
   return s;

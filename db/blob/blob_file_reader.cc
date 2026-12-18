@@ -782,6 +782,10 @@ Status BlobFileReader::GetBlob(
   uint64_t adjustment_before = 0;  // bytes before the value to include
   uint64_t adjustment_after = 0;   // bytes after the value to include
 
+  // The record checksum covers the payload's file position and the file's
+  // incarnation; without it, check the record prefix of a recyclable file.
+  const bool verify_blog_wal_prefix =
+      is_blog_wal_ && !read_options.verify_checksums;
   if (is_blog_format_) {
     if (!IsBlogPayloadWithinFile(offset, value_size, GetFileSize())) {
       return InvalidBlobOffsetCorruption(
@@ -789,6 +793,8 @@ Status BlobFileReader::GetBlob(
     }
     if (read_options.verify_checksums) {
       adjustment_after = kBlogBlockTrailerSize;
+    } else if (verify_blog_wal_prefix) {
+      adjustment_before = kBlogMaxFullRecordPrefixSize;
     }
   } else {
     const uint64_t key_size = user_key.size();
@@ -858,6 +864,11 @@ Status BlobFileReader::GetBlob(
   if (read_options.verify_checksums) {
     const Status s = VerifyBlobRecord(record_slice, user_key, value_size,
                                       offset, &actual_comp_type);
+    if (!s.ok()) {
+      return s;
+    }
+  } else if (verify_blog_wal_prefix) {
+    const Status s = VerifyBlogWalRecordPrefix(record_slice, offset);
     if (!s.ok()) {
       return s;
     }
@@ -1010,6 +1021,9 @@ void BlobFileReader::MultiGetBlob(
       }
       if (read_options.verify_checksums) {
         adj_after = kBlogBlockTrailerSize;
+      } else if (is_blog_wal_) {
+        // See GetBlob().
+        adj_before = kBlogMaxFullRecordPrefixSize;
       }
     } else {
       const size_t key_size = req->user_key->size();
@@ -1128,6 +1142,11 @@ void BlobFileReader::MultiGetBlob(
     if (read_options.verify_checksums) {
       *req->status = VerifyBlobRecord(record_slice, *req->user_key, req->len,
                                       req->offset, &actual_comp_type);
+      if (!req->status->ok()) {
+        continue;
+      }
+    } else if (is_blog_wal_) {
+      *req->status = VerifyBlogWalRecordPrefix(record_slice, req->offset);
       if (!req->status->ok()) {
         continue;
       }
@@ -1331,6 +1350,23 @@ void BlobFileReader::MultiGetBlobRange(
   if (bytes_read) {
     *bytes_read = total_bytes;
   }
+}
+
+Status BlobFileReader::VerifyBlogWalRecordPrefix(
+    const Slice& record_slice, uint64_t value_file_offset) const {
+  assert(is_blog_wal_);
+  assert(record_slice.size() >= kBlogMaxFullRecordPrefixSize);
+  if (BlogFullRecordPrefixEndsAt(record_slice.data(),
+                                 kBlogMaxFullRecordPrefixSize,
+                                 blog_escape_sequence_)) {
+    return Status::OK();
+  }
+  return Status::Corruption(
+      "Blog WAL " + file_reader_->file_name() +
+      ": no record with this file's escape sequence has its payload at "
+      "offset " +
+      std::to_string(value_file_offset) +
+      " (the file changed after it was opened, e.g. it was recycled)");
 }
 
 Status BlobFileReader::VerifyBlobRecord(

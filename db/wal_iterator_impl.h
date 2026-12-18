@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include "db/blog_wal_reader.h"
 #include "db/version_set.h"
 #include "db/wal_reader.h"
 #include "file/filename.h"
@@ -127,6 +128,9 @@ class WalIteratorImpl : public WalIterator {
   std::shared_ptr<IOTracer> io_tracer_;
   std::shared_ptr<WalRecoverySequenceTracker> recovery_sequence_tracker_;
   uint64_t recovery_sequence_generation_;
+  // Checks and decodes the blob records of the current WAL; created at the
+  // first value taken from them, so readers of other WALs allocate nothing.
+  WalBlobDecompressorGetter get_blob_decompressor_;
 
   // State variables
   bool started_;
@@ -196,6 +200,11 @@ class WalIteratorImpl : public WalIterator {
   bool SkipMissingArchivedWal(const WalFile* file, const Status& s,
                               bool reseek_in_next);
   bool TryOpenLogReader();
+  // Prepares a newly opened current_log_reader_ (non-null).
+  void InitLogReader();
+  // Replaces *batch, just read by current_log_reader_, by its value-expanded
+  // form if it references the WAL (ResolveWalBlobReferences()).
+  Status MaybeExpandBlobIndexes(std::unique_ptr<WriteBatch>* batch);
 };
 
 }  // namespace ROCKSDB_NAMESPACE

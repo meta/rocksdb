@@ -14,6 +14,7 @@
 #include "port/likely.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -51,6 +52,13 @@ class BlogInputWindow {
 
   // File offset of Retained()[0].
   uint64_t ParseOffset() const { return window_base_ + parse_pos_; }
+
+  // File offset of the byte at `p`, which points into the window as a view
+  // returned since the last window mutation does.
+  uint64_t FileOffsetOf(const char* p) const {
+    assert(p >= window_.data() && p <= window_.data() + fill_);
+    return window_base_ + lossless_cast<uint64_t>(p - window_.data());
+  }
 
   // File offset of the next byte read from the file: the end of the retained
   // bytes, plus any input read or skipped past them by ReadAhead() or

@@ -1785,18 +1785,23 @@ TEST_F(DBWALTest, ReadOnlyWalChecksCallWalEmptyOnlyWithProof) {
   struct Config {
     bool blog;
     CompressionType wal_compression;
+    bool blob_direct_write_v2;
   };
-  std::vector<Config> configs = {{false, kNoCompression},
-                                 {true, kNoCompression}};
+  std::vector<Config> configs = {{false, kNoCompression, false},
+                                 {true, kNoCompression, false},
+                                 {true, kNoCompression, true}};
   if (StreamingCompressionTypeSupported(kZSTD)) {
-    configs.push_back({true, kZSTD});
+    configs.push_back({true, kZSTD, false});
   }
   WalProbeErrors probe_errors(env_);
   for (const Config& config : configs) {
-    SCOPED_TRACE("blog=" + std::to_string(config.blog) + " wal_compression=" +
-                 CompressionTypeToString(config.wal_compression));
+    SCOPED_TRACE(
+        "blog=" + std::to_string(config.blog) +
+        " wal_compression=" + CompressionTypeToString(config.wal_compression) +
+        " blob_direct_write_v2=" + std::to_string(config.blob_direct_write_v2));
     options.use_blog_format_for_wals = config.blog;
     options.wal_compression = config.wal_compression;
+    options.blob_direct_write_v2 = config.blob_direct_write_v2;
 
     std::string wal_path;
     Images images;
@@ -1902,14 +1907,22 @@ TEST_F(DBWALTest, ReadOnlyWalChecksCallWalEmptyOnlyWithProof) {
 // data only, from being chosen over a WAL holding a newer value.
 TEST_F(DBWALTest, ReadOnlyOpenAfterWalProbeErrorServesLatestValue) {
   WalProbeErrors probe_errors(env_);
-  for (bool blog : {false, true}) {
-    SCOPED_TRACE("blog=" + std::to_string(blog));
+  struct Config {
+    bool blog;
+    bool blob_direct_write_v2;
+  };
+  for (const Config& config :
+       {Config{false, false}, Config{true, false}, Config{true, true}}) {
+    SCOPED_TRACE(
+        "blog=" + std::to_string(config.blog) +
+        " blob_direct_write_v2=" + std::to_string(config.blob_direct_write_v2));
     Options options = CurrentOptions();
     options.create_if_missing = true;
     options.disable_auto_compactions = true;
     options.max_open_files = -1;
     options.avoid_flush_during_shutdown = true;
-    options.use_blog_format_for_wals = blog;
+    options.use_blog_format_for_wals = config.blog;
+    options.blob_direct_write_v2 = config.blob_direct_write_v2;
     DestroyAndReopen(options);
     WriteOptions sync_write;
     sync_write.sync = true;
