@@ -833,11 +833,13 @@ Status DBImpl::Recover(
         s = versions_->GetWalSet().CheckWals(env_, wal_files);
       }  // else since best effort recovery does not recover from WALs, no need
          // to check WALs.
-    } else if (!versions_->GetWalSet().GetWals().empty()) {
+    } else if (!versions_->GetWalSet().GetWals().empty() && !read_only) {
       // Tracking is disabled, clear previously tracked WALs from MANIFEST,
       // otherwise, in the future, if WAL tracking is enabled again,
       // since the WALs deleted when WAL tracking is disabled are not persisted
-      // into MANIFEST, WAL check may fail.
+      // into MANIFEST, WAL check may fail. A read-only open skips this: it has
+      // no recovery context and cannot write the MANIFEST, so the next
+      // writable open clears the tracked WALs.
       //
       // Intentionally NOT gated by optimize_manifest_for_recovery:
       // this edit is safety-critical for a future re-enable of WAL tracking,
