@@ -4133,6 +4133,11 @@ Status DBImpl::ResolveDirectWriteWideColumns(const Slice& key,
     if (!s.ok()) {
       return s;
     }
+    if (blob_idx.IsSameFile()) {
+      // An entity of a table file with embedded blobs, read lazily: only that
+      // table file resolves its blob columns, later.
+      return Status::OK();
+    }
 
     Slice resolved_value;
     if (blob_idx.IsInlined()) {

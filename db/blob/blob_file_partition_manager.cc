@@ -982,6 +982,12 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
     uint64_t* bytes_read) {
   assert(blob_value != nullptr);
 
+  if (blob_idx.IsSameFile()) {
+    // Only the table file holding a same-file reference can resolve it (see
+    // kCurrentFileBlobIndexFileNumber); file number zero names no blob file.
+    return Status::Corruption("Unexpected same-file blob reference");
+  }
+
   if (version != nullptr) {
     // Only fall back when the blob file is still owned exclusively by the
     // write path and therefore absent from Version metadata. Once Version

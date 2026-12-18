@@ -9,6 +9,14 @@
 
 #include "test_util/testutil.h"
 
+#ifdef OS_LINUX
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1036,6 +1044,53 @@ IOStatus AtomicReplaceOnCloseFS::NewDirectory(
     result->reset(new AtomicReplaceOnCloseDirectory(this, std::move(*result)));
   }
   return s;
+}
+
+Status RunKilledTestsInChildProcess(const std::string& gtest_filter,
+                                    const std::string& env_var) {
+#ifdef OS_LINUX
+  std::string filter_arg = "--gtest_filter=" + gtest_filter;
+  std::string env_arg = env_var;
+  std::vector<char*> envp;
+  for (char** e = environ; *e != nullptr; ++e) {
+    // gtest settings of this process, such as sharding, could make the child
+    // select none of the tests of `gtest_filter`.
+    if (!Slice(*e).starts_with("GTEST_")) {
+      envp.push_back(*e);
+    }
+  }
+  envp.push_back(env_arg.data());
+  envp.push_back(nullptr);
+  char exe[] = "/proc/self/exe";
+  char* const argv[] = {exe, filter_arg.data(), nullptr};
+  fflush(stdout);
+  fflush(stderr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    execve(exe, argv, envp.data());
+    _exit(127);
+  }
+  int status = 0;
+  if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+    return Status::IOError("Cannot run a child process");
+  }
+  if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) {
+    return Status::OK();
+  }
+  return Status::Aborted("Child process was not killed, status " +
+                         std::to_string(status));
+#else
+  (void)gtest_filter;
+  (void)env_var;
+  return Status::NotSupported("Child processes need Linux");
+#endif
+}
+
+void KillThisProcess() {
+#ifdef OS_LINUX
+  kill(getpid(), SIGKILL);
+#endif
+  std::abort();
 }
 
 }  // namespace ROCKSDB_NAMESPACE::test

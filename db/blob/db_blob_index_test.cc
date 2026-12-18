@@ -356,6 +356,26 @@ TEST_F(DBBlobIndexTest,
   ASSERT_EQ(static_cast<char>(BlobIndex::Type::kUnknown), blob_index.front());
 }
 
+TEST_F(DBBlobIndexTest, MaybeResolveDirectWriteValueRejectsSameFileReference) {
+  DestroyAndReopen(GetTestOptions());
+
+  std::string blob_index;
+  BlobIndex::EncodeBlob(&blob_index, kCurrentFileBlobIndexFileNumber,
+                        /*offset=*/456, /*size=*/789, kNoCompression);
+  const std::array<const Version*, 2> versions{{nullptr, cfd()->current()}};
+  for (const Version* current : versions) {
+    PinnableSlice value;
+    value.PinSelf(blob_index);
+    Status s = Status::OK();
+    bool is_blob_index = true;
+    ASSERT_TRUE(MaybeResolveDirectWriteValueForTest(
+        ReadOptions(), Slice("key"), /*resolve_direct_write_value=*/true,
+        current, &value, /*columns=*/nullptr, &s, &is_blob_index));
+    ASSERT_EQ(s.code(), Status::Code::kCorruption) << s.ToString();
+    ASSERT_FALSE(is_blob_index);
+  }
+}
+
 TEST_F(DBBlobIndexTest,
        MaybeResolveMemtableBlobValueWithoutFetcherFailsClosed) {
   // Goal: if a readonly/secondary memtable hit produces a blob-backed payload

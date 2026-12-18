@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <initializer_list>
@@ -3044,6 +3045,92 @@ TEST_F(DBBlobDirectWriteTest, CloseAfterFailedBlobSeal) {
     SyncPoint::GetInstance()->ClearAllCallBacks();
     fault_env->SetFilesystemActive(true);
   }
+}
+
+namespace {
+
+constexpr char kCrashChildDbEnv[] = "ROCKSDB_TEST_BDW_CRASH_CHILD_DB";
+constexpr int kCrashTestKeys = 60;
+
+Options CrashTestOptions(Env* env) {
+  Options options;
+  options.env = env;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.allow_concurrent_memtable_write = false;
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.blob_direct_write_partitions = 1;
+  options.min_blob_size = 32;
+  return options;
+}
+
+std::string CrashTestKey(int i) { return "key" + std::to_string(i); }
+
+std::string CrashTestValue(int i) {
+  return std::string(4096, static_cast<char>('a' + i % 26)) + std::to_string(i);
+}
+
+}  // namespace
+
+// Run by CrashRecoveryFlushKeepsDirectWriteValuesReadable: half of the keys
+// reach an SST, the other half only the WAL and an unsealed blob direct write
+// file, then the process is killed.
+TEST(DBBlobDirectWriteCrashChild, WriteAndKill) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  const char* const dir = getenv(kCrashChildDbEnv);
+  if (dir == nullptr) {
+    ROCKSDB_GTEST_BYPASS("Only runs in a child process");
+    return;
+  }
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(CrashTestOptions(Env::Default()), dir, &db));
+  WriteOptions write_options;
+  write_options.sync = true;
+  for (int i = 0; i < kCrashTestKeys; ++i) {
+    if (i == kCrashTestKeys / 2) {
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    ASSERT_OK(db->Put(write_options, CrashTestKey(i), CrashTestValue(i)));
+  }
+  test::KillThisProcess();
+}
+
+// After a crash, recovery replays values that are in a blob direct write file
+// the MANIFEST does not list, and its flush writes SSTs referencing that file.
+// They stay readable, also after a reopen.
+TEST_F(DBBlobDirectWriteTest,
+       CrashRecoveryFlushKeepsDirectWriteValuesReadable) {
+  const Options options = CrashTestOptions(env_);
+  Destroy(options);
+  const Status s = test::RunKilledTestsInChildProcess(
+      "DBBlobDirectWriteCrashChild.WriteAndKill",
+      std::string(kCrashChildDbEnv) + "=" + dbname_);
+  if (s.IsNotSupported()) {
+    ROCKSDB_GTEST_BYPASS("Needs child processes");
+    return;
+  }
+  ASSERT_OK(s);
+
+  auto verify = [this]() {
+    for (int i = 0; i < kCrashTestKeys; ++i) {
+      std::string value;
+      ASSERT_OK(db_->Get(ReadOptions(), CrashTestKey(i), &value));
+      ASSERT_TRUE(value == CrashTestValue(i)) << CrashTestKey(i);
+    }
+  };
+  Reopen(options);
+  verify();
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  verify();
+  // The reads leave the unregistered file's reader cached, which the close
+  // check of ASAN builds would report as an obsolete file; it skips the check
+  // while file deletions are disabled.
+  ASSERT_OK(db_->DisableFileDeletions());
+  Reopen(options);
+  verify();
+  ASSERT_OK(db_->DisableFileDeletions());
 }
 
 class DBBlobDirectWriteWithTimestampTest : public DBBasicTestWithTimestampBase {
