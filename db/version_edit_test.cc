@@ -342,6 +342,53 @@ TEST_F(VersionEditTest, AtomicGroupTest) {
   TestEncodeDecode(edit);
 }
 
+TEST_F(VersionEditTest, BlogWalsMayExist) {
+  VersionEdit edit;
+  ASSERT_FALSE(edit.HasBlogWalsMayExist());
+  edit.SetBlogWalsMayExist();
+  TestEncodeDecode(edit);
+
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  ASSERT_TRUE(decoded.HasBlogWalsMayExist());
+  ASSERT_TRUE(decoded.ShouldEmitPerColumnFamilyRecoveryEdit(0));
+  ASSERT_NE(std::string::npos,
+            decoded.DebugString().find("BlogWalsMayExist: true"));
+  ASSERT_NE(std::string::npos,
+            decoded.DebugJSON(1).find("\"BlogWalsMayExist\": \"true\""));
+}
+
+// A release that predates kBlogWalsMayExist must refuse the edit: the tag
+// lacks kTagSafeIgnoreMask, so such a reader takes the "unknown tag" path.
+TEST_F(VersionEditTest, BlogWalsMayExistFailsClosedOnUnawareReaders) {
+  static_assert((kBlogWalsMayExist & kTagSafeIgnoreMask) == 0,
+                "kBlogWalsMayExist must not be safely ignorable");
+  VersionEdit edit;
+  edit.SetLogNumber(66);
+  edit.SetBlogWalsMayExist();
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+
+  // Rewrite the tag to one this reader does not know, with the same
+  // kTagSafeIgnoreMask bit, as an older reader would see kBlogWalsMayExist.
+  std::string tag;
+  PutVarint32(&tag, kBlogWalsMayExist);
+  const size_t pos = encoded.rfind(tag);
+  ASSERT_NE(std::string::npos, pos);
+  ASSERT_EQ(encoded.size(), pos + tag.size());
+  std::string unaware_encoding = encoded.substr(0, pos);
+  constexpr uint32_t kUnknownTag = 666;
+  static_assert((kUnknownTag & kTagSafeIgnoreMask) == 0);
+  PutVarint32(&unaware_encoding, kUnknownTag);
+
+  VersionEdit unaware;
+  const Status s = unaware.DecodeFrom(unaware_encoding);
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  ASSERT_NE(std::string::npos, s.ToString().find("unknown tag"));
+}
+
 TEST_F(VersionEditTest, IgnorableField) {
   VersionEdit ve;
   std::string encoded;

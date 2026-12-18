@@ -1689,6 +1689,11 @@ class VersionSet {
     return has_committed_options_file_number_;
   }
 
+  bool blog_wals_may_exist() const { return blog_wals_may_exist_; }
+  // The marker stays in the current MANIFEST; the caller must roll to a new
+  // one (LogAndApply with new_descriptor_log=true) to drop it.
+  void ClearBlogWalsMayExist() { blog_wals_may_exist_ = false; }
+
   OptionsFileManifestState options_file_manifest_state() const {
     OptionsFileManifestState state;
     state.committed_options_file_number = options_file_number_;
@@ -2224,6 +2229,9 @@ class VersionSet {
   uint64_t options_file_number_;
   uint64_t options_file_size_;
   bool has_committed_options_file_number_;
+  // Whether the MANIFEST carries kBlogWalsMayExist. Written into every new
+  // MANIFEST while true; cleared only by rolling to a new MANIFEST.
+  bool blog_wals_may_exist_ = false;
   uint64_t pending_manifest_file_number_;
   // The last seq visible to reads. It normally indicates the last sequence in
   // the memtable but when using two write queues it could also indicate the

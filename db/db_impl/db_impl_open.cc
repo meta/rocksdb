@@ -248,6 +248,19 @@ Status DBImpl::ValidateOptions(
 }
 
 Status DBImpl::ValidateOptions(const DBOptions& db_options) {
+  if (db_options.blog_wal_streaming_compression &&
+      !db_options.use_blog_format_for_wals) {
+    return Status::NotSupported(
+        "blog_wal_streaming_compression requires "
+        "use_blog_format_for_wals=true");
+  }
+
+  if (db_options.blog_wal_streaming_compression &&
+      db_options.wal_compression != kZSTD) {
+    return Status::NotSupported(
+        "blog_wal_streaming_compression requires wal_compression=kZSTD");
+  }
+
   if (db_options.read_io_executor_threads < 0) {
     return Status::InvalidArgument(
         "read_io_executor_threads must not be negative");
@@ -333,11 +346,6 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
   if (!db_options.write_dbid_to_manifest && !db_options.write_identity_file) {
     return Status::InvalidArgument(
         "write_dbid_to_manifest and write_identity_file cannot both be false");
-  }
-
-  if (db_options.use_blog_format_for_wals) {
-    return Status::NotSupported(
-        "use_blog_format_for_wals: this version cannot read blog-format WALs");
   }
   return Status::OK();
 }
@@ -456,6 +464,31 @@ IOStatus Directories::SetDirectories(FileSystem* fs, const std::string& dbname,
   }
   assert(data_dirs_.size() == data_paths.size());
   return IOStatus::OK();
+}
+
+Status DBImpl::WalFileHasData(uint64_t wal_number, const std::string& fname,
+                              bool* has_data) {
+  assert(has_data != nullptr);
+  uint64_t bytes = 0;
+  Status s = env_->GetFileSize(fname, &bytes);
+  if (!s.ok()) {
+    return s;
+  }
+  if (bytes == 0) {
+    *has_data = false;
+    return s;
+  }
+  const FileOptions log_file_options = fs_->OptimizeForLogRead(file_options_);
+  bool is_blog = false;
+  const Status format_probe = IsBlogFormatWalFile(
+      immutable_db_options_.fs, fname, log_file_options, &is_blog);
+  // Empty only with proof: as for any byte of a legacy WAL, a failed probe
+  // means data. A blog WAL is never zero bytes: a header, and footer records
+  // after a clean close.
+  *has_data = !format_probe.ok() || !is_blog ||
+              !IsEmptyBlogFormatWalFile(immutable_db_options_.fs, fname,
+                                        log_file_options, wal_number);
+  return s;
 }
 
 Status DBImpl::Recover(
@@ -877,12 +910,12 @@ Status DBImpl::Recover(
     if (!wal_files.empty()) {
       if (error_if_wal_file_exists) {
         for (const auto& wal_file : wal_files) {
-          uint64_t bytes;
-          s = env_->GetFileSize(wal_file.second, &bytes);
+          bool has_data = false;
+          s = WalFileHasData(wal_file.first, wal_file.second, &has_data);
           if (!s.ok()) {
             return s;
           }
-          if (bytes > 0) {
+          if (has_data) {
             return Status::Corruption(
                 "The db was opened in readonly mode with "
                 "error_if_wal_file_exists flag but a non-empty WAL file "
@@ -891,10 +924,10 @@ Status DBImpl::Recover(
         }
       } else if (error_if_data_exists_in_wals) {
         for (auto& wal_file : wal_files) {
-          uint64_t bytes;
-          s = env_->GetFileSize(wal_file.second, &bytes);
+          bool has_data = false;
+          s = WalFileHasData(wal_file.first, wal_file.second, &has_data);
           if (s.ok()) {
-            if (bytes > 0) {
+            if (has_data) {
               return Status::Corruption(
                   "error_if_data_exists_in_wals is set but there are data "
                   " in WAL files.");
@@ -918,6 +951,9 @@ Status DBImpl::Recover(
                           &corrupted_wal_found, recovery_ctx);
       if (corrupted_wal_found && recovered_seq != nullptr) {
         *recovered_seq = next_sequence;
+      }
+      if (recovery_ctx != nullptr) {
+        recovery_ctx->max_wal_number_ = wals.back();
       }
       if (!s.ok()) {
         // Clear memtables if recovery failed
@@ -1093,9 +1129,11 @@ Status DBImpl::LogAndApplyForRecovery(RecoveryContext& recovery_ctx) {
   mutex_.AssertHeld();
   // descriptor_log_ is normally null after Recover, but when
   // reuse_manifest_on_open is set VersionSet::Recover may have already
-  // bound a log::Writer to the existing MANIFEST for append.
+  // bound a log::Writer to the existing MANIFEST for append, and DB::Open may
+  // already have logged kBlogWalsMayExist.
   assert(versions_->descriptor_log_ == nullptr ||
-         immutable_db_options_.reuse_manifest_on_open);
+         immutable_db_options_.reuse_manifest_on_open ||
+         immutable_db_options_.use_blog_format_for_wals);
   const ReadOptions read_options(Env::IOActivity::kDBOpen);
   const WriteOptions write_options(Env::IOActivity::kDBOpen);
 
@@ -1106,6 +1144,26 @@ Status DBImpl::LogAndApplyForRecovery(RecoveryContext& recovery_ctx) {
         versions_->GetColumnFamilySet()->GetDefault();
     assert(default_cfd);
     recovery_ctx.UpdateVersionEdits(default_cfd, edit);
+  }
+
+  // Appended to a MANIFEST that is already current, the recovery edits must
+  // persist all or nothing: the WAL deletion edit without another column
+  // family's recovery flush result loses that column family's WAL data.
+  // Recovery ignores an incomplete trailing atomic group.
+  if (recovery_ctx.recovery_edits_append_to_current_manifest_) {
+    uint32_t remaining = 0;
+    for (const auto& edit_list : recovery_ctx.edit_lists_) {
+      for ([[maybe_unused]] VersionEdit* edit : edit_list) {
+        ++remaining;
+      }
+    }
+    if (remaining > 1) {
+      for (auto& edit_list : recovery_ctx.edit_lists_) {
+        for (VersionEdit* edit : edit_list) {
+          edit->MarkAtomicGroup(--remaining);
+        }
+      }
+    }
   }
 
   Status s = versions_->LogAndApply(recovery_ctx.cfds_, read_options,
@@ -1241,6 +1299,25 @@ void DBOpenLogRecordReadReporter::Corruption(size_t bytes, const Status& s,
     *status = s;
     corrupted_wal_number_ = log_number;
   }
+}
+
+void DBOpenLogRecordReadReporter::UnrecoverableError(size_t bytes,
+                                                     const Status& s,
+                                                     uint64_t log_number) {
+  ROCKS_LOG_ERROR(info_log, "%s: cannot read %d bytes; %s", fname,
+                  static_cast<int>(bytes), s.ToString().c_str());
+  if (unrecoverable_status != nullptr && unrecoverable_status->ok()) {
+    *unrecoverable_status = s;
+    corrupted_wal_number_ = log_number;
+    has_unrecoverable_error_ = true;
+  }
+}
+
+void DBOpenLogRecordReadReporter::ToleratedCorruption(size_t bytes,
+                                                      const Status& s,
+                                                      uint64_t /*log_number*/) {
+  ROCKS_LOG_WARN(info_log, "%s: dropping %d bytes (tolerated); %s", fname,
+                 static_cast<int>(bytes), s.ToString().c_str());
 }
 
 void DBOpenLogRecordReadReporter::OldLogRecord(size_t bytes) {
@@ -1431,9 +1508,8 @@ Status DBImpl::ProcessLogFile(
     MaybeIgnoreError(&init_status);
     return init_status;
   }
-  assert(reader != nullptr);
 
-  while (true) {
+  while (reader) {
     if (*stop_replay_by_wal_filter) {
       break;
     }
@@ -1532,6 +1608,9 @@ Status DBImpl::InitializeLogReader(
   reporter->info_log = immutable_db_options_.info_log.get();
   reporter->fname = fname.c_str();
   reporter->old_log_record = old_log_record;
+  // Unsupported formats and I/O errors are surfaced regardless of the
+  // corruption-tolerance settings applied to `status` below.
+  reporter->unrecoverable_status = reporter_status;
   if (!immutable_db_options_.paranoid_checks ||
       immutable_db_options_.wal_recovery_mode ==
           WALRecoveryMode::kSkipAnyCorruptedRecords) {
@@ -1543,11 +1622,12 @@ Status DBImpl::InitializeLogReader(
   // paranoid_checks==false so that corruptions cause entire commits
   // to be skipped instead of propagating bad information (like overly
   // large sequence numbers).
-  reader = NewWalReader(immutable_db_options_.info_log, std::move(file_reader),
-                        reporter, true /*checksum*/, wal_number,
-                        immutable_db_options_.track_and_verify_wals,
-                        stop_replay_for_corruption, min_wal_number,
-                        predecessor_wal_info, /*buffered=*/false);
+  std::unique_ptr<WalReaderOpenState> pending_open;
+  reader = NewWalReader(
+      immutable_db_options_.info_log, std::move(file_reader), reporter,
+      true /*checksum*/, wal_number,
+      immutable_db_options_.track_and_verify_wals, stop_replay_for_corruption,
+      min_wal_number, predecessor_wal_info, /*buffered=*/false, &pending_open);
   return status;
 }
 
@@ -1802,17 +1882,27 @@ Status DBImpl::HandleNonOkStatusOrOldLogRecord(
       WALRecoveryMode::kSkipAnyCorruptedRecords) {
     // We should ignore all errors unconditionally
     return Status::OK();
-  } else if (immutable_db_options_.wal_recovery_mode ==
-             WALRecoveryMode::kPointInTimeRecovery) {
-    if (status.IsIOError()) {
+  }
+
+  if (status.IsIOError()) {
+    if (!immutable_db_options_.paranoid_checks &&
+        reporter.HasUnrecoverableError()) {
+      return Status::OK();
+    }
+    if (immutable_db_options_.wal_recovery_mode ==
+        WALRecoveryMode::kPointInTimeRecovery) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                       "IOError during point-in-time reading log #%" PRIu64
                       " seq #%" PRIu64
                       ". %s. This likely mean loss of synced WAL, "
                       "thus recovery fails.",
                       wal_number, *next_sequence, status.ToString().c_str());
-      return status;
     }
+    return status;
+  }
+
+  if (immutable_db_options_.wal_recovery_mode ==
+      WALRecoveryMode::kPointInTimeRecovery) {
     // We should ignore the error but not continue replaying
     *old_log_record = false;
     *stop_replay_for_corruption = true;
@@ -2552,9 +2642,10 @@ IOStatus DBImpl::CreateWALWriter(const DBOptions& db_options,
       new_wal->writer = std::make_unique<BlogWalWriter>(
           std::move(file_writer), log_file_num, is_recycled,
           db_options.manual_wal_flush, db_options.wal_compression,
-          /*use_streaming_compression=*/false, db_options.track_and_verify_wals,
-          db_options.blog_checksum, db_id_, db_session_id_,
-          db_options.db_host_id, lossless_cast<uint64_t>(current_time));
+          db_options.blog_wal_streaming_compression,
+          db_options.track_and_verify_wals, db_options.blog_checksum, db_id_,
+          db_session_id_, db_options.db_host_id,
+          lossless_cast<uint64_t>(current_time));
     } else {
       // Deliberately still DB-wide: log::Writer needs recyclable record types
       // in every WAL (even fresh ones) so a later reuse stays detectable.
@@ -2818,6 +2909,16 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
                     false /* error_if_wal_file_exists */,
                     false /* error_if_data_exists_in_wals */, is_retry,
                     &recovered_seq, &recovery_ctx, can_retry);
+  if (s.ok() && impl->immutable_db_options_.use_blog_format_for_wals &&
+      !impl->versions_->blog_wals_may_exist()) {
+    // Persist the marker before creating the first blog-format WAL.
+    VersionEdit edit;
+    edit.SetBlogWalsMayExist();
+    s = impl->versions_->LogAndApply(
+        impl->versions_->GetColumnFamilySet()->GetDefault(), read_options,
+        write_options, &edit, &impl->mutex_, impl->directories_.GetDbDir());
+    recovery_ctx.recovery_edits_append_to_current_manifest_ = s.ok();
+  }
   if (s.ok()) {
     uint64_t new_log_number = impl->versions_->NewFileNumber();
     WalWriter* new_log = nullptr;
@@ -2895,6 +2996,21 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   }
   if (s.ok()) {
     s = impl->LogAndApplyForRecovery(recovery_ctx);
+  }
+  // Every WAL from before this open is now below the minimum WAL number to
+  // keep, and new WALs use the legacy format, so no blog-format WAL can
+  // remain: roll to a new MANIFEST, whose snapshot omits the marker.
+  if (s.ok() && !impl->immutable_db_options_.use_blog_format_for_wals &&
+      impl->versions_->blog_wals_may_exist() &&
+      !impl->immutable_db_options_.UsesBestEffortsRecoveryPath() &&
+      recovery_ctx.max_wal_number_ <
+          impl->versions_->min_log_number_to_keep()) {
+    impl->versions_->ClearBlogWalsMayExist();
+    VersionEdit edit;
+    s = impl->versions_->LogAndApply(
+        impl->versions_->GetColumnFamilySet()->GetDefault(), read_options,
+        write_options, &edit, &impl->mutex_, impl->directories_.GetDbDir(),
+        /*new_descriptor_log=*/true);
   }
 
   if (s.ok() && !impl->immutable_db_options_.write_identity_file) {

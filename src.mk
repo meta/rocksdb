@@ -34,8 +34,10 @@ LIB_SOURCES =                                                   \
   db/blob/blob_write_batch_transformer.cc                       \
   db/blob/prefetch_buffer_collection.cc                         \
   db/blog/blog_format.cc                                        \
+  db/blog/blog_input_window.cc                                  \
   db/blog/blog_reader.cc                                        \
   db/blog/blog_writer.cc                                        \
+  db/blog_wal_reader.cc                                         \
   db/blog_wal_writer.cc                                         \
   db/builder.cc                                                 \
   db/c.cc                                                       \

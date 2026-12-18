@@ -62,6 +62,11 @@ enum Tag : uint32_t {
   kBlobFileAddition = 400,
   kBlobFileGarbage,
 
+  // The DB may hold blog-format WALs (`use_blog_format_for_wals`). Not safely
+  // ignorable, so a release that cannot read blog-format WALs refuses to open
+  // the DB instead of misreading them.
+  kBlogWalsMayExist,
+
   // Mask for an unidentified tag from the future which can be safely ignored.
   kTagSafeIgnoreMask = 1 << 13,
 
@@ -1153,6 +1158,9 @@ class VersionEdit {
     subcompaction_progress_.Clear();
   }
 
+  void SetBlogWalsMayExist() { blog_wals_may_exist_ = true; }
+  bool HasBlogWalsMayExist() const { return blog_wals_may_exist_; }
+
   void SetLastCompactedManifestFileSize(uint64_t size) {
     has_last_compacted_manifest_file_size_ = true;
     last_compacted_manifest_file_size_ = size;
@@ -1298,6 +1306,7 @@ class VersionEdit {
   bool has_subcompaction_progress_ = false;
   bool has_last_compacted_manifest_file_size_ = false;
   bool has_committed_options_file_number_ = false;
+  bool blog_wals_may_exist_ = false;
 
   // Non-persisted marker for the live MANIFEST writer fast path.
   bool is_options_file_manipulation_ = false;

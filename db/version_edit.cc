@@ -223,7 +223,7 @@ bool VersionEdit::ShouldEmitPerColumnFamilyRecoveryEdit(
          IsColumnFamilyManipulation() || IsInAtomicGroup() ||
          HasFullHistoryTsLow() || HasPersistUserDefinedTimestamps() ||
          HasSubcompactionProgress() || HasCommittedOptionsFileNumber() ||
-         HasDroppedBlobFiles();
+         HasDroppedBlobFiles() || HasBlogWalsMayExist();
 }
 
 bool VersionEdit::EncodeTo(std::string* dst,
@@ -358,6 +358,10 @@ bool VersionEdit::EncodeTo(std::string* dst,
     std::string encoded;
     PutVarint64(&encoded, committed_options_file_number_);
     PutLengthPrefixedSlice(dst, encoded);
+  }
+
+  if (blog_wals_may_exist_) {
+    PutVarint32(dst, kBlogWalsMayExist);
   }
 
   for (const uint64_t blob_file_number : dropped_blob_files_) {
@@ -1062,6 +1066,10 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         break;
       }
 
+      case kBlogWalsMayExist:
+        blog_wals_may_exist_ = true;
+        break;
+
       case kDroppedBlobFile: {
         Slice encoded;
         uint64_t blob_file_number = 0;
@@ -1265,6 +1273,9 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append("\n  CommittedOptionsFileNumber: ");
     AppendNumberTo(&r, committed_options_file_number_);
   }
+  if (blog_wals_may_exist_) {
+    r.append("\n  BlogWalsMayExist: true");
+  }
   for (const uint64_t blob_file_number : dropped_blob_files_) {
     r.append("\n  DroppedBlobFile: ");
     AppendNumberTo(&r, blob_file_number);
@@ -1439,6 +1450,10 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
 
   if (has_committed_options_file_number_) {
     jw << "CommittedOptionsFileNumber" << committed_options_file_number_;
+  }
+
+  if (blog_wals_may_exist_) {
+    jw << "BlogWalsMayExist" << "true";
   }
 
   if (!dropped_blob_files_.empty()) {
