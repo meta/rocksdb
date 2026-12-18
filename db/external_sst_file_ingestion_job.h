@@ -322,6 +322,20 @@ class ExternalSstFileIngestionJob {
 
   void SetFlushedBeforeRun() { flushed_before_run_ = true; }
 
+  // Whole-CF replacement that keeps the replaced Version for older snapshots
+  // (see DBImpl::TEST_ReplaceColumnFamilyFilesKeepHistory()). In this mode
+  // NeedsFlush() also asks for a flush when an immutable memtable has data,
+  // and Run() reserves one new sequence number, the cutoff: snapshots below
+  // it read ReplacedVersion(). The files keep the base sequence number
+  // assignment (see Run()).
+  void SetKeepReplacedVersion() { keep_replaced_version_ = true; }
+  bool KeepsReplacedVersion() const { return keep_replaced_version_; }
+
+  // Valid after a successful Run() in this mode. ReplacedVersion() is valid
+  // between a successful Run() and UnregisterRange().
+  SequenceNumber ReplaceCutoff() const { return replace_cutoff_; }
+  Version* ReplacedVersion() const { return files_to_replace_version_; }
+
   // Will execute the ingestion job and prepare edit() to be applied.
   // REQUIRES: Mutex held
   Status Run();
@@ -554,6 +568,10 @@ class ExternalSstFileIngestionJob {
   std::vector<FileMetaData*> files_to_replace_;
   Version* files_to_replace_version_{nullptr};
   bool files_to_replace_marked_{false};
+
+  // See SetKeepReplacedVersion().
+  bool keep_replaced_version_{false};
+  SequenceNumber replace_cutoff_{0};
 };
 
 }  // namespace ROCKSDB_NAMESPACE
