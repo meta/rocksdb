@@ -101,9 +101,9 @@ struct OutputMetadata {
   // tombstone (DeleteRange) with sequence number greater than the snapshot.
   // For ordinary DB reads, a committed write that completes before this read
   // begins is guaranteed to be reported. A write that races with this read may
-  // or may not be reported. A true result always identifies a committed write
-  // in the sequence-number interval after the snapshot and through the read's
-  // sampled upper bound.
+  // or may not be reported. Except for the last caveat below, a true result
+  // identifies a committed write in the sequence-number interval after the
+  // snapshot and through the read's sampled upper bound.
   //
   // Caveats:
   //   * Transaction reads that require a custom visibility callback are not
@@ -112,6 +112,13 @@ struct OutputMetadata {
   //     tracking: newer covering range tombstones are still reported.
   //   * Has no effect when `read_options.snapshot` is null; the field is
   //     always left as false in that case.
+  //   * Whole column family replacement with snapshot consistency (see
+  //     IngestExternalFileArg::atomic_replace_range): a read that starts after
+  //     the call that commits the replacement returns, at a snapshot older
+  //     than the replacement, reports true for every key of that column
+  //     family, also for keys that the replacement did not change. While that
+  //     call writes the MANIFEST, a read at such a snapshot can report true for
+  //     a key with no later write, even if the call then fails.
   std::optional<bool> newer_version_present;
 
   OutputMetadata& WantNewerVersionPresent(bool want = true) {
@@ -2782,6 +2789,10 @@ class DB {
   // appear in `handles` (so for overlapping keys a later handle's data wins).
   // Handles that target the same column family must have been prepared with the
   // same IngestExternalFileOptions. On failure all handles are rolled back.
+  // A whole column family replacement with snapshot consistency commits only
+  // with other such replacements, each for a different column family. A mix
+  // with other handles returns NotSupported (see
+  // IngestExternalFileArg::atomic_replace_range).
   virtual Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) = 0;
 

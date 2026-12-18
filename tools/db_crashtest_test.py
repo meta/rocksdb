@@ -1731,6 +1731,7 @@ class DBCrashTestTest(unittest.TestCase):
                 "enable_blob_direct_write": 0,
                 "ingest_external_file_atomic_replace_one_in": 1,
                 "ingest_external_file_one_in": 1,
+                "ingest_external_file_whole_cf_one_in": 0,
                 "manual_wal_flush_one_in": 0,
                 "sync_fault_injection": 0,
                 "test_batches_snapshots": 0,
@@ -1824,6 +1825,7 @@ class DBCrashTestTest(unittest.TestCase):
                     db_crashtest.default_params,
                     {
                         "ingest_external_file_atomic_replace_one_in": 1,
+                        "ingest_external_file_whole_cf_one_in": 0,
                         **overrides,
                     },
                 )

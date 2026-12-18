@@ -1901,6 +1901,23 @@ void StressTest::TrackExpectedState(SharedState* shared) {
   }
 }
 
+Status StressTest::ScanKeySet(DB* db, const ReadOptions& ropt,
+                              std::vector<bool>* key_set) {
+  // Used by --compare_full_db_state_snapshot. The scan reads the whole default
+  // column family. An injected read or metadata-read error during the scan can
+  // end it early, and then the key set of that snapshot cannot be checked. So
+  // the scan runs with both kinds of error injection off for this thread.
+  ScopedReadErrorInjectionOff no_read_errors(db_fault_injection_fs_.get());
+  std::unique_ptr<Iterator> iterator(db->NewIterator(ropt));
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    uint64_t key_val;
+    if (GetIntVal(iterator->key().ToString(), &key_val)) {
+      (*key_set)[key_val] = true;
+    }
+  }
+  return iterator->status();
+}
+
 Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
                               ThreadState::SnapshotState& snap_state) {
   Status s;
@@ -1954,14 +1971,14 @@ Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
     // When `prefix_extractor` is set, seeking to beginning and scanning
     // across prefixes are only supported with `total_order_seek` set.
     ropt.total_order_seek = true;
-    std::unique_ptr<Iterator> iterator(db->NewIterator(ropt));
     std::unique_ptr<std::vector<bool>> tmp_bitvec(
         new std::vector<bool>(FLAGS_max_key));
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      uint64_t key_val;
-      if (GetIntVal(iterator->key().ToString(), &key_val)) {
-        (*tmp_bitvec.get())[key_val] = true;
-      }
+    s = ScanKeySet(db, ropt, tmp_bitvec.get());
+    if (!s.ok()) {
+      // MaybeReleaseSnapshots() returns this status to OperateDb(), which
+      // passes it to ProcessStatus(). As with the point read above, an error
+      // that IsErrorInjectedAndRetryable() accepts is skipped.
+      return s;
     }
     if (!std::equal(snap_state.key_vec->begin(), snap_state.key_vec->end(),
                     tmp_bitvec.get()->begin())) {
@@ -5491,12 +5508,17 @@ void StressTest::TestAcquireSnapshot(ThreadState* thread,
     // When `prefix_extractor` is set, seeking to beginning and scanning
     // across prefixes are only supported with `total_order_seek` set.
     ropt.total_order_seek = true;
-    std::unique_ptr<Iterator> iterator(db_->NewIterator(ropt));
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      uint64_t key_val;
-      if (GetIntVal(iterator->key().ToString(), &key_val)) {
-        (*key_vec)[key_val] = true;
-      }
+    Status scan_s = ScanKeySet(db_, ropt, key_vec);
+    if (!scan_s.ok()) {
+      delete key_vec;
+      db_->ReleaseSnapshot(snapshot);
+      // The snapshot is released. ProcessStatus() fails the check unless
+      // IsErrorInjectedAndRetryable() accepts the error. ScanKeySet() turns
+      // off this thread's read and metadata-read error injection, so only a
+      // tolerated remote IO error is expected to be accepted here.
+      ProcessStatus(thread->shared, "Snapshot key set scan", scan_s,
+                    /*ignore_injected_error=*/true);
+      return;
     }
   }
 
@@ -5533,7 +5555,36 @@ Status StressTest::MaybeReleaseSnapshots(ThreadState* thread, uint64_t i) {
     // Note: this is unsafe as the cf might be dropped concurrently. But
     // it is ok since unclean cf drop is cunnrently not supported by write
     // prepared transactions.
-    Status s = AssertSame(db_, column_families_[snap_state.cf_at], snap_state);
+    ColumnFamilyHandle* const cf_handle = column_families_[snap_state.cf_at];
+    // AssertSame() checks nothing when the column family was dropped and
+    // recreated under a new name. Compare the name before AssertSame(),
+    // because MaybeClearOneColumnFamily() can delete the handle while
+    // AssertSame() reads the key and scans the key set.
+    const bool same_cf_name = FLAGS_ingest_external_file_whole_cf_one_in > 0 &&
+                              cf_handle->GetName() == snap_state.cf_at_name;
+    Status s = AssertSame(db_, cf_handle, snap_state);
+    const SequenceNumber snapshot_seq =
+        snap_state.snapshot->GetSequenceNumber();
+    if (s.ok() && same_cf_name &&
+        snapshot_seq <= whole_cf_before_seq_[snap_state.cf_at].load(
+                            std::memory_order_relaxed)) {
+      // The key set is always of the default column family, so it counts
+      // only when the default column family was replaced after the snapshot.
+      const bool key_set = snap_state.key_vec != nullptr &&
+                           snapshot_seq <= whole_cf_before_seq_[0].load(
+                                               std::memory_order_relaxed);
+      const long checks = thread->stats.AddWholeCfSnapshotCheck(key_set);
+      // The stats report is lost when a blackbox run kills db_stress, so
+      // print the count to stdout once every 50 checks, which keeps the
+      // output small. stdout is not flushed here, so a kill can still lose
+      // the last lines.
+      if (checks % 50 == 1) {
+        fprintf(stdout,
+                "[whole-cf] thread %u checked %ld snapshots across a "
+                "replacement\n",
+                thread->tid, checks);
+      }
+    }
     db_->ReleaseSnapshot(snap_state.snapshot);
     delete snap_state.key_vec;
     thread->snapshot_queue.pop();
@@ -5562,7 +5613,14 @@ void StressTest::TestCompactRange(ThreadState* thread, int64_t rand_key,
   cro.skip_missing_blob_files = FLAGS_compact_range_skip_missing_blob_files;
   if (static_cast<ROCKSDB_NAMESPACE::CompactionStyle>(FLAGS_compaction_style) !=
       ROCKSDB_NAMESPACE::CompactionStyle::kCompactionStyleFIFO) {
-    cro.change_level = static_cast<bool>(thread->rand.Next() % 2);
+    // A whole-CF replacement marks the files it replaces as being compacted
+    // while it writes the MANIFEST without the DB mutex. ReFitLevel() does not
+    // check that mark and asserts on such files, so change_level is off in
+    // that mode, until ReFitLevel() checks that mark. The random number is
+    // drawn in both modes, so the random sequence of the test does not
+    // change.
+    cro.change_level = static_cast<bool>(thread->rand.Next() % 2) &&
+                       FLAGS_ingest_external_file_whole_cf_one_in == 0;
   }
   if (thread->rand.OneIn(2)) {
     cro.target_level = thread->rand.Next() % options_.num_levels;

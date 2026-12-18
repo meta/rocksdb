@@ -106,6 +106,18 @@ class BlobDBImpl : public BlobDB {
   Status Put(const WriteOptions& options, const Slice& key,
              const Slice& value) override;
 
+  // Reject a whole-CF replacement with snapshot_consistency
+  // (atomic_replace_range with both bounds unset): NewIterator() does not
+  // support reading the replaced data at an older snapshot. Other requests go
+  // to the base DB.
+  using BlobDB::IngestExternalFiles;
+  Status IngestExternalFiles(
+      const std::vector<IngestExternalFileArg>& args) override;
+  using BlobDB::PrepareFileIngestion;
+  Status PrepareFileIngestion(
+      const std::vector<IngestExternalFileArg>& args,
+      std::unique_ptr<FileIngestionHandle>* handle) override;
+
   using BlobDB::Get;
   Status Get(const ReadOptions& _read_options,
              ColumnFamilyHandle* column_family, const Slice& key,

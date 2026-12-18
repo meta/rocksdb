@@ -598,6 +598,79 @@ int db_stress_tool(int argc, char** argv) {
           "snapshots");
     }
   }
+  if (FLAGS_ingest_external_file_whole_cf_one_in > 0) {
+    // Whole-CF replacement that keeps the old data for older snapshots, see
+    // NonBatchedOpsStressTest::TestIngestWholeColumnFamilies(). Each call
+    // locks every key of the column families it replaces, reads the expected
+    // state of every key and updates each key that changes, so max_key bounds
+    // its cost.
+    if (FLAGS_ingest_external_file_one_in <= 0) {
+      return ReturnValidationError(
+          "ingest_external_file_one_in must be positive when testing whole "
+          "column family replacement");
+    }
+    if (FLAGS_max_key > 1000000) {
+      return ReturnValidationError(
+          "whole column family replacement requires max_key <= 1000000");
+    }
+    if (FLAGS_compaction_style == kCompactionStyleFIFO) {
+      // IngestExternalFiles() rejects atomic_replace_range with FIFO
+      // compaction.
+      return ReturnValidationError(
+          "whole column family replacement does not support FIFO compaction");
+    }
+    if (FLAGS_inplace_update_support) {
+      // The mode reads at a snapshot taken before each call, and
+      // DB::GetSnapshot() returns nullptr with inplace_update_support. This
+      // check is separate from the snapshot check below, because that check
+      // also rejects the compaction filter, which is safe here: the filter's
+      // TryLock() fails on the key locks that a call holds.
+      return ReturnValidationError(
+          "whole column family replacement needs snapshots, which "
+          "inplace_update_support disables");
+    }
+    if (FLAGS_test_batches_snapshots || FLAGS_test_cf_consistency ||
+        FLAGS_test_multi_ops_txns) {
+      return ReturnValidationError(
+          "whole column family replacement is only implemented in the "
+          "non-batched stress test");
+    }
+    if (FLAGS_user_timestamp_size > 0) {
+      return ReturnValidationError(
+          "whole column family replacement does not support user-defined "
+          "timestamps");
+    }
+    if (FLAGS_use_blob_db) {
+      return ReturnValidationError(
+          "whole column family replacement is not supported by the stacked "
+          "BlobDB, which rejects it because its iterator does not support "
+          "reading the replaced data at an older snapshot");
+    }
+    if (FLAGS_use_txn && FLAGS_txn_write_policy != 0) {
+      // IngestExternalFiles() rejects the mode with these transactions.
+      return ReturnValidationError(
+          "whole column family replacement does not support WritePrepared or "
+          "WriteUnprepared transactions");
+    }
+    if (FLAGS_ingest_external_file_atomic_replace_one_in > 0) {
+      // Atomic range replacement requires acquire_snapshot_one_in = 0 (checked
+      // above), which would turn off this mode's checks of acquired snapshots
+      // across replacements.
+      return ReturnValidationError(
+          "whole column family replacement is incompatible with "
+          "ingest_external_file_atomic_replace_one_in");
+    }
+    if ((FLAGS_max_key >> FLAGS_log2_keys_per_lock) >= 8) {
+      // A replacement holds every key lock of up to 4 column families at
+      // once. TSAN's deadlock detector fails when one thread holds too many
+      // locks (the comment in StressTest::MaybeOpenReadOnlyOnPrimary() quotes
+      // 128). Allow at most 8 locks per column family (32 in total).
+      // db_crashtest.py sets the same bound.
+      return ReturnValidationError(
+          "whole column family replacement needs max_key >> "
+          "log2_keys_per_lock < 8 (at most 8 key locks per column family)");
+    }
+  }
   if (FLAGS_clear_column_family_one_in > 0 && FLAGS_backup_one_in > 0) {
     return ReturnValidationError(
         "clear_column_family_one_in must be 0 when using backup");
