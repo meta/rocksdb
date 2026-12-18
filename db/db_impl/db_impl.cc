@@ -2568,9 +2568,9 @@ Status DBImpl::SetDBOptions(
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "SetDBOptions() succeeded");
     new_options.Dump(immutable_db_options_.info_log.get());
     if (!persist_options_status.ok()) {
-      s = Status::IOError(
-          "SetDBOptions() succeeded, but unable to persist options",
-          persist_options_status.ToString());
+      s = WrapOptionsPersistenceError(
+          persist_options_status,
+          "SetDBOptions() succeeded, but unable to persist options");
     }
   } else {
     ROCKS_LOG_WARN(immutable_db_options_.info_log, "SetDBOptions failed");
@@ -8269,6 +8269,23 @@ Status DBImpl::WriteOptionsFile(const WriteOptions& write_options,
   return s;
 }
 
+// Wraps an OPTIONS-file persistence failure with context `prefix`.
+// When `s` is already an IOError, preserve its subcode, severity, and
+// IOStatus metadata (GetRetryable(), GetDataLoss(), GetScope()) so callers
+// can distinguish e.g. retryable errors or disk-full failures.
+// Otherwise (e.g. Corruption or InvalidArgument from OPTIONS verification),
+// fall back to a plain Status::IOError constructed from s.ToString(),
+// deliberately preserving legacy behavior for callers and recovery paths
+// that expect kIOError on OPTIONS persistence failure, though not
+// necessarily the best future-proof approach.
+Status DBImpl::WrapOptionsPersistenceError(const Status& s,
+                                           const Slice& prefix) {
+  if (s.IsIOError()) {
+    return Status::CopyPrependMessage(s, ": ", prefix);
+  }
+  return Status::IOError(prefix, s.ToString());
+}
+
 Status DBImpl::PersistOptionsFile(
     const WriteOptions& write_options, const DBOptions& db_options,
     const std::vector<std::string>& cf_names,
@@ -8407,7 +8424,7 @@ Status DBImpl::PersistOptionsFile(
   if (!s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
                    "Unable to persist options -- %s", s.ToString().c_str());
-    s = Status::IOError("Unable to persist options.", s.ToString().c_str());
+    s = WrapOptionsPersistenceError(s, "Unable to persist options.");
   }
   return s;
 }
