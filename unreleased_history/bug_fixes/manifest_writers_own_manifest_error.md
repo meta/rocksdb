@@ -1,0 +1,1 @@
+Fixed a bug where an operation whose MANIFEST write failed, such as a trivial move, a FIFO deletion compaction or `IngestExternalFile()`, could report an older, unrelated MANIFEST write error as the background error instead of its own.

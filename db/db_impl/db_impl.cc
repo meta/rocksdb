@@ -551,16 +551,20 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
   // Make sure the IO Status stored in version set is set to OK.
   if (s.ok()) {
     IOStatus io_s = versions_->io_status();
-    if (io_s.IsIOError()) {
-      // If resuming from IOError resulted from MANIFEST write, then assert
-      // that we must have already set the MANIFEST writer to nullptr during
-      // clean-up phase MANIFEST writing.
+    if (!io_s.ok()) {
+      // versions_->io_status() holds only MANIFEST or CURRENT write errors,
+      // whatever their code: an IOError, or for example a Corruption from a
+      // checksum check of the write. It can be older than the background
+      // error, and its code can differ. Every such failure resets the MANIFEST
+      // writer, so assert that it is gone.
       assert(!versions_->descriptor_log_);
       // Since we are trying to recover from MANIFEST write error, we need to
       // switch to a new MANIFEST anyway. The old MANIFEST can be corrupted.
       // Therefore, force writing a dummy version edit because we do not know
       // whether there are flush jobs with non-empty data to flush, triggering
-      // appends to MANIFEST.
+      // appends to MANIFEST. Only a new MANIFEST that CURRENT names clears
+      // io_status(); without it, the recovery flush below would fail on the
+      // old error.
       VersionEdit edit;
       // Commit alone, so the status is only the status of this write.
       edit.MarkNoGroupCommit();
@@ -619,9 +623,8 @@ Status DBImpl::ResumeImpl(DBRecoverContext context,
     assert(cfh);
     s = versions_->LogAndApply(cfh->cfd(), read_options, write_options, &edit,
                                &mutex_, directories_.GetDbDir());
-    if (!s.ok() && versions_->io_status().IsIOError()) {
-      error_handler_.SetBGError(versions_->io_status(),
-                                BackgroundErrorReason::kManifestWrite);
+    if (!s.ok()) {
+      MaybeSetManifestCommitBGError(s, edit.ManifestWriteFailed());
     }
     if (s.ok()) {
       ROCKS_LOG_INFO(immutable_db_options_.info_log,
@@ -2951,11 +2954,25 @@ Status DBImpl::ApplyWALToManifest(const ReadOptions& read_options,
   Status status = versions_->LogAndApplyToDefaultColumnFamily(
       read_options, write_options, synced_wals, &mutex_,
       directories_.GetDbDir());
-  if (!status.ok() && versions_->io_status().IsIOError()) {
-    error_handler_.SetBGError(versions_->io_status(),
-                              BackgroundErrorReason::kManifestWrite);
+  if (!status.ok()) {
+    MaybeSetManifestCommitBGError(status, synced_wals->ManifestWriteFailed());
   }
   return status;
+}
+
+bool DBImpl::MaybeSetManifestCommitBGError(const Status& commit_status,
+                                           bool manifest_write_failed) {
+  mutex_.AssertHeld();
+  // The record of a failed MANIFEST write may be on disk, so the outcome of
+  // the commit is unknown, and the VersionSet has no MANIFEST writer. Error
+  // recovery must write a new MANIFEST. Report the status of this commit, with
+  // its own code and its own retryable and data loss flags.
+  if (commit_status.ok() || !manifest_write_failed) {
+    return false;
+  }
+  error_handler_.SetBGError(status_to_io_status(Status(commit_status)),
+                            BackgroundErrorReason::kManifestWrite);
+  return true;
 }
 
 Status DBImpl::LockWAL() {
@@ -8244,9 +8261,8 @@ Status DBImpl::WriteOptionsFile(const WriteOptions& write_options,
       s = versions_->LogAndApplyToDefaultColumnFamily(
           ReadOptions(), write_options, &edit, &mutex_,
           directories_.GetDbDir());
-      if (!s.ok() && versions_->io_status().IsIOError()) {
-        error_handler_.SetBGError(versions_->io_status(),
-                                  BackgroundErrorReason::kManifestWrite);
+      if (!s.ok()) {
+        MaybeSetManifestCommitBGError(s, edit.ManifestWriteFailed());
       }
     } else {
       versions_->ApplyLegacyOptionsFileNumber(options_file_number);
@@ -9507,15 +9523,15 @@ Status DBImpl::CommitFileIngestionHandles(
     if (snapshots_blocked) {
       snapshots_.UnblockNew();
     }
-    if (!status.ok() && versions_->io_status().IsIOError()) {
-      // Error while writing to MANIFEST.
-      // In fact, versions_->io_status() can also be the result of renaming
-      // CURRENT file. With current code, it's just difficult to tell. So just
-      // be pessimistic and try write to a new MANIFEST.
-      // TODO: distinguish between MANIFEST write and CURRENT renaming
-      const IOStatus& io_s = versions_->io_status();
-      // Should handle return error?
-      error_handler_.SetBGError(io_s, BackgroundErrorReason::kManifestWrite);
+    if (!status.ok()) {
+      // The status can also come from the flush or from Run() before the
+      // commit; then no edit is marked.
+      const bool manifest_write_failed =
+          std::any_of(ingestion_jobs.begin(), ingestion_jobs.end(),
+                      [](ExternalSstFileIngestionJob* job) {
+                        return job->edit()->ManifestWriteFailed();
+                      });
+      MaybeSetManifestCommitBGError(status, manifest_write_failed);
     }
 
     if (!status.ok()) {
@@ -10386,16 +10402,17 @@ void DBImpl::EnsureSeqnoToTimeMapping(
   }
 }
 
-void DBImpl::PrepopulateSeqnoToTimeMapping(
-    const MinAndMaxPreserveSeconds& preserve_info) {
+Status DBImpl::PrepopulateSeqnoToTimeMapping(
+    const MinAndMaxPreserveSeconds& preserve_info, Status* deferred_bg_error) {
+  assert(deferred_bg_error != nullptr);
   // Only for opening a new DB, with preserve/preclude options set
   if (!preserve_info.IsEnabled()) {
     assert(false);
-    return;
+    return Status::OK();
   }
   if (GetLatestSequenceNumber() != 0) {
     assert(false);
-    return;
+    return Status::OK();
   }
 
   // Here we fulfill the following promise:
@@ -10430,11 +10447,37 @@ void DBImpl::PrepopulateSeqnoToTimeMapping(
   const ReadOptions read_options(Env::IOActivity::kDBOpen);
   VersionEdit edit;
   edit.SetLastSequence(kMax);
+  TEST_SYNC_POINT("DBImpl::PrepopulateSeqnoToTimeMapping:BeforeCommit");
   Status s = versions_->LogAndApplyToDefaultColumnFamily(
       read_options, write_options, &edit, &mutex_, directories_.GetDbDir());
-  if (!s.ok() && versions_->io_status().IsIOError()) {
-    error_handler_.SetBGError(versions_->io_status(),
-                              BackgroundErrorReason::kManifestWrite);
+  if (!s.ok()) {
+    if (edit.ManifestWriteFailed() &&
+        ErrorHandler::IsRecoverableManifestWriteError(
+            status_to_io_status(Status(s)))) {
+      // A recovery can clear this error, so the open goes on. DB::Open()
+      // reports it as the background error only after its last step that can
+      // fail. A recovery that started here could wait for a recovery flush
+      // that never runs if a later step of the open failed.
+      //
+      // The new MANIFEST of the recovery records the last sequence number of
+      // the MANIFEST, not the reservation. So the reservation becomes durable
+      // only with a later MANIFEST write that records a larger sequence
+      // number, for example the first flush. An open before that finds no
+      // reservation.
+      *deferred_bg_error = s;
+    } else {
+      // DB::Open() fails with any other error and throws this instance away:
+      // a non-retryable IOError other than NoSpace, an error with data loss,
+      // or a status that is not an IOError. Set no background error, so that
+      // no listener is told of an error on a DB that never opened.
+      //
+      // Known limitation: the MANIFEST that CURRENT names can stay without
+      // this record. Then the next open finds an existing DB and does not call
+      // this function, so that DB has no reserved sequence numbers and no
+      // historical time mapping. A crash before this write leaves the same
+      // state.
+      return s;
+    }
   }
 
   auto [seqno, unix_time_now] = GetSeqnoToTimeSample();
@@ -10450,6 +10493,7 @@ void DBImpl::PrepopulateSeqnoToTimeMapping(
     assert(seqno > 1);
     assert(unix_time_now > populate_historical_seconds);
   }
+  return Status::OK();
 }
 
 void DBImpl::InstallSuperVersionForConfigChange(
