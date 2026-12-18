@@ -1,1 +1,0 @@
-Added callback `CompactionService::OnInstallationWithStatus()`, which receives the status of each remote compaction result installation: OK, the error that failed the installation, or why the result was declined. The default implementation calls `OnInstallation()`, so existing compaction services keep working.

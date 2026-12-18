@@ -1,1 +1,0 @@
-Fixed a bug where local FIFO compaction could repeatedly rewrite or copy an SST file without changing its temperature when the selected `file_temperature_age_thresholds` entry had temperature `kUnknown`.
