@@ -6235,9 +6235,13 @@ Status VersionSet::ProcessManifestWrites(
     FSDirectory* dir_contains_current_file, bool new_descriptor_log,
     const ColumnFamilyOptions* new_cf_options,
     bool new_cf_options_are_sanitized, const ReadOptions& read_options,
-    const WriteOptions& write_options) {
+    const WriteOptions& write_options, bool keep_mutex) {
   mu->AssertHeld();
-  assert(!writers.empty());
+  if (!keep_mutex) {
+    assert(!writers.empty());
+  } else {
+    assert(writers.size() == 1 && db_options_->listeners.empty());
+  }
   ManifestWriter& first_writer = writers.front();
   ManifestWriter* last_writer = &first_writer;
 
@@ -6606,7 +6610,9 @@ Status VersionSet::ProcessManifestWrites(
     }
   } else {
     FileOptions opt_file_opts = GetFileOptionsForManifestWrite();
-    mu->Unlock();
+    if (!keep_mutex) {
+      mu->Unlock();
+    }
     TEST_SYNC_POINT("VersionSet::LogAndApply:WriteManifestStart");
     TEST_SYNC_POINT_CALLBACK("VersionSet::LogAndApply:WriteManifest", nullptr);
     if (!first_writer.edit_list.front()->IsColumnFamilyManipulation()) {
@@ -6756,9 +6762,13 @@ Status VersionSet::ProcessManifestWrites(
       TEST_SYNC_POINT("VersionSet::LogAndApply::ColumnFamilyDrop:2");
     }
 
-    LogFlush(db_options_->info_log);
+    if (!keep_mutex) {
+      LogFlush(db_options_->info_log);
+    }
     TEST_SYNC_POINT("VersionSet::LogAndApply:WriteManifestDone");
-    mu->Lock();
+    if (!keep_mutex) {
+      mu->Lock();
+    }
   }
 
   if (s.ok()) {
@@ -7171,8 +7181,28 @@ Status VersionSet::LogAndApplyImpl(
     return ProcessManifestWrites(writers, mu, dir_contains_current_file,
                                  new_descriptor_log, new_cf_options,
                                  new_cf_options_are_sanitized, read_options,
-                                 write_options);
+                                 write_options, /*keep_mutex=*/false);
   }
+}
+
+Status VersionSet::LogAndApplyWithMutexHeld(
+    ColumnFamilyData* cfd, const ReadOptions& read_options,
+    const WriteOptions& write_options, VersionEdit* edit, InstrumentedMutex* mu,
+    FSDirectory* dir_contains_current_file) {
+  mu->AssertHeld();
+  if (HasPendingManifestWrites()) {
+    return Status::TryAgain("A MANIFEST install is in progress");
+  }
+  const autovector<VersionEdit*> edit_list{edit};
+  std::deque<ManifestWriter> writers;
+  writers.emplace_back(mu, cfd, edit_list,
+                       std::function<void(const Status&)>{});
+  manifest_writers_.push_back(&writers.front());
+  return ProcessManifestWrites(writers, mu, dir_contains_current_file,
+                               /*new_descriptor_log=*/false, nullptr,
+                               /*new_cf_options_are_sanitized=*/false,
+                               read_options, write_options,
+                               /*keep_mutex=*/true);
 }
 
 void VersionSet::LogAndApplyCFHelper(VersionEdit* edit,

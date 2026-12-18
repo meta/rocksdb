@@ -19,7 +19,9 @@
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
 #include "options/options_helper.h"
+#include "table/block_based/block.h"
 #include "table/merging_iterator.h"
+#include "table/meta_blocks.h"
 #include "table/prepared_file_info.h"
 #include "table/sst_file_writer_collectors.h"
 #include "table/table_builder.h"
@@ -924,19 +926,8 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
           file, &assigned_seqno, prev_batch_uppermost_level);
     }
 
-    // Modify the smallest/largest internal key to include the sequence number
-    // that we just learned. Only overwrite sequence number zero. There could
-    // be a nonzero sequence number already to indicate a range tombstone's
-    // exclusive endpoint.
-    ParsedInternalKey smallest_parsed;
-    ParsedInternalKey largest_parsed;
     if (status.ok()) {
-      status = ParseInternalKey(*(file->smallest_internal_key.rep()),
-                                &smallest_parsed, false /* log_err_key */);
-    }
-    if (status.ok()) {
-      status = ParseInternalKey(*(file->largest_internal_key.rep()),
-                                &largest_parsed, false /* log_err_key */);
+      status = UpdateIngestedFileBoundaries(*file, assigned_seqno);
     }
     if (!status.ok()) {
       ROCKS_LOG_WARN(db_options_.info_log, "Failed to parse internal key: %s",
@@ -950,15 +941,6 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
           "An ingested file overlaps with existing data in the DB and has been "
           "assigned a non-zero sequence number, which is not allowed when "
           "'allow_db_generated_files' is enabled.");
-    }
-
-    if (smallest_parsed.sequence == 0 && assigned_seqno != 0) {
-      UpdateInternalKey(file->smallest_internal_key.rep(), assigned_seqno,
-                        smallest_parsed.type);
-    }
-    if (largest_parsed.sequence == 0 && assigned_seqno != 0) {
-      UpdateInternalKey(file->largest_internal_key.rep(), assigned_seqno,
-                        largest_parsed.type);
     }
 
     status = AssignGlobalSeqnoForIngestedFile(file, assigned_seqno);
@@ -977,24 +959,6 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
     }
     max_assigned_seqno_ = std::max(max_assigned_seqno_, assigned_seqno);
 
-    int64_t temp_current_time = 0;
-    uint64_t current_time = 0;
-    if (clock_->GetCurrentTime(&temp_current_time).ok()) {
-      current_time = static_cast<uint64_t>(temp_current_time);
-    }
-    uint64_t file_creation_time = kUnknownFileCreationTime;
-    uint64_t oldest_ancestor_time = kUnknownOldestAncestorTime;
-    ResolveExternalFileTimes(
-        file->external_file_path, file->table_properties.file_creation_time,
-        file->table_properties.oldest_ancestor_time, current_time,
-        db_options_.info_log.get(), &file_creation_time, &oldest_ancestor_time);
-    uint64_t tail_size = FileMetaData::CalculateTailSize(
-        file->fd.GetFileSize(), file->table_properties);
-
-    bool marked_for_compaction =
-        file->table_properties.num_range_deletions == 1 &&
-        (file->table_properties.num_entries ==
-         file->table_properties.num_range_deletions);
     SequenceNumber smallest_seqno = file->assigned_seqno;
     SequenceNumber largest_seqno = file->assigned_seqno;
     if (ingestion_options_.allow_db_generated_files) {
@@ -1005,63 +969,596 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
       largest_seqno = file->largest_seqno;
       max_assigned_seqno_ = std::max(max_assigned_seqno_, file->largest_seqno);
     }
-    FileMetaData f_metadata(
-        file->fd.GetNumber(), file->fd.GetPathId(), file->fd.GetFileSize(),
-        file->smallest_internal_key, file->largest_internal_key, smallest_seqno,
-        largest_seqno, false, file->file_temperature, kInvalidBlobFileNumber,
-        oldest_ancestor_time, file_creation_time,
-        ingestion_options_.ingest_behind
-            ? kReservedEpochNumberForFileIngestedBehind
-            : cfd_->NewEpochNumber(),  // orders files ingested to L0
-        file->file_checksum, file->file_checksum_func_name, file->unique_id, 0,
-        tail_size, file->user_defined_timestamps_persisted, "", "");
-    f_metadata.temperature = file->file_temperature;
-    f_metadata.marked_for_compaction = marked_for_compaction;
-    f_metadata.db_ownership_start_time = file->db_ownership_start_time;
-    f_metadata.data_file_provenance =
-        DataFileProvenanceForOrigin(DataFileProvenance::Origin::kIngestion);
-    f_metadata.skip_index_and_filter_blocks_prefetch =
-        !file->prefetch_lmax_index_and_filter_blocks &&
-        file->picked_level == cfd_->NumberLevels() - 1;
-    // Extract min/max timestamps from table properties for UDT support.
-    // This ensures ingested files have proper timestamp ranges in FileMetaData,
-    // similar to files created by flush and compaction.
-    ExtractTimestampFromTableProperties(file->table_properties, &f_metadata);
-    // Retrieve file open metadata for fast SST open
-    if (mutable_db_options_.fast_sst_open) {
-      std::unique_ptr<FSRandomAccessFile> readable_file;
-      FileOptions fopts{env_options_};
-      fopts.file_checksum = f_metadata.file_checksum;
-      fopts.file_checksum_func_name = f_metadata.file_checksum_func_name;
-      IOStatus io_s = fs_->NewRandomAccessFile(file->internal_file_path, fopts,
-                                               &readable_file, nullptr);
-      if (io_s.ok()) {
-        io_s =
-            readable_file->GetFileOpenMetadata(&f_metadata.file_open_metadata);
-        if (io_s.ok() && !f_metadata.file_open_metadata.empty() &&
-            f_metadata.file_open_metadata.size() <=
-                FSRandomAccessFile::kMaxFileOpenMetadataSize) {
-          RecordTick(db_options_.stats, FILE_OPEN_METADATA_RETRIEVED);
-        } else {
-          if (io_s.ok() && f_metadata.file_open_metadata.size() >
-                               FSRandomAccessFile::kMaxFileOpenMetadataSize) {
-            ROCKS_LOG_WARN(db_options_.info_log,
-                           "File open metadata for %s too large (%zu bytes), "
-                           "ignoring",
-                           file->internal_file_path.c_str(),
-                           f_metadata.file_open_metadata.size());
-          }
-          f_metadata.file_open_metadata.clear();
-        }
-      }
-    }
-    edit_.AddFile(file->picked_level, f_metadata);
+    AddIngestedFileToEdit(*file, smallest_seqno, largest_seqno);
 
     *batch_uppermost_level =
         std::min(*batch_uppermost_level, file->picked_level);
   }
 
   return Status::OK();
+}
+
+Status ExternalSstFileIngestionJob::UpdateIngestedFileBoundaries(
+    IngestedFileInfo& input, SequenceNumber seqno) {
+  IngestedFileInfo* file = &input;
+  // Modify the smallest/largest internal key to include the sequence number
+  // that we just learned. Only overwrite sequence number zero. There could
+  // be a nonzero sequence number already to indicate a range tombstone's
+  // exclusive endpoint.
+  Status status;
+  ParsedInternalKey smallest_parsed;
+  ParsedInternalKey largest_parsed;
+  status = ParseInternalKey(file->smallest_internal_key.Encode(),
+                            &smallest_parsed, false /* log_err_key */);
+  if (status.ok()) {
+    status = ParseInternalKey(*(file->largest_internal_key.rep()),
+                              &largest_parsed, false /* log_err_key */);
+  }
+  if (!status.ok()) {
+    return status;
+  }
+  if (smallest_parsed.sequence == 0 && seqno != 0) {
+    UpdateInternalKey(file->smallest_internal_key.rep(), seqno,
+                      smallest_parsed.type);
+  }
+  if (largest_parsed.sequence == 0 && seqno != 0) {
+    UpdateInternalKey(file->largest_internal_key.rep(), seqno,
+                      largest_parsed.type);
+  }
+
+  return Status::OK();
+}
+
+void ExternalSstFileIngestionJob::AddIngestedFileToEdit(
+    const IngestedFileInfo& input, SequenceNumber smallest_seqno,
+    SequenceNumber largest_seqno) {
+  const IngestedFileInfo* file = &input;
+  int64_t temp_current_time = 0;
+  uint64_t current_time = 0;
+  if (clock_->GetCurrentTime(&temp_current_time).ok()) {
+    current_time = static_cast<uint64_t>(temp_current_time);
+  }
+  uint64_t file_creation_time = kUnknownFileCreationTime;
+  uint64_t oldest_ancestor_time = kUnknownOldestAncestorTime;
+  ResolveExternalFileTimes(
+      file->external_file_path, file->table_properties.file_creation_time,
+      file->table_properties.oldest_ancestor_time, current_time,
+      db_options_.info_log.get(), &file_creation_time, &oldest_ancestor_time);
+  uint64_t tail_size = FileMetaData::CalculateTailSize(file->fd.GetFileSize(),
+                                                       file->table_properties);
+
+  bool marked_for_compaction =
+      file->table_properties.num_range_deletions == 1 &&
+      (file->table_properties.num_entries ==
+       file->table_properties.num_range_deletions);
+  FileMetaData f_metadata(
+      file->fd.GetNumber(), file->fd.GetPathId(), file->fd.GetFileSize(),
+      file->smallest_internal_key, file->largest_internal_key, smallest_seqno,
+      largest_seqno, false, file->file_temperature, kInvalidBlobFileNumber,
+      oldest_ancestor_time, file_creation_time,
+      ingestion_options_.ingest_behind
+          ? kReservedEpochNumberForFileIngestedBehind
+          : cfd_->NewEpochNumber(),  // orders files ingested to L0
+      file->file_checksum, file->file_checksum_func_name, file->unique_id, 0,
+      tail_size, file->user_defined_timestamps_persisted, "", "");
+  f_metadata.temperature = file->file_temperature;
+  f_metadata.marked_for_compaction = marked_for_compaction;
+  f_metadata.db_ownership_start_time = file->db_ownership_start_time;
+  f_metadata.data_file_provenance =
+      DataFileProvenanceForOrigin(DataFileProvenance::Origin::kIngestion);
+  f_metadata.skip_index_and_filter_blocks_prefetch =
+      !file->prefetch_lmax_index_and_filter_blocks &&
+      file->picked_level == cfd_->NumberLevels() - 1;
+  // Extract min/max timestamps from table properties for UDT support.
+  // This ensures ingested files have proper timestamp ranges in FileMetaData,
+  // similar to files created by flush and compaction.
+  ExtractTimestampFromTableProperties(file->table_properties, &f_metadata);
+  // Retrieve file open metadata for fast SST open
+  if (mutable_db_options_.fast_sst_open) {
+    std::unique_ptr<FSRandomAccessFile> readable_file;
+    FileOptions fopts{env_options_};
+    fopts.file_checksum = f_metadata.file_checksum;
+    fopts.file_checksum_func_name = f_metadata.file_checksum_func_name;
+    IOStatus io_s = fs_->NewRandomAccessFile(file->internal_file_path, fopts,
+                                             &readable_file, nullptr);
+    if (io_s.ok()) {
+      io_s = readable_file->GetFileOpenMetadata(&f_metadata.file_open_metadata);
+      if (io_s.ok() && !f_metadata.file_open_metadata.empty() &&
+          f_metadata.file_open_metadata.size() <=
+              FSRandomAccessFile::kMaxFileOpenMetadataSize) {
+        RecordTick(db_options_.stats, FILE_OPEN_METADATA_RETRIEVED);
+      } else {
+        if (io_s.ok() && f_metadata.file_open_metadata.size() >
+                             FSRandomAccessFile::kMaxFileOpenMetadataSize) {
+          ROCKS_LOG_WARN(db_options_.info_log,
+                         "File open metadata for %s too large (%zu bytes), "
+                         "ignoring",
+                         file->internal_file_path.c_str(),
+                         f_metadata.file_open_metadata.size());
+        }
+        f_metadata.file_open_metadata.clear();
+      }
+    }
+  }
+  edit_.AddFile(file->picked_level, f_metadata);
+}
+
+namespace {
+
+bool LsmEditContains(const Comparator& cmp, const RangeOpt& range,
+                     const Slice& smallest, const Slice& largest) {
+  return !range.start || (cmp.Compare(smallest, *range.start) >= 0 &&
+                          cmp.Compare(largest, *range.limit) < 0);
+}
+
+bool LsmEditOverlaps(const Comparator& cmp, const KeyRangeInfo& lhs,
+                     const InternalKey& smallest, const InternalKey& largest) {
+  return cmp.Compare(lhs.smallest_internal_key.user_key(),
+                     largest.user_key()) <= 0 &&
+         cmp.Compare(lhs.largest_internal_key.user_key(),
+                     smallest.user_key()) >= 0;
+}
+
+// The LSM edit contract uses inclusive file bounds, including an SST whose
+// largest boundary is an exclusive range tombstone sentinel. Nonzero levels
+// are sorted by key, so start at the first file ending at or after `first`.
+// L0 is ordered by age and requires a scan.
+template <typename Visit>
+Status VisitLsmEditOverlaps(const VersionStorageInfo& storage,
+                            const Comparator& cmp, int level,
+                            const Slice& first, const Slice& last,
+                            Visit visit) {
+  const std::vector<FileMetaData*>& files = storage.LevelFiles(level);
+  std::vector<FileMetaData*>::const_iterator it = files.begin();
+  if (level > 0) {
+    it = std::lower_bound(it, files.end(), first,
+                          [&](const FileMetaData* f, const Slice& key) {
+                            return cmp.Compare(f->largest.user_key(), key) < 0;
+                          });
+  }
+  for (; it != files.end(); ++it) {
+    const FileMetaData& file = **it;
+    if (cmp.Compare(file.smallest.user_key(), last) > 0) {
+      if (level > 0) {
+        break;
+      }
+      continue;
+    }
+    if (level == 0 && cmp.Compare(file.largest.user_key(), first) < 0) {
+      continue;
+    }
+    Status s = visit(file);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
+template <typename Visit>
+Status VisitLsmEditRangeFiles(const VersionStorageInfo& storage,
+                              const Comparator& cmp, const RangeOpt& range,
+                              Visit visit) {
+  assert(range.start && range.limit);
+  for (int level = 0; level < storage.num_levels(); ++level) {
+    Status s = VisitLsmEditOverlaps(
+        storage, cmp, level, *range.start, *range.limit,
+        [&](const FileMetaData& file) {
+          // VisitLsmEditOverlaps uses inclusive bounds; the edit's limit is
+          // exclusive.
+          if (cmp.Compare(file.smallest.user_key(), *range.limit) >= 0) {
+            return Status::OK();
+          }
+          return visit(level, file);
+        });
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
+Status LsmEditHasRangeTombstones(const FileMetaData& file,
+                                 const ImmutableOptions& options,
+                                 const EnvOptions& env_options,
+                                 const ReadOptions& read_options,
+                                 bool* has_tombstones) {
+  const std::string path =
+      TableFileName(options.cf_paths, file.fd.GetNumber(), file.fd.GetPathId());
+  FileOptions file_options(env_options);
+  file_options.file_checksum = file.file_checksum;
+  file_options.file_checksum_func_name = file.file_checksum_func_name;
+  std::unique_ptr<FSRandomAccessFile> sst;
+  Status s = options.fs->NewRandomAccessFile(path, file_options, &sst, nullptr);
+  if (!s.ok()) {
+    return s;
+  }
+  RandomAccessFileReader reader(std::move(sst), path, options.clock);
+  BlockContents contents;
+  s = ReadMetaIndexBlockInFile(&reader, file.fd.GetFileSize(),
+                               Footer::kNullTableMagicNumber, options,
+                               read_options, &contents);
+  if (!s.ok()) {
+    return s;
+  }
+  // Check for the block itself. A zero stats counter is not proof of absence.
+  Block metaindex(std::move(contents));
+  std::unique_ptr<InternalIterator> iter(metaindex.NewMetaIterator());
+  BlockHandle range_deletion;
+  s = FindOptionalMetaBlock(iter.get(), kRangeDelBlockName, &range_deletion);
+  if (s.ok()) {
+    *has_tombstones = !range_deletion.IsNull();
+  }
+  return s;
+}
+
+struct LsmEditSequenceBounds {
+  // Inclusive bounds for every record in the incoming SST. Reserve the
+  // maximum sequence number for RocksDB's sentinels.
+  SequenceNumber min = 0;
+  SequenceNumber max = kMaxSequenceNumber - 1;
+
+  void Constrain(int level, int other_level, SequenceNumber smallest,
+                 SequenceNumber largest) {
+    if (other_level < level) {
+      if (smallest == 0) {
+        min = kMaxSequenceNumber;
+      } else {
+        max = std::min(max, smallest - 1);
+      }
+    } else {
+      min = std::max(min, largest + 1);
+    }
+  }
+};
+
+}  // namespace
+
+Status ExternalSstFileIngestionJob::PrepareLsmEditInputPlacement(
+    const LsmEdit& edit) {
+  LsmEditPreparation& preparation = *lsm_edit_preparation_;
+  preparation.inputs.resize(files_to_ingest_.size());
+  preparation.deepest_first.reserve(files_to_ingest_.size());
+  std::vector<std::vector<size_t>> levels(cfd_->NumberLevels());
+  for (size_t i = 0; i < files_to_ingest_.size(); ++i) {
+    levels[edit.add_files[i].level].push_back(i);
+  }
+  for (size_t level = levels.size(); level-- > 0;) {
+    std::vector<size_t>& indices = levels[level];
+    // Record install order before sorting this index list for overlap checks.
+    preparation.deepest_first.insert(preparation.deepest_first.end(),
+                                     indices.begin(), indices.end());
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+      return ucmp_->Compare(
+                 files_to_ingest_[a].smallest_internal_key.user_key(),
+                 files_to_ingest_[b].smallest_internal_key.user_key()) < 0;
+    });
+    for (size_t i = 1; i < indices.size(); ++i) {
+      const IngestedFileInfo& prev = files_to_ingest_[indices[i - 1]];
+      const IngestedFileInfo& next = files_to_ingest_[indices[i]];
+      if (ucmp_->Compare(prev.largest_internal_key.user_key(),
+                         next.smallest_internal_key.user_key()) >= 0) {
+        return Status::InvalidArgument("LSM edit inputs overlap at one level");
+      }
+    }
+  }
+
+  // Merge-walk each pair of levels. The intervals within each level are
+  // disjoint, so each walk and its stored overlap indices are linear in the
+  // two lists' sizes. The plan uses O(inputs * levels) indices, not
+  // O(inputs^2).
+  for (size_t upper = 0; upper < levels.size(); ++upper) {
+    const std::vector<size_t>& shallower = levels[upper];
+    if (shallower.empty()) {
+      continue;
+    }
+    for (size_t lower = upper + 1; lower < levels.size(); ++lower) {
+      const std::vector<size_t>& deeper = levels[lower];
+      size_t j = 0;
+      size_t k = 0;
+      while (j < shallower.size() && k < deeper.size()) {
+        const size_t shallow_index = shallower[j];
+        const size_t deep_index = deeper[k];
+        const IngestedFileInfo& shallow_file = files_to_ingest_[shallow_index];
+        const IngestedFileInfo& deep_file = files_to_ingest_[deep_index];
+        if (LsmEditOverlaps(*ucmp_, deep_file,
+                            shallow_file.smallest_internal_key,
+                            shallow_file.largest_internal_key)) {
+          preparation.inputs[shallow_index].deeper_overlaps.push_back(
+              deep_index);
+          LsmEditInputPlacement& deep_input = preparation.inputs[deep_index];
+          deep_input.has_shallower_overlap = true;
+          if (shallow_file.IsDbGenerated()) {
+            if (shallow_file.smallest_seqno == 0) {
+              return Status::InvalidArgument(
+                  "An overlapping LSM edit input cannot be older than sequence "
+                  "zero");
+            }
+            deep_input.max_seqno =
+                std::min(deep_input.max_seqno, shallow_file.smallest_seqno - 1);
+          }
+        }
+        const int ends =
+            ucmp_->Compare(shallow_file.largest_internal_key.user_key(),
+                           deep_file.largest_internal_key.user_key());
+        if (ends <= 0) {
+          ++j;
+        }
+        if (ends >= 0) {
+          ++k;
+        }
+      }
+    }
+  }
+  return Status::OK();
+}
+
+Status ExternalSstFileIngestionJob::ValidateLsmEditInputs(const LsmEdit& edit,
+                                                          SuperVersion* sv) {
+  for (IngestedFileInfo& file : files_to_ingest_) {
+    if (file.num_range_deletions != 0 ||
+        (!file.IsDbGenerated() &&
+         (file.version != 2 || file.original_seqno != 0))) {
+      return Status::NotSupported(
+          "LSM edits require point records in a DB SST or an unstamped V2 SST");
+    }
+    if (!LsmEditContains(*ucmp_, edit.range,
+                         file.smallest_internal_key.user_key(),
+                         file.largest_internal_key.user_key())) {
+      return Status::InvalidArgument("LSM edit input is outside the range");
+    }
+    std::unique_ptr<TableReader> reader;
+    Status s = ResetTableReader(file.internal_file_path, file.fd.GetNumber(),
+                                file.user_defined_timestamps_persisted, sv,
+                                &file, &reader);
+    if (!s.ok()) {
+      return s;
+    }
+    ReadOptions ro;
+    ro.total_order_seek = true;
+    ro.fill_cache = false;
+    std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+        ro, sv->mutable_cf_options.prefix_extractor.get(), nullptr,
+        /*skip_filters=*/true, TableReaderCaller::kExternalSSTIngestion));
+    SequenceNumber smallest = kMaxSequenceNumber;
+    SequenceNumber largest = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ParsedInternalKey key;
+      s = ParseInternalKey(iter->key(), &key, false /* log_err_key */);
+      if (!s.ok()) {
+        return s;
+      }
+      if (key.type != kTypeValue && key.type != kTypeDeletion) {
+        return Status::NotSupported("LSM edits only support puts and deletes");
+      }
+      if (key.sequence >= kMaxSequenceNumber ||
+          (file.version == 2 && key.sequence != 0)) {
+        return Status::InvalidArgument("Invalid sequence in LSM edit input");
+      }
+      smallest = std::min(smallest, key.sequence);
+      largest = std::max(largest, key.sequence);
+    }
+    s = iter->status();
+    if (!s.ok()) {
+      return s;
+    }
+    if (smallest == kMaxSequenceNumber) {
+      return Status::InvalidArgument("Empty LSM edit input");
+    }
+    file.smallest_seqno = smallest;
+    file.largest_seqno = largest;
+  }
+
+  assert(!lsm_edit_preparation_);
+  lsm_edit_preparation_ = std::make_unique<LsmEditPreparation>();
+  Status placement = PrepareLsmEditInputPlacement(edit);
+  if (!placement.ok()) {
+    return placement;
+  }
+
+  const VersionStorageInfo& storage = *sv->current->storage_info();
+  if (edit.deletion_mode == LsmEditDeletionMode::kFilesInRange) {
+    // Record exactly which files we are allowed to remove. A flush or
+    // compaction after this Version was acquired must not widen the deletion.
+    Status s = VisitLsmEditRangeFiles(
+        storage, *ucmp_, edit.range, [&](int level, const FileMetaData& file) {
+          if (!LsmEditContains(*ucmp_, edit.range, file.smallest.user_key(),
+                               file.largest.user_key())) {
+            return Status::InvalidArgument(
+                "An SST straddles the LSM edit range");
+          }
+          edit_.DeleteFile(level, file.fd.GetNumber());
+          return Status::OK();
+        });
+    if (!s.ok()) {
+      return s;
+    }
+    if (files_to_ingest_.empty() && edit_.GetDeletedFiles().empty()) {
+      return Status::InvalidArgument("LSM edit has no SSTs to add or delete");
+    }
+    return Status::OK();
+  }
+
+  // Explicit edits may retain files that cover the incoming key bounds.
+  UnorderedSet<uint64_t> removed;
+  removed.reserve(edit.delete_files.size());
+  for (const LsmEditFileDeletion& file : edit.delete_files) {
+    removed.insert(file.file_number);
+  }
+  UnorderedMap<uint64_t, bool>& range_tombstone_free =
+      lsm_edit_preparation_->range_tombstone_free;
+  ReadOptions ro;
+  ro.fill_cache = false;
+  for (size_t i = 0; i < files_to_ingest_.size(); ++i) {
+    const IngestedFileInfo& input = files_to_ingest_[i];
+    const int target_level = edit.add_files[i].level;
+    for (int level = 0; level <= target_level; ++level) {
+      Status s = VisitLsmEditOverlaps(
+          storage, *ucmp_, level, input.smallest_internal_key.user_key(),
+          input.largest_internal_key.user_key(), [&](const FileMetaData& live) {
+            const uint64_t number = live.fd.GetNumber();
+            if (removed.count(number) != 0) {
+              return Status::OK();
+            }
+            if (level == target_level) {
+              return Status::InvalidArgument(
+                  "LSM edit overlaps an SST at its level");
+            }
+            if (range_tombstone_free.count(number) != 0) {
+              return Status::OK();
+            }
+            bool has_tombstones = false;
+            Status probe = LsmEditHasRangeTombstones(
+                live, cfd_->ioptions(), env_options_, ro, &has_tombstones);
+            if (probe.ok()) {
+              range_tombstone_free.emplace(number, !has_tombstones);
+            }
+            return probe;
+          });
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  return Status::OK();
+}
+
+Status ExternalSstFileIngestionJob::RunLsmEdit(const LsmEdit& spec) {
+  const VersionStorageInfo* storage = cfd_->current()->storage_info();
+  edit_.SetColumnFamily(cfd_->GetID());
+  const auto& deleted = edit_.GetDeletedFiles();
+  const bool replace_range =
+      spec.deletion_mode == LsmEditDeletionMode::kFilesInRange;
+  if (!replace_range) {
+    for (const LsmEditFileDeletion& request : spec.delete_files) {
+      const VersionStorageInfo::FileLocation location =
+          storage->GetFileLocation(request.file_number);
+      if (!location.IsValid() || location.GetLevel() != request.level) {
+        return Status::TryAgain("LSM edit deletion is no longer at that level");
+      }
+      const FileMetaData* file =
+          storage->LevelFiles(request.level)[location.GetPosition()];
+      if (!LsmEditContains(*ucmp_, spec.range, file->smallest.user_key(),
+                           file->largest.user_key())) {
+        return Status::InvalidArgument(
+            "LSM edit deletion is outside the range");
+      }
+      edit_.DeleteFile(request.level, request.file_number);
+    }
+  } else {
+    size_t matched = 0;
+    Status s = VisitLsmEditRangeFiles(
+        *storage, *ucmp_, spec.range, [&](int level, const FileMetaData& file) {
+          if (deleted.count({level, file.fd.GetNumber()}) == 0 ||
+              !LsmEditContains(*ucmp_, spec.range, file.smallest.user_key(),
+                               file.largest.user_key())) {
+            return Status::TryAgain("SSTs in the LSM edit range changed");
+          }
+          ++matched;
+          return Status::OK();
+        });
+    if (!s.ok()) {
+      return s;
+    }
+    if (matched != deleted.size()) {
+      return Status::TryAgain("SSTs in the LSM edit range changed");
+    }
+  }
+
+  const LsmEditPreparation& preparation = *lsm_edit_preparation_;
+  // All inputs to a range replacement lie within the checked range, so no
+  // retained SST can overlap them.
+  const int live_levels_to_check = replace_range ? 0 : storage->num_levels();
+  for (size_t index : preparation.deepest_first) {
+    IngestedFileInfo& file = files_to_ingest_[index];
+    const int level = spec.add_files[index].level;
+    const LsmEditInputPlacement& input = preparation.inputs[index];
+    LsmEditSequenceBounds bounds;
+    bounds.max = input.max_seqno;
+    for (int other = 0; other < live_levels_to_check; ++other) {
+      Status s = VisitLsmEditOverlaps(
+          *storage, *ucmp_, other, file.smallest_internal_key.user_key(),
+          file.largest_internal_key.user_key(), [&](const FileMetaData& live) {
+            const uint64_t number = live.fd.GetNumber();
+            if (deleted.count({other, number}) != 0) {
+              return Status::OK();
+            }
+            if (level == other) {
+              return Status::TryAgain(
+                  "An SST at the target level now overlaps the LSM edit");
+            }
+            if (other < level) {
+              // A range tombstone made by an earlier read can cover newly
+              // imported older keys, even after conversion is disabled.
+              const UnorderedMap<uint64_t, bool>::const_iterator checked =
+                  preparation.range_tombstone_free.find(number);
+              if (checked == preparation.range_tombstone_free.end()) {
+                return Status::TryAgain(
+                    "An unchecked shallower SST overlaps the LSM edit");
+              }
+              if (!checked->second) {
+                return Status::NotSupported(
+                    "An overlapping shallower SST may contain range "
+                    "tombstones");
+              }
+            }
+            if (live.fd.smallest_seqno > live.fd.largest_seqno ||
+                live.fd.largest_seqno >= kMaxSequenceNumber) {
+              return Status::NotSupported(
+                  "Unknown sequence bounds in a live SST");
+            }
+            bounds.Constrain(level, other, live.fd.smallest_seqno,
+                             live.fd.largest_seqno);
+            return Status::OK();
+          });
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    // Deeper overlapping inputs have already been assigned sequences.
+    for (size_t i : input.deeper_overlaps) {
+      bounds.min = std::max(bounds.min, files_to_ingest_[i].largest_seqno + 1);
+    }
+    if (file.version == 2) {
+      // Use the first slot in a bounded gap. When the file is the highest
+      // overlapping input and has no upper bound, prefer a fresh sequence.
+      SequenceNumber seq = bounds.min;
+      const SequenceNumber last = versions_->LastSequence();
+      if (!input.has_shallower_overlap &&
+          bounds.max == kMaxSequenceNumber - 1 && last < bounds.max) {
+        seq = std::max(seq, last + 1);
+      }
+      if (seq > bounds.max) {
+        return Status::InvalidArgument(
+            "No sequence fits the declared LSM level");
+      }
+      Status s = UpdateIngestedFileBoundaries(file, seq);
+      if (!s.ok()) {
+        return s;
+      }
+      file.assigned_seqno = seq;
+      file.smallest_seqno = seq;
+      file.largest_seqno = seq;
+    } else if (file.smallest_seqno < bounds.min ||
+               file.largest_seqno > bounds.max) {
+      return Status::InvalidArgument(
+          "Preserved sequence numbers do not fit the declared LSM level");
+    }
+    file.picked_level = level;
+    max_assigned_seqno_ = std::max(max_assigned_seqno_, file.largest_seqno);
+    AddIngestedFileToEdit(file, file.smallest_seqno, file.largest_seqno);
+  }
+  return Status::OK();
+}
+
+void ExternalSstFileIngestionJob::PreserveQuarantinedLsmEditFiles(
+    const autovector<uint64_t>& files) {
+  for (IngestedFileInfo& file : files_to_ingest_) {
+    if (std::find(files.begin(), files.end(), file.fd.GetNumber()) !=
+        files.end()) {
+      file.internal_file_path.clear();
+    }
+  }
 }
 
 void ExternalSstFileIngestionJob::CreateEquivalentFileIngestingCompactions() {
