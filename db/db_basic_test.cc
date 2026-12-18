@@ -6926,6 +6926,32 @@ TEST_F(DBBasicTest, DisableTrackWal) {
   Close();
 }
 
+TEST_F(DBBasicTest, ReadOnlyOpenWithTrackedWalsAndTrackingDisabled) {
+  // A read-only open with WAL tracking disabled leaves the WALs that the
+  // MANIFEST tracks for the next writable open to clear.
+  Options options = CurrentOptions();
+  options.avoid_flush_during_shutdown = true;
+  options.track_and_verify_wals_in_manifest = true;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // Leave "k" only in a closed, synced WAL, which the MANIFEST tracks
+  ASSERT_OK(Put(0, "k", "v"));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Put(1, "x", "y"));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Flush(1));
+  ASSERT_FALSE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
+  Close();
+
+  options.track_and_verify_wals_in_manifest = false;
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ("v", Get("k"));
+  Close();
+
+  ReopenWithColumnFamilies({"default", "pikachu"}, options);
+  ASSERT_TRUE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
+  ASSERT_EQ("v", Get(0, "k"));
+}
+
 TEST_F(DBBasicTest, ManifestChecksumMismatch) {
   Options options = CurrentOptions();
   DestroyAndReopen(options);
