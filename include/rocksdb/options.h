@@ -838,13 +838,15 @@ struct DBOptions {
   // Requested maximum number of threads in the shared read I/O executor, used
   // only by asynchronous reads (e.g. GetAsync, MultiGetAsync, CoroDB::CoGet,
   // CoroDB::CoMultiGet). Opening a DB or SstFileReader with a positive value
-  // creates the executor or grows it to this size, but never shrinks it. 0
-  // leaves the executor unchanged: until a DB or SstFileReader in the process
-  // opens with a positive value, the default FileSystem has no executor,
-  // starts no read threads or event loops, and the asynchronous read APIs fall
-  // back to synchronous reads. Negative values are rejected. Not written to
-  // the OPTIONS file; loading an OPTIONS file sets it only when the file
-  // carries it, as files written by older releases do.
+  // creates the executor or grows it to this size, but never shrinks it; the
+  // application can shrink the default FileSystem's executor, a
+  // folly::IOThreadPoolExecutor returned by FileSystem::GetReadExecutor(),
+  // with setNumThreads(). 0 leaves the executor unchanged: until a DB or
+  // SstFileReader in the process opens with a positive value, the default
+  // FileSystem has no executor, starts no read threads or event loops, and the
+  // asynchronous read APIs fall back to synchronous reads. Negative values are
+  // rejected. Not written to the OPTIONS file; loading an OPTIONS file sets it
+  // only when the file carries it, as files written by older releases do.
   //
   // Default: 0
   int read_io_executor_threads = 0;

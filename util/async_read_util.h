@@ -6,6 +6,7 @@
 #pragma once
 
 #if defined(USE_COROUTINES)
+#include <exception>
 #include <utility>
 
 #include "folly/Executor.h"
@@ -25,38 +26,71 @@ inline folly::EventBase*& CurrentThreadReadEventBase() {
   return event_base;
 }
 
-// Returns the EventBase of `read_executor` to run a coroutine read on, or
-// nullptr without an executor: the calling thread's own EventBase when it is
-// a thread of `read_executor`, otherwise the one getEventBase() picks. Each
-// thread remembers its own EventBase, keyed by the executor pointer, so later
-// calls skip getEventBase(), which takes the executor's lock. This relies on
-// two FileSystem::GetReadExecutor() rules: each executor thread keeps running
-// the same EventBase until it exits, and the executor outlives those threads.
-inline folly::EventBase* PickReadEventBase(folly::IOExecutor* read_executor) {
-  struct OwnEventBase {
-    folly::IOExecutor* executor = nullptr;
-    folly::EventBase* event_base = nullptr;
-  };
-  static thread_local OwnEventBase own;
+// The read executor whose EventBase the calling thread runs, and that
+// EventBase, once PickReadEventBase() has found them. This relies on two
+// FileSystem::GetReadExecutor() rules: each executor thread keeps running the
+// same EventBase until it exits, and the executor outlives those threads.
+struct OwnReadEventBase {
+  folly::IOExecutor* executor = nullptr;
+  folly::EventBase* event_base = nullptr;
+};
+
+inline OwnReadEventBase& CurrentThreadOwnReadEventBase() {
+  static thread_local OwnReadEventBase own;
+  return own;
+}
+
+// Returns a keep-alive token for the EventBase of `read_executor` to run a
+// coroutine read on, or an empty token without one: the calling thread's own
+// EventBase when it is a thread of `read_executor`, otherwise one the executor
+// picks. A thread the executor stops runs the work added through the token
+// before it destroys the EventBase. The token is empty when the executor has
+// no threads, and on an executor thread outside its EventBase's loop.
+inline folly::Executor::KeepAlive<folly::EventBase> PickReadEventBase(
+    folly::IOExecutor* read_executor) {
   if (read_executor == nullptr) {
-    return nullptr;
+    return {};
   }
+  OwnReadEventBase& own = CurrentThreadOwnReadEventBase();
   if (own.executor == read_executor) {
-    return own.event_base;
+    // Outside the loop, a stopped thread is destroying its EventBase, which
+    // would not wait for a token taken now.
+    if (!own.event_base->inRunningEventBaseThread()) {
+      return {};
+    }
+    return folly::getKeepAliveToken(own.event_base);
   }
-  folly::EventBase* event_base = read_executor->getEventBase();
-  if (event_base != nullptr && event_base->inRunningEventBaseThread()) {
-    own = {read_executor, event_base};
+  // getEventBaseKeepAlive() takes the token together with the pick, so the
+  // EventBase cannot be destroyed in between. Public builds can pin a folly
+  // without it, where the token is taken after getEventBase() returns.
+  auto pick =
+      [](auto* executor) -> folly::Executor::KeepAlive<folly::EventBase> {
+    if constexpr (requires { executor->getEventBaseKeepAlive(); }) {
+      return executor->getEventBaseKeepAlive();
+    } else {
+      return folly::getKeepAliveToken(executor->getEventBase());
+    }
+  };
+  folly::Executor::KeepAlive<folly::EventBase> event_base;
+  try {
+    event_base = pick(read_executor);
+  } catch (const std::exception&) {
+    return {};
+  }
+  if (event_base && event_base->inRunningEventBaseThread()) {
+    own = {read_executor, event_base.get()};
   }
   return event_base;
 }
 
 // Starts `task` on `event_base`, inline when the call runs in its loop.
-inline void StartAsyncRead(folly::EventBase* event_base,
-                           folly::coro::Task<void> task) {
-  auto task_with_executor = folly::coro::co_withExecutor(
-      folly::Executor::getKeepAliveToken(event_base), std::move(task));
-  if (event_base->inRunningEventBaseThread()) {
+inline void StartAsyncRead(
+    folly::Executor::KeepAlive<folly::EventBase> event_base,
+    folly::coro::Task<void> task) {
+  const bool in_loop = event_base->inRunningEventBaseThread();
+  auto task_with_executor =
+      folly::coro::co_withExecutor(std::move(event_base), std::move(task));
+  if (in_loop) {
     std::move(task_with_executor).startInlineUnsafe([](auto&&) {});
   } else {
     std::move(task_with_executor).start([](auto&&) {});
