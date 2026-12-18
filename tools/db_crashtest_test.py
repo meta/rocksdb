@@ -1270,24 +1270,39 @@ class DBCrashTestTest(unittest.TestCase):
                     self.assertEqual(0, finalized[key], key)
                 self.assertEqual(0, finalized["test_secondary"])
 
-        params = self.build_params(
-            db_crashtest.default_params,
-            {
-                "blob_direct_write_v2": 1,
-                "use_blog_format_for_wals": 1,
-                "enable_blob_files": 1,
-                "enable_pipelined_write": 0,
-                "unordered_write": 0,
-                "two_write_queues": 0,
-                "manual_wal_flush_one_in": 0,
-                "enable_blob_direct_write": 0,
-                "experimental_mempurge_threshold": 0,
-                "sync_fault_injection": 1,
-            },
-        )
-        finalized = db_crashtest.finalize_and_sanitize(params)
-        self.assertEqual(1, finalized["blob_direct_write_v2"])
-        self.assertEqual(0, finalized["sync_fault_injection"])
+        # FaultInjectionTestFS serves unsynced data to random-access reads of
+        # the active blog WAL, so power-loss simulation stays on, also in an
+        # iteration that drew remote compaction (the default randomizes it).
+        for remote_compaction_worker_threads in [
+            0,
+            8,
+            db_crashtest.default_params["remote_compaction_worker_threads"],
+        ]:
+            with self.subTest(
+                remote_compaction_worker_threads=remote_compaction_worker_threads
+            ):
+                params = self.build_params(
+                    db_crashtest.default_params,
+                    {
+                        "blob_direct_write_v2": 1,
+                        "use_blog_format_for_wals": 1,
+                        "enable_blob_files": 1,
+                        "enable_pipelined_write": 0,
+                        "unordered_write": 0,
+                        "two_write_queues": 0,
+                        "manual_wal_flush_one_in": 0,
+                        "enable_blob_direct_write": 0,
+                        "experimental_mempurge_threshold": 0,
+                        "remote_compaction_worker_threads": (
+                            remote_compaction_worker_threads
+                        ),
+                        "sync_fault_injection": 1,
+                    },
+                )
+                finalized = db_crashtest.finalize_and_sanitize(params)
+                self.assertEqual(1, finalized["blob_direct_write_v2"])
+                self.assertEqual(0, finalized["remote_compaction_worker_threads"])
+                self.assertEqual(1, finalized["sync_fault_injection"])
 
     def test_finalize_blob_direct_write_v2_guard_precedes_remote_compaction(self):
         db_crashtest = self.load_db_crashtest()

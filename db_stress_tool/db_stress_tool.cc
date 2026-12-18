@@ -499,17 +499,6 @@ int db_stress_tool(int argc, char** argv) {
     return ReturnValidationError(
         "nooverwritepercent must not be 100 when using merge operands");
   }
-  // With sync_fault_injection, FaultInjectionTestFS keeps unsynced appends in
-  // memory, while reads of values separated into the active blog WAL need them
-  // in the file.
-  if (FLAGS_blob_direct_write_v2 &&
-      (FLAGS_enable_blob_files ||
-       FLAGS_allow_setting_blob_options_dynamically) &&
-      FLAGS_sync_fault_injection) {
-    return ReturnValidationError(
-        "blob_direct_write_v2 stress with blob files does not support "
-        "sync_fault_injection");
-  }
   // Allow once backups, checkpoints and secondary instances (also remote
   // compaction workers) handle blog WALs recorded as blob files.
   if (FLAGS_blob_direct_write_v2 &&
