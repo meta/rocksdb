@@ -1,0 +1,1 @@
+Fixed a bug where, after an external file ingestion failed because its MANIFEST write failed, RocksDB could delete the ingested SST files that the current MANIFEST still names, so that the next DB open fails.
