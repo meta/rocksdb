@@ -259,6 +259,11 @@ Status DBImpl::TEST_GetBGError() {
   return error_handler_.GetBGError();
 }
 
+Status DBImpl::TEST_GetRecoveryError() {
+  InstrumentedMutexLock l(&mutex_);
+  return error_handler_.GetRecoveryError();
+}
+
 void DBImpl::TEST_SetBGError(const IOStatus& error,
                              BackgroundErrorReason reason) {
   InstrumentedMutexLock l(&mutex_);

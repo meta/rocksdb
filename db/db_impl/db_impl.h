@@ -1636,6 +1636,9 @@ class DBImpl : public DB
   // Get the background error status
   Status TEST_GetBGError();
 
+  // Get the recovery error status
+  Status TEST_GetRecoveryError();
+
   void TEST_SetBGError(const IOStatus& error, BackgroundErrorReason reason);
 
   bool TEST_IsRecoveryInProgress();

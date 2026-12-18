@@ -197,9 +197,17 @@ class ErrorHandler {
   DBImpl* db_;
   const ImmutableDBOptions& db_options_;
   Status bg_error_;
-  // A separate Status variable used to record any errors during the
-  // recovery process from hard errors
+  // Records the first error observed during the current recovery attempt.
+  // Read by ClearBGError(), WaitForFlushMemTables(),
+  // AtomicFlushMemTablesToOutputFiles(), and RecoverFromRetryableBGIOError().
+  // Invariant once HandleKnownErrors() finishes listener notification:
+  // recovery_error_.severity() <= bg_error_.severity().
   IOStatus recovery_error_;
+  // Monotonically incremented under db_mutex_ on every write or reset of
+  // recovery_error_, so HandleKnownErrors() does not overwrite a newer
+  // recovery attempt's recovery_error_ after NotifyOnBackgroundError()
+  // releases and re-acquires db_mutex_.
+  uint64_t recovery_error_generation_ = 0;
   // The condition variable used with db_mutex during auto resume for time
   // wait.
   InstrumentedCondVar cv_;
