@@ -42,6 +42,7 @@ BlobFileCache::BlobFileCache(Cache* cache,
 
 Status BlobFileCache::GetBlobFileReader(
     const ReadOptions& read_options, const BlobFileOpenInfo& blob_file,
+    CompressionManager* configured_compression_manager,
     CacheHandleGuard<BlobFileReader>* blob_file_reader,
     bool allow_footer_skip_retry) {
   assert(blob_file_reader);
@@ -80,6 +81,7 @@ Status BlobFileCache::GetBlobFileReader(
 
   {
     Status s = OpenBlobFileReader(read_options, blob_file,
+                                  configured_compression_manager,
                                   allow_footer_skip_retry, &reader);
     if (!s.ok()) {
       ROCKS_LOG_WARN(immutable_options_->logger,
@@ -110,6 +112,7 @@ Status BlobFileCache::GetBlobFileReader(
 
 Status BlobFileCache::OpenBlobFileReaderUncached(
     const ReadOptions& read_options, const BlobFileOpenInfo& blob_file,
+    CompressionManager* configured_compression_manager,
     std::unique_ptr<BlobFileReader>* blob_file_reader,
     bool allow_footer_skip_retry) {
   assert(blob_file_reader);
@@ -119,6 +122,7 @@ Status BlobFileCache::OpenBlobFileReaderUncached(
   RecordTick(statistics, NO_FILE_OPENS);
 
   Status s = OpenBlobFileReader(read_options, blob_file,
+                                configured_compression_manager,
                                 allow_footer_skip_retry, blob_file_reader);
   if (!s.ok()) {
     RecordTick(statistics, NO_FILE_ERRORS);
@@ -155,6 +159,7 @@ void BlobFileCache::UnregisterBlobFileChecksum(uint64_t blob_file_number) {
 
 Status BlobFileCache::OpenBlobFileReader(
     const ReadOptions& read_options, const BlobFileOpenInfo& blob_file,
+    CompressionManager* configured_compression_manager,
     bool allow_footer_skip_retry,
     std::unique_ptr<BlobFileReader>* blob_file_reader) {
   assert(file_options_);
@@ -183,12 +188,14 @@ Status BlobFileCache::OpenBlobFileReader(
   Status s = BlobFileReader::Create(
       *immutable_options_, open_read_options, file_options, column_family_id_,
       blob_file_read_hist_, blob_file.file_number, io_tracer_,
+      configured_compression_manager,
       /*skip_footer_validation=*/false, blob_file_reader);
   if (!s.ok() && s.IsCorruption() && allow_footer_skip_retry) {
     blob_file_reader->reset();
     s = BlobFileReader::Create(
         *immutable_options_, open_read_options, file_options, column_family_id_,
         blob_file_read_hist_, blob_file.file_number, io_tracer_,
+        configured_compression_manager,
         /*skip_footer_validation=*/true, blob_file_reader);
   }
   return s;
