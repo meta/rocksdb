@@ -67,6 +67,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class BlobFetcher;
 class BlobFilePartitionManager;
+class BlogFileRegistry;
 struct FlushJobInfo;
 class MemTableIterator;
 class MergeContext;
@@ -402,6 +403,7 @@ class ReadOnlyMemTable {
     assert(refs_ >= 0);
     if (refs_ <= 0) {
       ReleaseProtectedSealedBlobFiles();
+      ReleaseProtectedBlogFiles();
       return this;
     }
     return nullptr;
@@ -416,6 +418,20 @@ class ReadOnlyMemTable {
   void ProtectSealedBlobFiles(
       const std::shared_ptr<BlobFilePartitionManager>& blob_partition_manager,
       const std::vector<uint64_t>& file_numbers);
+
+  // Takes references in `blog_file_registry` to the registered blog WAL files
+  // numbered in [min_file_number, max_file_number] until the memtable's final
+  // Unref(). Called when the memtable may stay readable after the WAL stops
+  // protecting the files it may hold BlobIndex entries into, for ranges that
+  // together cover them: its flush commits, or its column family is dropped.
+  // Repeated calls take no second reference to a file.
+  // REQUIRES: external synchronization to prevent simultaneous operations on
+  // the same MemTable.
+  void ProtectBlogFiles(BlogFileRegistry* blog_file_registry,
+                        uint64_t min_file_number, uint64_t max_file_number);
+  // Like the above, for the files among `file_numbers`.
+  void ProtectBlogFiles(BlogFileRegistry* blog_file_registry,
+                        const std::vector<uint64_t>& file_numbers);
 
   // Returns the edits area that is needed for flushing the memtable
   VersionEdit* GetEdits() { return &edit_; }
@@ -570,6 +586,20 @@ class ReadOnlyMemTable {
 
   bool IsMarkedForFlush() const { return marked_for_flush_.LoadRelaxed(); }
 
+  // Records that the memtable may hold an entry with a BlobIndex into a blog
+  // WAL file (blob_direct_write_v2). The write path sets it before inserting
+  // the entry, so a group that fails may leave it set, which costs one extra
+  // metering. Flush meters references, pins blog WAL files and declines
+  // MemPurge only for memtables where it is set.
+  void MarkReferencesBlogFiles() {
+    if (!references_blog_files_.LoadRelaxed()) {
+      references_blog_files_.StoreRelaxed(true);
+    }
+  }
+  bool ReferencesBlogFiles() const {
+    return references_blog_files_.LoadRelaxed();
+  }
+
  protected:
   friend class MemTableList;
 
@@ -600,12 +630,31 @@ class ReadOnlyMemTable {
   std::unique_ptr<FlushJobInfo> flush_job_info_;
 
   RelaxedAtomic<bool> marked_for_flush_{false};
+  RelaxedAtomic<bool> references_blog_files_{false};
 
  private:
   void ReleaseProtectedSealedBlobFiles();
+  void ReleaseProtectedBlogFiles();
+  // The set of protected_blog_files_, allocated if needed.
+  UnorderedSet<uint64_t>* ProtectedBlogFileNumbers(
+      BlogFileRegistry* blog_file_registry);
 
   std::shared_ptr<BlobFilePartitionManager> protected_blob_file_manager_;
   std::vector<uint64_t> protected_blob_file_numbers_;
+  // The blog WAL files this memtable references (ProtectBlogFiles()).
+  struct ProtectedBlogFiles {
+    // A member of the DBImpl, which outlives its memtables.
+    BlogFileRegistry* registry;
+    UnorderedSet<uint64_t> file_numbers;
+  };
+  // Allocated by the first ProtectBlogFiles(), so a memtable that references
+  // no blog WAL file pays only this pointer. 8 bytes per referenced file plus
+  // hash-set overhead; at most the registered blog WAL files from the column
+  // family's log number on: a flush protects, in each picked memtable that
+  // references blog WAL files, every file the whole flush metered (in a
+  // merged flush, the union over its memtables), and a column family drop
+  // protects the files from its log number on.
+  std::unique_ptr<ProtectedBlogFiles> protected_blog_files_;
 };
 
 class MemTable final : public ReadOnlyMemTable {

@@ -73,8 +73,7 @@ void WriteFooterlessBlobFile(const ImmutableOptions& immutable_options,
   constexpr bool use_fsync = false;
   constexpr bool do_flush = false;
   BlobLogWriter blob_log_writer(std::move(file_writer), immutable_options.clock,
-                                statistics, blob_file_number, use_fsync,
-                                do_flush);
+                                statistics, use_fsync, do_flush);
 
   constexpr bool has_ttl = false;
   constexpr ExpirationRange expiration_range;
@@ -515,6 +514,104 @@ TEST_F(ObsoleteFilesTest, SealedDirectWriteBlobFileIsKeptDuringPurge) {
   ASSERT_EQ(value, value1);
   ASSERT_FALSE(deleted);
   ASSERT_OK(env_->FileExists(sealed_blob_file_path));
+}
+
+// Blog-format blob files have no legacy footer. Obsolete ones are deleted
+// like legacy ones, at once and by the full purge of a reopen.
+TEST_F(ObsoleteFilesTest, ObsoleteBlogBlobFilesAreDeleted) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.enable_blob_files = true;
+  options.use_blog_format_for_blobs = true;
+  options.min_blob_size = 0;
+  options.enable_blob_garbage_collection = true;
+  options.blob_garbage_collection_age_cutoff = 1.0;
+  Destroy(options);
+  Reopen(options);
+
+  for (const char* value : {"value0", "value1"}) {
+    ASSERT_OK(Put("key", value));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_EQ(ListBlobFileNumbers(env_, dbname_).size(), 2);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  // The compaction's purge may still be running.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_EQ(GetBlobFileNumbers().size(), 1);
+  ASSERT_EQ(ListBlobFileNumbers(env_, dbname_), GetBlobFileNumbers());
+
+  Reopen(options);
+  ASSERT_EQ(ListBlobFileNumbers(env_, dbname_), GetBlobFileNumbers());
+  ASSERT_EQ(Get("key"), "value1");
+}
+
+// With blob direct write and blog-format blob files, a full scan that finds
+// an unreferenced blob file no manager tracks (as it finds a file that was
+// just created) keeps it while it is unsealed and deletes it once sealed.
+TEST_F(ObsoleteFilesTest, UntrackedBlogDirectWriteBlobFileKeptUntilSealed) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.use_blog_format_for_blobs = true;
+  options.allow_concurrent_memtable_write = false;
+  options.blob_direct_write_partitions = 1;
+  options.min_blob_size = 16;
+  options.blob_file_size = 200;
+  Destroy(options);
+  Reopen(options);
+
+  const std::string value1(128, 'a');
+  const std::string value2(128, 'b');
+  ASSERT_OK(Put("blob_key_1", value1));
+  ASSERT_OK(Put("blob_key_2", value2));
+
+  // The first file was sealed when the second write rotated to a new one.
+  const std::vector<uint64_t> blob_file_numbers =
+      ListBlobFileNumbers(env_, dbname_);
+  ASSERT_EQ(blob_file_numbers.size(), 2U);
+  // Copies below the next file number, which no manager tracks.
+  const std::string sealed_path = BlobFileName(dbname_, 1);
+  const std::string unsealed_path = BlobFileName(dbname_, 2);
+  for (const auto& [from, to] :
+       {std::make_pair(blob_file_numbers.front(), sealed_path),
+        std::make_pair(blob_file_numbers.back(), unsealed_path)}) {
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, BlobFileName(dbname_, from), &contents));
+    ASSERT_GT(contents.size(), value1.size());
+    ASSERT_OK(WriteStringToFile(env_, contents, to));
+  }
+
+  std::vector<std::string> deleted_blob_files;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::DeleteObsoleteFileImpl::BeforeDeletion", [&](void* arg) {
+        const std::string& file = *static_cast<std::string*>(arg);
+        uint64_t number = 0;
+        FileType type;
+        if (ParseFileName(file.substr(file.rfind('/') + 1), &number, &type) &&
+            type == kBlobFile) {
+          deleted_blob_files.push_back(file);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  JobContext job_context{/*job_id=*/0};
+  dbfull()->TEST_LockMutex();
+  dbfull()->FindObsoleteFiles(&job_context, /*force_full_scan=*/true);
+  dbfull()->TEST_UnlockMutex();
+  dbfull()->PurgeObsoleteFiles(job_context);
+  job_context.Clean();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(deleted_blob_files, std::vector<std::string>{sealed_path});
+  ASSERT_OK(env_->FileExists(unsealed_path));
+  ASSERT_EQ(Get("blob_key_1"), value1);
+  ASSERT_EQ(Get("blob_key_2"), value2);
 }
 
 TEST_F(ObsoleteFilesTest, GetSortedWalFilesHangsAfterNoopPurge) {

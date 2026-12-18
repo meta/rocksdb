@@ -11,12 +11,14 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "db/wal_iterator_impl.h"
+#include "db/wal_reader.h"
 #include "db/write_batch_internal.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -404,6 +406,7 @@ Status WalManager::RetainProbableWalFiles(VectorWalPtr& all_logs,
   // Why WALs with no writes are skipped: with WAL compression, a WAL that
   // holds the compression type record but no writes gets the placeholder start
   // sequence 1 (see ReadFirstLine()), and WalFileImpl::HasNoWrites() is true.
+  // So does a blog-format WAL that holds only its header.
   // Such a WAL can be the current WAL right after a switch, a WAL that got no
   // writes before a reopen, or a WAL file that a switch failed to start while
   // file deletions were disabled, which stays until a later purge. Its
@@ -568,6 +571,13 @@ Status WalManager::ReadFirstLine(const std::string& fname,
         *this->status = s;
       }
     }
+    void ToleratedCorruption(
+        size_t bytes, const Status& s,
+        uint64_t /*log_number*/ = kMaxSequenceNumber) override {
+      ROCKS_LOG_WARN(info_log,
+                     "[WalManager] %s: dropping %d bytes (tolerated); %s",
+                     fname, static_cast<int>(bytes), s.ToString().c_str());
+    }
   };
 
   std::unique_ptr<FSSequentialFile> file;
@@ -586,12 +596,17 @@ Status WalManager::ReadFirstLine(const std::string& fname,
   reporter.fname = fname.c_str();
   reporter.status = &status;
   reporter.ignore_error = !db_options_.paranoid_checks;
-  log::Reader reader(db_options_.info_log, std::move(file_reader), &reporter,
-                     true /*checksum*/, number);
+  std::unique_ptr<WalReaderOpenState> pending_open;
+  std::unique_ptr<WalReader> reader =
+      NewWalReader(db_options_.info_log, std::move(file_reader), &reporter,
+                   true /*checksum*/, number, /*track_and_verify_wals=*/false,
+                   /*stop_replay_for_corruption=*/false,
+                   std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
+                   /*buffered=*/false, &pending_open);
   std::string scratch;
   Slice record;
 
-  if (reader.ReadRecord(&record, &scratch) &&
+  if (reader && reader->ReadRecord(&record, &scratch) &&
       (status.ok() || !db_options_.paranoid_checks)) {
     if (record.size() < WriteBatchInternal::kHeader) {
       reporter.Corruption(record.size(),
@@ -609,9 +624,10 @@ Status WalManager::ReadFirstLine(const std::string& fname,
     }
   }
 
-  if (status.ok() && reader.IsCompressedAndEmptyFile()) {
+  if (status.ok() && reader && reader->IsCompressedAndEmptyFile()) {
     // In case of wal_compression, it writes a `kSetCompressionType` record
-    // which is not associated with any sequence number. As result for an empty
+    // which is not associated with any sequence number; a blog-format WAL
+    // starts with a header. As result for an otherwise empty
     // file, GetSortedWalsOfType() will skip these WALs causing the operations
     // to fail.
     // Therefore, in order to avoid that failure, it sets sequence_number to 1

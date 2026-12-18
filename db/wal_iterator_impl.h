@@ -8,8 +8,9 @@
 #include <memory>
 #include <vector>
 
-#include "db/log_reader.h"
+#include "db/blog_wal_reader.h"
 #include "db/version_set.h"
+#include "db/wal_reader.h"
 #include "file/filename.h"
 #include "logging/logging.h"
 #include "options/db_options.h"
@@ -52,9 +53,9 @@ class WalRecoverySequenceTracker {
 class WalFileImpl : public WalFile {
  public:
   // has_no_writes is true when startSeq is the placeholder 1 of a compressed
-  // WAL that has no complete write record, for example a WAL that holds only
-  // the compression type record, or one whose only write record is cut off
-  // (see WalManager::ReadFirstLine()).
+  // or blog-format WAL that has no complete write record, for example a WAL
+  // that holds only the compression type record or the blog header, or one
+  // whose only write record is cut off (see WalManager::ReadFirstLine()).
   WalFileImpl(uint64_t logNum, WalFileType logType, SequenceNumber startSeq,
               uint64_t sizeBytes, bool has_no_writes)
       : logNumber_(logNum),
@@ -127,16 +128,23 @@ class WalIteratorImpl : public WalIterator {
   std::shared_ptr<IOTracer> io_tracer_;
   std::shared_ptr<WalRecoverySequenceTracker> recovery_sequence_tracker_;
   uint64_t recovery_sequence_generation_;
+  // Checks and decodes the blob records of the current WAL; created at the
+  // first value taken from them, so readers of other WALs allocate nothing.
+  WalBlobDecompressorGetter get_blob_decompressor_;
 
   // State variables
   bool started_;
   bool is_valid_;  // not valid when it starts of.
+  // The pending open hit a read error, which it latches; a re-seek must open
+  // the file afresh rather than reuse it.
+  bool pending_log_reader_read_error_ = false;
   // Once this is set to a non-OK status the iterator is spent: Next() is a
   // no-op and the status never changes again.
   Status current_status_;
   size_t current_file_index_;
   std::unique_ptr<WriteBatch> current_batch_;
-  std::unique_ptr<log::Reader> current_log_reader_;
+  std::unique_ptr<WalReader> current_log_reader_;
+  std::unique_ptr<WalReaderOpenState> pending_log_reader_;
   std::string scratch_;
   Status OpenLogFile(const WalFile* log_file,
                      std::unique_ptr<SequentialFileReader>* file);
@@ -148,6 +156,13 @@ class WalIteratorImpl : public WalIterator {
                     uint64_t /*log_number*/ = kMaxSequenceNumber) override {
       ROCKS_LOG_ERROR(info_log, "dropping %" ROCKSDB_PRIszt " bytes; %s", bytes,
                       s.ToString().c_str());
+    }
+    void ToleratedCorruption(
+        size_t bytes, const Status& s,
+        uint64_t /*log_number*/ = kMaxSequenceNumber) override {
+      ROCKS_LOG_WARN(info_log,
+                     "dropping %" ROCKSDB_PRIszt " bytes (tolerated); %s",
+                     bytes, s.ToString().c_str());
     }
     virtual void Info(const char* s) { ROCKS_LOG_INFO(info_log, "%s", s); }
   } reporter_;
@@ -184,6 +199,12 @@ class WalIteratorImpl : public WalIterator {
   // this applies.
   bool SkipMissingArchivedWal(const WalFile* file, const Status& s,
                               bool reseek_in_next);
+  bool TryOpenLogReader();
+  // Prepares a newly opened current_log_reader_ (non-null).
+  void InitLogReader();
+  // Replaces *batch, just read by current_log_reader_, by its value-expanded
+  // form if it references the WAL (ResolveWalBlobReferences()).
+  Status MaybeExpandBlobIndexes(std::unique_ptr<WriteBatch>* batch);
 };
 
 }  // namespace ROCKSDB_NAMESPACE

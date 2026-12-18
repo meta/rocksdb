@@ -5,6 +5,8 @@
 
 #include "test_util/testutil.h"
 
+#include <cstdlib>
+
 #include "file/file_util.h"
 #include "gtest/gtest.h"
 #include "port/stack_trace.h"
@@ -33,6 +35,61 @@ TEST(TestUtil, DestroyDirRecursively) {
   auto s = env->FileExists(test_dir);
   ASSERT_TRUE(s.IsNotFound());
 }
+
+#ifdef OS_LINUX
+namespace {
+constexpr char kKilledChildEnv[] = "ROCKSDB_TESTUTIL_KILLED_CHILD";
+
+// Sets an environment variable for the scope's lifetime, then restores the
+// previous value.
+class ScopedSetEnv {
+ public:
+  ScopedSetEnv(const char* name, const char* value) : name_(name) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    const char* const old_value = getenv(name);
+    had_old_value_ = old_value != nullptr;
+    if (had_old_value_) {
+      old_value_ = old_value;
+    }
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
+    EXPECT_EQ(setenv(name, value, /*overwrite=*/1), 0);
+  }
+  ~ScopedSetEnv() {
+    if (had_old_value_) {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      EXPECT_EQ(setenv(name_, old_value_.c_str(), /*overwrite=*/1), 0);
+    } else {
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      EXPECT_EQ(unsetenv(name_), 0);
+    }
+  }
+
+ private:
+  const char* const name_;
+  std::string old_value_;
+  bool had_old_value_ = false;
+};
+}  // namespace
+
+// Run by KilledChildIgnoresGtestSharding.
+TEST(TestUtilKilledChild, Kill) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
+  if (getenv(kKilledChildEnv) == nullptr) {
+    ROCKSDB_GTEST_BYPASS("Only runs in a child process");
+    return;
+  }
+  test::KillThisProcess();
+}
+
+// With this process's sharding variables, the child's only test would belong
+// to the other shard: the child would select no test and exit normally.
+TEST(TestUtil, KilledChildIgnoresGtestSharding) {
+  ScopedSetEnv total_shards("GTEST_TOTAL_SHARDS", "2");
+  ScopedSetEnv shard_index("GTEST_SHARD_INDEX", "1");
+  ASSERT_OK(test::RunKilledTestsInChildProcess(
+      "TestUtilKilledChild.Kill", std::string(kKilledChildEnv) + "=1"));
+}
+#endif  // OS_LINUX
 
 }  // namespace ROCKSDB_NAMESPACE
 

@@ -6,12 +6,15 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <optional>
 #include <unordered_map>
 
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_write_batch_transformer.h"
+#include "db/blob/blog_blob_separator.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
@@ -23,6 +26,7 @@
 #include "options/options_helper.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
+#include "util/defer.h"
 #include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -100,6 +104,9 @@ Status DBImpl::Put(const WriteOptions& o, ColumnFamilyHandle* column_family,
   if (!s.ok()) {
     return s;
   }
+  if (MaySeparateBlogBlobs(o) && MayBeSeparableBlogBlob(val.size())) {
+    return BlogBlobPutFastPath(o, column_family, key, /*ts=*/Slice(), val);
+  }
   return DB::Put(o, column_family, key, val);
 }
 
@@ -108,6 +115,9 @@ Status DBImpl::Put(const WriteOptions& o, ColumnFamilyHandle* column_family,
   Status s = FailIfTsMismatchCf(column_family, ts);
   if (!s.ok()) {
     return s;
+  }
+  if (MaySeparateBlogBlobs(o) && MayBeSeparableBlogBlob(val.size())) {
+    return BlogBlobPutFastPath(o, column_family, key, ts, val);
   }
   return DB::Put(o, column_family, key, ts, val);
 }
@@ -312,6 +322,14 @@ Status DBImpl::IngestWBWIAsMemtable(
   assert(assigned_seqno.lower_bound > versions_->LastSequence());
   autovector<ReadOnlyMemTable*> memtables;
   autovector<ColumnFamilyData*> cfds;
+  // Each WriteContext below dies under the DB mutex, so it hands its table
+  // cache evictions over to be run after the mutex is released.
+  autovector<uint64_t> blob_file_readers_to_evict;
+  Defer evict_blob_file_readers([this, &blob_file_readers_to_evict]() {
+    for (uint64_t file_number : blob_file_readers_to_evict) {
+      TableCache::Evict(table_cache_.get(), file_number);
+    }
+  });
   InstrumentedMutexLock lock(&mutex_);
   ColumnFamilySet* cf_set = versions_->GetColumnFamilySet();
 
@@ -411,6 +429,10 @@ Status DBImpl::IngestWBWIAsMemtable(
                                    false /* refresh_wbm_accounting */)
               : SwitchMemtable(cfds[i], &write_context);
     }
+    for (uint64_t file_number : write_context.blob_file_readers_to_evict_) {
+      blob_file_readers_to_evict.push_back(file_number);
+    }
+    write_context.blob_file_readers_to_evict_.clear();
     if (!s.ok()) {
       // SwitchMemtable() can only fail if a new WAL is to be created, this
       // should only happen for the first call to SwitchMemtable(). log will
@@ -743,14 +765,35 @@ Status DBImpl::PutEntityFastPath(const WriteOptions& write_options,
 
   auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   const bool needs_deferred_transform =
-      cfh->cfd()->blob_partition_manager() != nullptr;
-  std::optional<DeferredPutEntityBatch> deferred_put_entities;
+      cfh->cfd()->blob_partition_manager() != nullptr ||
+      (MaySeparateBlogBlobs(write_options) &&
+       MayHaveSeparableBlogBlob(columns));
+  std::optional<DeferredWriteOps> deferred_ops;
   if (needs_deferred_transform) {
-    WideColumns sorted_columns(columns);
-    WideColumnsHelper::SortColumns(sorted_columns);
-    deferred_put_entities.emplace();
-    deferred_put_entities->ops.push_back(
-        {cfh->cfd()->GetID(), key.ToString(), std::move(sorted_columns)});
+    // Validate as appending to the batch would.
+    Status cf_s =
+        std::get<0>(WriteBatchInternal::GetColumnFamilyIdAndTimestampSize(
+            &batch, column_family));
+    if (!cf_s.ok()) {
+      return cf_s;
+    }
+    deferred_ops.emplace();
+    deferred_ops->ops.emplace_back();
+    DeferredWriteOps::Op& op = deferred_ops->ops.back();
+    op.column_family_id = cfh->cfd()->GetID();
+    op.key = key;
+    op.sorted_columns = columns;
+    op.is_entity = true;
+    WideColumnsHelper::SortColumns(op.sorted_columns);
+    if (immutable_db_options_.blob_direct_write_v2) {
+      // The group leader builds the batch; fail before joining as building
+      // it would.
+      Status validate_s =
+          WriteBatchInternal::ValidatePutEntity(key, op.sorted_columns);
+      if (!validate_s.ok()) {
+        return validate_s;
+      }
+    }
   } else {
     Status append_s = AppendPreprocessedPutEntityToBatch(
         write_options, &batch, column_family, key, columns,
@@ -762,7 +805,7 @@ Status DBImpl::PutEntityFastPath(const WriteOptions& write_options,
 
   Status write_s = WritePreprocessedPutEntityBatch(
       write_options, &batch, trace_batch ? trace_batch.get() : nullptr,
-      deferred_put_entities ? &deferred_put_entities.value() : nullptr);
+      deferred_ops ? &deferred_ops.value() : nullptr);
   return write_s;
 }
 
@@ -796,28 +839,47 @@ Status DBImpl::PutEntityFastPath(const WriteOptions& write_options,
   }
 
   bool needs_deferred_transform = false;
+  const bool may_separate_blog_blobs = MaySeparateBlogBlobs(write_options);
   for (const AttributeGroup& ag : attribute_groups) {
     auto* cfh =
         static_cast_with_check<ColumnFamilyHandleImpl>(ag.column_family());
-    if (cfh->cfd()->blob_partition_manager() != nullptr) {
+    if (cfh->cfd()->blob_partition_manager() != nullptr ||
+        (may_separate_blog_blobs && MayHaveSeparableBlogBlob(ag.columns()))) {
       needs_deferred_transform = true;
       break;
     }
   }
 
-  std::optional<DeferredPutEntityBatch> deferred_put_entities;
+  std::optional<DeferredWriteOps> deferred_ops;
   if (needs_deferred_transform) {
-    deferred_put_entities.emplace();
+    deferred_ops.emplace();
   }
 
   for (const AttributeGroup& ag : attribute_groups) {
     auto* cfh =
         static_cast_with_check<ColumnFamilyHandleImpl>(ag.column_family());
-    if (deferred_put_entities.has_value()) {
-      WideColumns sorted_columns(ag.columns());
-      WideColumnsHelper::SortColumns(sorted_columns);
-      deferred_put_entities->ops.push_back(
-          {cfh->cfd()->GetID(), key.ToString(), std::move(sorted_columns)});
+    if (deferred_ops.has_value()) {
+      // Validate as appending to the batch would.
+      Status cf_s =
+          std::get<0>(WriteBatchInternal::GetColumnFamilyIdAndTimestampSize(
+              &batch, ag.column_family()));
+      if (!cf_s.ok()) {
+        return cf_s;
+      }
+      deferred_ops->ops.emplace_back();
+      DeferredWriteOps::Op& op = deferred_ops->ops.back();
+      op.column_family_id = cfh->cfd()->GetID();
+      op.key = key;
+      op.sorted_columns = ag.columns();
+      op.is_entity = true;
+      WideColumnsHelper::SortColumns(op.sorted_columns);
+      if (immutable_db_options_.blob_direct_write_v2) {
+        Status validate_s =
+            WriteBatchInternal::ValidatePutEntity(key, op.sorted_columns);
+        if (!validate_s.ok()) {
+          return validate_s;
+        }
+      }
       continue;
     }
 
@@ -831,24 +893,26 @@ Status DBImpl::PutEntityFastPath(const WriteOptions& write_options,
 
   Status write_s = WritePreprocessedPutEntityBatch(
       write_options, &batch, trace_batch ? trace_batch.get() : nullptr,
-      deferred_put_entities ? &deferred_put_entities.value() : nullptr);
+      deferred_ops ? &deferred_ops.value() : nullptr);
   return write_s;
 }
 
 Status DBImpl::WritePreprocessedPutEntityBatch(
     const WriteOptions& write_options, WriteBatch* batch,
-    WriteBatch* trace_batch,
-    const DeferredPutEntityBatch* deferred_put_entities) {
+    WriteBatch* trace_batch, const DeferredWriteOps* deferred_ops) {
   Status s;
-  if (deferred_put_entities == nullptr &&
-      write_options.protection_bytes_per_key > 0) {
+  if (deferred_ops == nullptr && write_options.protection_bytes_per_key > 0) {
     s = WriteBatchInternal::UpdateProtectionInfo(
         batch, write_options.protection_bytes_per_key);
   }
   if (s.ok()) {
+    // BDW v1 materializes deferred ops in a write group of their own; with
+    // blob_direct_write_v2 the group leader materializes every writer's ops.
     PutEntityFastPathWriteCallback no_batching_callback;
     WriteCallback* callback =
-        deferred_put_entities != nullptr ? &no_batching_callback : nullptr;
+        deferred_ops != nullptr && !immutable_db_options_.blob_direct_write_v2
+            ? &no_batching_callback
+            : nullptr;
     // Pass the logical trace batch separately since `batch` may be rebuilt in
     // `WriteImpl()` after `PreprocessWrite()` selects the target generation.
     s = WriteImpl(write_options, batch, callback,
@@ -858,8 +922,7 @@ Status DBImpl::WritePreprocessedPutEntityBatch(
                   /*batch_cnt=*/0, /*pre_release_callback=*/nullptr,
                   /*post_memtable_callback=*/nullptr,
                   /*wbwi=*/nullptr, trace_batch,
-                  /*skip_blob_direct_write_transform=*/true,
-                  deferred_put_entities);
+                  /*skip_blob_direct_write_transform=*/true, deferred_ops);
   }
   return s;
 }
@@ -888,16 +951,197 @@ Status DBImpl::SyncBlobDirectWriteManagers(
   return Status::OK();
 }
 
-Status DBImpl::WriteImpl(
-    const WriteOptions& write_options, WriteBatch* my_batch,
-    WriteCallback* callback, UserWriteCallback* user_write_cb,
-    uint64_t* wal_used, uint64_t log_ref, bool disable_memtable,
-    uint64_t* seq_used, size_t batch_cnt,
-    PreReleaseCallback* pre_release_callback,
-    PostMemTableCallback* post_memtable_callback,
-    std::shared_ptr<WriteBatchWithIndex> wbwi, WriteBatch* trace_batch_override,
-    bool skip_blob_direct_write_transform,
-    const DBImpl::DeferredPutEntityBatch* deferred_put_entities) {
+bool DBImpl::MaySeparateBlogBlobs(const WriteOptions& write_options) const {
+  // seq_per_batch_ belongs to the 2PC write policies, whose batches stay
+  // inline.
+  return immutable_db_options_.blob_direct_write_v2 &&
+         !write_options.disableWAL && !seq_per_batch_;
+}
+
+Status DBImpl::BlogBlobPutFastPath(const WriteOptions& write_options,
+                                   ColumnFamilyHandle* column_family,
+                                   const Slice& key, const Slice& ts,
+                                   const Slice& value) {
+  const ColumnFamilyHandle* const default_cf = DefaultColumnFamily();
+  assert(default_cf);
+  const size_t default_cf_ts_sz =
+      ts.empty() ? 0 : default_cf->GetComparator()->timestamp_size();
+
+  // As WriteBatch::Put() checks them, before allocating anything.
+  const std::array<Slice, 2> key_parts{{key, ts}};
+  Status s = WriteBatchInternal::CheckSlicePartsLength(
+      SliceParts(key_parts.data(), ts.empty() ? 1 : 2), SliceParts(&value, 1));
+  if (!s.ok()) {
+    return s;
+  }
+  std::string key_with_ts;
+  Slice applied_key = key;
+  if (!ts.empty()) {
+    key_with_ts.reserve(key.size() + ts.size());
+    key_with_ts.append(key.data(), key.size());
+    key_with_ts.append(ts.data(), ts.size());
+    applied_key = key_with_ts;
+  }
+
+  // The leader appends to this batch; room for the key and a BlobIndex.
+  WriteBatch batch(applied_key.size() + 64, /*max_bytes=*/0,
+                   write_options.protection_bytes_per_key, default_cf_ts_sz);
+  uint32_t cf_id = 0;
+  std::tie(s, cf_id, std::ignore) =
+      WriteBatchInternal::GetColumnFamilyIdAndTimestampSize(&batch,
+                                                            column_family);
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::optional<WriteBatch> trace_batch;
+  // TODO: this use of operator bool on `tracer_` can avoid unnecessary lock
+  // grabs but does not seem thread-safe.
+  if (tracer_) {
+    InstrumentedMutexLock lock(&trace_mutex_);
+    if (tracer_) {
+      // Trace the logical Put; the applied batch is built later by the
+      // write-group leader.
+      trace_batch.emplace(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                          /*protection_bytes_per_key=*/0, default_cf_ts_sz);
+      s = ts.empty() ? trace_batch->Put(column_family, key, value)
+                     : trace_batch->Put(column_family, key, ts, value);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+
+  DeferredWriteOps ops;
+  ops.ops.emplace_back();
+  DeferredWriteOps::Op& op = ops.ops.back();
+  op.column_family_id = cf_id;
+  op.key = applied_key;
+  op.value = value;
+  return WriteImpl(write_options, &batch, /*callback=*/nullptr,
+                   /*user_write_cb=*/nullptr, /*wal_used=*/nullptr,
+                   /*log_ref=*/0, /*disable_memtable=*/false,
+                   /*seq_used=*/nullptr, /*batch_cnt=*/0,
+                   /*pre_release_callback=*/nullptr,
+                   /*post_memtable_callback=*/nullptr, /*wbwi=*/nullptr,
+                   trace_batch.has_value() ? &trace_batch.value() : nullptr,
+                   /*skip_blob_direct_write_transform=*/true, &ops);
+}
+
+void DBImpl::PrepareBlogBlobWrite(
+    const WriteOptions& write_options, const WriteBatch* batch,
+    bool disable_memtable, uint64_t log_ref, bool has_wbwi,
+    const DeferredWriteOps* deferred_ops,
+    std::optional<BlogBlobWriteRequest>* request) {
+  assert(immutable_db_options_.blob_direct_write_v2);
+  assert(request != nullptr);
+  if (deferred_ops != nullptr) {
+    // The fast paths have checked MaySeparateBlogBlobs().
+    assert(MaySeparateBlogBlobs(write_options));
+    assert(!disable_memtable && log_ref == 0 && !has_wbwi);
+    request->emplace();
+    (*request)->deferred_ops = deferred_ops;
+    return;
+  }
+  // Values of WAL-only and transaction writes stay inline.
+  if (!MaySeparateBlogBlobs(write_options) || disable_memtable ||
+      log_ref != 0 || has_wbwi || batch->HasBeginPrepare() ||
+      batch->HasEndPrepare() || batch->HasCommit() || batch->HasRollback() ||
+      !batch->GetWalTerminationPoint().is_cleared() ||
+      WriteBatchInternal::IsLatestPersistentState(batch)) {
+    return;
+  }
+  const uint64_t min_blob_size_bound =
+      blog_blob_min_size_.load(std::memory_order_relaxed);
+  if (min_blob_size_bound != std::numeric_limits<uint64_t>::max() &&
+      BlogBlobSeparator::MayHaveSeparableValue(*batch, min_blob_size_bound)) {
+    request->emplace();
+  }
+}
+
+IOStatus DBImpl::SeparateBlogBlobs(const WriteThread::WriteGroup& write_group,
+                                   WalWriter* log_writer,
+                                   const WriteOptions& write_options,
+                                   SequenceNumber sequence,
+                                   uint64_t* bytes_written) {
+  assert(bytes_written != nullptr);
+  assert(log_writer->SupportsBlobRecords());
+  const uint64_t start_size = log_writer->file()->GetFileSize();
+  // Verify each batch that may be rewritten before anything of the group is
+  // written, as WriteToWAL() verifies a batch it writes as is.
+  for (WriteThread::Writer* writer : write_group) {
+    if (writer->blog_blob_write_request != nullptr &&
+        writer->blog_blob_write_request->deferred_ops == nullptr &&
+        !writer->CallbackFailed() && writer->ShouldWriteToMemtable()) {
+      Status s = writer->batch->VerifyChecksum();
+      if (!s.ok()) {
+        return status_to_io_status(std::move(s));
+      }
+    }
+  }
+  IOStatus io_s = WriteWalRecordPrologue(write_options, log_writer, sequence);
+  if (!io_s.ok()) {
+    return io_s;
+  }
+  BlogBlobSeparator separator(log_writer, write_options,
+                              versions_->GetColumnFamilySet(), this);
+  Status s;
+  for (WriteThread::Writer* writer : write_group) {
+    BlogBlobWriteRequest* const request = writer->blog_blob_write_request;
+    if (request == nullptr || writer->CallbackFailed() ||
+        !writer->ShouldWriteToMemtable()) {
+      continue;
+    }
+    if (request->deferred_ops != nullptr) {
+      s = separator.AppendDeferredOps(*request->deferred_ops, writer->batch);
+      // Deferred ops were validated before joining the group.
+      assert(s.ok() || !separator.io_status().ok());
+    } else if (separator.HasSeparableValue(*writer->batch)) {
+      // The check before joining the group used a bound over all column
+      // families; a batch with nothing to separate is applied as is. Never
+      // edit the caller's batch: build the separated batch next to it.
+      request->rewritten_batch = std::make_unique<WriteBatch>(
+          /*reserved_bytes=*/0, /*max_bytes=*/0,
+          writer->batch->GetProtectionBytesPerKey(),
+          WriteBatchInternal::GetDefaultColumnFamilyTimestampSize(
+              *writer->batch));
+      bool transformed = false;
+      s = separator.TransformBatch(
+          *writer->batch, request->rewritten_batch.get(), &transformed);
+      if (s.ok() && transformed) {
+        writer->batch = request->rewritten_batch.get();
+      } else if (!s.ok() && separator.io_status().ok()) {
+        // Contents it cannot decode are applied as written.
+        request->rewritten_batch.reset();
+        s = Status::OK();
+      }
+    }
+    if (!s.ok()) {
+      break;
+    }
+  }
+  *bytes_written = log_writer->file()->GetFileSize() - start_size;
+  if (!separator.io_status().ok()) {
+    return separator.io_status();
+  }
+  if (!s.ok()) {
+    return IOStatus::Corruption("Validated write op failed to separate: " +
+                                s.ToString());
+  }
+  return IOStatus::OK();
+}
+
+Status DBImpl::WriteImpl(const WriteOptions& write_options,
+                         WriteBatch* my_batch, WriteCallback* callback,
+                         UserWriteCallback* user_write_cb, uint64_t* wal_used,
+                         uint64_t log_ref, bool disable_memtable,
+                         uint64_t* seq_used, size_t batch_cnt,
+                         PreReleaseCallback* pre_release_callback,
+                         PostMemTableCallback* post_memtable_callback,
+                         std::shared_ptr<WriteBatchWithIndex> wbwi,
+                         WriteBatch* trace_batch_override,
+                         bool skip_blob_direct_write_transform,
+                         const DeferredWriteOps* deferred_ops) {
   assert(!seq_per_batch_ || batch_cnt != 0);
   assert(my_batch == nullptr || my_batch->Count() == 0 ||
          write_options.protection_bytes_per_key == 0 ||
@@ -1025,7 +1269,9 @@ Status DBImpl::WriteImpl(
          disable_memtable);
 
   if (write_options.low_pri) {
-    Status s = ThrottleLowPriWritesIfNeeded(write_options, my_batch);
+    Status s = ThrottleLowPriWritesIfNeeded(
+        write_options, my_batch,
+        deferred_ops != nullptr ? deferred_ops->EncodedSize() : 0);
     if (!s.ok()) {
       return s;
     }
@@ -1047,7 +1293,7 @@ Status DBImpl::WriteImpl(
                                            !skip_blob_direct_write_transform &&
                                            HasAnyBlobDirectWriteColumnFamily();
   const bool maybe_use_deferred_put_entity =
-      deferred_put_entities != nullptr && wbwi == nullptr &&
+      deferred_ops != nullptr && wbwi == nullptr &&
       HasAnyBlobDirectWriteColumnFamily();
   std::optional<WriteBatch> transformed_batch_storage;
   std::optional<std::vector<WriteBatch>> transformed_write_group_batches;
@@ -1116,11 +1362,24 @@ Status DBImpl::WriteImpl(
         log_ref, disable_memtable, seq_used));
   }
 
+  std::optional<BlogBlobWriteRequest> blog_blob_write_request;
+  if (immutable_db_options_.blob_direct_write_v2) {
+    PrepareBlogBlobWrite(write_options, my_batch, disable_memtable, log_ref,
+                         wbwi != nullptr, deferred_ops,
+                         &blog_blob_write_request);
+  }
+
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
   WriteThread::Writer w(write_options, my_batch, callback, user_write_cb,
                         log_ref, disable_memtable, batch_cnt,
                         pre_release_callback, post_memtable_callback,
                         /*_ingest_wbwi=*/wbwi != nullptr, trace_batch);
+  if (blog_blob_write_request.has_value()) {
+    w.blog_blob_write_request = &blog_blob_write_request.value();
+    if (deferred_ops != nullptr) {
+      w.deferred_bytes = deferred_ops->EncodedSize();
+    }
+  }
   StopWatch write_sw(immutable_db_options_.clock, stats_, DB_WRITE);
 
   write_thread_.JoinBatchGroup(&w);
@@ -1234,9 +1493,10 @@ Status DBImpl::WriteImpl(
   // before the memtable insert. See the use below.
   bool wal_written_without_memtable_insert = false;
   if (status.ok()) {
-    if (deferred_put_entities != nullptr) {
+    if (deferred_ops != nullptr && !blog_blob_write_request.has_value()) {
       my_batch->Clear();
-      for (const auto& op : deferred_put_entities->ops) {
+      for (const auto& op : deferred_ops->ops) {
+        assert(op.is_entity);
         status = AppendSortedPutEntityToBatch(
             write_options, my_batch, op.column_family_id, op.key,
             op.sorted_columns,
@@ -1304,6 +1564,7 @@ Status DBImpl::WriteImpl(
     size_t valid_batches = 0;
     size_t total_byte_size = 0;
     size_t pre_release_callback_cnt = 0;
+    bool separate_blog_blobs = false;
     for (auto* writer : write_group) {
       assert(writer);
       if (writer->CheckCallback(this)) {
@@ -1313,6 +1574,17 @@ Status DBImpl::WriteImpl(
           total_byte_size = WriteBatchInternal::AppendedByteSize(
               total_byte_size, WriteBatchInternal::ByteSize(writer->batch));
           parallel = parallel && !writer->batch->HasMerge();
+          if (writer->blog_blob_write_request != nullptr) {
+            separate_blog_blobs = true;
+            // Deferred ops are applied to the writer's (empty) batch only by
+            // SeparateBlogBlobs(); they hold Puts and PutEntities only.
+            if (const DeferredWriteOps* ops =
+                    writer->blog_blob_write_request->deferred_ops) {
+              assert(WriteBatchInternal::Count(writer->batch) == 0);
+              total_count += ops->ops.size();
+              total_byte_size += writer->deferred_bytes;
+            }
+          }
         }
         if (writer->pre_release_callback) {
           pre_release_callback_cnt++;
@@ -1403,9 +1675,11 @@ Status DBImpl::WriteImpl(
                                wal_context.need_wal_sync,
                                wal_context.need_wal_dir_sync, last_sequence + 1,
                                seq_inc, *wal_context.wal_file_number_size,
-                               &current_wal_state);
+                               separate_blog_blobs, &current_wal_state);
       }
     } else {
+      // blob_direct_write_v2 is rejected together with two_write_queues.
+      assert(!separate_blog_blobs);
       if (status.ok() && !write_options.disableWAL) {
         // cur_wal_number_ changes only in write_thread_, and this thread is
         // the leader of write_thread_. So the group's record goes to the WAL
@@ -1725,10 +1999,6 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
 
     PERF_TIMER_STOP(write_pre_and_post_process_time);
 
-    IOStatus io_s;
-    io_s.PermitUncheckedError();  // Allow io_s to be uninitialized
-    CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
-
     if (w.status.ok() && !write_options.disableWAL) {
       PERF_TIMER_GUARD(write_wal_time);
       stats->AddDBStats(InternalStats::kIntStatsWriteDoneBySelf, 1);
@@ -1741,17 +2011,21 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       assert(wal_context.wal_file_number_size);
       WalFileNumberSize& wal_file_number_size =
           *(wal_context.wal_file_number_size);
-      io_s = WriteGroupToWAL(wal_write_group, wal_context.writer, wal_used,
-                             wal_context.need_wal_sync,
-                             wal_context.need_wal_dir_sync, current_sequence,
-                             total_count, wal_file_number_size,
-                             &current_wal_state);
+      CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
+      // Pipelined writes are incompatible with seq_per_batch_, so the key
+      // count is the sequence consumption.
+      IOStatus io_s = WriteGroupToWAL(
+          wal_write_group, wal_context.writer, wal_used,
+          wal_context.need_wal_sync, wal_context.need_wal_dir_sync,
+          current_sequence, total_count, wal_file_number_size,
+          /*separate_blog_blobs=*/false, &current_wal_state);
       w.status = io_s;
-    }
 
-    if (!io_s.ok()) {
-      // Check WriteToWAL status
-      WALIOStatusCheck(io_s, current_wal_state);
+      if (!io_s.ok()) {
+        PERF_TIMER_STOP(write_wal_time);
+        // Check WriteToWAL status
+        WALIOStatusCheck(io_s, current_wal_state);
+      }
     } else if (!w.CallbackFailed()) {
       WriteStatusCheck(w.status);
     }
@@ -2330,6 +2604,17 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
     status = ScheduleFlushes(write_context);
   }
 
+  // After the other triggers and before the stall checks: a memtable switch
+  // by an earlier trigger already moved writes to a new WAL and reset
+  // cur_wal_file_size_ to 0 in SwitchMemtableImpl(), preventing a double
+  // switch; running before the stall checks lets the write stall if this
+  // switch pushes memtable or L0 counts over the limit.
+  if (UNLIKELY(status.ok() && BlogWalFileFull())) {
+    InstrumentedMutexLock l(&mutex_);
+    WaitForPendingWrites();
+    status = SwitchFullBlogWal(write_context);
+  }
+
   PERF_TIMER_STOP(write_scheduling_flushes_compactions_time);
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
 
@@ -2443,7 +2728,7 @@ Status DBImpl::MergeBatch(const WriteThread::WriteGroup& write_group,
 // write thread. Otherwise this must be called holding wal_write_mutex_.
 IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
                             const WriteOptions& write_options,
-                            log::Writer* log_writer, uint64_t* wal_used,
+                            WalWriter* log_writer, uint64_t* wal_used,
                             uint64_t* log_size,
                             WalFileNumberSize& wal_file_number_size,
                             SequenceNumber sequence, size_t seq_inc) {
@@ -2467,19 +2752,14 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
   if (UNLIKELY(needs_locking)) {
     wal_write_mutex_.Lock();
   }
-  IOStatus io_s = log_writer->MaybeAddUserDefinedTimestampSizeRecord(
-      write_options, versions_->GetColumnFamiliesTimestampSizeForRecord());
-  TEST_SYNC_POINT_CALLBACK(
-      "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord", &io_s);
-  if (!io_s.ok()) {
-    return io_s;
-  }
-  if (UNLIKELY(log_writer->GetLastSeqnoRecorded() == 0)) {
-    // First WriteBatch in this WAL
-    io_s = MaybeAddWalSeqnoGapFiller(write_options, log_writer, sequence);
-  }
+  // Repeated after SeparateBlogBlobs() for the same WAL and sequence: adds no
+  // record, so nothing goes between the preamble and its batch.
+  IOStatus io_s = WriteWalRecordPrologue(write_options, log_writer, sequence);
   if (io_s.ok()) {
-    io_s = log_writer->AddRecord(write_options, log_entry, sequence);
+    // `seq_inc` is the number of sequence numbers consumed by this record,
+    // so the writer can track the record's last sequence
+    // (`sequence + seq_inc - 1`) for the footer, rather than just its first.
+    io_s = log_writer->AddRecord(write_options, log_entry, sequence, seq_inc);
   }
   TEST_SYNC_POINT_CALLBACK("DBImpl::WriteToWAL:AfterAddRecord", &io_s);
   // After a failed write, what recovery will read back is unknown
@@ -2495,12 +2775,29 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
   wals_total_size_.FetchAddRelaxed(log_entry.size());
   wal_file_number_size.AddSize(*log_size);
   wal_empty_ = false;
+  if (immutable_db_options_.blob_direct_write_v2) {
+    cur_wal_file_size_ = log_writer->file()->GetFileSize();
+  }
 
   return io_s;
 }
 
+IOStatus DBImpl::WriteWalRecordPrologue(const WriteOptions& write_options,
+                                        WalWriter* log_writer,
+                                        SequenceNumber sequence) {
+  IOStatus io_s = log_writer->MaybeAddUserDefinedTimestampSizeRecord(
+      write_options, versions_->GetColumnFamiliesTimestampSizeForRecord());
+  TEST_SYNC_POINT_CALLBACK(
+      "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord", &io_s);
+  if (io_s.ok() && UNLIKELY(log_writer->GetLastSeqnoRecorded() == 0)) {
+    // First WriteBatch in this WAL
+    io_s = MaybeAddWalSeqnoGapFiller(write_options, log_writer, sequence);
+  }
+  return io_s;
+}
+
 IOStatus DBImpl::MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
-                                           log::Writer* log_writer,
+                                           WalWriter* log_writer,
                                            SequenceNumber sequence) {
   const SequenceNumber expected_seq = next_seq_after_last_wal_record_;
   if (immutable_db_options_.recycle_log_file_num == 0 || seq_per_batch_ ||
@@ -2510,21 +2807,44 @@ IOStatus DBImpl::MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
   WriteBatch filler;
   WriteBatchInternal::SetSequence(&filler, expected_seq);
   TEST_SYNC_POINT("DBImpl::MaybeAddWalSeqnoGapFiller:Add");
-  return log_writer->AddRecord(
-      write_options, WriteBatchInternal::Contents(&filler), expected_seq);
+  // The filler consumes no sequence numbers.
+  return log_writer->AddRecord(write_options,
+                               WriteBatchInternal::Contents(&filler),
+                               expected_seq, /*num_sequences=*/0);
 }
 
 IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
-                                 log::Writer* log_writer, uint64_t* wal_used,
+                                 WalWriter* log_writer, uint64_t* wal_used,
                                  bool need_wal_sync, bool need_wal_dir_sync,
                                  SequenceNumber sequence, size_t seq_inc,
                                  WalFileNumberSize& wal_file_number_size,
+                                 bool separate_blog_blobs,
                                  CurrentWALState* current_wal_state) {
   assert(current_wal_state != nullptr);
   *current_wal_state = CurrentWALState::kMayHaveLostRecords;
   IOStatus io_s;
   assert(!two_write_queues_);
   assert(!write_group.leader->disable_wal);
+
+  // TODO: plumb Env::IOActivity, Env::IOPriority
+  WriteOptions write_options;
+  write_options.rate_limiter_priority =
+      write_group.leader->rate_limiter_priority;
+
+  // Blobs go first, into the same WAL as the batch referencing them, so one
+  // sync below covers both.
+  uint64_t blog_blob_bytes = 0;
+  // Ends a preamble that a failed group left open (a no-op after success).
+  std::optional<Defer> end_preamble;
+  if (separate_blog_blobs) {
+    end_preamble.emplace([log_writer]() { log_writer->AbandonPreamble(); });
+    io_s = SeparateBlogBlobs(write_group, log_writer, write_options, sequence,
+                             &blog_blob_bytes);
+    if (UNLIKELY(!io_s.ok())) {
+      return io_s;
+    }
+  }
+
   // Same holds for all in the batch group
   size_t write_with_wal = 0;
   WriteBatch* to_be_cached_state = nullptr;
@@ -2545,17 +2865,21 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
 
   WriteBatchInternal::SetSequence(merged_batch, sequence);
 
-  uint64_t log_size;
+  uint64_t log_size = 0;
 
-  // TODO: plumb Env::IOActivity, Env::IOPriority
-  WriteOptions write_options;
-  write_options.rate_limiter_priority =
-      write_group.leader->rate_limiter_priority;
   io_s = WriteToWAL(*merged_batch, write_options, log_writer, wal_used,
                     &log_size, wal_file_number_size, sequence, seq_inc);
   if (to_be_cached_state) {
     cached_recoverable_state_ = *to_be_cached_state;
     cached_recoverable_state_empty_ = false;
+  }
+  if (blog_blob_bytes > 0) {
+    // AddRecord() pushed the blob records to the file together with the
+    // batch, so readers can read them once the batch is visible.
+    assert(!io_s.ok() || log_writer->BufferIsEmpty());
+    wals_total_size_.FetchAddRelaxed(blog_blob_bytes);
+    wal_file_number_size.AddSize(blog_blob_bytes);
+    log_size += blog_blob_bytes;
   }
 
   if (io_s.ok() && need_wal_sync) {
@@ -2678,7 +3002,7 @@ IOStatus DBImpl::ConcurrentWriteGroupToWAL(
   auto sequence = *last_sequence + 1;
   WriteBatchInternal::SetSequence(merged_batch, sequence);
 
-  log::Writer* log_writer = logs_.back().writer;
+  WalWriter* log_writer = logs_.back().writer;
   WalFileNumberSize& wal_file_number_size = alive_wal_files_.back();
 
   assert(log_writer->get_log_number() == wal_file_number_size.number);
@@ -3034,6 +3358,93 @@ Status DBImpl::HandleWriteBufferManagerFlush(WriteContext* write_context) {
   return status;
 }
 
+Status DBImpl::SwitchFullBlogWal(WriteContext* write_context) {
+  mutex_.AssertHeld();
+  assert(write_context != nullptr);
+  // blob_direct_write_v2 is rejected together with two_write_queues.
+  assert(!two_write_queues_);
+  assert(!wal_empty_);
+  TEST_SYNC_POINT("DBImpl::SwitchFullBlogWal");
+
+  // Switch the memtable of every non-dropped column family whose memtable is
+  // not empty (which includes every column family with data in the active
+  // WAL), or with atomic_flush the atomic-flush column family set. If no
+  // memtable holds data (the WAL holds only records that skip the memtable),
+  // the default column family's memtable is switched anyway: a memtable switch
+  // is what moves writes to a new WAL.
+  autovector<ColumnFamilyData*> cfds;
+  if (immutable_db_options_.atomic_flush) {
+    SelectColumnFamiliesForAtomicFlush(&cfds);
+  } else {
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() && !cfd->mem()->IsEmpty()) {
+        cfds.push_back(cfd);
+      }
+    }
+  }
+  autovector<ColumnFamilyData*> cfds_to_switch;
+  for (ColumnFamilyData* cfd : cfds) {
+    if (!cfd->mem()->IsEmpty()) {
+      cfds_to_switch.push_back(cfd);
+    }
+  }
+  if (cfds_to_switch.empty()) {
+    ColumnFamilyData* const default_cfd = default_cf_handle_->cfd();
+    cfds_to_switch.push_back(default_cfd);
+    if (std::find(cfds.begin(), cfds.end(), default_cfd) == cfds.end()) {
+      cfds.push_back(default_cfd);
+    }
+  }
+
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "Switching memtables of %" ROCKSDB_PRIszt
+                 " column families: WAL #%" PRIu64 " reached %" PRIu64
+                 " bytes, max_blog_wal_file_size is %" PRIu64,
+                 cfds_to_switch.size(), cur_wal_number_, cur_wal_file_size_,
+                 max_blog_wal_file_size_.LoadRelaxed());
+
+  const bool defer_wbm_accounting_refresh =
+      immutable_db_options_.atomic_flush && cfds_to_switch.size() > 1;
+  Status status;
+  for (ColumnFamilyData* cfd : cfds_to_switch) {
+    cfd->Ref();
+    status = defer_wbm_accounting_refresh
+                 ? SwitchMemtableImpl(cfd, write_context, nullptr, 0,
+                                      false /* refresh_wbm_accounting */)
+                 : SwitchMemtable(cfd, write_context);
+    cfd->UnrefAndTryDelete();
+    if (!status.ok()) {
+      break;
+    }
+  }
+  if (defer_wbm_accounting_refresh) {
+    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
+  }
+  assert(!status.ok() || cur_wal_file_size_ == 0);
+
+  if (status.ok()) {
+    if (immutable_db_options_.atomic_flush) {
+      AssignAtomicFlushSeq(cfds);
+    }
+    for (ColumnFamilyData* cfd : cfds) {
+      cfd->imm()->FlushRequested();
+      if (!immutable_db_options_.atomic_flush) {
+        FlushRequest flush_req;
+        GenerateFlushRequest({cfd}, FlushReason::kWalFull, &flush_req);
+        EnqueuePendingFlush(flush_req);
+      }
+    }
+    if (immutable_db_options_.atomic_flush) {
+      FlushRequest flush_req;
+      flush_req.atomic_flush = true;
+      GenerateFlushRequest(cfds, FlushReason::kWalFull, &flush_req);
+      EnqueuePendingFlush(flush_req);
+    }
+    MaybeScheduleFlushOrCompaction();
+  }
+  return status;
+}
+
 uint64_t DBImpl::GetMaxTotalWalSize() const {
   uint64_t max_total_wal_size =
       max_total_wal_size_.load(std::memory_order_acquire);
@@ -3212,7 +3623,8 @@ Status DBImpl::WriteBufferManagerStallWrites(WriteContext* write_context) {
 }
 
 Status DBImpl::ThrottleLowPriWritesIfNeeded(const WriteOptions& write_options,
-                                            WriteBatch* my_batch) {
+                                            WriteBatch* my_batch,
+                                            size_t deferred_bytes) {
   assert(write_options.low_pri);
   // This is called outside the DB mutex. Although it is safe to make the call,
   // the consistency condition is not guaranteed to hold. It's OK to live with
@@ -3233,7 +3645,7 @@ Status DBImpl::ThrottleLowPriWritesIfNeeded(const WriteOptions& write_options,
       // a chance to run. Now we guarantee we are still slowly making
       // progress.
       PERF_TIMER_FOR_WAIT_GUARD(write_delay_time);
-      auto data_size = my_batch->GetDataSize();
+      size_t data_size = my_batch->GetDataSize() + deferred_bytes;
       while (data_size > 0) {
         size_t allowed = write_controller_.low_pri_rate_limiter()->RequestToken(
             data_size, 0 /* alignment */, Env::IO_HIGH, nullptr /* stats */,
@@ -3435,7 +3847,7 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const WriteOptions write_options;
 
-  log::Writer* new_log = nullptr;
+  WalWriter* new_log = nullptr;
   UnpublishedWAL prepared_wal;
   MemTable* new_mem = nullptr;
   IOStatus io_s;
@@ -3507,9 +3919,9 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
     PredecessorWALInfo info;
     wal_write_mutex_.Lock();
     if (!logs_.empty()) {
-      log::Writer* cur_log_writer = logs_.back().writer;
+      WalWriter* cur_log_writer = logs_.back().writer;
       info = PredecessorWALInfo(cur_log_writer->get_log_number(),
-                                cur_log_writer->file()->GetFileSize(),
+                                cur_log_writer->GetVerificationSize(),
                                 cur_log_writer->GetLastSeqnoRecorded());
     }
     wal_write_mutex_.Unlock();
@@ -3582,7 +3994,7 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
       // Always flush the buffer of the last log before switching to a new one,
       // except when recovery is replacing a file-scoped failed WAL. Its
       // accepted contents are persisted by the atomic recovery flush.
-      log::Writer* cur_log_writer = logs_.back().writer;
+      WalWriter* cur_log_writer = logs_.back().writer;
       const bool abandon_current_wal =
           recovering_from_wal_write_error_ &&
           cur_log_writer->get_log_number() <= recover_wal_through_number_;
@@ -3641,12 +4053,39 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
       }
     }
     if (s.ok()) {
+      if (!logs_.empty() && blog_file_registry_.HasEverRegisteredBlogFile() &&
+          blog_file_registry_.IsBlogFile(cur_wal_number_)) {
+        // No longer appended to, so its body is final (the footer that
+        // Close() may still write is not part of it).
+        blog_file_registry_.SetLogicalBodySize(
+            cur_wal_number_, logs_.back().GetBlogLogicalBodySize());
+        if (immutable_db_options_.use_direct_reads) {
+          // A cached reader opened while the WAL grew reads buffered (see
+          // BlobFileCache::OpenBlobFileReader()); the next one reads direct.
+          // The entry is erased with the WriteContext, after the DB mutex is
+          // released, whichever reader it holds by then.
+          // Two buffered windows remain, both closed by the eviction at the
+          // rename to a blob file: a reader opened concurrently with this
+          // switch, after its open saw no final body size, can be cached
+          // after that erase; and readers opened during recovery replay,
+          // before the body size of the replayed WAL is set, are not evicted
+          // here.
+          context->table_cache_ = table_cache_.get();
+          context->blob_file_readers_to_evict_.push_back(cur_wal_number_);
+          TEST_SYNC_POINT("DBImpl::SwitchMemtable:WalReaderEvictionDeferred");
+        }
+      }
       cur_wal_number_ = new_log_number;
       versions_->SetCurrentWalNumber(cur_wal_number_);
       wal_empty_ = true;
+      cur_wal_file_size_ = 0;
       wal_dir_synced_ = false;
       logs_.emplace_back(cur_wal_number_, new_log);
       alive_wal_files_.emplace_back(cur_wal_number_);
+      if (immutable_db_options_.blob_direct_write_v2) {
+        blog_file_registry_.AddCreatedBlogFile(cur_wal_number_,
+                                               CreatedBlogFileInfo(*new_log));
+      }
     }
   }
 

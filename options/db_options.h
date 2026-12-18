@@ -99,6 +99,11 @@ struct ImmutableDBOptions {
   bool two_write_queues;
   bool manual_wal_flush;
   CompressionType wal_compression;
+  bool use_blog_format_for_wals;
+  bool blog_wal_streaming_compression;
+  bool blob_direct_write_v2;
+  bool use_blog_format_for_blobs;
+  ChecksumType blog_checksum;
   bool background_close_inactive_wals;
   bool atomic_flush;
   bool avoid_unnecessary_blocking_io;
@@ -157,6 +162,7 @@ struct MutableDBOptions {
   size_t writable_file_max_buffer_size;
   uint64_t delayed_write_rate;
   uint64_t max_total_wal_size;
+  uint64_t max_blog_wal_file_size;
   uint64_t delete_obsolete_files_period_micros;
   uint64_t mutex_hold_log_threshold_us;
   size_t stats_history_buffer_size;

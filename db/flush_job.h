@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "db/blob/blob_file_completion_callback.h"
+#include "db/blob/blob_garbage_meter.h"
 #include "db/column_family.h"
 #include "db/flush_scheduler.h"
 #include "db/internal_stats.h"
@@ -52,6 +53,7 @@ class TableCache;
 class Version;
 class VersionEdit;
 class VersionSet;
+class BlogFileRegistry;
 class Arena;
 
 class FlushJob {
@@ -123,6 +125,13 @@ class FlushJob {
     return std::move(external_blob_file_garbages_);
   }
 
+  // WAL files numbered up to `cutoff` (0: none) were quarantined by a WAL
+  // write error and can no longer be synced, so the flush fails with
+  // NotSupported instead of recording one as a blob file.
+  void SetQuarantinedWalCutoff(uint64_t cutoff) {
+    quarantined_wal_cutoff_ = cutoff;
+  }
+
   std::list<std::unique_ptr<FlushJobInfo>>* GetCommittedFlushJobsInfo() {
     return &committed_flush_jobs_info_;
   }
@@ -134,6 +143,23 @@ class FlushJob {
   static void ReportFlushInputSize(const autovector<ReadOnlyMemTable*>& mems);
   void RecordFlushIOStats();
   Status WriteLevel0Table();
+  // Appends what `blob_garbage_meter` learned during the flush, for the edit:
+  // a BlobFileAddition (and garbage) for each blog WAL file the output
+  // references, and the garbage of BDW v1 blob files. On success, sets
+  // `referenced_blog_file_numbers_`, sorted, to the registered blog WAL files
+  // the flushed memtables reference. Runs without the DB mutex, so that the
+  // flush does under it constant work per file it records.
+  Status PrepareMeteredBlobFiles(const BlobGarbageMeter& blob_garbage_meter,
+                                 std::vector<BlobFileAddition>* additions,
+                                 std::vector<BlobFileGarbage>* garbages);
+  Status PreparePromotedBlogFile(const BlogFileRegistry& blog_file_registry,
+                                 uint64_t blog_file_number,
+                                 const BlobGarbageMeter::BlobInOutFlow& flow,
+                                 std::vector<BlobFileAddition>* additions,
+                                 std::vector<BlobFileGarbage>* garbages) const;
+  // Makes the flushed memtables hold references to the blog WAL files they
+  // may hold BlobIndex entries into until they are freed.
+  void ProtectBlogFilesOfFlushedMemTables();
 
   // Memtable Garbage Collection algorithm: a MemPurge takes the list
   // of immutable memtables and filters out (or "purge") the outdated bytes
@@ -229,15 +255,21 @@ class FlushJob {
   // We collect FlushJobInfo of all jobs committed by current job and fire
   // OnFlushCompleted for them.
   std::list<std::unique_ptr<FlushJobInfo>> committed_flush_jobs_info_;
+  // See SetQuarantinedWalCutoff().
+  uint64_t quarantined_wal_cutoff_ = 0;
 
   // Variables below are set by PickMemTable():
   FileMetaData meta_;
   // Memtables to be flushed by this job.
   // Ordered by increasing memtable id, i.e., oldest memtable first.
   autovector<ReadOnlyMemTable*> mems_;
+  // The registered blog WAL files the flushed memtables reference, sorted.
+  std::vector<uint64_t> referenced_blog_file_numbers_;
   VersionEdit* edit_;
   Version* base_;
   bool pick_memtable_called;
+  // Whether any of mems_ ReferencesBlogFiles().
+  bool mems_reference_blog_files_ = false;
   Env::Priority thread_pri_;
 
   const std::shared_ptr<IOTracer> io_tracer_;

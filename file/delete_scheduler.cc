@@ -313,7 +313,9 @@ Status DeleteScheduler::CleanupWALDirectory(Env* env, const std::string& path) {
   std::vector<std::string> files;
   Status s = env->GetFileSystem()->GetChildren(path, io_opts, &files, nullptr);
   for (const auto& file : files) {
-    if (Slice(file).ends_with(".log.trash")) {
+    // Also blob files that were WALs (blob_direct_write_v2).
+    if (Slice(file).ends_with(".log.trash") ||
+        Slice(file).ends_with(".blob.trash")) {
       s.UpdateIfOk(env->DeleteFile(path + "/" + file));
     }
   }

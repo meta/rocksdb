@@ -540,6 +540,19 @@ class MemTableList {
     return newest_udts;
   }
 
+  // DB mutex held. ReadOnlyMemTable::ProtectBlogFiles() for every memtable
+  // not flushed yet that references blog WAL files.
+  void ProtectBlogFilesOfUnflushedMemTables(
+      BlogFileRegistry* blog_file_registry, uint64_t min_file_number,
+      uint64_t max_file_number) {
+    for (ReadOnlyMemTable* mem : current_->memlist_) {
+      if (mem->ReferencesBlogFiles()) {
+        mem->ProtectBlogFiles(blog_file_registry, min_file_number,
+                              max_file_number);
+      }
+    }
+  }
+
   void AssignAtomicFlushSeq(const SequenceNumber& seq) {
     const auto& memlist = current_->memlist_;
     // Scan the memtable list from new to old

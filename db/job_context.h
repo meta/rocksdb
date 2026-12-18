@@ -14,8 +14,8 @@
 #include <vector>
 
 #include "db/column_family.h"
-#include "db/log_writer.h"
 #include "db/version_set.h"
+#include "db/wal_writer.h"
 #include "util/autovector.h"
 #include "util/hash_containers.h"
 
@@ -115,7 +115,7 @@ struct JobContext {
   inline bool HaveSomethingToDelete() const {
     return !(full_scan_candidate_files.empty() && sst_delete_files.empty() &&
              blob_delete_files.empty() && log_delete_files.empty() &&
-             manifest_delete_files.empty());
+             manifest_delete_files.empty() && blog_wals_to_rename.empty());
   }
 
   inline bool HaveSomethingToClean() const {
@@ -198,6 +198,14 @@ struct JobContext {
   // the list of blob files that we need to delete
   std::vector<ObsoleteBlobFileInfo> blob_delete_files;
 
+  // the blog WAL files registered in the BlogFileRegistry, which a full scan
+  // must keep even when they are no longer live WALs (taken with full scans
+  // only)
+  std::vector<uint64_t> blog_live;
+
+  // former WALs still referenced as blob files, to rename to NNNNNN.blob
+  std::vector<uint64_t> blog_wals_to_rename;
+
   // a list of log files that we need to delete
   std::vector<uint64_t> log_delete_files;
 
@@ -236,7 +244,7 @@ struct JobContext {
   // contexts for installing superversions for multiple column families
   std::vector<SuperVersionContext> superversion_contexts;
 
-  autovector<log::Writer*> wals_to_free;
+  autovector<WalWriter*> wals_to_free;
 
   // the current manifest_file_number, log_number and prev_log_number
   // that corresponds to the set of files in 'live'.

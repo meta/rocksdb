@@ -378,24 +378,25 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   bool done = false;
   bool is_blob_index = false;
   bool* is_blob_ptr = get_impl_options.is_blob_index;
-  auto* partition_mgr = cfd->blob_partition_manager();
+  const bool resolve_write_path_blobs = cfd->MayHaveWritePathBlobFiles();
   std::string timestamp_storage;
   std::string* timestamp = nullptr;
   if (ucmp->timestamp_size() > 0) {
     timestamp = get_impl_options.timestamp != nullptr
                     ? get_impl_options.timestamp
-                    : (partition_mgr != nullptr ? &timestamp_storage : nullptr);
+                    : (resolve_write_path_blobs ? &timestamp_storage : nullptr);
   }
-  if (partition_mgr != nullptr && !is_blob_ptr && get_impl_options.get_value) {
+  if (resolve_write_path_blobs && !is_blob_ptr && get_impl_options.get_value) {
     is_blob_ptr = &is_blob_index;
   }
   const bool resolve_direct_write_value =
-      partition_mgr != nullptr && (is_blob_ptr == &is_blob_index);
+      resolve_write_path_blobs && (is_blob_ptr == &is_blob_index);
   std::optional<VersionBlobFetcher> memtable_blob_fetcher;
-  if (partition_mgr != nullptr) {
-    memtable_blob_fetcher.emplace(sv->current, read_options,
-                                  cfd->blob_file_cache(),
-                                  /*allow_write_path_fallback=*/true);
+  if (resolve_write_path_blobs) {
+    memtable_blob_fetcher.emplace(
+        sv->current, read_options, cfd->blob_file_cache(),
+        /*allow_write_path_fallback=*/true,
+        sv->current->GetMutableCFOptions().compression_manager.get());
   }
   const BlobFetcher* memtable_blob_fetcher_ptr =
       memtable_blob_fetcher ? &*memtable_blob_fetcher : nullptr;
@@ -465,6 +466,11 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   PinnedIteratorsManager pinned_iters_mgr;
   if (!done) {
     PERF_TIMER_GUARD(get_from_output_files_time);
+    // Only blob direct write (v1) leaves table files that reference blob files
+    // outside the Version (after a crash); otherwise Version::Get() resolves
+    // table-file blob references itself.
+    const bool resolve_table_file_blobs =
+        resolve_direct_write_value && cfd->blob_partition_manager() != nullptr;
     CO_AWAIT(
         sv->current->Get, read_options, lkey, get_impl_options.value,
         get_impl_options.columns, timestamp, &s, &merge_context,
@@ -472,10 +478,13 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
         get_impl_options.get_value ? get_impl_options.value_found : nullptr,
         nullptr, nullptr,
         get_impl_options.get_value ? get_impl_options.callback : nullptr,
-        get_impl_options.get_value ? is_blob_ptr : nullptr,
+        get_impl_options.get_value
+            ? (resolve_table_file_blobs ? is_blob_ptr
+                                        : get_impl_options.is_blob_index)
+            : nullptr,
         get_impl_options.get_value,
         get_impl_options.lazy_columns_same_file_reader);
-    if (get_impl_options.get_value && resolve_direct_write_value) {
+    if (get_impl_options.get_value && resolve_table_file_blobs) {
       assert(memtable_blob_fetcher_ptr != nullptr);
       std::string blob_lookup_key_storage;
       MaybeResolveDirectWriteValue(
@@ -567,12 +576,14 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
   auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
       (*sorted_keys)[start_key]->column_family);
   ColumnFamilyData* cfd = cfh->cfd();
-  auto* partition_mgr = cfd->blob_partition_manager();
+  const bool resolve_write_path_blobs = cfd->MayHaveWritePathBlobFiles();
   std::optional<VersionBlobFetcher> memtable_blob_fetcher;
-  if (partition_mgr != nullptr) {
+  if (resolve_write_path_blobs) {
     memtable_blob_fetcher.emplace(super_version->current, read_options,
                                   cfd->blob_file_cache(),
-                                  /*allow_write_path_fallback=*/true);
+                                  /*allow_write_path_fallback=*/true,
+                                  super_version->current->GetMutableCFOptions()
+                                      .compression_manager.get());
   }
   const BlobFetcher* memtable_blob_fetcher_ptr =
       memtable_blob_fetcher ? &*memtable_blob_fetcher : nullptr;
@@ -674,7 +685,7 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
   // progress"), so a caller retrying aborted keys cannot loop forever on a
   // single oversized value.
   const bool enforce_direct_write_soft_limit =
-      partition_mgr != nullptr &&
+      resolve_write_path_blobs &&
       read_options.value_size_soft_limit !=
           std::numeric_limits<uint64_t>::max() &&
       read_options.read_tier != kBlockCacheTier;
@@ -683,7 +694,7 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
     assert(key);
     assert(key->s);
 
-    if (partition_mgr != nullptr && key->s->ok()) {
+    if (resolve_write_path_blobs && key->s->ok()) {
       const bool has_unresolved_direct_write =
           key->is_blob_index ||
           (key->columns != nullptr &&

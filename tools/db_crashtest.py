@@ -565,6 +565,25 @@ default_params = {
     "adaptive_readahead": lambda: random.choice([0, 1]),
     "async_io": lambda: random.choice([0, 1]),
     "wal_compression": lambda: random.choice(["none", "zstd"]),
+    "use_blog_format_for_wals": lambda: random.choice([0, 1]),
+    "blog_wal_streaming_compression": lambda: random.choice([0, 1]),
+    "blob_direct_write_v2": lambda: random.choice([0, 0, 0, 1]),
+    # Mostly small caps, which switch memtables every few write groups.
+    # Ignored without blob_direct_write_v2.
+    "max_blog_wal_file_size": lambda: random.choice(
+        [0, 16 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024]
+        + [1024 * 1024 * 1024]
+    ),
+    "use_blog_format_for_blobs": lambda: random.choice([0, 1]),
+    "blog_checksum": lambda: random.choice(
+        ["kNoChecksum", "kCRC32c", "kxxHash", "kxxHash64", "kXXH3"]
+    ),
+    "test_noncanonical_blog": lambda: random.choice([0, 1]),
+    # wal_recovery_mode stays at its default: the expected-state verifier
+    # assumes a kill loses nothing unless sync_fault_injection is on, so it
+    # reports the truncation the other modes are allowed to perform as lost
+    # keys. db_stress accepts --wal_recovery_mode for targeted runs, and
+    # DBWALTest.BlogWal* covers the modes.
     "verify_sst_unique_id_in_manifest": 1,  # always do unique_id verification
     "fast_sst_open": lambda: random.choice([0, 1]),
     "secondary_cache_uri": lambda: random.choice(
@@ -1620,6 +1639,14 @@ def finalize_and_sanitize(src_params):
         dest_params["compression_max_dict_buffer_bytes"] = 0
     if dest_params.get("compression_type") != "zstd":
         dest_params["compression_zstd_max_train_bytes"] = 0
+    # Stacked BlobDB refuses blog-format WALs.
+    if dest_params.get("use_blob_db", 0) == 1:
+        dest_params["use_blog_format_for_wals"] = 0
+    if dest_params.get("blog_wal_streaming_compression") and (
+        not dest_params.get("use_blog_format_for_wals")
+        or dest_params.get("wal_compression") != "zstd"
+    ):
+        dest_params["blog_wal_streaming_compression"] = 0
     if dest_params["mmap_read"] == 1:
         dest_params["use_direct_io_for_flush_and_compaction"] = 0
         dest_params["use_direct_reads"] = 0
@@ -2405,6 +2432,33 @@ def finalize_and_sanitize(src_params):
         if dest_params.get("read_index", -1) > 0:
             dest_params["read_index"] = -1
 
+    # DB::Open rejects WAL archival with blob_direct_write_v2. Secondary
+    # instances refuse a DB whose WALs back blob files, which an earlier
+    # iteration of the run may leave even if this one turns
+    # blob_direct_write_v2 off below.
+    if dest_params.get("blob_direct_write_v2", 0):
+        dest_params["WAL_ttl_seconds"] = 0
+        dest_params["WAL_size_limit_MB"] = 0
+        dest_params["test_secondary"] = 0
+    # Settings DB::Open rejects with blob_direct_write_v2; inplace_update_support
+    # is excluded whole because db_stress may set an inplace_callback. Runs
+    # after the sanitization above, which can turn some of them on.
+    if dest_params.get("blob_direct_write_v2", 0) and (
+        not dest_params.get("use_blog_format_for_wals", 0)
+        or dest_params.get("enable_pipelined_write", 0)
+        or dest_params.get("unordered_write", 0)
+        or dest_params.get("two_write_queues", 0)
+        or dest_params.get("manual_wal_flush_one_in", 0) > 0
+        or (
+            dest_params.get("use_txn", 0)
+            and not dest_params.get("use_optimistic_txn", 0)
+        )
+        or dest_params.get("enable_blob_direct_write", 0)
+        or dest_params.get("experimental_mempurge_threshold", 0) > 0
+        or dest_params.get("inplace_update_support", 0)
+    ):
+        dest_params["blob_direct_write_v2"] = 0
+
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on
     # after `skip_verifydb` was decided.
@@ -2506,6 +2560,12 @@ def gen_cmd_params(args, unknown_params=None):
         # Single-level universal has a lot of special logic. num_levels must
         # not shrink between runs of a series.
         params["num_levels"] = 1
+
+    # Fixed for the whole run: the DB, with any blog WAL files that
+    # blob_direct_write_v2 records as blob files, carries over between
+    # iterations (see finalize_and_sanitize()).
+    if callable(params.get("blob_direct_write_v2")):
+        params["blob_direct_write_v2"] = params["blob_direct_write_v2"]()
 
     # Reserve a small fraction of ordinary crash-test invocations for the
     # file-scoped WAL recovery state machine. Do this after merging command

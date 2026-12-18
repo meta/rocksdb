@@ -19,6 +19,7 @@
 #include <utility>
 
 #include "db/db_test_util.h"
+#include "db/wal_writer.h"
 #include "file/sst_file_manager_impl.h"
 #include "port/stack_trace.h"
 #include "rocksdb/experimental.h"
@@ -31,6 +32,7 @@
 #include "test_util/testharness.h"
 #include "util/defer.h"
 #include "util/random.h"
+#include "util/string_util.h"
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
 
@@ -1603,6 +1605,56 @@ TEST_F(DBErrorHandlingFSTest, WALWriteRetryableError) {
     }
   }
   Close();
+}
+
+TEST_F(DBErrorHandlingFSTest, RetryableWALAppendErrorResumesBothFormats) {
+  for (bool blog : {false, true}) {
+    SCOPED_TRACE(blog ? "blog WAL" : "legacy WAL");
+    Options options = GetDefaultOptions();
+    options.env = fault_env_.get();
+    options.create_if_missing = true;
+    options.paranoid_checks = true;
+    options.max_bgerror_resume_count = 0;
+    options.writable_file_max_buffer_size = 32768;
+    options.use_blog_format_for_wals = blog;
+    DestroyAndReopen(options);
+
+    WriteOptions write_options;
+    write_options.sync = true;
+    ASSERT_OK(Put("accepted", "before-error", write_options));
+    const uint64_t failed_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+    IOStatus append_error = IOStatus::IOError("retryable WAL append error");
+    append_error.SetRetryable(true);
+    std::atomic<bool> injected{false};
+    SyncPoint::GetInstance()->SetCallBack(
+        "WritableFileWriter::Flush:BeforeAppend", [&](void*) {
+          if (!injected.exchange(true)) {
+            fault_fs_->SetFilesystemActive(false, append_error);
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status write_status =
+        Put("failed", std::string(128 << 10, 'x'), write_options);
+    fault_fs_->SetFilesystemActive(true);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_TRUE(injected.load());
+    ASSERT_TRUE(write_status.IsIOError()) << write_status.ToString();
+
+    ASSERT_OK(dbfull()->Resume());
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+    ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), failed_wal);
+    ASSERT_EQ("before-error", Get("accepted"));
+    ASSERT_EQ("NOT_FOUND", Get("failed"));
+    ASSERT_OK(Put("after", "after-resume", write_options));
+    ASSERT_OK(Flush());
+    Reopen(options);
+    ASSERT_EQ("before-error", Get("accepted"));
+    ASSERT_EQ("NOT_FOUND", Get("failed"));
+    ASSERT_EQ("after-resume", Get("after"));
+    Close();
+  }
 }
 
 TEST_F(DBErrorHandlingFSTest, MultiCFWALWriteError) {
@@ -5836,7 +5888,7 @@ TEST_F(DBErrorHandlingManualWALFlushTest,
     std::atomic<bool> in_window{false};
     SyncPoint::GetInstance()->SetCallBack(
         "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void* arg) {
-          if (static_cast<log::Writer*>(arg)->get_log_number() == current_wal &&
+          if (static_cast<WalWriter*>(arg)->get_log_number() == current_wal &&
               fail_sync.exchange(false)) {
             fault_fs_->SetFilesystemActive(false, c.sync_error);
           }
@@ -5844,7 +5896,7 @@ TEST_F(DBErrorHandlingManualWALFlushTest,
     SyncPoint::GetInstance()->SetCallBack(
         "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
           auto* wal_and_status =
-              static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+              static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
           if (wal_and_status->first->get_log_number() != current_wal ||
               in_window.exchange(true)) {
             return;
@@ -6874,7 +6926,7 @@ TEST_F(DBErrorHandlingFSTest, FileScopedWALWriteErrorReplacesFailedWAL) {
       });
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void* arg) {
-        auto* writer = static_cast<log::Writer*>(arg);
+        auto* writer = static_cast<WalWriter*>(arg);
         if (writer->get_log_number() == failed_wal) {
           synced_failed_wal.store(true);
         }
@@ -7214,7 +7266,7 @@ TEST_F(DBErrorHandlingFSTest,
   std::atomic<bool> abandoned{false};
   std::vector<DBRecoverContext> recovery_contexts;
   SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::StartWALFile:AfterCompressionTypeRecord", [&](void* arg) {
+      "DBImpl::StartWALFile:AfterWriteFileStart", [&](void* arg) {
         if (!injected.exchange(true)) {
           IOStatus error =
               IOStatus::IOError("injected file-scoped new WAL start error");
@@ -7626,7 +7678,7 @@ TEST_F(DBErrorHandlingFSTest,
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
         auto* wal_and_status =
-            static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
         if (wal_and_status->first->get_log_number() == failed_wal &&
             !injected_sync_error.exchange(true)) {
           IOStatus error =
@@ -7844,6 +7896,235 @@ TEST_F(DBErrorHandlingFSTest,
   ASSERT_OK(Put("after", "value-after"));
 }
 
+TEST_F(DBErrorHandlingFSTest, BlogWALFileScopedAppendErrorSkipsFailedSeal) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.paranoid_checks = true;
+  options.max_bgerror_resume_count = 0;
+  options.avoid_flush_during_shutdown = true;
+  options.track_and_verify_wals_in_manifest = false;
+  options.use_blog_format_for_wals = true;
+  CreateAndReopenWithCF({"one", "empty"}, options);
+
+  WriteBatch accepted_batch;
+  ASSERT_OK(accepted_batch.Put(handles_[0], "accepted", "default-value"));
+  ASSERT_OK(accepted_batch.Put(handles_[1], "accepted", "one-value"));
+  ASSERT_OK(db_->Write(WriteOptions(), &accepted_batch));
+  const uint64_t failed_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+  WalWriter* failed_writer = nullptr;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
+        auto* wal_and_status =
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
+        if (wal_and_status->first->get_log_number() == failed_wal) {
+          failed_writer = wal_and_status->first;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_NE(nullptr, failed_writer);
+  ASSERT_FALSE(failed_writer->file()->seen_error());
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  IOStatus append_error =
+      IOStatus::IOError("file-scoped blog WAL append error");
+  append_error.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFile);
+  append_error.SetRetryable(true);
+  std::atomic<bool> injected{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "WritableFileWriter::Flush:BeforeAppend", [&](void*) {
+        if (!injected.exchange(true)) {
+          // Fail the actual filesystem append, poisoning WritableFileWriter.
+          fault_fs_->SetFilesystemActive(false, append_error);
+        }
+      });
+  WriteBatch failed_batch;
+  ASSERT_OK(failed_batch.Put(handles_[0], "failed", "default-failed"));
+  ASSERT_OK(failed_batch.Put(handles_[1], "failed", "one-failed"));
+  Status write_status = db_->Write(WriteOptions(), &failed_batch);
+  fault_fs_->SetFilesystemActive(true);
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(injected.load());
+  ASSERT_TRUE(write_status.IsIOError()) << write_status.ToString();
+  ASSERT_TRUE(failed_writer->file()->seen_error());
+  ASSERT_EQ(Status::Severity::kHardError,
+            dbfull()->TEST_GetBGError().severity());
+
+  // Clearing the filesystem fault does not clear the writer's cached error.
+  // Sealing this writer would fail again before installing a replacement WAL.
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), failed_wal);
+  for (ColumnFamilyHandle* handle : handles_) {
+    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(handle)->cfd();
+    ASSERT_GT(cfd->GetLogNumber(), failed_wal);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  const auto verify_recovered_data = [&] {
+    ASSERT_EQ("default-value", Get(0, "accepted"));
+    ASSERT_EQ("one-value", Get(1, "accepted"));
+    ASSERT_EQ("NOT_FOUND", Get(0, "failed"));
+    ASSERT_EQ("NOT_FOUND", Get(1, "failed"));
+  };
+  verify_recovered_data();
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "empty"}, options);
+  verify_recovered_data();
+
+  ASSERT_OK(Put(0, "after", "default-after"));
+  ASSERT_OK(Put(1, "after", "one-after"));
+  // Flush subsequent writes before reopening so this writer-side test does not
+  // require blog WAL replay.
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "empty"}, options);
+  verify_recovered_data();
+  ASSERT_EQ("default-after", Get(0, "after"));
+  ASSERT_EQ("one-after", Get(1, "after"));
+}
+
+namespace {
+// Fails Close() of WAL files while armed, after the wrapped file has closed,
+// so only the close status differs from a clean shutdown.
+class WalCloseErrorFS : public FileSystemWrapper {
+ public:
+  explicit WalCloseErrorFS(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+  const char* Name() const override { return "WalCloseErrorFS"; }
+
+  IOStatus NewWritableFile(const std::string& fname,
+                           const FileOptions& file_opts,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    IOStatus s = target()->NewWritableFile(fname, file_opts, result, dbg);
+    if (s.ok() && EndsWith(fname, ".log")) {
+      result->reset(new WalFile(std::move(*result), this));
+    }
+    return s;
+  }
+
+  std::atomic<bool> fail_close{false};
+  std::atomic<int> failed_closes{0};
+
+ private:
+  class WalFile : public FSWritableFileOwnerWrapper {
+   public:
+    WalFile(std::unique_ptr<FSWritableFile>&& file, WalCloseErrorFS* fs)
+        : FSWritableFileOwnerWrapper(std::move(file)), fs_(fs) {}
+
+    IOStatus Close(const IOOptions& options, IODebugContext* dbg) override {
+      IOStatus s = FSWritableFileOwnerWrapper::Close(options, dbg);
+      if (s.ok() && fs_->fail_close.load()) {
+        fs_->failed_closes.fetch_add(1);
+        return IOStatus::IOError("injected WAL close error");
+      }
+      return s;
+    }
+
+   private:
+    WalCloseErrorFS* const fs_;
+  };
+};
+}  // namespace
+
+// DB::Close() returns the error from closing a legacy WAL file even when
+// flushing its buffer succeeded, as it does for the MANIFEST.
+TEST_F(DBErrorHandlingFSTest, LegacyWALCloseErrorFailsDBClose) {
+  std::shared_ptr<WalCloseErrorFS> fs =
+      std::make_shared<WalCloseErrorFS>(Env::Default()->GetFileSystem());
+  std::unique_ptr<Env> wal_env = NewCompositeEnv(fs);
+  Defer close_db([&] { Close(); });
+  Options options = GetDefaultOptions();
+  options.env = wal_env.get();
+  options.create_if_missing = true;
+  options.avoid_flush_during_shutdown = true;
+  options.use_blog_format_for_wals = false;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "value"));
+
+  fs->fail_close.store(true);
+  Status close_s = db_->Close();
+  fs->fail_close.store(false);
+  ASSERT_GE(fs->failed_closes.load(), 1);
+  ASSERT_TRUE(close_s.IsIOError()) << close_s.ToString();
+  Close();
+
+  // The write was flushed before the failed close, so it is recovered.
+  Reopen(options);
+  ASSERT_EQ("value", Get("key"));
+}
+
+TEST_F(DBErrorHandlingFSTest, BlogWALCloseFinalizationError) {
+  for (const char* failure_point : {"WritableFileWriter::Flush:BeforeAppend",
+                                    "BlogWalWriter::Close:BeforeTruncate"}) {
+    SCOPED_TRACE(failure_point);
+    Options options = GetDefaultOptions();
+    options.env = fault_env_.get();
+    options.create_if_missing = true;
+    options.avoid_flush_during_shutdown = true;
+    options.track_and_verify_wals_in_manifest = false;
+    options.use_blog_format_for_wals = true;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("key", "value"));
+
+    IOStatus error = IOStatus::IOError("injected close-time seal error");
+    bool injected = false;
+    SyncPoint::GetInstance()->SetCallBack(failure_point, [&](void*) {
+      injected = true;
+      fault_fs_->SetFilesystemActive(false, error);
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status close_s = db_->Close();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs_->SetFilesystemActive(true);
+
+    ASSERT_TRUE(injected);
+    ASSERT_EQ(error.ToString(), close_s.ToString());
+    Close();
+  }
+}
+
+TEST_F(DBErrorHandlingFSTest, BlogWALRotationDoesNotFinalizeOldWAL) {
+  for (int config = 0; config < 4; ++config) {
+    SCOPED_TRACE(config);
+    Options options = GetDefaultOptions();
+    options.env = fault_env_.get();
+    options.create_if_missing = true;
+    options.use_blog_format_for_wals = true;
+    options.avoid_flush_during_shutdown = true;
+    options.track_and_verify_wals_in_manifest = false;
+    options.recycle_log_file_num = config == 1 ? 1 : 0;
+    options.track_and_verify_wals = config == 2;
+    options.manual_wal_flush = config == 3;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("accepted", "value"));
+    const uint64_t old_wal = dbfull()->TEST_GetCurrentLogNumber();
+
+    int finalize_count = 0;
+    int sync_count = 0;
+    SyncPoint::GetInstance()->SetCallBack("BlogWalWriter::Close:BeforeTruncate",
+                                          [&](void*) { ++finalize_count; });
+    SyncPoint::GetInstance()->SetCallBack("WritableFileWriter::SyncInternal:0",
+                                          [&](void*) { ++sync_count; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status switch_s = dbfull()->TEST_SwitchMemtable();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(switch_s);
+    ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), old_wal);
+    ASSERT_EQ(finalize_count, 0);
+    // Initializing the replacement WAL does not sync, as with legacy WALs.
+    ASSERT_EQ(sync_count, 0);
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+    ASSERT_OK(Put("after", "value"));
+    ASSERT_EQ(Get("accepted"), "value");
+    ASSERT_EQ(Get("after"), "value");
+  }
+}
+
 TEST_F(DBErrorHandlingFSTest, FileScopedErrorReplacesEmptyCurrentWAL) {
   Options options = GetDefaultOptions();
   options.env = fault_env_.get();
@@ -7895,6 +8176,44 @@ TEST_F(DBErrorHandlingFSTest, FileScopedErrorReplacesEmptyCurrentWAL) {
   ASSERT_EQ("value2", Get("accepted-after-recovery"));
 }
 
+// With manual_wal_flush, a WAL write that fails while adding the timestamp
+// size record must release wal_write_mutex_, or the next FlushWAL() hangs.
+TEST_F(DBErrorHandlingFSTest, FailedTimestampSizeRecordReleasesWALWriteMutex) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.manual_wal_flush = true;
+  options.max_bgerror_resume_count = 0;
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+
+  std::atomic<bool> injected{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord",
+      [&](void* arg) {
+        if (!injected.exchange(true)) {
+          *static_cast<IOStatus*>(arg) =
+              IOStatus::IOError("injected timestamp size record error");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status write_status = Put("failed", "value");
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(injected.load());
+  ASSERT_TRUE(write_status.IsIOError()) << write_status.ToString();
+
+  // FlushWAL() takes wal_write_mutex_; run it on another thread so that a
+  // leaked lock shows up as a timeout instead of a deadlock of the test.
+  std::future<Status> flush =
+      std::async(std::launch::async, [&] { return db_->FlushWAL(false); });
+  ASSERT_EQ(std::future_status::ready, flush.wait_for(std::chrono::seconds(30)))
+      << "FlushWAL() did not return: wal_write_mutex_ was left locked";
+  const Status flush_status = flush.get();
+  ASSERT_TRUE(flush_status.ok() || flush_status.IsIOError())
+      << flush_status.ToString();
+}
+
 TEST_F(DBErrorHandlingFSTest, FileScopedErrorOnOlderWALSkipsExactWriter) {
   Options options = GetDefaultOptions();
   options.env = fault_env_.get();
@@ -7924,7 +8243,7 @@ TEST_F(DBErrorHandlingFSTest, FileScopedErrorOnOlderWALSkipsExactWriter) {
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
         auto* wal_and_status =
-            static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
         auto* writer = wal_and_status->first;
         if (failed_wal_sync_attempts.fetch_add(1) == 0) {
           first_synced_wal.store(writer->get_log_number());
@@ -7985,7 +8304,7 @@ TEST_F(DBErrorHandlingFSTest,
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
         auto* wal_and_status =
-            static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
         if (wal_and_status->first->get_log_number() == failed_wal &&
             !injected.exchange(true)) {
           IOStatus error =

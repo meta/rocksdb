@@ -791,7 +791,15 @@ set(SOURCES
         db/blob/blob_log_writer.cc
         db/blob/blob_source.cc
         db/blob/blob_write_batch_transformer.cc
+        db/blob/blog_blob_separator.cc
+        db/blob/blog_file_registry.cc
         db/blob/prefetch_buffer_collection.cc
+        db/blog/blog_format.cc
+        db/blog/blog_input_window.cc
+        db/blog/blog_reader.cc
+        db/blog/blog_writer.cc
+        db/blog_wal_reader.cc
+        db/blog_wal_writer.cc
         db/builder.cc
         db/c.cc
         db/coalescing_iterator.cc
@@ -835,6 +843,8 @@ set(SOURCES
         db/forward_iterator.cc
         db/import_column_family_job.cc
         db/internal_stats.cc
+        db/legacy_wal_reader.cc
+        db/legacy_wal_writer.cc
         db/logs_with_prep_tracker.cc
         db/log_reader.cc
         db/log_writer.cc
@@ -864,6 +874,7 @@ set(SOURCES
         db/wal_edit.cc
         db/wal_iterator_impl.cc
         db/wal_manager.cc
+        db/wal_reader.cc
         db/wide/lazy_wide_columns.cc
         db/wide/read_path_blob_resolver.cc
         db/wide/wide_column_serialization.cc
@@ -1491,9 +1502,12 @@ if(WITH_TESTS)
         db/blob/blob_source_test.cc
         db/blob/db_blob_basic_test.cc
         db/blob/db_blob_direct_write_test.cc
+        db/blob/db_blob_direct_write_v2_test.cc
         db/blob/db_blob_compaction_test.cc
         db/blob/db_blob_corruption_test.cc
         db/blob/db_blob_index_test.cc
+        db/blog/blog_format_test.cc
+        db/blog/blog_writer_test.cc
         db/column_family_test.cc
         db/compact_files_test.cc
         db/compaction/clipping_iterator_test.cc
@@ -1812,6 +1826,11 @@ if(WITH_BENCHMARK_TOOLS)
   add_executable(range_del_aggregator_bench${ARTIFACT_SUFFIX}
     db/range_del_aggregator_bench.cc)
   target_link_libraries(range_del_aggregator_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+
+  add_executable(wal_reader_bench${ARTIFACT_SUFFIX}
+    db/wal_reader_bench.cc)
+  target_link_libraries(wal_reader_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
 
   add_executable(table_reader_bench${ARTIFACT_SUFFIX}

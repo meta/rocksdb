@@ -178,6 +178,7 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.read_io_executor_threads =
       immutable_db_options.read_io_executor_threads;
   options.max_total_wal_size = mutable_db_options.max_total_wal_size;
+  options.max_blog_wal_file_size = mutable_db_options.max_blog_wal_file_size;
   options.statistics = immutable_db_options.statistics;
   options.use_fsync = immutable_db_options.use_fsync;
   options.db_paths = immutable_db_options.db_paths;
@@ -264,6 +265,14 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.two_write_queues = immutable_db_options.two_write_queues;
   options.manual_wal_flush = immutable_db_options.manual_wal_flush;
   options.wal_compression = immutable_db_options.wal_compression;
+  options.use_blog_format_for_wals =
+      immutable_db_options.use_blog_format_for_wals;
+  options.blog_wal_streaming_compression =
+      immutable_db_options.blog_wal_streaming_compression;
+  options.blob_direct_write_v2 = immutable_db_options.blob_direct_write_v2;
+  options.use_blog_format_for_blobs =
+      immutable_db_options.use_blog_format_for_blobs;
+  options.blog_checksum = immutable_db_options.blog_checksum;
   options.background_close_inactive_wals =
       immutable_db_options.background_close_inactive_wals;
   options.atomic_flush = immutable_db_options.atomic_flush;

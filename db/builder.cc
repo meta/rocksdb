@@ -109,7 +109,7 @@ Status BuildTable(
     BlobFileCompletionCallback* blob_callback, Version* version,
     uint64_t* memtable_payload_bytes, uint64_t* memtable_garbage_bytes,
     InternalStats::CompactionStats* flush_stats,
-    std::vector<BlobFileGarbage>* blob_file_garbages, bool fast_sst_open) {
+    BlobGarbageMeter* blob_garbage_meter, bool fast_sst_open) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -121,20 +121,15 @@ Status BuildTable(
                                    /*enable_hash=*/paranoid_file_checks);
   Status s;
   meta->fd.file_size = 0;
-  if (blob_file_garbages != nullptr) {
-    blob_file_garbages->clear();
-  }
 
   InternalIterator* input = iter;
-  std::unique_ptr<BlobGarbageMeter> blob_garbage_meter;
   std::unique_ptr<BlobCountingIterator> blob_counting_iter;
-  if (blob_file_garbages != nullptr) {
+  if (blob_garbage_meter != nullptr) {
     // Flush can drop blob-backed records via overwrite elision and flush-time
     // compaction filters. Track input and surviving output refs just like the
-    // compaction path so the manifest learns about the new garbage.
-    blob_garbage_meter.reset(new BlobGarbageMeter());
+    // compaction path so the caller learns about the new garbage.
     blob_counting_iter.reset(
-        new BlobCountingIterator(iter, blob_garbage_meter.get(),
+        new BlobCountingIterator(iter, blob_garbage_meter,
                                  /*track_current_key_inflow=*/false));
     input = blob_counting_iter.get();
   }
@@ -567,18 +562,6 @@ Status BuildTable(
   // Check for input iterator errors
   if (!input->status().ok()) {
     s = input->status();
-  }
-
-  if (s.ok() && blob_file_garbages != nullptr &&
-      blob_garbage_meter != nullptr) {
-    for (const auto& pair : blob_garbage_meter->flows()) {
-      const uint64_t blob_file_number = pair.first;
-      const BlobGarbageMeter::BlobInOutFlow& flow = pair.second;
-      if (flow.HasGarbage()) {
-        blob_file_garbages->emplace_back(
-            blob_file_number, flow.GetGarbageCount(), flow.GetGarbageBytes());
-      }
-    }
   }
 
   if (!s.ok() || meta->fd.GetFileSize() == 0) {

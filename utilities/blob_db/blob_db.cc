@@ -44,6 +44,13 @@ Status BlobDB::Open(const DBOptions& db_options,
     return Status::NotSupported(
         "Blob DB doesn't support non-default column family.");
   }
+  // Its blob file numbers can equal WAL numbers, which blog-format WAL
+  // readers take as references to the WAL.
+  if (db_options.use_blog_format_for_wals) {
+    return Status::NotSupported(
+        "Stacked BlobDB doesn't support use_blog_format_for_wals; use "
+        "integrated BlobDB (enable_blob_files) instead.");
+  }
 
   BlobDBImpl* blob_db_impl = new BlobDBImpl(dbname, bdb_options, db_options,
                                             column_families[0].options);

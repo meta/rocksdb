@@ -13,6 +13,8 @@
 #include <cinttypes>
 #include <vector>
 
+#include "db/blob/blob_garbage_meter.h"
+#include "db/blob/blog_file_registry.h"
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
@@ -194,6 +196,9 @@ void FlushJob::PickMemTable() {
   if (mems_.empty()) {
     return;
   }
+  mems_reference_blog_files_ = std::any_of(
+      mems_.begin(), mems_.end(),
+      [](ReadOnlyMemTable* mem) { return mem->ReferencesBlogFiles(); });
 
   // Track effective cutoff user-defined timestamp during flush if
   // user-defined timestamps can be stripped.
@@ -260,9 +265,12 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     prev_cpu_read_nanos = IOSTATS(cpu_read_nanos);
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
+  // MemPurge output memtables would keep BlobIndex entries into blog WAL
+  // files that no reference covers, so memtables that hold them are flushed.
   if ((mempurge_threshold > 0.0) &&
       (flush_reason_ == FlushReason::kWriteBufferFull) && (!mems_.empty()) &&
-      MemPurgeDecider(mempurge_threshold) && !(db_options_.atomic_flush)) {
+      !mems_reference_blog_files_ && MemPurgeDecider(mempurge_threshold) &&
+      !(db_options_.atomic_flush)) {
     cfd_->SetMempurgeUsed();
     mempurge_s = MemPurge();
     if (!mempurge_s.ok()) {
@@ -311,6 +319,10 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   }
 
   TEST_SYNC_POINT_CALLBACK("FlushJob::Run:PostBuildTable", &s);
+
+  if (s.ok() && !mempurge_s.ok()) {
+    ProtectBlogFilesOfFlushedMemTables();
+  }
 
   if (!s.ok()) {
     cfd_->imm()->RollbackMemtableFlush(
@@ -916,11 +928,14 @@ Status FlushJob::WriteLevel0Table() {
   std::vector<BlobFileAddition> blob_file_additions;
   std::vector<BlobFileGarbage> blob_file_garbages;
   // Only direct-write memtables can carry blob indexes that reference
-  // pre-existing blob files. Plain flushes write new blob files from inline
-  // values, so there is no pre-existing blob garbage to meter on the input
-  // side.
-  std::vector<BlobFileGarbage>* const blob_file_garbages_for_filtering =
-      cfd_->blob_partition_manager() != nullptr ? &blob_file_garbages : nullptr;
+  // pre-existing blob files: BDW v1 files and blog WALs. Plain flushes
+  // write new blob files from inline values, so there is nothing to meter on
+  // the input side.
+  BlogFileRegistry* const blog_file_registry = versions_->blog_file_registry();
+  assert(!mems_reference_blog_files_ || blog_file_registry != nullptr);
+  const bool meter_blob_references =
+      cfd_->blob_partition_manager() != nullptr || mems_reference_blog_files_;
+  std::unique_ptr<BlobGarbageMeter> blob_garbage_meter;
   // Note that here we treat flush as level 0 compaction in internal stats
   InternalStats::CompactionStats flush_stats(CompactionReason::kFlush,
                                              1 /* count**/);
@@ -931,6 +946,17 @@ Status FlushJob::WriteLevel0Table() {
     db_mutex_->Unlock();
     if (log_buffer_) {
       log_buffer_->FlushBufferToLog();
+    }
+    // Outside the DB mutex: the copy is linear in the blob files of `base_`,
+    // which the flush holds a reference to.
+    if (meter_blob_references) {
+      blob_garbage_meter = std::make_unique<BlobGarbageMeter>(
+          db_options_.use_blog_format_for_blobs,
+          BlobGarbageMeter::CollectBlobFileSchemaVersions(
+              base_->storage_info()));
+      if (mems_reference_blog_files_) {
+        blob_garbage_meter->SetBlogFileRegistry(blog_file_registry);
+      }
     }
     // memtables and range_del_iters store internal iterators over each data
     // memtable and its associated range deletion memtable, respectively, at
@@ -1081,7 +1107,7 @@ Status FlushJob::WriteLevel0Table() {
           seqno_to_time_mapping_.get(), event_logger_, job_context_->job_id,
           &table_properties_, write_hint, full_history_ts_low, blob_callback_,
           base_, &memtable_payload_bytes, &memtable_garbage_bytes, &flush_stats,
-          blob_file_garbages_for_filtering, fast_sst_open_);
+          blob_garbage_meter.get(), fast_sst_open_);
       TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table:s", &s);
       // TODO: Cleanup io_status in BuildTable and table builders
       assert(!s.ok() || io_s.ok());
@@ -1143,6 +1169,10 @@ Status FlushJob::WriteLevel0Table() {
           IOOptions(), nullptr,
           DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
     }
+    if (s.ok() && blob_garbage_meter != nullptr) {
+      s = PrepareMeteredBlobFiles(*blob_garbage_meter, &blob_file_additions,
+                                  &blob_file_garbages);
+    }
     TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table", &mems_);
     db_mutex_->Lock();
   }
@@ -1166,7 +1196,7 @@ Status FlushJob::WriteLevel0Table() {
     }
 
     edit_->SetBlobFileAdditions(std::move(blob_file_additions));
-    for (auto& garbage : blob_file_garbages) {
+    for (BlobFileGarbage& garbage : blob_file_garbages) {
       edit_->AddBlobFileGarbage(std::move(garbage));
     }
     for (auto& addition : external_blob_file_additions_) {
@@ -1197,12 +1227,15 @@ Status FlushJob::WriteLevel0Table() {
     flush_stats.num_output_files = 1;
   }
 
-  const auto& blobs = edit_->GetBlobFileAdditions();
-  for (const auto& blob : blobs) {
+  for (const BlobFileAddition& blob : edit_->GetBlobFileAdditions()) {
+    // A promoted blog WAL file was written by the write path, not by this
+    // flush.
+    if (blob.IsBlogWalFile()) {
+      continue;
+    }
     flush_stats.bytes_written_blob += blob.GetTotalBlobBytes();
+    ++flush_stats.num_output_files_blob;
   }
-
-  flush_stats.num_output_files_blob = static_cast<int>(blobs.size());
 
   RecordTimeToHistogram(stats_, FLUSH_TIME, flush_stats.micros);
   cfd_->internal_stats()->AddCompactionStats(0 /* level */, thread_pri_,
@@ -1213,6 +1246,93 @@ Status FlushJob::WriteLevel0Table() {
   RecordFlushIOStats();
 
   return s;
+}
+
+Status FlushJob::PrepareMeteredBlobFiles(
+    const BlobGarbageMeter& blob_garbage_meter,
+    std::vector<BlobFileAddition>* additions,
+    std::vector<BlobFileGarbage>* garbages) {
+  const BlogFileRegistry* const blog_file_registry =
+      mems_reference_blog_files_ ? versions_->blog_file_registry() : nullptr;
+  for (const auto& [blob_file_number, flow] : blob_garbage_meter.flows()) {
+    TEST_SYNC_POINT("FlushJob::PrepareMeteredBlobFiles:File");
+    if (blog_file_registry != nullptr &&
+        blog_file_registry->IsBlogFile(blob_file_number)) {
+      referenced_blog_file_numbers_.push_back(blob_file_number);
+      Status s = PreparePromotedBlogFile(*blog_file_registry, blob_file_number,
+                                         flow, additions, garbages);
+      if (!s.ok()) {
+        return s;
+      }
+    } else if (cfd_->blob_partition_manager() != nullptr && flow.HasGarbage()) {
+      garbages->emplace_back(blob_file_number, flow.GetGarbageCount(),
+                             flow.GetGarbageBytes());
+    }
+  }
+  std::sort(referenced_blog_file_numbers_.begin(),
+            referenced_blog_file_numbers_.end());
+  return Status::OK();
+}
+
+Status FlushJob::PreparePromotedBlogFile(
+    const BlogFileRegistry& blog_file_registry, uint64_t blog_file_number,
+    const BlobGarbageMeter::BlobInOutFlow& flow,
+    std::vector<BlobFileAddition>* additions,
+    std::vector<BlobFileGarbage>* garbages) const {
+  // A column family records a blog WAL file only while its SSTs reference it:
+  // the file then counts everything the flushed memtables held for it, and what
+  // the flush dropped is garbage from the start.
+  if (flow.GetOutFlow().GetCount() == 0) {
+    return Status::OK();
+  }
+  if (blog_file_number <= quarantined_wal_cutoff_) {
+    // Its blob values stay in the file, which a reopen replays.
+    return Status::NotSupported(
+        "Column family " + cfd_->GetName() +
+        " cannot be flushed: its memtables hold blob values in blob_direct_"
+        "write_v2 WAL #" +
+        std::to_string(blog_file_number) +
+        ", which a WAL write error left unsyncable (through WAL #" +
+        std::to_string(quarantined_wal_cutoff_) +
+        "); reopen the DB to recover them");
+  }
+  BlogFileRegistry::FileInfo info;
+  if (!blog_file_registry.GetFileInfo(blog_file_number, &info) ||
+      info.logical_body_size == 0) {
+    return Status::Corruption("Cannot promote blog WAL #" +
+                              std::to_string(blog_file_number) +
+                              ": its logical body size is unknown");
+  }
+  additions->emplace_back(
+      blog_file_number, flow.GetInFlow().GetCount(),
+      flow.GetInFlow().GetBytes(), /*checksum_method=*/std::string(),
+      /*checksum_value=*/std::string(), /*physical_blob_file_size=*/0,
+      info.schema_version, std::move(info.file_identity));
+  additions->back().SetBlogWalFile(
+      info.logical_body_size,
+      std::move(info.blob_compression_compatibility_name));
+  if (flow.HasGarbage()) {
+    garbages->emplace_back(blog_file_number, flow.GetGarbageCount(),
+                           flow.GetGarbageBytes());
+  }
+  return Status::OK();
+}
+
+void FlushJob::ProtectBlogFilesOfFlushedMemTables() {
+  db_mutex_->AssertHeld();
+  BlogFileRegistry* const blog_file_registry = versions_->blog_file_registry();
+  // Once the flush commits, the WAL stops protecting the blog WAL files these
+  // memtables hold BlobIndex entries into, while old SuperVersions can still
+  // read them: the files the flush metered references to, reading every
+  // entry of the memtables.
+  if (referenced_blog_file_numbers_.empty()) {
+    return;
+  }
+  for (ReadOnlyMemTable* mem : mems_) {
+    if (mem->ReferencesBlogFiles()) {
+      mem->ProtectBlogFiles(blog_file_registry, referenced_blog_file_numbers_);
+    }
+  }
 }
 
 Env::IOPriority FlushJob::GetRateLimiterPriority() {
@@ -1254,8 +1374,11 @@ std::unique_ptr<FlushJobInfo> FlushJob::GetFlushJobInfo() const {
   // Update BlobFilesInfo.
   for (const auto& blob_file : edit_->GetBlobFileAdditions()) {
     BlobFileAdditionInfo blob_file_addition_info(
-        BlobFileName(cfd_->ioptions().cf_paths.front().path,
-                     blob_file.GetBlobFileNumber()) /*blob_file_path*/,
+        blob_file.IsBlogWalFile()
+            ? versions_->blog_file_registry()->GetPath(
+                  cfd_->ioptions().GetWalDir(), blob_file.GetBlobFileNumber())
+            : BlobFileName(cfd_->ioptions().cf_paths.front().path,
+                           blob_file.GetBlobFileNumber()) /*blob_file_path*/,
         blob_file.GetBlobFileNumber(), blob_file.GetTotalBlobCount(),
         blob_file.GetTotalBlobBytes());
     info->blob_file_addition_infos.emplace_back(
