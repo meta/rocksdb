@@ -13,6 +13,7 @@
 
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_log_format.h"
+#include "db/blog/blog_format.h"
 #include "db/db_impl/db_impl.h"
 #include "db/event_helpers.h"
 #include "db/memtable_list.h"
@@ -68,6 +69,8 @@ Env::IOActivity GetCurrentThreadIOActivityForMetadataRead() {
 // blob file before it is added to the manager's active-file set. Those
 // in-flight files are still missing their footer, so conservatively keep any
 // footer-less blob file here rather than risk deleting a live write-path file.
+// A blog-format file has no legacy footer: it is sealed once it ends with a
+// complete footer locator record.
 bool ShouldKeepFooterlessBlobFile(FileSystem* fs,
                                   const FileOptions& file_options,
                                   const std::string& blob_file_path) {
@@ -112,7 +115,33 @@ bool ShouldKeepFooterlessBlobFile(FileSystem* fs,
   }
 
   BlobLogFooter footer;
-  return !footer.DecodeFrom(footer_slice).ok();
+  if (footer.DecodeFrom(footer_slice).ok()) {
+    return false;
+  }
+
+  std::array<char, kBlogFileFixedHeaderSize> header_scratch{};
+  Slice header;
+  io_s = file->Read(0, kBlogFileFixedHeaderSize, io_options, &header,
+                    header_scratch.data(), dbg);
+  if (!io_s.ok()) {
+    return !io_s.IsPathNotFound();
+  }
+  if (header.size() != kBlogFileFixedHeaderSize ||
+      !BlogFileHeader::IsBlogFormat(header.data(), header.size()) ||
+      !BlogFileHeader::VerifyFixedHeaderChecksum(header.data()).ok()) {
+    return true;
+  }
+  // The tail read above covers the footer locator record (29 bytes as this
+  // version writes it), which starts at a 4-byte-aligned file offset. The
+  // fixed header holds the checksum type at byte 13 and the escape sequence,
+  // whose first 4 bytes are the incarnation ID, at byte 16.
+  const uint64_t tail_offset = file_size - BlobLogFooter::kSize;
+  const size_t skip = static_cast<size_t>((uint64_t{4} - tail_offset % 4) % 4);
+  const char* const escape_sequence = header.data() + 16;
+  return !VerifyBlogFooterLocator(
+      footer_slice.data() + skip, footer_slice.size() - skip,
+      tail_offset + skip, escape_sequence,
+      static_cast<ChecksumType>(header[13]), DecodeFixed32(escape_sequence));
 }
 
 }  // namespace
