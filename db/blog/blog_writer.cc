@@ -282,7 +282,7 @@ IOStatus BlogFileWriter::AddBlobRecord(const WriteOptions& wo,
                                        const Slice& payload,
                                        CompressionType comp_type,
                                        uint64_t* blob_offset,
-                                       uint64_t uncompressed_size) {
+                                       uint64_t uncompressed_size, bool flush) {
   // Reset first so a rejected call reports no sizes rather than stale ones.
   last_blob_record_size_ = 0;
   last_auxiliary_record_size_ = 0;
@@ -314,7 +314,7 @@ IOStatus BlogFileWriter::AddBlobRecord(const WriteOptions& wo,
     s = MaybeEmitAuxiliaryRecord(opts);
   }
 
-  if (s.ok()) {
+  if (s.ok() && flush) {
     s = MaybeFlush(opts);
   }
   return s;
@@ -358,7 +358,9 @@ IOStatus BlogFileWriter::BeginUnspecifiedSizeRecord(const WriteOptions& wo,
   assert(type == kBlogBlobRecord || type == kBlogWriteBatchRecord ||
          type == kBlogManifestRecord);
   assert(comp_type == kNoCompression ||
-         header_.HasProperty(kBlogPropCompressionCompatibilityName));
+         header_.HasProperty(type == kBlogBlobRecord
+                                 ? kBlogPropBlobCompressionCompatibilityName
+                                 : kBlogPropCompressionCompatibilityName));
   assert(comp_type != kStreamingCompressionSentinel ||
          (type == kBlogWriteBatchRecord &&
           header_.HasProperty(kBlogPropWriteBatchStreamingCompressionType)));
@@ -534,7 +536,8 @@ IOStatus BlogFileWriter::AddUserDefinedTimestampSizeRecord(
   return s;
 }
 
-IOStatus BlogFileWriter::AddPreambleStartRecord(const WriteOptions& wo) {
+IOStatus BlogFileWriter::AddPreambleStartRecord(const WriteOptions& wo,
+                                                bool flush) {
   IOOptions opts;
   IOStatus s = WritableFileWriter::PrepareIOOptions(wo, opts);
   if (!s.ok()) {
@@ -545,7 +548,7 @@ IOStatus BlogFileWriter::AddPreambleStartRecord(const WriteOptions& wo) {
                         /*force_full=*/false,
                         /*allow_unspecified_size=*/false,
                         /*record_size=*/nullptr);
-  if (s.ok()) {
+  if (s.ok() && flush) {
     s = MaybeFlush(opts);
   }
   return s;
@@ -856,7 +859,9 @@ IOStatus BlogFileWriter::AddRecordInternal(
   assert(IsValidBlogCompressionType(lossless_cast<uint8_t>(comp_type)));
   assert(!payload.empty() || comp_type == kNoCompression);
   assert(comp_type == kNoCompression ||
-         header_.HasProperty(kBlogPropCompressionCompatibilityName));
+         header_.HasProperty(type == kBlogBlobRecord
+                                 ? kBlogPropBlobCompressionCompatibilityName
+                                 : kBlogPropCompressionCompatibilityName));
   assert(comp_type != kStreamingCompressionSentinel ||
          (type == kBlogWriteBatchRecord &&
           header_.HasProperty(kBlogPropWriteBatchStreamingCompressionType)));

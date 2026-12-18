@@ -227,6 +227,9 @@ IOStatus FSFileState::DropUnsyncedData() {
 
 IOStatus FSFileState::DropRandomUnsyncedData(Random* rand) {
   int range = static_cast<int>(buffer_.size());
+  if (range == 0) {
+    return IOStatus::OK();
+  }
   size_t truncated_size = static_cast<size_t>(rand->Uniform(range));
   buffer_.resize(truncated_size);
   return IOStatus::OK();

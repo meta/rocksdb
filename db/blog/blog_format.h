@@ -276,8 +276,18 @@ inline bool IsValidBlogCompressionType(uint8_t comp) {
 // the physical header property section; ignorable properties (lowercase
 // first letter) travel in kBlogIgnorablePropertiesRecord body records and
 // are never part of the header section.
+// Required (uppercase) when the file may contain compressed records of a type
+// other than kBlogBlobRecord (e.g. WriteBatch or manifest records). Value is
+// the CompatibilityName() of the compression manager that decodes them.
 static constexpr const char* kBlogPropCompressionCompatibilityName =
     "CompressionCompatibilityName";
+// Required (uppercase) when the file, WAL or blob file, may contain compressed
+// kBlogBlobRecord records. Value is the CompatibilityName() of the compression
+// manager that decodes them. Blob records are governed only by this property
+// and other record types only by kBlogPropCompressionCompatibilityName, so a
+// file may declare either, both, or neither.
+static constexpr const char* kBlogPropBlobCompressionCompatibilityName =
+    "BlobCompressionCompatibilityName";
 static constexpr const char* kBlogPropTimestampSize = "TimestampSize";
 static constexpr const char* kBlogPropPredecessorWalInfo = "PredecessorWalInfo";
 // Required (uppercase) when streaming compression is active for WriteBatch

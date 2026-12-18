@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "db/blob/blob_index.h"
 #include "db/blog/blog_format.h"
 #include "db/blog/blog_reader.h"
 #include "db/dbformat.h"
@@ -19,14 +20,39 @@
 #include "db/wal_reader.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 #include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 class BlogFileReader;
+class CompressionManager;
 class Decompressor;
 class SequentialFileReader;
 class StreamingUncompress;
+
+// Sets `*manager` (if not null) to the manager that decodes the blob records
+// of `file_name`, a blog-format WAL whose header
+// declares `declared_name` as its BlobCompressionCompatibilityName: null if
+// it declares none, the built-in manager if it declares that one. Any other
+// name returns NotSupported: blob_direct_write_v2 compresses blob records
+// with the built-in manager only.
+Status GetWalBlobCompressionManager(
+    const Slice& declared_name, const std::string& file_name,
+    std::shared_ptr<CompressionManager>* manager);
+
+// Whether `blob_index` is a reference to WAL `wal_number`.
+inline bool NamesWal(const BlobIndex& blob_index, uint64_t wal_number) {
+  return !blob_index.IsInlined() && !blob_index.HasTTL() &&
+         blob_index.file_number() == wal_number;
+}
+
+// Decodes the wide-column entity `entity` in full into `columns` and
+// `blob_columns` if it has blob columns, else leaves both empty. An entity
+// that does not decode in full (non-OK status) has no blob references.
+Status DecodeEntityBlobColumns(
+    const Slice& entity, WideColumns* columns,
+    std::vector<std::pair<size_t, BlobIndex>>* blob_columns);
 
 // WalReader implementation for the blog WAL format. Owns the file framing
 // reader plus all WAL-level record semantics (header properties, predecessor
@@ -56,6 +82,10 @@ class BlogWalReader final : public WalReader {
   bool IsEOF() override;
   uint64_t GetLogNumber() const override;
   log::Reader::Reporter* GetReporter() const override;
+  Slice GetBlobCompressionCompatibilityName() const override {
+    return blob_compression_compatibility_name_;
+  }
+  bool HasReadBlobRecords() const override { return read_blob_records_; }
 
  private:
   // Outcome requested by a record handler: stop replay (ReadRecord returns
@@ -145,6 +175,7 @@ class BlogWalReader final : public WalReader {
   std::shared_ptr<Decompressor> decompressor_;
   bool header_read_ = false;
   bool recycled_ = false;
+  bool read_blob_records_ = false;
   // End of input as of the last read, reported by IsEOF(). UnmarkEOF(), or
   // the next ReadRecord(), resumes where that read stopped.
   bool eof_ = false;
@@ -160,6 +191,8 @@ class BlogWalReader final : public WalReader {
   bool streaming_broken_ = false;
   std::vector<std::pair<uint64_t, BlogRecordType>> footer_records_;
   UnorderedMap<uint32_t, size_t> recorded_cf_to_ts_sz_;
+  // Set from the header once it is accepted.
+  std::string blob_compression_compatibility_name_;
   std::string uncompressed_record_;
   // Set when the header declares cross-record streaming compression.
   std::unique_ptr<StreamingUncompress> streaming_uncompress_;

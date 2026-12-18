@@ -953,6 +953,27 @@ void DBImpl::UntrackDataFiles() {
                       /*track=*/false);
 }
 
+void DBImpl::UpdateBlogBlobColumnFamilyState() {
+  mutex_.AssertHeld();
+  if (!immutable_db_options_.blob_direct_write_v2) {
+    return;
+  }
+  uint64_t min_blob_size = std::numeric_limits<uint64_t>::max();
+  bool blob_compression = false;
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    const MutableCFOptions& options = cfd->GetLatestMutableCFOptions();
+    if (options.enable_blob_files) {
+      min_blob_size = std::min(min_blob_size, options.min_blob_size);
+      blob_compression |= options.blob_compression_type != kNoCompression;
+    }
+  }
+  blog_blob_min_size_.store(min_blob_size, std::memory_order_relaxed);
+  blog_blob_compression_.store(blob_compression, std::memory_order_relaxed);
+}
+
 bool DBImpl::HasAnyBlobDirectWriteColumnFamily() {
   return blob_direct_write_cf_count_.load(std::memory_order_relaxed) > 0;
 }
@@ -2183,6 +2204,8 @@ Status DBImpl::SetOptions(
         break;
       }
     }
+    // Also after a failure: the options already changed stay.
+    UpdateBlogBlobColumnFamilyState();
 
     if (s.ok()) {
       // Trigger possible flush/compactions. This has to be before we persist
@@ -3791,7 +3814,7 @@ Status DBImpl::GetEntityLazyImpl(const ReadOptions& read_options,
 
   s = LazyWideColumnsHelper::Finalize(
       result, key, version, read_options, cfd->blob_file_cache(),
-      /*allow_write_path_fallback=*/cfd->blob_partition_manager() != nullptr,
+      /*allow_write_path_fallback=*/cfd->MayHaveWritePathBlobFiles(),
       same_file_reader, std::move(pin));
   if (!s.ok()) {
     result->Reset();
@@ -3832,7 +3855,7 @@ Status DBImpl::GetEntityLazyForBatch(const ReadOptions& read_options,
 
   s = LazyWideColumnsHelper::FinalizeInBatch(
       result, key, version, read_options, cfd->blob_file_cache(),
-      /*allow_write_path_fallback=*/cfd->blob_partition_manager() != nullptr,
+      /*allow_write_path_fallback=*/cfd->MayHaveWritePathBlobFiles(),
       same_file_reader);
   if (!s.ok()) {
     result->Reset();
@@ -5688,6 +5711,7 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
       assert(cfd != nullptr);
       MaybeInitBlobDirectWriteColumnFamily(cfd, sanitized_cf_options,
                                            column_family_name);
+      cfd->SetBlogFileRegistry(&blog_file_registry_);
       InstallSuperVersionForConfigChange(cfd, &sv_context);
 
       if (!cfd->mem()->IsSnapshotSupported()) {
@@ -5699,7 +5723,12 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
           is_snapshot_supported_.store(false, std::memory_order_relaxed);
         });
       }
-
+      UpdateBlogBlobColumnFamilyState();
+    }
+    if (s.ok()) {
+      auto* cfd =
+          versions_->GetColumnFamilySet()->GetColumnFamily(column_family_name);
+      assert(cfd != nullptr);
       cfd->set_initialized();
 
       *handle = new ColumnFamilyHandleImpl(cfd, this, &mutex_);
@@ -5947,6 +5976,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       max_total_in_memory_state_ -=
           moptions.write_buffer_size * moptions.max_write_buffer_number;
       preserve_info.Combine(moptions);
+      UpdateBlogBlobColumnFamilyState();
     }
 
     if (!cf_support_snapshot) {
@@ -5990,7 +6020,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
     bg_cv_.SignalAll();
   }
 
-  if (preserve_info.IsEnabled()) {
+  if (s.ok() && preserve_info.IsEnabled()) {
     s = RegisterRecordSeqnoTimeWorker();
   }
 
@@ -8695,7 +8725,7 @@ Status DBImpl::GetLatestSequenceForKey(
   *seq = kMaxSequenceNumber;
   *found_record_for_key = false;
   std::optional<VersionBlobFetcher> memtable_blob_fetcher;
-  if (cfd->blob_partition_manager() != nullptr) {
+  if (cfd->MayHaveWritePathBlobFiles()) {
     memtable_blob_fetcher.emplace(
         sv->current, read_options, cfd->blob_file_cache(),
         /*allow_write_path_fallback=*/true,

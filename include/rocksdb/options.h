@@ -248,6 +248,10 @@ struct ColumnFamilyOptions : public AdvancedColumnFamilyOptions {
   // still processed as they historically would be and passed to
   // CompressionManager::GetCompressorForSST as hints or suggestions. See
   // advanced_compression.h
+  // For blob files, this manager applies only to blog-format ones
+  // (`use_blog_format_for_blobs`); legacy blob files use the built-in
+  // manager. Blob records written to WALs (DBOptions::blob_direct_write_v2)
+  // always use the built-in manager.
   std::shared_ptr<CompressionManager> compression_manager;
 
   // Number of files to trigger level-0 compaction. A value <0 means that
@@ -694,6 +698,8 @@ struct DBOptions {
   // * paranoid_memory_checks
   // * memtable_verify_per_key_checksum_on_seek
   // * DB::VerifyChecksum()
+  //
+  // false is not supported with `blob_direct_write_v2` (see there).
   //
   // Default: true
   bool paranoid_checks = true;
@@ -1599,7 +1605,7 @@ struct DBOptions {
   // (WALs) during recovery. The filter provides a way to inspect log
   // records, ignoring a particular record or skipping replay.
   // The filter is invoked at startup and is invoked from a single-thread
-  // currently.
+  // currently. Not supported with `blob_direct_write_v2` (see there).
   WalFilter* wal_filter = nullptr;
 
   // If true, then print malloc stats together with rocksdb.stats
@@ -1690,6 +1696,9 @@ struct DBOptions {
   // salvage records past mid-file damage except in kSkipAnyCorruptedRecords,
   // while a legacy WAL keeps reading past the damage.
   //
+  // The legacy stacked BlobDB (utilities/blob_db) returns NotSupported from
+  // BlobDB::Open with this option.
+  //
   // Default: false
   bool use_blog_format_for_wals = false;
 
@@ -1708,9 +1717,41 @@ struct DBOptions {
 
   // EXPERIMENTAL: under development; the name and behavior may change.
   //
-  // If true, WAL files keep their "NNNNNN.log" name and use the blog format,
-  // so they are recovered, recycled, deleted, backed up and checkpointed like
-  // any WAL. WAL files are read the same way whatever this setting.
+  // If true, values may be separated into the WAL. WAL files keep their
+  // "NNNNNN.log" name and use the blog format, so they are recovered, recycled,
+  // deleted, backed up and checkpointed like any WAL. WAL files are read the
+  // same way whatever this setting.
+  //
+  // Separation: for a column family with `enable_blob_files`, non-empty values
+  // of at least `min_blob_size` from writes with the WAL enabled (Put values,
+  // PutEntity column values, also in a WriteBatch) are written once, into the
+  // active WAL, as blob records; the memtable holds a BlobIndex referencing
+  // them. Merge operands, TimedPut values, and writes with `disableWAL` or
+  // transaction markers stay inline. Flushing a memtable that holds such
+  // references is not supported yet: the values are lost once the WAL is
+  // deleted. Until then, use blob files with this option only where memtables
+  // are never flushed: no manual or automatic flush (a full write buffer, or
+  // `max_total_wal_size`, which counts the separated values),
+  // `avoid_flush_during_recovery` set, and also `avoid_flush_during_shutdown`
+  // if any write uses `disableWAL`.
+  //
+  // Compression: blob records are compressed per record with
+  // `blob_compression_type` by the built-in compression manager, as for legacy
+  // blob files, whatever the column family's `compression_manager` (which still
+  // applies to its SST files and to the blog-format blob files that flush,
+  // compaction and garbage collection write with `use_blog_format_for_blobs`).
+  // Blob records written to a WAL created while no column family compressed
+  // blobs are uncompressed. Whatever this option's value, DB::Open returns
+  // NotSupported for a WAL whose header declares another manager for its blob
+  // records if replay inserts an entry referencing it and the replayed WAL
+  // stays alive; so do reads of its blob records, compressed or not.
+  //
+  // Recovery: damaged blob records found during replay are handled like any
+  // damaged WAL record; under `kSkipAnyCorruptedRecords` the batch referencing
+  // them is still replayed, and reading an affected value returns Corruption.
+  //
+  // History: iterators returned by GetUpdatesSince() deliver separated values
+  // as their BlobIndex entries, not the values.
   //
   // Unsupported combinations: requires `use_blog_format_for_wals` to be true.
   // DB::Open returns NotSupported if it is combined with
@@ -1718,16 +1759,29 @@ struct DBOptions {
   // `manual_wal_flush` or `allow_2pc` (pessimistic TransactionDB), with WAL
   // archival (nonzero `WAL_ttl_seconds` or `WAL_size_limit_MB`), or with a
   // column family that sets `enable_blob_direct_write` or
-  // `experimental_mempurge_threshold` > 0.
-  // `allow_2pc` is rejected because after a recovery flush DB::Open ends the
-  // WAL role of replayed blog WALs (EndWalRole()) and the open-time purge
-  // renames promoted ones to .blob, whereas 2PC requires WALs containing
-  // prepared transactions to remain .log files until those transactions commit
-  // or roll back (otherwise a commit followed by a crash before flush loses
-  // the transaction on next open). Supporting it would require skipping
-  // EndWalRole() at recovery flush in 2PC mode and keeping replayed blog WALs
-  // in alive_wal_files_ so FindObsoleteFiles() ends their WAL role only once
-  // the 2PC-aware minimum log number passes them.
+  // `experimental_mempurge_threshold` > 0, or that sets `enable_blob_files`
+  // with `inplace_update_support` and an `inplace_callback` (also SetOptions
+  // turning `enable_blob_files` on in one). `allow_2pc` is rejected because
+  // after a recovery flush DB::Open ends the WAL role of replayed blog WALs
+  // (EndWalRole()) and the open-time purge renames promoted ones to .blob,
+  // whereas 2PC requires WALs containing prepared transactions to remain .log
+  // files until those transactions commit or roll back (otherwise a commit
+  // followed by a crash before flush loses the transaction on next open).
+  // Supporting it would require skipping EndWalRole() at recovery flush in 2PC
+  // mode and keeping replayed blog WALs in alive_wal_files_ so
+  // FindObsoleteFiles() ends their WAL role only once the 2PC-aware minimum
+  // log number passes them.
+  // `wal_filter` and `paranoid_checks=false` are not supported with this
+  // option: DB::Open returns NotSupported for either combination.
+  //
+  // Compatibility: a DB that used `enable_blob_direct_write` may enable this
+  // option only after it was closed cleanly with `enable_blob_direct_write`
+  // still set and only if no prior crash-recovery flush under
+  // `enable_blob_direct_write` left blob files unlisted in the MANIFEST: until
+  // then WALs or SSTs can reference blob files the MANIFEST does not list.
+  // DB::Open returns NotSupported when it replays such a WAL reference.
+  // Not downgrade-safe: a release without this option cannot read separated
+  // values. It does not resolve values in WALs not flushed yet.
   bool blob_direct_write_v2 = false;
 
   // If true, new blob files use the blog file format instead of the legacy

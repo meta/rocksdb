@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cinttypes>
 #include <cstddef>
 #include <memory>
@@ -31,6 +32,7 @@ class Status;
 class Slice;
 class IOTracer;
 class SharedBlobFileMetaData;
+class BlogFileRegistry;
 
 class BlobFileCache {
  public:
@@ -48,7 +50,12 @@ class BlobFileCache {
 
   // Returns a cached reader for `blob_file`, opening and caching it on miss.
   // Checksum metadata is forwarded to the FileSystem through FileOptions when
-  // the file is opened. If `allow_footer_skip_retry` is true, a
+  // the file is opened. A blob file's reader decodes compressed blobs with
+  // the manager that ResolveDeclaredCompressionManager() finds for the name
+  // the file declares through `configured_compression_manager` (the column
+  // family's configured manager, null for the built-in one); a blog WAL
+  // file's reader with the built-in manager (GetWalBlobCompressionManager()).
+  // If `allow_footer_skip_retry` is true, a
   // footer-validation corruption retries once without requiring a footer; the
   // retry only applies when `expected_meta` is null, since a file with MANIFEST
   // metadata is expected to be sealed.
@@ -101,6 +108,17 @@ class BlobFileCache {
       std::unique_ptr<BlobFileReader>* blob_file_reader,
       CacheHandleGuard<BlobFileReader>* cached_blob_file_reader);
 
+  // Makes numbers registered in `registry` open as wal_dir/NNNNNN.log files
+  // instead of blob files of this column family. Set once, before readers may
+  // need it; `registry` must outlive this cache.
+  void SetBlogFileRegistry(const BlogFileRegistry* registry) {
+    blog_file_registry_.store(registry, std::memory_order_release);
+  }
+
+  // Updates a reader whose file may still grow (BlobFileReader::MayGrow())
+  // to the file's current size.
+  Status RefreshFileSize(BlobFileReader* blob_file_reader) const;
+
   // Called when a blob file is obsolete to ensure it is removed from the cache
   // to avoid effectively leaking the open file and assicated memory
   void Evict(uint64_t blob_file_number);
@@ -118,6 +136,18 @@ class BlobFileCache {
                             bool allow_footer_skip_retry,
                             std::unique_ptr<BlobFileReader>* blob_file_reader);
 
+  // One attempt at opening a reader of `file_path`, which holds blob file
+  // `blob_file_number` (a blog WAL file if `blog_wal_file`):
+  // BlobFileReader::Open(), then FinishOpen() with the decoding compression
+  // manager (see GetBlobFileReader()). On failure `*blob_file_reader` is left
+  // empty.
+  Status OpenAndFinishBlobFileReader(
+      const ReadOptions& read_options, const FileOptions& file_options,
+      uint64_t blob_file_number, const std::string& file_path,
+      bool blog_wal_file, CompressionManager* configured_compression_manager,
+      bool skip_footer_validation,
+      std::unique_ptr<BlobFileReader>* blob_file_reader) const;
+
   using CacheInterface =
       BasicTypedCacheInterface<BlobFileReader, CacheEntryRole::kMisc>;
   using TypedHandle = CacheInterface::TypedHandle;
@@ -130,6 +160,7 @@ class BlobFileCache {
   uint32_t column_family_id_;
   HistogramImpl* blob_file_read_hist_;
   std::shared_ptr<IOTracer> io_tracer_;
+  std::atomic<const BlogFileRegistry*> blog_file_registry_{nullptr};
 
   struct BlobFileChecksum {
     std::string value;

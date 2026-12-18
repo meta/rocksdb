@@ -185,7 +185,7 @@ Status ResolveBlogDumpDecompressor(
     const BlogFileHeader& header, std::shared_ptr<Decompressor>* decompressor) {
   std::shared_ptr<CompressionManager> compression_manager;
   const std::string compatibility_name =
-      header.GetProperty(kBlogPropCompressionCompatibilityName);
+      header.GetProperty(kBlogPropBlobCompressionCompatibilityName);
 
   if (compatibility_name.empty()) {
     compression_manager = GetBuiltinV2CompressionManager();

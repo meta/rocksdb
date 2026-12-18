@@ -53,33 +53,6 @@ Status InvalidBlobOffsetCorruption(uint64_t offset, uint64_t value_size,
                             std::to_string(file_size) + ")");
 }
 
-Status ResolveBlogCompressionManager(
-    Slice compatibility_name,
-    CompressionManager* configured_compression_manager,
-    std::shared_ptr<CompressionManager>* resolved_manager) {
-  assert(resolved_manager != nullptr);
-
-  if (compatibility_name.empty()) {
-    *resolved_manager = GetBuiltinV2CompressionManager();
-    return Status::OK();
-  }
-
-  Status s = ResolveCompressionManagerByCompatibilityName(
-      compatibility_name, configured_compression_manager, resolved_manager);
-  if (!s.ok()) {
-    return s;
-  }
-
-  if (*resolved_manager == nullptr) {
-    return Status::Corruption(
-        "Blog blob file: no compatible compression "
-        "manager for \"" +
-        compatibility_name.ToString() + "\"");
-  }
-
-  return Status::OK();
-}
-
 Status ParseBlogFooterPropertiesRecordFromBuffer(
     const Slice& buffer, uint64_t buffer_file_offset, uint64_t props_esc_offset,
     const char* expected_escape_seq, ChecksumType checksum_type,
@@ -205,21 +178,44 @@ Status BlobFileReader::Create(
     const ImmutableOptions& immutable_options, const ReadOptions& read_options,
     const FileOptions& file_options, uint32_t column_family_id,
     HistogramImpl* blob_file_read_hist, uint64_t blob_file_number,
+    const std::string& blob_file_path, bool blog_wal_file,
     const std::shared_ptr<IOTracer>& io_tracer,
-    CompressionManager* configured_compression_manager,
+    CompressionManager* decoding_compression_manager,
     bool skip_footer_validation,
+    std::unique_ptr<BlobFileReader>* blob_file_reader) {
+  Status s =
+      Open(immutable_options, read_options, file_options, column_family_id,
+           blob_file_read_hist, blob_file_number, blob_file_path, blog_wal_file,
+           io_tracer, skip_footer_validation, blob_file_reader);
+  if (s.ok()) {
+    s = (*blob_file_reader)
+            ->FinishOpen(read_options, decoding_compression_manager);
+  }
+  if (!s.ok()) {
+    blob_file_reader->reset();
+  }
+  return s;
+}
+
+Status BlobFileReader::Open(
+    const ImmutableOptions& immutable_options, const ReadOptions& read_options,
+    const FileOptions& file_options, uint32_t column_family_id,
+    HistogramImpl* blob_file_read_hist, uint64_t blob_file_number,
+    const std::string& blob_file_path, bool blog_wal_file,
+    const std::shared_ptr<IOTracer>& io_tracer, bool skip_footer_validation,
     std::unique_ptr<BlobFileReader>* blob_file_reader) {
   assert(blob_file_reader);
   assert(!*blob_file_reader);
+  assert(!blog_wal_file || skip_footer_validation);
 
   uint64_t file_size = 0;
   std::unique_ptr<RandomAccessFileReader> file_reader;
 
   {
-    const Status s =
-        OpenFile(immutable_options, file_options, blob_file_read_hist,
-                 blob_file_number, io_tracer, &file_size, &file_reader,
-                 /*skip_footer_size_check=*/skip_footer_validation);
+    const Status s = OpenFile(
+        immutable_options, file_options, blob_file_read_hist, blob_file_path,
+        blog_wal_file, io_tracer, &file_size, &file_reader,
+        /*skip_footer_size_check=*/skip_footer_validation);
     if (!s.ok()) {
       return s;
     }
@@ -228,28 +224,72 @@ Status BlobFileReader::Create(
   assert(file_reader);
 
   Statistics* const statistics = immutable_options.stats;
-  std::shared_ptr<CompressionManager> blog_compression_manager;
 
-  blob_file_reader->reset(new BlobFileReader(
-      std::move(file_reader), file_size, immutable_options.clock, statistics,
-      /*has_footer=*/false));
+  blob_file_reader->reset(new BlobFileReader(std::move(file_reader), file_size,
+                                             immutable_options.clock,
+                                             statistics, /*has_footer=*/false));
 
   {
-    const Status s = (*blob_file_reader)
-                         ->ReadHeader(read_options, column_family_id,
-                                      configured_compression_manager,
-                                      &blog_compression_manager);
+    const Status s =
+        (*blob_file_reader)
+            ->ReadHeader(read_options, column_family_id, blob_file_number);
     if (!s.ok()) {
       blob_file_reader->reset();
       return s;
     }
   }
 
-  if (!skip_footer_validation) {
-    const Status s =
-        (*blob_file_reader)->ReadFooter(read_options, blog_compression_manager);
+  if (blog_wal_file && !(*blob_file_reader)->is_blog_wal_) {
+    blob_file_reader->reset();
+    return Status::Corruption("Blog WAL file " +
+                              std::to_string(blob_file_number) +
+                              " is not a blog-format WAL");
+  }
+
+  (*blob_file_reader)->validate_footer_ = !skip_footer_validation;
+  return Status::OK();
+}
+
+Status BlobFileReader::FinishOpen(
+    const ReadOptions& read_options,
+    CompressionManager* decoding_compression_manager) {
+  // A file declaring no blob compression manager holds no compressed blob
+  // records, so it is read without a decoding manager.
+  std::shared_ptr<CompressionManager> blob_compression_manager;
+  if (declared_blob_compression_name_.empty()) {
+    if (decoding_compression_manager != nullptr) {
+      return Status::Corruption(
+          file_reader_->file_name() +
+          " declares no blob compression manager but is read with \"" +
+          decoding_compression_manager->CompatibilityName() + "\"");
+    }
+  } else {
+    if (decoding_compression_manager == nullptr) {
+      return Status::Corruption(
+          file_reader_->file_name() + " declares blob compression manager \"" +
+          declared_blob_compression_name_ + "\" but is read without one");
+    }
+    blob_compression_manager =
+        decoding_compression_manager->FindCompatibleCompressionManager(
+            declared_blob_compression_name_);
+    if (blob_compression_manager == nullptr) {
+      return Status::Corruption(
+          file_reader_->file_name() + " declares blob compression manager \"" +
+          declared_blob_compression_name_ + "\", which \"" +
+          decoding_compression_manager->CompatibilityName() +
+          "\" does not resolve");
+    }
+    std::string().swap(declared_blob_compression_name_);
+  }
+
+  // Without one, a compressed blob record reads as Corruption.
+  if (is_blog_format_ && blob_compression_manager != nullptr) {
+    decompressor_ = blob_compression_manager->GetDecompressor();
+  }
+
+  if (validate_footer_) {
+    const Status s = ReadFooter(read_options, blob_compression_manager);
     if (!s.ok()) {
-      blob_file_reader->reset();
       return s;
     }
   }
@@ -260,7 +300,7 @@ Status BlobFileReader::Create(
 Status BlobFileReader::VerifyAgainstManifestMetadata(
     uint64_t expected_physical_size, uint8_t expected_schema_version,
     const Slice& expected_file_identity) const {
-  if (expected_physical_size != 0 && file_size_ != expected_physical_size) {
+  if (expected_physical_size != 0 && GetFileSize() != expected_physical_size) {
     return Status::Corruption(
         "BlobFileAddition",
         "Blob file physical size does not match manifest metadata");
@@ -296,18 +336,12 @@ Status BlobFileReader::VerifyAgainstManifestMetadata(
 
 Status BlobFileReader::OpenFile(
     const ImmutableOptions& immutable_options, const FileOptions& file_opts,
-    HistogramImpl* blob_file_read_hist, uint64_t blob_file_number,
-    const std::shared_ptr<IOTracer>& io_tracer, uint64_t* file_size,
-    std::unique_ptr<RandomAccessFileReader>* file_reader,
+    HistogramImpl* blob_file_read_hist, const std::string& blob_file_path,
+    bool blog_wal_file, const std::shared_ptr<IOTracer>& io_tracer,
+    uint64_t* file_size, std::unique_ptr<RandomAccessFileReader>* file_reader,
     bool skip_footer_size_check) {
   assert(file_size);
   assert(file_reader);
-
-  const auto& cf_paths = immutable_options.cf_paths;
-  assert(!cf_paths.empty());
-
-  const std::string blob_file_path =
-      BlobFileName(cf_paths.front().path, blob_file_number);
 
   FileSystem* const fs = immutable_options.fs.get();
   assert(fs);
@@ -319,6 +353,11 @@ Status BlobFileReader::OpenFile(
 
   if (skip_footer_size_check && reader_file_opts.use_direct_reads) {
     reader_file_opts.use_direct_reads = false;
+  }
+  if (blog_wal_file) {
+    // A memory map would fix the readable size at open, but the file may
+    // still be growing (see RefreshFileSize()).
+    reader_file_opts.use_mmap_reads = false;
   }
 
   {
@@ -368,20 +407,17 @@ Status BlobFileReader::OpenFile(
   return Status::OK();
 }
 
-Status BlobFileReader::ReadHeader(
-    const ReadOptions& read_options, uint32_t column_family_id,
-    CompressionManager* configured_compression_manager,
-    std::shared_ptr<CompressionManager>* blog_compression_manager) {
+Status BlobFileReader::ReadHeader(const ReadOptions& read_options,
+                                  uint32_t column_family_id,
+                                  uint64_t blob_file_number) {
   assert(file_reader_);
-  assert(blog_compression_manager != nullptr);
-  blog_compression_manager->reset();
 
   // Read ~4 KiB from the start to cover both legacy (30B) and blog (40B
   // fixed + property section) headers in a single I/O. This is enough for
   // typical blog headers; only if the property section exceeds ~4 KiB do
   // we need a second read.
   constexpr size_t kInitialReadSize = 4096;
-  const size_t read_size = std::min(uint64_t{kInitialReadSize}, file_size_);
+  const size_t read_size = std::min(uint64_t{kInitialReadSize}, GetFileSize());
 
   Slice header_slice;
   Buffer buf;
@@ -432,21 +468,27 @@ Status BlobFileReader::ReadHeader(
     if (!s.ok()) {
       return s;
     }
+    // A WAL's escape sequence is derived from its log number (header
+    // decoding cannot check it without the number). A mismatch means the
+    // file is a different WAL incarnation, e.g. a recycled WAL whose header
+    // has not been rewritten yet.
+    if (blog_header.is_wal() &&
+        !BlogFileHeader::VerifyWalEscapeSequence(blog_header.escape_sequence,
+                                                 blob_file_number)) {
+      return Status::Corruption("Blog WAL " + std::to_string(blob_file_number) +
+                                " header belongs to a different WAL");
+    }
 
     is_blog_format_ = true;
+    is_blog_wal_ = blog_header.is_wal();
     blog_schema_version_ = blog_header.schema_version;
     blog_checksum_type_ = blog_header.checksum_type;
     blog_incarnation_id_ = blog_header.incarnation_id();
     memcpy(blog_escape_sequence_, blog_header.escape_sequence,
            kBlogEscapeSequenceSize);
-    Status s_mgr = ResolveBlogCompressionManager(
-        blog_header.GetProperty(kBlogPropCompressionCompatibilityName),
-        configured_compression_manager, blog_compression_manager);
-    if (!s_mgr.ok()) {
-      return s_mgr;
-    }
+    declared_blob_compression_name_ =
+        blog_header.GetProperty(kBlogPropBlobCompressionCompatibilityName);
     compression_type_ = kNoCompression;
-    decompressor_ = (*blog_compression_manager)->GetDecompressor();
     return Status::OK();
   }
 
@@ -487,18 +529,15 @@ Status BlobFileReader::ReadHeader(
 
 Status BlobFileReader::ReadFooter(
     const ReadOptions& read_options,
-    const std::shared_ptr<CompressionManager>& blog_compression_manager) {
+    const std::shared_ptr<CompressionManager>& blob_compression_manager) {
   assert(file_reader_);
 
   if (is_blog_format_) {
-    if (blog_compression_manager == nullptr) {
-      return Status::Corruption(
-          "Blog blob file: missing resolved compression manager");
-    }
     // Blog format: verify the file was cleanly sealed by scanning backward
     // from EOF for the last record's escape sequence. Read the trailing
     // ~4 KiB in a single I/O and scan within the buffer.
-    if (file_size_ < kBlogFileFixedHeaderSize + kBlogEscapeSequenceSize) {
+    const uint64_t file_size = GetFileSize();
+    if (file_size < kBlogFileFixedHeaderSize + kBlogEscapeSequenceSize) {
       return Status::Corruption("Blog blob file too small for footer");
     }
 
@@ -507,11 +546,11 @@ Status BlobFileReader::ReadFooter(
     // Round trailing_offset up to 4-byte alignment so buffer positions
     // and file positions share the same alignment grid.
     const uint64_t trailing_offset =
-        (file_size_ -
-         std::min(uint64_t{kTrailingReadSize}, file_size_ - min_offset) + 3) &
+        (file_size -
+         std::min(uint64_t{kTrailingReadSize}, file_size - min_offset) + 3) &
         ~uint64_t{3};
     const size_t trailing_size =
-        static_cast<size_t>(file_size_ - trailing_offset);
+        static_cast<size_t>(file_size - trailing_offset);
 
     Slice trailing_slice;
     Buffer trailing_buf;
@@ -561,14 +600,15 @@ Status BlobFileReader::ReadFooter(
       }
 
       for (const auto& [name, value] : footer_props.properties) {
-        if (name == "compressionTypes" && !value.empty()) {
+        if (name == "compressionTypes" && !value.empty() &&
+            blob_compression_manager != nullptr) {
           std::vector<CompressionType> types;
           for (char c : value) {
             types.push_back(
                 lossless_cast<CompressionType>(lossless_cast<uint8_t>(c)));
           }
           std::sort(types.begin(), types.end());
-          decompressor_ = blog_compression_manager->GetDecompressorForTypes(
+          decompressor_ = blob_compression_manager->GetDecompressorForTypes(
               types.data(), types.data() + types.size());
           break;
         }
@@ -580,7 +620,7 @@ Status BlobFileReader::ReadFooter(
   }
 
   // Legacy blob format.
-  assert(file_size_ >= BlobLogHeader::kSize + BlobLogFooter::kSize);
+  assert(GetFileSize() >= BlobLogHeader::kSize + BlobLogFooter::kSize);
 
   Slice footer_slice;
   Buffer buf;
@@ -589,7 +629,7 @@ Status BlobFileReader::ReadFooter(
   {
     TEST_SYNC_POINT("BlobFileReader::ReadFooter:ReadFromFile");
 
-    const uint64_t read_offset = file_size_ - BlobLogFooter::kSize;
+    const uint64_t read_offset = GetFileSize() - BlobLogFooter::kSize;
     constexpr size_t read_size = BlobLogFooter::kSize;
 
     const Status s =
@@ -688,6 +728,25 @@ BlobFileReader::BlobFileReader(
 
 BlobFileReader::~BlobFileReader() = default;
 
+Status BlobFileReader::RefreshFileSize(FileSystem* fs) {
+  assert(MayGrow());
+  assert(fs != nullptr);
+  uint64_t current_size = 0;
+  constexpr IODebugContext* dbg = nullptr;
+  Status s = GetFileSizeFromOpenFileOrPath(
+      file_reader_->file(), fs, file_reader_->file_name(), &current_size, dbg,
+      FileSizeFallback::kNotSupportedOnly, /*before_path_fallback=*/nullptr);
+  if (!s.ok()) {
+    return s;
+  }
+  uint64_t known_size = file_size_.load(std::memory_order_relaxed);
+  while (known_size < current_size &&
+         !file_size_.compare_exchange_weak(known_size, current_size,
+                                           std::memory_order_relaxed)) {
+  }
+  return Status::OK();
+}
+
 Status BlobFileReader::GetBlob(
     const ReadOptions& read_options, const Slice& user_key, uint64_t offset,
     uint64_t value_size, CompressionType compression_type,
@@ -705,19 +764,19 @@ Status BlobFileReader::GetBlob(
   uint64_t adjustment_after = 0;   // bytes after the value to include
 
   if (is_blog_format_) {
-    if (!IsBlogPayloadWithinFile(offset, value_size, file_size_)) {
-      return InvalidBlobOffsetCorruption(offset, value_size,
-                                         file_reader_->file_name(), file_size_);
+    if (!IsBlogPayloadWithinFile(offset, value_size, GetFileSize())) {
+      return InvalidBlobOffsetCorruption(
+          offset, value_size, file_reader_->file_name(), GetFileSize());
     }
     if (read_options.verify_checksums) {
       adjustment_after = kBlogBlockTrailerSize;
     }
   } else {
     const uint64_t key_size = user_key.size();
-    if (!IsValidBlobOffset(offset, key_size, value_size, file_size_,
+    if (!IsValidBlobOffset(offset, key_size, value_size, GetFileSize(),
                            has_footer_)) {
-      return InvalidBlobOffsetCorruption(offset, value_size,
-                                         file_reader_->file_name(), file_size_);
+      return InvalidBlobOffsetCorruption(
+          offset, value_size, file_reader_->file_name(), GetFileSize());
     }
     if (compression_type != compression_type_) {
       return Status::Corruption("Compression type mismatch when reading blob");
@@ -829,16 +888,16 @@ Status BlobFileReader::GetBlobRange(const ReadOptions& read_options,
   // Validate that the full value region is within the file (same check GetBlob
   // performs); this guards the sub-range read below.
   if (is_blog_format_) {
-    if (!IsBlogPayloadWithinFile(offset, value_size, file_size_)) {
-      return InvalidBlobOffsetCorruption(offset, value_size,
-                                         file_reader_->file_name(), file_size_);
+    if (!IsBlogPayloadWithinFile(offset, value_size, GetFileSize())) {
+      return InvalidBlobOffsetCorruption(
+          offset, value_size, file_reader_->file_name(), GetFileSize());
     }
   } else {
     const uint64_t key_size = user_key.size();
-    if (!IsValidBlobOffset(offset, key_size, value_size, file_size_,
+    if (!IsValidBlobOffset(offset, key_size, value_size, GetFileSize(),
                            has_footer_)) {
-      return InvalidBlobOffsetCorruption(offset, value_size,
-                                         file_reader_->file_name(), file_size_);
+      return InvalidBlobOffsetCorruption(
+          offset, value_size, file_reader_->file_name(), GetFileSize());
     }
   }
 
@@ -925,9 +984,9 @@ void BlobFileReader::MultiGetBlob(
     uint64_t adj_after = 0;
 
     if (is_blog_format_) {
-      if (!IsBlogPayloadWithinFile(offset, value_size, file_size_)) {
+      if (!IsBlogPayloadWithinFile(offset, value_size, GetFileSize())) {
         *req->status = InvalidBlobOffsetCorruption(
-            offset, value_size, file_reader_->file_name(), file_size_);
+            offset, value_size, file_reader_->file_name(), GetFileSize());
         continue;
       }
       if (read_options.verify_checksums) {
@@ -935,10 +994,10 @@ void BlobFileReader::MultiGetBlob(
       }
     } else {
       const size_t key_size = req->user_key->size();
-      if (!IsValidBlobOffset(offset, key_size, value_size, file_size_,
+      if (!IsValidBlobOffset(offset, key_size, value_size, GetFileSize(),
                              has_footer_)) {
         *req->status = InvalidBlobOffsetCorruption(
-            offset, value_size, file_reader_->file_name(), file_size_);
+            offset, value_size, file_reader_->file_name(), GetFileSize());
         continue;
       }
       if (req->compression != compression_type_) {
@@ -1119,19 +1178,20 @@ void BlobFileReader::MultiGetBlobRange(
     // Validate that the full value region is within the file (same check
     // GetBlob performs); this guards the sub-range read below.
     if (is_blog_format_) {
-      if (!IsBlogPayloadWithinFile(req->offset, req->value_size, file_size_)) {
-        *req->status =
-            InvalidBlobOffsetCorruption(req->offset, req->value_size,
-                                        file_reader_->file_name(), file_size_);
+      if (!IsBlogPayloadWithinFile(req->offset, req->value_size,
+                                   GetFileSize())) {
+        *req->status = InvalidBlobOffsetCorruption(req->offset, req->value_size,
+                                                   file_reader_->file_name(),
+                                                   GetFileSize());
         continue;
       }
     } else {
       const size_t key_size = req->user_key.size();
-      if (!IsValidBlobOffset(req->offset, key_size, req->value_size, file_size_,
-                             has_footer_)) {
-        *req->status =
-            InvalidBlobOffsetCorruption(req->offset, req->value_size,
-                                        file_reader_->file_name(), file_size_);
+      if (!IsValidBlobOffset(req->offset, key_size, req->value_size,
+                             GetFileSize(), has_footer_)) {
+        *req->status = InvalidBlobOffsetCorruption(req->offset, req->value_size,
+                                                   file_reader_->file_name(),
+                                                   GetFileSize());
         continue;
       }
     }
@@ -1324,7 +1384,11 @@ Status BlobFileReader::UncompressBlobIfNeeded(
     return Status::OK();
   }
 
-  assert(decompressor);
+  if (decompressor == nullptr) {
+    return Status::Corruption(
+        "Compressed blob record in a blob file that declares no blob "
+        "compression manager");
+  }
 
   Decompressor::Args args;
   args.compression_type = compression_type;

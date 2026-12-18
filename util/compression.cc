@@ -150,6 +150,24 @@ Status ResolveCompressionManagerByCompatibilityName(
       strict, compatibility_name.ToString(), resolved_manager);
 }
 
+Status ResolveDeclaredCompressionManager(
+    Slice compatibility_name, CompressionManager* configured,
+    std::shared_ptr<CompressionManager>* resolved) {
+  assert(!compatibility_name.empty());
+  assert(resolved != nullptr);
+  Status s = ResolveCompressionManagerByCompatibilityName(
+      compatibility_name,
+      configured != nullptr ? configured
+                            : GetBuiltinV2CompressionManager().get(),
+      resolved);
+  if (s.ok() && *resolved != nullptr) {
+    return s;
+  }
+  resolved->reset();
+  return Status::NotSupported("No compression manager resolves \"" +
+                              compatibility_name.ToString() + "\"");
+}
+
 std::string CompressionOptionsToString(
     const CompressionOptions& compression_options) {
   std::string result;

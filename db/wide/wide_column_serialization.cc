@@ -103,6 +103,26 @@ Status WideColumnSerialization::Serialize(const WideColumns& columns,
   return Status::OK();
 }
 
+Status WideColumnSerialization::ValidateSorted(const WideColumns& columns) {
+  Status s = ValidateWideColumnLimit(columns.size(), "Too many wide columns");
+  for (size_t i = 0; s.ok() && i < columns.size(); ++i) {
+    s = ValidateWideColumnLimit(columns[i].name().size(),
+                                "Wide column name too long");
+    if (s.ok() && i > 0) {
+      s = ValidateColumnOrder(columns[i - 1].name(), columns[i].name());
+    }
+    if (s.ok()) {
+      s = ValidateWideColumnLimit(columns[i].value().size(),
+                                  "Wide column value too long");
+    }
+  }
+  if (s.ok() && SerializedSizeV1(columns) >
+                    size_t{std::numeric_limits<uint32_t>::max()}) {
+    s = Status::InvalidArgument("wide column entity is too large");
+  }
+  return s;
+}
+
 size_t WideColumnSerialization::SerializedSizeV1(const WideColumns& columns) {
   size_t size = VarintLength(kVersion1) +
                 VarintLength(static_cast<uint32_t>(columns.size()));

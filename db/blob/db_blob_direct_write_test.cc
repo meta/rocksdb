@@ -1422,6 +1422,8 @@ TEST_F(DBBlobDirectWriteTest, DirectWriteBlogManifestMetadata) {
   ASSERT_OK(BlobFileReader::Create(
       cfd->ioptions(), read_options, file_options, cfd->GetID(),
       blob_file_read_hist, blob_meta->GetBlobFileNumber(),
+      BlobFileName(cfd->ioptions().cf_paths.front().path,
+                   blob_meta->GetBlobFileNumber()),
       std::shared_ptr<IOTracer>() /*io_tracer*/, &reader));
   ASSERT_TRUE(reader->IsBlogFormat());
   ASSERT_EQ(reader->GetFileSize(), blob_meta->GetPhysicalBlobFileSize());
@@ -1434,6 +1436,7 @@ TEST_F(DBBlobDirectWriteTest, DirectWriteBlogManifestMetadata) {
   BlogFileHeader header;
   ASSERT_OK(sequential_reader->ReadHeader(&header));
   ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
+  ASSERT_FALSE(header.HasProperty(kBlogPropBlobCompressionCompatibilityName));
 }
 
 TEST_F(DBBlobDirectWriteTest,
@@ -1463,8 +1466,11 @@ TEST_F(DBBlobDirectWriteTest,
   ASSERT_OK(OpenBlogFileReader(blob_file_numbers[0], &reader));
   BlogFileHeader header;
   ASSERT_OK(reader->ReadHeader(&header));
-  ASSERT_EQ(header.GetProperty(kBlogPropCompressionCompatibilityName),
+  // Blob records have their own property; the file holds no other compressed
+  // records.
+  ASSERT_EQ(header.GetProperty(kBlogPropBlobCompressionCompatibilityName),
             GetBuiltinV2CompressionManager()->CompatibilityName());
+  ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
 
   BlogRecordType record_type;
   Slice payload;
@@ -1519,8 +1525,15 @@ TEST_F(DBBlobDirectWriteTest,
   ASSERT_OK(OpenBlogFileReader(blob_file_numbers[0], &reader));
   BlogFileHeader header;
   ASSERT_OK(reader->ReadHeader(&header));
-  ASSERT_EQ(header.GetProperty(kBlogPropCompressionCompatibilityName),
+  // Blob records have their own property; the file holds no other compressed
+  // records.
+  ASSERT_EQ(header.GetProperty(kBlogPropBlobCompressionCompatibilityName),
             GetBuiltinV2CompressionManager()->CompatibilityName());
+  ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
+
+  // The configured manager resolves the declared builtin manager.
+  Reopen(options);
+  ASSERT_EQ(Get(key), value);
 }
 
 TEST_F(DBBlobDirectWriteTest, DirectWriteNoncanonicalBlogFeatures) {
@@ -3153,6 +3166,75 @@ TEST_F(DBBlobDirectWriteWithTimestampTest,
   options.comparator = &test_cmp;
 
   ASSERT_TRUE(TryReopen(options).IsNotSupported());
+}
+
+// Merge operands newer than a value whose blob index is still in the memtable
+// apply on top of the blob value, and raw merge operand reads return it.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnMemtableBlobValue) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  const std::string base(100, 'b');
+  ASSERT_OK(Put("key", base));
+  ASSERT_OK(Merge("key", "op"));
+  const std::string merged = base + ",op";
+
+  auto verify = [&](const std::vector<std::string>& expected_operands) {
+    ASSERT_EQ(Get("key"), merged);
+    std::vector<PinnableSlice> operands(2);
+    GetMergeOperandsOptions merge_operands_options;
+    merge_operands_options.expected_max_number_of_operands = 2;
+    int num_operands = 0;
+    ASSERT_OK(db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                    "key", operands.data(),
+                                    &merge_operands_options, &num_operands));
+    ASSERT_EQ(num_operands, static_cast<int>(expected_operands.size()));
+    for (size_t i = 0; i < expected_operands.size(); ++i) {
+      ASSERT_EQ(operands[i], expected_operands[i]);
+    }
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->value(), merged);
+    iter->SeekToLast();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->value(), merged);
+    ASSERT_OK(iter->status());
+  };
+  {
+    SCOPED_TRACE("memtable");
+    // The base value is a blob index in the memtable.
+    verify({base, "op"});
+  }
+  // Flush merges the operand into the value.
+  ASSERT_OK(Flush());
+  {
+    SCOPED_TRACE("flushed");
+    verify({merged});
+  }
+}
+
+// The PutEntity() fast path validates every target column family before
+// deferring its ops, as appending them to a batch would.
+TEST_F(DBBlobDirectWriteTest, DirectWritePutEntityValidatesColumnFamilies) {
+  Options options = GetDirectWriteOptions();
+  DestroyAndReopen(options);
+  Options no_writes_options = CurrentOptions();
+  no_writes_options.disallow_memtable_writes = true;
+  CreateColumnFamilies({"no_writes"}, no_writes_options);
+
+  const WideColumns columns{{kDefaultWideColumnName, std::string(100, 'v')}};
+  ASSERT_EQ(db_->PutEntity(WriteOptions(), "key",
+                           {AttributeGroup(db_->DefaultColumnFamily(), columns),
+                            AttributeGroup(handles_[0], columns)})
+                .code(),
+            Status::Code::kInvalidArgument);
+  PinnableWideColumns result;
+  ASSERT_TRUE(
+      db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "key", &result)
+          .IsNotFound());
 }
 
 }  // namespace ROCKSDB_NAMESPACE

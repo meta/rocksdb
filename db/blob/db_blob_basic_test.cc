@@ -30,6 +30,7 @@
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_sequential_reader.h"
+#include "db/blog/blog_reader.h"
 #include "db/blog/blog_writer.h"
 #include "db/column_family.h"
 #include "db/db_test_util.h"
@@ -39,6 +40,7 @@
 #include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
+#include "file/sequence_file_reader.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
@@ -612,6 +614,85 @@ TEST_F(DBBlobBasicTest, CompressedBlogBlobPointReadsMatchMultiGet) {
   for (size_t i = 0; i < key_slices.size(); ++i) {
     ASSERT_OK(statuses[i]);
     ASSERT_EQ(results[i], values[i]);
+  }
+}
+
+// A blog blob file declares the compression manager of its compressed blob
+// records (the column family's) in BlobCompressionCompatibilityName, and
+// nothing in CompressionCompatibilityName, which covers other record types.
+TEST_F(DBBlobBasicTest, BlogBlobFileCompressionManagerProperty) {
+  const CompressionType compression = GetSupportedBlobCompression();
+  if (compression == kNoCompression ||
+      !test::CompressorCustomAlg<kCustomCompression8A>::Supported()) {
+    ROCKSDB_GTEST_SKIP("Requires LZ4");
+    return;
+  }
+  constexpr char kManagerName[] = "DBBlobBasicTestCustomManager";
+  struct Case {
+    std::shared_ptr<CompressionManager> manager;
+    CompressionType blob_compression_type;
+    CompressionType expected_record_compression;
+    std::string expected_property;  // empty for absent
+  };
+  const Case cases[] = {
+      {nullptr, kNoCompression, kNoCompression, ""},
+      {nullptr, compression, compression,
+       GetBuiltinV2CompressionManager()->CompatibilityName()},
+      {std::make_shared<test::CustomAlgCompressionManager>(kManagerName),
+       compression, kCustomCompression8A, kManagerName},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(
+        "compression=" + std::to_string(c.blob_compression_type) +
+        " manager=" + (c.manager ? c.manager->CompatibilityName() : "null"));
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.enable_blob_files = true;
+    options.min_blob_size = 0;
+    options.use_blog_format_for_blobs = true;
+    options.blob_compression_type = c.blob_compression_type;
+    options.compression_manager = c.manager;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    const std::array<std::string, 2> keys{"key0", "key1"};
+    const std::array<std::string, 2> values{std::string(4096, 'a'),
+                                            std::string(4096, 'b')};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_OK(Put(keys[i], values[i]));
+    }
+    ASSERT_OK(Flush());
+
+    const std::vector<uint64_t> blob_files = GetBlobFileNumbers();
+    ASSERT_EQ(blob_files.size(), 1U);
+    std::unique_ptr<SequentialFileReader> file_reader;
+    ASSERT_OK(SequentialFileReader::Create(
+        env_->GetFileSystem(), BlobFileName(dbname_, blob_files[0]),
+        FileOptions(), &file_reader, /*dbg=*/nullptr,
+        /*rate_limiter=*/nullptr));
+    BlogFileReader reader(std::move(file_reader), /*reporter=*/nullptr,
+                          /*checksum=*/true, /*initial_data=*/std::string());
+    BlogFileHeader header;
+    ASSERT_OK(reader.ReadHeader(&header));
+    ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
+    ASSERT_EQ(header.GetProperty(kBlogPropBlobCompressionCompatibilityName),
+              c.expected_property);
+    BlogRecordType type;
+    Slice record;
+    std::string scratch;
+    CompressionType record_compression = kDisableCompressionOption;
+    ASSERT_OK(reader.ReadRecord(&type, &record, &scratch,
+                                /*record_offset=*/nullptr,
+                                &record_compression));
+    ASSERT_EQ(type, kBlogBlobRecord);
+    ASSERT_EQ(record_compression, c.expected_record_compression);
+
+    for (int reopen = 0; reopen < 2; ++reopen) {
+      for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(Get(keys[i]), values[i]);
+      }
+      Reopen(options);
+    }
   }
 }
 

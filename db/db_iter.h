@@ -337,10 +337,10 @@ class DBIter final : public Iterator {
     ValueColumnsState(const Version* version, const ReadOptions& read_options,
                       ColumnFamilyData* cfd,
                       CompressionManager* configured_compression_manager)
-        : lazy_entity_(
-              version, read_options, cfd ? cfd->blob_file_cache() : nullptr,
-              cfd != nullptr && cfd->blob_partition_manager() != nullptr,
-              configured_compression_manager) {}
+        : lazy_entity_(version, read_options,
+                       cfd ? cfd->blob_file_cache() : nullptr,
+                       cfd != nullptr && cfd->MayHaveWritePathBlobFiles(),
+                       configured_compression_manager) {}
 
     Slice& value() { return value_; }
     const Slice& value() const { return value_; }

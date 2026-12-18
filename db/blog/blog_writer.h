@@ -102,9 +102,13 @@ class BlogFileWriter {
   // On success, *blob_offset is the file offset of the payload start.
   // uncompressed_size: original size before compression (for footer stats).
   // Pass payload.size() when comp_type == kNoCompression.
+  // flush: true flushes the record to the file as other records are
+  // (subject to manual_flush). false leaves it in the write buffer until a
+  // later record that flushes, or WriteBuffer(), pushes it out, so a caller
+  // can append several records that need to reach the file only together.
   IOStatus AddBlobRecord(const WriteOptions& wo, const Slice& payload,
                          CompressionType comp_type, uint64_t* blob_offset,
-                         uint64_t uncompressed_size);
+                         uint64_t uncompressed_size, bool flush);
 
   // Write a WriteBatch record. Selects compact or full format automatically.
   IOStatus AddWriteBatchRecord(const WriteOptions& wo, const Slice& wb_data,
@@ -126,8 +130,9 @@ class BlogFileWriter {
                                       const Slice& chunk);
   IOStatus FinishUnspecifiedSizeRecord(const WriteOptions& wo);
 
-  // Write a preamble-start record (stub). Uses trivial format (length=0).
-  IOStatus AddPreambleStartRecord(const WriteOptions& wo);
+  // Write a preamble-start record. Uses trivial format (length=0).
+  // flush: as for AddBlobRecord().
+  IOStatus AddPreambleStartRecord(const WriteOptions& wo, bool flush);
 
   // Write an ignorable properties record. Can appear anywhere in the file
   // body, including when re-opening an existing file (e.g. manifest reuse)

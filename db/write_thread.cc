@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "db/column_family.h"
+#include "db/write_batch_internal.h"
 #include "monitoring/perf_context_imp.h"
 #include "port/port.h"
 #include "test_util/sync_point.h"
@@ -440,13 +441,17 @@ void WriteThread::JoinBatchGroup(Writer* w) {
   }
 }
 
+size_t WriteThread::Writer::GroupSizeBytes() const {
+  return WriteBatchInternal::ByteSize(batch) + deferred_bytes;
+}
+
 size_t WriteThread::EnterAsBatchGroupLeader(Writer* leader,
                                             WriteGroup* write_group) {
   assert(leader->link_older == nullptr);
   assert(leader->batch != nullptr);
   assert(write_group != nullptr);
 
-  size_t size = WriteBatchInternal::ByteSize(leader->batch);
+  size_t size = leader->GroupSizeBytes();
 
   // Allow the group to grow up to a maximum size, but if the
   // original write is small, limit the growth so we do not slow
@@ -526,7 +531,7 @@ size_t WriteThread::EnterAsBatchGroupLeader(Writer* leader,
         // those are something else. They want to be alone
         (w->callback != nullptr && !w->callback->AllowWriteBatching()) ||
         // dont batch writes that don't want to be batched
-        (size + WriteBatchInternal::ByteSize(w->batch) > max_size) ||
+        (size + w->GroupSizeBytes() > max_size) ||
         // Do not make batch too big
         (leader->ingest_wbwi || w->ingest_wbwi)
         // ingesting WBWI needs to be its own group
@@ -549,7 +554,7 @@ size_t WriteThread::EnterAsBatchGroupLeader(Writer* leader,
       // grow up
       we = w;
       w->write_group = write_group;
-      size += WriteBatchInternal::ByteSize(w->batch);
+      size += w->GroupSizeBytes();
       write_group->last_writer = w;
       write_group->size++;
     }
@@ -578,7 +583,7 @@ void WriteThread::EnterAsMemTableWriter(Writer* leader,
   assert(leader->batch != nullptr);
   assert(write_group != nullptr);
 
-  size_t size = WriteBatchInternal::ByteSize(leader->batch);
+  size_t size = leader->GroupSizeBytes();
 
   // Allow the group to grow up to a maximum size, but if the
   // original write is small, limit the growth so we do not slow

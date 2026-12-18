@@ -37,12 +37,23 @@ class BlogWalWriter final : public WalWriter {
   // In a non-recycled file the compressed bytes stream directly into
   // unspecified-size records; a recycled file cannot use that encoding and
   // buffers them into sized records instead.
+  //
+  // `compression_type` (WriteBatch records) uses the builtin compression
+  // manager, which the header then declares in CompressionCompatibilityName.
+  //
+  // `blob_records` creates a WAL that may also hold blob preambles (see
+  // WalWriter::AddBlobRecord()). A non-empty
+  // `blob_compression_compatibility_name` (requires `blob_records`) is
+  // declared in the header as BlobCompressionCompatibilityName: the
+  // CompatibilityName() of the manager whose compressors AddBlobRecord() is
+  // given. With an empty one, blob records are written uncompressed.
   explicit BlogWalWriter(std::unique_ptr<WritableFileWriter>&& dest,
                          uint64_t log_number, bool is_recycled,
                          bool manual_flush, CompressionType compression_type,
                          bool use_streaming_compression,
-                         bool track_and_verify_wals, ChecksumType checksum_type,
-                         const std::string& db_id,
+                         bool track_and_verify_wals, bool blob_records,
+                         const std::string& blob_compression_compatibility_name,
+                         ChecksumType checksum_type, const std::string& db_id,
                          const std::string& db_session_id,
                          const std::string& db_host_id, uint64_t creation_time);
   ~BlogWalWriter() override;
@@ -57,6 +68,18 @@ class BlogWalWriter final : public WalWriter {
   IOStatus MaybeAddUserDefinedTimestampSizeRecord(
       const WriteOptions& write_options,
       const UnorderedMap<uint32_t, size_t>& cf_to_ts_sz) override;
+
+  bool SupportsBlobRecords() const override { return blob_records_; }
+  Slice GetBlobCompressionCompatibilityName() const override {
+    return blob_compression_compatibility_name_;
+  }
+  IOStatus AddPreambleStartRecord(const WriteOptions& write_options) override;
+  IOStatus AddBlobRecord(const WriteOptions& write_options, const Slice& value,
+                         Compressor* compressor,
+                         Compressor::ManagedWorkingArea* working_area,
+                         uint64_t* blob_offset, uint64_t* blob_size,
+                         CompressionType* compression_type) override;
+  void AbandonPreamble() override { preamble_open_ = false; }
 
   WritableFileWriter* file() override;
   const WritableFileWriter* file() const override;
@@ -92,8 +115,12 @@ class BlogWalWriter final : public WalWriter {
   const CompressionType compression_type_;
   const bool use_streaming_compression_;
   const bool track_and_verify_wals_;
+  const bool blob_records_;
+  // The header's BlobCompressionCompatibilityName, empty if it declares none.
+  const std::string blob_compression_compatibility_name_;
   HeaderState header_state_ = HeaderState::kNotWritten;
   bool closing_ = false;
+  bool preamble_open_ = false;
   // Set once a streaming-compressed record may not have reached the file.
   // Later streamed records could reference its history, so later records are
   // written uncompressed instead.
@@ -101,6 +128,7 @@ class BlogWalWriter final : public WalWriter {
   std::unique_ptr<Compressor> compressor_;
   Compressor::ManagedWorkingArea compressor_working_area_;
   GrowableBuffer compressed_record_;
+  GrowableBuffer compressed_blob_;
   std::unique_ptr<StreamingCompress> streaming_compressor_;
   std::string streaming_compressed_record_;
   UnorderedMap<uint32_t, size_t> recorded_cf_to_ts_sz_;

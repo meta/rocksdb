@@ -166,8 +166,14 @@ class BlobFilePartitionManager {
   // Resolves a direct-write BlobIndex by consulting manifest-visible state
   // first, then falling back to direct blob-file reads only when the target
   // blob file is still write-path-owned and therefore not yet tracked by
-  // Version. Existing manifest-visible read results, including I/O failures,
-  // are returned directly rather than masked by fallback logic.
+  // Version: a BDW v1 partition file, or a blob_direct_write_v2 blog WAL
+  // that `blob_file_cache` opens through its BlogFileRegistry. A cached
+  // reader of a file that may still grow is refreshed to the current file
+  // size first when the blob lies past the size it saw. A Corruption read
+  // from a BDW v1 file is retried once through a freshly opened reader; one
+  // from a blog WAL file is returned as is. Existing manifest-visible read
+  // results, including I/O failures, are returned directly rather than masked
+  // by fallback logic.
   static Status ResolveBlobDirectWriteIndex(
       const ReadOptions& read_options, const Slice& user_key,
       const BlobIndex& blob_idx, const Version* version,

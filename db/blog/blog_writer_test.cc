@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "db/blog/blog_reader.h"
@@ -154,7 +155,8 @@ class BlogWriterTest : public testing::Test {
     ASSERT_OK(writer->WriteHeader(wo));
     uint64_t payload_offset = 0;
     ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression,
-                                    &payload_offset, blob_data.size()));
+                                    &payload_offset, blob_data.size(),
+                                    /*flush=*/true));
     ASSERT_OK(writer->Close(wo));
 
     const size_t record_offset =
@@ -176,7 +178,10 @@ class BlogWriterTest : public testing::Test {
         std::move(file_writer), /*log_number=*/123, is_recycled,
         /*manual_flush=*/false, kNoCompression,
         /*use_streaming_compression=*/false, /*track_and_verify_wals=*/true,
-        kXXH3, "db-id", "session-id", "host-id", /*creation_time=*/456);
+        /*blob_records=*/false,
+        /*blob_compression_compatibility_name=*/"", kXXH3, "db-id",
+        "session-id", "host-id",
+        /*creation_time=*/456);
   }
 
   std::unique_ptr<BlogWalWriter> MakeStreamingWalWriterWithSink(
@@ -188,7 +193,10 @@ class BlogWriterTest : public testing::Test {
         std::move(file_writer), /*log_number=*/123, is_recycled,
         /*manual_flush=*/false, compression_type,
         /*use_streaming_compression=*/true, /*track_and_verify_wals=*/true,
-        kXXH3, "db-id", "session-id", "host-id", /*creation_time=*/456);
+        /*blob_records=*/false,
+        /*blob_compression_compatibility_name=*/"", kXXH3, "db-id",
+        "session-id", "host-id",
+        /*creation_time=*/456);
   }
 
   std::unique_ptr<BlogWalWriter> MakeStreamingWalWriterWithSinkAndBufferSize(
@@ -203,7 +211,10 @@ class BlogWriterTest : public testing::Test {
         std::move(file_writer), /*log_number=*/123, is_recycled,
         /*manual_flush=*/false, compression_type,
         /*use_streaming_compression=*/true, /*track_and_verify_wals=*/true,
-        kXXH3, "db-id", "session-id", "host-id", /*creation_time=*/456);
+        /*blob_records=*/false,
+        /*blob_compression_compatibility_name=*/"", kXXH3, "db-id",
+        "session-id", "host-id",
+        /*creation_time=*/456);
   }
 
   std::unique_ptr<BlogWalWriter> MakeStreamingWalWriter(
@@ -336,7 +347,10 @@ class BlogWriterTest : public testing::Test {
         std::move(file_writer), /*log_number=*/123, /*is_recycled=*/true,
         /*manual_flush=*/false, kNoCompression,
         /*use_streaming_compression=*/false, /*track_and_verify_wals=*/true,
-        kXXH3, "db-id", "session-id", "host-id", /*creation_time=*/456);
+        /*blob_records=*/false,
+        /*blob_compression_compatibility_name=*/"", kXXH3, "db-id",
+        "session-id", "host-id",
+        /*creation_time=*/456);
   }
 
   // Like MakeWalWriterWithSink, but over a real named file, so Close() sees a
@@ -350,7 +364,10 @@ class BlogWriterTest : public testing::Test {
         std::move(file_writer), /*log_number=*/123, is_recycled,
         /*manual_flush=*/false, kNoCompression,
         /*use_streaming_compression=*/false, /*track_and_verify_wals=*/true,
-        kXXH3, "db-id", "session-id", "host-id", /*creation_time=*/456);
+        /*blob_records=*/false,
+        /*blob_compression_compatibility_name=*/"", kXXH3, "db-id",
+        "session-id", "host-id",
+        /*creation_time=*/456);
   }
 
   // Reads every record from `fname` through `fs`, collecting record types.
@@ -991,6 +1008,239 @@ TEST_F(BlogWriterTest, WalWriterInterface) {
   ASSERT_EQ(record, "write batch");
 }
 
+// A WAL created to hold blob records: preamble start, blob records (one
+// compressed), then the WriteBatch that references them. A blob record is
+// compressed only if the header declares a blob compression manager.
+TEST_F(BlogWriterTest, WalWriterBlobPreamble) {
+  for (bool declare_blob_manager : {true, false}) {
+    SCOPED_TRACE("declare_blob_manager=" +
+                 std::to_string(declare_blob_manager));
+    contents_.clear();
+    constexpr uint64_t kLogNumber = 123;
+    std::unique_ptr<BlogWalWriter> writer = std::make_unique<BlogWalWriter>(
+        std::make_unique<WritableFileWriter>(
+            std::unique_ptr<FSWritableFile>(
+                new test::StringFS::StringSink(&contents_)),
+            "" /* file name */, FileOptions()),
+        kLogNumber, /*is_recycled=*/false, /*manual_flush=*/false,
+        kNoCompression,
+        /*use_streaming_compression=*/false,
+        /*track_and_verify_wals=*/false, /*blob_records=*/true,
+        declare_blob_manager
+            ? GetBuiltinV2CompressionManager()->CompatibilityName()
+            : "",
+        kXXH3, "db-id", "session-id", "host-id",
+        /*creation_time=*/456);
+    ASSERT_TRUE(writer->SupportsBlobRecords());
+
+    CompressionType compression_type = kNoCompression;
+    for (CompressionType type : {kLZ4Compression, kZSTD, kSnappyCompression}) {
+      if (CompressionTypeSupported(type)) {
+        compression_type = type;
+        break;
+      }
+    }
+    std::unique_ptr<Compressor> compressor;
+    Compressor::ManagedWorkingArea working_area;
+    if (compression_type != kNoCompression) {
+      compressor = GetBuiltinV2CompressionManager()->GetCompressor(
+          CompressionOptions(), compression_type);
+      ASSERT_NE(compressor, nullptr);
+      working_area = compressor->ObtainWorkingArea();
+    }
+
+    const WriteOptions wo;
+    ASSERT_OK(writer->WriteFileStart(wo, PredecessorWALInfo()));
+    const size_t flushed_after_header = contents_.size();
+    const std::string blob1 = "small blob";
+    const std::string blob2(2000, 'c');
+    uint64_t offset1 = 0;
+    uint64_t size1 = 0;
+    CompressionType type1 = kDisableCompressionOption;
+    uint64_t offset2 = 0;
+    uint64_t size2 = 0;
+    CompressionType type2 = kDisableCompressionOption;
+    ASSERT_OK(writer->AddPreambleStartRecord(wo));
+    ASSERT_OK(writer->AddBlobRecord(wo, blob1, /*compressor=*/nullptr,
+                                    /*working_area=*/nullptr, &offset1, &size1,
+                                    &type1));
+    ASSERT_OK(writer->AddBlobRecord(wo, blob2, compressor.get(), &working_area,
+                                    &offset2, &size2, &type2));
+    // Blob records wait in the buffer for their batch.
+    ASSERT_EQ(contents_.size(), flushed_after_header);
+    ASSERT_OK(writer->AddRecord(wo, "batch", /*sequence=*/5,
+                                /*num_sequences=*/1));
+    ASSERT_GT(contents_.size(), flushed_after_header);
+
+    ASSERT_EQ(type1, kNoCompression);
+    ASSERT_EQ(size1, blob1.size());
+    if (declare_blob_manager) {
+      ASSERT_EQ(type2, compression_type);
+      if (compression_type != kNoCompression) {
+        ASSERT_LT(size2, blob2.size());
+      }
+    } else {
+      ASSERT_EQ(type2, kNoCompression);
+      ASSERT_EQ(size2, blob2.size());
+    }
+    // The returned offsets locate the stored payloads.
+    ASSERT_LT(offset1, offset2);
+    ASSERT_EQ(contents_.substr(lossless_cast<size_t>(offset1), size1), blob1);
+
+    std::unique_ptr<BlogFileReader> reader = MakeReader();
+    BlogFileHeader header;
+    ASSERT_OK(reader->ReadHeader(&header));
+    ASSERT_TRUE(header.is_wal());
+    // WriteBatch records are uncompressed, so only blob records may need a
+    // compression manager.
+    ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
+    if (declare_blob_manager) {
+      ASSERT_EQ(header.GetProperty(kBlogPropBlobCompressionCompatibilityName),
+                GetBuiltinV2CompressionManager()->CompatibilityName());
+    } else {
+      ASSERT_FALSE(
+          header.HasProperty(kBlogPropBlobCompressionCompatibilityName));
+    }
+
+    BlogRecordType type;
+    Slice record;
+    std::string scratch;
+    uint64_t record_offset = 0;
+    CompressionType record_compression = kNoCompression;
+    ASSERT_OK(reader->ReadRecord(&type, &record, &scratch, &record_offset,
+                                 &record_compression));
+    ASSERT_EQ(type, kBlogPreambleStartRecord);
+    for (const auto& [payload_offset, payload_size, payload_type] :
+         {std::make_tuple(offset1, size1, type1),
+          std::make_tuple(offset2, size2, type2)}) {
+      ASSERT_OK(reader->ReadRecord(&type, &record, &scratch, &record_offset,
+                                   &record_compression));
+      ASSERT_EQ(type, kBlogBlobRecord);
+      ASSERT_EQ(record.size(), payload_size);
+      ASSERT_EQ(record_compression, payload_type);
+      // The compact format is reserved for the WAL's WriteBatch records, so
+      // blob records use the full format: a length varint of 3+ bytes.
+      const char* varint_start =
+          contents_.data() + record_offset + kBlogEscapeSequenceSize;
+      uint64_t length = 0;
+      const char* varint_end = GetPrefixVarint64Ptr(
+          varint_start, contents_.data() + contents_.size(), &length);
+      ASSERT_NE(varint_end, nullptr);
+      ASSERT_GT(varint_end - varint_start, kBlogCompactVarintMaxBytes);
+      ASSERT_EQ(length, payload_size);
+      ASSERT_EQ(
+          contents_.substr(lossless_cast<size_t>(payload_offset), payload_size),
+          record.ToString());
+    }
+    ASSERT_OK(reader->ReadRecord(&type, &record, &scratch));
+    ASSERT_EQ(type, kBlogWriteBatchRecord);
+    ASSERT_EQ(record, "batch");
+
+    // The WAL reader delivers only the batch.
+    struct FailingReporter : public log::Reader::Reporter {
+      void Corruption(size_t /*bytes*/, const Status& status,
+                      uint64_t /*log_number*/) override {
+        ADD_FAILURE() << status.ToString();
+      }
+    } reporter;
+    std::unique_ptr<WalReader> wal_reader =
+        MakeWalReader(&reporter, kLogNumber);
+    ASSERT_TRUE(wal_reader->ReadRecord(&record, &scratch));
+    ASSERT_EQ(record, "batch");
+    ASSERT_FALSE(wal_reader->ReadRecord(&record, &scratch));
+  }
+}
+
+TEST_F(BlogWriterTest, WalWriterWithoutBlobRecordsRejectsPreamble) {
+  std::unique_ptr<BlogWalWriter> writer = MakeWalWriter(/*is_recycled=*/false);
+  ASSERT_FALSE(writer->SupportsBlobRecords());
+  const WriteOptions wo;
+  ASSERT_OK(writer->WriteFileStart(wo, PredecessorWALInfo()));
+  ASSERT_EQ(writer->AddPreambleStartRecord(wo).code(),
+            Status::Code::kNotSupported);
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  CompressionType type = kNoCompression;
+  ASSERT_EQ(
+      writer->AddBlobRecord(wo, "blob", nullptr, nullptr, &offset, &size, &type)
+          .code(),
+      Status::Code::kNotSupported);
+  ASSERT_OK(writer->AddRecord(wo, "batch", 1, 1));
+  std::unique_ptr<BlogFileReader> reader = MakeReader();
+  BlogFileHeader header;
+  ASSERT_OK(reader->ReadHeader(&header));
+  // No compression: no compression manager declared.
+  ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
+}
+
+// Only blob records may come between a preamble start and its WriteBatch.
+TEST_F(BlogWriterTest, WalWriterRejectsRecordInsideOpenPreamble) {
+  constexpr uint64_t kLogNumber = 7;
+  std::unique_ptr<BlogWalWriter> writer = std::make_unique<BlogWalWriter>(
+      std::make_unique<WritableFileWriter>(
+          std::unique_ptr<FSWritableFile>(
+              new test::StringFS::StringSink(&contents_)),
+          "" /* file name */, FileOptions()),
+      kLogNumber, /*is_recycled=*/false, /*manual_flush=*/false, kNoCompression,
+      /*use_streaming_compression=*/false,
+      /*track_and_verify_wals=*/false, /*blob_records=*/true, "", kXXH3,
+      "db-id", "session-id", "host-id", /*creation_time=*/1);
+  const WriteOptions wo;
+  const UnorderedMap<uint32_t, size_t> ts_sz{{1, sizeof(uint64_t)}};
+  uint64_t offset = 0;
+  uint64_t size = 0;
+  CompressionType type = kNoCompression;
+  ASSERT_OK(writer->WriteFileStart(wo, PredecessorWALInfo()));
+
+  ASSERT_OK(writer->AddPreambleStartRecord(wo));
+  ASSERT_OK(writer->AddBlobRecord(wo, "blob1", nullptr, nullptr, &offset, &size,
+                                  &type));
+  ASSERT_EQ(writer
+                ->AddRecord(wo, "filler", /*sequence=*/3,
+                            /*num_sequences=*/0)
+                .code(),
+            Status::Code::kInvalidArgument);
+  ASSERT_EQ(writer->MaybeAddUserDefinedTimestampSizeRecord(wo, ts_sz).code(),
+            Status::Code::kInvalidArgument);
+  // The batch ends the preamble.
+  ASSERT_OK(writer->AddRecord(wo, "batch1", /*sequence=*/5,
+                              /*num_sequences=*/1));
+  ASSERT_OK(writer->AddRecord(wo, "empty", /*sequence=*/6,
+                              /*num_sequences=*/0));
+
+  // So does abandoning it, leaving its blob record unreferenced. The refused
+  // timestamp size record was not recorded as written.
+  ASSERT_OK(writer->AddPreambleStartRecord(wo));
+  ASSERT_OK(writer->AddBlobRecord(wo, "blob2", nullptr, nullptr, &offset, &size,
+                                  &type));
+  writer->AbandonPreamble();
+  ASSERT_OK(writer->MaybeAddUserDefinedTimestampSizeRecord(wo, ts_sz));
+  ASSERT_OK(writer->AddRecord(wo, "batch2", /*sequence=*/7,
+                              /*num_sequences=*/1));
+  ASSERT_OK(writer->WriteBuffer(wo));
+
+  std::unique_ptr<BlogFileReader> reader = MakeReader();
+  BlogFileHeader header;
+  ASSERT_OK(reader->ReadHeader(&header));
+  std::vector<BlogRecordType> types;
+  BlogRecordType record_type;
+  Slice record;
+  std::string scratch;
+  while (reader->ReadRecord(&record_type, &record, &scratch).ok()) {
+    types.push_back(record_type);
+  }
+  const std::vector<BlogRecordType> expected{
+      kBlogPreambleStartRecord,
+      kBlogBlobRecord,
+      kBlogWriteBatchRecord,
+      kBlogWriteBatchRecord,
+      kBlogPreambleStartRecord,
+      kBlogBlobRecord,
+      kBlogUserDefinedTimestampSizeRecord,
+      kBlogWriteBatchRecord};
+  ASSERT_EQ(types, expected);
+}
+
 TEST_F(BlogWriterTest, WalWriterCloseWritesSequenceFooter) {
   std::unique_ptr<BlogWalWriter> writer = MakeWalWriter();
   const WriteOptions write_options;
@@ -1310,8 +1560,10 @@ TEST_F(BlogWriterTest, WalWriterCloseKeepsVerificationSize) {
             std::make_unique<CloseTrackingSink>(&contents_, &state), "",
             FileOptions());
     BlogWalWriter writer(std::move(dest), 123, false, manual_flush,
-                         kNoCompression, false, true, kXXH3, "db-id",
-                         "session-id", "host-id", 456);
+                         kNoCompression, false, true,
+                         /*blob_records=*/false,
+                         /*blob_compression_compatibility_name=*/"", kXXH3,
+                         "db-id", "session-id", "host-id", 456);
     ASSERT_OK(writer.AddRecord(WriteOptions(), "batch", 5, 1));
     const uint64_t batch_end = writer.GetVerificationSize();
     ASSERT_OK(writer.MaybeAddUserDefinedTimestampSizeRecord(WriteOptions(),
@@ -1353,9 +1605,10 @@ TEST_F(BlogWriterTest, ReaderBodyEndIncludesHeaderAndMetadata) {
       ASSERT_OK(writer->WriteHeader(WriteOptions()));
       const uint64_t header_end = writer->body_end_offset();
       if (with_body) {
-        ASSERT_OK(writer->AddPreambleStartRecord(WriteOptions()));
+        ASSERT_OK(
+            writer->AddPreambleStartRecord(WriteOptions(), /*flush=*/true));
         ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "body", kNoCompression,
-                                        nullptr, 4));
+                                        nullptr, 4, /*flush=*/true));
         ASSERT_OK(writer->AddIgnorablePropertiesRecord(
             WriteOptions(), {{"diagnostic", "after-last-body-record"}}));
       }
@@ -1409,6 +1662,50 @@ TEST_F(BlogWriterTest, BodyEndExcludesPaddingAndFooter) {
   ASSERT_LT(body_end, writer->current_offset());
   ASSERT_OK(writer->WriteFooter(WriteOptions(), BlogFileFooterProperties{}));
   ASSERT_EQ(writer->body_end_offset(), body_end);
+}
+
+TEST_F(BlogWriterTest, UnflushedRecordsStayInWriteBuffer) {
+  std::unique_ptr<BlogFileWriter> writer = MakeWriter(MakeBlobHeader());
+  const WriteOptions wo;
+  ASSERT_OK(writer->WriteHeader(wo));
+  ASSERT_OK(writer->WriteBuffer(wo));
+  const size_t header_end = contents_.size();
+  ASSERT_EQ(header_end, writer->current_offset());
+
+  const std::vector<std::string> blobs = {"blob-one", "blob-two", "blob-three"};
+  std::vector<uint64_t> offsets(blobs.size());
+  ASSERT_OK(writer->AddPreambleStartRecord(wo, /*flush=*/false));
+  ASSERT_OK(writer->AddBlobRecord(wo, blobs[0], kNoCompression, &offsets[0],
+                                  blobs[0].size(), /*flush=*/false));
+  ASSERT_EQ(contents_.size(), header_end);
+  ASSERT_FALSE(writer->BufferIsEmpty());
+  // A flushing record pushes out the records buffered before it.
+  ASSERT_OK(writer->AddBlobRecord(wo, blobs[1], kNoCompression, &offsets[1],
+                                  blobs[1].size(), /*flush=*/true));
+  ASSERT_TRUE(writer->BufferIsEmpty());
+  ASSERT_EQ(contents_.size(), writer->current_offset());
+  const size_t flushed_end = contents_.size();
+  // So does WriteBuffer().
+  ASSERT_OK(writer->AddBlobRecord(wo, blobs[2], kNoCompression, &offsets[2],
+                                  blobs[2].size(), /*flush=*/false));
+  ASSERT_EQ(contents_.size(), flushed_end);
+  ASSERT_OK(writer->WriteBuffer(wo));
+  ASSERT_EQ(contents_.size(), writer->current_offset());
+
+  std::unique_ptr<BlogFileReader> reader = MakeReader();
+  BlogFileHeader read_header;
+  ASSERT_OK(reader->ReadHeader(&read_header));
+  BlogRecordType type;
+  Slice payload;
+  std::string scratch;
+  ASSERT_OK(reader->ReadRecord(&type, &payload, &scratch));
+  ASSERT_EQ(type, kBlogPreambleStartRecord);
+  for (size_t i = 0; i < blobs.size(); ++i) {
+    ASSERT_OK(reader->ReadRecord(&type, &payload, &scratch));
+    ASSERT_EQ(type, kBlogBlobRecord);
+    ASSERT_EQ(payload.ToString(), blobs[i]);
+    ASSERT_EQ(contents_.substr(offsets[i], blobs[i].size()), blobs[i]);
+  }
 }
 
 TEST_F(BlogWriterTest, WalWriterRecordAfterLostRecordReadsBack) {
@@ -1788,9 +2085,11 @@ TEST_F(BlogWriterTest, BufferedReaderShortRefillAndGrowingTail) {
   uint64_t first_payload_offset = 0;
   uint64_t second_payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(wo, first, kNoCompression,
-                                  &first_payload_offset, first.size()));
+                                  &first_payload_offset, first.size(),
+                                  /*flush=*/true));
   ASSERT_OK(writer->AddBlobRecord(wo, second, kNoCompression,
-                                  &second_payload_offset, second.size()));
+                                  &second_payload_offset, second.size(),
+                                  /*flush=*/true));
   ASSERT_OK(writer->Close(wo));
   const std::string complete = contents_;
   contents_.resize(lossless_cast<size_t>(second_payload_offset) + 17);
@@ -1824,7 +2123,7 @@ TEST_F(BlogWriterTest, BufferedReaderRefillError) {
   const std::string blob(50000, 'a');
   uint64_t payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(wo, blob, kNoCompression, &payload_offset,
-                                  blob.size()));
+                                  blob.size(), /*flush=*/true));
   ASSERT_OK(writer->Close(wo));
   auto* source = new CountingSequentialFile(contents_);
   source->fail_on_read = 2;
@@ -2016,7 +2315,9 @@ TEST_F(BlogWriterTest, WalWriterStreamingCompressionFallsBackAfterSyncError) {
         std::make_unique<WritableFileWriter>(
             std::unique_ptr<FSWritableFile>(sink), "", FileOptions());
     BlogWalWriter writer(std::move(dest), 123, false, /*manual_flush=*/true,
-                         kZSTD, /*use_streaming_compression=*/true, true, kXXH3,
+                         kZSTD, /*use_streaming_compression=*/true, true,
+                         /*blob_records=*/false,
+                         /*blob_compression_compatibility_name=*/"", kXXH3,
                          "db-id", "session-id", "host-id", 456);
     const WriteOptions wo;
     ASSERT_OK(writer.WriteFileStart(wo, PredecessorWALInfo()));
@@ -2557,8 +2858,8 @@ TEST_F(BlogWriterTest, RejectsEmptyBlobBeforeWriting) {
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
   const uint64_t offset = writer->current_offset();
   uint64_t blob_offset = 123;
-  const IOStatus s = writer->AddBlobRecord(WriteOptions(), Slice(),
-                                           kNoCompression, &blob_offset, 0);
+  const IOStatus s = writer->AddBlobRecord(
+      WriteOptions(), Slice(), kNoCompression, &blob_offset, 0, /*flush=*/true);
   ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
   ASSERT_EQ(writer->current_offset(), offset);
   ASSERT_EQ(blob_offset, 123);
@@ -2604,7 +2905,7 @@ TEST_F(BlogWriterTest, AddsLiveWriterStatsToFooterProperties) {
 
   const std::string blob(50, 'B');
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression, nullptr,
-                                  blob.size()));
+                                  blob.size(), /*flush=*/true));
 
   BlogFileFooterProperties props;
   props.SetSequenceRange(5, 7);
@@ -2646,14 +2947,14 @@ TEST_F(BlogWriterTest, AddsLiveWriterStatsToFooterProperties) {
 
 TEST_F(BlogWriterTest, AddsLiveCompressedStatsToFooterProperties) {
   BlogFileHeader header = MakeBlobHeader();
-  header.SetProperty(kBlogPropCompressionCompatibilityName, "BuiltinV2");
+  header.SetProperty(kBlogPropBlobCompressionCompatibilityName, "BuiltinV2");
   std::unique_ptr<BlogFileWriter> writer = MakeWriter(header);
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
 
   const std::string compressed_blob = "compressed";
   constexpr uint64_t kUncompressedSize = 100;
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), compressed_blob, kZSTD,
-                                  nullptr, kUncompressedSize));
+                                  nullptr, kUncompressedSize, /*flush=*/true));
   ASSERT_OK(writer->WriteFooter(WriteOptions(), BlogFileFooterProperties{}));
 
   std::unique_ptr<BlogFileReader> reader = MakeReader();
@@ -2704,7 +3005,7 @@ TEST_F(BlogWriterTest, WriteSingleBlobRecord) {
   std::string blob_data(100, 'A');
   uint64_t blob_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
   ASSERT_GT(blob_offset, 0u);
 
   // Verify alignment: offset after record should be 4-byte aligned
@@ -2736,8 +3037,8 @@ TEST_F(BlogWriterTest, WriteMultipleBlobRecords) {
                                     std::string(500, 'Y')};
   for (const auto& blob : blobs) {
     uint64_t offset;
-    ASSERT_OK(
-        writer->AddBlobRecord(wo, blob, kNoCompression, &offset, blob.size()));
+    ASSERT_OK(writer->AddBlobRecord(wo, blob, kNoCompression, &offset,
+                                    blob.size(), /*flush=*/true));
   }
 
   auto reader = MakeReader();
@@ -2794,13 +3095,13 @@ TEST_F(BlogWriterTest, CompactVsFullFormat) {
   std::string small_blob(100, 'S');
   uint64_t offset1;
   ASSERT_OK(writer->AddBlobRecord(wo, small_blob, kNoCompression, &offset1,
-                                  small_blob.size()));
+                                  small_blob.size(), /*flush=*/true));
 
   // Large blob (> 2 MiB) should use full format
   std::string large_blob(3 * 1024 * 1024, 'L');
   uint64_t offset2;
   ASSERT_OK(writer->AddBlobRecord(wo, large_blob, kNoCompression, &offset2,
-                                  large_blob.size()));
+                                  large_blob.size(), /*flush=*/true));
 
   // Read both back
   auto reader = MakeReader();
@@ -2829,7 +3130,7 @@ TEST_F(BlogWriterTest, PreambleStartRecord) {
   ASSERT_OK(writer->WriteHeader(wo));
   uint64_t pre_offset = writer->current_offset();
   ASSERT_EQ(pre_offset % 4, 0u) << "Pre-record offset not aligned";
-  ASSERT_OK(writer->AddPreambleStartRecord(wo));
+  ASSERT_OK(writer->AddPreambleStartRecord(wo, /*flush=*/true));
   uint64_t post_offset = writer->current_offset();
   ASSERT_EQ(post_offset % 4, 0u) << "Post-record offset not aligned";
 
@@ -2867,7 +3168,7 @@ TEST_F(BlogWriterTest, FooterRecords) {
   std::string blob_data(50, 'B');
   uint64_t blob_offset;
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
 
   ASSERT_OK(writer->WriteFooter(wo, BlogFileFooterProperties{}));
 
@@ -2911,7 +3212,7 @@ TEST_F(BlogWriterTest, ChecksumCorruptionDetected) {
   const uint64_t record_offset = writer->current_offset();
   uint64_t blob_offset;
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
 
   // Corrupt one byte in the blob payload
   std::string& contents = contents_;
@@ -2955,7 +3256,7 @@ TEST_F(BlogWriterTest, ReadHeaderVerifiesChecksumBeforePropertySize) {
   std::string blob_data(100, 'H');
   uint64_t blob_offset;
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
 
   // Claim a property section far larger than the file, without updating the
   // fixed header checksum.
@@ -3080,7 +3381,7 @@ TEST_F(BlogWriterTest, RejectsInvalidCompressionWithoutChecksumVerification) {
 
   uint64_t payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "value", kNoCompression,
-                                  &payload_offset, 5));
+                                  &payload_offset, 5, /*flush=*/true));
   contents_[payload_offset + 5] = static_cast<char>(0x08);
 
   auto reader = MakeReader(/*verify_checksums=*/false);
@@ -3103,7 +3404,7 @@ TEST_F(BlogWriterTest, FullRecordPrefixCorruptionDetected) {
   const std::string blob(16384, 'B');
   const uint64_t record_offset = writer->current_offset();
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression, nullptr,
-                                  blob.size()));
+                                  blob.size(), /*flush=*/true));
   const size_t type_offset = record_offset + kBlogEscapeSequenceSize +
                              RecordVarintLength(record_offset);
   contents_[type_offset] = static_cast<char>(kBlogWriteBatchRecord);
@@ -3131,10 +3432,10 @@ TEST_F(BlogWriterTest, TruncatedCompactRecordStaysIncomplete) {
   const std::string blob1(120, 'A');
   const std::string blob2(120, 'B');
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob1, kNoCompression,
-                                  nullptr, blob1.size()));
+                                  nullptr, blob1.size(), /*flush=*/true));
   const uint64_t rec2 = writer->current_offset();
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob2, kNoCompression,
-                                  nullptr, blob2.size()));
+                                  nullptr, blob2.size(), /*flush=*/true));
   ASSERT_LE(RecordVarintLength(rec2), kBlogCompactVarintMaxBytes);
   // Alignment padding may follow the record, depending on its checksum bytes.
   const size_t rec2_end = static_cast<size_t>(rec2) + kBlogEscapeSequenceSize +
@@ -3166,28 +3467,65 @@ TEST_F(BlogWriterTest, TruncatedCompactRecordStaysIncomplete) {
   }
 }
 
+// A compressed blob record requires BlobCompressionCompatibilityName and any
+// other compressed record CompressionCompatibilityName, whatever the file's
+// role; neither property stands in for the other.
 TEST_F(BlogWriterTest, RejectsCompressedRecordWithoutCompatibilityName) {
-  auto header = MakeBlobHeader();
-  auto writer = MakeWriter(header);
-  ASSERT_OK(writer->WriteHeader(WriteOptions()));
-
-  uint64_t payload_offset = 0;
-  ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "compressed", kNoCompression,
-                                  &payload_offset, 10));
-  contents_[payload_offset + 10] = lossless_cast<char>(kSnappyCompression);
-  RewriteRecordTrailerChecksum(header, payload_offset, 10);
-
-  auto reader = MakeReader();
-  BlogFileHeader read_header;
-  ASSERT_OK(reader->ReadHeader(&read_header));
-  BlogRecordType type;
-  Slice payload;
-  std::string scratch;
-  const Status s = reader->ReadRecord(&type, &payload, &scratch);
-  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
-  ASSERT_NE(s.ToString().find("without CompressionCompatibilityName"),
-            std::string::npos)
-      << s.ToString();
+  struct Case {
+    bool wal;
+    BlogRecordType type;
+    const char* property;   // declared property, or null for none
+    const char* rejection;  // expected message, or null if accepted
+  };
+  const Case cases[] = {
+      {false, kBlogBlobRecord, nullptr,
+       "without BlobCompressionCompatibilityName"},
+      {false, kBlogBlobRecord, kBlogPropCompressionCompatibilityName,
+       "without BlobCompressionCompatibilityName"},
+      {true, kBlogBlobRecord, kBlogPropCompressionCompatibilityName,
+       "without BlobCompressionCompatibilityName"},
+      {false, kBlogBlobRecord, kBlogPropBlobCompressionCompatibilityName,
+       nullptr},
+      {true, kBlogBlobRecord, kBlogPropBlobCompressionCompatibilityName,
+       nullptr},
+      {true, kBlogWriteBatchRecord, nullptr,
+       "without CompressionCompatibilityName"},
+      {true, kBlogWriteBatchRecord, kBlogPropBlobCompressionCompatibilityName,
+       "without CompressionCompatibilityName"},
+      {false, kBlogManifestRecord, kBlogPropBlobCompressionCompatibilityName,
+       "without CompressionCompatibilityName"},
+      {true, kBlogWriteBatchRecord, kBlogPropCompressionCompatibilityName,
+       nullptr},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(std::string(c.wal ? "wal" : "blob") +
+                 " type=" + std::to_string(c.type) +
+                 " property=" + (c.property ? c.property : "none"));
+    contents_.clear();
+    BlogFileHeader header = c.wal ? MakeWalHeader() : MakeBlobHeader();
+    if (c.property != nullptr) {
+      header.SetProperty(c.property, "BuiltinV2");
+    }
+    std::unique_ptr<BlogFileWriter> writer = MakeWriter(header);
+    ASSERT_OK(writer->WriteHeader(WriteOptions()));
+    AppendTestRecord(header, c.type, /*declared_length=*/10, kSnappyCompression,
+                     kSnappyCompression, "compressed");
+    if (c.rejection != nullptr) {
+      ExpectRecordCorruption(/*verify_checksums=*/true, c.rejection);
+      continue;
+    }
+    std::unique_ptr<BlogFileReader> reader = MakeReader();
+    BlogFileHeader read_header;
+    ASSERT_OK(reader->ReadHeader(&read_header));
+    BlogRecordType type;
+    Slice payload;
+    std::string scratch;
+    CompressionType compression_type = kNoCompression;
+    ASSERT_OK(reader->ReadRecord(&type, &payload, &scratch, nullptr,
+                                 &compression_type));
+    ASSERT_EQ(type, c.type);
+    ASSERT_EQ(compression_type, kSnappyCompression);
+  }
 }
 
 TEST_F(BlogWriterTest, RejectsStreamingCompressionOnNonWriteBatch) {
@@ -3197,7 +3535,7 @@ TEST_F(BlogWriterTest, RejectsStreamingCompressionOnNonWriteBatch) {
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
   uint64_t payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "stream", kNoCompression,
-                                  &payload_offset, 6));
+                                  &payload_offset, 6, /*flush=*/true));
   contents_[payload_offset + 6] =
       lossless_cast<char>(kStreamingCompressionSentinel);
   RewriteRecordTrailerChecksum(header, payload_offset, 6);
@@ -3295,10 +3633,10 @@ TEST_F(BlogWriterTest, SkipsMixedPaddingBytes) {
 
   uint64_t first_payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "a", kNoCompression,
-                                  &first_payload_offset, 1));
+                                  &first_payload_offset, 1, /*flush=*/true));
   const uint64_t second_record_offset = writer->current_offset();
-  ASSERT_OK(
-      writer->AddBlobRecord(WriteOptions(), "b", kNoCompression, nullptr, 1));
+  ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "b", kNoCompression, nullptr,
+                                  1, /*flush=*/true));
 
   const uint64_t padding_offset =
       first_payload_offset + 1 + kBlogBlockTrailerSize;
@@ -3335,10 +3673,11 @@ TEST_F(BlogWriterTest, RejectsGarbageBeforeAlignmentBoundary) {
     payload.assign(len, 'a');
     uint64_t payload_offset = 0;
     ASSERT_OK(writer->AddBlobRecord(WriteOptions(), payload, kNoCompression,
-                                    &payload_offset, payload.size()));
+                                    &payload_offset, payload.size(),
+                                    /*flush=*/true));
     record_end = payload_offset + payload.size() + kBlogBlockTrailerSize;
-    ASSERT_OK(
-        writer->AddBlobRecord(WriteOptions(), "b", kNoCompression, nullptr, 1));
+    ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "b", kNoCompression,
+                                    nullptr, 1, /*flush=*/true));
     ASSERT_OK(writer->Close(WriteOptions()));
     if (record_end % kBlogMinRecordAlignment != 0) {
       found = true;
@@ -3380,7 +3719,7 @@ TEST_F(BlogWriterTest, RejectsGarbageInsideAlignedGapChunk) {
     std::unique_ptr<BlogFileWriter> writer = MakeWriter(header);
     ASSERT_OK(writer->WriteHeader(WriteOptions()));
     const uint64_t preamble_start = writer->current_offset();
-    ASSERT_OK(writer->AddPreambleStartRecord(WriteOptions()));
+    ASSERT_OK(writer->AddPreambleStartRecord(WriteOptions(), /*flush=*/true));
     record_end = static_cast<size_t>(preamble_start) + 16;
     const uint8_t trailer_last =
         lossless_cast<uint8_t>(contents_[record_end - 1]);
@@ -3461,10 +3800,10 @@ TEST_F(BlogWriterTest, PartialNextEscapeIsReportedOnNextRead) {
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
 
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "first", kNoCompression,
-                                  nullptr, 5));
+                                  nullptr, 5, /*flush=*/true));
   const uint64_t second_record_offset = writer->current_offset();
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "second", kNoCompression,
-                                  nullptr, 6));
+                                  nullptr, 6, /*flush=*/true));
   contents_.resize(second_record_offset + 2);
 
   auto reader = MakeReader();
@@ -3495,7 +3834,8 @@ TEST_F(BlogWriterTest, TornPaddingDeliversCompleteRecord) {
     const std::string blob(len, static_cast<char>('a' + len));
     uint64_t payload_offset = 0;
     ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression,
-                                    &payload_offset, blob.size()));
+                                    &payload_offset, blob.size(),
+                                    /*flush=*/true));
 
     const size_t record_end = static_cast<size_t>(payload_offset) +
                               blob.size() + kBlogBlockTrailerSize;
@@ -3552,7 +3892,7 @@ TEST_F(BlogWriterTest, TornHeaderPaddingDeliversHeader) {
 
     const std::string blob = "first";
     ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression,
-                                    nullptr, blob.size()));
+                                    nullptr, blob.size(), /*flush=*/true));
 
     const size_t pad_start =
         kBlogFileFixedHeaderSize +
@@ -3606,7 +3946,7 @@ TEST_F(BlogWriterTest, TornPaddingDeliversTrivialRecord) {
     std::unique_ptr<BlogFileWriter> writer = MakeWriter(header);
     ASSERT_OK(writer->WriteHeader(WriteOptions()));
     const uint64_t preamble_start = writer->current_offset();
-    ASSERT_OK(writer->AddPreambleStartRecord(WriteOptions()));
+    ASSERT_OK(writer->AddPreambleStartRecord(WriteOptions(), /*flush=*/true));
 
     const size_t record_end = static_cast<size_t>(preamble_start) + 16;
     const uint8_t trailer_last =
@@ -3653,8 +3993,8 @@ TEST_F(BlogWriterTest, RejectsDataAfterFooterLocator) {
   auto writer = MakeWriter(header);
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
 
-  ASSERT_OK(
-      writer->AddBlobRecord(WriteOptions(), "v", kNoCompression, nullptr, 1));
+  ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "v", kNoCompression, nullptr,
+                                  1, /*flush=*/true));
 
   ASSERT_OK(writer->WriteFooter(WriteOptions(), BlogFileFooterProperties{}));
   contents_.push_back('x');
@@ -3681,7 +4021,7 @@ TEST_F(BlogWriterTest, EscapeSequenceScanCanResumeRecordReading) {
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
   const uint64_t record_offset = writer->current_offset();
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "value", kNoCompression,
-                                  nullptr, 5));
+                                  nullptr, 5, /*flush=*/true));
 
   auto reader = MakeReader();
   BlogFileHeader read_header;
@@ -3707,7 +4047,7 @@ TEST_F(BlogWriterTest, EscapeSequenceScanPreservesPartialCandidate) {
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
   const uint64_t record_offset = writer->current_offset();
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "value", kNoCompression,
-                                  nullptr, 5));
+                                  nullptr, 5, /*flush=*/true));
 
   const std::string complete_contents = contents_;
   contents_.resize(record_offset + 5);
@@ -3997,7 +4337,7 @@ TEST_F(BlogWriterTest, MixedRecordTypes) {
   std::string blob(50, 'B');
   uint64_t blob_offset;
   ASSERT_OK(writer->AddBlobRecord(wo, blob, kNoCompression, &blob_offset,
-                                  blob.size()));
+                                  blob.size(), /*flush=*/true));
 
   // WriteBatch (full format since it doesn't match compact_record_type)
   std::string wb(60, 'W');
@@ -4007,7 +4347,7 @@ TEST_F(BlogWriterTest, MixedRecordTypes) {
   std::string blob2(70, 'D');
   uint64_t blob2_offset;
   ASSERT_OK(writer->AddBlobRecord(wo, blob2, kNoCompression, &blob2_offset,
-                                  blob2.size()));
+                                  blob2.size(), /*flush=*/true));
 
   // Read all back
   auto reader = MakeReader();
@@ -4045,8 +4385,8 @@ TEST_F(BlogWriterTest, AlignmentInvariant) {
   for (int size = 1; size <= 200; ++size) {
     std::string data(size, static_cast<char>(size & 0xFF));
     uint64_t offset;
-    ASSERT_OK(
-        writer->AddBlobRecord(wo, data, kNoCompression, &offset, data.size()));
+    ASSERT_OK(writer->AddBlobRecord(wo, data, kNoCompression, &offset,
+                                    data.size(), /*flush=*/true));
     ASSERT_EQ(writer->current_offset() % 4, 0u)
         << "Alignment violated after record of size " << size;
   }
@@ -4066,7 +4406,7 @@ TEST_F(BlogWriterTest, HeaderWithProperties) {
   std::string blob_data(50, 'B');
   uint64_t blob_offset;
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
   ASSERT_OK(writer->Sync(wo));
   ASSERT_OK(writer->Close(wo));
 
@@ -4197,7 +4537,7 @@ TEST_F(BlogWriterTest, UnspecifiedSizeRecordsSuppressedWhenDisallowed) {
   ASSERT_OK(writer->WriteHeader(wo));
   const std::string blob_data(128, 'U');
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, nullptr,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
   ASSERT_OK(writer->Close(wo));
 
   ASSERT_EQ(FindUnspecifiedSizeRecordOffset(header), std::string::npos);
@@ -4283,7 +4623,7 @@ TEST_F(BlogWriterTest, NoncanonicalUnspecifiedSizeRecordReadsBack) {
   const std::string blob_data(128, 'U');
   uint64_t blob_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
 
   ASSERT_OK(writer->WriteFooter(wo, BlogFileFooterProperties{}));
   ASSERT_OK(writer->Close(wo));
@@ -4328,7 +4668,7 @@ TEST_F(BlogWriterTest,
   }
 
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, nullptr,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
 
   // Append real footer records so unspecified-size parsing eventually reaches
   // a valid next-record boundary after skipping the embedded lookalikes.
@@ -4376,7 +4716,7 @@ TEST_F(BlogWriterTest,
   uint64_t blob_offset = 0;
   const uint64_t record_offset = writer->current_offset();
   ASSERT_OK(writer->AddBlobRecord(wo, blob_data, kNoCompression, &blob_offset,
-                                  blob_data.size()));
+                                  blob_data.size(), /*flush=*/true));
 
   const uint64_t props_offset = writer->current_offset();
   ASSERT_OK(writer->WriteFooter(wo, BlogFileFooterProperties{}));
@@ -4489,8 +4829,8 @@ TEST_F(BlogWriterTest, HeaderIgnorablePropertiesCanSplitIntoMultipleRecords) {
   auto writer = MakeWriter(header);
 
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
-  ASSERT_OK(
-      writer->AddBlobRecord(WriteOptions(), "x", kNoCompression, nullptr, 1));
+  ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "x", kNoCompression, nullptr,
+                                  1, /*flush=*/true));
 
   ASSERT_GE(CountEscapeSequences(header), 3u);
 }
@@ -4509,7 +4849,8 @@ TEST_F(BlogWriterTest, BlobFilesCanInjectAuxiliaryWriteBatchRecords) {
 
   WriteOptions wo;
   ASSERT_OK(writer->WriteHeader(wo));
-  ASSERT_OK(writer->AddBlobRecord(wo, "blob", kNoCompression, nullptr, 4));
+  ASSERT_OK(writer->AddBlobRecord(wo, "blob", kNoCompression, nullptr, 4,
+                                  /*flush=*/true));
 
   ASSERT_OK(writer->WriteFooter(wo, BlogFileFooterProperties{}));
   ASSERT_OK(writer->Close(wo));
@@ -4558,8 +4899,8 @@ TEST_F(BlogWriterTest, RejectsFooterPropertiesMadeOversizedByLiveStats) {
   BlogFileHeader header = MakeBlobHeader();
   std::unique_ptr<BlogFileWriter> writer = MakeWriter(header);
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
-  ASSERT_OK(
-      writer->AddBlobRecord(WriteOptions(), "v", kNoCompression, nullptr, 1));
+  ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "v", kNoCompression, nullptr,
+                                  1, /*flush=*/true));
   const uint64_t offset = writer->current_offset();
 
   BlogFileFooterProperties properties;
@@ -4596,7 +4937,7 @@ TEST_F(BlogWriterTest, RejectsNontrivialPreambleStartRecord) {
 
 TEST_F(BlogWriterTest, RejectsFullRecordCompressionMismatch) {
   auto header = MakeBlobHeader();
-  header.SetProperty(kBlogPropCompressionCompatibilityName, "BuiltinV2");
+  header.SetProperty(kBlogPropBlobCompressionCompatibilityName, "BuiltinV2");
   auto writer = MakeWriter(header);
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
 
@@ -4604,7 +4945,8 @@ TEST_F(BlogWriterTest, RejectsFullRecordCompressionMismatch) {
   const uint64_t record_offset = writer->current_offset();
   uint64_t payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression,
-                                  &payload_offset, blob.size()));
+                                  &payload_offset, blob.size(),
+                                  /*flush=*/true));
   contents_[payload_offset + blob.size()] =
       static_cast<char>(kSnappyCompression);
   RewriteRecordTrailerChecksum(header, payload_offset, blob.size());
@@ -4675,7 +5017,8 @@ TEST_F(BlogWriterTest, RejectsCompressionMismatchWithoutChecksums) {
                      " length=" + std::to_string(length));
         BlogFileHeader header = MakeBlobHeader();
         header.checksum_type = checksum;
-        header.SetProperty(kBlogPropCompressionCompatibilityName, "BuiltinV2");
+        header.SetProperty(kBlogPropBlobCompressionCompatibilityName,
+                           "BuiltinV2");
         std::unique_ptr<BlogFileWriter> writer = MakeWriter(header);
         ASSERT_OK(writer->WriteHeader(WriteOptions()));
         AppendTestRecord(header, kBlogBlobRecord, length, kSnappyCompression,
@@ -4933,11 +5276,11 @@ TEST_F(BlogWriterTest, BodyEndSurvivesWindowRefillAndRefresh) {
     ASSERT_OK(writer->WriteHeader(wo));
     const std::string large_body(1024 * 1024, 'b');
     ASSERT_OK(writer->AddBlobRecord(wo, large_body, kNoCompression, nullptr,
-                                    large_body.size()));
+                                    large_body.size(), /*flush=*/true));
     const uint64_t first_end = writer->body_end_offset();
     const std::string first_file = contents_;
     ASSERT_OK(writer->AddBlobRecord(wo, large_body, kNoCompression, nullptr,
-                                    large_body.size()));
+                                    large_body.size(), /*flush=*/true));
     ASSERT_OK(writer->AddIgnorablePropertiesRecord(
         wo, {{"diagnostic", "after-refill"}}));
     const uint64_t body_end = writer->body_end_offset();
@@ -5058,9 +5401,9 @@ TEST_F(BlogWriterTest, SequentialRetryCompletesEveryCutWithoutRefresh) {
   ASSERT_OK(writer->WriteHeader(WriteOptions()));
   uint64_t payload_offset = 0;
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "first", kNoCompression,
-                                  &payload_offset, 5));
+                                  &payload_offset, 5, /*flush=*/true));
   ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "second", kNoCompression,
-                                  &payload_offset, 6));
+                                  &payload_offset, 6, /*flush=*/true));
   ASSERT_OK(writer->Close(WriteOptions()));
   const std::string complete = contents_;
   for (size_t cut = 0; cut < complete.size(); ++cut) {
@@ -5104,7 +5447,7 @@ TEST_F(BlogWriterTest, FreshInputRetriesAfterUnsuccessfulScan) {
     ASSERT_OK(writer->WriteHeader(WriteOptions()));
     uint64_t payload_offset = 0;
     ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "first", kNoCompression,
-                                    &payload_offset, 5));
+                                    &payload_offset, 5, /*flush=*/true));
     const std::string stale(128 * 1024, 'x');
     ASSERT_OK(WriteStringToFile(env.get(), contents_ + stale, fname));
     std::unique_ptr<BlogFileReader> reader =
@@ -5122,7 +5465,8 @@ TEST_F(BlogWriterTest, FreshInputRetriesAfterUnsuccessfulScan) {
       uint64_t offset = 0;
       ASSERT_TRUE(reader->ScanForEscapeSequence(&offset).IsNotFound());
       ASSERT_OK(writer->AddBlobRecord(WriteOptions(), value, kNoCompression,
-                                      &payload_offset, value.size()));
+                                      &payload_offset, value.size(),
+                                      /*flush=*/true));
       ASSERT_OK(WriteStringToFile(env.get(), contents_ + stale, fname));
       ASSERT_OK(reader->Refresh());
       ASSERT_OK(reader->ReadRecord(&type, &record, &scratch));

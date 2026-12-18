@@ -5,6 +5,7 @@
 
 #include "db/legacy_wal_writer.h"
 
+#include <cassert>
 #include <utility>
 
 #include "file/writable_file_writer.h"
@@ -47,6 +48,21 @@ IOStatus LegacyWalWriter::MaybeAddUserDefinedTimestampSizeRecord(
   return cf_to_ts_sz.empty() ? IOStatus::OK()
                              : writer_.MaybeAddUserDefinedTimestampSizeRecord(
                                    write_options, cf_to_ts_sz);
+}
+
+IOStatus LegacyWalWriter::AddPreambleStartRecord(
+    const WriteOptions& /*write_options*/) {
+  assert(false);
+  return IOStatus::NotSupported("Legacy WAL format has no blob records");
+}
+
+IOStatus LegacyWalWriter::AddBlobRecord(
+    const WriteOptions& /*write_options*/, const Slice& /*value*/,
+    Compressor* /*compressor*/,
+    Compressor::ManagedWorkingArea* /*working_area*/, uint64_t* /*blob_offset*/,
+    uint64_t* /*blob_size*/, CompressionType* /*compression_type*/) {
+  assert(false);
+  return IOStatus::NotSupported("Legacy WAL format has no blob records");
 }
 
 WritableFileWriter* LegacyWalWriter::file() { return writer_.file(); }

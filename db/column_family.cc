@@ -832,6 +832,42 @@ void ColumnFamilyData::SetBlobPartitionManager(
   blob_partition_manager_ = std::move(mgr);
 }
 
+void ColumnFamilyData::SetBlogFileRegistry(const BlogFileRegistry* registry) {
+  blog_file_registry_.store(registry, std::memory_order_release);
+  blob_file_cache_->SetBlogFileRegistry(registry);
+}
+
+const BlogBlobColumnFamilySettings* ColumnFamilyData::GetBlogBlobSettings(
+    DBImpl* db) {
+  BlogBlobSettingsSlot& slot = blog_blob_settings_;
+  if (slot.super_version_number == GetSuperVersionNumberRelaxed()) {
+    return slot.enabled ? &slot.settings : nullptr;
+  }
+  SuperVersion* const sv = db->GetAndRefSuperVersion(this);
+  const MutableCFOptions& options = sv->mutable_cf_options;
+  slot.super_version_number = sv->version_number;
+  slot.enabled = options.enable_blob_files;
+  slot.settings.min_blob_size = options.min_blob_size;
+  slot.working_area = Compressor::ManagedWorkingArea();
+  slot.compressor.reset();
+  if (slot.enabled && options.blob_compression_type != kNoCompression) {
+    // Blob records in WALs use the built-in manager, as legacy blob files do,
+    // whatever the column family's compression_manager. The active blog WAL
+    // file declares it unless it was created while no column family
+    // compressed blobs (then the WAL writer stores blob records uncompressed).
+    slot.compressor = GetBuiltinV2CompressionManager()->GetCompressor(
+        options.blob_compression_opts, options.blob_compression_type);
+    if (slot.compressor != nullptr) {
+      slot.working_area = slot.compressor->ObtainWorkingArea();
+    }
+  }
+  slot.settings.compressor = slot.compressor.get();
+  slot.settings.working_area =
+      slot.compressor != nullptr ? &slot.working_area : nullptr;
+  db->ReturnAndCleanupSuperVersion(this, sv);
+  return slot.enabled ? &slot.settings : nullptr;
+}
+
 bool ColumnFamilyData::UnrefAndTryDelete() {
   int old_refs = refs_.fetch_sub(1);
   assert(old_refs > 0);
@@ -1597,6 +1633,12 @@ Status ColumnFamilyData::ValidateOptions(
       return Status::NotSupported(
           "blob_direct_write_v2 does not support MemPurge "
           "(experimental_mempurge_threshold > 0)");
+    }
+    if (cf_options.enable_blob_files && cf_options.inplace_update_support &&
+        cf_options.inplace_callback != nullptr) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support inplace_callback with "
+          "enable_blob_files");
     }
   }
 

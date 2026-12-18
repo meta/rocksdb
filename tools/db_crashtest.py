@@ -1633,6 +1633,9 @@ def finalize_and_sanitize(src_params):
         dest_params["compression_max_dict_buffer_bytes"] = 0
     if dest_params.get("compression_type") != "zstd":
         dest_params["compression_zstd_max_train_bytes"] = 0
+    # Stacked BlobDB refuses blog-format WALs.
+    if dest_params.get("use_blob_db", 0) == 1:
+        dest_params["use_blog_format_for_wals"] = 0
     if dest_params.get("blog_wal_streaming_compression") and (
         not dest_params.get("use_blog_format_for_wals")
         or dest_params.get("wal_compression") != "zstd"
@@ -2427,8 +2430,9 @@ def finalize_and_sanitize(src_params):
     if dest_params.get("blob_direct_write_v2", 0):
         dest_params["WAL_ttl_seconds"] = 0
         dest_params["WAL_size_limit_MB"] = 0
-    # DB::Open rejects blob_direct_write_v2 with these settings. Runs after the
-    # sanitization above, which can turn some of them on.
+    # Settings DB::Open rejects with blob_direct_write_v2; inplace_update_support
+    # is excluded whole because db_stress may set an inplace_callback. Runs
+    # after the sanitization above, which can turn some of them on.
     if dest_params.get("blob_direct_write_v2", 0) and (
         not dest_params.get("use_blog_format_for_wals", 0)
         or dest_params.get("enable_pipelined_write", 0)
@@ -2441,6 +2445,16 @@ def finalize_and_sanitize(src_params):
         )
         or dest_params.get("enable_blob_direct_write", 0)
         or dest_params.get("experimental_mempurge_threshold", 0) > 0
+        or dest_params.get("inplace_update_support", 0)
+    ):
+        dest_params["blob_direct_write_v2"] = 0
+    # Drop once memtables holding blob indexes into blog WALs can be flushed.
+    # With blob files enabled, blob_direct_write_v2 separates values into the
+    # WAL, and the flushes of a stress run would lose them. db_stress rejects
+    # this combination too.
+    if dest_params.get("blob_direct_write_v2", 0) and (
+        dest_params.get("enable_blob_files", 0)
+        or dest_params.get("allow_setting_blob_options_dynamically", 0)
     ):
         dest_params["blob_direct_write_v2"] = 0
 

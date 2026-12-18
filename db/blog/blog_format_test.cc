@@ -251,6 +251,7 @@ TEST_F(BlogFormatTest, HeaderEncodeDecodeWithProperties) {
   header.compact_record_type = kBlogBlobRecord;
   header.GenerateRandomFields();
   header.SetProperty("CompressionCompatibilityName", "lz4");
+  header.SetProperty("BlobCompressionCompatibilityName", "custom");
   header.SetProperty("PredecessorWalInfo", "some-info");
   header.SetUint32Property("TimestampSize", 8);
 
@@ -262,6 +263,7 @@ TEST_F(BlogFormatTest, HeaderEncodeDecodeWithProperties) {
   ASSERT_OK(decoded.DecodeFrom(&input));
 
   ASSERT_EQ(decoded.GetProperty("CompressionCompatibilityName"), "lz4");
+  ASSERT_EQ(decoded.GetProperty("BlobCompressionCompatibilityName"), "custom");
   ASSERT_EQ(decoded.GetProperty("PredecessorWalInfo"), "some-info");
   uint32_t ts = 0;
   ASSERT_TRUE(decoded.GetUint32Property("TimestampSize", &ts));

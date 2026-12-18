@@ -349,6 +349,49 @@ TEST_F(BlobDBTest, Put) {
   VerifyDB(data);
 }
 
+// Stacked BlobDB numbers its blob files from 1, apart from the base DB's
+// file numbers, so a BlobIndex can carry a blog-format WAL's number, which
+// WAL readers take as a reference to the WAL (and then find no blob record:
+// the entry was silently lost at reopen). BlobDB::Open refuses the
+// combination; should it open, every value must survive a reopen.
+TEST_F(BlobDBTest, RefusesBlogFormatWals) {
+  for (WALRecoveryMode mode : {WALRecoveryMode::kPointInTimeRecovery,
+                               WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    Destroy();
+    Options options;
+    options.use_blog_format_for_wals = true;
+    options.avoid_flush_during_shutdown = true;
+    options.wal_recovery_mode = mode;
+    BlobDBOptions bdb_options;
+    bdb_options.blob_file_size = 1;
+    bdb_options.disable_background_tasks = true;
+    const Status open_s = TryOpen(bdb_options, options);
+    if (open_s.ok()) {
+      std::unique_ptr<WalFile> wal;
+      ASSERT_OK(blob_db_->GetCurrentWalFile(&wal));
+      std::map<std::string, std::string> data;
+      uint64_t max_blob = 0;
+      for (int i = 0; i < 100 && max_blob < wal->LogNumber(); ++i) {
+        const std::string key = "key" + std::to_string(i);
+        data[key] = std::string(100, static_cast<char>('a' + i % 26));
+        ASSERT_OK(blob_db_->Put(WriteOptions(), key, data[key]));
+        for (const auto& file : blob_db_impl()->TEST_GetBlobFiles()) {
+          max_blob = std::max(max_blob, file->BlobFileNumber());
+        }
+      }
+      Close();
+      ASSERT_OK(TryOpen(bdb_options, options));
+      for (const auto& [key, expected] : data) {
+        std::string value;
+        ASSERT_OK(blob_db_->Get(ReadOptions(), key, &value)) << key;
+        ASSERT_EQ(value, expected) << key;
+      }
+    }
+    ASSERT_EQ(open_s.code(), Status::Code::kNotSupported) << open_s.ToString();
+  }
+}
+
 TEST_F(BlobDBTest, PutWithTTL) {
   Random rnd(301);
   Options options;

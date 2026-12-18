@@ -11,6 +11,9 @@
 
 #include "db/blob/blob_file_meta.h"
 #include "db/blob/blob_file_reader.h"
+#include "db/blob/blog_file_registry.h"
+#include "db/blog_wal_reader.h"
+#include "file/filename.h"
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
@@ -19,6 +22,7 @@
 #include "rocksdb/statistics.h"
 #include "test_util/sync_point.h"
 #include "trace_replay/io_tracer.h"
+#include "util/compression.h"
 #include "util/hash.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -184,23 +188,40 @@ Status BlobFileCache::OpenBlobFileReader(
     }
   }
 
+  // A number registered in the BlogFileRegistry names a live blog-format WAL
+  // holding blob records: never sealed as a blob file, and possibly still
+  // being appended to. It is wal_dir/NNNNNN.log, and the manager that decodes
+  // its blob records is the one registered with it.
+  const BlogFileRegistry* const blog_file_registry =
+      blog_file_registry_.load(std::memory_order_acquire);
+  const bool blog_wal_file =
+      blog_file_registry != nullptr && expected_meta == nullptr &&
+      blog_file_registry->IsBlogFile(blob_file.file_number);
+  std::string file_path;
+  if (blog_wal_file) {
+    file_path =
+        LogFileName(immutable_options_->GetWalDir(), blob_file.file_number);
+  } else {
+    const std::vector<DbPath>& cf_paths = immutable_options_->cf_paths;
+    assert(!cf_paths.empty());
+    file_path = BlobFileName(cf_paths.front().path, blob_file.file_number);
+  }
+
   ReadOptions open_read_options = read_options;
   open_read_options.io_debug_context = nullptr;
-  Status s = BlobFileReader::Create(
-      *immutable_options_, open_read_options, file_options, column_family_id_,
-      blob_file_read_hist_, blob_file.file_number, io_tracer_,
-      configured_compression_manager,
-      /*skip_footer_validation=*/false, blob_file_reader);
+  // A blog WAL file has no blob footer to validate.
+  Status s = OpenAndFinishBlobFileReader(
+      open_read_options, file_options, blob_file.file_number, file_path,
+      blog_wal_file, configured_compression_manager,
+      /*skip_footer_validation=*/blog_wal_file, blob_file_reader);
   // A file with MANIFEST metadata is expected to be sealed, so a footer
-  // validation failure stands; the footer-skip retry is only for files
+  // validation failure stands; the footer-skip retry is only for blob files
   // without metadata (e.g. in-flight direct-write files).
-  if (!s.ok() && s.IsCorruption() && allow_footer_skip_retry &&
-      expected_meta == nullptr) {
-    blob_file_reader->reset();
-    s = BlobFileReader::Create(
-        *immutable_options_, open_read_options, file_options, column_family_id_,
-        blob_file_read_hist_, blob_file.file_number, io_tracer_,
-        configured_compression_manager,
+  if (!s.ok() && s.IsCorruption() && !blog_wal_file &&
+      allow_footer_skip_retry && expected_meta == nullptr) {
+    s = OpenAndFinishBlobFileReader(
+        open_read_options, file_options, blob_file.file_number, file_path,
+        blog_wal_file, configured_compression_manager,
         /*skip_footer_validation=*/true, blob_file_reader);
   }
   if (s.ok() && expected_meta != nullptr) {
@@ -212,6 +233,42 @@ Status BlobFileCache::OpenBlobFileReader(
   }
   if (!s.ok()) {
     // Leave the output empty on failure, matching BlobFileReader::Create.
+    blob_file_reader->reset();
+  }
+  return s;
+}
+
+Status BlobFileCache::OpenAndFinishBlobFileReader(
+    const ReadOptions& read_options, const FileOptions& file_options,
+    uint64_t blob_file_number, const std::string& file_path, bool blog_wal_file,
+    CompressionManager* configured_compression_manager,
+    bool skip_footer_validation,
+    std::unique_ptr<BlobFileReader>* blob_file_reader) const {
+  Status s = BlobFileReader::Open(
+      *immutable_options_, read_options, file_options, column_family_id_,
+      blog_wal_file ? nullptr : blob_file_read_hist_, blob_file_number,
+      file_path, blog_wal_file, io_tracer_, skip_footer_validation,
+      blob_file_reader);
+  if (!s.ok()) {
+    return s;
+  }
+  std::shared_ptr<CompressionManager> decoding_compression_manager;
+  const std::string& declared_name =
+      (*blob_file_reader)->GetDeclaredBlobCompressionName();
+  if (blog_wal_file) {
+    // Not the reading column family's manager: one reader serves them all.
+    s = GetWalBlobCompressionManager(declared_name, file_path,
+                                     &decoding_compression_manager);
+  } else if (!declared_name.empty()) {
+    s = ResolveDeclaredCompressionManager(declared_name,
+                                          configured_compression_manager,
+                                          &decoding_compression_manager);
+  }
+  if (s.ok()) {
+    s = (*blob_file_reader)
+            ->FinishOpen(read_options, decoding_compression_manager.get());
+  }
+  if (!s.ok()) {
     blob_file_reader->reset();
   }
   return s;
@@ -311,6 +368,12 @@ Status BlobFileCache::RefreshBlobFileReader(
       blob_file_reader->release();
   *cached_blob_file_reader = cache_.Guard(handle);
   return Status::OK();
+}
+
+Status BlobFileCache::RefreshFileSize(BlobFileReader* blob_file_reader) const {
+  assert(blob_file_reader != nullptr);
+  assert(immutable_options_);
+  return blob_file_reader->RefreshFileSize(immutable_options_->fs.get());
 }
 
 void BlobFileCache::Evict(uint64_t blob_file_number) {
