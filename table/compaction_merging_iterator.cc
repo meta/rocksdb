@@ -154,6 +154,12 @@ class CompactionMergingIterator : public InternalIterator {
     return current_->type == HeapItem::DELETE_RANGE_START;
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return current_->type == HeapItem::ITERATOR &&
+           current_->iter.IsCurrentEntryFromCache();
+  }
+
   // Compaction uses the above subset of InternalIterator interface.
   void SeekToLast() override { assert(false); }
 

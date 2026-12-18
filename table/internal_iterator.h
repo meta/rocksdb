@@ -114,6 +114,11 @@ class InternalIteratorBase : public Cleanable {
     return std::numeric_limits<uint64_t>::max();
   }
 
+  // Best-effort hint that the current entry is backed by a cached block.
+  // Implementations must not initiate I/O or cache lookups to answer.
+  // REQUIRES: Valid()
+  virtual bool IsCurrentEntryFromCache() const { return false; }
+
   // Return user key for the current entry.
   // REQUIRES: Valid()
   virtual Slice user_key() const { return ExtractUserKey(key()); }

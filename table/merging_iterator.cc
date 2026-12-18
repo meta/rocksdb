@@ -442,6 +442,11 @@ class MergingIterator : public InternalIterator {
     return current_->write_unix_time();
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return current_->IsCurrentEntryFromCache();
+  }
+
   Slice value() const override {
     assert(Valid());
     return current_->value();

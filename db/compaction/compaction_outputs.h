@@ -402,6 +402,7 @@ class CompactionOutputs {
   // indicate if this CompactionOutputs obj for proximal_level, should always
   // be false if per_key_placement feature is not enabled.
   const bool is_proximal_level_;
+  bool request_cache_hints_ = false;
 
   // partitioner information
   std::unique_ptr<SstPartitioner> partitioner_;
