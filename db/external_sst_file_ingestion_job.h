@@ -19,6 +19,7 @@
 #include "rocksdb/file_system.h"
 #include "rocksdb/sst_file_writer.h"
 #include "util/autovector.h"
+#include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -143,8 +144,10 @@ struct IngestedFileInfo : public KeyRangeInfo {
   uint32_t cf_id;
   // TableProperties read from external file
   TableProperties table_properties;
-  // Version of external file
+  // External SST format version. Zero identifies a DB-generated table, whose
+  // original sequence numbers must be preserved.
   int version;
+  bool IsDbGenerated() const { return version == 0; }
 
   // FileDescriptor for the file inside the DB
   FileDescriptor fd;
@@ -326,6 +329,19 @@ class ExternalSstFileIngestionJob {
   // REQUIRES: Mutex held
   Status Run();
 
+  // Scan staged inputs, plan their placement, and check the referenced
+  // Version, all outside the DB mutex. `sv` must remain referenced.
+  Status ValidateLsmEditInputs(const LsmEdit& edit, SuperVersion* sv);
+
+  // Validate placement against the current Version and build edit() without
+  // installing it. Uses metadata, not scans of the retained SSTs. Requires the
+  // DB mutex and exclusive write admission.
+  Status RunLsmEdit(const LsmEdit& edit);
+
+  // Prevent rollback cleanup from unlinking files whose MANIFEST install may
+  // have succeeded despite an I/O error. Recovery resolves their ownership.
+  void PreserveQuarantinedLsmEditFiles(const autovector<uint64_t>& files);
+
   // Register key range involved in this ingestion job
   // to prevent key range conflict with other ongoing compaction/file ingestion.
   // Also marks the existing files this job deletes (atomic replace) as being
@@ -485,6 +501,11 @@ class ExternalSstFileIngestionJob {
   // Set the file's assigned global sequence number to `seqno`.
   Status AssignGlobalSeqnoForIngestedFile(IngestedFileInfo* file_to_ingest,
                                           SequenceNumber seqno);
+  Status UpdateIngestedFileBoundaries(IngestedFileInfo& file,
+                                      SequenceNumber seqno);
+  void AddIngestedFileToEdit(const IngestedFileInfo& file,
+                             SequenceNumber smallest_seqno,
+                             SequenceNumber largest_seqno);
 
   // Check if `file_to_ingest` can fit in level `level`
   // REQUIRES: Mutex held
@@ -508,6 +529,25 @@ class ExternalSstFileIngestionJob {
   // REQUIRES: Mutex held
   Status AddFileToReplace(int level, FileMetaData* file);
 
+  // Sort inputs by level and key outside the DB mutex, and record only actual
+  // overlaps between inputs. Commit uses these edges to assign sequences.
+  Status PrepareLsmEditInputPlacement(const LsmEdit& edit);
+
+  struct LsmEditInputPlacement {
+    // Indices into files_to_ingest_ that supply a lower bound at commit.
+    std::vector<size_t> deeper_overlaps;
+    // Upper bound from shallower DB-generated inputs, known at preparation.
+    SequenceNumber max_seqno = kMaxSequenceNumber - 1;
+    // A shallower input still needs room to be assigned a newer sequence.
+    bool has_shallower_overlap = false;
+  };
+  struct LsmEditPreparation {
+    std::vector<size_t> deepest_first;
+    std::vector<LsmEditInputPlacement> inputs;
+    // Keys are immutable file numbers; true means no range-deletion block.
+    UnorderedMap<uint64_t, bool> range_tombstone_free;
+  };
+
   // Remove all the internal files created, called when ingestion job fails.
   void DeleteInternalFiles();
 
@@ -522,6 +562,7 @@ class ExternalSstFileIngestionJob {
   const EnvOptions& env_options_;
   const ShardedSnapshotList* db_snapshots_;
   autovector<IngestedFileInfo> files_to_ingest_;
+  std::unique_ptr<LsmEditPreparation> lsm_edit_preparation_;
   std::vector<FileBatchInfo> file_batches_to_ingest_;
   const IngestExternalFileOptions ingestion_options_;
   std::optional<KeyRangeInfo> atomic_replace_range_;

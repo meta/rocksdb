@@ -806,6 +806,10 @@ class DBImpl : public DB
   Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) override;
 
+  Status PrepareLsmEdit(const LsmEditOptions& options,
+                        const std::vector<LsmEdit>& edits,
+                        std::unique_ptr<FileIngestionHandle>* handle) override;
+
   using DB::CreateColumnFamilyWithImport;
   Status CreateColumnFamilyWithImport(
       const ColumnFamilyOptions& options, const std::string& column_family_name,
@@ -2887,6 +2891,15 @@ class DBImpl : public DB
   // Rolls back one prepared file ingestion (delete its staged files, release
   // the reserved file numbers)
   void RollbackPreparedFileIngestion(FileIngestionHandleImpl* const h);
+  // Commit a staged edit in the existing MANIFEST format:
+  // 1. Recheck the layout and snapshots with writes serialized.
+  // 2. Validate and install the Version while holding the DB mutex.
+  // 3. Publish with a fresh memtable so old read views cannot see later writes.
+  //    The ingest Version barrier prevents stale range-tombstone conversions.
+  Status CommitPreparedLsmEdit(FileIngestionHandleImpl& handle);
+  Status CheckLsmEditAdmission(ColumnFamilyData* cfd);
+  // Protected by mutex_; counts staged edits and their cleanup.
+  size_t num_outstanding_lsm_edits_ = 0;
 
   // Similar to pending_outputs, preserve OPTIONS file. Used for remote
   // compaction.
@@ -4581,21 +4594,18 @@ class DBImpl : public DB
   // install is done. Preparing an ingestion, and a commit that fails or is
   // rejected, do not change it.
   //
-  // A multi column family read without a snapshot (MultiCFSnapshot()) uses it
-  // to tell whether an ingestion may have changed what the read sees. The
-  // WritePrepared MultiGet() without a snapshot also reads it and waits on
-  // bg_cv_ for it (see WritePreparedTxnDB::WaitForIngestionInstall()). The
-  // install starts in the MANIFEST write callback of the commit, under the DB
-  // mutex and in the same critical section that makes the ingestion's
-  // Versions current. That is before any thread can install a SuperVersion
-  // with the ingested files, also when another job (for example a compaction)
-  // leads the MANIFEST write group and installs its own column family's
-  // SuperVersion first. The install ends under the DB mutex, after the
-  // ingestion has published its sequence numbers and installed the
-  // SuperVersions of all its column families; then bg_cv_ is signaled. Only
-  // the ingestion that holds the write thread changes it, so at most one
-  // ingestion is installed at a time. MultiCFSnapshot() explains why a read
-  // needs it and how it uses it.
+  // Multi-entry reads without a snapshot use it to detect a change in their
+  // view. WritePrepared MultiGet() without a snapshot also reads it and waits
+  // on bg_cv_ (see
+  // WritePreparedTxnDB::WaitForIngestionInstall()). Ordinary ingestion starts
+  // publication in its MANIFEST write callback under the DB mutex. An LSM
+  // edit keeps that mutex held and starts publication after LogAndApply
+  // succeeds, before changing the sequence number or SuperVersion. The install
+  // ends under the DB mutex, after the ingestion has published its sequence
+  // numbers and installed the SuperVersions of all its column families; then
+  // bg_cv_ is signaled. Only the ingestion that holds the write thread changes
+  // it, so at most one ingestion is installed at a time. MultiCFSnapshot()
+  // explains why a read needs it and how it uses it.
   std::atomic<uint64_t> ingestion_state_counter_{0};
 
   WalManager wal_manager_;

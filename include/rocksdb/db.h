@@ -21,6 +21,7 @@
 #include "rocksdb/block_cache_trace_writer.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/lsm_edit.h"
 #include "rocksdb/metadata.h"
 #include "rocksdb/multi_scan.h"
 #include "rocksdb/options.h"
@@ -210,8 +211,10 @@ class FileIngestionHandle {
   //   largestkey
   //   num_entries
   //   num_deletions
-  //   smallest_seqno, largest_seqno: only with allow_db_generated_files;
-  //     otherwise commit assigns them
+  //   smallest_seqno, largest_seqno: available for DB-generated SSTs in
+  //     prepared LSM edits, and for ordinary ingestion with
+  //     allow_db_generated_files. Otherwise left at defaults; commit chooses
+  //     the sequences.
   //
   // Left at defaults (commit decides them):
   //   epoch_number
@@ -2791,6 +2794,65 @@ class DB {
     std::vector<std::unique_ptr<FileIngestionHandle>> handles;
     handles.push_back(std::move(handle));
     return CommitFileIngestionHandles(std::move(handles));
+  }
+
+  // EXPERIMENTAL. Atomically install the caller's SST layout. Unlike
+  // IngestExternalFile(), this API uses the levels the caller specifies.
+  // It accepts exactly one edit and requires the entire DB to have one live
+  // column family. The API does not rewrite SSTs. See LsmEdit for the
+  // placement and deletion rules.
+  //
+  // Snapshots: By default, reads using a snapshot that predates the edit may
+  // change after commit; see LsmEditOptions::snapshot_consistency. Set that
+  // option to true to return TryAgain while a read snapshot is held. A
+  // transaction write-conflict snapshot returns TryAgain in either mode.
+  // The edit does not acquire transaction key locks and may go undetected
+  // by transactions without a write-conflict snapshot. Quiesce overlapping
+  // transactions before applying an edit.
+  //
+  // Snapshot creation waits during installation and resumes after publication.
+  // A non-tailing iterator that already holds the old read view can finish
+  // on it.
+  //
+  // For a maintenance window, stop application writes and wait for Flush()
+  // to finish. Then call PauseBackgroundWork(), prepare and commit the edit,
+  // and call ContinueBackgroundWork() even if the edit fails. Do not run
+  // concurrent manual layout changes, call from callbacks, or hold LockWAL().
+  //
+  // Commit holds the DB mutex through table opens, MANIFEST write and sync,
+  // any rotation, and publication. GetSnapshot(), SetOptions(), and a Get()
+  // or new iterator that needs a fresh read view may wait for that I/O.
+  // Preparation can invalidate cached read views when it reserves file
+  // numbers. An edit writes no WAL record and may not advance the latest
+  // sequence number; WAL and sequence-based trackers must not rely on it.
+  //
+  // Only read-write DBs with leveled compaction and block-based tables are
+  // supported. Configured listeners, separate blob files, ingest-behind,
+  // user-defined timestamps, transactional snapshot checkers, read-path range
+  // tombstone conversion, pipelined or unordered writes, and two write queues
+  // are not supported.
+  virtual Status ApplyLsmEdit(const LsmEditOptions& options,
+                              const std::vector<LsmEdit>& edits) {
+    std::unique_ptr<FileIngestionHandle> handle;
+    Status s = PrepareLsmEdit(options, edits, &handle);
+    return s.ok() ? CommitFileIngestionHandle(std::move(handle)) : s;
+  }
+
+  // Stage files without making them visible or blocking compaction.
+  // kExplicitFiles returns TryAgain if the CF Version changes after prepare,
+  // even when the change is outside the edit's key bounds. kFilesInRange
+  // instead checks the file numbers and levels of overlapping live SSTs.
+  // Flush before preparing a range edit.
+  //
+  // Commit with CommitFileIngestionHandle(), not in a batch with other
+  // handles. Commit rechecks the current layout and snapshot policy and
+  // chooses any global sequence numbers. Even on failure it consumes the
+  // handle. For TryAgain, address the cause before preparing a new handle.
+  // Abort or destroy an unused handle before calling Close().
+  virtual Status PrepareLsmEdit(
+      const LsmEditOptions& /*options*/, const std::vector<LsmEdit>& /*edits*/,
+      std::unique_ptr<FileIngestionHandle>* /*handle*/) {
+    return Status::NotSupported("PrepareLsmEdit");
   }
 
   // CreateColumnFamilyWithImport() will create a new column family with

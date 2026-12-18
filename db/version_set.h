@@ -1576,6 +1576,18 @@ class VersionSet {
                                        InstrumentedMutex* mu,
                                        FSDirectory* dir_contains_current_file);
 
+  // Requires the DB mutex.
+  bool HasPendingManifestWrites() const { return !manifest_writers_.empty(); }
+
+  // Installs one edit without releasing the caller's DB mutex or joining a
+  // MANIFEST batch. Any table opens, MANIFEST rotation, and sync also run
+  // under the mutex. The caller must exclude listeners.
+  Status LogAndApplyWithMutexHeld(ColumnFamilyData* cfd,
+                                  const ReadOptions& read_options,
+                                  const WriteOptions& write_options,
+                                  VersionEdit* edit, InstrumentedMutex* mu,
+                                  FSDirectory* dir_contains_current_file);
+
   void WakeUpWaitingManifestWriters();
 
   // Recover the last saved descriptor (MANIFEST) from persistent storage.
@@ -2331,15 +2343,14 @@ class VersionSet {
   ErrorHandler* const error_handler_;
 
  private:
-  // REQUIRES db mutex at beginning. may release and re-acquire db mutex
-  Status ProcessManifestWrites(std::deque<ManifestWriter>& writers,
-                               InstrumentedMutex* mu,
-                               FSDirectory* dir_contains_current_file,
-                               bool new_descriptor_log,
-                               const ColumnFamilyOptions* new_cf_options,
-                               bool new_cf_options_are_sanitized,
-                               const ReadOptions& read_options,
-                               const WriteOptions& write_options);
+  // Requires the DB mutex. With keep_mutex=false this can release and
+  // reacquire it for table opens and MANIFEST I/O.
+  Status ProcessManifestWrites(
+      std::deque<ManifestWriter>& writers, InstrumentedMutex* mu,
+      FSDirectory* dir_contains_current_file, bool new_descriptor_log,
+      const ColumnFamilyOptions* new_cf_options,
+      bool new_cf_options_are_sanitized, const ReadOptions& read_options,
+      const WriteOptions& write_options, bool keep_mutex);
 
   // What a MANIFEST write needs to complete the edits of a
   // LogAndApplyFlushResults() or LogAndApplyMinLogNumberToKeep() call.
