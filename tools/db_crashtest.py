@@ -1104,6 +1104,15 @@ full_external_table_params = {
     # WAL-disabled WBWI state can be lost on a crash before the ingested
     # memtable is flushed, which the expected-state recovery cannot reconstruct.
     "ingest_wbwi_one_in": 0,
+    # Periodic compaction rewrote files of this profile one at a time, about
+    # one every 80ms in observed runs. With a period of a few seconds, or an
+    # offpeak window that marks the files just rewritten as due again,
+    # compaction never finishes, and a db_stress open that waits for
+    # compactions after open faults never returns. At 1000 seconds, about
+    # 12000 files could be rewritten before the first one is due again (an
+    # estimate), far more than a crash test DB of this profile holds.
+    "daily_offpeak_time_utc": "",
+    "periodic_compaction_seconds": 1000,
     # Time-based tiering is not yet validated with full external tables.
     "preclude_last_level_data_seconds": 0,
     "preserve_internal_time_seconds": 0,
@@ -1900,11 +1909,18 @@ def finalize_and_sanitize(src_params):
         dest_params["write_fault_one_in"] = 0
         dest_params["reopen"] = 0
         dest_params["manual_wal_flush_one_in"] = 0
-    if dest_params.get("open_files", 1) != -1:
-        # Compaction TTL and periodic compactions are only compatible
-        # with open_files = -1
-        dest_params["compaction_ttl"] = 0
-        dest_params["periodic_compaction_seconds"] = 0
+    if (
+        dest_params.get("use_full_external_table", 0) == 1
+        and dest_params.get("compaction_style", 0) == 1
+        and 0
+        < dest_params.get("compaction_ttl", 0)
+        < full_external_table_params["periodic_compaction_seconds"]
+    ):
+        # Universal compaction also uses ttl as a periodic compaction period,
+        # which full_external_table_params keeps long.
+        dest_params["compaction_ttl"] = full_external_table_params[
+            "periodic_compaction_seconds"
+        ]
     if dest_params.get("compaction_style", 0) == 2:
         # Disable compaction TTL in FIFO compaction, because right
         # now assertion failures are triggered. FIFO would also delete files
