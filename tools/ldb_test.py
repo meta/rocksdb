@@ -8,6 +8,7 @@ import os.path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -23,18 +24,37 @@ def my_check_output(*popenargs, **kwargs):
     process = subprocess.Popen(
         stderr=subprocess.PIPE, stdout=subprocess.PIPE, *popenargs, **kwargs
     )
-    output, unused_err = process.communicate()
+    output, stderr = process.communicate()
     retcode = process.poll()
     if retcode:
         cmd = kwargs.get("args")
         if cmd is None:
             cmd = popenargs[0]
-        raise Exception("Exit code is not 0.  It is %d.  Command: %s" % (retcode, cmd))
+        diagnostic = stderr.decode("utf-8", errors="replace").rstrip()
+        message = f"Exit code is not 0. It is {retcode}. Command: {cmd}"
+        if diagnostic:
+            message += f"\nstderr:\n{diagnostic}"
+        raise RuntimeError(message)
     return output.decode("utf-8")
 
 
 def run_err_null(cmd):
     return os.system(cmd + " 2>/dev/null ")
+
+
+class CheckOutputTest(unittest.TestCase):
+    def testFailurePreservesStderr(self):
+        with self.assertRaises(RuntimeError) as caught:
+            my_check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stderr.buffer.write(b'child diagnostic\\xff\\n'); "
+                    "sys.exit(66)",
+                ]
+            )
+        self.assertIn("It is 66.", str(caught.exception))
+        self.assertIn("stderr:\nchild diagnostic\ufffd", str(caught.exception))
 
 
 class LDBTestCase(unittest.TestCase):
