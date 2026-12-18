@@ -184,6 +184,13 @@ class SstFileDumper {
  private:
   // Get the TableReader implementation for the sst file
   Status GetTableReader(const std::string& file_path);
+  // Returns whether SetTableOptionsByMagicNumber() handles the format.
+  static bool IsSupportedMagicNumber(uint64_t table_magic_number);
+  // Returns whether this dumper chooses the reader for files of `factory` by
+  // the footer's magic number instead of asking the factory.
+  static bool IsMagicNumberDispatched(const TableFactory& factory);
+  // Opens the file with options_.table_factory, which recognized it.
+  Status OpenWithConfiguredTableFactory(uint64_t file_size);
   Status ReadTableProperties(uint64_t table_magic_number,
                              RandomAccessFileReader* file, uint64_t file_size,
                              FilePrefetchBuffer* prefetch_buffer);

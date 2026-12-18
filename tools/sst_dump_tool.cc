@@ -659,6 +659,12 @@ int SSTDumpTool::Run(int argc, char const* const* argv, Options options) {
       options.table_factory->GetOptions<BlockBasedTableOptions>()) {
     bbto = *options.table_factory->GetOptions<BlockBasedTableOptions>();
   }
+  // A caller's table factory of another kind is kept for reading, so that it
+  // can open files whose format sst_dump does not recognize on its own.
+  const std::shared_ptr<TableFactory> caller_table_factory =
+      options.table_factory->IsInstanceOf(TableFactory::kBlockBasedTableName())
+          ? nullptr
+          : options.table_factory;
   bbto.block_size = 16384;  // A popular choice for default
   // Maximize compression features available
   bbto.format_version = BlockBasedTableOptions::kLatestSupportedFormatVersion;
@@ -1032,7 +1038,11 @@ int SSTDumpTool::Run(int argc, char const* const* argv, Options options) {
     }
 
     // Update options for when simulating writing a table file
-    options.table_factory = std::make_shared<BlockBasedTableFactory>(bbto);
+    if (caller_table_factory != nullptr) {
+      options.table_factory = caller_table_factory;
+    } else {
+      options.table_factory = std::make_shared<BlockBasedTableFactory>(bbto);
+    }
     options.compression_opts.max_dict_bytes = compression_max_dict_bytes;
     options.compression_opts.zstd_max_train_bytes =
         compression_zstd_max_train_bytes;
