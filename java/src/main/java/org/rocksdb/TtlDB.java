@@ -41,6 +41,7 @@ import java.util.List;
  * <p><strong>Constraints</strong></p>
  * <p>Not specifying/passing or non-positive TTL behaves
  * like TTL = infinity</p>
+ * <p>User-defined timestamp comparators are not supported.</p>
  *
  * <p><strong>!!!WARNING!!!</strong></p>
  * <p>Calling DB::Open directly to re-open a db created by this API will get
@@ -50,7 +51,6 @@ import java.util.List;
  * whole database may be deleted in a small amount of time.</p>
  */
 public class TtlDB extends RocksDB {
-
   /**
    * <p>Opens a TtlDB.</p>
    *
