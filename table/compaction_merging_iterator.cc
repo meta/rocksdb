@@ -32,8 +32,9 @@ class CompactionMergingIterator : public InternalIterator {
       std::vector<std::pair<std::unique_ptr<TruncatedRangeDelIterator>,
                             std::unique_ptr<TruncatedRangeDelIterator>**>>&
           range_tombstones,
-      InternalStats* internal_stats)
+      bool skip_cut_off_start_keys, InternalStats* internal_stats)
       : is_arena_mode_(is_arena_mode),
+        skip_cut_off_start_keys_(skip_cut_off_start_keys),
         comparator_(comparator),
         current_(nullptr),
         minHeap_(CompactionHeapItemComparator(comparator_)),
@@ -230,6 +231,8 @@ class CompactionMergingIterator : public InternalIterator {
 
   using CompactionMinHeap = BinaryHeap<HeapItem*, CompactionHeapItemComparator>;
   bool is_arena_mode_;
+  // See NewCompactionMergingIterator().
+  const bool skip_cut_off_start_keys_;
   const InternalKeyComparator* comparator_;
   // HeapItem for all child point iterators.
   std::vector<HeapItem> children_;
@@ -265,10 +268,49 @@ class CompactionMergingIterator : public InternalIterator {
     return !minHeap_.empty() ? minHeap_.top() : nullptr;
   }
 
+  // Skips the start key that TruncatedRangeDelIterator cut off at the smallest
+  // key of the file (see InsertRangeTombstoneAtLevel()), if
+  // skip_cut_off_start_keys_ is set. Only the first fragment of a file can
+  // start before the file's smallest key, because fragments do not overlap,
+  // and Next() moves to the next fragment. So the loop skips at most one key.
+  void SkipCutOffStartKeys(TruncatedRangeDelIterator* iter) const {
+    if (!skip_cut_off_start_keys_) {
+      return;
+    }
+    while (iter->Valid() && iter->start_key().type != kTypeRangeDeletion) {
+      assert(iter->start_key().type == kTypeMaxValid);
+      TEST_SYNC_POINT("CompactionMergingIterator::SkipCutOffStartKey");
+      iter->Next();
+    }
+  }
+
+  // Adds the start key of the current range tombstone at `level` to the heap,
+  // so that compaction can cut an output file before it. If
+  // skip_cut_off_start_keys_ is set, skips a start key that
+  // TruncatedRangeDelIterator cut off at the smallest key of its input file.
+  // Such a key has the in-memory type kTypeMaxValid. If a compaction that is
+  // not bottommost cut an output file there, the next file would store that
+  // type as its smallest key. No release can read such a MANIFEST safely,
+  // because the value of kTypeMaxValid changes when a new type is added.
+  // Skipping is safe for two reasons:
+  // 1. The tombstone still reaches the output files through
+  //    CompactionRangeDelAggregator and CompactionOutputs::AddRangeDels().
+  //    Compaction only loses one place where it could cut a file.
+  // 2. A cut-off start key lies at the smallest key of its input file. If that
+  //    key is a point key and compaction keeps it, the point key comes next.
+  //    The cut then happens at the same user key and sequence number, and the
+  //    previous output file gets the same largest key.
+  // The heap orders the tombstone start keys of a file before the file's
+  // boundary sentinel key (meta.largest), and FindNextVisibleKey() asserts this
+  // order. Skipped keys are used up here, before the sentinel key, so the order
+  // still holds.
   void InsertRangeTombstoneAtLevel(size_t level) {
-    if (range_tombstone_iters_[level]->Valid()) {
-      pinned_heap_item_[level].SetTombstoneForCompaction(
-          range_tombstone_iters_[level]->start_key());
+    TruncatedRangeDelIterator* iter = range_tombstone_iters_[level].get();
+    SkipCutOffStartKeys(iter);
+    if (iter->Valid()) {
+      assert(!skip_cut_off_start_keys_ ||
+             iter->start_key().type == kTypeRangeDeletion);
+      pinned_heap_item_[level].SetTombstoneForCompaction(iter->start_key());
       minHeap_.push(&pinned_heap_item_[level]);
     }
   }
@@ -345,6 +387,7 @@ void CompactionMergingIterator::Next() {
     size_t level = current_->level;
     assert(range_tombstone_iters_[level]);
     range_tombstone_iters_[level]->Next();
+    SkipCutOffStartKeys(range_tombstone_iters_[level].get());
     if (range_tombstone_iters_[level]->Valid()) {
       pinned_heap_item_[level].SetTombstoneForCompaction(
           range_tombstone_iters_[level]->start_key());
@@ -399,20 +442,20 @@ InternalIterator* NewCompactionMergingIterator(
     std::vector<std::pair<std::unique_ptr<TruncatedRangeDelIterator>,
                           std::unique_ptr<TruncatedRangeDelIterator>**>>&
         range_tombstone_iters,
-    Arena* arena, InternalStats* stats) {
+    bool skip_cut_off_start_keys, Arena* arena, InternalStats* stats) {
   assert(n >= 0);
   if (n == 0) {
     return NewEmptyInternalIterator<Slice>(arena);
   } else {
     if (arena == nullptr) {
-      return new CompactionMergingIterator(comparator, children, n,
-                                           false /* is_arena_mode */,
-                                           range_tombstone_iters, stats);
+      return new CompactionMergingIterator(
+          comparator, children, n, false /* is_arena_mode */,
+          range_tombstone_iters, skip_cut_off_start_keys, stats);
     } else {
       auto mem = arena->AllocateAligned(sizeof(CompactionMergingIterator));
-      return new (mem) CompactionMergingIterator(comparator, children, n,
-                                                 true /* is_arena_mode */,
-                                                 range_tombstone_iters, stats);
+      return new (mem) CompactionMergingIterator(
+          comparator, children, n, true /* is_arena_mode */,
+          range_tombstone_iters, skip_cut_off_start_keys, stats);
     }
   }
 }

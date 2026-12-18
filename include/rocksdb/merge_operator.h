@@ -213,6 +213,112 @@ class MergeOperator : public Customizable {
   virtual bool FullMergeV3(const MergeOperationInputV3& merge_in,
                            MergeOperationOutputV3* merge_out) const;
 
+  // Background: a merge operand has one of two forms. A plain operand is a
+  // byte string written with DB::Merge(). An entity merge operand (entity
+  // operand for short) is a merge operand whose value is a wide-column
+  // entity. The APIs below let a merge operator read entity operands. They
+  // are used only when SupportsEntityOperands() returns true.
+
+  // One merge operand: a plain operand (Slice) or an entity operand
+  // (WideColumns, sorted by column name). Both forms point into memory that
+  // RocksDB owns and that stays valid only during the call that receives it.
+  using MergeOperand = std::variant<Slice, WideColumns>;
+
+  struct MergeOperationInputV4 {
+    using ExistingValue = MergeOperationInputV3::ExistingValue;
+    using OperandList = std::vector<MergeOperand>;
+
+    explicit MergeOperationInputV4(const Slice& _key,
+                                   ExistingValue&& _existing_value,
+                                   const OperandList& _operand_list,
+                                   Logger* _logger)
+        : key(_key),
+          existing_value(std::move(_existing_value)),
+          operand_list(_operand_list),
+          logger(_logger) {}
+
+    // The user key, including the user-defined timestamp if applicable.
+    const Slice& key;
+    // The base value of the merge operation, as in MergeOperationInputV3.
+    ExistingValue existing_value;
+    // The list of operands to apply, oldest first. Each operand is plain or
+    // an entity; one list can hold both forms.
+    const OperandList& operand_list;
+    // The logger to use in case a failure happens during the merge operation.
+    Logger* logger;
+  };
+
+  struct MergeOperationOutputV4 {
+    using NewColumns = MergeOperationOutputV3::NewColumns;
+
+    // The merge result is one of the input operands, given by its position in
+    // MergeOperationInputV4::operand_list. RocksDB uses that operand as the
+    // result and keeps its form: a plain operand gives a plain value, and an
+    // entity operand gives an entity. The merge operator does not need to copy
+    // the operand into new_value.
+    struct ExistingOperand {
+      size_t index = 0;
+    };
+
+    using NewValue = std::variant<std::string, NewColumns, ExistingOperand>;
+
+    // The result of the merge operation: a new plain value, a new
+    // wide-column value, or one of the input operands.
+    NewValue new_value;
+    // The scope of the failure if applicable. See above for more details.
+    OpFailureScope op_failure_scope = OpFailureScope::kDefault;
+  };
+
+  // Returns true if this merge operator implements FullMergeV4() and
+  // PartialMergeMultiV2(), and so accepts entity operands.
+  //
+  // When this returns false, RocksDB calls FullMergeV3() and
+  // PartialMergeMulti() as before. If a key has entity operands (for example,
+  // the column family was reopened with a different merge operator), a read
+  // of that key fails with NotSupported, and flush and compaction keep the
+  // operands unmerged.
+  //
+  // When this returns true, RocksDB calls FullMergeV4() instead of
+  // FullMergeV3(), and PartialMergeMultiV2() instead of PartialMergeMulti(),
+  // for every merge, even when all operands are plain. This way the merge
+  // operator sees one API for every merge, and the result does not depend on
+  // how flush and compaction grouped the operands.
+  //
+  // Must return the same value for the lifetime of the merge operator. A merge
+  // operator that wraps another one must forward this, or, when the wrapped
+  // merge operator returns true, call its FullMergeV4() and
+  // PartialMergeMultiV2() instead of the V3 APIs.
+  virtual bool SupportsEntityOperands() const { return false; }
+
+  // An extended version of FullMergeV3() that also accepts entity operands.
+  // Called only when SupportsEntityOperands() returns true.
+  //
+  // The default implementation calls FullMergeV3() when all operands are
+  // plain, and fails with OpFailureScope::kMustMerge when any operand is an
+  // entity.
+  virtual bool FullMergeV4(const MergeOperationInputV4& merge_in,
+                           MergeOperationOutputV4* merge_out) const;
+
+  // An extended version of PartialMergeMulti() that also accepts entity
+  // operands, and can return an entity operand. Called only when
+  // SupportsEntityOperands() returns true, with at least two operands, or
+  // with one operand when AllowSingleOperand() returns true. The operands are
+  // in merge order, oldest first.
+  //
+  // On success, set *new_value to a plain operand (std::string) or an entity
+  // operand (NewColumns) such that writing it as one operand gives the same
+  // result as writing all of the input operands in order, and return true.
+  // Return false to keep the input operands; this is always correct.
+  // NewColumns need not be sorted, but the column names must be unique;
+  // otherwise RocksDB keeps the input operands.
+  //
+  // The default implementation calls PartialMergeMulti() when all operands
+  // are plain, and returns false when any operand is an entity.
+  virtual bool PartialMergeMultiV2(
+      const Slice& key, const std::vector<MergeOperand>& operand_list,
+      std::variant<std::string, MergeOperationOutputV4::NewColumns>* new_value,
+      Logger* logger) const;
+
   // This function performs merge(left_op, right_op)
   // when both the operands are themselves merge operation types
   // that you would have passed to a DB::Merge() call in the same order
@@ -301,6 +407,10 @@ class MergeOperator : public Customizable {
   // relative to how they were merged (passed to
   // FullMerge/FullMergeV2/FullMergeV3) for performance reasons, see also:
   // https://github.com/meta/rocksdb/issues/3865
+  //
+  // ShouldMerge() is not called once the collected operands include an entity
+  // operand, because it gets each operand as raw bytes. The lookup then reads
+  // until it finds the base value.
   virtual bool ShouldMerge(const std::vector<Slice>& /*operands*/) const {
     return false;
   }

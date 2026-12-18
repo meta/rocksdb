@@ -2903,10 +2903,11 @@ class MemTableInserter : public WriteBatch::Handler {
           // nullptr) since a failure must be propagated regardless of its
           // value.
           merge_status = MergeHelper::TimedFullMerge(
-              merge_operator, key, MergeHelper::kPlainBaseValue,
+              merge_operator, moptions->merge_operator_supports_entity_operands,
+              key, MergeHelper::kPlainBaseValue,
               WideColumnsHelper::GetDefaultColumn(columns), {value},
-              moptions->info_log, moptions->statistics,
-              SystemClock::Default().get(),
+              /* operand_types */ nullptr, moptions->info_log,
+              moptions->statistics, SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
         } else {
@@ -2914,9 +2915,10 @@ class MemTableInserter : public WriteBatch::Handler {
           // nullptr) since a failure must be propagated regardless of its
           // value.
           merge_status = MergeHelper::TimedFullMerge(
-              merge_operator, key, MergeHelper::kWideBaseValue, columns,
-              {value}, moptions->info_log, moptions->statistics,
-              SystemClock::Default().get(),
+              merge_operator, moptions->merge_operator_supports_entity_operands,
+              key, MergeHelper::kWideBaseValue, columns, {value},
+              /* operand_types */ nullptr, moptions->info_log,
+              moptions->statistics, SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
         }
