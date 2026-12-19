@@ -313,7 +313,8 @@ class StressTest {
   // randomness); used by callers that must build key data before invoking the
   // Maybe* helpers below. Requires open_files == -1 (the lazy API's
   // requirement) and, as tracked follow-ups, excludes user-defined timestamps
-  // and transactions (see LazyEntityReadEnabled() in the .cc for details).
+  // and transactions. It also excludes inplace_update_support (see
+  // LazyEntityReadEnabled() in the .cc for details).
   bool LazyEntityReadEnabled() const;
 
   // Coverage for the lazy wide-column read API. When enabled and randomly
@@ -327,9 +328,10 @@ class StressTest {
   // read_opts.snapshot, it should pass those columns as `eager_reference` so we
   // reuse that (already-verified) result and skip a redundant eager read;
   // otherwise (eager_reference == nullptr) we pin our own snapshot and read the
-  // reference here. Reports failures via thread->shared; tolerates
-  // injected/retryable read errors. No-op if not triggered. Meant to be called
-  // from the modes' TestGetEntity implementations.
+  // reference here. The eager comparison is skipped when
+  // SnapshotReadsMayChange() is true. Reports failures via thread->shared;
+  // tolerates injected/retryable read errors. No-op if not triggered. Meant to
+  // be called from the modes' TestGetEntity implementations.
   //
   // By default the read targets the primary `db_`. Pass `db` (with a `cfh` from
   // that instance) to exercise a read-only or secondary instance instead; such
@@ -358,7 +360,8 @@ class StressTest {
   // read_opts.snapshot, it should pass `eager_references` (size == num_keys,
   // one EagerEntityRef per key) to reuse those verified results and skip a
   // redundant eager MultiGetEntity; otherwise (eager_references == nullptr) we
-  // read the reference here. Single column family.
+  // read the reference here. The eager comparison is skipped when
+  // SnapshotReadsMayChange() is true. Single column family.
   void MaybeTestMultiGetEntityLazy(
       ThreadState* thread, const ReadOptions& read_opts,
       ColumnFamilyHandle* cfh, size_t num_keys, const Slice* keys,
@@ -374,10 +377,11 @@ class StressTest {
                                   const LazyWideColumns& lazy) const;
 
   // Resolves a random subset of `lazy`'s columns (possibly none) via
-  // LazyWideColumns::MultiResolve to exercise the resolver; when `reference` is
-  // non-null, also verifies the resolved bytes against it.
+  // LazyWideColumns::MultiResolve to exercise the resolver. When
+  // `report_errors` is true, reports resolve errors that are not injected.
+  // When `reference` is non-null, also verifies the resolved bytes against it.
   void ResolveLazyEntity(ThreadState* thread, const std::string& key,
-                         const WideColumns* reference,
+                         const WideColumns* reference, bool report_errors,
                          LazyWideColumns& lazy) const;
 
   virtual Status TestPrefixScan(ThreadState* thread,
