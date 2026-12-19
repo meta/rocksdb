@@ -37,6 +37,8 @@ uint64_t Hash64(const char* data, size_t n, uint64_t seed);
 // Specific optimization without seed (same as seed = 0)
 uint64_t Hash64(const char* data, size_t n);
 
+void GetSliceHashes64(size_t count, const Slice* const* keys, uint64_t* hashes);
+
 // Non-persistent hash. Must only used for in-memory data structures.
 // The hash results are thus subject to change between releases,
 // architectures, build configuration, etc. (Thus, it rarely makes sense
