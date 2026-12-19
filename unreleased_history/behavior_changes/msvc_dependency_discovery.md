@@ -1,0 +1,1 @@
+MSVC builds now use CMake to find optional dependencies. If you customized `thirdparty.inc` or set `*_INCLUDE` or `*_LIB_DEBUG`/`*_LIB_RELEASE` environment variables, add the dependencies' installation prefixes to `CMAKE_PREFIX_PATH` instead.
