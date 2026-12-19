@@ -2595,6 +2595,8 @@ class DB {
   // live copies (Checkpoint, backups, etc.) or other storage-related purposes.
   // If creating a live copy, use DisableFileDeletions() before and
   // EnableFileDeletions() after to prevent deletions.
+  // Returns Corruption if a WAL file that the DB still needs is missing from
+  // the WAL directory, because a copy would silently lack the writes in it.
   // For LSM-tree metadata, use Get*MetaData() functions instead.
   virtual Status GetLiveFilesStorageInfo(
       const LiveFilesStorageInfoOptions& opts,
