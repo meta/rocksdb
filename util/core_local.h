@@ -21,6 +21,15 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// Compute the CPU count once per process.
+// A stale count is safe: it only sizes the array, and core IDs are masked to
+// fit.
+inline int CachedNumCpus() {
+  static const int num_cpus =
+      static_cast<int>(std::thread::hardware_concurrency());
+  return num_cpus;
+}
+
 // An array of core-local values. Ideally the value type, T, is cache aligned to
 // prevent false sharing.
 template <typename T>
@@ -47,7 +56,8 @@ class CoreLocalArray {
 
 template <typename T>
 CoreLocalArray<T>::CoreLocalArray() {
-  int num_cpus = static_cast<int>(std::thread::hardware_concurrency());
+  // use the cached CPU count instead of querying it on every call.
+  int num_cpus = CachedNumCpus();
   // find a power of two >= num_cpus and >= 8
   size_shift_ = 3;
   while (1 << size_shift_ < num_cpus) {
