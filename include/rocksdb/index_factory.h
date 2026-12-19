@@ -266,9 +266,15 @@ class IndexFactoryIterator {
   virtual ~IndexFactoryIterator() = default;
 
   // Hint for upcoming scan ranges. Implementations may use this for
-  // prefetching or bounding.
-  // @param scan_opts  Array of scan range descriptors.
-  // @param num_opts   Number of elements in scan_opts.
+  // prefetching or bounding. The ranges are sorted and do not overlap.
+  // @param scan_opts  Array of scan range descriptors. May be null when
+  //                   num_opts is 0.
+  // @param num_opts   Number of elements in scan_opts. 0 discards the ranges
+  //                   of an earlier Prepare(), so the iterator is unbounded
+  //                   again.
+  // The caller keeps the array and its keys alive until another Prepare()
+  // or iterator destruction. The table reader discards the ranges only if
+  // it reuses the index for ordinary iteration after a MultiScan.
   virtual void Prepare(const ScanOptions scan_opts[], size_t num_opts) = 0;
 
   // Context for Seek, carrying the packed sequence+type tag of the
