@@ -12,11 +12,19 @@
 #include "util/crc32c.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 
+#if defined(__riscv_vector) && !defined(ROCKSDB_DISABLE_RVV_CRC32C) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <riscv_vector.h>
+#define ROCKSDB_RVV_CRC32C
+#endif
+
 #include "port/lang.h"
+#include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/crc32c_arm64.h"
 #include "util/math.h"
@@ -390,6 +398,11 @@ std::string IsFastCrc32Supported() {
     has_fast_crc = false;
     arch = "Arm64";
   }
+#elif defined(ROCKSDB_RVV_CRC32C)
+  has_fast_crc = true;
+  arch = "RISC-V V (buffers >= 4096 bytes)";
+#elif defined(__riscv)
+  arch = "RISC-V";
 #else
 #ifdef __SSE4_2__
   has_fast_crc = true;
@@ -1113,6 +1126,10 @@ uint32_t crc32c_3way(uint32_t crc, const char* buf, size_t len) {
 
 #endif //__SSE4_2__ && __PCLMUL__
 
+#if defined(ROCKSDB_RVV_CRC32C)
+static uint32_t ExtendRvv(uint32_t crc, const char* data, size_t length);
+#endif
+
 static inline Function Choose_Extend() {
 #ifdef HAVE_POWER8
   return isAltiVec() ? ExtendPPCImpl : ExtendImpl<DefaultCRC32>;
@@ -1133,6 +1150,8 @@ static inline Function Choose_Extend() {
 #pragma warning(default: 4551)
 #endif
   return crc32c_3way;
+#elif defined(ROCKSDB_RVV_CRC32C)
+  return ExtendRvv;
 #else
   return ExtendImpl<DefaultCRC32>;
 #endif
@@ -1232,6 +1251,61 @@ static uint32_t Crc32AppendZeroes(
 
   return crc;
 }
+
+#if defined(ROCKSDB_RVV_CRC32C)
+static uint32_t ExtendRvv(uint32_t crc, const char* data, size_t length) {
+  if (length < 4096) {
+    return ExtendImpl<DefaultCRC32>(crc, data, length);
+  }
+  const size_t alignment = (4 - (std::bit_cast<uintptr_t>(data) & 3)) & 3;
+  if (alignment != 0) {
+    crc = ExtendImpl<DefaultCRC32>(crc, data, alignment);
+    data += alignment;
+    length -= alignment;
+  }
+  const size_t lanes = __riscv_vsetvl_e32m2(8);
+  const size_t chunk_length = (length / lanes) & ~size_t{3};
+  vuint32m2_t state = __riscv_vmv_v_x_u32m2(0, lanes);
+  state = __riscv_vmv_s_x_u32m2_tu(state, ~crc, lanes);
+  const uint32_t* words = std::bit_cast<const uint32_t*>(data);
+  for (size_t offset = 0; offset < chunk_length / 4; ++offset) {
+    const vuint32m2_t input = __riscv_vlse32_v_u32m2(
+        words + offset, lossless_cast<ptrdiff_t>(chunk_length), lanes);
+    const vuint32m2_t value = __riscv_vxor_vv_u32m2(state, input, lanes);
+    const vuint32m2_t index0 = __riscv_vsll_vx_u32m2(
+        __riscv_vand_vx_u32m2(value, 255, lanes), 2, lanes);
+    const vuint32m2_t index1 = __riscv_vsll_vx_u32m2(
+        __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(value, 8, lanes), 255,
+                              lanes),
+        2, lanes);
+    const vuint32m2_t index2 = __riscv_vsll_vx_u32m2(
+        __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(value, 16, lanes), 255,
+                              lanes),
+        2, lanes);
+    const vuint32m2_t index3 = __riscv_vsll_vx_u32m2(
+        __riscv_vsrl_vx_u32m2(value, 24, lanes), 2, lanes);
+    state = __riscv_vxor_vv_u32m2(
+        __riscv_vxor_vv_u32m2(__riscv_vluxei32_v_u32m2(table3_, index0, lanes),
+                              __riscv_vluxei32_v_u32m2(table2_, index1, lanes),
+                              lanes),
+        __riscv_vxor_vv_u32m2(__riscv_vluxei32_v_u32m2(table1_, index2, lanes),
+                              __riscv_vluxei32_v_u32m2(table0_, index3, lanes),
+                              lanes),
+        lanes);
+  }
+  uint32_t chunks[8];
+  __riscv_vse32_v_u32m2(chunks, state, lanes);
+  uint32_t combined = chunks[0];
+  for (size_t lane = 1; lane < lanes; ++lane) {
+    combined =
+        Crc32AppendZeroes(combined, chunk_length / 4, crc32c_m, crc32c_powers) ^
+        chunks[lane];
+  }
+  const size_t processed = chunk_length * lanes;
+  return ExtendImpl<DefaultCRC32>(~combined, data + processed,
+                                  length - processed);
+}
+#endif
 
 static inline uint32_t InvertedToPure(uint32_t crc) { return ~crc; }
 

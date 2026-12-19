@@ -8,16 +8,136 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "util/crc32c.h"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstring>
+#include <string>
+
+#ifdef ROCKSDB_PLATFORM_POSIX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "gtest/gtest.h"
 #include "test_util/testharness.h"
+#include "util/cast_util.h"
 #include "util/coding.h"
+#include "util/file_checksum_helper.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE::crc32c {
 
 class CRC {};
+
+uint32_t BitwiseReference(uint32_t crc, const char* data, size_t length) {
+  uint32_t state = ~crc;
+  for (size_t offset = 0; offset < length; ++offset) {
+    state ^= std::bit_cast<unsigned char>(data[offset]);
+    for (size_t bit = 0; bit < 8; ++bit) {
+      state = (state >> 1) ^ (0x82f63b78U & (0U - (state & 1U)));
+    }
+  }
+  return ~state;
+}
+
+TEST(CRC, FileGeneratorChunkBoundaries) {
+  const int seed = test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  const std::string input = random.RandomBinaryString(65536 + 32);
+  for (size_t length : {size_t{0}, size_t{1}, size_t{4095}, size_t{4096},
+                        size_t{4097}, size_t{16384}, size_t{65536}}) {
+    for (size_t offset = 0; offset < 8; ++offset) {
+      const char* data = input.data() + offset;
+      const uint32_t expected_crc = BitwiseReference(0, data, length);
+      std::string expected;
+      PutFixed32(&expected, EndianSwapValue(expected_crc));
+      for (size_t chunk : {size_t{1}, size_t{4095}, size_t{4096}, size_t{4097},
+                           size_t{8192}, size_t{65536}}) {
+        FileChecksumGenCrc32c generator(FileChecksumGenContext{});
+        generator.Update(data, 0);
+        for (size_t position = 0; position < length;) {
+          const size_t amount = std::min(chunk, length - position);
+          generator.Update(data + position, amount);
+          position += amount;
+        }
+        generator.Finalize();
+        ASSERT_EQ(expected, generator.GetChecksum())
+            << "length=" << length << " chunk=" << chunk;
+        ASSERT_STREQ("FileChecksumCrc32c", generator.Name());
+      }
+    }
+  }
+}
+
+TEST(CRC, VectorBoundariesAndSeeds) {
+  Random random(20261022);
+  std::string input(131072 + 32, '\0');
+  for (char& value : input) {
+    value =
+        std::bit_cast<char>(static_cast<unsigned char>(random.Next() & 0xff));
+  }
+  const std::array<size_t, 21> lengths = {
+      0,    1,    3,    4,    7,    8,    15,   16,    63,    255,   1023,
+      4093, 4094, 4095, 4096, 4097, 4099, 8191, 16384, 65536, 131072};
+  for (size_t length : lengths) {
+    for (size_t offset = 0; offset < 32; ++offset) {
+      const uint32_t seed = random.Next();
+      const char* data = input.data() + offset;
+      ASSERT_EQ(BitwiseReference(seed, data, length),
+                Extend(seed, data, length))
+          << "length=" << length << " offset=" << offset;
+      const size_t split = length / 3;
+      ASSERT_EQ(
+          Extend(seed, data, length),
+          Extend(Extend(seed, data, split), data + split, length - split));
+      ASSERT_EQ(
+          Value(data, length),
+          Crc32cCombine(Value(data, split), Value(data + split, length - split),
+                        length - split));
+    }
+  }
+}
+
+TEST(CRC, VectorRandomized) {
+  const int seed = test::RandomSeed();
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  std::string input(32768 + 32, '\0');
+  for (char& value : input) {
+    value =
+        std::bit_cast<char>(static_cast<unsigned char>(random.Next() & 0xff));
+  }
+  for (size_t trial = 0; trial < 1000; ++trial) {
+    const size_t length = random.Uniform(32769);
+    const size_t offset = random.Uniform(32);
+    const uint32_t initial_crc = random.Next();
+    ASSERT_EQ(BitwiseReference(initial_crc, input.data() + offset, length),
+              Extend(initial_crc, input.data() + offset, length));
+  }
+}
+
+#ifdef ROCKSDB_PLATFORM_POSIX
+TEST(CRC, VectorGuardPage) {
+  const long page_size_result = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size_result, 0);
+  const size_t page_size = lossless_cast<size_t>(page_size_result);
+  void* mapping = mmap(nullptr, 5 * page_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(mapping, MAP_FAILED);
+  char* const begin = std::bit_cast<char*>(mapping);
+  char* const end = begin + 4 * page_size;
+  ASSERT_EQ(mprotect(end, page_size, PROT_NONE), 0);
+  memset(begin, 0xa5, 4 * page_size);
+  const size_t maximum = std::min(size_t{8192}, 4 * page_size);
+  for (size_t length = 0; length <= maximum; ++length) {
+    ASSERT_EQ(BitwiseReference(0x87654321U, end - length, length),
+              Extend(0x87654321U, end - length, length));
+  }
+  ASSERT_EQ(munmap(mapping, 5 * page_size), 0);
+}
+#endif
 
 // Tests for 3-way crc32c algorithm. We need these tests because it uses
 // different lookup tables than the original Fast_CRC32
