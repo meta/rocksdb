@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 #include "db/blob/blob_index.h"
@@ -548,7 +549,7 @@ Status SstFileDumper::MaterializeInputKVs(uint64_t max_kv_bytes,
   if (max_kv_bytes > 0 && max_kv_bytes < capacity / 2) {
     capacity = 2 * max_kv_bytes;
   }
-  if (capacity > std::numeric_limits<size_t>::max()) {
+  if (!std::in_range<size_t>(capacity)) {
     return Status::MemoryLimit("Input too large to hold in memory");
   }
   input_kvs_ = MemMapping::AllocateLazyZeroed(static_cast<size_t>(capacity));
