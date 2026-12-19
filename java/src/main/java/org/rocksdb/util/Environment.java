@@ -82,7 +82,7 @@ public class Environment {
    *
    * @return true if the environment has a musl libc, false otherwise.
    */
-  @SuppressWarnings("PMD.EmptyCatchBlock")
+  @SuppressWarnings({"PMD.AvoidLiteralsInIfCondition", "PMD.EmptyCatchBlock"})
   static boolean initIsMuslLibc() {
     // consider explicit user setting from environment first
     if ("true".equalsIgnoreCase(MUSL_ENVIRONMENT)) {

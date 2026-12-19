@@ -28,51 +28,60 @@ JOBS = [
         ["DB data operations", "WriteBatch", "Transaction", "TransactionDB simple"],
         GENERATED_ROOT / "c_generated_subset.h.inc",
         GENERATED_ROOT / "c_generated_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_subset.json",
     ),
     (
         ["DB data operations"],
         GENERATED_ROOT / "c_generated_db_simple_subset.h.inc",
         GENERATED_ROOT / "c_generated_db_simple_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_db_simple_subset.json",
     ),
     (
         ["WriteBatch"],
         GENERATED_ROOT / "c_generated_writebatch_subset.h.inc",
         GENERATED_ROOT / "c_generated_writebatch_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_writebatch_subset.json",
     ),
     (
         ["Transaction"],
         GENERATED_ROOT / "c_generated_transaction_subset.h.inc",
         GENERATED_ROOT / "c_generated_transaction_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_transaction_subset.json",
     ),
     (
         ["TransactionDB simple"],
         GENERATED_ROOT / "c_generated_transactiondb_subset.h.inc",
         GENERATED_ROOT / "c_generated_transactiondb_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_transactiondb_subset.json",
     ),
     (
         ["BlockBasedOptions simple"],
         GENERATED_ROOT / "c_generated_block_based_options_subset.h.inc",
         GENERATED_ROOT / "c_generated_block_based_options_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_block_based_options_subset.json",
     ),
     (
         ["JobInfo metadata simple"],
         GENERATED_ROOT / "c_generated_jobinfo_metadata_subset.h.inc",
         GENERATED_ROOT / "c_generated_jobinfo_metadata_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_jobinfo_metadata_subset.json",
     ),
     (
         ["CuckooOptions simple"],
         GENERATED_ROOT / "c_generated_cuckoo_options_subset.h.inc",
         GENERATED_ROOT / "c_generated_cuckoo_options_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_cuckoo_options_subset.json",
     ),
     (
         ["Options simple"],
         GENERATED_ROOT / "c_generated_options_subset.h.inc",
         GENERATED_ROOT / "c_generated_options_subset.cc.inc",
+        GENERATED_ROOT / "c_generated_options_subset.json",
     ),
 ]
 
 
-def run_job(sections: list[str], header_out: Path, source_out: Path) -> None:
+def run_job(sections: list[str], header_out: Path, source_out: Path, json_out: Path) -> None:
     cmd = [
         sys.executable,
         str(GEN),
@@ -87,6 +96,8 @@ def run_job(sections: list[str], header_out: Path, source_out: Path) -> None:
             str(header_out),
             "--source-out",
             str(source_out),
+            "--json-out",
+            str(json_out)
         ]
     )
     subprocess.run(cmd, cwd=ROOT, check=True)
@@ -297,8 +308,8 @@ def main() -> int:
     # or broken toolchain aborts cleanly instead of leaving a partial tree.
     clang = _verify_clang(args.clang)
 
-    for sections, header_out, source_out in JOBS:
-        run_job(sections, header_out, source_out)
+    for sections, header_out, source_out, json_out in JOBS:
+        run_job(sections, header_out, source_out, json_out)
     subprocess.run(
         [sys.executable, str(AUTO_GEN), "--clang", clang], cwd=ROOT, check=True
     )

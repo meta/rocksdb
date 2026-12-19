@@ -40,6 +40,7 @@ public class Statistics extends RocksObject {
     super(existingStatisticsHandle);
   }
 
+  @SuppressWarnings("PMD.AssignmentInOperand")
   private static byte[] toArrayValues(final EnumSet<HistogramType> histogramTypes) {
     final byte[] values = new byte[histogramTypes.size()];
     int i = 0;
