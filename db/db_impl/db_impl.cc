@@ -1309,6 +1309,7 @@ Status DBImpl::CloseHelper() {
   // No FileIngestionHandle from PrepareFileIngestion() may still be
   // outstanding
   assert(num_outstanding_prepared_ingestions_.load() == 0);
+  assert(num_outstanding_lsm_edits_ == 0);
 
   TEST_SYNC_POINT_CALLBACK("DBImpl::CloseHelper:PendingPurgeFinished",
                            &files_grabbed_for_purge_);
@@ -4532,15 +4533,15 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       }
     }
   } else {
-    // If we end up with the same issue of memtable getting sealed during 2
-    // consecutive retries, it means the write rate is very high. In that case
-    // it's probably ok to take the mutex on the 3rd try so we can succeed for
-    // sure.
+    // An explicit snapshot needs no retry for ordinary ingestion. An
+    // implicit read checks the publication counter and falls back to the
+    // DB mutex if the view keeps changing.
+    const bool track_ingestion = read_options.snapshot == nullptr;
     constexpr int num_retries = 3;
     for (int i = 0; i < num_retries; ++i) {
-      // When reading from kPersistedTier, we want a consistent view into CFs.
-      // So we take mutex to prevent any SV change in any CF.
-      acquire_mutex = ((i == num_retries - 1) && !read_options.snapshot) ||
+      // Fall back to the mutex after two races. Persisted-tier reads take it
+      // on their first try to keep the SuperVersions stable.
+      acquire_mutex = ((i == num_retries - 1) && track_ingestion) ||
                       read_options.read_tier == kPersistedTier;
       bool retry = false;
 
@@ -4551,10 +4552,9 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::LastTry");
         // The DB mutex keeps every column family on its current SuperVersion
         // until this try has referenced them all, so this try never needs a
-        // retry. The last try of a read without a snapshot takes the mutex for
-        // that reason. A kPersistedTier read takes it on its first try, which
-        // is then its only try, so that it sees one view of all column
-        // families.
+        // retry. A layout-tracked read takes the mutex on its last try.
+        // A kPersistedTier read takes it on its first try, which is then its
+        // only try, so that it sees one view of all column families.
         //
         // Take the mutex before reading the sequence number. Then no flush
         // can install a SuperVersion between the two steps and drop a version
@@ -4580,7 +4580,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         // kPersistedTier read holds the DB mutex on its first try, so it can
         // wait there. The wait does not check ReadOptions::deadline; a batched
         // MultiGet() checks it only later, before each batch of keys.
-        if (read_options.snapshot == nullptr &&
+        if (track_ingestion &&
             ingestion_state_counter_.load(std::memory_order_acquire) % 2 != 0) {
           TEST_SYNC_POINT("DBImpl::MultiCFSnapshot:WaitForIngestion");
           while (ingestion_state_counter_.load(std::memory_order_acquire) % 2 !=
@@ -4589,12 +4589,9 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
           }
         }
       }
-      // See ingestion_state_counter_. A try without the DB mutex and without a
-      // snapshot loads it before it reads the sequence number and again after
-      // its last reference, and retries if an ingestion was being installed or
-      // was installed in between.
-      const bool check_ingestion =
-          !acquire_mutex && read_options.snapshot == nullptr;
+      // Compare the publication counter before and after acquiring the
+      // references. A change or an in-progress install requires a retry.
+      const bool check_ingestion = !acquire_mutex && track_ingestion;
       const uint64_t ingestion_state_before =
           check_ingestion
               ? ingestion_state_counter_.load(std::memory_order_acquire)
@@ -5021,7 +5018,7 @@ void DBImpl::MultiGetWithCallbackImpl(
         return &(*cf_iter);
       },
       &cf_sv_pairs,
-      /* extra_sv_ref */ false, &consistent_seqnum, &sv_from_thread_local);
+      /*extra_sv_ref=*/false, &consistent_seqnum, &sv_from_thread_local);
   if (!s.ok()) {
     // No key was read, so every key gets the error.
     for (KeyContext* key : *sorted_keys) {
@@ -6342,8 +6339,9 @@ Status DBImpl::NewIterators(
   const bool tailing = read_options.front().tailing;
   std::vector<ReadOptions> normalized_read_options;
   normalized_read_options.reserve(read_options.size());
-  autovector<ColumnFamilySuperVersionPair, MultiGetContext::MAX_BATCH_SIZE>
-      cf_sv_pairs;
+  using ViewBatch =
+      autovector<ColumnFamilySuperVersionPair, MultiGetContext::MAX_BATCH_SIZE>;
+  ViewBatch cf_sv_pairs;
 
   for (size_t i = 0; i < read_options.size(); ++i) {
     const ReadOptions& options = read_options[i];
@@ -6389,21 +6387,43 @@ Status DBImpl::NewIterators(
   iterators->clear();
   iterators->reserve(column_families.size());
 
+  ViewBatch unique_views;
+  autovector<size_t, MultiGetContext::MAX_BATCH_SIZE> view_indices;
+  // Explicit snapshots fix the sequence, not the layout. Collect one view per
+  // CF when a batch repeats it, without adding retries on the ingestion
+  // counter.
+  if (snapshot != nullptr && cf_sv_pairs.size() > 1) {
+    UnorderedMap<ColumnFamilyData*, size_t> indices;
+    for (const ColumnFamilySuperVersionPair& pair : cf_sv_pairs) {
+      auto [it, inserted] = indices.try_emplace(pair.cfd, unique_views.size());
+      if (inserted) {
+        unique_views.push_back(pair);
+      }
+      view_indices.push_back(it->second);
+    }
+  }
+  const bool share_views =
+      !unique_views.empty() && unique_views.size() < cf_sv_pairs.size();
   ReadOptions snapshot_options(normalized_read_options.front());
   snapshot_options.timestamp = nullptr;
   SequenceNumber consistent_seqnum = kMaxSequenceNumber;
   bool sv_from_thread_local = false;
-  Status s = MultiCFSnapshot<autovector<ColumnFamilySuperVersionPair,
-                                        MultiGetContext::MAX_BATCH_SIZE>>(
+  Status s = MultiCFSnapshot<ViewBatch>(
       snapshot_options, nullptr /* read_callback */,
-      [](autovector<ColumnFamilySuperVersionPair,
-                    MultiGetContext::MAX_BATCH_SIZE>::iterator& cf_iter) {
-        return &(*cf_iter);
-      },
-      &cf_sv_pairs, /* extra_sv_ref */ true, &consistent_seqnum,
-      &sv_from_thread_local);
+      [](ViewBatch::iterator& cf_iter) { return &(*cf_iter); },
+      share_views ? &unique_views : &cf_sv_pairs, /*extra_sv_ref=*/true,
+      &consistent_seqnum, &sv_from_thread_local);
   if (!s.ok()) {
     return s;
+  }
+  if (share_views) {
+    for (size_t i = 0; i < cf_sv_pairs.size(); ++i) {
+      cf_sv_pairs[i].super_version =
+          unique_views[view_indices[i]].super_version->Ref();
+    }
+    for (const ColumnFamilySuperVersionPair& pair : unique_views) {
+      CleanupSuperVersion(pair.super_version);
+    }
   }
 
   const auto cleanup_super_versions = [&]() {
@@ -7935,6 +7955,9 @@ Status DBImpl::Close() {
 
   {
     InstrumentedMutexLock l(&mutex_);
+    if (num_outstanding_lsm_edits_ > 0) {
+      return Status::Aborted("Cannot close DB with outstanding LSM edits");
+    }
     if (num_live_file_pins_ > 0) {
       return Status::Aborted(
           "Cannot close DB with pinned live table and blob files.");
@@ -8832,6 +8855,12 @@ class FileIngestionHandleImpl : public FileIngestionHandle {
  public:
   FileIngestionHandleImpl(DBImpl* db, uint64_t first_file_number)
       : db_(db), first_file_number_(first_file_number) {}
+  FileIngestionHandleImpl(DBImpl* db, const LsmEdit& edit,
+                          bool snapshot_consistency)
+      : db_(db),
+        first_file_number_(0),
+        lsm_edit_(edit),
+        lsm_edit_snapshot_consistency_(snapshot_consistency) {}
   ~FileIngestionHandleImpl() override;
 
   FileIngestionHandleImpl(const FileIngestionHandleImpl&) = delete;
@@ -8841,9 +8870,27 @@ class FileIngestionHandleImpl : public FileIngestionHandle {
 
   Status Abort() override;
   std::vector<SstFileMetaData> GetPreparedFiles() const override;
+  void ReleaseLsmEditResources() {
+    if (!lsm_edit_cf_) {
+      return;
+    }
+    jobs_.clear();
+    lsm_edit_cf_.reset();
+    InstrumentedMutexLock lock(&db_->mutex_);
+    --db_->num_outstanding_lsm_edits_;
+  }
 
   DBImpl* const db_;
-  const uint64_t first_file_number_;
+  uint64_t first_file_number_;
+  // Own the edit, the storage for its range slices, and the CF/options needed
+  // by staged jobs. The Version number is the SST layout seen at preparation.
+  std::optional<LsmEdit> lsm_edit_;
+  std::string lsm_edit_start_;
+  std::string lsm_edit_limit_;
+  std::unique_ptr<ColumnFamilyHandleImpl> lsm_edit_cf_;
+  std::optional<std::pair<MutableDBOptions, EnvOptions>> lsm_edit_options_;
+  uint64_t lsm_edit_version_number_ = 0;
+  bool lsm_edit_snapshot_consistency_ = false;
   std::vector<std::unique_ptr<ExternalSstFileIngestionJob>> jobs_;
   bool fill_cache_ = true;
   // Set true once committed or aborted, so the destructor does not roll back.
@@ -8851,6 +8898,16 @@ class FileIngestionHandleImpl : public FileIngestionHandle {
 };
 
 FileIngestionHandleImpl::~FileIngestionHandleImpl() {
+  if (lsm_edit_) {
+    if (!lsm_edit_cf_) {
+      return;
+    }
+    if (!consumed_) {
+      db_->RollbackPreparedFileIngestion(this);
+    }
+    ReleaseLsmEditResources();
+    return;
+  }
   if (consumed_ || db_ == nullptr) {
     return;
   }
@@ -8875,7 +8932,9 @@ void DBImpl::RollbackPreparedFileIngestion(FileIngestionHandleImpl* const h) {
     pending_ingestion_outputs_.erase(h->first_file_number_);
   }
   h->consumed_ = true;
-  num_outstanding_prepared_ingestions_.fetch_sub(1);
+  if (!h->lsm_edit_) {
+    num_outstanding_prepared_ingestions_.fetch_sub(1);
+  }
 }
 
 Status FileIngestionHandleImpl::Abort() {
@@ -8884,6 +8943,9 @@ Status FileIngestionHandleImpl::Abort() {
         "file ingestion handle has already been committed or aborted");
   }
   db_->RollbackPreparedFileIngestion(this);
+  if (lsm_edit_) {
+    ReleaseLsmEditResources();
+  }
   return Status::OK();
 }
 
@@ -8906,7 +8968,7 @@ std::vector<SstFileMetaData> FileIngestionHandleImpl::GetPreparedFiles() const {
       meta.db_path = meta.directory;
       meta.name = MakeTableFileName("", file.fd.GetNumber());
       meta.relative_filename = meta.name.substr(1);
-      if (seqnos_known) {
+      if (seqnos_known && (!lsm_edit_ || file.version == 0)) {
         meta.smallest_seqno = file.smallest_seqno;
         meta.largest_seqno = file.largest_seqno;
       }
@@ -9112,6 +9174,17 @@ Status DBImpl::CommitFileIngestionHandles(
     std::vector<std::unique_ptr<FileIngestionHandle>> handles) {
   if (handles.empty()) {
     return Status::InvalidArgument("no file ingestion handles to commit");
+  }
+  for (const auto& handle : handles) {
+    if (!handle) {
+      return Status::InvalidArgument("Null file ingestion handle");
+    }
+    auto* h = static_cast_with_check<FileIngestionHandleImpl>(handle.get());
+    if (h->lsm_edit_) {
+      return handles.size() == 1
+                 ? CommitPreparedLsmEdit(*h)
+                 : Status::NotSupported("Commit an LSM edit handle on its own");
+    }
   }
   // Validate the handles and group their jobs by column family, merging same-CF
   // jobs into one so each column family commits via a single atomic version
@@ -9611,6 +9684,311 @@ Status DBImpl::IngestExternalFiles(
     return status;
   }
   return CommitFileIngestionHandle(std::move(handle));
+}
+
+// This path does not coordinate cross-CF read views. Its MANIFEST I/O runs
+// under mutex_, so it also cannot safely invoke listeners that reenter the DB.
+Status DBImpl::CheckLsmEditAdmission(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  if (cfd->IsDropped()) {
+    return Status::InvalidArgument("LSM edit column family was dropped");
+  }
+  if (versions_->GetColumnFamilySet()->NumberOfColumnFamilies() != 1) {
+    return Status::NotSupported("LSM edits require one live column family");
+  }
+  if (error_handler_.IsDBStopped()) {
+    return error_handler_.GetBGError();
+  }
+  if (CompactionsScheduled() > 0 || remote_compaction_pool_jobs_ > 0 ||
+      cfd->compaction_picker()->IsCompactionInProgress() || refitting_level_) {
+    return Status::TryAgain("Compaction is in progress");
+  }
+  if (cfd->blob_partition_manager() != nullptr ||
+      !cfd->current()->storage_info()->GetBlobFiles().empty()) {
+    return Status::NotSupported("LSM edits do not support separate blob files");
+  }
+  if (cfd->GetLatestMutableCFOptions().min_tombstones_for_range_conversion !=
+      0) {
+    return Status::NotSupported(
+        "LSM edits require read-path range tombstone conversion to be off");
+  }
+  if (!lock_wal_owner_thread_id_counts_.empty()) {
+    return Status::TryAgain("WAL is locked");
+  }
+  if (versions_->HasPendingManifestWrites() || num_running_ingest_file_ > 0 ||
+      error_handler_.IsRecoveryInProgress()) {
+    return Status::TryAgain("Another LSM install or recovery is in progress");
+  }
+  return Status::OK();
+}
+
+Status DBImpl::PrepareLsmEdit(const LsmEditOptions& options,
+                              const std::vector<LsmEdit>& edits,
+                              std::unique_ptr<FileIngestionHandle>* handle) {
+  if (handle == nullptr) {
+    return Status::InvalidArgument("LSM edit handle output is null");
+  }
+  handle->reset();
+  if (!immutable_db_options_.listeners.empty()) {
+    return Status::NotSupported("LSM edits do not support event listeners");
+  }
+  if (edits.size() != 1 || edits.front().column_family == nullptr) {
+    return Status::InvalidArgument(
+        "Specify one LSM edit for one column family");
+  }
+  const LsmEdit& edit = edits.front();
+  auto* cf = static_cast_with_check<ColumnFamilyHandleImpl>(edit.column_family);
+  if (cf->db() != this) {
+    return Status::InvalidArgument(
+        "LSM edit column family belongs to another DB");
+  }
+  ColumnFamilyData* cfd = cf->cfd();
+  const Comparator* cmp = cfd->user_comparator();
+  if (cfd->ioptions().compaction_style != kCompactionStyleLevel ||
+      cmp->timestamp_size() != 0 || cfd->AllowIngestBehind() ||
+      immutable_db_options_.unordered_write ||
+      immutable_db_options_.enable_pipelined_write || two_write_queues_) {
+    return Status::NotSupported(
+        "Unsupported RocksDB configuration for LSM edit");
+  }
+  if (edit.range.start.has_value() != edit.range.limit.has_value() ||
+      (edit.range.start &&
+       cmp->Compare(*edit.range.start, *edit.range.limit) >= 0)) {
+    return Status::InvalidArgument("Invalid LSM edit range");
+  }
+  switch (edit.deletion_mode) {
+    case LsmEditDeletionMode::kExplicitFiles:
+      if (edit.add_files.empty() && edit.delete_files.empty()) {
+        return Status::InvalidArgument("Empty LSM edit");
+      }
+      break;
+    case LsmEditDeletionMode::kFilesInRange:
+      if (!edit.range.start || !edit.delete_files.empty()) {
+        return Status::InvalidArgument(
+            "Range replacement requires explicit endpoints and no file list");
+      }
+      break;
+    default:
+      return Status::InvalidArgument("Invalid LSM edit deletion mode");
+  }
+  UnorderedSet<uint64_t> deletions;
+  deletions.reserve(edit.delete_files.size());
+  for (const LsmEditFileDeletion& file : edit.delete_files) {
+    if (file.level < 0 || file.level >= cfd->NumberLevels() ||
+        file.file_number == 0 || !deletions.insert(file.file_number).second) {
+      return Status::InvalidArgument("Invalid or duplicate LSM edit deletion");
+    }
+  }
+  std::vector<std::string> paths;
+  paths.reserve(edit.add_files.size());
+  for (const LsmEditFile& file : edit.add_files) {
+    if (file.level < 0 || file.level >= cfd->NumberLevels() ||
+        file.path.empty()) {
+      return Status::InvalidArgument("Invalid LSM edit input path or level");
+    }
+    paths.push_back(file.path);
+  }
+
+  std::unique_ptr<FileIngestionHandleImpl> prepared =
+      std::make_unique<FileIngestionHandleImpl>(this, edit,
+                                                options.snapshot_consistency);
+  prepared->lsm_edit_->column_family = nullptr;
+  if (edit.range.start) {
+    prepared->lsm_edit_start_ = edit.range.start->ToString();
+    prepared->lsm_edit_limit_ = edit.range.limit->ToString();
+    prepared->lsm_edit_->range =
+        RangeOpt(prepared->lsm_edit_start_, prepared->lsm_edit_limit_);
+  }
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    if (new_pins_blocked_) {
+      return Status::ShutdownInProgress();
+    }
+    if (snapshot_checker_ != nullptr || !cfd->ioptions().listeners.empty() ||
+        std::strcmp(cfd->GetLatestMutableCFOptions().table_factory->Name(),
+                    TableFactory::kBlockBasedTableName()) != 0) {
+      return Status::NotSupported(
+          "Unsupported table factory or snapshot checker for LSM edit");
+    }
+    Status s = CheckLsmEditAdmission(cfd);
+    if (!s.ok()) {
+      return s;
+    }
+    prepared->lsm_edit_options_.emplace(mutable_db_options_, file_options_);
+    prepared->lsm_edit_cf_ =
+        std::make_unique<ColumnFamilyHandleImpl>(cfd, this, &mutex_);
+    ++num_outstanding_lsm_edits_;
+  }
+  IngestExternalFileOptions ingest_options;
+  ingest_options.allow_db_generated_files = true;
+  ingest_options.allow_blocking_flush = false;
+  ingest_options.fill_cache = false;
+  ingest_options.link_files = options.link_files;
+  prepared->jobs_.push_back(std::make_unique<ExternalSstFileIngestionJob>(
+      versions_.get(), cfd, immutable_db_options_,
+      prepared->lsm_edit_options_->first, prepared->lsm_edit_options_->second,
+      &snapshots_, ingest_options, &directories_, &event_logger_, io_tracer_));
+  if (!paths.empty()) {
+    Status s = ReserveFileNumbersBeforeIngestion(cfd, paths.size(),
+                                                 &prepared->first_file_number_);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
+  Defer release_sv([&]() { CleanupSuperVersion(sv); });
+  ExternalSstFileIngestionJob& job = *prepared->jobs_.front();
+  if (!paths.empty()) {
+    Status s =
+        job.Prepare(paths, {}, {}, {}, std::nullopt, Temperature::kUnknown,
+                    prepared->first_file_number_, sv);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  Status s = job.ValidateLsmEditInputs(*prepared->lsm_edit_, sv);
+  if (!s.ok()) {
+    return s;
+  }
+  prepared->lsm_edit_version_number_ = sv->current->GetVersionNumber();
+  *handle = std::move(prepared);
+  return Status::OK();
+}
+
+Status DBImpl::CommitPreparedLsmEdit(FileIngestionHandleImpl& prepared) {
+  if (prepared.db_ != this || prepared.consumed_) {
+    return Status::InvalidArgument("Invalid LSM edit handle");
+  }
+  ExternalSstFileIngestionJob& job = *prepared.jobs_.front();
+  ColumnFamilyData* cfd = job.GetColumnFamilyData();
+  SuperVersionContext sv_context(/*create_superversion=*/true);
+  Defer clean_sv([&]() { sv_context.Clean(); });
+  Status s;
+  {
+    ReadLock ingest_lock(&cfd->GetIngestSstLock());
+    InstrumentedMutexLock lock(&mutex_);
+    s = CheckLsmEditAdmission(cfd);
+    if (!s.ok()) {
+      return s;
+    }
+    WriteThread::Writer writer;
+    if (!write_thread_.EnterUnbatchedNonBlocking(&writer, &mutex_)) {
+      return writer.status.IsIncomplete() ? Status::TryAgain("Write stall")
+                                          : writer.status;
+    }
+    Defer exit_write_thread([&]() { write_thread_.ExitUnbatched(&writer); });
+    // Entering the write queue drops mutex_. Recheck before using the current
+    // layout or closing snapshot admission.
+    s = CheckLsmEditAdmission(cfd);
+    if (!s.ok()) {
+      return s;
+    }
+    // An explicit edit's placement relative to a retained file can change if
+    // compaction moved that file across the target level. Range replacements
+    // instead compare just the SSTs selected for removal in RunLsmEdit().
+    if (prepared.lsm_edit_->deletion_mode ==
+            LsmEditDeletionMode::kExplicitFiles &&
+        cfd->current()->GetVersionNumber() !=
+            prepared.lsm_edit_version_number_) {
+      return Status::TryAgain(
+          "SST layout changed after preparing the LSM edit");
+    }
+    SuperVersion* sv = cfd->GetSuperVersion();
+    if (!sv->mem->IsEmpty() || sv->imm->NumNotFlushed() != 0) {
+      return Status::TryAgain(
+          "Flush the column family before committing an LSM edit");
+    }
+    // A snapshot records a sequence, not the SSTs needed to serve it. Close
+    // the sharded fast path before testing for snapshots. A racing creator
+    // must take mutex_, which we hold through publication.
+    snapshots_.BlockNew();
+    Defer unblock([&]() { snapshots_.UnblockNew(); });
+    if (snapshots_.AnySnapshotWhileNewBlocked()) {
+      if (prepared.lsm_edit_snapshot_consistency_) {
+        return Status::TryAgain(
+            "Release read snapshots before committing an LSM edit with "
+            "snapshot_consistency enabled");
+      }
+      // A transaction's write-conflict snapshot blocks the edit even when
+      // ordinary read snapshots are allowed. Transactions without one and
+      // transaction key locks are not covered by this check.
+      SequenceNumber oldest_conflict_snapshot;
+      std::vector<SequenceNumber> snapshot_sequences;
+      snapshots_.GetAll(&snapshot_sequences, &oldest_conflict_snapshot,
+                        kMaxSequenceNumber);
+      if (oldest_conflict_snapshot != kMaxSequenceNumber) {
+        return Status::TryAgain(
+            "Release transaction write-conflict snapshots before committing "
+            "an LSM edit");
+      }
+    }
+    s = job.RunLsmEdit(*prepared.lsm_edit_);
+    if (!s.ok()) {
+      return s;
+    }
+    job.edit()->MarkForegroundOperation();
+    const SequenceNumber seq = job.MaxAssignedSequenceNumber();
+    std::unique_ptr<MemTable> new_mem(
+        cfd->ConstructNewMemtable(cfd->GetLatestMutableCFOptions(),
+                                  std::max(seq, versions_->LastSequence())));
+    ReadOptions read_options;
+    read_options.fill_cache = false;
+    // Holding mutex_ through publication closes the gap between checking that
+    // the DB is idle and installing the new read view.
+    s = versions_->LogAndApplyWithMutexHeld(cfd, read_options, WriteOptions{},
+                                            job.edit(), &mutex_,
+                                            directories_.GetDbDir());
+    if (!s.ok()) {
+      job.PreserveQuarantinedLsmEditFiles(
+          error_handler_.GetFilesToQuarantine());
+      if (versions_->io_status().IsIOError()) {
+        error_handler_.SetBGError(versions_->io_status(),
+                                  BackgroundErrorReason::kManifestWrite);
+      }
+      return s;
+    }
+    // Catch a batch that references read views on either side of this edit,
+    // even if the edit does not advance the sequence number.
+    assert(ingestion_state_counter_.load(std::memory_order_relaxed) % 2 == 0);
+    ingestion_state_counter_.fetch_add(1, std::memory_order_acq_rel);
+    Defer finish_install([this]() {
+      ingestion_state_counter_.fetch_add(1, std::memory_order_release);
+      bg_cv_.SignalAll();
+    });
+    prepared.consumed_ = true;
+    pending_ingestion_outputs_.erase(prepared.first_file_number_);
+    if (seq > versions_->LastSequence()) {
+      versions_->SetLastAllocatedSequence(seq);
+      versions_->SetLastSequence(seq);
+      versions_->SetLastPublishedSequence(seq);
+    }
+    // The old SuperVersion may still serve readers, so it must keep its
+    // empty memtable rather than seeing writes made to the new layout.
+    MemTable* old_mem = cfd->mem();
+    old_mem->MarkImmutable();
+    // SuperVersion::Cleanup subtracts the last reference's memtable charge.
+    // The empty old memtable bypasses MemTableList::Add, which normally adds
+    // it.
+    *cfd->imm()->current_memory_usage() += old_mem->ApproximateMemoryUsage();
+    new_mem->Ref();
+    cfd->SetMemtable(new_mem.release());
+    ReadOnlyMemTable* to_delete = old_mem->Unref();
+    assert(to_delete == nullptr);  // The old SuperVersion still owns a ref.
+    delete to_delete;
+    UpdateWBMAccountingAfterMemtableSwitch(/*refresh_now=*/true);
+    cfd->mem()->BumpIngestVersionBarrier(cfd->current()->GetVersionNumber());
+    InstallSuperVersionAndScheduleWork(cfd, &sv_context,
+                                       /*defer_snapshot_refresh=*/false);
+    job.UpdateStats();
+  }
+  job.Cleanup(s);
+  sv_context.Clean();
+  if (!job.edit()->GetDeletedFiles().empty()) {
+    mutex_.Lock();
+    UnlockAndPurgeObsoleteFiles(
+        nullptr, immutable_db_options_.avoid_unnecessary_blocking_io);
+  }
+  return s;
 }
 
 Status DBImpl::CreateColumnFamilyWithImport(
