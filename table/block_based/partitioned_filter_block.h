@@ -10,6 +10,7 @@
 #include <deque>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -201,7 +202,7 @@ class PartitionedFilterBlockReader
   }
 
  private:
-  BlockHandle GetFilterPartitionHandle(
+  std::optional<BlockHandle> GetFilterPartitionHandle(
       const CachableEntry<Block_kFilterPartitionIndex>& filter_block,
       const Slice& entry) const;
   // Initializes `iter` over the top-level filter partition index in
@@ -209,8 +210,8 @@ class PartitionedFilterBlockReader
   void NewFilterPartitionIndexIterator(
       const CachableEntry<Block_kFilterPartitionIndex>& filter_block,
       IndexBlockIter* iter) const;
-  BlockHandle SeekFilterPartitionHandle(IndexBlockIter* iter,
-                                        const Slice& entry) const;
+  std::optional<BlockHandle> SeekFilterPartitionHandle(
+      IndexBlockIter* iter, const Slice& entry) const;
   Status GetFilterPartitionBlock(
       FilePrefetchBuffer* prefetch_buffer, const BlockHandle& handle,
       GetContext* get_context, BlockCacheLookupContext* lookup_context,

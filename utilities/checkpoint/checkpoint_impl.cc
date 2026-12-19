@@ -897,6 +897,8 @@ Status CheckpointImpl::ExportColumnFamily(
             file_metadata.data_file_provenance;
         live_file_metadata.epoch_number = file_metadata.epoch_number;
         live_file_metadata.level = level_metadata.level;
+        live_file_metadata.key_prefix_mapping =
+            file_metadata.key_prefix_mapping;
         live_file_metadata.smallest = file_metadata.smallest;
         live_file_metadata.largest = file_metadata.largest;
         result_metadata->files.push_back(live_file_metadata);

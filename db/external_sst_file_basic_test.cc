@@ -15,9 +15,14 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/filter_policy.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/utilities/checkpoint.h"
+#include "table/prepared_file_info.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -4332,6 +4337,618 @@ TEST_F(ExternalSSTFileBasicTest, LargeSizeSstFileWriter) {
     EXPECT_TRUE(file_state->closed);
     EXPECT_TRUE(env_->FileExists(file_path).IsNotFound());
   }
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingHistoryCompactionAndRecovery) {
+  for (bool reverse : {false, true}) {
+    for (bool long_target : {false, true}) {
+      SCOPED_TRACE(reverse);
+      SCOPED_TRACE(long_target);
+      Options options = CurrentOptions();
+      options.create_if_missing = true;
+      options.disable_auto_compactions = true;
+      options.comparator =
+          reverse ? ReverseBytewiseComparator() : BytewiseComparator();
+      BlockBasedTableOptions table_options;
+      table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+      table_options.data_block_index_type =
+          BlockBasedTableOptions::kDataBlockBinaryAndHash;
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      DestroyAndReopen(options);
+      const std::string source_path = sst_files_dir_ + "source";
+      ASSERT_OK(DestroyDB(source_path, options));
+      std::unique_ptr<DB> source;
+      ASSERT_OK(DB::Open(options, source_path, &source));
+      const std::string source_prefix = long_target ? "old/" : "oldlong/";
+      const std::string target_prefix = long_target ? "newlong/" : "new/";
+      SstKeyPrefixMapping mapping{source_prefix, target_prefix,
+                                  long_target ? "old0" : "oldlong0",
+                                  long_target ? "newlong0" : "new0"};
+      ASSERT_OK(source->Put(WriteOptions(), source_prefix + "a", "old"));
+      ASSERT_OK(source->Put(WriteOptions(), source_prefix + "b", "deleted"));
+      ASSERT_OK(
+          source->Put(WriteOptions(), source_prefix + "c", "single-deleted"));
+      ASSERT_OK(source->Flush(FlushOptions()));
+      ASSERT_OK(source->Put(WriteOptions(), source_prefix + "a", "source-new"));
+      ASSERT_OK(source->Delete(WriteOptions(), source_prefix + "b"));
+      ASSERT_OK(source->SingleDelete(WriteOptions(), source_prefix + "c"));
+      ASSERT_OK(source->Flush(FlushOptions()));
+      ColumnFamilyMetaData metadata;
+      source->GetColumnFamilyMetaData(&metadata);
+      IngestExternalFileArg arg;
+      arg.column_family = db_->DefaultColumnFamily();
+      arg.options.allow_db_generated_files = true;
+      std::vector<std::shared_ptr<const PreparedFileInfo>> prepared;
+      for (auto level = metadata.levels.rbegin();
+           level != metadata.levels.rend(); ++level) {
+        for (auto file = level->files.rbegin(); file != level->files.rend();
+             ++file) {
+          const std::string path =
+              file->directory + "/" + file->relative_filename;
+          arg.external_files.push_back(path);
+          arg.key_prefix_mappings.push_back(mapping);
+          std::shared_ptr<const PreparedFileInfo> info;
+          ASSERT_OK(
+              source->GetPreparedFileInfoForExternalSstIngestion(path, &info));
+          arg.file_infos.push_back(info.get());
+          prepared.push_back(std::move(info));
+        }
+      }
+      const Snapshot* before = db_->GetSnapshot();
+      ASSERT_TRUE(db_->IngestExternalFiles({arg}).IsInvalidArgument());
+      db_->ReleaseSnapshot(before);
+      ASSERT_OK(db_->IngestExternalFiles({arg}));
+      ASSERT_TRUE(dbfull()->GetVersionSet()->HasPrefixMappingHistory());
+      ASSERT_EQ("source-new", Get(target_prefix + "a"));
+      ASSERT_EQ("NOT_FOUND", Get(target_prefix + "b"));
+      ASSERT_EQ("NOT_FOUND", Get(target_prefix + "c"));
+      ASSERT_EQ("NOT_FOUND", Get(source_prefix + "a"));
+      std::vector<Slice> keys;
+      // Slice storage belongs to these strings through MultiGet.
+      std::string key_a = target_prefix + "a", key_b = target_prefix + "b";
+      keys = {key_a, key_b};
+      std::vector<std::string> values;
+      const std::vector<Status> statuses =
+          db_->MultiGet(ReadOptions(), keys, &values);
+      ASSERT_OK(statuses[0]);
+      ASSERT_TRUE(statuses[1].IsNotFound());
+      ASSERT_EQ(values[0], "source-new");
+      {
+        std::unique_ptr<Iterator> iterator(db_->NewIterator(ReadOptions()));
+        iterator->SeekToFirst();
+        ASSERT_TRUE(iterator->Valid());
+        ASSERT_EQ(iterator->key().ToString(), key_a);
+        iterator->SeekForPrev(key_a);
+        ASSERT_TRUE(iterator->Valid());
+        ASSERT_EQ(iterator->key().ToString(), key_a);
+        iterator->Next();
+        ASSERT_FALSE(iterator->Valid());
+        iterator->SeekToLast();
+        ASSERT_TRUE(iterator->Valid());
+        iterator->Prev();
+        ASSERT_FALSE(iterator->Valid());
+        ASSERT_OK(iterator->status());
+      }
+      Reopen(options);
+      ASSERT_EQ("source-new", Get(key_a));
+      Checkpoint* raw_checkpoint = nullptr;
+      ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+      std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+      ExportImportFilesMetaData* raw_export = nullptr;
+      ASSERT_OK(checkpoint->ExportColumnFamily(
+          db_->DefaultColumnFamily(),
+          sst_files_dir_ + "mapped_export" + std::to_string(reverse) +
+              std::to_string(long_target),
+          &raw_export));
+      std::unique_ptr<ExportImportFilesMetaData> exported(raw_export);
+      checkpoint.reset();
+      ASSERT_FALSE(exported->files.empty());
+      ASSERT_TRUE(exported->files.front().key_prefix_mapping);
+      ColumnFamilyHandle* imported = nullptr;
+      ASSERT_OK(db_->CreateColumnFamilyWithImport(options, "mapped_clone",
+                                                  ImportColumnFamilyOptions(),
+                                                  *exported, &imported));
+      std::string imported_value;
+      ASSERT_OK(db_->Get(ReadOptions(), imported, key_a, &imported_value));
+      ASSERT_EQ("source-new", imported_value);
+      ASSERT_TRUE(db_->Get(ReadOptions(), imported, source_prefix + "a",
+                           &imported_value)
+                      .IsNotFound());
+      ASSERT_OK(db_->DropColumnFamily(imported));
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(imported));
+      const Snapshot* snapshot = db_->GetSnapshot();
+      ASSERT_OK(Put(key_a, "destination-new"));
+      ASSERT_OK(Put(target_prefix + "d", "destination-only"));
+      ASSERT_OK(Delete(key_a));
+      ASSERT_OK(Flush());
+      CompactRangeOptions compact;
+      compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+      ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+      ASSERT_EQ("NOT_FOUND", Get(key_a));
+      ASSERT_EQ("source-new", Get(key_a, snapshot));
+      ASSERT_EQ("destination-only", Get(target_prefix + "d"));
+      ASSERT_EQ("NOT_FOUND", Get(target_prefix + "b"));
+      ASSERT_EQ("NOT_FOUND", Get(target_prefix + "c"));
+      db_->ReleaseSnapshot(snapshot);
+      ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+      db_->GetColumnFamilyMetaData(&metadata);
+      for (const auto& level : metadata.levels) {
+        for (const auto& file : level.files) {
+          ASSERT_FALSE(file.key_prefix_mapping);
+        }
+      }
+      Reopen(options);
+      ASSERT_EQ("destination-only", Get(target_prefix + "d"));
+      ASSERT_EQ("NOT_FOUND", Get(key_a));
+    }
+  }
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingRejectsMixedFiles) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("first/a", "v"));
+  ASSERT_OK(Put("second/b", "v"));
+  ASSERT_OK(Flush());
+  ColumnFamilyMetaData metadata;
+  db_->GetColumnFamilyMetaData(&metadata);
+  const auto& file = metadata.levels[0].files[0];
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.options.allow_db_generated_files = true;
+  arg.external_files = {file.directory + "/" + file.relative_filename};
+  arg.key_prefix_mappings = {{"first/", "target/", "first0", "target0"}};
+  std::shared_ptr<const PreparedFileInfo> prepared;
+  ASSERT_OK(db_->GetPreparedFileInfoForExternalSstIngestion(
+      arg.external_files[0], &prepared));
+  arg.file_infos = {prepared.get()};
+  ASSERT_EQ(Status::kInvalidArgument, db_->IngestExternalFiles({arg}).code());
+  ASSERT_EQ("v", Get("first/a"));
+  ASSERT_EQ("NOT_FOUND", Get("target/a"));
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingRangeTombstonesAndBounds) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  std::unique_ptr<DB> source;
+  ASSERT_OK(DB::Open(options, sst_files_dir_ + "range_source", &source));
+  for (const char* key : {"old/a", "old/b", "old/c"}) {
+    ASSERT_OK(source->Put(WriteOptions(), key, "v"));
+  }
+  ASSERT_OK(source->Flush(FlushOptions()));
+  ASSERT_OK(source->DeleteRange(WriteOptions(), source->DefaultColumnFamily(),
+                                "old/b", "old0"));
+  ASSERT_OK(source->Flush(FlushOptions()));
+  ColumnFamilyMetaData metadata;
+  source->GetColumnFamilyMetaData(&metadata);
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.options.allow_db_generated_files = true;
+  std::vector<std::shared_ptr<const PreparedFileInfo>> prepared;
+  for (auto level = metadata.levels.rbegin(); level != metadata.levels.rend();
+       ++level) {
+    for (auto file = level->files.rbegin(); file != level->files.rend();
+         ++file) {
+      const std::string path = file->directory + "/" + file->relative_filename;
+      arg.external_files.push_back(path);
+      arg.key_prefix_mappings.push_back(
+          {"old/", "newlong/", "old0", "newlong0"});
+      std::shared_ptr<const PreparedFileInfo> info;
+      ASSERT_OK(
+          source->GetPreparedFileInfoForExternalSstIngestion(path, &info));
+      arg.file_infos.push_back(info.get());
+      prepared.push_back(std::move(info));
+    }
+  }
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  ASSERT_EQ("v", Get("newlong/a"));
+  ASSERT_EQ("NOT_FOUND", Get("newlong/b"));
+  ASSERT_EQ("NOT_FOUND", Get("newlong/c"));
+  ASSERT_OK(Put("next/a", "unrelated"));
+  std::string lower = "newlong/a", upper = "newlong/b";
+  Slice lower_slice(lower), upper_slice(upper);
+  ReadOptions read;
+  read.iterate_lower_bound = &lower_slice;
+  read.iterate_upper_bound = &upper_slice;
+  {
+    std::unique_ptr<Iterator> iterator(db_->NewIterator(read));
+    iterator->SeekToFirst();
+    ASSERT_TRUE(iterator->Valid());
+    ASSERT_EQ("newlong/a", iterator->key().ToString());
+    iterator->Next();
+    ASSERT_FALSE(iterator->Valid());
+    iterator->SeekToLast();
+    ASSERT_TRUE(iterator->Valid());
+    ASSERT_EQ("newlong/a", iterator->key().ToString());
+    ASSERT_OK(iterator->status());
+  }
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  Reopen(options);
+  ASSERT_EQ("v", Get("newlong/a"));
+  ASSERT_EQ("NOT_FOUND", Get("newlong/b"));
+  ASSERT_EQ("NOT_FOUND", Get("newlong/c"));
+  ASSERT_EQ("unrelated", Get("next/a"));
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingRejectsReverseFenceStart) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.comparator = ReverseBytewiseComparator();
+  DestroyAndReopen(options);
+  std::unique_ptr<DB> source;
+  ASSERT_OK(DB::Open(options, sst_files_dir_ + "reverse_fence", &source));
+  ASSERT_OK(source->DeleteRange(WriteOptions(), source->DefaultColumnFamily(),
+                                "old0", "old/b"));
+  ASSERT_OK(source->Flush(FlushOptions()));
+  ColumnFamilyMetaData metadata;
+  source->GetColumnFamilyMetaData(&metadata);
+  ASSERT_EQ(1, metadata.levels[0].files.size());
+  const SstFileMetaData& file = metadata.levels[0].files.front();
+  const std::string path = file.directory + "/" + file.relative_filename;
+  std::shared_ptr<const PreparedFileInfo> prepared;
+  ASSERT_OK(
+      source->GetPreparedFileInfoForExternalSstIngestion(path, &prepared));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.options.allow_db_generated_files = true;
+  arg.external_files = {path};
+  arg.file_infos = {prepared.get()};
+  arg.key_prefix_mappings = {{"old/", "new/", "old0", "new0"}};
+  ASSERT_EQ(Status::kInvalidArgument, db_->IngestExternalFiles({arg}).code());
+  arg.key_prefix_mappings.front().bounded = true;
+  ASSERT_EQ(Status::kNotSupported, db_->IngestExternalFiles({arg}).code());
+  ASSERT_OK(Put("new0", "adjacent"));
+  ASSERT_EQ("adjacent", Get("new0"));
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingSeparatesBlockCacheViews) {
+  for (BlockBasedTableOptions::IndexType index_type :
+       {BlockBasedTableOptions::kBinarySearchWithFirstKey,
+        BlockBasedTableOptions::kTwoLevelIndexSearch}) {
+    SCOPED_TRACE(index_type);
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.block_protection_bytes_per_key = 4;
+    options.prefix_extractor.reset(NewFixedPrefixTransform(5));
+    BlockBasedTableOptions table_options;
+    CompressedSecondaryCacheOptions secondary_cache_options;
+    secondary_cache_options.capacity = 8 << 20;
+    LRUCacheOptions cache_options;
+    cache_options.capacity = 8 << 20;
+    cache_options.secondary_cache =
+        NewCompressedSecondaryCache(secondary_cache_options);
+    table_options.block_cache = cache_options.MakeSharedCache();
+    options.statistics = CreateDBStatistics();
+    table_options.cache_index_and_filter_blocks = true;
+    table_options.block_size = 512;
+    table_options.metadata_block_size = 128;
+    table_options.block_restart_interval = 4;
+    table_options.index_block_restart_interval = 4;
+    table_options.format_version = 8;
+    table_options.separate_key_value_in_data_block = true;
+    table_options.index_type = index_type;
+    table_options.partition_filters =
+        index_type == BlockBasedTableOptions::kTwoLevelIndexSearch;
+    table_options.decouple_partitioned_filters = false;
+    table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+    table_options.data_block_index_type =
+        BlockBasedTableOptions::kDataBlockBinaryAndHash;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    std::unique_ptr<DB> source;
+    ASSERT_OK(DB::Open(
+        options, sst_files_dir_ + "block_views_" + std::to_string(index_type),
+        &source));
+    const std::string payload(140, 'v');
+    for (int i = 10; i < 60; i += 2) {
+      ASSERT_OK(
+          source->Put(WriteOptions(), "src_" + std::to_string(i), payload));
+    }
+    ASSERT_OK(source->Flush(FlushOptions()));
+    ColumnFamilyMetaData metadata;
+    source->GetColumnFamilyMetaData(&metadata);
+    ASSERT_EQ(1, metadata.levels[0].files.size());
+    const SstFileMetaData& file = metadata.levels[0].files.front();
+    const std::string path = file.directory + "/" + file.relative_filename;
+    std::shared_ptr<const PreparedFileInfo> prepared;
+    ASSERT_OK(
+        source->GetPreparedFileInfoForExternalSstIngestion(path, &prepared));
+    // Populate the cache in the backing SST's namespace before opening two
+    // different logical files backed by its identical physical block handles.
+    std::string source_value;
+    ASSERT_OK(source->Get(ReadOptions(), "src_10", &source_value));
+    ASSERT_EQ(payload, source_value);
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.options.allow_db_generated_files = true;
+    arg.external_files = {path};
+    arg.file_infos = {prepared.get()};
+    arg.key_prefix_mappings = {{"src_", "dest_", "src`", "dest`"}};
+    ASSERT_OK(db_->IngestExternalFiles({arg}));
+    arg.key_prefix_mappings = {{"src_", "q_", "src`", "q`"}};
+    ASSERT_OK(db_->IngestExternalFiles({arg}));
+
+    const Slice keys[] = {"dest_10", "dest_11", "dest_38",
+                          "q_10",    "q_57",    "q_58"};
+    for (bool fill_cache : {false, true, true}) {
+      ReadOptions ro;
+      ro.fill_cache = fill_cache;
+      ro.async_io = true;
+      PinnableSlice values[6];
+      Status statuses[6];
+      db_->MultiGet(ro, db_->DefaultColumnFamily(), 6, keys, values, statuses,
+                    /*sorted_input=*/true);
+      for (size_t i : {0, 2, 3, 5}) {
+        ASSERT_OK(statuses[i]);
+        ASSERT_EQ(payload, values[i].ToString());
+      }
+      for (size_t i : {1, 4}) {
+        ASSERT_EQ(Status::kNotFound, statuses[i].code());
+      }
+      ASSERT_OK(source->Get(ro, "src_10", &source_value));
+      ASSERT_EQ(payload, source_value);
+    }
+    // Evict unpinned primary entries. A subsequent mapped Get must read the
+    // backing block again rather than promote a secondary-cache entry.
+    table_options.block_cache->SetCapacity(0);
+    table_options.block_cache->SetCapacity(cache_options.capacity);
+    const uint64_t secondary_hits =
+        options.statistics->getTickerCount(SECONDARY_CACHE_DATA_HITS);
+    ASSERT_EQ(payload, Get("dest_10"));
+    ASSERT_EQ(payload, Get("q_10"));
+    ASSERT_EQ(secondary_hits,
+              options.statistics->getTickerCount(SECONDARY_CACHE_DATA_HITS));
+    auto check_scan = [&] {
+      ReadOptions ro;
+      ro.total_order_seek = true;
+      ro.pin_data = true;
+      ro.async_io = true;
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("dest_10", iter->key().ToString());
+      const Slice pinned = iter->value();
+      iter->SeekForPrev("q_57");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("q_56", iter->key().ToString());
+      ASSERT_EQ(payload, pinned.ToString());
+      iter->SeekToLast();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("q_58", iter->key().ToString());
+      ASSERT_OK(iter->status());
+    };
+    check_scan();
+    Reopen(options);
+    check_scan();
+    ASSERT_EQ("NOT_FOUND", Get("src_10"));
+  }
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingSharedPhysicalSSTViews) {
+  struct TestCase {
+    BlockBasedTableOptions::IndexType index_type;
+    size_t block_size;
+    bool decouple_filters;
+  };
+  const TestCase cases[] = {
+      {BlockBasedTableOptions::kBinarySearchWithFirstKey, 16 << 10, false},
+      {BlockBasedTableOptions::kTwoLevelIndexSearch, 256, false},
+      {BlockBasedTableOptions::kTwoLevelIndexSearch, 256, true},
+  };
+  for (const TestCase& tc : cases) {
+    SCOPED_TRACE(tc.index_type);
+    SCOPED_TRACE(tc.decouple_filters);
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.block_protection_bytes_per_key = 4;
+    BlockBasedTableOptions table_options;
+    const bool partitioned =
+        tc.index_type == BlockBasedTableOptions::kTwoLevelIndexSearch;
+    table_options.index_type = tc.index_type;
+    table_options.partition_filters = partitioned;
+    table_options.decouple_partitioned_filters = tc.decouple_filters;
+    table_options.block_size = tc.block_size;
+    table_options.metadata_block_size = 128;
+    table_options.block_restart_interval = 4;
+    table_options.index_block_restart_interval = 4;
+    table_options.format_version = 8;
+    table_options.separate_key_value_in_data_block = true;
+    table_options.data_block_index_type =
+        BlockBasedTableOptions::kDataBlockBinaryAndHash;
+    if (partitioned) {
+      table_options.block_cache = NewLRUCache(8 << 20);
+      table_options.cache_index_and_filter_blocks = true;
+    } else {
+      table_options.no_block_cache = true;
+    }
+    table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const std::string source_dir = sst_files_dir_ + "shared_sst_" +
+                                   std::to_string(tc.index_type) +
+                                   std::to_string(tc.decouple_filters);
+    std::unique_ptr<DB> source;
+    ASSERT_OK(DB::Open(options, source_dir, &source));
+    for (char c : {'a', 'b', 'c'}) {
+      const std::string prefix(1, c);
+      ASSERT_OK(source->Put(WriteOptions(), prefix, prefix));
+      for (int i = 10; i < 34; ++i) {
+        ASSERT_OK(source->Put(WriteOptions(), prefix + std::to_string(i),
+                              std::string(100, c)));
+      }
+    }
+    ASSERT_OK(source->Flush(FlushOptions()));
+    ASSERT_OK(source->DeleteRange(WriteOptions(), source->DefaultColumnFamily(),
+                                  "a18", "b13"));
+    ASSERT_OK(source->DeleteRange(WriteOptions(), source->DefaultColumnFamily(),
+                                  "a22", "b12"));
+    ASSERT_OK(source->Put(WriteOptions(), "b", "revived"));
+    ASSERT_OK(source->Delete(WriteOptions(), "b20"));
+    ASSERT_OK(source->Flush(FlushOptions()));
+
+    ColumnFamilyMetaData metadata;
+    source->GetColumnFamilyMetaData(&metadata);
+    ASSERT_EQ(2, metadata.levels[0].files.size());
+    IngestExternalFileArg arg;
+    arg.column_family = db_->DefaultColumnFamily();
+    arg.options.allow_db_generated_files = true;
+    // Reverse destination order. In the destination, r's exclusive end is
+    // exactly the first possible key of s; both exact prefix keys exist.
+    const SstKeyPrefixMapping mappings[] = {{"a", "s", "b", "t", true},
+                                            {"b", "r", "c", "s", true}};
+    std::vector<std::shared_ptr<const PreparedFileInfo>> prepared;
+    for (const SstKeyPrefixMapping& mapping : mappings) {
+      for (auto file = metadata.levels[0].files.rbegin();
+           file != metadata.levels[0].files.rend(); ++file) {
+        const std::string path =
+            file->directory + "/" + file->relative_filename;
+        std::shared_ptr<const PreparedFileInfo> info;
+        ASSERT_OK(
+            source->GetPreparedFileInfoForExternalSstIngestion(path, &info));
+        if (file == metadata.levels[0].files.rbegin()) {
+          if (partitioned) {
+            ASSERT_GT(info->table_properties.index_partitions, 1);
+          } else {
+            // Every prefix shares this exact physical data block.
+            ASSERT_EQ(1, info->table_properties.num_data_blocks);
+          }
+        }
+        arg.external_files.push_back(path);
+        arg.file_infos.push_back(info.get());
+        arg.key_prefix_mappings.push_back(mapping);
+        prepared.push_back(std::move(info));
+      }
+    }
+    std::string value;
+    ASSERT_OK(source->Get(ReadOptions(), "c11", &value));
+    ASSERT_EQ(std::string(100, 'c'), value);
+    ASSERT_OK(db_->IngestExternalFiles({arg}));
+
+    std::vector<std::string> expected = {"r"};
+    for (int i = 13; i < 34; ++i) {
+      if (i != 20) {
+        expected.push_back("r" + std::to_string(i));
+      }
+    }
+    expected.push_back("s");
+    for (int i = 10; i < 18; ++i) {
+      expected.push_back("s" + std::to_string(i));
+    }
+    auto verify = [&] {
+      ASSERT_EQ("revived", Get("r"));
+      ASSERT_EQ("a", Get("s"));
+      const Slice keys[] = {"a17", "c11", "r12", "r13", "r20", "s17", "s18"};
+      PinnableSlice values[7];
+      Status statuses[7];
+      ReadOptions ro;
+      ro.async_io = true;
+      db_->MultiGet(ro, db_->DefaultColumnFamily(), 7, keys, values, statuses,
+                    /*sorted_input=*/true);
+      for (size_t i : {0, 1, 2, 4, 6}) {
+        ASSERT_EQ(Status::kNotFound, statuses[i].code());
+      }
+      ASSERT_OK(statuses[3]);
+      ASSERT_EQ(std::string(100, 'b'), values[3].ToString());
+      ASSERT_OK(statuses[5]);
+      ASSERT_EQ(std::string(100, 'a'), values[5].ToString());
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+      std::vector<std::string> keys_scanned;
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        keys_scanned.push_back(iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+      ASSERT_EQ(expected, keys_scanned);
+      keys_scanned.clear();
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        keys_scanned.push_back(iter->key().ToString());
+      }
+      ASSERT_OK(iter->status());
+      ASSERT_EQ((std::vector<std::string>(expected.rbegin(), expected.rend())),
+                keys_scanned);
+      iter->Seek("r99");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("s", iter->key().ToString());
+      MultiScanArgs ranges(BytewiseComparator());
+      ranges.insert("r", "s");
+      ranges.insert("s", "t");
+      std::unique_ptr<MultiScan> multi_scan =
+          db_->NewMultiScan(ro, db_->DefaultColumnFamily(), ranges);
+      std::vector<std::string> keys_batched;
+      for (Scan& range : *multi_scan) {
+        for (const auto& kv : range) {
+          keys_batched.push_back(kv.first.ToString());
+        }
+      }
+      ASSERT_EQ(expected, keys_batched);
+    };
+    verify();
+    ASSERT_OK(source->Get(ReadOptions(), "c11", &value));
+    ASSERT_EQ(std::string(100, 'c'), value);
+    Reopen(options);
+    verify();
+    ASSERT_OK(db_->VerifyChecksum());
+    db_->GetColumnFamilyMetaData(&metadata);
+    size_t bounded_files = 0;
+    for (const auto& level : metadata.levels) {
+      for (const SstFileMetaData& file : level.files) {
+        ASSERT_TRUE(file.key_prefix_mapping);
+        ASSERT_TRUE(file.key_prefix_mapping->bounded);
+        std::shared_ptr<const PreparedFileInfo> physical;
+        ASSERT_OK(db_->GetPreparedFileInfoForExternalSstIngestion(
+            file.directory + "/" + file.relative_filename, &physical));
+        EXPECT_EQ(file.key_prefix_mapping->source_file_smallest,
+                  physical->smallest.Encode().ToString());
+        EXPECT_EQ(file.key_prefix_mapping->source_file_largest,
+                  physical->largest.Encode().ToString());
+        ++bounded_files;
+      }
+    }
+    ASSERT_EQ(4, bounded_files);
+    CompactRangeOptions compact;
+    compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+    Reopen(options);
+    verify();
+  }
+}
+
+TEST_F(ExternalSSTFileBasicTest, PrefixMappingRejectsExternalBlobReferences) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  Options source_options = options;
+  source_options.enable_blob_files = true;
+  source_options.min_blob_size = 0;
+  std::unique_ptr<DB> source;
+  ASSERT_OK(DB::Open(source_options, sst_files_dir_ + "blob_source", &source));
+  ASSERT_OK(source->Put(WriteOptions(), "old/a", std::string(1024, 'v')));
+  ASSERT_OK(source->Flush(FlushOptions()));
+  ColumnFamilyMetaData metadata;
+  source->GetColumnFamilyMetaData(&metadata);
+  ASSERT_GT(metadata.blob_file_count, 0);
+  const auto& file = metadata.levels[0].files[0];
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.options.allow_db_generated_files = true;
+  arg.external_files = {file.directory + "/" + file.relative_filename};
+  arg.key_prefix_mappings = {{"old/", "new/", "old0", "new0"}};
+  std::shared_ptr<const PreparedFileInfo> prepared;
+  ASSERT_OK(source->GetPreparedFileInfoForExternalSstIngestion(
+      arg.external_files[0], &prepared));
+  arg.file_infos = {prepared.get()};
+  ASSERT_TRUE(db_->IngestExternalFiles({arg}).IsNotSupported());
+  ASSERT_EQ("NOT_FOUND", Get("new/a"));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

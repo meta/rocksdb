@@ -153,6 +153,12 @@ class TableReader {
 
   virtual std::shared_ptr<const TableProperties> GetTableProperties() const = 0;
 
+  // Metadata for the unchanged physical file, without view interpretation.
+  virtual std::shared_ptr<const TableProperties> GetPhysicalTableProperties()
+      const {
+    return GetTableProperties();
+  }
+
   // Prepare work that can be done before the real Get()
   virtual void Prepare(const Slice& /*target*/) {}
 

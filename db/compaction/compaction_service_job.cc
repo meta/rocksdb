@@ -182,6 +182,9 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   assert(db_options_.compaction_service);
 
   const Compaction* const compaction = sub_compact->compaction;
+  if (versions_->HasPrefixMappingHistory()) {
+    return CompactionServiceJobStatus::kUseLocal;
+  }
   CompactionServiceInput compaction_input;
   compaction_input.merge_before_filter =
       merge_order == CompactionFilter::MergeOrder::kMergeBeforeFilter;

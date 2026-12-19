@@ -212,7 +212,10 @@ static Status CreateAndPinBlockFromBuffer(
   }
 
   std::unique_ptr<Block_kData> block_holder;
-  rep->create_context.Create(&block_holder, std::move(tmp_contents));
+  s = rep->create_context.CreateForRead(&block_holder, std::move(tmp_contents));
+  if (!s.ok()) {
+    return s;
+  }
   pinned_block_entry.As<Block_kData>().SetOwnedValue(std::move(block_holder));
   return Status::OK();
 }

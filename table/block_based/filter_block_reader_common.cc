@@ -56,6 +56,12 @@ FilterBlockReaderCommon<TBlocklike>::table_prefix_extractor() const {
 }
 
 template <typename TBlocklike>
+const SstKeyPrefixMapping*
+FilterBlockReaderCommon<TBlocklike>::key_prefix_mapping() const {
+  return table_->get_rep()->create_context.key_prefix_mapping;
+}
+
+template <typename TBlocklike>
 bool FilterBlockReaderCommon<TBlocklike>::whole_key_filtering() const {
   assert(table_);
   assert(table_->get_rep());
@@ -104,7 +110,8 @@ bool FilterBlockReaderCommon<TBlocklike>::RangeMayExist(
     const Slice* const const_ikey_ptr, bool* filter_checked,
     bool need_upper_bound_check, BlockCacheLookupContext* lookup_context,
     const ReadOptions& read_options) {
-  if (!prefix_extractor || !prefix_extractor->InDomain(user_key_without_ts)) {
+  if (key_prefix_mapping() != nullptr || !prefix_extractor ||
+      !prefix_extractor->InDomain(user_key_without_ts)) {
     *filter_checked = false;
     return true;
   }
