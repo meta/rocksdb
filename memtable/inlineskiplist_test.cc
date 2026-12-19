@@ -125,6 +125,32 @@ TEST_F(InlineSkipTest, Empty) {
   ASSERT_TRUE(!iter.Valid());
 }
 
+TEST_F(InlineSkipTest, SeekAndValidateChecksIntermediateKeys) {
+  Arena arena;
+  // A single level forces the search to visit 10 on the way to 20.
+  TestInlineSkipList list(TestComparator(), &arena, /*max_height=*/1);
+  Insert(&list, 10);
+  Insert(&list, 20);
+
+  TestInlineSkipList::Iterator iter(&list);
+  const Key target = 15;
+  iter.Seek(Encode(&target));
+  ASSERT_TRUE(iter.Valid());
+  ASSERT_EQ(20U, Decode(iter.key()));
+
+  Status s = iter.SeekAndValidate(
+      Encode(&target), /*allow_data_in_errors=*/false,
+      /*detect_key_out_of_order=*/false, [](const char* key, bool) {
+        return Decode(key) == 10 ? Status::Corruption("bad key") : Status::OK();
+      });
+  ASSERT_EQ(Status::kCorruption, s.code());
+  ASSERT_FALSE(iter.Valid());
+
+  iter.Seek(Encode(&target));
+  ASSERT_TRUE(iter.Valid());
+  ASSERT_EQ(20U, Decode(iter.key()));
+}
+
 TEST_F(InlineSkipTest, InsertAndLookup) {
   const int N = 2000;
   const int R = 5000;
