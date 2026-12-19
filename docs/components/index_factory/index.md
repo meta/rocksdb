@@ -14,7 +14,7 @@ of, the built-in index selected by `BlockBasedTableOptions::index_type`.
 | Mode / read selection options | [`include/rocksdb/table.h`](../../../include/rocksdb/table.h), [`include/rocksdb/options.h`](../../../include/rocksdb/options.h) |
 | Built-in index adapter | `table/block_based/builtin_index_factory.{h,cc}` |
 | Reader wrapper | `table/block_based/user_defined_index_wrapper.h` |
-| Reference implementation | `utilities/trie_index/` (LOUDS trie, registered as `trie_index`) |
+| Reference implementation | `utilities/trie_index/` (registered as `trie_index`) |
 
 ## SPI shape
 
@@ -40,10 +40,15 @@ tiers an SST is written with and which one reads use by default.
 | Mode | Standard index written | Custom index written | Default read target | Missing/unusable custom block |
 |------|------------------------|----------------------|---------------------|-------------------------------|
 | `kStandardOnly` | full | no (factory ignored entirely) | standard | n/a |
-| `kStandardDefault` | full | yes | standard | warn, fall back to standard |
+| `kStandardDefault` | full | yes | standard | log, fall back to standard |
 | `kStandardRequired` | full | yes | standard | hard error at open |
 | `kCustomDefault` | full | yes | custom | hard error at open |
 | `kCustomOnly` | stub only | yes | custom | hard error at open |
+
+The last column applies to SSTs that carry a full standard index. An SST
+written in `kCustomOnly` has only the stub, so it needs a usable custom block in
+every mode: opening it fails even in `kStandardDefault` when the block is
+missing or the factory cannot read it, and `kStandardOnly` cannot open it.
 
 `ReadOptions::read_index` overrides the target for a single read:
 
@@ -116,25 +121,32 @@ before reading any index or data block:
 - A stub file opened with no factory, or with `index_mode=kStandardOnly` ->
   `InvalidArgument`.
 
-After that, a custom block that is present but unusable is treated like a
-missing one: in `kStandardDefault` the reader logs an ERROR, drops the block,
-and serves the file from its standard index. Every other mode propagates the
-error. Only `Corruption` / `NotSupported` / `InvalidArgument` qualify for the
-fallback; an `IOError` or a block-cache limit is transient or environmental and
-propagates so the normal table-cache retry can re-attempt the open rather than
-baking a degraded reader into a long-lived `Rep`.
+If a custom block fails to load with `Corruption`, `NotSupported`, or
+`InvalidArgument`, the reader can fall back in `kStandardDefault` when the
+SST has a full standard index. It logs an ERROR and uses that index.
+
+Otherwise the open fails with the status from the block read or the
+factory. For those three errors, the reader adds whether
+`kStandardDefault` can use a standard index. A stub file has none. If
+`NewReader()` returns `NotSupported` for a stub file, the message also
+points to a release that reads the format.
+
+Other errors, such as an `IOError` or a block cache limit, propagate to the
+caller. The table cache can retry the open after a transient failure.
 
 ## Factory limitations
 
 Custom factories cannot be combined with user-defined timestamps unless
 `kStandardOnly` ignores the factory.
 
-The trie format stores data-block offsets and sizes as 32-bit integers. A block
-with either field above `UINT32_MAX` makes construction return `NotSupported`,
-including in `kStandardDefault`, where trie construction is optional. This can
-fail flushes, compactions, or `SstFileWriter::Finish()`. Total SST size above
-4 GiB alone is not the rejection condition. File-size targets do not split L0
-outputs or `SstFileWriter` outputs; bound those outputs or use `kStandardOnly`.
+`BlockBasedTableFactory::ValidateOptions()` calls the factory's
+`ValidateOptions()` in every mode except `kStandardOnly`. `DB::Open()` and
+`CreateColumnFamily()` run that validation; `SetOptions()` and `SstFileWriter`
+do not, and the table builder does not repeat it. A factory that cannot build
+with some option should therefore also fail `NewBuilder()`. The built-in trie
+returns `InvalidArgument` for comparators other than `BytewiseComparator`
+in `ValidateOptions()`, `NewBuilder()`, and `NewReader()`. This also covers
+`SstFileReader::Open()`, which skips option validation.
 
 ## Cache and memory accounting
 
@@ -150,7 +162,12 @@ outputs or `SstFileWriter` outputs; bound those outputs or use `kStandardOnly`.
   allocations, excluding the serialized block. A reader whose estimate includes
   the block can override `MemoryUsageIncludesIndexBlock()` to return true; the
   wrapper then subtracts the block size from that estimate. `TrieIndexReader`
-  reports just its auxiliary lookup tables.
+  reads the block in place, so it reports only its own object.
+- A table reader holds its custom index block for its whole life. With
+  `cache_index_and_filter_blocks=true` the block stays pinned in the block
+  cache until the table reader closes, whatever the pinning options say,
+  while a standard index block can be evicted unless it is pinned. With
+  `max_open_files=-1`, that is every SST's custom index block.
 
 ## Parallel compression
 
@@ -172,13 +189,35 @@ Recommended path: `kStandardDefault` -> `kStandardRequired` -> `kCustomDefault`
 -> `kCustomOnly`, compacting between steps so existing SSTs pick up the new
 layout.
 
-Rolling back from `kCustomDefault` or below is immediate: those files always
-carry a full standard index, so lowering `index_mode` sends reads back to it
-without waiting for compaction.
+Rolling back from `kCustomDefault` or below needs no compaction: those files
+always carry a full standard index. Index routing is fixed when a table reader
+opens, though. Lowering `index_mode` through `SetOptions()` reaches only SSTs
+opened afterwards; SSTs already open keep their routing until they are
+reopened, e.g. by reopening the DB.
 
-`kCustomOnly` is effectively a one-way door. Those SSTs have no usable standard
-index, so before dropping the factory you must move to `kCustomDefault` and
-compact every file, with the factory still attached.
+`kCustomOnly` files have no usable standard index. Before you remove the
+factory or upgrade to a release that cannot read the format, rewrite these
+files with the original release. Keep the factory and use `kCustomDefault`
+to write both indexes.
+
+If an SST has a full standard index and an old trie block, open it in
+`kStandardDefault` with the new factory. The reader uses the standard index
+and increments `SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT` on each table open.
+
+With leveled compaction, a default `CompactRange()` skips the bottommost
+level when there is no compaction filter. It can also move a file to
+another level without rewriting it. For either rewrite above, compact the
+full key range of each affected column family in the indicated mode.
+
+```cpp
+CompactRangeOptions options;
+options.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+Status s = db->CompactRange(options, column_family, nullptr, nullptr);
+```
+
+Stop if the compaction fails. After the upgrade, reopen in
+`kStandardRequired` with `max_open_files = -1` before you switch reads to the
+trie. The open fails if any SST still has an unreadable trie block.
 
 ### Gotchas
 
@@ -215,11 +254,15 @@ compact every file, with the factory still attached.
 `ValidateOptions()` (and, for callers such as `SstFileWriter` that never reach
 it, the table builder) rejects:
 
-- a custom factory together with user-defined timestamps;
+- a custom factory together with user-defined timestamps, except in
+  `kStandardOnly`;
 - `kCustomDefault` / `kCustomOnly` with `kTwoLevelIndexSearch` or
   `partition_filters`;
 - `kCustomOnly` with `format_version < 6`;
 - `kCustomDefault` / `kCustomOnly` with no factory.
+
+`ValidateOptions()` alone also rejects anything the factory's own
+`ValidateOptions()` rejects, except in `kStandardOnly`.
 
 ## Observability
 
