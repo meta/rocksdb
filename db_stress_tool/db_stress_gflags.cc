@@ -1509,6 +1509,18 @@ DEFINE_uint32(compaction_filter_placement_by_key, 0,
               "10th filter reports kDefault, so the subcompaction that uses it "
               "writes everything to the last level.");
 
+DEFINE_uint32(coldest_temperature_to_read_one_in, 0,
+              "If set to N > 0, about one in N reads sets "
+              "ReadOptions::coldest_temperature_to_read to a random valid "
+              "temperature: Get, and MultiGet without use_txn, of the default "
+              "(non-batched) test, and iterator scans of every test. A point "
+              "lookup may then return Incomplete, which is allowed; OK and "
+              "NotFound are verified as usual. An iterator with the option is "
+              "a partial view, so only its status is checked. With "
+              "use_multiscan=1, every iterate operation uses MultiScan. "
+              "db_stress never sets the option for MultiScan or for the "
+              "iterator checks against the expected state.");
+
 DEFINE_bool(merge_before_filter_remove_deleted, false,
             "With merge_before_compaction_filter, remove records of keys that "
             "are deleted in the expected state, and skip them in full "

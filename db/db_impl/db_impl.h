@@ -2433,6 +2433,11 @@ class DBImpl : public DB
       const ReadOptions& read_options,
       const MutableCFOptions& mutable_cf_options) const;
 
+  // Checks ReadOptions::coldest_temperature_to_read for a new iterator: the
+  // value must be valid, and a tailing iterator cannot use it.
+  static Status FailIfColdestTemperatureToReadUnsupported(
+      const ReadOptions& read_options);
+
   // Check that the read timestamp `ts` is at or above the `full_history_ts_low`
   // timestamp in a `SuperVersion`. It's necessary to do this check after
   // grabbing the SuperVersion. If the check passed, the referenced SuperVersion
@@ -4845,6 +4850,21 @@ inline Status DBImpl::FailIfTableFilterWithRangeConversion(
         "min_tombstones_for_range_conversion > 0");
   }
   return Status::OK();
+}
+
+inline Status DBImpl::FailIfColdestTemperatureToReadUnsupported(
+    const ReadOptions& read_options) {
+  Status s = ValidateColdestTemperatureToRead(read_options);
+  if (s.ok() && read_options.tailing &&
+      read_options.coldest_temperature_to_read.has_value()) {
+    // A tailing iterator (ForwardIterator) builds its own file iterators and
+    // does not use Version::AddIterators(), where files are skipped.
+    s = Status::NotSupported(
+        "ReadOptions::coldest_temperature_to_read is not supported with "
+        "tailing iterators, because a tailing iterator opens table files "
+        "without the temperature check");
+  }
+  return s;
 }
 
 inline Status DBImpl::FailIfReadCollapsedHistory(const ColumnFamilyData* cfd,

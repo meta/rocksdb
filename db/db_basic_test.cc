@@ -91,6 +91,7 @@
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/debug.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
@@ -8583,6 +8584,886 @@ TEST_F(DBBasicTest, FileChecksumInFileOptions) {
             "FileChecksumCrc32c");
 
   Close();
+}
+
+// Tests for ReadOptions::coldest_temperature_to_read. Most tests build this
+// layout. Each level is older than the levels above it, and each file has
+// the temperature that the flush wrote it with:
+//
+//   memtable:            d1=mem
+//   L0  file E kUnknown: c1=unknown
+//   L4  file D kHot:     a2=hot
+//   L5  file C kWarm:    a1=warm, b1=warm
+//   L6  file A kCold:    a1=cold, a2=cold    file B kHot: m1=hot, m2=hot
+//
+// L6 has two files, so a read can skip one file of a level and still read
+// another file of the same level. For example, when coldest_temperature_to_read
+// is kHot, an iterator skips file A (kCold) and reads file B (kHot).
+class ColdestTemperatureToReadTest : public DBTestBase {
+ public:
+  ColdestTemperatureToReadTest()
+      : DBTestBase("coldest_temperature_to_read_test",
+                   /*env_do_fsync=*/false) {}
+
+  Options LayoutOptions() {
+    Options options = CurrentOptions();
+    options.compaction_style = kCompactionStyleLevel;
+    options.num_levels = 7;
+    options.disable_auto_compactions = true;
+    options.statistics = CreateDBStatistics();
+    return options;
+  }
+
+  // Writes `kvs` into a new file with `temperature` and moves it to `level`
+  // (0 keeps it on L0). The moves into empty key ranges keep the temperature.
+  void WriteFile(const std::vector<std::pair<std::string, std::string>>& kvs,
+                 Temperature temperature, int level) {
+    ASSERT_OK(db_->SetOptions(
+        {{"default_write_temperature", temperature_to_string[temperature]}}));
+    for (const auto& kv : kvs) {
+      ASSERT_OK(Put(kv.first, kv.second));
+    }
+    ASSERT_OK(Flush());
+    if (level > 0) {
+      MoveFilesToLevel(level);
+    }
+    ASSERT_OK(db_->SetOptions({{"default_write_temperature", "kUnknown"}}));
+  }
+
+  void BuildLayout(const Options& options) {
+    DestroyAndReopen(options);
+    WriteFile({{"a1", "cold"}, {"a2", "cold"}}, Temperature::kCold, 6);
+    WriteFile({{"m1", "hot"}, {"m2", "hot"}}, Temperature::kHot, 6);
+    WriteFile({{"a1", "warm"}, {"b1", "warm"}}, Temperature::kWarm, 5);
+    WriteFile({{"a2", "hot"}}, Temperature::kHot, 4);
+    WriteFile({{"c1", "unknown"}}, Temperature::kUnknown, 0);
+    ASSERT_OK(Put("d1", "mem"));
+    ASSERT_EQ("1,0,0,0,1,1,2", FilesPerLevel());
+    file_numbers_.clear();
+    AddLiveFilesToTemperatureMap();
+    ASSERT_EQ(2, file_numbers_[Temperature::kHot].size());
+    ASSERT_EQ(1, file_numbers_[Temperature::kWarm].size());
+    ASSERT_EQ(1, file_numbers_[Temperature::kCold].size());
+    ASSERT_EQ(1, file_numbers_[Temperature::kUnknown].size());
+  }
+
+  // Adds every live table file to file_numbers_, which maps each temperature
+  // to the numbers of its files.
+  void AddLiveFilesToTemperatureMap() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    for (const LiveFileMetaData& file : files) {
+      file_numbers_[file.temperature].insert(file.file_number);
+    }
+  }
+
+  // Records table file numbers at the sync points that run before the table
+  // cache lookup in these TableCache functions: NewIterator(), Get(),
+  // MultiGet() and MultiGetFilter(). The async_io paths of Version::MultiGet()
+  // can call MultiGetFilter() for a file before they read it. The sync points
+  // also fire when the table reader is already in the cache. The callback for
+  // MultiGetFilter() also counts how often the callback runs, and
+  // MultiGetFilterCallCount() returns that count.
+  void StartRecordingTableAccess() {
+    {
+      std::lock_guard<std::mutex> lock(accessed_mutex_);
+      accessed_.clear();
+      multiget_filter_call_count_ = 0;
+    }
+    for (const char* point : {"TableCache::NewIterator::BeforeFindTable",
+                              "TableCache::Get::BeforeFindTable",
+                              "TableCache::MultiGet::BeforeFindTable",
+                              "TableCache::MultiGetFilter::BeforeFindTable"}) {
+      const bool is_multiget_filter =
+          std::string(point) == "TableCache::MultiGetFilter::BeforeFindTable";
+      SyncPoint::GetInstance()->SetCallBack(
+          point, [this, is_multiget_filter](void* arg) {
+            std::lock_guard<std::mutex> lock(accessed_mutex_);
+            accessed_.insert(static_cast<FileDescriptor*>(arg)->GetNumber());
+            if (is_multiget_filter) {
+              ++multiget_filter_call_count_;
+            }
+          });
+    }
+    SyncPoint::GetInstance()->EnableProcessing();
+  }
+
+  uint64_t MultiGetFilterCallCount() {
+    std::lock_guard<std::mutex> lock(accessed_mutex_);
+    return multiget_filter_call_count_;
+  }
+
+  std::set<uint64_t> StopRecordingTableAccess() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    std::lock_guard<std::mutex> lock(accessed_mutex_);
+    return accessed_;
+  }
+
+  // Returns the files that a read with `cutoff` may access.
+  std::set<uint64_t> IncludedFiles(std::optional<Temperature> cutoff) {
+    std::set<uint64_t> result;
+    for (const auto& entry : file_numbers_) {
+      ReadOptions read_options;
+      read_options.coldest_temperature_to_read = cutoff;
+      if (ShouldReadFileWithTemperature(read_options, entry.first)) {
+        result.insert(entry.second.begin(), entry.second.end());
+      }
+    }
+    return result;
+  }
+
+  static std::string Scan(Iterator* iter, bool backward) {
+    std::string result;
+    if (backward) {
+      // Collects the entries from last to first, then joins them from first to
+      // last, so both directions give the same string.
+      std::vector<std::string> entries;
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        entries.push_back(iter->key().ToString() + "=" +
+                          iter->value().ToString());
+      }
+      for (size_t i = entries.size(); i > 0; --i) {
+        result += (result.empty() ? "" : " ") + entries[i - 1];
+      }
+    } else {
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        result += (result.empty() ? "" : " ") + iter->key().ToString() + "=" +
+                  iter->value().ToString();
+      }
+    }
+    EXPECT_OK(iter->status());
+    return result;
+  }
+
+  std::string GetWithCutoff(std::optional<Temperature> cutoff,
+                            const std::string& key) {
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = cutoff;
+    std::string value;
+    Status s = db_->Get(read_options, key, &value);
+    if (s.IsNotFound()) {
+      return "NOT_FOUND";
+    }
+    if (s.IsIncomplete()) {
+      return "INCOMPLETE";
+    }
+    EXPECT_OK(s);
+    return value;
+  }
+
+  std::map<Temperature, std::set<uint64_t>> file_numbers_;
+  std::mutex accessed_mutex_;
+  std::set<uint64_t> accessed_;
+  uint64_t multiget_filter_call_count_ = 0;
+};
+
+// Pins the order from hot to cold with literal expectations for each cutoff and
+// file temperature, so a wrong rank in TemperatureRankForRead() fails here. The
+// read path tests catch only some wrong ranks. For example, they pass when
+// kCool and kCold swap ranks: their access checks use
+// ShouldReadFileWithTemperature(), which uses the same rank, and their expected
+// answers do not depend on that order.
+TEST_F(ColdestTemperatureToReadTest, TemperatureOrder) {
+  // Columns are files with kHot, kWarm, kCool, kCold, kIce, kUnknown,
+  // kLastTemperature and 0x05, a value with no name. In each row, 'R' means
+  // the read uses the file and 'S' means it skips the file.
+  const Temperature files[] = {
+      Temperature::kHot, Temperature::kWarm, Temperature::kCool,
+      Temperature::kCold, Temperature::kIce, Temperature::kUnknown,
+      Temperature::kLastTemperature,
+      // The test checks a value with no name.
+      // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+      static_cast<Temperature>(0x05)};
+  const std::vector<std::pair<Temperature, std::string>> rows = {
+      {Temperature::kHot, "RSSSSRRR"},
+      {Temperature::kWarm, "RRSSSRRR"},
+      {Temperature::kCool, "RRRSSRRR"},
+      {Temperature::kCold, "RRRRSRRR"},
+      {Temperature::kIce, "RRRRRRRR"}};
+  for (const auto& row : rows) {
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = row.first;
+    ASSERT_OK(ValidateColdestTemperatureToRead(read_options));
+    for (size_t i = 0; i < row.second.size(); ++i) {
+      SCOPED_TRACE("cutoff " + std::to_string(static_cast<int>(row.first)) +
+                   " file column " + std::to_string(i));
+      ASSERT_EQ(row.second[i] == 'R',
+                ShouldReadFileWithTemperature(read_options, files[i]));
+    }
+  }
+}
+
+TEST_F(ColdestTemperatureToReadTest, IteratorSkipsColderFiles) {
+  BuildLayout(LayoutOptions());
+  const std::string full =
+      "a1=warm a2=hot b1=warm c1=unknown d1=mem m1=hot m2=hot";
+  // The expected view for each cutoff. kHot hides the warm and cold files.
+  // kWarm and colder give the full view, because the cold file only holds
+  // versions that newer files replace.
+  const std::vector<std::pair<std::optional<Temperature>, std::string>> cases =
+      {
+          {std::nullopt, full},
+          {Temperature::kHot, "a2=hot c1=unknown d1=mem m1=hot m2=hot"},
+          {Temperature::kWarm, full},
+          {Temperature::kCool, full},
+          {Temperature::kCold, full},
+          {Temperature::kIce, full},
+      };
+  // With ignore_range_deletions, the level iterator has no range tombstone
+  // iterators, so it never stops at a file boundary key as a sentinel (the
+  // largest key in a forward scan, the smallest key in a backward scan), and
+  // it moves over excluded files in one walk. Both ways are tested.
+  for (bool ignore_range_deletions : {false, true}) {
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(std::string(test_case.first.has_value()
+                                   ? temperature_to_string[*test_case.first]
+                                   : "unset") +
+                   (ignore_range_deletions ? " ignore_range_deletions" : ""));
+      ReadOptions read_options;
+      read_options.coldest_temperature_to_read = test_case.first;
+      read_options.ignore_range_deletions = ignore_range_deletions;
+      StartRecordingTableAccess();
+      {
+        std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+        ASSERT_EQ(test_case.second, Scan(iter.get(), /*backward=*/false));
+        ASSERT_EQ(test_case.second, Scan(iter.get(), /*backward=*/true));
+        iter->Seek("a15");
+        ASSERT_OK(iter->status());
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("a2", iter->key().ToString());
+        iter->SeekForPrev("b2");
+        ASSERT_OK(iter->status());
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(test_case.first == Temperature::kHot ? "a2" : "b1",
+                  iter->key().ToString());
+        // Reseek across the two L6 files.
+        iter->Seek("m0");
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ("m1", iter->key().ToString());
+        iter->Seek("a0");
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(test_case.first == Temperature::kHot ? "a2" : "a1",
+                  iter->key().ToString());
+      }
+      // Iterate bounds that fall inside file key ranges give the same view,
+      // cut to the bounds. The lower bound a15 is inside the warm and the cold
+      // file, and the upper bound m15 is inside the hot L6 file.
+      {
+        Slice lower("a15");
+        Slice upper("m15");
+        ReadOptions bounded = read_options;
+        bounded.iterate_lower_bound = &lower;
+        bounded.iterate_upper_bound = &upper;
+        std::unique_ptr<Iterator> iter(db_->NewIterator(bounded));
+        const std::string expected =
+            test_case.first == Temperature::kHot
+                ? "a2=hot c1=unknown d1=mem m1=hot"
+                : "a2=hot b1=warm c1=unknown d1=mem m1=hot";
+        ASSERT_EQ(expected, Scan(iter.get(), /*backward=*/false));
+        ASSERT_EQ(expected, Scan(iter.get(), /*backward=*/true));
+      }
+      // NewIterators() gives the same view.
+      {
+        std::vector<Iterator*> iters;
+        ASSERT_OK(db_->NewIterators(read_options, {db_->DefaultColumnFamily()},
+                                    &iters));
+        ASSERT_EQ(1, iters.size());
+        std::unique_ptr<Iterator> iter(iters[0]);
+        ASSERT_EQ(test_case.second, Scan(iter.get(), /*backward=*/false));
+      }
+      // Every included file is accessed and no excluded file is.
+      ASSERT_EQ(IncludedFiles(test_case.first), StopRecordingTableAccess());
+    }
+  }
+}
+
+TEST_F(ColdestTemperatureToReadTest, MultiScanSkipsColderFiles) {
+  BuildLayout(LayoutOptions());
+  // A cold file on L0 that both scan ranges overlap. The kHot cutoff excludes
+  // this file, and its keys are in no other file, so the scan does not return
+  // them.
+  WriteFile({{"a05", "cold"}, {"m05", "cold"}}, Temperature::kCold, 0);
+  ASSERT_EQ("2,0,0,0,1,1,2", FilesPerLevel());
+  AddLiveFilesToTemperatureMap();
+  for (bool use_async_io : {false, true}) {
+    SCOPED_TRACE(use_async_io ? "async" : "sync");
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = Temperature::kHot;
+    MultiScanArgs scan_options(BytewiseComparator());
+    scan_options.use_async_io = use_async_io;
+    // Both ranges overlap the cold L0 file. The first range also overlaps the
+    // hot L4 file, the warm L5 file and the cold L6 file. The second range
+    // also overlaps the hot L6 file.
+    scan_options.insert("a0", "b2");
+    scan_options.insert("m0", "n0");
+    StartRecordingTableAccess();
+    std::string result;
+    {
+      std::unique_ptr<MultiScan> scan = dbfull()->NewMultiScan(
+          read_options, db_->DefaultColumnFamily(), scan_options);
+      for (auto range : *scan) {
+        for (auto it : range) {
+          result += (result.empty() ? "" : " ") + it.first.ToString() + "=" +
+                    it.second.ToString();
+        }
+      }
+    }
+    const std::set<uint64_t> accessed = StopRecordingTableAccess();
+    ASSERT_EQ("a2=hot m1=hot m2=hot", result);
+    const std::set<uint64_t> included = IncludedFiles(Temperature::kHot);
+    for (uint64_t file_number : accessed) {
+      ASSERT_EQ(1, included.count(file_number)) << file_number;
+    }
+    ASSERT_FALSE(accessed.empty());
+  }
+}
+
+TEST_F(ColdestTemperatureToReadTest, PointLookups) {
+  const Options options = LayoutOptions();
+  BuildLayout(options);
+  // "a15" and "b0" are in no file. "a15" is inside the key ranges of the warm
+  // and the cold file, and "b0" only inside the key range of the warm file.
+  // "a0" and "z" are outside every file's key range.
+  const std::vector<std::string> keys = {"a0", "a1", "a15", "a2", "b0", "b1",
+                                         "c1", "d1", "m1",  "m2", "z"};
+  const std::vector<
+      std::pair<std::optional<Temperature>, std::vector<std::string>>>
+      cases = {
+          {std::nullopt,
+           {"NOT_FOUND", "warm", "NOT_FOUND", "hot", "NOT_FOUND", "warm",
+            "unknown", "mem", "hot", "hot", "NOT_FOUND"}},
+          {Temperature::kHot,
+           {"NOT_FOUND", "INCOMPLETE", "INCOMPLETE", "hot", "INCOMPLETE",
+            "INCOMPLETE", "unknown", "mem", "hot", "hot", "NOT_FOUND"}},
+          {Temperature::kWarm,
+           {"NOT_FOUND", "warm", "INCOMPLETE", "hot", "NOT_FOUND", "warm",
+            "unknown", "mem", "hot", "hot", "NOT_FOUND"}},
+          {Temperature::kCold,
+           {"NOT_FOUND", "warm", "NOT_FOUND", "hot", "NOT_FOUND", "warm",
+            "unknown", "mem", "hot", "hot", "NOT_FOUND"}},
+      };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.first.has_value()
+                     ? temperature_to_string[*test_case.first]
+                     : "unset");
+    StartRecordingTableAccess();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_EQ(test_case.second[i], GetWithCutoff(test_case.first, keys[i]))
+          << keys[i];
+    }
+    // In this layout, MultiGet gives each key the same answer as Get(). The
+    // MultiGet paths differ only in a build with coroutines (USE_COROUTINES);
+    // other builds take the sync path every time.
+    // - async_io = false: the sync path.
+    // - async_io with optimize_multiget_for_io: MultiGet reads the files of
+    //   several levels in parallel (Version::ProcessBatch()).
+    // - async_io without optimize_multiget_for_io: MultiGet reads the files
+    //   of one level in parallel. With a cutoff other than kHot, keys reach
+    //   both L6 files, so this path handles both L6 files in one batch. With
+    //   kWarm, the batch has an included file (hot) and an excluded file
+    //   (cold), and it skips the cold file.
+    //
+    // Both async_io paths run only when the file system supports async reads on
+    // this thread (FSSupportedOps::kAsyncIO). Otherwise MultiGet takes the sync
+    // path. Before they read an included file, both async_io paths can call
+    // TableCache::MultiGetFilter() for it, so the access check below also
+    // covers that call.
+    //
+    // In a build with coroutines and io_uring (USE_COROUTINES and
+    // ROCKSDB_IOURING_PRESENT), the test checks that the async_io paths ran. It
+    // does so only when the file system of options.env supports async reads on
+    // this thread. MultiGet checks this same file system. In other cases, the
+    // test checks only the answers and the accessed files. With kHot, it does
+    // not check that the one-level path ran. With kHot, the keys do not reach
+    // both L6 files, and every other level has at most one file, so that path
+    // has no files of one level to read in parallel.
+    const bool async_io_supported = CheckFSFeatureSupport(
+        options.env->GetFileSystem().get(), FSSupportedOps::kAsyncIO);
+    struct MultiGetMode {
+      bool async_io;
+      bool optimize_multiget_for_io;
+    };
+    for (const MultiGetMode& mode :
+         {MultiGetMode{false, true}, MultiGetMode{true, true},
+          MultiGetMode{true, false}}) {
+      SCOPED_TRACE(!mode.async_io                  ? "sync"
+                   : mode.optimize_multiget_for_io ? "async_io all levels"
+                                                   : "async_io one level");
+      ReadOptions read_options;
+      read_options.coldest_temperature_to_read = test_case.first;
+      read_options.async_io = mode.async_io;
+      read_options.optimize_multiget_for_io = mode.optimize_multiget_for_io;
+      const uint64_t coroutine_count =
+          TestGetTickerCount(options, MULTIGET_COROUTINE_COUNT);
+      const uint64_t multiget_filter_call_count = MultiGetFilterCallCount();
+      std::vector<Slice> key_slices(keys.begin(), keys.end());
+      std::vector<PinnableSlice> values(keys.size());
+      std::vector<Status> statuses(keys.size());
+      db_->MultiGet(read_options, db_->DefaultColumnFamily(), keys.size(),
+                    key_slices.data(), values.data(), statuses.data());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        std::string result = statuses[i].IsNotFound() ? "NOT_FOUND"
+                             : statuses[i].IsIncomplete()
+                                 ? "INCOMPLETE"
+                                 : values[i].ToString();
+        if (!statuses[i].IsNotFound() && !statuses[i].IsIncomplete()) {
+          ASSERT_OK(statuses[i]);
+        }
+        ASSERT_EQ(test_case.second[i], result) << keys[i];
+      }
+#if defined(USE_COROUTINES) && defined(ROCKSDB_IOURING_PRESENT)
+      if (async_io_supported && mode.async_io &&
+          (mode.optimize_multiget_for_io ||
+           test_case.first != Temperature::kHot)) {
+        // The async_io path ran: it called TableCache::MultiGetFilter() for at
+        // least one included file, and it read at least one file with a
+        // coroutine.
+        ASSERT_GT(MultiGetFilterCallCount(), multiget_filter_call_count);
+        ASSERT_GT(TestGetTickerCount(options, MULTIGET_COROUTINE_COUNT),
+                  coroutine_count);
+      }
+#else
+      (void)async_io_supported;
+      (void)coroutine_count;
+      (void)multiget_filter_call_count;
+#endif
+    }
+    const std::set<uint64_t> accessed = StopRecordingTableAccess();
+    ASSERT_FALSE(accessed.empty());
+    const std::set<uint64_t> included = IncludedFiles(test_case.first);
+    for (uint64_t file_number : accessed) {
+      ASSERT_EQ(1, included.count(file_number)) << file_number;
+    }
+  }
+}
+
+TEST_F(ColdestTemperatureToReadTest, RowCacheIsNotUsedForExcludedFiles) {
+  Options options = LayoutOptions();
+  options.row_cache = NewLRUCache(1 << 20);
+  BuildLayout(options);
+  // A full read puts the warm value of a1 into the row cache.
+  ASSERT_EQ("warm", GetWithCutoff(std::nullopt, "a1"));
+  ASSERT_EQ("warm", GetWithCutoff(std::nullopt, "a1"));
+  const uint64_t hits = TestGetTickerCount(options, ROW_CACHE_HIT);
+  ASSERT_GT(hits, 0);
+  ASSERT_EQ("INCOMPLETE", GetWithCutoff(Temperature::kHot, "a1"));
+  ASSERT_EQ(hits, TestGetTickerCount(options, ROW_CACHE_HIT));
+}
+
+// With a block-based table (the format this test uses), KeyMayExist() does no
+// file I/O. It reads the memtables, and it reads table data only when the data
+// is already in memory, such as blocks in the block cache. When the lookup
+// needs to read an excluded file, the lookup returns Incomplete, so
+// KeyMayExist() returns true, sets value_found to false and does not fill the
+// value.
+TEST_F(ColdestTemperatureToReadTest, KeyMayExist) {
+  Options options = LayoutOptions();
+  // DBTestBase gives ASAN builds a block cache with a capacity of 1 byte, which
+  // keeps no block. This test needs blocks to stay in the block cache, so it
+  // sets its own cache. 1 MB is far more than the few blocks of this test need.
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(1 << 20);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  BuildLayout(options);
+  // A new cold file on L0 holds k1, and no other file holds k1. The flush also
+  // moves d1 from the memtable into this file. After the flush, e1 is the only
+  // key in the memtable.
+  WriteFile({{"k1", "cold"}}, Temperature::kCold, 0);
+  ASSERT_OK(Put("e1", "mem"));
+  AddLiveFilesToTemperatureMap();
+  // Get() without a cutoff reads k1 and m1 from their files and puts their data
+  // blocks into the block cache.
+  ASSERT_EQ("cold", GetWithCutoff(std::nullopt, "k1"));
+  ASSERT_EQ("hot", GetWithCutoff(std::nullopt, "m1"));
+
+  struct Case {
+    std::optional<Temperature> cutoff;
+    std::string key;
+    bool value_found;
+    std::string value;
+  };
+  // Without a cutoff, the block cache gives the value of k1. With kWarm, the
+  // lookup stops at the excluded cold file. e1 is in the memtable, and m1 is in
+  // a hot file whose data block is in the block cache, so KeyMayExist() still
+  // returns the value of both keys with kWarm.
+  const std::vector<Case> cases = {
+      {std::nullopt, "k1", true, "cold"},
+      {Temperature::kWarm, "k1", false, "unchanged"},
+      {Temperature::kWarm, "e1", true, "mem"},
+      {Temperature::kWarm, "m1", true, "hot"},
+  };
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(std::string(test_case.cutoff.has_value()
+                                 ? temperature_to_string[*test_case.cutoff]
+                                 : "unset") +
+                 " " + test_case.key);
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = test_case.cutoff;
+    // value starts as a marker, and value_found starts as the opposite of the
+    // expected result. So the checks below fail if KeyMayExist() does not set
+    // value_found, or if it fills the value when it must not.
+    std::string value = "unchanged";
+    bool value_found = !test_case.value_found;
+    StartRecordingTableAccess();
+    ASSERT_TRUE(db_->KeyMayExist(read_options, db_->DefaultColumnFamily(),
+                                 test_case.key, &value, &value_found));
+    const std::set<uint64_t> accessed = StopRecordingTableAccess();
+    ASSERT_EQ(test_case.value_found, value_found);
+    ASSERT_EQ(test_case.value, value);
+    // Only included files are accessed.
+    const std::set<uint64_t> included = IncludedFiles(test_case.cutoff);
+    for (uint64_t file_number : accessed) {
+      ASSERT_EQ(1, included.count(file_number)) << file_number;
+    }
+  }
+
+  // With a value that has no place in the order from hot to cold, KeyMayExist()
+  // returns true without a value, even for e1, which is in the memtable. It
+  // does not access any table file.
+  for (Temperature invalid :
+       {Temperature::kUnknown, Temperature::kLastTemperature,
+        // The test checks a value with no name.
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+        static_cast<Temperature>(0x05)}) {
+    SCOPED_TRACE(static_cast<int>(invalid));
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = invalid;
+    std::string value = "unchanged";
+    bool value_found = true;
+    StartRecordingTableAccess();
+    ASSERT_TRUE(db_->KeyMayExist(read_options, db_->DefaultColumnFamily(), "e1",
+                                 &value, &value_found));
+    ASSERT_TRUE(StopRecordingTableAccess().empty());
+    ASSERT_FALSE(value_found);
+    ASSERT_EQ("unchanged", value);
+  }
+}
+
+TEST_F(ColdestTemperatureToReadTest, MergeAcrossCutoff) {
+  Options options = LayoutOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+  // The merge base is in a cold file below a merge operand in a hot file.
+  WriteFile({{"x", "base"}}, Temperature::kCold, 6);
+  ASSERT_OK(db_->SetOptions({{"default_write_temperature", "kHot"}}));
+  ASSERT_OK(Merge("x", "op"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(5);
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  ASSERT_EQ("base,op", GetWithCutoff(std::nullopt, "x"));
+  ASSERT_EQ("INCOMPLETE", GetWithCutoff(Temperature::kHot, "x"));
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  {
+    // MultiGet() also returns Incomplete instead of the operand without its
+    // base.
+    PinnableSlice value;
+    Slice key("x");
+    Status multiget_status;
+    db_->MultiGet(read_options, db_->DefaultColumnFamily(), 1, &key, &value,
+                  &multiget_status);
+    ASSERT_TRUE(multiget_status.IsIncomplete()) << multiget_status.ToString();
+  }
+  std::vector<PinnableSlice> operands(2);
+  GetMergeOperandsOptions merge_operands_options;
+  merge_operands_options.expected_max_number_of_operands = 2;
+  // This Incomplete is not the one for a too small operand array: it has no
+  // subcode and leaves number_of_operands as it was.
+  int number_of_operands = 7;
+  Status s = db_->GetMergeOperands(
+      read_options, db_->DefaultColumnFamily(), "x", operands.data(),
+      &merge_operands_options, &number_of_operands);
+  ASSERT_TRUE(s.IsIncomplete()) << s.ToString();
+  ASSERT_EQ(Status::kNone, s.subcode());
+  ASSERT_EQ(7, number_of_operands);
+  // The iterator gives the documented partial view: the operand without its
+  // base.
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  ASSERT_EQ("x=op", Scan(iter.get(), /*backward=*/false));
+}
+
+TEST_F(ColdestTemperatureToReadTest, ColdFileAboveHotFile) {
+  DestroyAndReopen(LayoutOptions());
+  // A cold file on L5 deletes keys x and y of a hot file on L6. With kHot,
+  // Get() needs the cold file for x and y, so it returns Incomplete. The option
+  // comment says that a file colder than the cutoff above the last level can
+  // make an iterator show deleted keys, so the iterator shows x and y.
+  WriteFile({{"x", "v"}, {"y", "v"}, {"z", "v"}}, Temperature::kHot, 6);
+  ASSERT_OK(db_->SetOptions({{"default_write_temperature", "kCold"}}));
+  ASSERT_OK(Delete("x"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "y", "z"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(5);
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  for (const char* key : {"x", "y"}) {
+    ASSERT_EQ("NOT_FOUND", GetWithCutoff(std::nullopt, key));
+    ASSERT_EQ("INCOMPLETE", GetWithCutoff(Temperature::kHot, key));
+  }
+  // z is the exclusive end of the range deletion. So the largest internal key
+  // of the cold L5 file is the end key at z, with sequence number
+  // kMaxSequenceNumber. For the same user key, a larger sequence number sorts
+  // first, so this key sorts before the lookup key for z. At L1 and below, the
+  // file search skips a file whose largest internal key sorts before the lookup
+  // key. So it does not select the L5 file, and Get() reads the hot L6 file.
+  ASSERT_EQ("v", GetWithCutoff(Temperature::kHot, "z"));
+  ReadOptions read_options;
+  std::unique_ptr<Iterator> full_iter(db_->NewIterator(read_options));
+  ASSERT_EQ("z=v", Scan(full_iter.get(), /*backward=*/false));
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  ASSERT_EQ("x=v y=v z=v", Scan(iter.get(), /*backward=*/false));
+}
+
+TEST_F(ColdestTemperatureToReadTest, RangeDeletionAboveExcludedFile) {
+  Options options = LayoutOptions();
+  DestroyAndReopen(options);
+  // k5 is only in a cold L6 file. A range deletion in the memtable covers it.
+  WriteFile({{"k5", "cold"}}, Temperature::kCold, 6);
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "k0", "k9"));
+  ASSERT_EQ("NOT_FOUND", GetWithCutoff(std::nullopt, "k5"));
+  // Get() stops at the range deletion, before it reaches the cold file.
+  ASSERT_EQ("NOT_FOUND", GetWithCutoff(Temperature::kHot, "k5"));
+  // MultiGet() goes on to the cold file, so it returns Incomplete. Both
+  // answers are allowed by the option comment.
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  Slice key("k5");
+  PinnableSlice value;
+  Status s;
+  db_->MultiGet(read_options, db_->DefaultColumnFamily(), 1, &key, &value, &s);
+  ASSERT_TRUE(s.IsIncomplete()) << s.ToString();
+}
+
+TEST_F(ColdestTemperatureToReadTest, NoRangeConversion) {
+  Options options = LayoutOptions();
+  options.min_tombstones_for_range_conversion = 2;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Delete("a1"));
+  ASSERT_OK(Delete("a2"));
+  ASSERT_OK(Delete("a3"));
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    iter->Seek("a");
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("k", iter->key().ToString());
+  }
+  ASSERT_EQ(0,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+  // The same scan without the cutoff converts the deletes.
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->Seek("a");
+    ASSERT_OK(iter->status());
+  }
+  ASSERT_EQ(1,
+            TestGetTickerCount(options, READ_PATH_RANGE_TOMBSTONES_INSERTED));
+}
+
+TEST_F(ColdestTemperatureToReadTest, RefreshKeepsCutoff) {
+  DestroyAndReopen(LayoutOptions());
+  WriteFile({{"a", "hot"}}, Temperature::kHot, 6);
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  // A new cold file on L0, which Refresh() adds to the iterator's view.
+  WriteFile({{"b", "cold"}}, Temperature::kCold, 0);
+  ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel());
+  AddLiveFilesToTemperatureMap();
+  StartRecordingTableAccess();
+  ASSERT_OK(iter->Refresh());
+  ASSERT_EQ("a=hot", Scan(iter.get(), /*backward=*/false));
+  ASSERT_EQ(IncludedFiles(Temperature::kHot), StopRecordingTableAccess());
+  ASSERT_EQ(1, IncludedFiles(Temperature::kHot).size());
+}
+
+TEST_F(ColdestTemperatureToReadTest, RejectsInvalidUses) {
+  BuildLayout(LayoutOptions());
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+  // Values with no place in the order from hot to cold.
+  for (Temperature invalid :
+       {Temperature::kUnknown, Temperature::kLastTemperature,
+        // The test checks a value with no name.
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+        static_cast<Temperature>(0x05)}) {
+    SCOPED_TRACE(static_cast<int>(invalid));
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = invalid;
+    std::string value;
+    Status s = db_->Get(read_options, "a1", &value);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    ASSERT_NE(std::string::npos, s.ToString().find("order from hot to cold"));
+    PinnableSlice pinnable;
+    Slice key("a1");
+    db_->MultiGet(read_options, cf, 1, &key, &pinnable, &s);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    // The MultiGet() that takes a column family for each key.
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        db_->MultiGet(read_options, {cf}, {key}, &values);
+    ASSERT_TRUE(statuses[0].IsInvalidArgument()) << statuses[0].ToString();
+    // MultiGet() goes through the MultiGetCommon() for many column families.
+    // MultiGetEntity() with one column family goes through
+    // MultiGetWithCallbackImpl() instead, which has its own check.
+    PinnableWideColumns columns;
+    db_->MultiGetEntity(read_options, cf, 1, &key, &columns, &s);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    ASSERT_TRUE(iter->status().IsInvalidArgument())
+        << iter->status().ToString();
+    std::vector<Iterator*> iters;
+    s = db_->NewIterators(read_options, {cf}, &iters);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  }
+  // A tailing iterator does not check file temperatures.
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  read_options.tailing = true;
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    ASSERT_TRUE(iter->status().IsNotSupported()) << iter->status().ToString();
+    ASSERT_NE(std::string::npos,
+              iter->status().ToString().find("without the temperature check"));
+  }
+  std::vector<Iterator*> iters;
+  Status s = db_->NewIterators(read_options, {cf}, &iters);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+}
+
+TEST_F(ColdestTemperatureToReadTest, ReadOnlyAndCompactedDB) {
+  Options options = LayoutOptions();
+  BuildLayout(options);
+  ASSERT_OK(Flush());
+  // DBImplReadOnly applies the cutoff like DBImpl.
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ("INCOMPLETE", GetWithCutoff(Temperature::kHot, "a1"));
+  ASSERT_EQ("hot", GetWithCutoff(Temperature::kHot, "a2"));
+  {
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = Temperature::kHot;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    ASSERT_EQ("a2=hot c1=unknown d1=mem m1=hot m2=hot",
+              Scan(iter.get(), /*backward=*/false));
+    read_options.coldest_temperature_to_read = Temperature::kUnknown;
+    std::string value;
+    Status s = db_->Get(read_options, "a1", &value);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    iter.reset(db_->NewIterator(read_options));
+    ASSERT_TRUE(iter->status().IsInvalidArgument())
+        << iter->status().ToString();
+    std::vector<Iterator*> iters;
+    s = db_->NewIterators(read_options, {db_->DefaultColumnFamily()}, &iters);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  }
+
+  // After a full compaction, a read-only reopen with max_open_files = -1 opens
+  // this DB as a CompactedDBImpl. Its Get() and MultiGet() do not check file
+  // temperatures, so they return NotSupported when coldest_temperature_to_read
+  // is set.
+  Reopen(options);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  options.max_open_files = -1;
+  ASSERT_OK(ReadOnlyReopen(options));
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  std::string value;
+  Status s = db_->Get(read_options, "a1", &value);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_NE(std::string::npos, s.ToString().find("do not check"));
+  PinnableSlice pinnable;
+  Slice key("a1");
+  db_->MultiGet(read_options, db_->DefaultColumnFamily(), 1, &key, &pinnable,
+                &s);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ("warm", GetWithCutoff(std::nullopt, "a1"));
+}
+
+TEST_F(ColdestTemperatureToReadTest, TransactionDBIteratorsValidateCutoff) {
+  Options options = LayoutOptions();
+  for (TxnDBWritePolicy policy : {WRITE_PREPARED, WRITE_UNPREPARED}) {
+    SCOPED_TRACE(static_cast<int>(policy));
+    Close();
+    ASSERT_OK(DestroyDB(dbname_, options));
+    TransactionDBOptions txn_db_options;
+    txn_db_options.write_policy = policy;
+    TransactionDB* txn_db = nullptr;
+    ASSERT_OK(TransactionDB::Open(options, txn_db_options, dbname_, &txn_db));
+    std::unique_ptr<TransactionDB> txn_db_guard(txn_db);
+    ASSERT_OK(txn_db->Put(WriteOptions(), "a", "v"));
+    ReadOptions read_options;
+    read_options.coldest_temperature_to_read = Temperature::kUnknown;
+    std::unique_ptr<Iterator> iter(txn_db->NewIterator(read_options));
+    ASSERT_TRUE(iter->status().IsInvalidArgument())
+        << iter->status().ToString();
+    std::vector<Iterator*> iters;
+    if (policy == WRITE_PREPARED) {
+      Status s = txn_db->NewIterators(read_options,
+                                      {txn_db->DefaultColumnFamily()}, &iters);
+      ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    }
+    // A transaction's iterator reads the DB through its own path.
+    {
+      std::unique_ptr<Transaction> txn(
+          txn_db->BeginTransaction(WriteOptions()));
+      std::unique_ptr<Iterator> txn_iter(txn->GetIterator(read_options));
+      ASSERT_TRUE(txn_iter->status().IsInvalidArgument())
+          << txn_iter->status().ToString();
+    }
+    read_options.coldest_temperature_to_read = Temperature::kHot;
+    iter.reset(txn_db->NewIterator(read_options));
+    iter->SeekToFirst();
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("a", iter->key().ToString());
+  }
+}
+
+TEST_F(ColdestTemperatureToReadTest, SecondaryDB) {
+  Options options = LayoutOptions();
+  BuildLayout(options);
+  ASSERT_OK(Flush());
+  // RocksDB recommends max_open_files = -1 for a secondary instance, so it
+  // keeps all table files open while the primary deletes obsolete files.
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  std::unique_ptr<DB> secondary;
+  ASSERT_OK(DB::OpenAsSecondary(secondary_options, dbname_,
+                                dbname_ + "_secondary", &secondary));
+  ReadOptions read_options;
+  read_options.coldest_temperature_to_read = Temperature::kHot;
+  std::string value;
+  Status s = secondary->Get(read_options, "a1", &value);
+  ASSERT_TRUE(s.IsIncomplete()) << s.ToString();
+  ASSERT_OK(secondary->Get(read_options, "a2", &value));
+  ASSERT_EQ("hot", value);
+  {
+    std::unique_ptr<Iterator> iter(secondary->NewIterator(read_options));
+    ASSERT_EQ("a2=hot c1=unknown d1=mem m1=hot m2=hot",
+              Scan(iter.get(), /*backward=*/false));
+  }
+  read_options.coldest_temperature_to_read = Temperature::kUnknown;
+  s = secondary->Get(read_options, "a1", &value);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  std::unique_ptr<Iterator> iter(secondary->NewIterator(read_options));
+  ASSERT_TRUE(iter->status().IsInvalidArgument()) << iter->status().ToString();
+  std::vector<Iterator*> iters;
+  s = secondary->NewIterators(read_options, {secondary->DefaultColumnFamily()},
+                              &iters);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  iter.reset();
+  secondary.reset();
+  ASSERT_OK(DestroyDB(dbname_ + "_secondary", secondary_options));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

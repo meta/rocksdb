@@ -86,6 +86,67 @@ class ManifestTailer;
 class FilePickerMultiGet;
 class MultiScanArgs;
 
+// ReadOptions::coldest_temperature_to_read lets a read skip table files that
+// are colder than a cutoff. These helpers hold its rules, so every read path
+// applies the same ones.
+//
+// Returns the place of `temperature` in the order from hot to cold: 1 for
+// kHot, 2 for kWarm, 3 for kCool, 4 for kCold and 5 for kIce. Returns 0 for
+// kUnknown, kLastTemperature and values that have no name. The order is written
+// out here instead of comparing the enum values. This way a value with no name
+// gets rank 0 and is always read, like kUnknown. For example, a later release
+// can add a tier between two names, and this release then finds the new value
+// in the MANIFEST. This release does not know where that tier sits in the
+// order, and reading the file is always safe, while skipping it could hide
+// data. The switch has no default case, so the compiler warns here when a new
+// temperature is added.
+inline int TemperatureRankForRead(Temperature temperature) {
+  switch (temperature) {
+    case Temperature::kHot:
+      return 1;
+    case Temperature::kWarm:
+      return 2;
+    case Temperature::kCool:
+      return 3;
+    case Temperature::kCold:
+      return 4;
+    case Temperature::kIce:
+      return 5;
+    case Temperature::kUnknown:
+    case Temperature::kLastTemperature:
+      return 0;
+  }
+  return 0;
+}
+
+// Returns true when a read with `read_options` reads a table file with
+// temperature `file_temperature`: when the cutoff is unset, or when the file
+// is not colder than the cutoff. A file with kUnknown or kLastTemperature
+// temperature, or with a value that has no name, has rank 0, which is below the
+// rank of every valid cutoff, so it is always read. Callers check the cutoff
+// with ValidateColdestTemperatureToRead() first.
+inline bool ShouldReadFileWithTemperature(const ReadOptions& read_options,
+                                          Temperature file_temperature) {
+  return !read_options.coldest_temperature_to_read.has_value() ||
+         TemperatureRankForRead(file_temperature) <=
+             TemperatureRankForRead(*read_options.coldest_temperature_to_read);
+}
+
+// Returns InvalidArgument when ReadOptions::coldest_temperature_to_read is set
+// to a value that is not kHot, kWarm, kCool, kCold or kIce. It is inline, so a
+// read with the option unset pays only for the has_value() test.
+inline Status ValidateColdestTemperatureToRead(
+    const ReadOptions& read_options) {
+  if (read_options.coldest_temperature_to_read.has_value() &&
+      TemperatureRankForRead(*read_options.coldest_temperature_to_read) == 0) {
+    return Status::InvalidArgument(
+        "ReadOptions::coldest_temperature_to_read must be kHot, kWarm, kCool, "
+        "kCold or kIce, because only these temperatures have an order from "
+        "hot to cold");
+  }
+  return Status::OK();
+}
+
 // The OPTIONS publication state recovered from a MANIFEST.
 struct OptionsFileManifestState {
   uint64_t committed_options_file_number = 0;
@@ -1346,6 +1407,21 @@ class Version {
       std::unordered_map<uint64_t, BlobReadContexts>& blob_ctxs,
       TableCache::TypedHandle* table_handle, uint64_t& num_filter_read,
       uint64_t& num_index_read, uint64_t& num_sst_read);
+
+  // The status message of a point lookup that needs to read a file that
+  // ReadOptions::coldest_temperature_to_read excludes.
+  static constexpr const char* kExcludedFileNeeded =
+      "The lookup needs a table file that "
+      "ReadOptions::coldest_temperature_to_read excludes";
+
+  // Sets status Incomplete for every key of `file_range` and marks the keys
+  // done, for a file that ReadOptions::coldest_temperature_to_read excludes.
+  // So, as in Get(), a key gets Incomplete when the file search returns an
+  // excluded file for it. Get() and MultiGet() can still differ for a key that
+  // a range deletion covers: Get() does not read the levels below the range
+  // deletion, while MultiGet() continues to read them and can return
+  // Incomplete.
+  static void MarkKeysIncompleteForExcludedFile(MultiGetRange file_range);
 
 #ifdef USE_COROUTINES
   // MultiGet using async IO to read data blocks from SST files in parallel

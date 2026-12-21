@@ -2598,6 +2598,115 @@ struct ReadOptions {
 
   // EXPERIMENTAL
   //
+  // Background: a column family can keep its table files on storage tiers of
+  // different speed, by file temperature (Temperature in types.h). For
+  // example, hot keys stay on fast storage and cold keys go to slow storage on
+  // the last level (see last_level_temperature and
+  // CompactionFilter::OutputPlacementMode::kByUserKey). This option lets a
+  // read use only the faster tiers.
+  //
+  // When set, this read does not access table files that are colder than this
+  // temperature (the cutoff). Below, such a file is an excluded file, and every
+  // other table file is an included file. For an excluded file, the read does
+  // no table open, row cache lookup, filter block, index, data or range
+  // tombstone read, and the read is not counted in the file's sampled read
+  // statistics (SstFileMetaData::num_reads_sampled). The order from hot to cold
+  // is kHot, kWarm, kCool, kCold, kIce, and a file is included when its
+  // temperature is this value or hotter. The check uses the temperature
+  // recorded for each file in the MANIFEST. It does not use
+  // default_temperature, which only changes the temperature that read
+  // accounting (statistics, perf context and listeners) reports. Files with
+  // kUnknown or kLastTemperature temperature, or with a value that has no
+  // name, are always included. This option does not filter memtables.
+  // ReadOptions::read_tier can still skip them: with kPersistedTier, Get() and
+  // MultiGet() can skip the memtables after writes with the WAL disabled. Blob
+  // files have no temperature, so the option does not skip them: a read can
+  // fetch a blob value that the memtable or an included file refers to.
+  //
+  // With max_open_files = -1, RocksDB keeps every table file open. It opens the
+  // files at DB open (in the background with open_files_async) and when a flush
+  // or compaction adds them. So the saving is mostly the data block reads, and
+  // the index and filter reads that are not already in memory.
+  //
+  // Point lookups (Get(), GetEntity(), MultiGet(), MultiGetEntity() and the
+  // other forms of these calls, GetMergeOperands(), KeyMayExist()) and
+  // iterators honor this option, except the unsupported cases listed under
+  // Default. VerifyChecksum(), VerifyFileChecksums() and
+  // GetPropertiesOfTables() ignore it.
+  //
+  // Point lookups: a lookup reads the memtables, then table files from newest
+  // to oldest. Its file search selects the files to read. It selects only files
+  // whose key range contains the key, with one exception in the first item
+  // below. When the lookup needs to read an excluded file, it returns
+  // Status::Incomplete for that key instead. So a key that gets OK or NotFound
+  // did not need an excluded file. For such a key, if the same lookup without
+  // this option, at the same moment, would also return OK or NotFound, the two
+  // lookups return the same result. Details:
+  // - When only L0 has table files, and it has at most 3 of them, the file
+  //   search selects every L0 file without checking key ranges. So a lookup can
+  //   return Incomplete for a key outside the key range of an excluded L0 file.
+  // - For a key that a range deletion in the memtable or in an included file
+  //   covers, Get() does not read the levels below the range deletion, so
+  //   excluded files there cannot make it return Incomplete. When the range
+  //   deletion is in a file below L0, an excluded next file of that level can
+  //   still make Get() return Incomplete, because the versions of the key can
+  //   continue there. MultiGet(), MultiGetEntity() and GetEntity() with
+  //   attribute groups can continue to read the levels below and return
+  //   Incomplete for such a key, when an excluded file there has a key range
+  //   that contains the key.
+  // - For GetMergeOperands(), this Incomplete has no subcode and does not set
+  //   *number_of_operands. The Incomplete for an operand array that is too
+  //   small has subcode KMergeOperandsInsufficientCapacity, so check subcode()
+  //   before you resize the array and retry.
+  // - KeyMayExist() returns true and sets *value_found to false.
+  //
+  // Iterators (NewIterator, NewIterators, MultiScan): an iterator merges the
+  // memtables and the included files only, so it is a partial view. It misses
+  // every key whose versions are all in excluded files, and it merges the merge
+  // operands in included files without the older operands and the base value in
+  // excluded files. It can also miss a newer version, a deletion or a range
+  // deletion in an excluded file; such a deletion can still take effect when
+  // another iterator has converted deletions into a range deletion in the
+  // memtable (see min_tombstones_for_range_conversion). So it can return an
+  // older value of a key or a key that was deleted, and it can skip a key that
+  // exists. When, for every key, its entries in excluded files, including range
+  // deletions that cover it, are older than its entries in included files, no
+  // excluded file holds a newer version, deletion or range deletion of the key.
+  // With num_levels > 1, excluding only last-level files gives this layout, for
+  // example when last_level_temperature is colder than the cutoff, and every
+  // file above the last level was written with a default_write_temperature that
+  // is kUnknown (the default) or not colder than the cutoff. These can break
+  // it: universal compaction with num_levels = 1, where every compaction output
+  // is a last-level file and can be newer than an older flush output; a file
+  // colder than the cutoff above the last level, for example from
+  // DB::CompactFiles() with CompactionOptions::output_temperature_override,
+  // from ingestion or import of a file with a cold temperature, from a
+  // default_write_temperature colder than the cutoff, or from
+  // experimental::UpdateManifestForFilesState. An iterator with this option set
+  // does not convert deletions into a range deletion itself.
+  //
+  // Default: unset, which reads every file. With a value other than kHot,
+  // kWarm, kCool, kCold or kIce, a DB method that honors this option and
+  // reports a Status fails, with InvalidArgument when all other arguments are
+  // valid. KeyMayExist() has no Status to return, so with such a value it
+  // returns true and sets *value_found to false. When DB::OpenForReadOnly()
+  // opens the DB as a fully compacted DB, Get() and MultiGet(), also their
+  // WithMetadata and async forms, do not support this option. With any set
+  // value, even an invalid one, they fail, with NotSupported when all other
+  // arguments are valid. Other reads, except tailing iterators, apply the
+  // option. A tailing iterator with a valid value of this option fails, with
+  // NotSupported when all other arguments are valid. NewIterator() reports
+  // these errors in status() of the returned iterator, and NewIterators()
+  // returns them. Some iterators ignore the tailing flag and apply the option
+  // instead: the iterators of a DB that DB::OpenForReadOnly() opens but that is
+  // not a fully compacted DB; the iterators of the legacy stacked BlobDB; and
+  // the iterators from TransactionDB::NewIterator() and
+  // Transaction::GetIterator() with the WRITE_PREPARED or WRITE_UNPREPARED
+  // write policy.
+  std::optional<Temperature> coldest_temperature_to_read;
+
+  // EXPERIMENTAL
+  //
   // An opaque, non-owning context passed to all table implementations for this
   // read. RocksDB does not interpret, manage, or synchronize access to this
   // context. It is intended to let external table implementations consume

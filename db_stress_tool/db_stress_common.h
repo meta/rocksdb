@@ -86,6 +86,7 @@ DECLARE_bool(read_only);
 DECLARE_bool(merge_before_compaction_filter);
 DECLARE_uint32(merge_before_filter_change_one_in);
 DECLARE_uint32(compaction_filter_placement_by_key);
+DECLARE_uint32(coldest_temperature_to_read_one_in);
 DECLARE_bool(merge_before_filter_remove_deleted);
 DECLARE_int64(max_key);
 DECLARE_double(hot_key_alpha);

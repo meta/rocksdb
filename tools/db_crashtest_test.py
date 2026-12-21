@@ -229,6 +229,9 @@ class DBCrashTestTest(unittest.TestCase):
                     self.assertGreaterEqual(finalized["num_levels"], 3)
                     self.assertEqual(0, finalized["enable_blob_files"])
                     self.assertEqual(0, finalized["user_timestamp_size"])
+                    self.assertIn(
+                        finalized["coldest_temperature_to_read_one_in"], (10, 100)
+                    )
 
     def test_merge_before_filter_profile_selection_and_snapshots(self):
         db_crashtest = self.load_db_crashtest()

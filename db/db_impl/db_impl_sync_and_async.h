@@ -174,6 +174,13 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
         "Newer-version metadata is not supported with a read callback");
   }
 
+  {
+    const Status s = ValidateColdestTemperatureToRead(read_options);
+    if (!s.ok()) {
+      CO_RETURN s;
+    }
+  }
+
   if (read_options.timestamp) {
     const Status s = FailIfTsMismatchCf(get_impl_options.column_family,
                                         *(read_options.timestamp));
@@ -758,6 +765,13 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
  std::vector<uint8_t>* newer_version_present, const bool sorted_input) {
   if (num_keys == 0) {
     CO_RETURN;
+  }
+  {
+    const Status s = ValidateColdestTemperatureToRead(read_options);
+    if (!s.ok()) {
+      std::fill_n(statuses, num_keys, s);
+      CO_RETURN;
+    }
   }
   bool should_fail = false;
   for (size_t i = 0; i < num_keys; ++i) {
