@@ -1217,5 +1217,17 @@ extern const ReadOptionsNoIo kReadOptionsNoIo;
 
 extern const std::string kUnitTestDbId;
 
+// Runs the tests that `gtest_filter` selects in a new process of this test
+// binary, with this process's environment without its gtest settings (the
+// GTEST_* variables, such as those of sharding) and with `env_var`
+// ("NAME=value") added, and waits for it. Returns OK if KillThisProcess()
+// ended it, NotSupported if child processes are not supported (only Linux
+// is), and an error otherwise.
+Status RunKilledTestsInChildProcess(const std::string& gtest_filter,
+                                    const std::string& env_var);
+
+// Terminates this process at once, as a crash would.
+[[noreturn]] void KillThisProcess();
+
 }  // namespace test
 }  // namespace ROCKSDB_NAMESPACE
