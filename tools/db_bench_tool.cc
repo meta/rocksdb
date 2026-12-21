@@ -1060,6 +1060,10 @@ DEFINE_bool(blob_direct_write_v2,
             ROCKSDB_NAMESPACE::Options().blob_direct_write_v2,
             "Sets DB option blob_direct_write_v2.");
 
+DEFINE_uint64(max_blog_wal_file_size,
+              ROCKSDB_NAMESPACE::Options().max_blog_wal_file_size,
+              "Sets DB option max_blog_wal_file_size.");
+
 DEFINE_bool(use_blog_format_for_blobs, false,
             "Use blog file format for new blob files.");
 
@@ -6022,6 +6026,7 @@ class Benchmark {
     options.blog_wal_streaming_compression =
         FLAGS_blog_wal_streaming_compression;
     options.blob_direct_write_v2 = FLAGS_blob_direct_write_v2;
+    options.max_blog_wal_file_size = FLAGS_max_blog_wal_file_size;
     options.use_blog_format_for_blobs = FLAGS_use_blog_format_for_blobs;
     // Parse blog_checksum via the options string system.
     {

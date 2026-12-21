@@ -345,6 +345,8 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
 
   max_total_wal_size_.store(mutable_db_options_.max_total_wal_size,
                             std::memory_order_relaxed);
+  max_blog_wal_file_size_.StoreRelaxed(
+      mutable_db_options_.max_blog_wal_file_size);
   if (write_buffer_manager_) {
     wbm_stall_.reset(new WBMStallInterface());
   }
@@ -2540,6 +2542,7 @@ Status DBImpl::SetDBOptions(
         max_total_wal_size_.store(new_options.max_total_wal_size,
                                   std::memory_order_release);
       }
+      max_blog_wal_file_size_.StoreRelaxed(new_options.max_blog_wal_file_size);
       if (s.ok()) {
         if (new_options.stats_persist_period_sec == 0) {
           s = periodic_task_scheduler_.Unregister(

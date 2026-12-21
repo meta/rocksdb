@@ -568,6 +568,12 @@ default_params = {
     "use_blog_format_for_wals": lambda: random.choice([0, 1]),
     "blog_wal_streaming_compression": lambda: random.choice([0, 1]),
     "blob_direct_write_v2": lambda: random.choice([0, 0, 0, 1]),
+    # Mostly small caps, which switch memtables every few write groups.
+    # Ignored without blob_direct_write_v2.
+    "max_blog_wal_file_size": lambda: random.choice(
+        [0, 16 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024]
+        + [1024 * 1024 * 1024]
+    ),
     "use_blog_format_for_blobs": lambda: random.choice([0, 1]),
     "blog_checksum": lambda: random.choice(
         ["kNoChecksum", "kCRC32c", "kxxHash", "kxxHash64", "kXXH3"]

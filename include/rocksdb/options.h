@@ -1807,6 +1807,49 @@ struct DBOptions {
   // file, and does not resolve values in WALs not flushed yet.
   bool blob_direct_write_v2 = false;
 
+  // EXPERIMENTAL: Size cap for the active WAL of `blob_direct_write_v2`.
+  // Memtables hold only small BlobIndex entries for separated values, so
+  // `write_buffer_size` alone would let a WAL, and the blob file it becomes at
+  // flush, grow many times larger than the memtable. Once the active WAL
+  // reaches this many bytes, the next write switches the memtable of every
+  // column family whose memtable is not empty (which includes every column
+  // family with data in the active WAL; with `atomic_flush`, the atomic-flush
+  // column family set), so that writes go to a new WAL, and schedules their
+  // flush with `FlushReason::kWalFull`. If no memtable holds data, the default
+  // column family's memtable is switched. An active WAL therefore stops growing
+  // at about this size plus one write group (the batches that one leader thread
+  // writes to the WAL together, usually at most
+  // `max_write_batch_group_size_bytes`, or one larger WriteBatch), unless an
+  // earlier trigger (`write_buffer_size`, `max_total_wal_size`, the write
+  // buffer manager) switched memtables first. The flushes are subject to the
+  // usual write stall conditions (`max_write_buffer_number`, L0 file counts).
+  //
+  // The cap bounds how much of the active WAL a crash replays (up to about
+  // the cap) and the size of each blob file a WAL becomes. A larger cap means
+  // fewer flushes, so less L0 and compaction work. For separated values a
+  // flush writes keys and blob indexes, without copying the values; inline
+  // values (smaller than `min_blob_size`) are written as usual. With a small
+  // cap, frequent flushes can rewrite L1 often in a large DB. The default,
+  // 1 GiB, is 4x the default `blob_file_size`, so these blob files are larger
+  // than those written by flush, compaction and garbage collection, which
+  // makes blob garbage collection coarser.
+  //
+  // Multiple column families: `max_total_wal_size` counts the whole WAL, blob
+  // records included, and with more than one column family it can switch
+  // WALs before this cap is reached. When `max_total_wal_size` is 0, its
+  // automatic limit is 4 times the sum of `write_buffer_size *
+  // max_write_buffer_number` over all column families (1 GiB for two column
+  // families with default options). To rely on this cap with several column
+  // families, raise `max_total_wal_size` along with it.
+  //
+  // 0 means no cap. Ignored when `blob_direct_write_v2` is false, and during
+  // WAL replay at DB::Open.
+  //
+  // Dynamically changeable through SetDBOptions(); the new value applies from
+  // the next write on, which switches memtables first if the active WAL
+  // has already reached it.
+  uint64_t max_blog_wal_file_size = 1024 * 1024 * 1024;
+
   // If true, new blob files use the blog file format instead of the legacy
   // blob log format. The blog format provides context checksums and a
   // unified file structure shared with WAL. Existing legacy blob files are

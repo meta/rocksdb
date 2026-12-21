@@ -10306,6 +10306,15 @@ unsigned char rocksdb_options_get_blob_direct_write_v2(rocksdb_options_t* opt) {
   return opt->rep.blob_direct_write_v2;
 }
 
+void rocksdb_options_set_max_blog_wal_file_size(rocksdb_options_t* opt,
+                                                uint64_t v) {
+  opt->rep.max_blog_wal_file_size = v;
+}
+
+uint64_t rocksdb_options_get_max_blog_wal_file_size(rocksdb_options_t* opt) {
+  return opt->rep.max_blog_wal_file_size;
+}
+
 void rocksdb_options_set_use_blog_format_for_blobs(rocksdb_options_t* opt,
                                                    unsigned char v) {
   opt->rep.use_blog_format_for_blobs = v;

@@ -3501,6 +3501,21 @@ class DBImpl : public DB
   // REQUIRES: mutex locked and in write thread.
   Status HandleWriteBufferManagerFlush(WriteContext* write_context);
 
+  // True when the current WAL is a blog WAL file that writes have filled to
+  // max_blog_wal_file_size. REQUIRES: in write thread.
+  bool BlogWalFileFull() const {
+    if (!immutable_db_options_.blob_direct_write_v2) {
+      return false;
+    }
+    const uint64_t cap = max_blog_wal_file_size_.LoadRelaxed();
+    return cap > 0 && cur_wal_file_size_ >= cap;
+  }
+
+  // Switches memtables so that writes go to a new WAL, for
+  // max_blog_wal_file_size.
+  // REQUIRES: mutex locked and in write thread.
+  Status SwitchFullBlogWal(WriteContext* write_context);
+
   // Column families and memory eligible for a WriteBufferManager flush.
   struct FlushableCFs {
     ColumnFamilyData* largest = nullptr;  // most reclaimable memtable memory
@@ -4435,6 +4450,11 @@ class DBImpl : public DB
   // comment there).
   SequenceNumber next_seq_after_last_wal_record_ = 0;
 
+  // With blob_direct_write_v2, the size of the current WAL file as of the
+  // last WriteToWAL() into it; 0 until then, and always 0 without
+  // blob_direct_write_v2. Same synchronization as wal_empty_.
+  uint64_t cur_wal_file_size_ = 0;
+
   // Protected by wal_write_mutex_.
   bool wal_dir_synced_ = false;
 
@@ -4987,6 +5007,8 @@ class DBImpl : public DB
 
   bool wal_in_db_path_ = false;
   std::atomic<uint64_t> max_total_wal_size_;
+  // mutable_db_options_.max_blog_wal_file_size, readable without mutex_.
+  RelaxedAtomic<uint64_t> max_blog_wal_file_size_{0};
 
   BlobFileCompletionCallback blob_callback_;
 

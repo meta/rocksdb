@@ -6,6 +6,7 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <optional>
@@ -2603,6 +2604,17 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
     status = ScheduleFlushes(write_context);
   }
 
+  // After the other triggers and before the stall checks: a memtable switch
+  // by an earlier trigger already moved writes to a new WAL and reset
+  // cur_wal_file_size_ to 0 in SwitchMemtableImpl(), preventing a double
+  // switch; running before the stall checks lets the write stall if this
+  // switch pushes memtable or L0 counts over the limit.
+  if (UNLIKELY(status.ok() && BlogWalFileFull())) {
+    InstrumentedMutexLock l(&mutex_);
+    WaitForPendingWrites();
+    status = SwitchFullBlogWal(write_context);
+  }
+
   PERF_TIMER_STOP(write_scheduling_flushes_compactions_time);
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
 
@@ -2763,6 +2775,9 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
   wals_total_size_.FetchAddRelaxed(log_entry.size());
   wal_file_number_size.AddSize(*log_size);
   wal_empty_ = false;
+  if (immutable_db_options_.blob_direct_write_v2) {
+    cur_wal_file_size_ = log_writer->file()->GetFileSize();
+  }
 
   return io_s;
 }
@@ -3338,6 +3353,93 @@ Status DBImpl::HandleWriteBufferManagerFlush(WriteContext* write_context) {
     RefreshFlushableMemAccounting();
   }
   if (status.ok()) {
+    MaybeScheduleFlushOrCompaction();
+  }
+  return status;
+}
+
+Status DBImpl::SwitchFullBlogWal(WriteContext* write_context) {
+  mutex_.AssertHeld();
+  assert(write_context != nullptr);
+  // blob_direct_write_v2 is rejected together with two_write_queues.
+  assert(!two_write_queues_);
+  assert(!wal_empty_);
+  TEST_SYNC_POINT("DBImpl::SwitchFullBlogWal");
+
+  // Switch the memtable of every non-dropped column family whose memtable is
+  // not empty (which includes every column family with data in the active
+  // WAL), or with atomic_flush the atomic-flush column family set. If no
+  // memtable holds data (the WAL holds only records that skip the memtable),
+  // the default column family's memtable is switched anyway: a memtable switch
+  // is what moves writes to a new WAL.
+  autovector<ColumnFamilyData*> cfds;
+  if (immutable_db_options_.atomic_flush) {
+    SelectColumnFamiliesForAtomicFlush(&cfds);
+  } else {
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() && !cfd->mem()->IsEmpty()) {
+        cfds.push_back(cfd);
+      }
+    }
+  }
+  autovector<ColumnFamilyData*> cfds_to_switch;
+  for (ColumnFamilyData* cfd : cfds) {
+    if (!cfd->mem()->IsEmpty()) {
+      cfds_to_switch.push_back(cfd);
+    }
+  }
+  if (cfds_to_switch.empty()) {
+    ColumnFamilyData* const default_cfd = default_cf_handle_->cfd();
+    cfds_to_switch.push_back(default_cfd);
+    if (std::find(cfds.begin(), cfds.end(), default_cfd) == cfds.end()) {
+      cfds.push_back(default_cfd);
+    }
+  }
+
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "Switching memtables of %" ROCKSDB_PRIszt
+                 " column families: WAL #%" PRIu64 " reached %" PRIu64
+                 " bytes, max_blog_wal_file_size is %" PRIu64,
+                 cfds_to_switch.size(), cur_wal_number_, cur_wal_file_size_,
+                 max_blog_wal_file_size_.LoadRelaxed());
+
+  const bool defer_wbm_accounting_refresh =
+      immutable_db_options_.atomic_flush && cfds_to_switch.size() > 1;
+  Status status;
+  for (ColumnFamilyData* cfd : cfds_to_switch) {
+    cfd->Ref();
+    status = defer_wbm_accounting_refresh
+                 ? SwitchMemtableImpl(cfd, write_context, nullptr, 0,
+                                      false /* refresh_wbm_accounting */)
+                 : SwitchMemtable(cfd, write_context);
+    cfd->UnrefAndTryDelete();
+    if (!status.ok()) {
+      break;
+    }
+  }
+  if (defer_wbm_accounting_refresh) {
+    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
+  }
+  assert(!status.ok() || cur_wal_file_size_ == 0);
+
+  if (status.ok()) {
+    if (immutable_db_options_.atomic_flush) {
+      AssignAtomicFlushSeq(cfds);
+    }
+    for (ColumnFamilyData* cfd : cfds) {
+      cfd->imm()->FlushRequested();
+      if (!immutable_db_options_.atomic_flush) {
+        FlushRequest flush_req;
+        GenerateFlushRequest({cfd}, FlushReason::kWalFull, &flush_req);
+        EnqueuePendingFlush(flush_req);
+      }
+    }
+    if (immutable_db_options_.atomic_flush) {
+      FlushRequest flush_req;
+      flush_req.atomic_flush = true;
+      GenerateFlushRequest(cfds, FlushReason::kWalFull, &flush_req);
+      EnqueuePendingFlush(flush_req);
+    }
     MaybeScheduleFlushOrCompaction();
   }
   return status;
@@ -3976,6 +4078,7 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
       cur_wal_number_ = new_log_number;
       versions_->SetCurrentWalNumber(cur_wal_number_);
       wal_empty_ = true;
+      cur_wal_file_size_ = 0;
       wal_dir_synced_ = false;
       logs_.emplace_back(cur_wal_number_, new_log);
       alive_wal_files_.emplace_back(cur_wal_number_);
