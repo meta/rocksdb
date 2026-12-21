@@ -664,6 +664,9 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
           edit.GetLastCompactedManifestFileSize();
       version_set_->TuneMaxManifestFileSize();
     }
+    if (edit.HasBlogWalsMayExist()) {
+      version_set_->blog_wals_may_exist_ = true;
+    }
     if (edit.HasCommittedOptionsFileNumber()) {
       assert(version_set_ != nullptr);
       version_set_->ApplyCommittedOptionsFileNumber(

@@ -14,6 +14,13 @@ public enum WALRecoveryMode {
    * <p>
    * We tolerate incomplete record in trailing data on all logs
    * Use case : This is legacy behavior (default)
+   * Blog-format WALs follow legacy WALs here: a torn last record and a
+   * recycled WAL's stale tail are tolerated. In a non-recycled WAL, a
+   * complete record that fails its checksum refuses to open the DB, even at
+   * the end of the newest WAL. In a recycled WAL, such a record with no
+   * record boundary after it is tolerated, because the tail can mix a torn
+   * record of the current incarnation with stale bytes of a previous one.
+   * Damage with a record boundary beyond it also refuses to open the DB.
    */
   TolerateCorruptedTailRecords((byte)0x00),
 
@@ -40,6 +47,9 @@ public enum WALRecoveryMode {
    * possible
    * Use case : Ideal for last ditch effort to recover data or systems that
    * operate with low grade unrelated data
+   * Corruption and I/O errors are ignored: an unreadable device truncates
+   * replay like a torn tail rather than failing the open, matching legacy
+   * WALs. A WAL written in an unsupported format still fails the open.
    */
   SkipAnyCorruptedRecords((byte)0x03);
 

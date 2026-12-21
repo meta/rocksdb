@@ -447,6 +447,20 @@ TEST_F(DBFollowerTest, ColumnFamilyChangesNotSupported) {
   }
 }
 
+TEST_F(DBFollowerTest, AppliesBlogWalsMarker) {
+  Options options = CurrentOptions();
+  options.use_blog_format_for_wals = true;
+  Reopen(options);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(OpenAsFollower());
+  ASSERT_TRUE(static_cast_with_check<DBImpl>(follower())
+                  ->GetVersionSet()
+                  ->blog_wals_may_exist());
+  ASSERT_EQ("v1", FollowerGet("k1"));
+}
+
 TEST_F(DBFollowerTest, NewIteratorsRefreshesAfterCatchUp) {
   ASSERT_OK(Put("key", "v1"));
   ASSERT_OK(Flush());

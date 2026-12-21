@@ -50,7 +50,7 @@
 +---------------------------------------------------------------------+
 |                    HEADER PROPERTY SECTION                           |
 |  Named key-value pairs + 5-byte trailer (compression + checksum)    |
-|  Followed by arbitrarily long padding (0x00 or 0xFF)                |
+|  Followed by up to 4 bytes of padding (0x00 or 0xFF)                |
 +---------------------------------------------------------------------+
 |                         FILE BODY                                    |
 |  Sequence of records, each starting with the escape sequence.       |
@@ -82,7 +82,7 @@
 <pre>[name_len: prefix_varint32] [name: name_len bytes] [value_len: prefix_varint32] [value: value_len bytes] ...</pre>
 <p>Followed by a 5-byte trailer: <code>[compression_type: 1B][checksum: 4B]</code> (same as block-based table). The checksum covers the property data + compression_type, with a context checksum modifier using the incarnation ID at offset <code>kBlogFileFixedHeaderSize</code>, and uses the same checksum type as the fixed header checksum (XXH3 when byte 13 is 0). The section may be empty (trailer only) when no required properties are set.</p>
 
-<p>After the property section, arbitrarily long padding (0x00 or 0xFF, differing from the last meaningful byte) aligns the first record's escape sequence. This supports stronger alignment requirements (flush/sync boundaries) or recycling files of all zeros.</p>
+<p>After the property section, padding (0x00 or 0xFF, differing from the last meaningful byte) aligns the first record's escape sequence. As between records, it is at most 4 bytes (see <a href="#s5">Padding Scheme</a>).</p>
 
 <h3>Property Name Convention</h3>
 <table>
@@ -197,7 +197,7 @@
 <h3>Trivial Record Format (prefix varint value 0)</h3>
 <div class="diagram">
 [escape_seq: 10B] [prefix_varint(0): 1B] [type: 1B] [checksum: 4B]
-  [padding: 0+ B]</div>
+  [padding: 0-4 B]</div>
 <p>For records with no payload (e.g. preamble-start). The <code>checksum</code> covers (prefix_varint + type), with a context checksum modifier. No compression type byte since there is no payload to compress.</p>
 
 <h3>Compact Record Format (prefix varint 1&ndash;2 bytes, values 1&ndash;16383)</h3>
@@ -205,7 +205,7 @@
 [escape_seq: 10B] [prefix_varint length: 1-2B]
   [payload: length bytes]
   [compression_type: 1B] [checksum: 4B]
-  [padding: 0+ B]</div>
+  [padding: 0-4 B]</div>
 <p>No type byte &mdash; type comes from the header's <code>compact_record_type</code> field. Used for payloads &lt; 16 KiB. The compact format has no separate length checksum; the <code>checksum</code> in the trailer covers the payload and <code>compression_type</code> byte with a context modifier derived from the payload's file offset and incarnation ID. An incorrect length field will cause the checksum to fail because the payload bytes fed to the checksum will be wrong. Furthermore, an incorrect length field fails to locate its own checksum trailer without scanning and must be reported as Corruption. Adding a type byte to the compact format would require including it in the checksum computation (or modifying the escape sequence) to maintain integrity.</p>
 
 <p>Unlike the full format, which may encode its length with an irregular (overlong) prefix varint, a compact record's length must use the minimal prefix varint encoding for its value. A non-minimal 1&ndash;2 byte encoding is rejected as corruption before any payload is read. This keeps the unauthenticated compact length structurally checkable even when <code>blog_checksum</code> is <code>kNoChecksum</code>.</p>
@@ -217,8 +217,10 @@
   [prefix_checksum: 4B]
   [payload: length bytes]
   [compression_type: 1B] [checksum: 4B]
-  [padding: 0+ B]</div>
+  [padding: 0-4 B]</div>
 <p>The <code>prefix_checksum</code> covers (prefix_varint + type + compression_type), with a context checksum modifier for defense-in-depth. Validates the length before attempting a potentially large read. The pre-payload <code>compression_type</code> enables streaming decompression without seeking to the trailer.</p>
+
+<div class="note"><strong>Known risk: unverified full-format lengths.</strong> A full-format length is trusted only when its <code>prefix_checksum</code> is verified, which needs both a checksummed file (<code>blog_checksum</code> other than <code>kNoChecksum</code>) and a reader that verifies checksums. WAL recovery, <code>RepairDB</code>, and <code>ldb</code> always verify; a <code>GetUpdatesSince</code> iterator verifies only when <code>WalIterator::ReadOptions::verify_checksums_</code> is true (the default). Otherwise a corrupted length is taken as written: the sequential reader keeps reading and retaining file data until it has the claimed number of bytes or reaches the end of the file, and only then reports the record as incomplete or corrupt. One such record can therefore hold up to about twice the remaining size of the file in memory, rather than one record's worth, and on a very large file the allocation can fail. Choosing <code>kNoChecksum</code> for WALs accepts this risk.</div>
 
 <p>Records that don't match the compact_record_type (e.g. footer records) always use full format by encoding the prefix varint with &ge; 3 bytes (irregular encoding), but length 0 is disallowed and must use the trivial record format.</p>
 
@@ -257,7 +259,7 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 <tr><td>Anything else</td><td><code>0x00</code> preferred; <code>0xFF</code> also legal</td><td>Only if needed for alignment</td></tr>
 </table>
 
-<p>Padding may be arbitrarily long for stronger alignment requirements (for example, rounding up to 512-byte or 4 KiB flush/sync-friendly boundaries) or for recycling a file of all zeros. The reader skips padding by scanning forward over 0x00/0xFF bytes in 4-byte-aligned chunks until finding a byte that is neither, which is the first byte of the next escape sequence (guaranteed to be neither 0x00 nor 0xFF).</p>
+<p>Padding is at most 4 bytes: the bytes up to the next 4-byte-aligned offset, or 4 bytes when that offset is already aligned and the last meaningful byte is 0x00 or 0xFF. The reader skips padding by scanning forward over 0x00/0xFF bytes until finding a byte that is neither, which is the first byte of the next escape sequence (guaranteed to be neither 0x00 nor 0xFF). A run of more than 4 padding bytes followed by any other byte is damage: it is reported as corruption at the gap and handled per recovery mode like other damage. Such a run is what a lost write of whole records leaves, for example a page the file system never persisted before a crash, which would otherwise be skipped as padding. A run that reaches the end of the file is the end of the data, whatever its length and whether or not it ends at a 4-byte-aligned offset, and so is a file that ends right after a trailer or the header property section, even one whose last byte is 0x00 or 0xFF and so requires padding: the record or header before it is complete, and no escape sequence starts with a padding byte. The exception is an unspecified-size record, whose end-of-file boundary takes the whole trailing run of bytes equal to the file's last byte, when that byte is 0x00 or 0xFF, as padding (see Unspecified-Size Records and Their Boundaries in <a href="#s3">Record Types and Formats</a>): if its trailer ends in 0x00 or 0xFF and its required padding was not written, that run includes trailer bytes, so the trailer is not found, and the reader reports the record as an incomplete tail (or as corruption, if an escape sequence inside its payload was already rejected as a boundary). A run that ends the file at an unaligned offset is either part of the padding, cut off by a torn write (such as part of the mandatory padding after a 0x00 or 0xFF byte), or bytes the file system filled in past the written data (for example zeros up to a file size it kept without the data). In either case the record or header before the run is complete, so the reader delivers it and reports nothing for the run, as for an aligned run. The bytes do not show whether whole records were lost behind the run (see <a href="#s8">WAL Recovery Modes</a>). The run is not consumed, so a reader of a growing file scans the whole gap again once more bytes arrive. Each recovery mode handles such a run as a clean end (see <a href="#s8">WAL Recovery Modes</a>). Longer, aligned padding (for example to 512-byte or 4 KiB flush or sync boundaries) may be added later behind a schema version bump or a new required header property, so that older readers reject such files.</p>
 
 <!-- ======================================================================= -->
 <h2 id="s6">Context Checksums</h2>
@@ -274,7 +276,7 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 <h2 id="s7">Footer</h2>
 
 <p>The footer is composed of <strong>regular records</strong> using the full record format, maintaining simple forward parsability. A file is cleanly sealed when a valid footer locator record is the last record. Footer records appear in the order listed below.</p>
-<p>On the happy path, format-aware close of an initialized WAL appends the footer, flushes it, trims any stale recycled tail, and closes the file. Closing does not request an additional sync. Crashes, failed finalization, and direct underlying-file closure may leave the WAL unsealed. A WAL truncated after a failed memtable insertion is closed without a footer.</p>
+<p>On the happy path, format-aware close of an initialized WAL appends the footer, flushes it, trims any stale recycled tail, and closes the file. Closing does not request an additional sync. Crashes, failed finalization, and direct underlying-file closure may leave the WAL unsealed. A WAL truncated after a failed memtable insertion is closed without a footer. Because nothing follows the footer, WAL readers treat damage confined to footer records as an unsealed clean end in every recovery mode, once they can tell that the damaged bytes belong to the footer (see the known gap below).</p>
 
 <ol>
   <li><strong>Footer index records</strong> (0xF0): Large metadata like sparse indexes for range queries. Zero or more per file.</li>
@@ -282,6 +284,8 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
   <li><strong>Footer file checksum info</strong> (0xFC): Placeholder for future use. Would contain a dump of the full file checksum state, allowing the file checksum to be inferred from just reading the tail of the file.</li>
   <li><strong>Footer locator record</strong> (0xFF): Must be the <strong>last record</strong>. Contains relative offsets (in 4-byte units) to other footer records, sequential relative to each other in reverse order.</li>
 </ol>
+
+<div class="note"><strong>Known gap: torn footer prefix.</strong> Because close does not sync the footer, a crash after a clean close can keep any prefix of it, even when every record before it was synced. A reader can recognize footer bytes only after the first footer record's full-format prefix (escape sequence, length varint, record type, compression type) is verified by its prefix checksum; with <code>blog_checksum=kNoChecksum</code> it cannot recognize them at all. A tear before that point is indistinguishable from a torn data record, so it is reported as an incomplete tail. <code>kTolerateCorruptedTailRecords</code> and <code>kSkipAnyCorruptedRecords</code> ignore it, and <code>kPointInTimeRecovery</code> reports it and stops replay at the last complete record before it. <code>kAbsoluteConsistency</code> fails <code>DB::Open</code>, which a legacy WAL closed in the same state would not, because a legacy WAL writes nothing at close. The footer is not synced at close, because syncing it would add one sync per WAL rotation, so this gap is accepted.</div>
 
 <h3>Footer Locator Payload</h3>
 <pre>[record_type: 1B] [relative_offset_in_4B_units: uint32 LE] ...</pre>
@@ -342,6 +346,8 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 
 <p>Creating a WAL writes its header to the file but does not sync it. Like records, the header becomes durable with the WAL's next sync, which covers the whole file. A crash before that sync can leave a non-recycled WAL empty or holding only a prefix of its header, and can leave a recycled WAL with new header bytes written over part of the previous incarnation's header. A 0-byte WAL has no bytes from which to detect its format, so it is read as an empty WAL in every mode, as a legacy WAL is: nothing is reported, <code>kAbsoluteConsistency</code> opens, and <code>kPointInTimeRecovery</code> continues to the next WAL. A WAL that holds at least the 12-byte file magic and ends inside the fixed header or the header property section holds no record either, so it is read as an empty WAL in every mode in the same way. A prefix shorter than the file magic cannot be told apart from a legacy WAL, so the legacy reader reads it and reports it as a truncated legacy record: <code>kAbsoluteConsistency</code> fails <code>DB::Open</code>, <code>kPointInTimeRecovery</code> reports it and stops replay, and <code>kTolerateCorruptedTailRecords</code> and <code>kSkipAnyCorruptedRecords</code> ignore it. An invalid header, such as new header bytes over a stale one, is reported as corruption: <code>kSkipAnyCorruptedRecords</code> ignores it, <code>kPointInTimeRecovery</code> stops replay, and the other two modes fail <code>DB::Open</code>. A recycled WAL whose header was not rewritten at all keeps the previous incarnation's intact header and is treated as stale, as above.</p>
 
+<p>A run of padding bytes that reaches the end of a WAL after a complete record (or after the header) is a clean end in every mode, whatever its length and alignment (see <a href="#s5">Padding Scheme</a>): the run is not reported, <code>kAbsoluteConsistency</code> opens, and <code>kPointInTimeRecovery</code> goes on to the next WAL. If the run follows a footer record, the footer still lacks its locator and is reported as unsealed, a warning that every mode tolerates (see <a href="#s7">Footer</a>). A legacy WAL handles a zero-filled tail per 32 KiB block: a zero-filled record header skips the rest of its 32 KiB block, and fewer than 7 bytes (one record header) left at the end of a full block are skipped as the block trailer, but 1 to 6 bytes left at the end of a partial last block are reported as a truncated record header in <code>kAbsoluteConsistency</code> and <code>kPointInTimeRecovery</code>. A blog WAL has no such case, because padding bytes cannot start a record. Like the legacy rule, this rule cannot tell such a run from whole records lost after the last durable one, for example a page that the file system extended with zeros but never wrote: the records before the run are replayed and recovery reports no loss. This holds for every WAL, not only the last: under <code>kPointInTimeRecovery</code>, if whole records at the end of an older WAL read back as padding bytes up to its end, that WAL ends cleanly and replay continues into the next WAL, skipping those records. The legacy reader has the same limitation for a zero-filled tail. Mid-file, a run of more than 4 padding bytes followed by any other byte stays damage.</p>
+
 <table>
 <tr>
   <th style="width:22%">Mode</th>
@@ -350,17 +356,17 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 </tr>
 <tr>
   <td><code>kAbsoluteConsistency</code></td>
-  <td>Error on any failure, including incomplete trailing records. If recycled and no escape sequence found in trailing data, accept as clean end.</td>
+  <td>Error on any failure, including incomplete trailing records. If recycled and no escape sequence found in trailing data, accept as clean end. Trailing bytes too few to hold an escape sequence count as none found, even when they match a prefix of this file's own escape sequence: in a recycled file they cannot be told apart from stale data.</td>
   <td>Distinguishes stale recycled data from corruption.</td>
 </tr>
 <tr>
   <td><code>kTolerateCorruptedTailRecords</code></td>
-  <td>Incomplete trailing record (Incomplete status): tolerate, stop at last complete record. A record whose length runs past the end of the file but covers a later record boundary is corruption, not an incomplete tail. Corruption: scan for escape sequence. Found with valid record beyond = mid-file corruption (error). If not found, it is clean end for recycled or preallocated files; otherwise damaged tail bytes represent tolerable data loss from this incarnation, emit warning log and open DB succeeds. </td>
+  <td>Incomplete trailing record (Incomplete status): tolerate, stop at last complete record. A record whose length runs past the end of the file but covers a later record boundary is corruption, not an incomplete tail. Corruption: scan for escape sequence. Found with valid record beyond = mid-file corruption (error). If not found: in a recycled file, trailing bytes without this incarnation's escape sequence are a clean end, and a record of this incarnation that fails its checks is tolerated with a warning log (stale bytes can complete a torn record), as legacy recycled WALs tolerate checksum mismatches. In a non-recycled file, a complete record that fails its checks (for example a payload checksum mismatch) is corruption even at the end of the newest WAL, as in legacy WALs ("checksum mismatch"); other damaged tail bytes with no escape sequence of this file are tolerated with a warning log and open DB succeeds. With <code>paranoid_checks=false</code>, a blog WAL does not salvage records past mid-file damage in this mode (or in <code>kPointInTimeRecovery</code> and <code>kAbsoluteConsistency</code>), while a legacy WAL keeps reading past it.</td>
   <td>Distinguishes tail damage from mid-file corruption.</td>
 </tr>
 <tr>
   <td><code>kPointInTimeRecovery</code> (default)</td>
-  <td>Stop at first inconsistency. Incomplete trailing records tolerated. Recycled trailing data accepted.</td>
+  <td>Stop at first inconsistency. Incomplete trailing records tolerated. Recycled trailing data accepted, but reported as an old record, as in legacy WALs: it can stand where unsynced records were lost, so the next WAL is replayed only if its sequence numbers are contiguous.</td>
   <td>Diagnostic improvement.</td>
 </tr>
 <tr>
@@ -369,6 +375,12 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
   <td>Essential for record discovery after corruption.</td>
 </tr>
 </table>
+
+<p><code>ldb dump_wal</code> and <code>RepairDB</code> read blog and legacy WALs in different modes so that both get every readable record. The legacy reader in <code>kTolerateCorruptedTailRecords</code> reports a corrupted record and keeps reading to the end of the file, and it stops quietly at a recycled WAL's stale tail. The blog reader in that mode stops at mid-file corruption (see above); only <code>kSkipAnyCorruptedRecords</code> makes it continue past corruption. So these tools keep <code>kTolerateCorruptedTailRecords</code> for legacy WALs, leaving their behavior unchanged, and use <code>kSkipAnyCorruptedRecords</code> for blog WALs. Because a blog WAL header is verified against the log number, <code>ldb dump_wal</code> requires a blog WAL to keep its original <code>NNNNNN.log</code> file name.</p>
+
+<div class="note"><strong>Tailing a live recycled WAL.</strong> A failed record with no later boundary may be a write still in progress over stale bytes, so a tailing reader waits for a later poll instead of reporting corruption. The scan for that boundary stops at the failed record's maximum extent plus the 4 bytes of maximum padding: exact for trivial records, the compact maximum for compact records, and the authenticated length for full-format records; otherwise it is unbounded. <strong>Known gap:</strong> trivial and compact lengths are not checksummed, so corruption that makes a larger record's length decode as trivial or compact hides the next boundary, and the tailing reader waits on every poll rather than reporting corruption. This is accepted because the alternative, an unbounded scan after every failed compact record, costs time proportional to the recycled file size on each poll.</div>
+
+<p><strong>Downgrade marker.</strong> While <code>use_blog_format_for_wals</code> is on, the MANIFEST carries a <code>kBlogWalsMayExist</code> version edit tag that older releases do not know and cannot ignore, so they refuse to open the DB rather than misread blog-format WALs as corrupted legacy WALs. Every new MANIFEST repeats the tag. A writable open with the option off drops it, by rolling to a new MANIFEST, once no WAL from before that open is still live; with the default recovery flush, the first such open does so.</p>
 
 <!-- ======================================================================= -->
 <h2 id="s9">WriteBatch Blob Preamble</h2>

@@ -418,8 +418,11 @@ DECLARE_bool(txn_rollback_merge_operands);
 DECLARE_bool(adaptive_readahead);
 DECLARE_bool(async_io);
 DECLARE_string(wal_compression);
+DECLARE_bool(use_blog_format_for_wals);
+DECLARE_bool(blog_wal_streaming_compression);
 DECLARE_bool(use_blog_format_for_blobs);
 DECLARE_string(blog_checksum);
+DECLARE_string(wal_recovery_mode);
 DECLARE_bool(verify_sst_unique_id_in_manifest);
 DECLARE_bool(fast_sst_open);
 

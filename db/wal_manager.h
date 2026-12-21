@@ -90,26 +90,26 @@ class WalManager {
 
   // ReadFirstRecord checks the read_first_record_cache_ to see if the entry
   // exists or not. If not, it will read the WAL file.
-  // In case of wal_compression, WAL contains a `kSetCompressionType` record
-  // which is not associated with any sequence number. So the sequence_number is
-  // set to 1 if that WAL doesn't include any other record (basically empty) in
-  // order to include that WAL. This placeholder 1 is not a real start
-  // sequence, so ReadFirstRecord() then sets *has_no_writes to true.
-  // RetainProbableWalFiles() uses it to tell a placeholder 1 from a real start
-  // sequence 1. Such a result is inserted in read_first_record_cache_ only if
-  // the WAL was read from the archive, because a live WAL can still get its
-  // first write.
+  // A WAL with wal_compression starts with a `kSetCompressionType` record, and
+  // a blog-format WAL starts with a header; neither carries a sequence number.
+  // So the sequence_number is set to 1 if that WAL doesn't include any other
+  // record (basically empty) in order to include that WAL. This placeholder 1
+  // is not a real start sequence, so ReadFirstRecord() then sets
+  // *has_no_writes to true. RetainProbableWalFiles() uses it to tell a
+  // placeholder 1 from a real start sequence 1. Such a result is inserted in
+  // read_first_record_cache_ only if the WAL was read from the archive,
+  // because a live WAL can still get its first write.
   Status ReadFirstRecord(const WalFileType type, const uint64_t number,
                          SequenceNumber* sequence, bool* has_no_writes);
 
   // In case of no wal_compression, ReadFirstLine returns status.ok() and
   // sequence == 0 if the file exists, but is empty.
-  // In case of wal_compression, WAL contains
-  // `kSetCompressionType` record which is not associated with any sequence
-  // number if that WAL doesn't include any other record (basically empty). As
-  // result for an empty file, GetSortedWalsOfType() will skip these WALs
-  // causing the operations to fail. To avoid that, it sets sequence_number to
-  // 1 inorder to include that WAL, and sets `no_write_batch` to true.
+  // A WAL with wal_compression starts with a `kSetCompressionType` record, and
+  // a blog-format WAL starts with a header; neither carries a sequence
+  // number. If such a WAL has no other record, GetSortedWalsOfType() would
+  // skip it, causing operations that need every WAL to fail. To include it,
+  // ReadFirstLine sets sequence to 1 and *no_write_batch to true; that
+  // sequence must not be used as a real sequence number.
   Status ReadFirstLine(const std::string& fname, const uint64_t number,
                        SequenceNumber* sequence, bool* no_write_batch);
 

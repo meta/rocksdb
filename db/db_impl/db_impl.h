@@ -240,17 +240,28 @@ struct DBOpenLogRecordReadReporter : public log::Reader::Reporter {
   Env* env;
   Logger* info_log;
   const char* fname;
-  Status* status;  // nullptr if immutable_db_options_.paranoid_checks==false
+  // nullptr when corruption should not fail the open.
+  Status* status;
+  // Set even when `status` is nullptr.
+  Status* unrecoverable_status = nullptr;
   bool* old_log_record;
   void Corruption(size_t bytes, const Status& s,
                   uint64_t log_number = kMaxSequenceNumber) override;
+  void UnrecoverableError(size_t bytes, const Status& s,
+                          uint64_t log_number = kMaxSequenceNumber) override;
+  void ToleratedCorruption(size_t bytes, const Status& s,
+                           uint64_t log_number = kMaxSequenceNumber) override;
 
   void OldLogRecord(size_t bytes) override;
 
   uint64_t GetCorruptedLogNumber() const { return corrupted_wal_number_; }
 
+  // True when the WAL reader stored an error into `unrecoverable_status`.
+  bool HasUnrecoverableError() const { return has_unrecoverable_error_; }
+
  private:
   uint64_t corrupted_wal_number_ = kMaxSequenceNumber;
+  bool has_unrecoverable_error_ = false;
 };
 
 // While DB is the public interface of RocksDB, and DBImpl is the actual
@@ -2035,7 +2046,12 @@ class DBImpl : public DB
     std::vector<std::string> existing_db_files_;
     // All existing data files (SST files and Blob files) found during DB::Open.
     std::vector<std::string> existing_data_files_;
+    // Largest WAL number found in wal_dir during recovery, or 0 if none.
+    uint64_t max_wal_number_ = 0;
     bool is_new_db_ = false;
+    // DB::Open logged kBlogWalsMayExist before the recovery edits, so they
+    // are appended to a MANIFEST that is already current.
+    bool recovery_edits_append_to_current_manifest_ = false;
   };
 
   // Persist options to options file. Must be holding options_mutex_.
@@ -2378,6 +2394,13 @@ class DBImpl : public DB
       RecoveryContext* recovery_ctx = nullptr, bool* can_retry = nullptr);
 
   virtual bool OwnTablesAndLogs() const { return true; }
+
+  // Sets *has_data to whether WAL `fname`, numbered `wal_number`, holds data
+  // for the read-only WAL checks of Recover(): any byte of a legacy WAL; a
+  // blog-format WAL unless IsEmptyBlogFormatWalFile() proves it empty. A
+  // failed format probe means data; only a GetFileSize() error is returned.
+  Status WalFileHasData(uint64_t wal_number, const std::string& fname,
+                        bool* has_data);
 
   // Read/create DB identity file (as appropriate), and write DB ID to
   // version_edit if provided.
@@ -2991,11 +3014,12 @@ class DBImpl : public DB
 
   void SetupLogFileProcessing(uint64_t wal_number);
 
-  // On success, `reader` is set to read the WAL. If the WAL file cannot be
-  // opened, returns that error and leaves `reader` unset.
+  // On success, `reader` is set to read the WAL (or left null if initial
+  // probing did not yield a reader, with any read error recorded in
+  // `reporter_status`). If the WAL file cannot be opened, returns that error
+  // and leaves `reader` unset.
   Status InitializeLogReader(uint64_t wal_number, bool is_retry,
                              std::string& fname,
-
                              bool stop_replay_for_corruption,
                              uint64_t min_wal_number,
                              const PredecessorWALInfo& predecessor_wal_info,

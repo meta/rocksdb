@@ -6117,6 +6117,7 @@ void VersionSet::Reset() {
   options_file_number_ = 0;
   options_file_size_ = 0;
   has_committed_options_file_number_ = false;
+  blog_wals_may_exist_ = false;
   pending_manifest_file_number_ = 0;
   last_sequence_.store(0);
   last_allocated_sequence_.store(0);
@@ -6890,6 +6891,9 @@ Status VersionSet::ProcessManifestWrites(
         if (edit->HasNextFile()) {
           committed_next_file_number_ =
               std::max(committed_next_file_number_, edit->GetNextFile());
+        }
+        if (edit->HasBlogWalsMayExist()) {
+          blog_wals_may_exist_ = true;
         }
       }
       assert(max_last_sequence >= descriptor_last_sequence_);
@@ -8517,6 +8521,20 @@ Status VersionSet::WriteCurrentStateToManifest(
                                 edit_for_db_id.DebugString(true));
     }
     io_s = log->AddRecord(write_options, db_id_record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
+
+  if (blog_wals_may_exist_) {
+    VersionEdit edit;
+    edit.SetBlogWalsMayExist();
+    std::string record;
+    if (!edit.EncodeTo(&record)) {
+      return Status::Corruption("Unable to Encode VersionEdit:" +
+                                edit.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
     if (!io_s.ok()) {
       return io_s;
     }

@@ -438,11 +438,25 @@ enum class WALRecoveryMode : char {
   // detected during recovery, this mode will refuse to open the DB. Whereas,
   // `kPointInTimeRecovery` will stop recovery just before the corruption since
   // that is a valid point-in-time to which to recover.
+  //
+  // Blog-format WALs follow legacy WALs here: a torn last record (including
+  // one whose length runs past the end of the file) and a recycled WAL's stale
+  // tail are tolerated. In a non-recycled WAL, a complete record that fails
+  // its checksum refuses to open the DB, even at the end of the newest WAL. In
+  // a recycled WAL, such a record with no record boundary after it is
+  // tolerated, because the tail can mix a torn record of the current
+  // incarnation with stale bytes of a previous one. Because blog record
+  // boundaries are self-identifying, damage with a record boundary beyond it
+  // also refuses to open the DB.
   kTolerateCorruptedTailRecords = 0x00,
   // Recover from clean shutdown
   // We don't expect to find any corruption in the WAL
   // Use case : This is ideal for unit tests and rare applications that
   // can require high consistency guarantee
+  // In recycled blog-format WALs, trailing bytes holding no escape sequence of
+  // the current incarnation are stale data from a previous one, so corruption
+  // confined there truncates the log silently even in this mode. Damage to a
+  // record whose escape sequence still identifies this incarnation is reported.
   kAbsoluteConsistency = 0x01,
   // Recover to point-in-time consistency (default)
   // We stop the WAL playback on discovering WAL inconsistency
@@ -454,6 +468,10 @@ enum class WALRecoveryMode : char {
   // possible
   // Use case : Ideal for last ditch effort to recover data or systems that
   // operate with low grade unrelated data
+  // Corruption and I/O errors are ignored: an unreadable device truncates
+  // replay like a torn tail rather than failing the open, matching legacy
+  // WALs. A WAL written in a format this build does not support still fails
+  // the open rather than being treated as the end of the log.
   kSkipAnyCorruptedRecords = 0x03,
 };
 
@@ -1650,19 +1668,39 @@ struct DBOptions {
   // legacy WALs, only ZSTD (= kZSTD) is supported (until streaming support
   // is adapted for other compression types); other types are silently
   // disabled. Blog-format WALs (`use_blog_format_for_wals`) use per-record
-  // block compression instead and support any type accepted by the
-  // compression manager. Compressed WAL records will be read in supported
-  // versions (>= RocksDB 7.4.0 for ZSTD) regardless of this setting when
-  // the WAL is read.
+  // block compression by default and support any type accepted by the
+  // compression manager; see `blog_wal_streaming_compression` for streaming.
+  // Compressed WAL records will be read in supported versions (>= RocksDB
+  // 7.4.0 for ZSTD) regardless of this setting when the WAL is read.
   CompressionType wal_compression = kNoCompression;
 
   // If true, new WAL files use the blog file format instead of the legacy
-  // log format.
+  // log format. Existing WAL files are readable regardless of this setting.
   //
-  // Not supported yet: DB::Open returns NotSupported while this is true.
+  // To downgrade to a release without blog WAL support, set this option to
+  // false and reopen once with this release, letting recovery flush (the
+  // default). Older releases refuse to open a DB that may still hold
+  // blog-format WALs.
+  //
+  // With `paranoid_checks=false`, recovery of a blog-format WAL does not
+  // salvage records past mid-file damage except in kSkipAnyCorruptedRecords,
+  // while a legacy WAL keeps reading past the damage.
   //
   // Default: false
   bool use_blog_format_for_wals = false;
+
+  // If true, new blog-format WAL files compress WriteBatch records as one
+  // stream per file, so each record can reference data in earlier records,
+  // instead of compressing each record on its own. This usually compresses
+  // small records much better. Requires `use_blog_format_for_wals` to be true
+  // and `wal_compression` to be kZSTD; otherwise DB::Open returns NotSupported.
+  // A record that cannot be decompressed makes the streaming-compressed
+  // records after it in the same file unreadable. Existing WAL files are
+  // readable regardless of this setting, but releases that predate it cannot
+  // read the files it produces.
+  //
+  // Default: false
+  bool blog_wal_streaming_compression = false;
 
   // If true, new blob files use the blog file format instead of the legacy
   // blob log format. The blog format provides context checksums and a
@@ -1685,6 +1723,9 @@ struct DBOptions {
   // Checksum type used for integrity checks within blog format files
   // (both WAL and blob). Uses the same ChecksumType enum as
   // BlockBasedTableOptions::checksum.
+  //
+  // With kNoChecksum, records carry no checksum; file headers still use
+  // kXXH3.
   //
   // Default: kXXH3
   ChecksumType blog_checksum = kXXH3;
