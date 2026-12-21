@@ -11,6 +11,7 @@
 #include "db/dbformat.h"
 #include "db/forward_iterator.h"
 #include "port/stack_trace.h"
+#include "rocksdb/lazy_wide_columns.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/snapshot.h"
 #include "rocksdb/utilities/debug.h"
@@ -369,6 +370,7 @@ TEST_F(DBMergeOperatorTest, MergeOperatorFailsWithMustMerge) {
 TEST_F(DBMergeOperatorTest, MergeOperandThresholdExceeded) {
   Options options = CurrentOptions();
   options.create_if_missing = true;
+  options.max_open_files = -1;  // Required for lazy entity reads.
   options.merge_operator = MergeOperators::CreatePutOperator();
   options.env = env_;
   Reopen(options);
@@ -402,7 +404,7 @@ TEST_F(DBMergeOperatorTest, MergeOperandThresholdExceeded) {
     ReadOptions read_options;
     read_options.merge_operand_count_threshold = threshold;
 
-    // Check Get()
+    // Check Get() and GetEntityLazy()
     {
       for (size_t i = 0; i < keys.size(); ++i) {
         PinnableSlice value;
@@ -412,6 +414,13 @@ TEST_F(DBMergeOperatorTest, MergeOperandThresholdExceeded) {
         ASSERT_EQ(status.IsOkMergeOperandThresholdExceeded(),
                   threshold.has_value() && i + 1 > threshold.value());
         ASSERT_EQ(value, keys[i].ToString() + std::to_string(i + 1));
+
+        LazyWideColumns columns;
+        const Status lazy_status = db_->GetEntityLazy(
+            read_options, db_->DefaultColumnFamily(), keys[i], &columns);
+        ASSERT_OK(lazy_status);
+        EXPECT_EQ(lazy_status.IsOkMergeOperandThresholdExceeded(),
+                  status.IsOkMergeOperandThresholdExceeded());
       }
     }
 
@@ -428,18 +437,28 @@ TEST_F(DBMergeOperatorTest, MergeOperandThresholdExceeded) {
       }
     }
 
-    // Check batched MultiGet()
+    // Check batched MultiGet() and MultiGetEntityLazy()
     {
       std::vector<PinnableSlice> values(keys.size());
       std::vector<Status> statuses(keys.size());
       db_->MultiGet(read_options, db_->DefaultColumnFamily(), keys.size(),
                     keys.data(), values.data(), statuses.data());
 
+      LazyWideColumnsBatch batch;
+      std::vector<Status> lazy_statuses(keys.size());
+      db_->MultiGetEntityLazy(read_options, db_->DefaultColumnFamily(),
+                              keys.size(), keys.data(), &batch,
+                              lazy_statuses.data());
+
       for (size_t i = 0; i < keys.size(); ++i) {
         ASSERT_OK(statuses[i]);
         ASSERT_EQ(statuses[i].IsOkMergeOperandThresholdExceeded(),
                   threshold.has_value() && i + 1 > threshold.value());
         ASSERT_EQ(values[i], keys[i].ToString() + std::to_string(i + 1));
+
+        ASSERT_OK(lazy_statuses[i]);
+        EXPECT_EQ(lazy_statuses[i].IsOkMergeOperandThresholdExceeded(),
+                  statuses[i].IsOkMergeOperandThresholdExceeded());
       }
     }
 
