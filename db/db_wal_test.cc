@@ -23,6 +23,7 @@
 #include "db/manifest_ops.h"
 #include "db/version_edit.h"
 #include "db/wal_iterator_impl.h"
+#include "db/wal_reader.h"
 #include "db/write_batch_internal.h"
 #include "file/sequence_file_reader.h"
 #include "options/options_helper.h"
@@ -5020,6 +5021,31 @@ TEST_F(DBWALTest, AsyncWalPrecreateConsumesReadyFile) {
   ASSERT_EQ(1, options.statistics->getTickerCount(WAL_PRECREATE_HIT));
   ASSERT_EQ(0, options.statistics->getTickerCount(WAL_PRECREATE_MISS));
   ASSERT_EQ(0, options.statistics->getTickerCount(WAL_PRECREATE_WAITED));
+}
+
+TEST_F(DBWALTest, WalObsoleteWalClosedTwice) {
+  // The obsolete WAL closes twice (one setting); repeat Close() must no-op.
+  for (bool background_close_inactive_wals : {false, true}) {
+    SCOPED_TRACE(std::string("background_close_inactive_wals=") +
+                 (background_close_inactive_wals ? "true" : "false"));
+    Options options = CurrentOptions();
+    options.background_close_inactive_wals = background_close_inactive_wals;
+    DestroyAndReopen(options);
+
+    // Flush retires key1's WAL so it is closed and purged while the DB is
+    // open.
+    ASSERT_OK(Put("key1", "value1"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("key2", "value2"));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+    ASSERT_EQ("value1", Get("key1"));
+    ASSERT_EQ("value2", Get("key2"));
+
+    Reopen(options);
+    ASSERT_EQ("value1", Get("key1"));
+    ASSERT_EQ("value2", Get("key2"));
+  }
 }
 
 namespace {
