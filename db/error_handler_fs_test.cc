@@ -16,9 +16,11 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <utility>
 
 #include "db/db_test_util.h"
+#include "db/wal_writer.h"
 #include "file/sst_file_manager_impl.h"
 #include "port/stack_trace.h"
 #include "rocksdb/experimental.h"
@@ -5836,7 +5838,7 @@ TEST_F(DBErrorHandlingManualWALFlushTest,
     std::atomic<bool> in_window{false};
     SyncPoint::GetInstance()->SetCallBack(
         "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void* arg) {
-          if (static_cast<log::Writer*>(arg)->get_log_number() == current_wal &&
+          if (static_cast<WalWriter*>(arg)->get_log_number() == current_wal &&
               fail_sync.exchange(false)) {
             fault_fs_->SetFilesystemActive(false, c.sync_error);
           }
@@ -5844,7 +5846,7 @@ TEST_F(DBErrorHandlingManualWALFlushTest,
     SyncPoint::GetInstance()->SetCallBack(
         "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
           auto* wal_and_status =
-              static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+              static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
           if (wal_and_status->first->get_log_number() != current_wal ||
               in_window.exchange(true)) {
             return;
@@ -6874,7 +6876,7 @@ TEST_F(DBErrorHandlingFSTest, FileScopedWALWriteErrorReplacesFailedWAL) {
       });
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void* arg) {
-        auto* writer = static_cast<log::Writer*>(arg);
+        auto* writer = static_cast<WalWriter*>(arg);
         if (writer->get_log_number() == failed_wal) {
           synced_failed_wal.store(true);
         }
@@ -7626,7 +7628,7 @@ TEST_F(DBErrorHandlingFSTest,
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
         auto* wal_and_status =
-            static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
         if (wal_and_status->first->get_log_number() == failed_wal &&
             !injected_sync_error.exchange(true)) {
           IOStatus error =
@@ -7895,6 +7897,63 @@ TEST_F(DBErrorHandlingFSTest, FileScopedErrorReplacesEmptyCurrentWAL) {
   ASSERT_EQ("value2", Get("accepted-after-recovery"));
 }
 
+// With manual_wal_flush, a WAL write that fails while adding the timestamp
+// size record must release wal_write_mutex_, or the next FlushWAL() hangs.
+TEST_F(DBErrorHandlingFSTest, FailedTimestampSizeRecordReleasesWALWriteMutex) {
+  Options options = GetDefaultOptions();
+  options.env = fault_env_.get();
+  options.create_if_missing = true;
+  options.manual_wal_flush = true;
+  options.max_bgerror_resume_count = 0;
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+
+  std::atomic<bool> injected{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord",
+      [&](void* arg) {
+        if (!injected.exchange(true)) {
+          *static_cast<IOStatus*>(arg) =
+              IOStatus::IOError("injected timestamp size record error");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status write_status = Put("failed", "value");
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(injected.load());
+  ASSERT_TRUE(write_status.IsIOError()) << write_status.ToString();
+
+  // FlushWAL() takes wal_write_mutex_; run it on a detached-on-timeout thread
+  // (not std::async, whose ~future blocks) so a leaked lock fails cleanly
+  // instead of hanging the test.
+  struct FlushResult {
+    Status::Code code = Status::kOk;
+    std::string text;
+  };
+  std::shared_ptr<std::promise<FlushResult>> promise =
+      std::make_shared<std::promise<FlushResult>>();
+  std::future<FlushResult> flush = promise->get_future();
+  DB* const db = db_.get();
+  std::thread flush_thread([promise, db]() {
+    const Status s = db->FlushWAL(false);
+    promise->set_value(FlushResult{s.code(), s.ToString()});
+  });
+  if (flush.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+    flush_thread.detach();
+    // Leak the wedged DB on failure so fixture teardown does not destroy
+    // wal_write_mutex_ while flush_thread is still blocked on it.
+    DB* const leaked_db = db_.release();
+    (void)leaked_db;
+    FAIL() << "FlushWAL() did not return: wal_write_mutex_ was left locked";
+  }
+  flush_thread.join();
+  const FlushResult flush_result = flush.get();
+  ASSERT_TRUE(flush_result.code == Status::kOk ||
+              flush_result.code == Status::kIOError)
+      << flush_result.text;
+}
+
 TEST_F(DBErrorHandlingFSTest, FileScopedErrorOnOlderWALSkipsExactWriter) {
   Options options = GetDefaultOptions();
   options.env = fault_env_.get();
@@ -7924,7 +7983,7 @@ TEST_F(DBErrorHandlingFSTest, FileScopedErrorOnOlderWALSkipsExactWriter) {
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
         auto* wal_and_status =
-            static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
         auto* writer = wal_and_status->first;
         if (failed_wal_sync_attempts.fetch_add(1) == 0) {
           first_synced_wal.store(writer->get_log_number());
@@ -7985,7 +8044,7 @@ TEST_F(DBErrorHandlingFSTest,
   SyncPoint::GetInstance()->SetCallBack(
       "DBImpl::SyncWalImpl:AfterSyncWAL", [&](void* arg) {
         auto* wal_and_status =
-            static_cast<std::pair<log::Writer*, IOStatus*>*>(arg);
+            static_cast<std::pair<WalWriter*, IOStatus*>*>(arg);
         if (wal_and_status->first->get_log_number() == failed_wal &&
             !injected.exchange(true)) {
           IOStatus error =
