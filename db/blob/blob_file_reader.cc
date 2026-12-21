@@ -525,10 +525,14 @@ Status BlobFileReader::ReadFooter(
 
     BlogFileFooterLocator locator;
     uint64_t locator_offset = 0;
-    if (!VerifyBlogFooterLocator(trailing_slice.data(), trailing_size,
-                                 trailing_offset, blog_escape_sequence_,
-                                 blog_checksum_type_, blog_incarnation_id_,
-                                 &locator, &locator_offset)) {
+    s = VerifyBlogFooterLocator(trailing_slice.data(), trailing_size,
+                                trailing_offset, blog_escape_sequence_,
+                                blog_checksum_type_, blog_incarnation_id_,
+                                &locator, &locator_offset);
+    if (s.IsNotSupported()) {
+      return s;
+    }
+    if (!s.ok()) {
       return Status::Corruption(
           "Blog blob file: no footer locator record found");
     }
