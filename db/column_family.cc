@@ -1588,6 +1588,18 @@ Status ColumnFamilyData::ValidateOptions(
         "disallow_memtable_writes");
   }
 
+  if (db_options.blob_direct_write_v2) {
+    if (cf_options.enable_blob_direct_write) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support enable_blob_direct_write");
+    }
+    if (cf_options.experimental_mempurge_threshold > 0.0) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support MemPurge "
+          "(experimental_mempurge_threshold > 0)");
+    }
+  }
+
   const auto* ucmp = cf_options.comparator;
   assert(ucmp);
   if (cf_options.enable_blob_direct_write) {

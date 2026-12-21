@@ -7440,6 +7440,7 @@ void InitializeOptionsFromFlags(
       StringToCompressionType(FLAGS_wal_compression.c_str());
   options.use_blog_format_for_wals = FLAGS_use_blog_format_for_wals;
   options.blog_wal_streaming_compression = FLAGS_blog_wal_streaming_compression;
+  options.blob_direct_write_v2 = FLAGS_blob_direct_write_v2;
   options.use_blog_format_for_blobs = FLAGS_use_blog_format_for_blobs;
   // Parse blog_checksum from string. Use the options system for correct
   // handling of all ChecksumType values.

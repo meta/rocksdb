@@ -101,6 +101,7 @@ struct ImmutableDBOptions {
   CompressionType wal_compression;
   bool use_blog_format_for_wals;
   bool blog_wal_streaming_compression;
+  bool blob_direct_write_v2;
   bool use_blog_format_for_blobs;
   ChecksumType blog_checksum;
   bool background_close_inactive_wals;

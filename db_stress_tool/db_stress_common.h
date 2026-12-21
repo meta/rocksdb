@@ -420,6 +420,7 @@ DECLARE_bool(async_io);
 DECLARE_string(wal_compression);
 DECLARE_bool(use_blog_format_for_wals);
 DECLARE_bool(blog_wal_streaming_compression);
+DECLARE_bool(blob_direct_write_v2);
 DECLARE_bool(use_blog_format_for_blobs);
 DECLARE_string(blog_checksum);
 DECLARE_string(wal_recovery_mode);

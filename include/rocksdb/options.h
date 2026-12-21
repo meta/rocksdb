@@ -1201,6 +1201,9 @@ struct DBOptions {
   // When `WAL_ttl_seconds` is nonzero, archived WALs older than
   // `WAL_ttl_seconds` will be deleted.
   //
+  // WAL archival is not supported with `blob_direct_write_v2`: DB::Open
+  // returns NotSupported if either field is nonzero.
+  //
   // When only `WAL_ttl_seconds` is nonzero, the frequency at which archived
   // WALs are deleted is every `WAL_ttl_seconds / 2` seconds. When only
   // `WAL_size_limit_MB` is nonzero, the deletion frequency is every ten
@@ -1582,7 +1585,8 @@ struct DBOptions {
   WALRecoveryMode wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
 
   // if set to false then recovery will fail when a prepared
-  // transaction is encountered in the WAL
+  // transaction is encountered in the WAL. Not supported with
+  // `blob_direct_write_v2` (see there).
   bool allow_2pc = false;
 
   // A global cache for table-level rows.
@@ -1701,6 +1705,30 @@ struct DBOptions {
   //
   // Default: false
   bool blog_wal_streaming_compression = false;
+
+  // EXPERIMENTAL: under development; the name and behavior may change.
+  //
+  // If true, WAL files keep their "NNNNNN.log" name and use the blog format,
+  // so they are recovered, recycled, deleted, backed up and checkpointed like
+  // any WAL. WAL files are read the same way whatever this setting.
+  //
+  // Unsupported combinations: requires `use_blog_format_for_wals` to be true.
+  // DB::Open returns NotSupported if it is combined with
+  // `enable_pipelined_write`, `unordered_write`, `two_write_queues`,
+  // `manual_wal_flush` or `allow_2pc` (pessimistic TransactionDB), with WAL
+  // archival (nonzero `WAL_ttl_seconds` or `WAL_size_limit_MB`), or with a
+  // column family that sets `enable_blob_direct_write` or
+  // `experimental_mempurge_threshold` > 0.
+  // `allow_2pc` is rejected because after a recovery flush DB::Open ends the
+  // WAL role of replayed blog WALs (EndWalRole()) and the open-time purge
+  // renames promoted ones to .blob, whereas 2PC requires WALs containing
+  // prepared transactions to remain .log files until those transactions commit
+  // or roll back (otherwise a commit followed by a crash before flush loses
+  // the transaction on next open). Supporting it would require skipping
+  // EndWalRole() at recovery flush in 2PC mode and keeping replayed blog WALs
+  // in alive_wal_files_ so FindObsoleteFiles() ends their WAL role only once
+  // the 2PC-aware minimum log number passes them.
+  bool blob_direct_write_v2 = false;
 
   // If true, new blob files use the blog file format instead of the legacy
   // blob log format. The blog format provides context checksums and a

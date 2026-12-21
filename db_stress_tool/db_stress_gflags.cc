@@ -1647,6 +1647,10 @@ DEFINE_bool(blog_wal_streaming_compression,
             ROCKSDB_NAMESPACE::Options().blog_wal_streaming_compression,
             "Sets DB option blog_wal_streaming_compression.");
 
+DEFINE_bool(blob_direct_write_v2,
+            ROCKSDB_NAMESPACE::Options().blob_direct_write_v2,
+            "Sets DB option blob_direct_write_v2.");
+
 DEFINE_bool(use_blog_format_for_blobs, false,
             "Use blog file format for new blob files.");
 

@@ -543,6 +543,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "wal_compression=kZSTD;"
       "use_blog_format_for_wals=false;"
       "blog_wal_streaming_compression=true;"
+      "blob_direct_write_v2=true;"
       "use_blog_format_for_blobs=false;"
       "blog_checksum=kXXH3;"
       "background_close_inactive_wals=true;"

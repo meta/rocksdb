@@ -268,6 +268,7 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
       immutable_db_options.use_blog_format_for_wals;
   options.blog_wal_streaming_compression =
       immutable_db_options.blog_wal_streaming_compression;
+  options.blob_direct_write_v2 = immutable_db_options.blob_direct_write_v2;
   options.use_blog_format_for_blobs =
       immutable_db_options.use_blog_format_for_blobs;
   options.blog_checksum = immutable_db_options.blog_checksum;

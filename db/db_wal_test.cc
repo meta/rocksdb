@@ -1000,7 +1000,7 @@ class DBWALTestBase : public DBTestBase {
 
     std::unique_ptr<LogFile> wal_file;
     ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
-    fixture->fname = LogFileName(dbname_, wal_file->LogNumber());
+    fixture->fname = dbname_ + wal_file->PathName();
     std::string complete_contents;
     ASSERT_OK(ReadFileToString(env_, fixture->fname, &complete_contents));
 
@@ -1198,7 +1198,7 @@ class DBWALTestBase : public DBTestBase {
     VectorWalPtr log_files;
     ASSERT_OK(db_->GetSortedWalFiles(log_files));
     ASSERT_EQ(log_files.size(), 1);
-    *fname = LogFileName(dbname_, log_files[0]->LogNumber());
+    *fname = dbname_ + log_files[0]->PathName();
     Close();
   }
 
@@ -2090,8 +2090,10 @@ class DBWALTestWithTimestamp
                                     bool avoid_flush_during_recovery = false) {
     Options default_options = CurrentOptions();
     default_options.create_if_missing = false;
+    // blob_direct_write_v2 (set by an option config) needs blog-format WALs.
     default_options.use_blog_format_for_wals =
-        ts_options.use_blog_format_for_wals;
+        ts_options.use_blog_format_for_wals ||
+        default_options.blob_direct_write_v2;
     default_options.allow_concurrent_memtable_write =
         persist_udt ? true : false;
     default_options.avoid_flush_during_recovery = avoid_flush_during_recovery;
@@ -2664,7 +2666,6 @@ TEST_F(DBWALTest, WALWithChecksumHandoff) {
   Defer close_db_on_exit([this]() { Close(); });
   do {
     Options options = CurrentOptions();
-
     options.checksum_handoff_file_types.Add(FileType::kWalFile);
     options.env = fault_fs_env.get();
     fault_fs->SetChecksumHandoffFuncType(ChecksumType::kCRC32c);
@@ -2702,23 +2703,25 @@ TEST_F(DBWALTest, WALWithChecksumHandoff) {
     writeOpt.disableWAL = false;
     ASSERT_NOK(dbfull()->Put(writeOpt, handles_[1], "foo", "v3"));
 
+    // Reopen with a matching hash: opening the DB can write to the new WAL
+    // (a blog-format WAL writes its file header there).
+    fault_fs->SetChecksumHandoffFuncType(ChecksumType::kCRC32c);
     ReopenWithColumnFamilies({"default", "pikachu"}, options);
     // Due to the write failure, Get should not find
     ASSERT_NE("v3", Get(1, "foo"));
     ASSERT_EQ("v3", Get(1, "zoo"));
     ASSERT_EQ("v3", Get(1, "bar"));
 
-    fault_fs->SetChecksumHandoffFuncType(ChecksumType::kCRC32c);
     // Each write will be similated as corrupted.
     fault_fs->IngestDataCorruptionBeforeWrite();
     writeOpt.disableWAL = true;
     ASSERT_OK(dbfull()->Put(writeOpt, handles_[1], "bar", "v4"));
     writeOpt.disableWAL = false;
     ASSERT_NOK(dbfull()->Put(writeOpt, handles_[1], "foo", "v4"));
+    fault_fs->NoDataCorruptionBeforeWrite();
     ReopenWithColumnFamilies({"default", "pikachu"}, options);
     ASSERT_NE("v4", Get(1, "foo"));
     ASSERT_NE("v4", Get(1, "bar"));
-    fault_fs->NoDataCorruptionBeforeWrite();
 
     fault_fs->SetChecksumHandoffFuncType(ChecksumType::kNoChecksum);
     // The file system does not provide checksum method and verification.
@@ -3093,11 +3096,10 @@ TEST_F(DBWALTest, FullPurgePreservesRecycledLog) {
     job_context.Clean();
 
     if (i == 0) {
-      ASSERT_OK(
-          env_->FileExists(LogFileName(dbname_, log_files[0]->LogNumber())));
+      ASSERT_OK(env_->FileExists(dbname_ + log_files[0]->PathName()));
     } else {
-      ASSERT_OK(env_->FileExists(
-          LogFileName(alternative_wal_dir_, log_files[0]->LogNumber())));
+      ASSERT_OK(
+          env_->FileExists(alternative_wal_dir_ + log_files[0]->PathName()));
     }
   }
 }
@@ -3225,7 +3227,9 @@ TEST_F(DBWALTest, GetSortedWalFiles) {
     CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
     VectorLogPtr log_files;
     ASSERT_OK(dbfull()->GetSortedWalFiles(log_files));
-    ASSERT_EQ(0, log_files.size());
+    // A blog-format WAL starts with a header, so even an empty one is listed.
+    ASSERT_EQ(CurrentOptions().use_blog_format_for_wals ? 1 : 0,
+              log_files.size());
 
     ASSERT_OK(Put(1, "foo", "v1"));
     ASSERT_OK(dbfull()->GetSortedWalFiles(log_files));
@@ -3243,9 +3247,14 @@ TEST_F(DBWALTest, GetCurrentWalFile) {
     std::unique_ptr<LogFile> log_file;
     ASSERT_OK(dbfull()->GetCurrentWalFile(&log_file));
 
-    // nothing has been written to the log yet
+    // nothing has been written to the log yet (a blog-format WAL holds only
+    // its header)
     ASSERT_EQ(log_file->StartSequence(), 0);
-    ASSERT_EQ(log_file->SizeFileBytes(), 0);
+    if (CurrentOptions().use_blog_format_for_wals) {
+      ASSERT_GT(log_file->SizeFileBytes(), 0);
+    } else {
+      ASSERT_EQ(log_file->SizeFileBytes(), 0);
+    }
     ASSERT_EQ(log_file->Type(), kAliveLogFile);
     ASSERT_GT(log_file->LogNumber(), 0);
 
@@ -4039,7 +4048,7 @@ TEST_F(DBWALTest, TrackAndVerifyWALsRecycleWAL) {
   VectorWalPtr log_files;
   ASSERT_OK(db_->GetSortedWalFiles(log_files));
   ASSERT_EQ(log_files.size(), 2);
-  std::string log_name = LogFileName(dbname_, log_files.front()->LogNumber());
+  std::string log_name = dbname_ + log_files.front()->PathName();
   Close();
   // Drop `Put("key1", "old_value")` in the first WAL
   ASSERT_OK(test::TruncateFile(options.env, log_name, 0 /* new_length */));
@@ -4099,8 +4108,7 @@ TEST_P(DBWALTrackAndVerifyWALsWithParamsTest, Basic) {
     ASSERT_EQ(log_files.size(), 2);
     uint64_t first_log_number = log_files.front()->LogNumber();
     std::string first_log_name = LogFileName(dbname_, first_log_number);
-    std::string second_log_name =
-        LogFileName(dbname_, log_files.back()->LogNumber());
+    std::string second_log_name = dbname_ + log_files.back()->PathName();
 
     if (i == 0) {
       // Delete the obsolete WAL and verify it will not be seen as a WAL hole
@@ -6877,8 +6885,7 @@ TEST_F(DBWALTest, SelectBlogWalWriterAtOpen) {
   std::unique_ptr<LogFile> wal_file;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
   std::string contents;
-  ASSERT_OK(ReadFileToString(env_, LogFileName(dbname_, wal_file->LogNumber()),
-                             &contents));
+  ASSERT_OK(ReadFileToString(env_, dbname_ + wal_file->PathName(), &contents));
   ASSERT_TRUE(BlogFileHeader::IsBlogFormat(contents.data(), contents.size()));
 
   ASSERT_OK(Put("key", "value"));
@@ -7076,7 +7083,7 @@ TEST_F(DBWALTest, BlogWalReaderDefersDetectionAndRetriesPartialRecord) {
   std::unique_ptr<LogFile> wal_file;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
   std::string complete_contents;
-  ASSERT_OK(ReadFileToString(env_, LogFileName(dbname_, wal_file->LogNumber()),
+  ASSERT_OK(ReadFileToString(env_, dbname_ + wal_file->PathName(),
                              &complete_contents));
 
   const uint32_t property_size = DecodeFixed32(
@@ -7171,7 +7178,7 @@ TEST_F(DBWALTest, BlogWalReaderTailingPartialHeaderIsSilent) {
   std::unique_ptr<LogFile> wal_file;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
   std::string complete_contents;
-  ASSERT_OK(ReadFileToString(env_, LogFileName(dbname_, wal_file->LogNumber()),
+  ASSERT_OK(ReadFileToString(env_, dbname_ + wal_file->PathName(),
                              &complete_contents));
 
   const uint32_t property_size = DecodeFixed32(
@@ -7243,7 +7250,7 @@ TEST_F(DBWALTest, BlogWalReaderTailingTornGapAfterDeliveryIsSilent) {
   std::unique_ptr<LogFile> wal_file;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
   std::string complete_contents;
-  ASSERT_OK(ReadFileToString(env_, LogFileName(dbname_, wal_file->LogNumber()),
+  ASSERT_OK(ReadFileToString(env_, dbname_ + wal_file->PathName(),
                              &complete_contents));
 
   const uint32_t property_size = DecodeFixed32(
@@ -7365,15 +7372,14 @@ TEST_F(DBWALTest, BlogWalPredecessorVerificationUsesBodySize) {
         std::unique_ptr<LogFile> predecessor_file;
         ASSERT_OK(dbfull()->GetCurrentWalFile(&predecessor_file));
         const std::string predecessor_name =
-            LogFileName(dbname_, predecessor_file->LogNumber());
+            dbname_ + predecessor_file->PathName();
         std::string unsealed;
         ASSERT_OK(ReadFileToString(env_, predecessor_name, &unsealed));
         ASSERT_OK(dbfull()->TEST_SwitchMemtable());
         ASSERT_OK(Put("second", "value-two"));
         std::unique_ptr<LogFile> successor_file;
         ASSERT_OK(dbfull()->GetCurrentWalFile(&successor_file));
-        const std::string successor_name =
-            LogFileName(dbname_, successor_file->LogNumber());
+        const std::string successor_name = dbname_ + successor_file->PathName();
         Close();
 
         std::string successor_contents;
@@ -7550,7 +7556,7 @@ TEST_F(DBWALTest, BlogWalTornFooterOpensWithAbsoluteConsistency) {
   ASSERT_OK(Put("key", "value", sync_write));
   std::unique_ptr<LogFile> wal;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal));
-  const std::string wal_name = LogFileName(dbname_, wal->LogNumber());
+  const std::string wal_name = dbname_ + wal->PathName();
   Close();
 
   // The footer appended by Close is the only unsynced data; tear its locator.
@@ -7573,7 +7579,7 @@ TEST_F(DBWALTest, BlogWalSealedOnShutdownAfterRotation) {
   ASSERT_OK(Put("key1", "value1"));
   std::unique_ptr<LogFile> old_wal;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&old_wal));
-  const std::string old_wal_name = LogFileName(dbname_, old_wal->LogNumber());
+  const std::string old_wal_name = dbname_ + old_wal->PathName();
   ASSERT_OK(dbfull()->TEST_SwitchMemtable());
 
   auto verify_sealed = [&](const std::string& fname) {
@@ -7593,8 +7599,7 @@ TEST_F(DBWALTest, BlogWalSealedOnShutdownAfterRotation) {
   ASSERT_OK(Put("key2", "value2"));
   std::unique_ptr<LogFile> active_wal;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&active_wal));
-  const std::string active_wal_name =
-      LogFileName(dbname_, active_wal->LogNumber());
+  const std::string active_wal_name = dbname_ + active_wal->PathName();
   Close();
   verify_sealed(old_wal_name);
   verify_sealed(active_wal_name);
@@ -7643,8 +7648,8 @@ TEST_F(DBWALTest, BlogWalStreamingCompression) {
   std::unique_ptr<LogFile> wal_file;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
   std::string wal_contents;
-  ASSERT_OK(ReadFileToString(env_, LogFileName(dbname_, wal_file->LogNumber()),
-                             &wal_contents));
+  ASSERT_OK(
+      ReadFileToString(env_, dbname_ + wal_file->PathName(), &wal_contents));
   Slice header_input(wal_contents);
   BlogFileHeader header;
   ASSERT_OK(header.DecodeFrom(&header_input));
@@ -8742,7 +8747,7 @@ TEST_F(DBWALTest, WalOpenFailureSkippedWithoutParanoidChecks) {
   VectorWalPtr wals;
   ASSERT_OK(db_->GetSortedWalFiles(wals));
   ASSERT_EQ(wals.size(), 2u);
-  const std::string first_wal = LogFileName(dbname_, wals[0]->LogNumber());
+  const std::string first_wal = dbname_ + wals[0]->PathName();
   Close();
 
   // Delete the first WAL after recovery has listed it, before it is opened.
@@ -9436,7 +9441,7 @@ TEST_F(DBWALTest, BlogWalShortRecycledStaleTailOpensAbsoluteConsistency) {
     ASSERT_OK(Flush());
     std::unique_ptr<LogFile> wal_file;
     ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
-    fname = LogFileName(dbname_, wal_file->LogNumber());
+    fname = dbname_ + wal_file->PathName();
     ASSERT_OK(ReadFileToString(env_, fname, &contents));
     Slice header_input(contents);
     BlogFileHeader header;
@@ -9507,8 +9512,7 @@ TEST_F(DBWALTest, BlogWalDetectsMissingPredecessorWal) {
   VectorWalPtr log_files;
   ASSERT_OK(db_->GetSortedWalFiles(log_files));
   ASSERT_EQ(log_files.size(), 3);
-  const std::string middle_log_name =
-      LogFileName(dbname_, log_files[1]->LogNumber());
+  const std::string middle_log_name = dbname_ + log_files[1]->PathName();
   Close();
   ASSERT_OK(options.env->DeleteFile(middle_log_name));
 
@@ -9607,7 +9611,7 @@ TEST_F(DBWALTest, BlogWalNonRecycledUnspecifiedSizeRecordReplays) {
       ASSERT_OK(db_->Put(write_options, "key2", "value2"));
       std::unique_ptr<LogFile> wal_file;
       ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
-      wal_name = LogFileName(dbname_, wal_file->LogNumber());
+      wal_name = dbname_ + wal_file->PathName();
       Close();
     }
     ASSERT_OK(ReadFileToString(env_, wal_name, &contents));
@@ -9701,7 +9705,7 @@ TEST_F(DBWALTest, BlogWalNonRecycledTrailingGarbageStillReported) {
   VectorWalPtr log_files;
   ASSERT_OK(db_->GetSortedWalFiles(log_files));
   ASSERT_EQ(log_files.size(), 1);
-  const std::string fname = LogFileName(dbname_, log_files[0]->LogNumber());
+  const std::string fname = dbname_ + log_files[0]->PathName();
   Close();
 
   std::string contents;
@@ -9767,7 +9771,7 @@ TEST_F(DBWALTest, BlogWalCloseAfterMemtableFailureSkipsSeal) {
     ASSERT_OK(db_->FlushWAL(false));
     std::unique_ptr<LogFile> wal;
     ASSERT_OK(dbfull()->GetCurrentWalFile(&wal));
-    const std::string wal_name = LogFileName(dbname_, wal->LogNumber());
+    const std::string wal_name = dbname_ + wal->PathName();
     std::string good_prefix;
     ASSERT_OK(ReadFileToString(wal_env.get(), wal_name, &good_prefix));
     std::unique_ptr<FSSequentialFile> file;
@@ -9843,7 +9847,7 @@ TEST_F(DBWALTest, LegacyWalCloseAfterMemtableFailureTruncatesWithoutReopen) {
   ASSERT_OK(Put("good", "value"));
   std::unique_ptr<LogFile> wal;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&wal));
-  const std::string wal_name = LogFileName(dbname_, wal->LogNumber());
+  const std::string wal_name = dbname_ + wal->PathName();
   std::string good_prefix;
   ASSERT_OK(ReadFileToString(wal_env.get(), wal_name, &good_prefix));
 
@@ -9884,7 +9888,7 @@ TEST_F(DBWALTest, BlogWalFooterSequenceRangeCoversMultiKeyBatches) {
 
   std::unique_ptr<LogFile> old_wal;
   ASSERT_OK(dbfull()->GetCurrentWalFile(&old_wal));
-  const std::string old_wal_name = LogFileName(dbname_, old_wal->LogNumber());
+  const std::string old_wal_name = dbname_ + old_wal->PathName();
   Close();
 
   uint64_t min_sequence = 0;
@@ -9912,7 +9916,7 @@ TEST_F(DBWALTest, BlogWalRecycledFlagOnlyForReusedFile) {
     ASSERT_OK(Put("key1", "value1"));
     std::unique_ptr<LogFile> wal_file;
     ASSERT_OK(dbfull()->GetCurrentWalFile(&wal_file));
-    const std::string fname = LogFileName(dbname_, wal_file->LogNumber());
+    const std::string fname = dbname_ + wal_file->PathName();
     Close();
     std::string contents;
     ASSERT_OK(ReadFileToString(env_, fname, &contents));
@@ -11092,6 +11096,122 @@ TEST_F(DBWALTest, FailedSyncWalManifestCommitMustNotReuseSeqno) {
   ASSERT_EQ(Get("b2"), "NOT_FOUND");
   ASSERT_EQ(Get("d"), "vd");
 }
+
+// Tests for the WAL side of blob_direct_write_v2.
+class DBWALBlobDirectWriteV2Test : public DBWALTestBase {
+ public:
+  DBWALBlobDirectWriteV2Test() : DBWALTestBase("/db_wal_bdw2_test") {}
+
+ protected:
+  Options BlogWalOptions(bool blob_direct_write_v2) {
+    Options options = CurrentOptions();
+    options.use_blog_format_for_wals = true;
+    options.blob_direct_write_v2 = blob_direct_write_v2;
+    return options;
+  }
+};
+
+// New WALs are blog-format "NNNNNN.log" files, listed and replayed like any
+// WAL.
+TEST_F(DBWALBlobDirectWriteV2Test, NewWalsAreBlogFormatLogs) {
+  Options options = BlogWalOptions(/*blob_direct_write_v2=*/true);
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  ASSERT_OK(Put("k1", "v1"));
+  VectorWalPtr wals;
+  ASSERT_OK(db_->GetSortedWalFiles(wals));
+  ASSERT_EQ(2U, wals.size());
+  for (const auto& wal : wals) {
+    ASSERT_EQ(LogFileName("", wal->LogNumber()), wal->PathName());
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, dbname_ + wal->PathName(), &contents));
+    ASSERT_TRUE(BlogFileHeader::IsBlogFormat(contents.data(), contents.size()));
+  }
+  Reopen(options);
+  ASSERT_EQ("v0", Get("k0"));
+  ASSERT_EQ("v1", Get("k1"));
+  Close();
+}
+
+TEST_F(DBWALBlobDirectWriteV2Test, RejectedOptions) {
+  struct Case {
+    const char* name;
+    std::function<void(Options*)> apply;
+  };
+  const std::vector<Case> cases = {
+      {"use_blog_format_for_wals=false",
+       [](Options* o) { o->use_blog_format_for_wals = false; }},
+      {"enable_pipelined_write",
+       [](Options* o) { o->enable_pipelined_write = true; }},
+      {"unordered_write", [](Options* o) { o->unordered_write = true; }},
+      {"two_write_queues", [](Options* o) { o->two_write_queues = true; }},
+      {"manual_wal_flush", [](Options* o) { o->manual_wal_flush = true; }},
+      {"allow_2pc", [](Options* o) { o->allow_2pc = true; }},
+      {"enable_blob_direct_write",
+       [](Options* o) {
+         o->enable_blob_files = true;
+         o->enable_blob_direct_write = true;
+       }},
+      {"experimental_mempurge_threshold",
+       [](Options* o) { o->experimental_mempurge_threshold = 1.0; }},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    Options options = BlogWalOptions(/*blob_direct_write_v2=*/true);
+    c.apply(&options);
+    Destroy(options);
+    Status s = TryReopen(options);
+    ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+    ASSERT_NE(std::string::npos, s.ToString().find("blob_direct_write_v2"))
+        << s.ToString();
+  }
+
+  // Column family options are also checked when a column family is created
+  // and when MemPurge is turned on later.
+  Options options = BlogWalOptions(/*blob_direct_write_v2=*/true);
+  DestroyAndReopen(options);
+  ColumnFamilyOptions bdw_v1_cf_options(options);
+  bdw_v1_cf_options.enable_blob_files = true;
+  bdw_v1_cf_options.enable_blob_direct_write = true;
+  ColumnFamilyHandle* handle = nullptr;
+  Status s = db_->CreateColumnFamily(bdw_v1_cf_options, "bdw_v1", &handle);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_EQ(nullptr, handle);
+  s = db_->SetOptions({{"experimental_mempurge_threshold", "1.0"}});
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+}
+
+TEST_F(DBWALBlobDirectWriteV2Test, AllowedOptions) {
+  // Concurrent memtable writes (the default) and WAL recycling.
+  for (size_t recycle_log_file_num : {size_t{0}, size_t{2}}) {
+    SCOPED_TRACE("recycle_log_file_num=" +
+                 std::to_string(recycle_log_file_num));
+    Options options = BlogWalOptions(/*blob_direct_write_v2=*/true);
+    options.allow_concurrent_memtable_write = true;
+    options.recycle_log_file_num = recycle_log_file_num;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("key", "value"));
+    Reopen(options);
+    ASSERT_EQ("value", Get("key"));
+  }
+
+  // User-defined timestamps.
+  Options options = BlogWalOptions(/*blob_direct_write_v2=*/true);
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+  std::string ts;
+  PutFixed64(&ts, 1);
+  ASSERT_OK(db_->Put(WriteOptions(), "key", ts, "value"));
+  Reopen(options);
+  ReadOptions read_options;
+  Slice ts_slice = ts;
+  read_options.timestamp = &ts_slice;
+  std::string value;
+  ASSERT_OK(db_->Get(read_options, "key", &value));
+  ASSERT_EQ("value", value);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

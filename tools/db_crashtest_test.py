@@ -1264,6 +1264,41 @@ class DBCrashTestTest(unittest.TestCase):
                             finalized["blog_wal_streaming_compression"],
                         )
 
+    def test_finalize_blob_direct_write_v2_disables_with_pessimistic_txn(self):
+        db_crashtest = self.load_db_crashtest()
+        base = {
+            "blob_direct_write_v2": 1,
+            "use_blog_format_for_wals": 1,
+            "enable_blob_files": 0,
+            "allow_setting_blob_options_dynamically": 0,
+            "enable_pipelined_write": 0,
+            "unordered_write": 0,
+            "two_write_queues": 0,
+            "manual_wal_flush_one_in": 0,
+            "enable_blob_direct_write": 0,
+            "experimental_mempurge_threshold": 0,
+            "inplace_update_support": 0,
+            "use_blob_db": 0,
+        }
+        for use_txn, use_optimistic_txn, expected in [
+            (0, 0, 1),
+            (1, 0, 0),
+            (1, 1, 1),
+        ]:
+            with self.subTest(
+                use_txn=use_txn, use_optimistic_txn=use_optimistic_txn
+            ):
+                params = self.build_params(
+                    db_crashtest.default_params,
+                    dict(
+                        base,
+                        use_txn=use_txn,
+                        use_optimistic_txn=use_optimistic_txn,
+                    ),
+                )
+                finalized = db_crashtest.finalize_and_sanitize(params)
+                self.assertEqual(expected, finalized["blob_direct_write_v2"])
+
     def test_finalize_file_scoped_wal_fault_profile(self):
         db_crashtest = self.load_db_crashtest()
         params = self.build_params(
