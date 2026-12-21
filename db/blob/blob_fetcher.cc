@@ -31,12 +31,14 @@ Status BlobFetcher::FetchBlob(const Slice& user_key,
   return status;
 }
 
-VersionBlobFetcherBase::VersionBlobFetcherBase(const Version* version,
-                                               BlobFileCache* blob_file_cache,
-                                               bool allow_write_path_fallback)
+VersionBlobFetcherBase::VersionBlobFetcherBase(
+    const Version* version, BlobFileCache* blob_file_cache,
+    bool allow_write_path_fallback,
+    CompressionManager* configured_compression_manager)
     : version_(version),
       blob_file_cache_(blob_file_cache),
-      allow_write_path_fallback_(allow_write_path_fallback) {
+      allow_write_path_fallback_(allow_write_path_fallback),
+      configured_compression_manager_(configured_compression_manager) {
   if (version_ != nullptr &&
       UNLIKELY(!version_->storage_info()->GetDroppedBlobFiles().empty())) {
     storage_with_dropped_blob_files_ = version_->storage_info();
@@ -58,7 +60,7 @@ Status VersionBlobFetcherBase::FetchBlob(const Slice& user_key,
 
   return BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
       read_options, user_key, blob_index, version_, blob_file_cache_,
-      prefetch_buffer, blob_value, bytes_read);
+      configured_compression_manager_, prefetch_buffer, blob_value, bytes_read);
 }
 
 Status VersionBlobFetcherBase::FetchBlobRange(
@@ -76,9 +78,9 @@ Status VersionBlobFetcherBase::FetchBlobRange(
         !read_options().verify_checksums) {
       ReadOptions verify_read_options = read_options();
       verify_read_options.verify_checksums = true;
-      VersionBlobFetcher verifying_fetcher(version_, verify_read_options,
-                                           blob_file_cache_,
-                                           allow_write_path_fallback_);
+      VersionBlobFetcher verifying_fetcher(
+          version_, verify_read_options, blob_file_cache_,
+          allow_write_path_fallback_, configured_compression_manager_);
       return verifying_fetcher.FetchBlob(user_key, blob_index, prefetch_buffer,
                                          blob_value, bytes_read);
     }
