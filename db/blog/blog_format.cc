@@ -1056,6 +1056,25 @@ uint32_t BlogRecordChecksumWriter::Finalize(char compression_type_byte) {
 
 // --- Record trailer verification ---
 
+bool BlogFullRecordPrefixEndsAt(const char* window, size_t window_size,
+                                const char* escape_sequence) {
+  for (size_t varint_len = kBlogCompactVarintMaxBytes + 1;
+       varint_len <= kMaxPrefixVarint64Length; ++varint_len) {
+    const size_t prefix_size =
+        kBlogEscapeSequenceSize + varint_len + kBlogFullFormatPrefixRestSize;
+    if (prefix_size > window_size) {
+      break;
+    }
+    const char* const start = window + window_size - prefix_size;
+    if (memcmp(start, escape_sequence, kBlogEscapeSequenceSize) == 0 &&
+        PrefixVarint64AddlByteCount(start[kBlogEscapeSequenceSize]) + 1 ==
+            varint_len) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Status VerifyBlogRecordTrailer(ChecksumType checksum_type, const char* payload,
                                size_t payload_size, uint32_t incarnation_id,
                                uint64_t payload_file_offset,

@@ -32,8 +32,11 @@
 #include "db/blob/blob_log_format.h"
 #include "db/blog/blog_format.h"
 #include "db/blog/blog_reader.h"
+#include "db/blog_wal_reader.h"
 #include "db/column_family.h"
 #include "db/db_test_util.h"
+#include "db/wide/wide_column_serialization.h"
+#include "db/write_batch_internal.h"
 #include "db/write_controller.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
@@ -45,16 +48,21 @@
 #include "rocksdb/perf_level.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record.h"
+#include "rocksdb/utilities/backup_engine.h"
+#include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_util.h"
 #include "rocksdb/utilities/replayer.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
 #include "rocksdb/wal_filter.h"
+#include "rocksdb/wal_iterator.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
 #include "util/compression.h"
 #include "util/defer.h"
 #include "util/random.h"
+#include "util/xxhash.h"
 #include "utilities/fault_injection_fs.h"
 #include "utilities/merge_operators.h"
 
@@ -394,6 +402,28 @@ class DBBlobDirectWriteV2Test : public DBTestBase {
     return records;
   }
 
+  // Overwrites with zeros the first blob preamble of the blog file at `path`
+  // and its blob records, up to the WriteBatch record after them.
+  void ZeroFirstPreamble(const std::string& path) {
+    uint64_t preamble_offset = 0;
+    uint64_t batch_offset = 0;
+    for (const auto& [type, offset] : ReadRecordOffsets(path)) {
+      if (type == kBlogPreambleStartRecord && preamble_offset == 0) {
+        preamble_offset = offset;
+      } else if (type == kBlogWriteBatchRecord && preamble_offset != 0 &&
+                 batch_offset == 0) {
+        batch_offset = offset;
+      }
+    }
+    ASSERT_GT(preamble_offset, 0u);
+    ASSERT_GT(batch_offset, preamble_offset);
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, path, &contents));
+    contents.replace(preamble_offset, batch_offset - preamble_offset,
+                     batch_offset - preamble_offset, '\0');
+    ASSERT_OK(WriteStringToFile(env_, contents, path, /*should_sync=*/true));
+  }
+
   // Flips bits in `size` bytes at `offset` of the file at `path`, in place,
   // so the DB may keep the file open for write.
   void DamageFile(const std::string& path, uint64_t offset, size_t size) {
@@ -415,8 +445,10 @@ class DBBlobDirectWriteV2Test : public DBTestBase {
 
   // Whether the DB's shared table cache holds a reader for file `number`
   // (see BlobFileCache).
-  bool ReaderCached(uint64_t number) {
-    Cache* const cache = dbfull()->TEST_table_cache();
+  bool ReaderCached(uint64_t number) { return ReaderCached(dbfull(), number); }
+
+  static bool ReaderCached(DBImpl* db, uint64_t number) {
+    Cache* const cache = db->TEST_table_cache();
     Cache::Handle* const handle = cache->Lookup(GetSliceForKey(&number));
     if (handle == nullptr) {
       return false;
@@ -436,6 +468,7 @@ class DBBlobDirectWriteV2Test : public DBTestBase {
         [opens](void*) { opens->fetch_add(1); });
   }
 };
+
 TEST_F(DBBlobDirectWriteV2Test, ValuesAtLeastMinBlobSizeAreSeparated) {
   Options options = BdwV2Options();
   Reopen(options);
@@ -1715,6 +1748,12 @@ TEST_F(DBBlobDirectWriteV2Test, DropUnsyncedData) {
   Destroy(last_options_);
 }
 
+constexpr std::array<WALRecoveryMode, 4> kWalRecoveryModes = {
+    WALRecoveryMode::kTolerateCorruptedTailRecords,
+    WALRecoveryMode::kAbsoluteConsistency,
+    WALRecoveryMode::kPointInTimeRecovery,
+    WALRecoveryMode::kSkipAnyCorruptedRecords};
+
 class DBBlobDirectWriteV2RecoveryTest
     : public DBBlobDirectWriteV2Test,
       public testing::WithParamInterface<WALRecoveryMode> {};
@@ -1793,162 +1832,17 @@ TEST_P(DBBlobDirectWriteV2RecoveryTest, TruncatedTail) {
   }
 }
 
-// WAL archival is not supported with blob_direct_write_v2: DB::Open refuses
-// a nonzero WAL_ttl_seconds or WAL_size_limit_MB, which are not mutable
-// (SetDBOptions() does not recognize them). Without the option, archival
-// works as usual.
-TEST_F(DBBlobDirectWriteV2Test, WalArchivalNotSupported) {
-  for (bool ttl : {true, false}) {
-    SCOPED_TRACE(ttl ? "WAL_ttl_seconds" : "WAL_size_limit_MB");
-    Options options = BdwV2Options();
-    // Large enough that the archived WAL checked below stays.
-    (ttl ? options.WAL_ttl_seconds : options.WAL_size_limit_MB) = 1000;
-    Close();
-    ASSERT_OK(DestroyDB(dbname_, options));
-    const Status s = TryReopen(options);
-    ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
-    ASSERT_NE(s.ToString().find("WAL archival"), std::string::npos);
-    options.blob_direct_write_v2 = false;
-    Reopen(options);
-    ASSERT_OK(Put("k", "v"));
-    const uint64_t wal = dbfull()->TEST_LogfileNumber();
-    ASSERT_OK(Flush());
-    WaitForPurges();
-    ASSERT_OK(env_->FileExists(ArchivedLogFileName(dbname_, wal)));
-  }
-  Reopen(BdwV2Options());
-  for (const char* name : {"WAL_ttl_seconds", "WAL_size_limit_MB"}) {
-    const Status s = db_->SetDBOptions({{name, "1"}});
-    ASSERT_EQ(s.code(), Status::Code::kNotFound) << s.ToString();
-  }
-}
-
-// A WalFilter that changes nothing and counts the records it sees.
-class CountingWalFilter : public WalFilter {
- public:
-  WalProcessingOption LogRecordFound(unsigned long long /*log_number*/,
-                                     const std::string& /*log_file_name*/,
-                                     const WriteBatch& /*batch*/,
-                                     WriteBatch* /*new_batch*/,
-                                     bool* /*batch_changed*/) override {
-    ++records;
-    return WalProcessingOption::kContinueProcessing;
-  }
-  const char* Name() const override { return "CountingWalFilter"; }
-  int records = 0;
-};
-
-// DB::Open refuses a WalFilter together with blob_direct_write_v2.
-TEST_F(DBBlobDirectWriteV2Test, WalFilterNotSupported) {
-  Options options = BdwV2Options();
-  Close();
-  ASSERT_OK(DestroyDB(dbname_, options));
-  CountingWalFilter filter;
-  options.wal_filter = &filter;
-  const Status s = TryReopen(options);
-  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
-  ASSERT_NE(s.ToString().find("wal_filter"), std::string::npos);
-  ASSERT_NE(s.ToString().find("blob_direct_write_v2"), std::string::npos);
-}
-
-// Replay of an entity that does not decode inserts it as written, with or
-// without blob_direct_write_v2; reading it fails.
-TEST_F(DBBlobDirectWriteV2Test, ReplayUndecodableEntityMatchesUpstream) {
-  for (bool enabled : {false, true}) {
-    SCOPED_TRACE("enabled=" + std::to_string(enabled));
-    Options options = BdwV2Options();
-    options.blob_direct_write_v2 = enabled;
-    options.avoid_flush_during_shutdown = true;
-    DestroyAndReopen(options);
-    WriteBatch batch;
-    std::string garbage(1024, 'g');
-    garbage[0] = '\x7f';  // unsupported wide column version
-    ASSERT_OK(
-        WriteBatchInternal::PutEntitySerialized(&batch, 0, "bad", garbage));
-    ASSERT_OK(db_->Write(WriteOptions(), &batch));
-    ASSERT_OK(Put("good", std::string(600, 'g')));
-    Reopen(options);
-    PinnableWideColumns columns;
-    ASSERT_EQ(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "bad",
-                             &columns)
-                  .code(),
-              Status::Code::kCorruption);
-    ASSERT_EQ(Get("good"), std::string(600, 'g'));
-  }
-}
-
-// A V2 entity whose column names do not decode (here out of order) is opaque
-// to replay even if a column has the shape of a blob index naming the
-// replayed WAL or another file: it is inserted as written, like any value
-// that does not decode, and does not affect the entries after it.
-TEST_F(DBBlobDirectWriteV2Test, MalformedEntityIsNotAReference) {
-  struct Case {
-    bool other_file;
-    WALRecoveryMode mode;
-  };
-  for (const Case& c : {Case{true, WALRecoveryMode::kAbsoluteConsistency},
-                        Case{false, WALRecoveryMode::kSkipAnyCorruptedRecords},
-                        Case{false, WALRecoveryMode::kPointInTimeRecovery}}) {
-    SCOPED_TRACE("other_file=" + std::to_string(c.other_file) +
-                 " mode=" + std::to_string(static_cast<int>(c.mode)));
-    Options options = BdwV2Options();
-    options.avoid_flush_during_shutdown = true;
-    options.wal_recovery_mode = c.mode;
-    DestroyAndReopen(options);
-    std::string encoded_index;
-    BlobIndex::EncodeBlob(
-        &encoded_index,
-        dbfull()->TEST_LogfileNumber() + (c.other_file ? 1000 : 0),
-        /*offset=*/128, /*size=*/16, kNoCompression);
-    BlobIndex index;
-    ASSERT_OK(index.DecodeFrom(encoded_index));
-    const WideColumns input{{"a", "placeholder"}, {"b", "small"}};
-    std::string entity;
-    ASSERT_OK(
-        WideColumnSerialization::SerializeV2(input, {{0, index}}, entity));
-    // The names section ends just before the values section, which holds the
-    // blob index and then "small".
-    const size_t names_end = entity.size() - encoded_index.size() - 5;
-    ASSERT_EQ(entity.substr(names_end - 2, 2), "ab");
-    entity.replace(names_end - 2, 2, "ba");
-    WideColumns columns;
-    std::vector<std::pair<size_t, BlobIndex>> blob_columns;
-    ASSERT_EQ(
-        WideColumnSerialization::Deserialize(entity, columns, &blob_columns)
-            .code(),
-        Status::Code::kCorruption);
-
-    WriteBatch batch;
-    ASSERT_OK(
-        WriteBatchInternal::PutEntitySerialized(&batch, 0, "bad", entity));
-    ASSERT_OK(batch.Put("good", "survives"));
-    ASSERT_OK(db_->Write(WriteOptions(), &batch));
-    const Status s = TryReopen(options);
-    EXPECT_OK(s);
-    if (!s.ok()) {
-      continue;
-    }
-    EXPECT_EQ(Get("good"), "survives");
-    PinnableWideColumns read;
-    EXPECT_EQ(
-        db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "bad", &read)
-            .code(),
-        Status::Code::kCorruption);
-  }
-}
-
 // Damage to a batch's blob records in the middle of a blog WAL, by recovery
 // mode. Blob records are handled like any other record: kAbsoluteConsistency
 // and kTolerateCorruptedTailRecords fail the open and kPointInTimeRecovery
 // stops at the damage. kSkipAnyCorruptedRecords skips the damaged records and
-// replays the batch, so a read of a damaged blob fails with Corruption, as
-// for a BlobIndex into a damaged blob file, while its other entries read. With
-// streaming WAL compression, damage confined to a blob record's payload, whose
-// authenticated prefix shows it is outside the stream, leaves the stream
-// intact; other skipped damage (here, the preamble's escape sequences) may have
-// hidden streamed bytes, so the streamed batches after it and the rest of the
-// file are dropped instead.
-TEST_P(DBBlobDirectWriteV2RecoveryTest, DamagedBlobsFailReads) {
+// replays the batch entry by entry: an entry whose blob is lost is dropped,
+// the others are replayed. With streaming WAL compression, damage confined
+// to a blob record's payload, whose authenticated prefix shows it is outside
+// the stream, leaves the stream intact; other skipped damage (here, the
+// preamble's escape sequences) may have hidden streamed bytes, so the
+// streamed batches after it and the rest of the file are dropped instead.
+TEST_P(DBBlobDirectWriteV2RecoveryTest, DamagedBlobsDropOnlyTheirEntries) {
   const WALRecoveryMode mode = GetParam();
   enum class Damage {
     kOneBlob,
@@ -2055,10 +1949,8 @@ TEST_P(DBBlobDirectWriteV2RecoveryTest, DamagedBlobsFailReads) {
         SCOPED_TRACE(keys[i].ToString());
         Status get_s = db_->Get(ReadOptions(), keys[i], &value);
         if (damaged) {
-          ASSERT_EQ(get_s.code(), Status::Code::kCorruption)
-              << get_s.ToString();
-          ASSERT_EQ(statuses[i].code(), Status::Code::kCorruption)
-              << statuses[i].ToString();
+          ASSERT_TRUE(get_s.IsNotFound()) << get_s.ToString();
+          ASSERT_TRUE(statuses[i].IsNotFound()) << statuses[i].ToString();
         } else {
           ASSERT_OK(get_s);
           ASSERT_EQ(value, expected);
@@ -2066,27 +1958,1128 @@ TEST_P(DBBlobDirectWriteV2RecoveryTest, DamagedBlobsFailReads) {
           ASSERT_EQ(values[i], expected);
         }
       }
-      // An iterator stops with Corruption at a damaged blob.
+      // An iterator skips the dropped entries.
       std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
       iter->Seek("middle_a");
-      if (a_damaged) {
-        ASSERT_FALSE(iter->Valid());
-        ASSERT_EQ(iter->status().code(), Status::Code::kCorruption)
-            << iter->status().ToString();
-      } else {
-        ASSERT_TRUE(iter->Valid());
-        ASSERT_EQ(iter->value(), va);
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), a_damaged
+                                 ? (b_damaged ? "middle_small" : "middle_b")
+                                 : "middle_a");
+      ASSERT_OK(iter->status());
+    }
+  }
+}
+
+// Under kSkipAnyCorruptedRecords a blob record whose payload fails its
+// checksum is skipped without breaking the WAL's WriteBatch stream: its
+// authenticated prefix shows that it is outside the stream. The streamed
+// batches before, with and after the damaged blob are replayed; only the
+// entry referencing the damaged blob is dropped.
+TEST_F(DBBlobDirectWriteV2Test, BlobPayloadDamagePreservesStreamingBatches) {
+  if (!ZSTD_Streaming_Supported()) {
+    ROCKSDB_GTEST_SKIP("Requires ZSTD streaming support");
+    return;
+  }
+  for (bool damage : {false, true}) {
+    SCOPED_TRACE("damage=" + std::to_string(damage));
+    Options options = BdwV2Options();
+    options.wal_compression = kZSTD;
+    options.blog_wal_streaming_compression = true;
+    options.blob_compression_type = kNoCompression;
+    options.avoid_flush_during_shutdown = true;
+    DestroyAndReopen(options);
+    const std::string damaged_value(600, 'a');
+    ASSERT_OK(Put("first", "f"));
+    WriteBatch batch;
+    ASSERT_OK(batch.Put("damaged", damaged_value));
+    ASSERT_OK(batch.Put("healthy_in_batch", "s"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Put("healthy_later", "t"));
+    BlobIndex index;
+    ASSERT_TRUE(
+        GetStoredBlobIndex(db_->DefaultColumnFamily(), "damaged", &index));
+    ASSERT_EQ(index.size(), damaged_value.size());
+    const std::string path = ActiveBlogPath();
+    Close();
+    if (damage) {
+      DamageFile(path, index.offset() + 10, 1);
+    }
+
+    options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+    ASSERT_OK(TryReopen(options));
+    ASSERT_EQ(Get("first"), "f");
+    ASSERT_EQ(Get("healthy_in_batch"), "s");
+    ASSERT_EQ(Get("healthy_later"), "t");
+    ASSERT_EQ(Get("damaged"), damage ? "NOT_FOUND" : damaged_value);
+  }
+}
+
+// Under kSkipAnyCorruptedRecords an entry whose blob is lost is dropped and
+// the rest of the WAL is replayed. Replay retains only the offsets of blob
+// records, in every recovery mode.
+TEST_P(DBBlobDirectWriteV2RecoveryTest, DamagedBlobAffectsOnlyItsEntry) {
+  const WALRecoveryMode mode = GetParam();
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("a_damaged", std::string(600, 'a')));
+  ASSERT_OK(batch.Put("b_healthy", std::string(600, 'b')));
+  ASSERT_OK(batch.Put("c_inline", "c"));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_OK(Put("later", "later"));
+  ASSERT_OK(Put("later_blob", std::string(600, 'l')));
+  BlobIndex blob_a;
+  ASSERT_TRUE(
+      GetStoredBlobIndex(db_->DefaultColumnFamily(), "a_damaged", &blob_a));
+  const std::string path = ActiveBlogPath();
+  Close();
+  DamageFile(path, blob_a.offset() + 10, 1);
+
+  options.wal_recovery_mode = mode;
+  std::set<WalBlobRetention> retentions;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlogWalReader::SetRetainPreambleBlobs", [&](void* arg) {
+        retentions.insert(*static_cast<WalBlobRetention*>(arg));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status::Code code = TryReopen(options).code();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(retentions, std::set<WalBlobRetention>{WalBlobRetention::kOffsets});
+  if (mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
+    ASSERT_EQ(code, Status::Code::kOk);
+    ASSERT_EQ(Get("a_damaged"), "NOT_FOUND");
+    ASSERT_EQ(Get("b_healthy"), std::string(600, 'b'));
+    ASSERT_EQ(Get("c_inline"), "c");
+    ASSERT_EQ(Get("later"), "later");
+    ASSERT_EQ(Get("later_blob"), std::string(600, 'l'));
+  }
+  Close();
+}
+
+// A batch whose preamble and blob records were zeroed (a zero run longer than
+// kBlogMaxPaddingSize, 4 bytes, is reported as corruption by BlogReader rather
+// than skipped as padding) holds references that nothing resolves.
+// The batch is classified whole before any entry is inserted:
+// kAbsoluteConsistency and kTolerateCorruptedTailRecords fail the open and
+// kPointInTimeRecovery stops before the batch, keeping none of it, while
+// kSkipAnyCorruptedRecords salvages it per entry, dropping only the entry
+// whose blob is lost. Either way the recovery flush, if any, persists only
+// what replay kept.
+TEST_P(DBBlobDirectWriteV2RecoveryTest, ZeroedPreambleBatchIsReplayedWhole) {
+  const WALRecoveryMode mode = GetParam();
+  for (bool avoid_flush_during_recovery : {false, true}) {
+    SCOPED_TRACE("avoid_flush_during_recovery=" +
+                 std::to_string(avoid_flush_during_recovery));
+    Options options = BdwV2Options();
+    options.avoid_flush_during_shutdown = true;
+    options.avoid_flush_during_recovery = avoid_flush_during_recovery;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("initial", "i"));
+    WriteBatch batch;
+    ASSERT_OK(batch.Put("batch_inline_before", "before"));
+    ASSERT_OK(batch.Put("batch_blob", std::string(1000, 'v')));
+    ASSERT_OK(batch.Put("batch_inline_after", "after"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Put("later", "l"));
+    const std::string path = ActiveBlogPath();
+    Close();
+    ASSERT_NO_FATAL_FAILURE(ZeroFirstPreamble(path));
+
+    options.wal_recovery_mode = mode;
+    const Status s = TryReopen(options);
+    if (mode == WALRecoveryMode::kAbsoluteConsistency ||
+        mode == WALRecoveryMode::kTolerateCorruptedTailRecords) {
+      ASSERT_EQ(s.code(), Status::Code::kCorruption) << s.ToString();
+      continue;
+    }
+    ASSERT_OK(s);
+    ASSERT_EQ(Get("initial"), "i");
+    if (mode == WALRecoveryMode::kPointInTimeRecovery) {
+      for (const char* key : {"batch_inline_before", "batch_blob",
+                              "batch_inline_after", "later"}) {
+        ASSERT_EQ(Get(key), "NOT_FOUND") << key;
+      }
+    } else {
+      ASSERT_EQ(Get("batch_inline_before"), "before");
+      ASSERT_EQ(Get("batch_blob"), "NOT_FOUND");
+      ASSERT_EQ(Get("batch_inline_after"), "after");
+      ASSERT_EQ(Get("later"), "l");
+    }
+    Close();
+  }
+}
+
+// WAL archival is not supported with blob_direct_write_v2: DB::Open refuses
+// a nonzero WAL_ttl_seconds or WAL_size_limit_MB, which are not mutable
+// (SetDBOptions() does not recognize them). Without the option, archival
+// works as usual.
+TEST_F(DBBlobDirectWriteV2Test, WalArchivalNotSupported) {
+  for (bool ttl : {true, false}) {
+    SCOPED_TRACE(ttl ? "WAL_ttl_seconds" : "WAL_size_limit_MB");
+    Options options = BdwV2Options();
+    // Large enough that the archived WAL checked below stays.
+    (ttl ? options.WAL_ttl_seconds : options.WAL_size_limit_MB) = 1000;
+    Close();
+    ASSERT_OK(DestroyDB(dbname_, options));
+    const Status s = TryReopen(options);
+    ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+    ASSERT_NE(s.ToString().find("WAL archival"), std::string::npos);
+    options.blob_direct_write_v2 = false;
+    Reopen(options);
+    ASSERT_OK(Put("k", "v"));
+    const uint64_t wal = dbfull()->TEST_LogfileNumber();
+    ASSERT_OK(Flush());
+    WaitForPurges();
+    ASSERT_OK(env_->FileExists(ArchivedLogFileName(dbname_, wal)));
+  }
+  Reopen(BdwV2Options());
+  for (const char* name : {"WAL_ttl_seconds", "WAL_size_limit_MB"}) {
+    const Status s = db_->SetDBOptions({{name, "1"}});
+    ASSERT_EQ(s.code(), Status::Code::kNotFound) << s.ToString();
+  }
+}
+
+// paranoid_checks=false is not supported with blob_direct_write_v2: it keeps
+// what a batch inserts up to an error, while a batch referencing blob records
+// of its WAL must be validated whole first. DB::Open with both returns
+// NotSupported. With the option off, replaying a batch that references blob
+// records of its own WAL with paranoid_checks=false returns NotSupported at
+// that batch, in every recovery mode and also for a read-only open, until
+// those WALs are flushed. WALs written with the option that hold only inline
+// values replay as usual.
+TEST_P(DBBlobDirectWriteV2RecoveryTest, ParanoidChecksDisabledNotSupported) {
+  const WALRecoveryMode mode = GetParam();
+  Options options = BdwV2Options();
+  options.avoid_flush_during_shutdown = true;
+  options.paranoid_checks = false;
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  Status s = TryReopen(options);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_NE(s.ToString().find("paranoid_checks"), std::string::npos);
+
+  options.paranoid_checks = true;
+  Reopen(options);
+  ASSERT_OK(Put("inline", "i"));
+  Close();
+  Options off = options;
+  off.blob_direct_write_v2 = false;
+  off.paranoid_checks = false;
+  off.wal_recovery_mode = mode;
+  Reopen(off);
+  ASSERT_EQ(Get("inline"), "i");
+  Close();
+
+  Reopen(options);
+  ASSERT_OK(Put("large", std::string(1000, 'v')));
+  const std::string path = ActiveBlogPath();
+  Close();
+  s = TryReopen(off);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_NE(s.ToString().find(path.substr(path.rfind('/') + 1)),
+            std::string::npos)
+      << s.ToString();
+  s = ReadOnlyReopen(off);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  off.paranoid_checks = true;
+  Reopen(off);
+  ASSERT_EQ(Get("large"), std::string(1000, 'v'));
+}
+
+// Feature off, for comparison: a replayed batch that cannot be
+// decoded fails the open in every recovery mode, whatever paranoid_checks.
+TEST_P(DBBlobDirectWriteV2RecoveryTest, FeatureOffUndecodableBatch) {
+  const WALRecoveryMode mode = GetParam();
+  for (bool paranoid_checks : {false, true}) {
+    SCOPED_TRACE("paranoid_checks=" + std::to_string(paranoid_checks));
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.avoid_flush_during_shutdown = true;
+    options.avoid_flush_during_recovery = true;
+    DestroyAndReopen(options);
+    WriteBatch batch;
+    ASSERT_OK(batch.Put("batch_before", "before"));
+    ASSERT_OK(batch.Put("batch_mid", "m"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Put("later", "l"));
+    Close();
+
+    options.wal_recovery_mode = mode;
+    options.paranoid_checks = paranoid_checks;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::RecoverLogFiles:BeforeUpdateProtectionInfo:batch",
+        [&](void* arg) {
+          WriteBatch* replayed = static_cast<WriteBatch*>(arg);
+          if (WriteBatchInternal::Count(replayed) != 2) {
+            return;
+          }
+          std::string contents = replayed->Data();
+          // The tag of the second entry, after the header and the first.
+          const size_t tag = WriteBatchInternal::kHeader + 1 + 1 +
+                             strlen("batch_before") + 1 + strlen("before");
+          contents[tag] = 0x7f;
+          ASSERT_OK(WriteBatchInternal::SetContents(replayed, contents));
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const Status s = TryReopen(options);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(s.code(), Status::Code::kCorruption) << s.ToString();
+  }
+}
+
+// A read-only open keeps no part of a batch whose references nothing
+// resolves: under kPointInTimeRecovery it stops before the batch.
+TEST_F(DBBlobDirectWriteV2Test, ReadOnlyReplayZeroedBatchWhole) {
+  const std::vector<std::string> keys = {"batch_inline_before", "batch_blob",
+                                         "batch_inline_after"};
+  const auto write_batch = [&]() {
+    WriteBatch batch;
+    ASSERT_OK(batch.Put(keys[0], "before"));
+    ASSERT_OK(batch.Put(keys[1], std::string(1000, 'v')));
+    ASSERT_OK(batch.Put(keys[2], "after"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  };
+  const auto expect_none = [&](DB* db) {
+    for (const std::string& key : keys) {
+      std::string value;
+      const Status read = db->Get(ReadOptions(), key, &value);
+      ASSERT_EQ(read.code(), Status::Code::kNotFound) << key;
+    }
+  };
+  Options options = BdwV2Options();
+  options.avoid_flush_during_shutdown = true;
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("initial", "i"));
+  write_batch();
+  const std::string path = ActiveBlogPath();
+  Close();
+  ASSERT_NO_FATAL_FAILURE(ZeroFirstPreamble(path));
+  std::unique_ptr<DB> read_only;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only));
+  std::string value;
+  ASSERT_OK(read_only->Get(ReadOptions(), "initial", &value));
+  ASSERT_EQ(value, "i");
+  expect_none(read_only.get());
+}
+
+// Rewrites a BlobIndex offset/size in a replayed batch via sync point so
+// BlogReader delivers the batch intact and replay reaches
+// ClassifyReplayedBlobReferences() end-to-end across every WAL recovery mode
+// and read-only open.
+TEST_F(DBBlobDirectWriteV2Test, UnresolvedBlobReferenceClassifiedEndToEnd) {
+  auto prepare_db = [&](Options* options, BlobIndex* orig_blob) {
+    *options = BdwV2Options();
+    options->avoid_flush_during_shutdown = true;
+    options->avoid_flush_during_recovery = true;
+    DestroyAndReopen(*options);
+    ASSERT_OK(Put("initial", "i"));
+    WriteBatch batch;
+    ASSERT_OK(batch.Put("batch_inline_before", "before"));
+    ASSERT_OK(batch.Put("batch_blob", std::string(1000, 'v')));
+    ASSERT_OK(batch.Put("batch_inline_after", "after"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Put("later", "l"));
+    ASSERT_TRUE(GetStoredBlobIndex(db_->DefaultColumnFamily(), "batch_blob",
+                                   orig_blob));
+    Close();
+  };
+
+  auto run_with_rewritten_blob_index =
+      [&](const BlobIndex& orig_blob, const std::function<void()>& open_fn) {
+        bool rewritten_this_record = false;
+        uint64_t rewritten_checksum = 0;
+        int rewrites = 0;
+        int classify_calls = 0;
+        SyncPoint::GetInstance()->SetCallBack(
+            "DBImpl::RecoverLogFiles:BeforeUpdateProtectionInfo:batch",
+            [&](void* arg) {
+              rewritten_this_record = false;
+              WriteBatch* replayed = static_cast<WriteBatch*>(arg);
+              if (WriteBatchInternal::Count(replayed) != 3) {
+                return;
+              }
+              WriteBatch modified;
+              WriteBatchInternal::SetSequence(
+                  &modified, WriteBatchInternal::Sequence(replayed));
+              ASSERT_OK(modified.Put("batch_inline_before", "before"));
+              std::string bad_index;
+              BlobIndex::EncodeBlob(
+                  &bad_index, orig_blob.file_number(), orig_blob.offset() + 1,
+                  orig_blob.size() + 1, orig_blob.compression());
+              ASSERT_OK(WriteBatchInternal::PutBlobIndex(
+                  &modified, /*column_family_id=*/0, "batch_blob", bad_index));
+              ASSERT_OK(modified.Put("batch_inline_after", "after"));
+              ASSERT_OK(
+                  WriteBatchInternal::SetContents(replayed, modified.Data()));
+              rewritten_checksum =
+                  XXH3_64bits(replayed->Data().data(), replayed->Data().size());
+              rewritten_this_record = true;
+              ++rewrites;
+            });
+        SyncPoint::GetInstance()->SetCallBack(
+            "DBImpl::RecoverLogFiles:BeforeUpdateProtectionInfo:checksum",
+            [&](void* arg) {
+              if (rewritten_this_record) {
+                *static_cast<uint64_t*>(arg) = rewritten_checksum;
+              }
+            });
+        SyncPoint::GetInstance()->SetCallBack(
+            "MemTableInserter::ClassifyReplayedBlobReferences",
+            [&](void*) { ++classify_calls; });
+        SyncPoint::GetInstance()->EnableProcessing();
+        open_fn();
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        ASSERT_EQ(rewrites, 1);
+        ASSERT_GE(classify_calls, 2);
+      };
+
+  for (WALRecoveryMode mode : kWalRecoveryModes) {
+    SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(mode)));
+    Options options;
+    BlobIndex orig_blob;
+    ASSERT_NO_FATAL_FAILURE(prepare_db(&options, &orig_blob));
+    options.wal_recovery_mode = mode;
+
+    Status open_status;
+    ASSERT_NO_FATAL_FAILURE(run_with_rewritten_blob_index(
+        orig_blob, [&]() { open_status = TryReopen(options); }));
+
+    if (mode == WALRecoveryMode::kAbsoluteConsistency ||
+        mode == WALRecoveryMode::kTolerateCorruptedTailRecords) {
+      ASSERT_EQ(open_status.code(), Status::Code::kCorruption)
+          << open_status.ToString();
+      continue;
+    }
+    ASSERT_OK(open_status);
+    ASSERT_EQ(Get("initial"), "i");
+    if (mode == WALRecoveryMode::kPointInTimeRecovery) {
+      for (const char* key : {"batch_inline_before", "batch_blob",
+                              "batch_inline_after", "later"}) {
+        ASSERT_EQ(Get(key), "NOT_FOUND") << key;
+      }
+    } else {
+      ASSERT_EQ(mode, WALRecoveryMode::kSkipAnyCorruptedRecords);
+      ASSERT_EQ(Get("batch_inline_before"), "before");
+      ASSERT_EQ(Get("batch_blob"), "NOT_FOUND");
+      ASSERT_EQ(Get("batch_inline_after"), "after");
+      ASSERT_EQ(Get("later"), "l");
+    }
+    Close();
+  }
+
+  // Read-only open (kPointInTimeRecovery): keeps earlier batches and none of
+  // the unresolved batch or later batches.
+  {
+    Options options;
+    BlobIndex orig_blob;
+    ASSERT_NO_FATAL_FAILURE(prepare_db(&options, &orig_blob));
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+
+    std::unique_ptr<DB> read_only;
+    Status open_status;
+    ASSERT_NO_FATAL_FAILURE(run_with_rewritten_blob_index(orig_blob, [&]() {
+      open_status = DB::OpenForReadOnly(options, dbname_, &read_only);
+    }));
+    ASSERT_OK(open_status);
+    std::string value;
+    ASSERT_OK(read_only->Get(ReadOptions(), "initial", &value));
+    ASSERT_EQ(value, "i");
+    for (const char* key :
+         {"batch_inline_before", "batch_blob", "batch_inline_after", "later"}) {
+      const Status read = read_only->Get(ReadOptions(), key, &value);
+      ASSERT_EQ(read.code(), Status::Code::kNotFound) << key;
+    }
+  }
+}
+
+// A dropped entry keeps its sequence number: every other entry keeps its
+// own, and the next sequence number is unchanged.
+TEST_F(DBBlobDirectWriteV2Test, SkipAnyDropKeepsSequenceNumbers) {
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("first", std::string(300, 'f')));
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("a", "small"));
+  ASSERT_OK(batch.Put("b_damaged", std::string(600, 'b')));
+  ASSERT_OK(batch.Put("c", std::string(600, 'c')));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_OK(Put("last", "l"));
+  BlobIndex blob_b;
+  ASSERT_TRUE(
+      GetStoredBlobIndex(db_->DefaultColumnFamily(), "b_damaged", &blob_b));
+  std::vector<KeyVersion> before;
+  ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(), 100, &before));
+  const SequenceNumber latest = db_->GetLatestSequenceNumber();
+  const std::string path = ActiveBlogPath();
+  Close();
+  DamageFile(path, blob_b.offset() + 10, 1);
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  Reopen(options);
+  ASSERT_EQ(db_->GetLatestSequenceNumber(), latest);
+  std::vector<KeyVersion> after;
+  ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(), 100, &after));
+  std::map<std::string, SequenceNumber> expected;
+  for (const KeyVersion& version : before) {
+    if (version.user_key != "b_damaged") {
+      expected[version.user_key] = version.sequence;
+    }
+  }
+  std::map<std::string, SequenceNumber> actual;
+  for (const KeyVersion& version : after) {
+    actual[version.user_key] = version.sequence;
+  }
+  ASSERT_EQ(actual, expected);
+  ASSERT_OK(Put("next", "n"));
+  ASSERT_EQ(db_->GetLatestSequenceNumber(), latest + 1);
+}
+
+// Random batches with lost blobs under kSkipAnyCorruptedRecords: every
+// healthy entry keeps its value and sequence number, and the latest sequence
+// number ends the last batch.
+TEST_F(DBBlobDirectWriteV2Test, SkipAnyRandomDamageKeepsSequenceNumbers) {
+  const uint32_t seed = static_cast<uint32_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random rnd(seed);
+  struct Entry {
+    std::string key;
+    std::string value;
+    bool damaged = false;
+  };
+  for (int round = 0; round < 8; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    std::vector<std::vector<Entry>> batches(1 + rnd.Uniform(5));
+    int next_key = 0;
+    for (std::vector<Entry>& batch : batches) {
+      batch.resize(1 + rnd.Uniform(5));
+      for (Entry& e : batch) {
+        e.key = "k" + std::to_string(round) + "_" + std::to_string(next_key++);
+        const bool large = rnd.OneIn(2);
+        e.value = rnd.RandomString(large ? 100 + rnd.Uniform(600)
+                                         : 1 + rnd.Uniform(20));
+        e.damaged = large && rnd.OneIn(3);
+      }
+    }
+    Options options = BdwV2Options();
+    DestroyAndReopen(options);
+    std::vector<SequenceNumber> starts;
+    for (const std::vector<Entry>& batch : batches) {
+      WriteBatch wb;
+      for (const Entry& e : batch) {
+        ASSERT_OK(wb.Put(e.key, e.value));
+      }
+      ASSERT_OK(db_->Write(WriteOptions(), &wb));
+      starts.push_back(db_->GetLatestSequenceNumber() + 1 - batch.size());
+    }
+    std::vector<uint64_t> damage_offsets;
+    for (const std::vector<Entry>& batch : batches) {
+      for (const Entry& e : batch) {
+        BlobIndex blob_index;
+        if (e.damaged) {
+          ASSERT_TRUE(GetStoredBlobIndex(db_->DefaultColumnFamily(), e.key,
+                                         &blob_index));
+          damage_offsets.push_back(blob_index.offset() + 10);
+        }
+      }
+    }
+    const SequenceNumber latest = db_->GetLatestSequenceNumber();
+    const std::string path = ActiveBlogPath();
+    Close();
+    for (uint64_t offset : damage_offsets) {
+      DamageFile(path, offset, 1);
+    }
+
+    options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+    Reopen(options);
+    std::vector<KeyVersion> recovered;
+    ASSERT_OK(
+        GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(), 1000, &recovered));
+    std::map<std::string, std::pair<SequenceNumber, std::string>> actual;
+    for (const KeyVersion& v : recovered) {
+      actual[v.user_key] = {v.sequence, Get(v.user_key)};
+    }
+    std::map<std::string, std::pair<SequenceNumber, std::string>> expected;
+    for (size_t b = 0; b < batches.size(); ++b) {
+      for (size_t i = 0; i < batches[b].size(); ++i) {
+        const Entry& e = batches[b][i];
+        if (!e.damaged) {
+          expected[e.key] = {starts[b] + i, e.value};
+        }
+      }
+    }
+    ASSERT_EQ(actual, expected);
+    ASSERT_EQ(db_->GetLatestSequenceNumber(), latest);
+    Close();
+  }
+}
+
+// A WalFilter that changes nothing and counts the records it sees. It reads
+// each batch as an ordinary filter does, with a handler that takes PutCF()
+// only, and reports a batch it cannot read as corrupted: a BlobIndex entry
+// fails its iteration (WriteBatch::Handler::PutBlobIndexCF()).
+class CountingWalFilter : public WalFilter {
+ public:
+  WalProcessingOption LogRecordFound(unsigned long long /*log_number*/,
+                                     const std::string& /*log_file_name*/,
+                                     const WriteBatch& batch,
+                                     WriteBatch* /*new_batch*/,
+                                     bool* /*batch_changed*/) override {
+    struct PutHandler : public WriteBatch::Handler {
+      Status PutCF(uint32_t, const Slice&, const Slice&) override {
+        return Status::OK();
+      }
+    } handler;
+    ++records;
+    if (!batch.Iterate(&handler).ok()) {
+      ++unreadable_records;
+      return WalProcessingOption::kCorruptedRecord;
+    }
+    return WalProcessingOption::kContinueProcessing;
+  }
+  const char* Name() const override { return "CountingWalFilter"; }
+  int records = 0;
+  int unreadable_records = 0;
+};
+
+// DB::Open refuses a WalFilter together with blob_direct_write_v2.
+TEST_F(DBBlobDirectWriteV2Test, WalFilterNotSupported) {
+  Options options = BdwV2Options();
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  CountingWalFilter filter;
+  options.wal_filter = &filter;
+  const Status s = TryReopen(options);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_NE(s.ToString().find("wal_filter"), std::string::npos);
+  ASSERT_NE(s.ToString().find("blob_direct_write_v2"), std::string::npos);
+}
+
+// A WAL written with blob_direct_write_v2 whose batches reference none of its
+// blob records (inline values only) replays with a WalFilter.
+TEST_F(DBBlobDirectWriteV2Test, WalFilterAcceptsWalWithoutBlobReferences) {
+  for (bool filtered : {false, true}) {
+    SCOPED_TRACE("filtered=" + std::to_string(filtered));
+    Options options = BdwV2Options();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("small", "ok"));
+    AssertInline(db_->DefaultColumnFamily(), "small");
+    Close();
+    options.blob_direct_write_v2 = false;
+    CountingWalFilter filter;
+    options.wal_filter = filtered ? &filter : nullptr;
+    ASSERT_OK(TryReopen(options));
+    EXPECT_EQ(Get("small"), "ok");
+    EXPECT_EQ(filter.records, filtered ? 1 : 0);
+    Close();
+  }
+}
+
+// With a WalFilter, the first replayed batch that references blob records of
+// its WAL fails DB::Open with NotSupported in every recovery mode, before the
+// filter sees it. Without the filter the DB opens with every key intact.
+TEST_P(DBBlobDirectWriteV2RecoveryTest, WalFilterRejectsWalWithBlobReferences) {
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("before", "b"));
+  const std::string large(600, 'x');
+  ASSERT_OK(Put("large", large));
+  AssertSeparatedIntoActiveWal(db_->DefaultColumnFamily(), "large");
+  ASSERT_OK(Put("after", "a"));
+  const std::string path = ActiveBlogPath();
+  Close();
+  options.blob_direct_write_v2 = false;
+  options.wal_recovery_mode = GetParam();
+  CountingWalFilter filter;
+  options.wal_filter = &filter;
+  const Status s = TryReopen(options);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_NE(s.ToString().find("wal_filter"), std::string::npos);
+  ASSERT_NE(s.ToString().find("blob_direct_write_v2"), std::string::npos);
+  ASSERT_NE(s.ToString().find(path.substr(path.rfind('/') + 1)),
+            std::string::npos);
+  ASSERT_EQ(filter.records, 1);
+  options.wal_filter = nullptr;
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ(Get("before"), "b");
+  ASSERT_EQ(Get("large"), large);
+  ASSERT_EQ(Get("after"), "a");
+}
+
+// A WalFilter rejection in the middle of replay persists nothing: the
+// recovery flushes before it leave the MANIFEST unchanged, and the next open
+// without the filter recovers every key and keeps no table it did not record.
+TEST_F(DBBlobDirectWriteV2Test, WalFilterRejectionPersistsNothing) {
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  std::map<std::string, std::string> expected;
+  for (int i = 0; i < 1000; ++i) {
+    const std::string key = "inline" + std::to_string(i);
+    expected[key] = std::string(kMinBlobSize - 1, 'i');
+    ASSERT_OK(Put(key, expected[key]));
+  }
+  expected["large"] = std::string(600, 'x');
+  ASSERT_OK(Put("large", expected["large"]));
+  expected["after"] = "a";
+  ASSERT_OK(Put("after", "a"));
+  Close();
+  auto manifest = [&]() {
+    std::string current;
+    EXPECT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current));
+    uint64_t size = 0;
+    EXPECT_OK(env_->GetFileSize(
+        dbname_ + "/" + current.substr(0, current.size() - 1), &size));
+    return current + std::to_string(size);
+  };
+  auto table_files = [&]() {
+    std::vector<std::string> children;
+    EXPECT_OK(env_->GetChildren(dbname_, &children));
+    std::set<std::string> tables;
+    for (const std::string& child : children) {
+      if (Slice(child).ends_with(".sst")) {
+        tables.insert(child);
+      }
+    }
+    return tables;
+  };
+  const std::string manifest_before = manifest();
+  ASSERT_TRUE(table_files().empty());
+
+  options.blob_direct_write_v2 = false;
+  options.avoid_flush_during_recovery = false;
+  options.write_buffer_size = 64 << 10;
+  CountingWalFilter filter;
+  options.wal_filter = &filter;
+  ASSERT_EQ(TryReopen(options).code(), Status::Code::kNotSupported);
+  ASSERT_EQ(filter.records, 1000);
+  // Recovery flushed before the rejection.
+  ASSERT_FALSE(table_files().empty());
+  ASSERT_EQ(manifest(), manifest_before);
+
+  options.wal_filter = nullptr;
+  ASSERT_OK(TryReopen(options));
+  for (const auto& [key, value] : expected) {
+    ASSERT_EQ(Get(key), value) << key;
+  }
+  dbfull()->TEST_DeleteObsoleteFiles();
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  std::set<std::string> live_tables;
+  for (const LiveFileMetaData& file : live) {
+    if (file.file_type == kTableFile) {
+      live_tables.insert(file.relative_filename);
+    }
+  }
+  ASSERT_EQ(table_files(), live_tables);
+}
+
+// Blog-format WALs without blob_direct_write_v2 work with a WalFilter
+// exactly as legacy WALs do: the filter sees every batch, large values
+// included (they stay inline), and its ignored, changed and stopped records
+// replay alike.
+TEST_F(DBBlobDirectWriteV2Test, WalFilterWithBlogWalsMatchesLegacy) {
+  class EditingFilter : public WalFilter {
+   public:
+    WalProcessingOption LogRecordFound(unsigned long long /*log_number*/,
+                                       const std::string& /*log_file_name*/,
+                                       const WriteBatch& batch,
+                                       WriteBatch* new_batch,
+                                       bool* batch_changed) override {
+      seen.push_back(batch.Data().substr(WriteBatchInternal::kHeader));
+      switch (seen.size()) {
+        case 2:
+          return WalProcessingOption::kIgnoreCurrentRecord;
+        case 3:
+          EXPECT_OK(new_batch->Put("changed", "c"));
+          *batch_changed = true;
+          return WalProcessingOption::kContinueProcessing;
+        case 4:
+          return WalProcessingOption::kStopReplay;
+        default:
+          return WalProcessingOption::kContinueProcessing;
+      }
+    }
+    const char* Name() const override { return "EditingFilter"; }
+    std::vector<std::string> seen;
+  };
+  const std::vector<std::string> keys{"a", "b", "c", "d", "e", "changed"};
+  std::vector<std::string> results[2];
+  for (bool blog : {false, true}) {
+    SCOPED_TRACE("blog=" + std::to_string(blog));
+    Options options = BdwV2Options();
+    options.blob_direct_write_v2 = false;
+    options.use_blog_format_for_wals = blog;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", std::string(600, 'a')));
+    ASSERT_OK(Put("b", "b"));
+    ASSERT_OK(Put("c", std::string(600, 'c')));
+    ASSERT_OK(Put("d", "d"));
+    ASSERT_OK(Put("e", "e"));
+    Close();
+    EditingFilter filter;
+    options.wal_filter = &filter;
+    ASSERT_OK(TryReopen(options));
+    results[blog] = filter.seen;
+    for (const std::string& key : keys) {
+      results[blog].push_back(key + "=" + Get(key));
+    }
+    Close();
+  }
+  ASSERT_EQ(results[1], results[0]);
+  ASSERT_EQ(results[0].size(), 4 + keys.size());
+  const std::vector<std::string> values(results[0].begin() + 4,
+                                        results[0].end());
+  ASSERT_EQ(values,
+            (std::vector<std::string>{
+                "a=" + std::string(600, 'a'), "b=NOT_FOUND", "c=NOT_FOUND",
+                "d=NOT_FOUND", "e=NOT_FOUND", "changed=c"}));
+}
+
+// A replayed WAL registered for a reference that then is not inserted (here
+// its memtable insert fails and point-in-time recovery stops there) is
+// released when recovery ends with no data, and deleted like any obsolete
+// WAL.
+TEST_F(DBBlobDirectWriteV2Test, RegisteredWalWithoutDataReleased) {
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("large", std::string(600, 'x')));
+  const uint64_t number = dbfull()->TEST_LogfileNumber();
+  Close();
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  bool corrupted = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTable::Add:Encoded", [&](void* arg) {
+        if (!corrupted) {
+          corrupted = true;
+          Slice encoded = *static_cast<Slice*>(arg);
+          const_cast<char*>(encoded.data())[1] ^= 1;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Reopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(corrupted);
+  ASSERT_EQ(Get("large"), "NOT_FOUND");
+  dbfull()->TEST_DeleteObsoleteFiles();
+  WaitForPurges();
+  ASSERT_FALSE(dbfull()->TEST_blog_file_registry().IsBlogFile(number));
+  ASSERT_TRUE(env_->FileExists(LogFileName(dbname_, number)).IsNotFound());
+}
+
+// A WAL whose first preamble and its blob records were zeroed (read as
+// padding, which no recovery mode stops at): GetUpdatesSince() fails with
+// Corruption at the batch that references them instead of delivering its
+// BlobIndex entries, as recovery fails in kAbsoluteConsistency.
+TEST_F(DBBlobDirectWriteV2Test, HistoryRejectsZeroedPreamble) {
+  Options options = BdwV2Options();
+  options.wal_recovery_mode = WALRecoveryMode::kAbsoluteConsistency;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", std::string(600, 'b')));
+  ZeroFirstPreamble(ActiveBlogPath());
+  std::unique_ptr<WalIterator> iter;
+  const Status history_status = db_->GetUpdatesSince(1, &iter);
+  ASSERT_EQ(history_status.code(), Status::Code::kCorruption)
+      << history_status.ToString();
+  iter.reset();
+  Close();
+  ASSERT_EQ(TryReopen(options).code(), Status::Code::kCorruption);
+}
+
+// A WAL iterator (GetUpdatesSince()) that reads a write group's blob records,
+// reaches the end of the WAL before the group's WriteBatch, and reads the
+// batch at a later Next() resolves the batch's references with the records
+// read before.
+TEST_F(DBBlobDirectWriteV2Test, HistoryResolvesBatchAfterEndOfInput) {
+  // Calls `hook` before each append to a WAL.
+  class AppendHookFS : public FileSystemWrapper {
+   public:
+    explicit AppendHookFS(const std::shared_ptr<FileSystem>& base)
+        : FileSystemWrapper(base) {}
+    const char* Name() const override { return "AppendHookFS"; }
+    IOStatus NewWritableFile(const std::string& fname,
+                             const FileOptions& file_opts,
+                             std::unique_ptr<FSWritableFile>* result,
+                             IODebugContext* dbg) override {
+      IOStatus s = target()->NewWritableFile(fname, file_opts, result, dbg);
+      if (s.ok() && Slice(fname).ends_with(".log")) {
+        result->reset(new HookedFile(std::move(*result), this));
+      }
+      return s;
+    }
+    std::function<void()> hook;
+
+   private:
+    class HookedFile : public FSWritableFileOwnerWrapper {
+     public:
+      HookedFile(std::unique_ptr<FSWritableFile>&& file, AppendHookFS* fs)
+          : FSWritableFileOwnerWrapper(std::move(file)), fs_(fs) {}
+      IOStatus Append(const Slice& data, const IOOptions& options,
+                      IODebugContext* dbg) override {
+        fs_->CallHook();
+        return target()->Append(data, options, dbg);
+      }
+      IOStatus Append(const Slice& data, const IOOptions& options,
+                      const DataVerificationInfo& verification_info,
+                      IODebugContext* dbg) override {
+        fs_->CallHook();
+        return target()->Append(data, options, verification_info, dbg);
+      }
+
+     private:
+      AppendHookFS* const fs_;
+    };
+    void CallHook() {
+      if (hook) {
+        hook();
+      }
+    }
+  };
+  const std::shared_ptr<AppendHookFS> fs =
+      std::make_shared<AppendHookFS>(env_->GetFileSystem());
+  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
+  Options options = BdwV2Options();
+  options.env = fs_env.get();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  // The batch below, larger than the buffer, is appended after the buffered
+  // preamble and its blob record went to the file.
+  options.writable_file_max_buffer_size = 4096;
+  Defer close_db([this]() { Close(); });
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("small", "s"));
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(db_->GetUpdatesSince(db_->GetLatestSequenceNumber(), &iter));
+  ASSERT_TRUE(iter->Valid());
+  // Reads to the end of the WAL before each append of the write below, so
+  // that one read ends after the blob record and before the batch.
+  std::vector<Status> reads;
+  fs->hook = [&]() {
+    iter->Next();
+    EXPECT_FALSE(iter->Valid());
+    reads.push_back(iter->status());
+  };
+  const std::string value(1000, 'v');
+  const std::string operand(64 << 10, 'm');
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("large", value));
+  ASSERT_OK(batch.Merge("merged", operand));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  fs->hook = nullptr;
+  AssertSeparatedIntoActiveWal(db_->DefaultColumnFamily(), "large");
+  ASSERT_GE(reads.size(), 2);
+  for (const Status& s : reads) {
+    ASSERT_OK(s);
+  }
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+  WriteBatch expected;
+  ASSERT_OK(expected.Put("large", value));
+  ASSERT_OK(expected.Merge("merged", operand));
+  ASSERT_EQ(iter->GetBatch().writeBatchPtr->Data().substr(
+                WriteBatchInternal::kHeader),
+            expected.Data().substr(WriteBatchInternal::kHeader));
+}
+
+// An entity with a lost blob column is dropped whole.
+TEST_F(DBBlobDirectWriteV2Test, SkipAnyDropsDamagedEntityWhole) {
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  const std::string large1(600, '1');
+  const std::string large2(700, '2');
+  WriteBatch batch;
+  ASSERT_OK(batch.PutEntity(db_->DefaultColumnFamily(), "entity",
+                            {{"a", large1}, {"b", large2}, {"c", "small"}}));
+  ASSERT_OK(batch.Put("peer", large1));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  const std::vector<std::pair<BlogRecordType, uint64_t>> records =
+      ReadRecordOffsets(ActiveBlogPath());
+  uint64_t second_blob = 0;
+  int blobs = 0;
+  for (const auto& [type, offset] : records) {
+    if (type == kBlogBlobRecord && ++blobs == 2) {
+      second_blob = offset;
+    }
+  }
+  ASSERT_GT(second_blob, 0u);
+  const std::string path = ActiveBlogPath();
+  Close();
+  DamageFile(path, second_blob + 20, 1);
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  Reopen(options);
+  PinnableWideColumns columns;
+  ASSERT_TRUE(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(),
+                             "entity", &columns)
+                  .IsNotFound());
+  ASSERT_EQ(Get("peer"), large1);
+}
+
+// Blob garbage collection after such a recovery meets no reference to a lost
+// blob.
+TEST_F(DBBlobDirectWriteV2Test, GcAfterSkipAnyRecoveryReadsNoDanglingIndex) {
+  Options options = BdwV2Options();
+  options.enable_blob_garbage_collection = true;
+  options.blob_garbage_collection_age_cutoff = 1.0;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("damaged", std::string(600, 'd')));
+  ASSERT_OK(Put("healthy", std::string(600, 'h')));
+  BlobIndex blob;
+  ASSERT_TRUE(GetStoredBlobIndex(db_->DefaultColumnFamily(), "damaged", &blob));
+  const std::string path = ActiveBlogPath();
+  Close();
+  DamageFile(path, blob.offset() + 10, 1);
+  options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  Reopen(options);
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("other", "o"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(Get("damaged"), "NOT_FOUND");
+  ASSERT_EQ(Get("healthy"), std::string(600, 'h'));
+}
+
+// A replayed WAL is registered at its first resolved reference, even when the
+// blob records before it were all lost; one whose only references were
+// dropped is not registered.
+TEST_F(DBBlobDirectWriteV2Test,
+       SkipAnyDamagedLeadingPreambleRegistersFromContents) {
+  // Damage to the whole first preamble, or to its blob record only (the
+  // preamble start is still read).
+  for (bool whole_preamble : {true, false}) {
+    for (bool later_batch : {true, false}) {
+      SCOPED_TRACE("whole_preamble=" + std::to_string(whole_preamble) +
+                   " later_batch=" + std::to_string(later_batch));
+      Options options = BdwV2Options();
+      DestroyAndReopen(options);
+      ASSERT_OK(Put("first", std::string(600, 'f')));
+      if (later_batch) {
+        ASSERT_OK(Put("second", std::string(600, 's')));
+      }
+      const uint64_t number = dbfull()->TEST_LogfileNumber();
+      const std::string path = ActiveBlogPath();
+      uint64_t preamble = 0;
+      uint64_t blob = 0;
+      uint64_t first_batch = 0;
+      for (const auto& [type, offset] : ReadRecordOffsets(path)) {
+        if (type == kBlogPreambleStartRecord && preamble == 0) {
+          preamble = offset;
+        }
+        if (type == kBlogBlobRecord && blob == 0) {
+          blob = offset;
+        }
+        if (type == kBlogWriteBatchRecord && first_batch == 0) {
+          first_batch = offset;
+        }
+      }
+      ASSERT_GT(first_batch, blob);
+      ASSERT_GT(blob, preamble);
+      Close();
+      const uint64_t damage_from = whole_preamble ? preamble : blob;
+      DamageFile(path, damage_from,
+                 lossless_cast<size_t>(first_batch - damage_from));
+      options.wal_recovery_mode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+      Reopen(options);
+      ASSERT_EQ(Get("first"), "NOT_FOUND");
+      ASSERT_EQ(BlogRegistered(number), later_batch);
+      if (later_batch) {
+        ASSERT_EQ(Get("second"), std::string(600, 's'));
       }
     }
   }
 }
 
-INSTANTIATE_TEST_CASE_P(
-    DBBlobDirectWriteV2RecoveryTest, DBBlobDirectWriteV2RecoveryTest,
-    ::testing::Values(WALRecoveryMode::kTolerateCorruptedTailRecords,
-                      WALRecoveryMode::kAbsoluteConsistency,
-                      WALRecoveryMode::kPointInTimeRecovery,
-                      WALRecoveryMode::kSkipAnyCorruptedRecords));
+// Replay of an entity that does not decode inserts it as written, with or
+// without blob_direct_write_v2; reading it fails.
+TEST_F(DBBlobDirectWriteV2Test, ReplayUndecodableEntityMatchesUpstream) {
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE("enabled=" + std::to_string(enabled));
+    Options options = BdwV2Options();
+    options.blob_direct_write_v2 = enabled;
+    options.avoid_flush_during_shutdown = true;
+    DestroyAndReopen(options);
+    WriteBatch batch;
+    std::string garbage(1024, 'g');
+    garbage[0] = '\x7f';  // unsupported wide column version
+    ASSERT_OK(
+        WriteBatchInternal::PutEntitySerialized(&batch, 0, "bad", garbage));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_OK(Put("good", std::string(600, 'g')));
+    Reopen(options);
+    PinnableWideColumns columns;
+    ASSERT_EQ(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "bad",
+                             &columns)
+                  .code(),
+              Status::Code::kCorruption);
+    ASSERT_EQ(Get("good"), std::string(600, 'g'));
+  }
+}
+
+// A V2 entity whose column names do not decode (here out of order) is opaque
+// to replay even if a column has the shape of a blob index naming the
+// replayed WAL or another file: it is inserted as written, like any value
+// that does not decode, and does not affect the entries after it.
+TEST_F(DBBlobDirectWriteV2Test, MalformedEntityIsNotAReference) {
+  struct Case {
+    bool other_file;
+    WALRecoveryMode mode;
+  };
+  for (const Case& c : {Case{true, WALRecoveryMode::kAbsoluteConsistency},
+                        Case{false, WALRecoveryMode::kSkipAnyCorruptedRecords},
+                        Case{false, WALRecoveryMode::kPointInTimeRecovery}}) {
+    SCOPED_TRACE("other_file=" + std::to_string(c.other_file) +
+                 " mode=" + std::to_string(static_cast<int>(c.mode)));
+    Options options = BdwV2Options();
+    options.avoid_flush_during_shutdown = true;
+    options.wal_recovery_mode = c.mode;
+    DestroyAndReopen(options);
+    std::string encoded_index;
+    BlobIndex::EncodeBlob(
+        &encoded_index,
+        dbfull()->TEST_LogfileNumber() + (c.other_file ? 1000 : 0),
+        /*offset=*/128, /*size=*/16, kNoCompression);
+    BlobIndex index;
+    ASSERT_OK(index.DecodeFrom(encoded_index));
+    const WideColumns input{{"a", "placeholder"}, {"b", "small"}};
+    std::string entity;
+    ASSERT_OK(
+        WideColumnSerialization::SerializeV2(input, {{0, index}}, entity));
+    // The names section ends just before the values section, which holds the
+    // blob index and then "small".
+    const size_t names_end = entity.size() - encoded_index.size() - 5;
+    ASSERT_EQ(entity.substr(names_end - 2, 2), "ab");
+    entity.replace(names_end - 2, 2, "ba");
+    WideColumns columns;
+    std::vector<std::pair<size_t, BlobIndex>> blob_columns;
+    ASSERT_EQ(
+        WideColumnSerialization::Deserialize(entity, columns, &blob_columns)
+            .code(),
+        Status::Code::kCorruption);
+
+    WriteBatch batch;
+    ASSERT_OK(
+        WriteBatchInternal::PutEntitySerialized(&batch, 0, "bad", entity));
+    ASSERT_OK(batch.Put("good", "survives"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    const Status s = TryReopen(options);
+    EXPECT_OK(s);
+    if (!s.ok()) {
+      continue;
+    }
+    EXPECT_EQ(Get("good"), "survives");
+    PinnableWideColumns read;
+    EXPECT_EQ(
+        db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "bad", &read)
+            .code(),
+        Status::Code::kCorruption);
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteV2RecoveryTest,
+                        DBBlobDirectWriteV2RecoveryTest,
+                        ::testing::ValuesIn(kWalRecoveryModes));
 
 // A failure while writing the group's blobs fails every writer of the group.
 TEST_F(DBBlobDirectWriteV2Test, FailedBlobAppendFailsWholeGroup) {
@@ -3041,6 +4034,71 @@ class DBBlobDirectWriteV2PromotionTest : public DBBlobDirectWriteV2Test {
         .BlogFileRegistry::TEST_GetReferences(number);
   }
 
+  // The writes of the history tests: "1" into a WAL archived with BDWv2 off;
+  // then, reopened with `bdwv2` and archival off and with file deletions
+  // disabled, `big` into a WAL whose WAL role a flush ends (with BDWv2 it
+  // records it as a blob file), still named NNNNNN.log, and "3" into the live
+  // WAL. Sets `*archived` and `*wal` to the first two WALs' numbers.
+  void WriteAcrossArchivedAndFlushedWal(bool bdwv2, const std::string& big,
+                                        uint64_t* archived, uint64_t* wal) {
+    Options options = PromotionOptions();
+    options.blob_direct_write_v2 = false;
+    options.WAL_ttl_seconds = 1000;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "1"));
+    *archived = dbfull()->TEST_LogfileNumber();
+    ASSERT_OK(Flush());
+    WaitForPurges();
+    ASSERT_OK(env_->FileExists(ArchivedLogFileName(dbname_, *archived)));
+
+    options.blob_direct_write_v2 = bdwv2;
+    options.WAL_ttl_seconds = 0;
+    Reopen(options);
+    ASSERT_OK(db_->DisableFileDeletions());
+    ASSERT_OK(Put("b", big));
+    *wal = dbfull()->TEST_LogfileNumber();
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("c", "3"));
+    WaitForPurges();
+    ASSERT_OK(env_->FileExists(LogFileName(dbname_, *wal)));
+  }
+
+  // Destroys the DB and reopens it with `options`, its new WAL declaring
+  // `manager_name` for its blob records, as only a WAL written without the
+  // refusal of other managers does.
+  void DestroyAndReopenDeclaringBlobManager(const Options& options,
+                                            const std::string& manager_name) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::CreateWAL:BlobCompressionCompatibilityName",
+        [&](void* arg) { *static_cast<std::string*>(arg) = manager_name; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DestroyAndReopen(options);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // Checks that GetUpdatesSince(1) returns batches 1, 2, ... (each once, in
+  // order) with Put values `values`.
+  void VerifyWalHistory(const std::vector<std::string>& values) {
+    struct Handler : public WriteBatch::Handler {
+      std::vector<std::string> values;
+      Status PutCF(uint32_t, const Slice&, const Slice& value) override {
+        values.push_back(value.ToString());
+        return Status::OK();
+      }
+    } handler;
+    std::unique_ptr<WalIterator> iter;
+    ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+    SequenceNumber expected_sequence = 1;
+    for (; iter->Valid(); iter->Next()) {
+      BatchResult batch = iter->GetBatch();
+      ASSERT_EQ(batch.sequence, expected_sequence++);
+      ASSERT_OK(batch.writeBatchPtr->Iterate(&handler));
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(handler.values, values);
+  }
+
   // The numbers of the ".blob" files in the DB directory, other than WALs
   // renamed to blob files.
   std::vector<uint64_t> BlobFileNumbersOnDisk() {
@@ -3771,6 +4829,814 @@ TEST_F(DBBlobDirectWriteV2PromotionTest, WriterClosedBeforeRename) {
   Close();
   ASSERT_OK(env_->GetFileSize(blob_path, &size));
   ASSERT_EQ(size, size_at_rename.load());
+}
+
+// A WAL recorded as a blob file before a reopen, and replayed only for
+// another column family's entries written before its blob records, is not
+// registered as replayed; once no longer a WAL it is renamed by the first
+// full purge.
+TEST_F(DBBlobDirectWriteV2PromotionTest, RenamedAfterReplayWithoutBlobRecords) {
+  Options options = PromotionOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(1, "small", "x"));
+  const std::string big(600, 'b');
+  ASSERT_OK(Put(0, "big", big));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush(0));
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(LogFileName(dbname_, blog_number)));
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
+  WaitForPurges();
+  ASSERT_TRUE(env_->FileExists(LogFileName(dbname_, blog_number)).IsNotFound());
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
+  ASSERT_EQ(Get(0, "big"), big);
+  ASSERT_EQ(Get(1, "small"), "x");
+}
+
+// DestroyDB() deletes the blob files in a separate WAL directory that were
+// WALs.
+TEST_F(DBBlobDirectWriteV2PromotionTest, DestroyDBRemovesRenamedBlogFiles) {
+  Options options = PromotionOptions();
+  options.wal_dir = alternative_wal_dir_;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", std::string(500, 'v')));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(BlobFileName(alternative_wal_dir_, blog_number)));
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  ASSERT_TRUE(env_->FileExists(BlobFileName(alternative_wal_dir_, blog_number))
+                  .IsNotFound());
+}
+
+// GetUpdatesSince() reads WALs as it does without BDWv2: the files named
+// NNNNNN.log in the WAL directory and in its archive. A WAL archived before
+// BDWv2 was enabled stays listed and read, as an existing archive stays while
+// archival is off without BDWv2. A WAL that a column family records as a blob
+// file stays in the history, its values expanded, while it is named
+// NNNNNN.log, also after its WAL role ends while file deletions are
+// disabled, and leaves the history when it is renamed to NNNNNN.blob, as a
+// WAL deleted when its WAL role ends does with archival off (the control,
+// BDWv2 off): the same writes give the same history, which stops at the gap
+// with NotFound.
+TEST_F(DBBlobDirectWriteV2PromotionTest, HistoryExcludesRenamedWals) {
+  const std::string big(500, 'b');
+  for (bool bdwv2 : {true, false}) {
+    SCOPED_TRACE("blob_direct_write_v2=" + std::to_string(bdwv2));
+    uint64_t archived = 0;
+    uint64_t wal = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        WriteAcrossArchivedAndFlushedWal(bdwv2, big, &archived, &wal));
+    const std::string archived_path = ArchivedLogFileName(dbname_, archived);
+    ASSERT_EQ(BlobFiles(db_->DefaultColumnFamily()).count(wal), bdwv2 ? 1 : 0);
+    VerifyWalHistory({"1", big, "3"});
+
+    ASSERT_OK(db_->EnableFileDeletions());
+    WaitForPurges();
+    ASSERT_TRUE(env_->FileExists(LogFileName(dbname_, wal)).IsNotFound());
+    ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, wal)).ok(), bdwv2);
+    ASSERT_OK(env_->FileExists(archived_path));
+    std::unique_ptr<WalIterator> iter;
+    ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->GetBatch().sequence, 1);
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(iter->status().code(), Status::Code::kNotFound)
+        << iter->status().ToString();
+    ASSERT_OK(db_->GetUpdatesSince(3, &iter));
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->GetBatch().sequence, 3);
+    iter.reset();
+    ASSERT_EQ(Get("b"), big);
+    Close();
+  }
+}
+
+// A WAL renamed to NNNNNN.blob while a history iterator uses it (the rename's
+// sync point counts the rename) behaves exactly as a WAL deleted then without
+// BDWv2, with archival off (the control): an iterator reading the WAL keeps
+// its open file handle, reads the WAL to its end and goes on to the next one;
+// an iterator that reaches the WAL after the rename opens it by name, finds
+// no file (nor one in the archive), and stops with that error. "1" is in a WAL
+// archived before BDWv2 was enabled, `big` in the WAL renamed, and "3" in the
+// live WAL.
+TEST_F(DBBlobDirectWriteV2PromotionTest, HistoryOfWalRenamedWhileRead) {
+  const std::string big(500, 'b');
+  for (bool reading_it : {true, false}) {
+    std::vector<std::pair<SequenceNumber, std::string>> observed[2];
+    Status final_status[2];
+    for (bool bdwv2 : {true, false}) {
+      SCOPED_TRACE("reading_it=" + std::to_string(reading_it) +
+                   " blob_direct_write_v2=" + std::to_string(bdwv2));
+      uint64_t archived = 0;
+      uint64_t wal = 0;
+      ASSERT_NO_FATAL_FAILURE(
+          WriteAcrossArchivedAndFlushedWal(bdwv2, big, &archived, &wal));
+      const std::string log_path = LogFileName(dbname_, wal);
+
+      std::unique_ptr<WalIterator> iter;
+      ASSERT_OK(db_->GetUpdatesSince(reading_it ? 2 : 1, &iter));
+      auto take = [&]() {
+        for (; iter->Valid(); iter->Next()) {
+          struct Handler : public WriteBatch::Handler {
+            std::string value;
+            Status PutCF(uint32_t, const Slice&, const Slice& v) override {
+              value = v.ToString();
+              return Status::OK();
+            }
+          } handler;
+          BatchResult batch = iter->GetBatch();
+          ASSERT_OK(batch.writeBatchPtr->Iterate(&handler));
+          observed[bdwv2].emplace_back(batch.sequence, handler.value);
+          if (observed[bdwv2].size() == 1) {
+            // Positioned in the archived WAL, or in the WAL renamed below.
+            return;
+          }
+        }
+      };
+      take();
+      ASSERT_EQ(observed[bdwv2].size(), 1);
+
+      int renames = 0;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::RenameFormerBlogWals:Renamed", [&](void* arg) {
+            ASSERT_OK(*static_cast<Status*>(arg));
+            ++renames;
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      ASSERT_OK(db_->EnableFileDeletions());
+      WaitForPurges();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      ASSERT_EQ(renames, bdwv2 ? 1 : 0);
+      ASSERT_TRUE(env_->FileExists(log_path).IsNotFound());
+      ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, wal)).ok(), bdwv2);
+
+      iter->Next();
+      take();
+      final_status[bdwv2] = iter->status();
+      iter.reset();
+      ASSERT_EQ(Get("b"), big);
+      if (reading_it) {
+        const std::vector<std::pair<SequenceNumber, std::string>> expected = {
+            {2, big}, {3, "3"}};
+        ASSERT_EQ(observed[bdwv2], expected);
+        ASSERT_OK(final_status[bdwv2]);
+      } else {
+        const std::vector<std::pair<SequenceNumber, std::string>> expected = {
+            {1, "1"}};
+        ASSERT_EQ(observed[bdwv2], expected);
+        ASSERT_TRUE(final_status[bdwv2].IsNotFound() ||
+                    final_status[bdwv2].IsPathNotFound())
+            << final_status[bdwv2].ToString();
+      }
+      Close();
+    }
+    ASSERT_EQ(observed[true], observed[false]);
+    ASSERT_EQ(final_status[true].code(), final_status[false].code());
+    ASSERT_EQ(final_status[true].subcode(), final_status[false].subcode());
+  }
+}
+
+// Names that file-listing APIs return while file deletions are disabled stay
+// valid, even when a purge already in progress would rename a file; the
+// rename runs once deletions are enabled.
+class DBBlobDirectWriteV2NameStabilityTest
+    : public DBBlobDirectWriteV2PromotionTest {
+ protected:
+  // Runs `list` with deletions disabled at the start of the purge after the
+  // flush that ends the WAL role of the file it returns, checks that each
+  // name `list` returns for that file exists in `*dir`, then enables
+  // deletions and checks the rename.
+  void CheckNamesStable(const std::function<void(std::vector<std::string>*,
+                                                 std::string*)>& list) {
+    DestroyAndReopen(PromotionOptions());
+    ASSERT_OK(Put("big", std::string(600, 'b')));
+    const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+    std::vector<std::string> names;
+    std::string dir = dbname_;
+    bool ran = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::PurgeObsoleteFiles:Begin", [&](void* /*arg*/) {
+          if (!ran) {
+            ran = true;
+            ASSERT_OK(db_->DisableFileDeletions());
+            list(&names, &dir);
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(Flush());
+    WaitForPurges();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_TRUE(ran);
+    size_t listed = 0;
+    for (const std::string& name : names) {
+      uint64_t number = 0;
+      FileType type;
+      const std::string base = name[0] == '/' ? name.substr(1) : name;
+      if (ParseFileName(base, &number, &type) && number == blog_number) {
+        ++listed;
+        std::string path = dir;
+        path.push_back('/');
+        path.append(base);
+        ASSERT_OK(env_->FileExists(path)) << base;
+      }
+    }
+    ASSERT_EQ(listed, 1);
+    ASSERT_OK(db_->EnableFileDeletions());
+    WaitForPurges();
+    ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
+  }
+};
+
+TEST_F(DBBlobDirectWriteV2NameStabilityTest, GetLiveFiles) {
+  CheckNamesStable([&](std::vector<std::string>* names, std::string*) {
+    uint64_t manifest_size = 0;
+    ASSERT_OK(
+        db_->GetLiveFiles(*names, &manifest_size, /*flush_memtable=*/false));
+  });
+}
+
+TEST_F(DBBlobDirectWriteV2NameStabilityTest, GetColumnFamilyMetaData) {
+  CheckNamesStable([&](std::vector<std::string>* names, std::string* dir) {
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(&meta);
+    for (const BlobMetaData& blob : meta.blob_files) {
+      names->push_back(blob.blob_file_name);
+      *dir = blob.blob_file_path;
+    }
+  });
+}
+
+TEST_F(DBBlobDirectWriteV2NameStabilityTest, GetAllColumnFamilyMetaData) {
+  CheckNamesStable([&](std::vector<std::string>* names, std::string* dir) {
+    std::vector<ColumnFamilyMetaData> metas;
+    db_->GetAllColumnFamilyMetaData(&metas);
+    for (const ColumnFamilyMetaData& meta : metas) {
+      for (const BlobMetaData& blob : meta.blob_files) {
+        names->push_back(blob.blob_file_name);
+        *dir = blob.blob_file_path;
+      }
+    }
+  });
+}
+
+// DisableFileDeletions() returns only after a rename in progress is done.
+TEST_F(DBBlobDirectWriteV2NameStabilityTest, DisableWaitsForRename) {
+  DestroyAndReopen(PromotionOptions());
+  ASSERT_OK(Put("big", std::string(600, 'b')));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  port::Mutex mutex;
+  port::CondVar cv(&mutex);
+  bool waiting = false;
+  bool disabled = false;
+  std::string path_after_disable;
+  std::thread disabler;
+  const auto set = [&](bool* flag) {
+    MutexLock lock(&mutex);
+    *flag = true;
+    cv.SignalAll();
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::DisableFileDeletionsWithLock:WaitForRenames",
+      [&](void*) { set(&waiting); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::RenameFormerBlogWals:Renamed", [&](void*) {
+        disabler = std::thread([&]() {
+          ASSERT_OK(db_->DisableFileDeletions());
+          path_after_disable =
+              dbfull()->TEST_blog_file_registry().GetPath("", blog_number);
+          set(&disabled);
+        });
+        // Minutes: only a regression waits this out.
+        const uint64_t deadline = env_->NowMicros() + 300 * 1000 * 1000;
+        MutexLock lock(&mutex);
+        while (!waiting && !disabled && !cv.TimedWait(deadline)) {
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  disabler.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(waiting);
+  ASSERT_EQ(path_after_disable, BlobFileName("", blog_number));
+  ASSERT_OK(db_->EnableFileDeletions());
+}
+
+// Reaches a sync point before each rename to a blob file, where a test can
+// block the rename.
+class BlockingRenameFS : public FileSystemWrapper {
+ public:
+  explicit BlockingRenameFS(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+  const char* Name() const override { return "BlockingRenameFS"; }
+  IOStatus RenameFile(const std::string& src, const std::string& dst,
+                      const IOOptions& options, IODebugContext* dbg) override {
+    if (Slice(dst).ends_with(".blob")) {
+      TEST_SYNC_POINT("BlockingRenameFS::RenameFile:Begin");
+    }
+    return target()->RenameFile(src, dst, options, dbg);
+  }
+};
+
+// GetLiveFilesStorageInfo() lists the OPTIONS file current when its snapshot
+// starts, after any wait for a rename: a column family created during the
+// wait is in the listed OPTIONS file as it is in the listed MANIFEST.
+TEST_F(DBBlobDirectWriteV2Test, LiveFilesOptionsMatchSnapshotAfterRenameWait) {
+  const std::shared_ptr<BlockingRenameFS> fs =
+      std::make_shared<BlockingRenameFS>(env_->GetFileSystem());
+  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
+  Options options = BdwV2Options();
+  options.env = fs_env.get();
+  Defer close_db([this]() { Close(); });
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("large", std::string(600, 'x')));
+  std::vector<LiveFileStorageInfo> files;
+  std::thread lister;
+  ColumnFamilyHandle* created = nullptr;
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::DisableFileDeletionsWithLock:WaitForRenames",
+        "LiveFilesOptionsMatchSnapshotAfterRenameWait:Rename"}});
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockingRenameFS::RenameFile:Begin", [&](void* /*arg*/) {
+        lister = std::thread([&]() {
+          // No flush: the rename blocks a flush thread.
+          LiveFilesStorageInfoOptions opts;
+          opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+          ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &files));
+        });
+        TEST_SYNC_POINT("LiveFilesOptionsMatchSnapshotAfterRenameWait:Rename");
+        ASSERT_OK(db_->CreateColumnFamily(options, "created", &created));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  ASSERT_TRUE(lister.joinable());
+  lister.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->ClearTrace();
+  ASSERT_NE(created, nullptr);
+  handles_.push_back(created);
+  size_t options_files = 0;
+  for (const LiveFileStorageInfo& file : files) {
+    if (file.file_type != kOptionsFile) {
+      continue;
+    }
+    ++options_files;
+    DBOptions stored_db_options;
+    std::vector<ColumnFamilyDescriptor> stored_cfs;
+    ConfigOptions config_options(options);
+    ASSERT_OK(LoadOptionsFromFile(config_options,
+                                  file.directory + "/" + file.relative_filename,
+                                  &stored_db_options, &stored_cfs));
+    bool found = false;
+    for (const ColumnFamilyDescriptor& cf : stored_cfs) {
+      found |= cf.name == "created";
+    }
+    ASSERT_TRUE(found);
+  }
+  ASSERT_EQ(options_files, 1);
+}
+
+// A name handed out with file deletions enabled may stop resolving when the
+// file is renamed while live; the file is resolved by its number again.
+TEST_F(DBBlobDirectWriteV2PromotionTest, LiveFileResolvedByNumber) {
+  Options options = PromotionOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // One WAL holds column family 1's small write and 0's separated value.
+  ASSERT_OK(Put(1, "keep", "x"));
+  ASSERT_OK(Put(0, "big", std::string(600, 'c')));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  const auto path_of = [&]() {
+    const BlobMetaData blob = BlobFiles(handles_[0]).at(blog_number);
+    return blob.blob_file_path + blob.blob_file_name;
+  };
+  ASSERT_OK(Flush(0));
+  WaitForPurges();
+  const std::string handed_out = path_of();
+  ASSERT_EQ(handed_out, LogFileName(dbname_, blog_number));
+  ASSERT_OK(env_->FileExists(handed_out));
+  // Column family 1's flush ends the WAL role; 0 still references the file.
+  ASSERT_OK(Flush(1));
+  WaitForPurges();
+  ASSERT_TRUE(env_->FileExists(handed_out).IsNotFound());
+  ASSERT_EQ(path_of(), BlobFileName(dbname_, blog_number));
+  ASSERT_OK(env_->FileExists(path_of()));
+}
+
+// Fails existence checks on `fail_exists_path`, and the next rename to
+// `rename_dst` (after doing it if `rename_takes_effect`) with IOError, or
+// PathNotFound if `rename_path_not_found`.
+class FileErrorFS : public FileSystemWrapper {
+ public:
+  explicit FileErrorFS(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+  const char* Name() const override { return "FileErrorFS"; }
+  IOStatus FileExists(const std::string& path, const IOOptions& options,
+                      IODebugContext* dbg) override {
+    if (path == fail_exists_path) {
+      ++exists_failures;
+      return IOStatus::IOError("injected existence failure");
+    }
+    return target()->FileExists(path, options, dbg);
+  }
+  IOStatus RenameFile(const std::string& src, const std::string& dst,
+                      const IOOptions& options, IODebugContext* dbg) override {
+    if (!rename_dst.empty() && dst == rename_dst) {
+      rename_dst.clear();
+      ++rename_failures;
+      if (rename_takes_effect) {
+        EXPECT_OK(target()->RenameFile(src, dst, options, dbg));
+      }
+      if (rename_path_not_found) {
+        return IOStatus::PathNotFound("injected rename failure");
+      }
+      return IOStatus::IOError("injected rename failure");
+    }
+    return target()->RenameFile(src, dst, options, dbg);
+  }
+  std::string fail_exists_path;
+  std::string rename_dst;
+  bool rename_takes_effect = false;
+  bool rename_path_not_found = false;
+  int exists_failures = 0;
+  int rename_failures = 0;
+};
+
+// A file operation or its check fails; the outcome follows the file's
+// observed state.
+class DBBlobDirectWriteV2FileErrorTest
+    : public DBBlobDirectWriteV2PromotionTest {
+ protected:
+  const std::string big_ = std::string(600, 'b');
+
+  void SetUp() override {
+    DBBlobDirectWriteV2PromotionTest::SetUp();
+    fs_ = std::make_shared<FileErrorFS>(env_->GetFileSystem());
+    fs_env_.reset(new CompositeEnvWrapper(env_, fs_));
+  }
+  void TearDown() override {
+    Close();
+    DBBlobDirectWriteV2PromotionTest::TearDown();
+  }
+
+  bool Tracked(const Options& options, const std::string& path) {
+    return options.sst_file_manager->GetTrackedFiles().count(path) != 0;
+  }
+
+  std::shared_ptr<FileErrorFS> fs_;
+  std::unique_ptr<Env> fs_env_;
+};
+
+// The rename of a retired WAL to N.blob fails: after taking effect, before
+// it, or after it while the existence check of N.log fails too. The rename
+// is done (the file resolves as N.blob, its reader is evicted, it is charged)
+// once N.log is gone and N.blob exists; otherwise it stays pending, and the
+// next purge finishes it.
+TEST_F(DBBlobDirectWriteV2FileErrorTest, BlobRenameFailure) {
+  struct Case {
+    const char* name;
+    bool takes_effect;
+    bool fail_log_exists;
+  };
+  const Case cases[] = {
+      {"completed, then IOError", true, false},
+      {"IOError, no effect", false, false},
+      {"completed, then IOError; N.log existence check fails", true, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Options options = PromotionOptions();
+    options.env = fs_env_.get();
+    options.sst_file_manager.reset(NewSstFileManager(fs_env_.get()));
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k", big_));
+    const uint64_t number = dbfull()->TEST_LogfileNumber();
+    ASSERT_EQ(Get("k"), big_);
+    ASSERT_TRUE(ReaderCached(number));
+    const std::string log_path = LogFileName(dbname_, number);
+    const std::string blob_path = BlobFileName(dbname_, number);
+    const BlogFileRegistry& registry = dbfull()->TEST_blog_file_registry();
+    fs_->rename_dst = blob_path;
+    fs_->rename_takes_effect = c.takes_effect;
+    fs_->rename_path_not_found = false;
+    fs_->rename_failures = 0;
+    fs_->exists_failures = 0;
+    if (c.fail_log_exists) {
+      fs_->fail_exists_path = log_path;
+    }
+    ASSERT_OK(Flush());
+    WaitForPurges();
+    fs_->fail_exists_path.clear();
+    ASSERT_EQ(fs_->rename_failures, 1);
+    ASSERT_EQ(fs_->exists_failures > 0, c.fail_log_exists);
+    ASSERT_EQ(env_->FileExists(blob_path).ok(), c.takes_effect);
+    const bool done = c.takes_effect && !c.fail_log_exists;
+    EXPECT_EQ(registry.GetPath("", number),
+              done ? BlobFileName("", number) : LogFileName("", number));
+    EXPECT_EQ(ReaderCached(number), !done);
+    EXPECT_EQ(Tracked(options, blob_path), done);
+    ASSERT_EQ(Get("k"), big_);
+    // The next purge, here a full one.
+    ASSERT_OK(db_->DisableFileDeletions());
+    ASSERT_OK(db_->EnableFileDeletions());
+    WaitForPurges();
+    ASSERT_TRUE(env_->FileExists(log_path).IsNotFound());
+    ASSERT_OK(env_->FileExists(blob_path));
+    EXPECT_EQ(registry.GetPath("", number), BlobFileName("", number));
+    if (!done) {
+      // Cached under the WAL name by the read above.
+      EXPECT_FALSE(ReaderCached(number));
+    }
+    EXPECT_TRUE(Tracked(options, blob_path));
+    ASSERT_EQ(Get("k"), big_);
+    Close();
+  }
+}
+
+// An error other than NotFound from checking either name of a former WAL
+// fails the open and leaves the file as it is; the next open succeeds. Taking
+// the error for a missing name would record the file as renamed while it is
+// still N.log, so live-file listings would name a file that does not exist.
+TEST_F(DBBlobDirectWriteV2FileErrorTest, RollForwardNameCheckErrorFailsOpen) {
+  struct Case {
+    const char* name;
+    // The file is N.blob on disk, else N.log (a crash before the rename).
+    bool renamed;
+    // The existence check of N.log fails, else that of N.blob.
+    bool fail_log_check;
+    bool read_only;
+  };
+  const Case cases[] = {
+      {"N.log, its check fails", false, true, false},
+      {"N.blob, the N.log check fails", true, true, false},
+      {"N.blob, its check fails", true, false, false},
+      {"read-only, N.log, its check fails", false, true, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Options options = PromotionOptions();
+    options.env = fs_env_.get();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k", big_));
+    const uint64_t number = dbfull()->TEST_LogfileNumber();
+    if (!c.renamed) {
+      ASSERT_OK(db_->DisableFileDeletions());
+    }
+    ASSERT_OK(Flush());
+    WaitForPurges();
+    const std::string log_path = LogFileName(dbname_, number);
+    const std::string blob_path = BlobFileName(dbname_, number);
+    ASSERT_EQ(env_->FileExists(log_path).ok(), !c.renamed);
+    ASSERT_EQ(env_->FileExists(blob_path).ok(), c.renamed);
+    Close();
+
+    fs_->fail_exists_path = c.fail_log_check ? log_path : blob_path;
+    fs_->exists_failures = 0;
+    Status s = c.read_only ? ReadOnlyReopen(options) : TryReopen(options);
+    fs_->fail_exists_path.clear();
+    EXPECT_GT(fs_->exists_failures, 0);
+    ASSERT_EQ(s.code(), Status::Code::kIOError) << s.ToString();
+    ASSERT_EQ(env_->FileExists(log_path).ok(), !c.renamed);
+    ASSERT_EQ(env_->FileExists(blob_path).ok(), c.renamed);
+
+    if (c.read_only) {
+      ASSERT_OK(ReadOnlyReopen(options));
+    } else {
+      ASSERT_OK(TryReopen(options));
+      ASSERT_TRUE(env_->FileExists(log_path).IsNotFound());
+      ASSERT_OK(env_->FileExists(blob_path));
+    }
+    ASSERT_EQ(Get("k"), big_);
+    std::vector<LiveFileStorageInfo> files;
+    ASSERT_OK(
+        db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(), &files));
+    Close();
+  }
+}
+
+// A WAL whose WAL role ended stops counting toward the WAL size before its
+// rename, and is charged to the SstFileManager from the rename on.
+TEST_F(DBBlobDirectWriteV2PromotionTest, WalAccountingEndsBeforeRename) {
+  Options options = PromotionOptions();
+  options.sst_file_manager.reset(NewSstFileManager(env_));
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("big", std::string(600, 'b')));
+  const uint64_t number = dbfull()->TEST_LogfileNumber();
+  const uint64_t before = dbfull()->TEST_wals_total_size();
+  uint64_t after = before;
+  bool ran = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::PurgeObsoleteFiles:Begin", [&](void*) {
+        if (!ran) {
+          ran = true;
+          ASSERT_OK(db_->DisableFileDeletions());
+          after = dbfull()->TEST_wals_total_size();
+          ASSERT_OK(env_->FileExists(LogFileName(dbname_, number)));
+          ASSERT_TRUE(
+              env_->FileExists(BlobFileName(dbname_, number)).IsNotFound());
+          ASSERT_EQ(options.sst_file_manager->GetTrackedFiles().count(
+                        BlobFileName(dbname_, number)),
+                    0);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(ran);
+  ASSERT_LT(after, before);
+  ASSERT_OK(db_->EnableFileDeletions());
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, number)));
+  ASSERT_EQ(options.sst_file_manager->GetTrackedFiles().count(
+                BlobFileName(dbname_, number)),
+            1);
+}
+
+// Opens random-access files without file handle sizes, and runs
+// `before_path_size` before the next GetFileSize() of `armed_path`.
+class PathSizeFS : public FileSystemWrapper {
+ public:
+  explicit PathSizeFS(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+  const char* Name() const override { return "PathSizeFS"; }
+  IOStatus NewRandomAccessFile(const std::string& path, const FileOptions& opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    class NoHandleSizeFile : public FSRandomAccessFileOwnerWrapper {
+     public:
+      using FSRandomAccessFileOwnerWrapper::FSRandomAccessFileOwnerWrapper;
+      IOStatus GetFileSize(uint64_t*) override {
+        return IOStatus::NotSupported();
+      }
+    };
+    IOStatus s = target()->NewRandomAccessFile(path, opts, result, dbg);
+    if (s.ok()) {
+      result->reset(new NoHandleSizeFile(std::move(*result)));
+    }
+    return s;
+  }
+  IOStatus GetFileSize(const std::string& path, const IOOptions& opts,
+                       uint64_t* size, IODebugContext* dbg) override {
+    if (path == armed_path) {
+      armed_path.clear();
+      before_path_size();
+    }
+    return target()->GetFileSize(path, opts, size, dbg);
+  }
+  std::string armed_path;
+  std::function<void()> before_path_size;
+};
+
+// A cached reader of a file renamed since it was opened updates its size
+// from the registry, not by its old path.
+TEST_F(DBBlobDirectWriteV2PromotionTest, CachedReaderSizeAcrossRename) {
+  const std::shared_ptr<PathSizeFS> fs =
+      std::make_shared<PathSizeFS>(env_->GetFileSystem());
+  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
+  Defer close_db([this]() { Close(); });
+  Options options = PromotionOptions();
+  options.env = fs_env.get();
+  DestroyAndReopen(options);
+  const std::string first(1000, 'a');
+  const std::string second(2000, 'b');
+  ASSERT_OK(Put("first", first));
+  ASSERT_EQ(Get("first"), first);
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_TRUE(ReaderCached(blog_number));
+  ASSERT_OK(Put("second", second));
+  fs->before_path_size = [&]() {
+    ASSERT_OK(Flush());
+    WaitForPurges();
+    ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
+  };
+  fs->armed_path = LogFileName(dbname_, blog_number);
+  ASSERT_EQ(Get("second"), second);
+  ASSERT_TRUE(fs->armed_path.empty());
+}
+
+// FlushJobInfo names a promoted file by its current path.
+TEST_F(DBBlobDirectWriteV2PromotionTest, FlushJobInfoNamesCurrentPath) {
+  class Listener : public EventListener {
+   public:
+    explicit Listener(Env* env) : env_(env) {}
+    void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+      for (const BlobFileAdditionInfo& blob : info.blob_file_addition_infos) {
+        paths.push_back(blob.blob_file_path);
+        EXPECT_OK(env_->FileExists(blob.blob_file_path));
+      }
+    }
+    Env* env_;
+    std::vector<std::string> paths;
+  };
+  const std::shared_ptr<Listener> listener = std::make_shared<Listener>(env_);
+  Options options = PromotionOptions();
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("big", std::string(600, 'b')));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush());
+  ASSERT_EQ(listener->paths,
+            std::vector<std::string>({LogFileName(dbname_, blog_number)}));
+}
+
+// Without blob_direct_write_v2, GetUpdatesSince() takes no DB mutex.
+TEST_F(DBBlobDirectWriteV2Test, FeatureOffHistoryTakesNoDBMutex) {
+  Options options = CurrentOptions();
+  options.blob_direct_write_v2 = false;
+  options.use_blog_format_for_wals = false;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "value"));
+  const PerfLevel old_level = GetPerfLevel();
+  Defer restore_perf([old_level]() { SetPerfLevel(old_level); });
+  SetPerfLevel(PerfLevel::kEnableTime);
+  get_perf_context()->Reset();
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(get_perf_context()->db_mutex_lock_nanos, 0);
+}
+
+// GetUpdatesSince() stops at a damaged blob record in the middle of a WAL and
+// never delivers a raw BlobIndex into the WAL.
+TEST_F(DBBlobDirectWriteV2Test, HistoryStopsAtDamagedBlob) {
+  Options options = BdwV2Options();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("first", "f"));
+  ASSERT_OK(Put("damaged", std::string(600, 'd')));
+  ASSERT_OK(Put("after", std::string(600, 'a')));
+  BlobIndex blob;
+  ASSERT_TRUE(GetStoredBlobIndex(db_->DefaultColumnFamily(), "damaged", &blob));
+  DamageFile(ActiveBlogPath(), blob.offset() + 10, 1);
+  struct Counter : public WriteBatch::Handler {
+    std::vector<std::string> keys;
+    int indexes = 0;
+    Status PutCF(uint32_t, const Slice& key, const Slice&) override {
+      keys.push_back(key.ToString());
+      return Status::OK();
+    }
+    Status PutBlobIndexCF(uint32_t, const Slice&, const Slice&) override {
+      ++indexes;
+      return Status::OK();
+    }
+  } counter;
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+  for (; iter->Valid(); iter->Next()) {
+    ASSERT_OK(iter->GetBatch().writeBatchPtr->Iterate(&counter));
+  }
+  // As at the tail of a live WAL.
+  ASSERT_TRUE(iter->status().IsTryAgain()) << iter->status().ToString();
+  ASSERT_EQ(counter.indexes, 0);
+  ASSERT_EQ(counter.keys, std::vector<std::string>{"first"});
+}
+
+// With blog-format WALs but without blob_direct_write_v2, replay and
+// GetUpdatesSince() each scan every batch once for references, copying
+// nothing.
+TEST_F(DBBlobDirectWriteV2Test, FeatureOffWalConsumersScanEachBatchOnce) {
+  Options options = BdwV2Options();
+  options.blob_direct_write_v2 = false;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", std::string(600, 'v')));
+  ASSERT_OK(db_->Merge(WriteOptions(), "key", "m"));
+  ASSERT_OK(Delete("other"));
+  std::atomic<int> scans{0};
+  std::atomic<int> replay_scans{0};
+  SyncPoint::GetInstance()->SetCallBack("ResolveWalBlobReferences",
+                                        [&](void*) { scans.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "MemTableInserter::ClassifyReplayedBlobReferences",
+      [&](void*) { replay_scans.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+  int batches = 0;
+  for (; iter->Valid(); iter->Next()) {
+    ++batches;
+  }
+  ASSERT_TRUE(iter->status().ok() || iter->status().IsTryAgain())
+      << iter->status().ToString();
+  ASSERT_EQ(batches, 3);
+  iter.reset();
+  Reopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Get("key"), std::string(600, 'v') + ",m");
+  ASSERT_EQ(scans.load(), batches);
+  ASSERT_EQ(replay_scans.load(), batches);
 }
 
 // When PurgeObsoleteFiles(..., /*schedule_only=*/true) runs (for example,
@@ -4546,588 +6412,6 @@ TEST_F(DBBlobDirectWriteV2PromotionTest,
   ASSERT_EQ(Get("k"), value);
 }
 
-// A WAL recorded as a blob file before a reopen, and replayed only for
-// another column family's entries written before its blob records, is not
-// registered as replayed; once no longer a WAL it is renamed by the first
-// full purge.
-TEST_F(DBBlobDirectWriteV2PromotionTest, RenamedAfterReplayWithoutBlobRecords) {
-  Options options = PromotionOptions();
-  DestroyAndReopen(options);
-  CreateAndReopenWithCF({"pikachu"}, options);
-  ASSERT_OK(Put(1, "small", "x"));
-  const std::string big(600, 'b');
-  ASSERT_OK(Put(0, "big", big));
-  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-  ASSERT_OK(Flush(0));
-  WaitForPurges();
-  ASSERT_OK(env_->FileExists(LogFileName(dbname_, blog_number)));
-  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "pikachu"}, options);
-  WaitForPurges();
-  ASSERT_TRUE(env_->FileExists(LogFileName(dbname_, blog_number)).IsNotFound());
-  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
-  ASSERT_EQ(Get(0, "big"), big);
-  ASSERT_EQ(Get(1, "small"), "x");
-}
-
-// DestroyDB() deletes the blob files in a separate WAL directory that were
-// WALs.
-TEST_F(DBBlobDirectWriteV2PromotionTest, DestroyDBRemovesRenamedBlogFiles) {
-  Options options = PromotionOptions();
-  options.wal_dir = alternative_wal_dir_;
-  DestroyAndReopen(options);
-  ASSERT_OK(Put("k", std::string(500, 'v')));
-  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-  ASSERT_OK(Flush());
-  WaitForPurges();
-  ASSERT_OK(env_->FileExists(BlobFileName(alternative_wal_dir_, blog_number)));
-  Close();
-  ASSERT_OK(DestroyDB(dbname_, options));
-  ASSERT_TRUE(env_->FileExists(BlobFileName(alternative_wal_dir_, blog_number))
-                  .IsNotFound());
-}
-
-// Names that file-listing APIs return while file deletions are disabled stay
-// valid, even when a purge already in progress would rename a file; the
-// rename runs once deletions are enabled.
-class DBBlobDirectWriteV2NameStabilityTest
-    : public DBBlobDirectWriteV2PromotionTest {
- protected:
-  // Runs `list` with deletions disabled at the start of the purge after the
-  // flush that ends the WAL role of the file it returns, checks that each
-  // name `list` returns for that file exists in `*dir`, then enables
-  // deletions and checks the rename.
-  void CheckNamesStable(const std::function<void(std::vector<std::string>*,
-                                                 std::string*)>& list) {
-    DestroyAndReopen(PromotionOptions());
-    ASSERT_OK(Put("big", std::string(600, 'b')));
-    const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-    std::vector<std::string> names;
-    std::string dir = dbname_;
-    bool ran = false;
-    SyncPoint::GetInstance()->SetCallBack(
-        "DBImpl::PurgeObsoleteFiles:Begin", [&](void* /*arg*/) {
-          if (!ran) {
-            ran = true;
-            ASSERT_OK(db_->DisableFileDeletions());
-            list(&names, &dir);
-          }
-        });
-    SyncPoint::GetInstance()->EnableProcessing();
-    ASSERT_OK(Flush());
-    WaitForPurges();
-    SyncPoint::GetInstance()->DisableProcessing();
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-    ASSERT_TRUE(ran);
-    size_t listed = 0;
-    for (const std::string& name : names) {
-      uint64_t number = 0;
-      FileType type;
-      const std::string base = name[0] == '/' ? name.substr(1) : name;
-      if (ParseFileName(base, &number, &type) && number == blog_number) {
-        ++listed;
-        std::string path = dir;
-        path.push_back('/');
-        path.append(base);
-        ASSERT_OK(env_->FileExists(path)) << base;
-      }
-    }
-    ASSERT_EQ(listed, 1);
-    ASSERT_OK(db_->EnableFileDeletions());
-    WaitForPurges();
-    ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
-  }
-};
-
-TEST_F(DBBlobDirectWriteV2NameStabilityTest, GetColumnFamilyMetaData) {
-  CheckNamesStable([&](std::vector<std::string>* names, std::string* dir) {
-    ColumnFamilyMetaData meta;
-    db_->GetColumnFamilyMetaData(&meta);
-    for (const BlobMetaData& blob : meta.blob_files) {
-      names->push_back(blob.blob_file_name);
-      *dir = blob.blob_file_path;
-    }
-  });
-}
-
-TEST_F(DBBlobDirectWriteV2NameStabilityTest, GetAllColumnFamilyMetaData) {
-  CheckNamesStable([&](std::vector<std::string>* names, std::string* dir) {
-    std::vector<ColumnFamilyMetaData> metas;
-    db_->GetAllColumnFamilyMetaData(&metas);
-    for (const ColumnFamilyMetaData& meta : metas) {
-      for (const BlobMetaData& blob : meta.blob_files) {
-        names->push_back(blob.blob_file_name);
-        *dir = blob.blob_file_path;
-      }
-    }
-  });
-}
-
-// DisableFileDeletions() returns only after a rename in progress is done.
-TEST_F(DBBlobDirectWriteV2NameStabilityTest, DisableWaitsForRename) {
-  DestroyAndReopen(PromotionOptions());
-  ASSERT_OK(Put("big", std::string(600, 'b')));
-  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-  port::Mutex mutex;
-  port::CondVar cv(&mutex);
-  bool waiting = false;
-  bool disabled = false;
-  std::string path_after_disable;
-  std::thread disabler;
-  const auto set = [&](bool* flag) {
-    MutexLock lock(&mutex);
-    *flag = true;
-    cv.SignalAll();
-  };
-  SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::DisableFileDeletionsWithLock:WaitForRenames",
-      [&](void*) { set(&waiting); });
-  SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::RenameFormerBlogWals:Renamed", [&](void*) {
-        disabler = std::thread([&]() {
-          ASSERT_OK(db_->DisableFileDeletions());
-          path_after_disable =
-              dbfull()->TEST_blog_file_registry().GetPath("", blog_number);
-          set(&disabled);
-        });
-        // Minutes: only a regression waits this out.
-        const uint64_t deadline = env_->NowMicros() + 300 * 1000 * 1000;
-        MutexLock lock(&mutex);
-        while (!waiting && !disabled && !cv.TimedWait(deadline)) {
-        }
-      });
-  SyncPoint::GetInstance()->EnableProcessing();
-  ASSERT_OK(Flush());
-  WaitForPurges();
-  disabler.join();
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
-  ASSERT_TRUE(waiting);
-  ASSERT_EQ(path_after_disable, BlobFileName("", blog_number));
-  ASSERT_OK(db_->EnableFileDeletions());
-}
-
-// Reaches a sync point before each rename to a blob file, where a test can
-// block the rename.
-class BlockingRenameFS : public FileSystemWrapper {
- public:
-  explicit BlockingRenameFS(const std::shared_ptr<FileSystem>& base)
-      : FileSystemWrapper(base) {}
-  const char* Name() const override { return "BlockingRenameFS"; }
-  IOStatus RenameFile(const std::string& src, const std::string& dst,
-                      const IOOptions& options, IODebugContext* dbg) override {
-    if (Slice(dst).ends_with(".blob")) {
-      TEST_SYNC_POINT("BlockingRenameFS::RenameFile:Begin");
-    }
-    return target()->RenameFile(src, dst, options, dbg);
-  }
-};
-
-// GetLiveFilesStorageInfo() lists the OPTIONS file current when its snapshot
-// starts, after any wait for a rename: a column family created during the
-// wait is in the listed OPTIONS file as it is in the listed MANIFEST.
-TEST_F(DBBlobDirectWriteV2Test, LiveFilesOptionsMatchSnapshotAfterRenameWait) {
-  const std::shared_ptr<BlockingRenameFS> fs =
-      std::make_shared<BlockingRenameFS>(env_->GetFileSystem());
-  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
-  Options options = BdwV2Options();
-  options.env = fs_env.get();
-  Defer close_db([this]() { Close(); });
-  DestroyAndReopen(options);
-  ASSERT_OK(Put("large", std::string(600, 'x')));
-  std::vector<LiveFileStorageInfo> files;
-  std::thread lister;
-  ColumnFamilyHandle* created = nullptr;
-  SyncPoint::GetInstance()->LoadDependency(
-      {{"DBImpl::DisableFileDeletionsWithLock:WaitForRenames",
-        "LiveFilesOptionsMatchSnapshotAfterRenameWait:Rename"}});
-  SyncPoint::GetInstance()->SetCallBack(
-      "BlockingRenameFS::RenameFile:Begin", [&](void* /*arg*/) {
-        lister = std::thread([&]() {
-          // No flush: the rename blocks a flush thread.
-          LiveFilesStorageInfoOptions opts;
-          opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
-          ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &files));
-        });
-        TEST_SYNC_POINT("LiveFilesOptionsMatchSnapshotAfterRenameWait:Rename");
-        ASSERT_OK(db_->CreateColumnFamily(options, "created", &created));
-      });
-  SyncPoint::GetInstance()->EnableProcessing();
-  ASSERT_OK(Flush());
-  WaitForPurges();
-  ASSERT_TRUE(lister.joinable());
-  lister.join();
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
-  SyncPoint::GetInstance()->ClearTrace();
-  ASSERT_NE(created, nullptr);
-  handles_.push_back(created);
-  size_t options_files = 0;
-  for (const LiveFileStorageInfo& file : files) {
-    if (file.file_type != kOptionsFile) {
-      continue;
-    }
-    ++options_files;
-    DBOptions stored_db_options;
-    std::vector<ColumnFamilyDescriptor> stored_cfs;
-    ConfigOptions config_options(options);
-    ASSERT_OK(LoadOptionsFromFile(config_options,
-                                  file.directory + "/" + file.relative_filename,
-                                  &stored_db_options, &stored_cfs));
-    bool found = false;
-    for (const ColumnFamilyDescriptor& cf : stored_cfs) {
-      found |= cf.name == "created";
-    }
-    ASSERT_TRUE(found);
-  }
-  ASSERT_EQ(options_files, 1);
-}
-
-// A name handed out with file deletions enabled may stop resolving when the
-// file is renamed while live; the file is resolved by its number again.
-TEST_F(DBBlobDirectWriteV2PromotionTest, LiveFileResolvedByNumber) {
-  Options options = PromotionOptions();
-  DestroyAndReopen(options);
-  CreateAndReopenWithCF({"pikachu"}, options);
-  // One WAL holds column family 1's small write and 0's separated value.
-  ASSERT_OK(Put(1, "keep", "x"));
-  ASSERT_OK(Put(0, "big", std::string(600, 'c')));
-  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-  const auto path_of = [&]() {
-    const BlobMetaData blob = BlobFiles(handles_[0]).at(blog_number);
-    return blob.blob_file_path + blob.blob_file_name;
-  };
-  ASSERT_OK(Flush(0));
-  WaitForPurges();
-  const std::string handed_out = path_of();
-  ASSERT_EQ(handed_out, LogFileName(dbname_, blog_number));
-  ASSERT_OK(env_->FileExists(handed_out));
-  // Column family 1's flush ends the WAL role; 0 still references the file.
-  ASSERT_OK(Flush(1));
-  WaitForPurges();
-  ASSERT_TRUE(env_->FileExists(handed_out).IsNotFound());
-  ASSERT_EQ(path_of(), BlobFileName(dbname_, blog_number));
-  ASSERT_OK(env_->FileExists(path_of()));
-}
-
-// Fails reads of `fail_read_path`, existence checks on `fail_exists_path`,
-// and the next rename to `rename_dst` (after doing it if
-// `rename_takes_effect`) with IOError, or PathNotFound if
-// `rename_path_not_found`.
-class FileErrorFS : public FileSystemWrapper {
- public:
-  explicit FileErrorFS(const std::shared_ptr<FileSystem>& base)
-      : FileSystemWrapper(base) {}
-  const char* Name() const override { return "FileErrorFS"; }
-  IOStatus FileExists(const std::string& path, const IOOptions& options,
-                      IODebugContext* dbg) override {
-    if (path == fail_exists_path) {
-      ++exists_failures;
-      return IOStatus::IOError("injected existence failure");
-    }
-    return target()->FileExists(path, options, dbg);
-  }
-  IOStatus RenameFile(const std::string& src, const std::string& dst,
-                      const IOOptions& options, IODebugContext* dbg) override {
-    if (!rename_dst.empty() && dst == rename_dst) {
-      rename_dst.clear();
-      ++rename_failures;
-      if (rename_takes_effect) {
-        EXPECT_OK(target()->RenameFile(src, dst, options, dbg));
-      }
-      if (rename_path_not_found) {
-        return IOStatus::PathNotFound("injected rename failure");
-      }
-      return IOStatus::IOError("injected rename failure");
-    }
-    return target()->RenameFile(src, dst, options, dbg);
-  }
-  std::string fail_exists_path;
-  std::string rename_dst;
-  bool rename_takes_effect = false;
-  bool rename_path_not_found = false;
-  int exists_failures = 0;
-  int rename_failures = 0;
-};
-
-// A file operation or its check fails; the outcome follows the file's
-// observed state.
-class DBBlobDirectWriteV2FileErrorTest
-    : public DBBlobDirectWriteV2PromotionTest {
- protected:
-  const std::string big_ = std::string(600, 'b');
-
-  void SetUp() override {
-    DBBlobDirectWriteV2PromotionTest::SetUp();
-    fs_ = std::make_shared<FileErrorFS>(env_->GetFileSystem());
-    fs_env_.reset(new CompositeEnvWrapper(env_, fs_));
-  }
-  void TearDown() override {
-    Close();
-    DBBlobDirectWriteV2PromotionTest::TearDown();
-  }
-
-  bool Tracked(const Options& options, const std::string& path) {
-    return options.sst_file_manager->GetTrackedFiles().count(path) != 0;
-  }
-
-  std::shared_ptr<FileErrorFS> fs_;
-  std::unique_ptr<Env> fs_env_;
-};
-
-// The rename of a retired WAL to N.blob fails: after taking effect, before
-// it, or after it while the existence check of N.log fails too. The rename
-// is done (the file resolves as N.blob, its reader is evicted, it is charged)
-// once N.log is gone and N.blob exists; otherwise it stays pending, and the
-// next purge finishes it.
-TEST_F(DBBlobDirectWriteV2FileErrorTest, BlobRenameFailure) {
-  struct Case {
-    const char* name;
-    bool takes_effect;
-    bool fail_log_exists;
-  };
-  const Case cases[] = {
-      {"completed, then IOError", true, false},
-      {"IOError, no effect", false, false},
-      {"completed, then IOError; N.log existence check fails", true, true},
-  };
-  for (const Case& c : cases) {
-    SCOPED_TRACE(c.name);
-    Options options = PromotionOptions();
-    options.env = fs_env_.get();
-    options.sst_file_manager.reset(NewSstFileManager(fs_env_.get()));
-    DestroyAndReopen(options);
-    ASSERT_OK(Put("k", big_));
-    const uint64_t number = dbfull()->TEST_LogfileNumber();
-    ASSERT_EQ(Get("k"), big_);
-    ASSERT_TRUE(ReaderCached(number));
-    const std::string log_path = LogFileName(dbname_, number);
-    const std::string blob_path = BlobFileName(dbname_, number);
-    const BlogFileRegistry& registry = dbfull()->TEST_blog_file_registry();
-    fs_->rename_dst = blob_path;
-    fs_->rename_takes_effect = c.takes_effect;
-    fs_->rename_path_not_found = false;
-    fs_->rename_failures = 0;
-    fs_->exists_failures = 0;
-    if (c.fail_log_exists) {
-      fs_->fail_exists_path = log_path;
-    }
-    ASSERT_OK(Flush());
-    WaitForPurges();
-    fs_->fail_exists_path.clear();
-    ASSERT_EQ(fs_->rename_failures, 1);
-    ASSERT_EQ(fs_->exists_failures > 0, c.fail_log_exists);
-    ASSERT_EQ(env_->FileExists(blob_path).ok(), c.takes_effect);
-    const bool done = c.takes_effect && !c.fail_log_exists;
-    EXPECT_EQ(registry.GetPath("", number),
-              done ? BlobFileName("", number) : LogFileName("", number));
-    EXPECT_EQ(ReaderCached(number), !done);
-    EXPECT_EQ(Tracked(options, blob_path), done);
-    ASSERT_EQ(Get("k"), big_);
-    // The next purge, here a full one.
-    ASSERT_OK(db_->DisableFileDeletions());
-    ASSERT_OK(db_->EnableFileDeletions());
-    WaitForPurges();
-    ASSERT_TRUE(env_->FileExists(log_path).IsNotFound());
-    ASSERT_OK(env_->FileExists(blob_path));
-    EXPECT_EQ(registry.GetPath("", number), BlobFileName("", number));
-    if (!done) {
-      // Cached under the WAL name by the read above.
-      EXPECT_FALSE(ReaderCached(number));
-    }
-    EXPECT_TRUE(Tracked(options, blob_path));
-    ASSERT_EQ(Get("k"), big_);
-    Close();
-  }
-}
-
-// An error other than NotFound from checking either name of a former WAL
-// fails the open and leaves the file as it is; the next open succeeds. Taking
-// the error for a missing name would record the file as renamed while it is
-// still N.log, so live-file listings would name a file that does not exist.
-TEST_F(DBBlobDirectWriteV2FileErrorTest, RollForwardNameCheckErrorFailsOpen) {
-  struct Case {
-    const char* name;
-    // The file is N.blob on disk, else N.log (a crash before the rename).
-    bool renamed;
-    // The existence check of N.log fails, else that of N.blob.
-    bool fail_log_check;
-    bool read_only;
-  };
-  const Case cases[] = {
-      {"N.log, its check fails", false, true, false},
-      {"N.blob, the N.log check fails", true, true, false},
-      {"N.blob, its check fails", true, false, false},
-      {"read-only, N.log, its check fails", false, true, true},
-  };
-  for (const Case& c : cases) {
-    SCOPED_TRACE(c.name);
-    Options options = PromotionOptions();
-    options.env = fs_env_.get();
-    DestroyAndReopen(options);
-    ASSERT_OK(Put("k", big_));
-    const uint64_t number = dbfull()->TEST_LogfileNumber();
-    if (!c.renamed) {
-      ASSERT_OK(db_->DisableFileDeletions());
-    }
-    ASSERT_OK(Flush());
-    WaitForPurges();
-    const std::string log_path = LogFileName(dbname_, number);
-    const std::string blob_path = BlobFileName(dbname_, number);
-    ASSERT_EQ(env_->FileExists(log_path).ok(), !c.renamed);
-    ASSERT_EQ(env_->FileExists(blob_path).ok(), c.renamed);
-    Close();
-
-    fs_->fail_exists_path = c.fail_log_check ? log_path : blob_path;
-    fs_->exists_failures = 0;
-    Status s = c.read_only ? ReadOnlyReopen(options) : TryReopen(options);
-    fs_->fail_exists_path.clear();
-    EXPECT_GT(fs_->exists_failures, 0);
-    ASSERT_EQ(s.code(), Status::Code::kIOError) << s.ToString();
-    ASSERT_EQ(env_->FileExists(log_path).ok(), !c.renamed);
-    ASSERT_EQ(env_->FileExists(blob_path).ok(), c.renamed);
-
-    if (c.read_only) {
-      ASSERT_OK(ReadOnlyReopen(options));
-    } else {
-      ASSERT_OK(TryReopen(options));
-      ASSERT_TRUE(env_->FileExists(log_path).IsNotFound());
-      ASSERT_OK(env_->FileExists(blob_path));
-    }
-    ASSERT_EQ(Get("k"), big_);
-    std::vector<LiveFileStorageInfo> files;
-    ASSERT_OK(
-        db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(), &files));
-    Close();
-  }
-}
-
-// A WAL whose WAL role ended stops counting toward the WAL size before its
-// rename, and is charged to the SstFileManager from the rename on.
-TEST_F(DBBlobDirectWriteV2PromotionTest, WalAccountingEndsBeforeRename) {
-  Options options = PromotionOptions();
-  options.sst_file_manager.reset(NewSstFileManager(env_));
-  DestroyAndReopen(options);
-  ASSERT_OK(Put("big", std::string(600, 'b')));
-  const uint64_t number = dbfull()->TEST_LogfileNumber();
-  const uint64_t before = dbfull()->TEST_wals_total_size();
-  uint64_t after = before;
-  bool ran = false;
-  SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::PurgeObsoleteFiles:Begin", [&](void*) {
-        if (!ran) {
-          ran = true;
-          ASSERT_OK(db_->DisableFileDeletions());
-          after = dbfull()->TEST_wals_total_size();
-          ASSERT_OK(env_->FileExists(LogFileName(dbname_, number)));
-          ASSERT_TRUE(
-              env_->FileExists(BlobFileName(dbname_, number)).IsNotFound());
-          ASSERT_EQ(options.sst_file_manager->GetTrackedFiles().count(
-                        BlobFileName(dbname_, number)),
-                    0);
-        }
-      });
-  SyncPoint::GetInstance()->EnableProcessing();
-  ASSERT_OK(Flush());
-  WaitForPurges();
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
-  ASSERT_TRUE(ran);
-  ASSERT_LT(after, before);
-  ASSERT_OK(db_->EnableFileDeletions());
-  WaitForPurges();
-  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, number)));
-  ASSERT_EQ(options.sst_file_manager->GetTrackedFiles().count(
-                BlobFileName(dbname_, number)),
-            1);
-}
-
-// Opens random-access files without file handle sizes, and runs
-// `before_path_size` before the next GetFileSize() of `armed_path`.
-class PathSizeFS : public FileSystemWrapper {
- public:
-  explicit PathSizeFS(const std::shared_ptr<FileSystem>& base)
-      : FileSystemWrapper(base) {}
-  const char* Name() const override { return "PathSizeFS"; }
-  IOStatus NewRandomAccessFile(const std::string& path, const FileOptions& opts,
-                               std::unique_ptr<FSRandomAccessFile>* result,
-                               IODebugContext* dbg) override {
-    class NoHandleSizeFile : public FSRandomAccessFileOwnerWrapper {
-     public:
-      using FSRandomAccessFileOwnerWrapper::FSRandomAccessFileOwnerWrapper;
-      IOStatus GetFileSize(uint64_t*) override {
-        return IOStatus::NotSupported();
-      }
-    };
-    IOStatus s = target()->NewRandomAccessFile(path, opts, result, dbg);
-    if (s.ok()) {
-      result->reset(new NoHandleSizeFile(std::move(*result)));
-    }
-    return s;
-  }
-  IOStatus GetFileSize(const std::string& path, const IOOptions& opts,
-                       uint64_t* size, IODebugContext* dbg) override {
-    if (path == armed_path) {
-      armed_path.clear();
-      before_path_size();
-    }
-    return target()->GetFileSize(path, opts, size, dbg);
-  }
-  std::string armed_path;
-  std::function<void()> before_path_size;
-};
-
-// A cached reader of a file renamed since it was opened updates its size
-// from the registry, not by its old path.
-TEST_F(DBBlobDirectWriteV2PromotionTest, CachedReaderSizeAcrossRename) {
-  const std::shared_ptr<PathSizeFS> fs =
-      std::make_shared<PathSizeFS>(env_->GetFileSystem());
-  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
-  Defer close_db([this]() { Close(); });
-  Options options = PromotionOptions();
-  options.env = fs_env.get();
-  DestroyAndReopen(options);
-  const std::string first(1000, 'a');
-  const std::string second(2000, 'b');
-  ASSERT_OK(Put("first", first));
-  ASSERT_EQ(Get("first"), first);
-  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-  ASSERT_TRUE(ReaderCached(blog_number));
-  ASSERT_OK(Put("second", second));
-  fs->before_path_size = [&]() {
-    ASSERT_OK(Flush());
-    WaitForPurges();
-    ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
-  };
-  fs->armed_path = LogFileName(dbname_, blog_number);
-  ASSERT_EQ(Get("second"), second);
-  ASSERT_TRUE(fs->armed_path.empty());
-}
-
-// FlushJobInfo names a promoted file by its current path.
-TEST_F(DBBlobDirectWriteV2PromotionTest, FlushJobInfoNamesCurrentPath) {
-  class Listener : public EventListener {
-   public:
-    explicit Listener(Env* env) : env_(env) {}
-    void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
-      for (const BlobFileAdditionInfo& blob : info.blob_file_addition_infos) {
-        paths.push_back(blob.blob_file_path);
-        EXPECT_OK(env_->FileExists(blob.blob_file_path));
-      }
-    }
-    Env* env_;
-    std::vector<std::string> paths;
-  };
-  const std::shared_ptr<Listener> listener = std::make_shared<Listener>(env_);
-  Options options = PromotionOptions();
-  options.listeners.push_back(listener);
-  DestroyAndReopen(options);
-  ASSERT_OK(Put("big", std::string(600, 'b')));
-  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
-  ASSERT_OK(Flush());
-  ASSERT_EQ(listener->paths,
-            std::vector<std::string>({LogFileName(dbname_, blog_number)}));
-}
-
 // A column family with blob files may use any compression manager: blob
 // records in WALs use the built-in one, as legacy blob files do, and stay
 // readable after replay, promotion and reopen. The column family's manager
@@ -5206,6 +6490,270 @@ TEST_F(DBBlobDirectWriteV2PromotionTest,
   VerifyContents(db_->DefaultColumnFamily(), expected);
   Reopen(options);
   VerifyContents(db_->DefaultColumnFamily(), expected);
+}
+
+// blob_direct_write_v2 writes blob records with the built-in compression
+// manager only. A WAL whose header declares another one for its blob records
+// is refused with NotSupported wherever they would be decoded: reads,
+// GetUpdatesSince(), replay (with the option on or off), and the WAL recorded
+// as a blob file in the MANIFEST.
+TEST_F(DBBlobDirectWriteV2PromotionTest, RefusesCustomBlobManagerDeclaration) {
+  const CompressionType blob_compression = SupportedBlobCompression();
+  if (blob_compression == kNoCompression) {
+    ROCKSDB_GTEST_SKIP("Requires a blob compression library");
+    return;
+  }
+  constexpr char kManagerName[] = "BdwV2TestManager";
+  Options options = PromotionOptions();
+  options.blob_compression_type = blob_compression;
+  for (bool flush : {false, true}) {
+    SCOPED_TRACE("flush=" + std::to_string(flush));
+    DestroyAndReopenDeclaringBlobManager(options, kManagerName);
+    AssertActiveBlogCompressionProperties(nullptr, kManagerName);
+    ASSERT_OK(Put("k", std::string(2000, 'a')));
+    const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+    const std::string path = ActiveBlogPath();
+    std::string value;
+    AssertCustomBlobManagerRefused(db_->Get(ReadOptions(), "k", &value),
+                                   kManagerName, path);
+    std::unique_ptr<WalIterator> iter;
+    Status s = db_->GetUpdatesSince(1, &iter);
+    AssertCustomBlobManagerRefused(s.ok() ? iter->status() : s, kManagerName,
+                                   "WAL #" + std::to_string(blog_number));
+    iter.reset();
+    if (flush) {
+      ASSERT_OK(Flush());
+      ASSERT_EQ(BlobFiles(db_->DefaultColumnFamily()).count(blog_number), 1);
+    }
+    Close();
+    for (bool v2 : {true, false}) {
+      SCOPED_TRACE("blob_direct_write_v2=" + std::to_string(v2));
+      Options reopen_options = options;
+      reopen_options.blob_direct_write_v2 = v2;
+      AssertCustomBlobManagerRefused(
+          TryReopen(reopen_options), kManagerName,
+          flush ? "blog WAL file #" + std::to_string(blog_number) : path);
+    }
+  }
+}
+
+// The declaration is refused for uncompressed blob records too: history
+// delivers no value from such a WAL.
+TEST_F(DBBlobDirectWriteV2PromotionTest,
+       HistoryRefusesCustomDeclarationOfUncompressedBlobs) {
+  constexpr char kManagerName[] = "BdwV2TestManager";
+  Options options = PromotionOptions();
+  options.blob_compression_type = kNoCompression;
+  DestroyAndReopenDeclaringBlobManager(options, kManagerName);
+  ASSERT_OK(Put("k", std::string(2000, 'v')));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  std::string value;
+  AssertCustomBlobManagerRefused(db_->Get(ReadOptions(), "k", &value),
+                                 kManagerName, ActiveBlogPath());
+  std::unique_ptr<WalIterator> iter;
+  const Status s = db_->GetUpdatesSince(1, &iter);
+  AssertCustomBlobManagerRefused(s.ok() ? iter->status() : s, kManagerName,
+                                 "WAL #" + std::to_string(blog_number));
+}
+
+// Only the WAL-backed blob files of the current Versions have their
+// declarations checked at open: once every file declaring another manager is
+// gone, the MANIFEST's history of it fails no open, including a secondary
+// one.
+TEST_F(DBBlobDirectWriteV2PromotionTest,
+       OpenIgnoresDeclarationOfRemovedWalBlobFile) {
+  constexpr char kManagerName[] = "BdwV2TestManager";
+  Options options = PromotionOptions();
+  options.blob_compression_type = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.enable_blob_garbage_collection = false;
+  DestroyAndReopenDeclaringBlobManager(options, kManagerName);
+  ASSERT_OK(Put("k", std::string(2000, 'v')));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush());
+  ASSERT_EQ(BlobFiles(db_->DefaultColumnFamily()).count(blog_number), 1);
+  ASSERT_OK(Delete("k"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact_range_options;
+  compact_range_options.bottommost_level_compaction =
+      BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact_range_options, nullptr, nullptr));
+  WaitForPurges();
+  ASSERT_TRUE(BlobFiles(db_->DefaultColumnFamily()).empty());
+  ASSERT_FALSE(BlogExists(blog_number));
+
+  Options off = options;
+  off.blob_direct_write_v2 = false;
+  off.compression_manager =
+      std::make_shared<test::CustomAlgCompressionManager>(kManagerName);
+  off.max_open_files = -1;
+  std::unique_ptr<DB> other;
+  ASSERT_OK(DB::OpenForReadOnly(off, dbname_, &other));
+  ASSERT_OK(other->Close());
+  other.reset();
+  ASSERT_OK(DB::OpenAsSecondary(off, dbname_, dbname_ + "_secondary", &other));
+  std::string value;
+  ASSERT_TRUE(other->Get(ReadOptions(), "k", &value).IsNotFound());
+  ASSERT_OK(other->Close());
+  other.reset();
+  Close();
+  Reopen(off);
+  ASSERT_EQ(Get("k"), "NOT_FOUND");
+}
+
+// The DB-wide blob file properties count a file that several column
+// families record once, by number, with the size its first column family
+// records, and otherwise equal the sum of the per-column-family values.
+class DBBlobDirectWriteV2AggregatedPropertiesTest
+    : public DBBlobDirectWriteV2PromotionTest {
+ protected:
+  // Checks the three DB-wide properties against that rule, computed from
+  // every column family's Versions, and returns the number of files the
+  // per-column-family values count more than once.
+  uint64_t CheckAggregatedProperties() {
+    std::map<uint64_t, uint64_t> current_files;
+    std::map<uint64_t, uint64_t> all_files;
+    dbfull()->TEST_LockMutex();
+    for (ColumnFamilyData* cfd :
+         *dbfull()->GetVersionSet()->GetColumnFamilySet()) {
+      for (const auto& meta : cfd->current()->storage_info()->GetBlobFiles()) {
+        current_files.emplace(meta->GetBlobFileNumber(),
+                              meta->GetBlobFileSize());
+      }
+      Version* const dummy_versions = cfd->dummy_versions();
+      for (Version* v = dummy_versions->Next(); v != dummy_versions;
+           v = v->Next()) {
+        for (const auto& meta : v->storage_info()->GetBlobFiles()) {
+          all_files.emplace(meta->GetBlobFileNumber(), meta->GetBlobFileSize());
+        }
+      }
+    }
+    dbfull()->TEST_UnlockMutex();
+    uint64_t live_size = 0;
+    for (const auto& file : current_files) {
+      live_size += file.second;
+    }
+    uint64_t total_size = 0;
+    for (const auto& file : all_files) {
+      total_size += file.second;
+    }
+    uint64_t value = 0;
+    EXPECT_TRUE(
+        db_->GetAggregatedIntProperty(DB::Properties::kNumBlobFiles, &value));
+    EXPECT_EQ(value, current_files.size());
+    EXPECT_TRUE(db_->GetAggregatedIntProperty(DB::Properties::kLiveBlobFileSize,
+                                              &value));
+    EXPECT_EQ(value, live_size);
+    EXPECT_TRUE(db_->GetAggregatedIntProperty(
+        DB::Properties::kTotalBlobFileSize, &value));
+    EXPECT_EQ(value, total_size);
+
+    uint64_t per_cf_files = 0;
+    for (ColumnFamilyHandle* handle : handles_) {
+      EXPECT_TRUE(
+          db_->GetIntProperty(handle, DB::Properties::kNumBlobFiles, &value));
+      per_cf_files += value;
+    }
+    return per_cf_files - current_files.size();
+  }
+
+  Options AggregatedPropertiesOptions() {
+    Options options = PromotionOptions();
+    options.enable_blob_garbage_collection = true;
+    options.blob_garbage_collection_age_cutoff = 1.0;
+    return options;
+  }
+};
+
+TEST_F(DBBlobDirectWriteV2AggregatedPropertiesTest, SharedAndUnsharedFiles) {
+  CreateAndReopenWithCF({"one"}, AggregatedPropertiesOptions());
+  const std::string big(500, 'b');
+  // One blog WAL that both column families record.
+  ASSERT_OK(Put(0, "shared0", big));
+  ASSERT_OK(Put(1, "shared1", big));
+  const uint64_t shared_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  ASSERT_EQ(CheckAggregatedProperties(), 1U);
+  // One that only column family "one" records.
+  ASSERT_OK(Put(1, "only1", big));
+  ASSERT_OK(Put(0, "small", "s"));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  ASSERT_EQ(CheckAggregatedProperties(), 1U);
+
+  // Garbage collection rewrites the blobs into regular blob files, so the
+  // current Versions mix regular and blog WAL files, and the shared file
+  // stays only in old Versions that iterators pin.
+  std::unique_ptr<Iterator> pin0(db_->NewIterator(ReadOptions(), handles_[0]));
+  CompactWithGarbageCollection(handles_[0]);
+  ASSERT_EQ(CheckAggregatedProperties(), 0U);
+  std::unique_ptr<Iterator> pin1(db_->NewIterator(ReadOptions(), handles_[1]));
+  CompactWithGarbageCollection(handles_[1]);
+  ASSERT_EQ(CheckAggregatedProperties(), 0U);
+  ASSERT_TRUE(BlogRegistered(shared_number));
+  pin0.reset();
+  pin1.reset();
+  WaitForPurges();
+  ASSERT_FALSE(BlogRegistered(shared_number));
+  ASSERT_EQ(CheckAggregatedProperties(), 0U);
+}
+
+// The duplicate counts follow atomic and separate flushes, a column family
+// dropped while a handle keeps it, the handle's release, and a reopen.
+TEST_F(DBBlobDirectWriteV2AggregatedPropertiesTest, DroppedAndReopened) {
+  Options options = AggregatedPropertiesOptions();
+  options.atomic_flush = true;
+  CreateAndReopenWithCF({"one", "two"}, options);
+  const std::string big(500, 'b');
+  for (int cf = 0; cf < 3; ++cf) {
+    ASSERT_OK(Put(cf, "shared" + std::to_string(cf), big));
+  }
+  ASSERT_OK(Flush({0, 1, 2}));
+  ASSERT_EQ(CheckAggregatedProperties(), 2U);
+  ASSERT_OK(db_->DropColumnFamily(handles_[2]));
+  // Still counted while the handle keeps the column family.
+  ASSERT_EQ(CheckAggregatedProperties(), 2U);
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(handles_[2]));
+  handles_.pop_back();
+  ASSERT_EQ(CheckAggregatedProperties(), 1U);
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+  ASSERT_EQ(CheckAggregatedProperties(), 1U);
+}
+
+// Each Version install checks the duplicate counts against a recount.
+TEST_F(DBBlobDirectWriteV2AggregatedPropertiesTest, CountsCheckedAtInstall) {
+  CreateAndReopenWithCF({"one"}, AggregatedPropertiesOptions());
+  const std::string big(500, 'b');
+  ASSERT_OK(Put(0, "shared0", big));
+  ASSERT_OK(Put(1, "shared1", big));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  VersionSet* const versions = dbfull()->GetVersionSet();
+  dbfull()->TEST_LockMutex();
+  EXPECT_TRUE(versions->CurrentBlogWalBlobFilesMatch());
+  versions->TEST_AddDuplicateBlogWalBlobFiles(1);
+  EXPECT_FALSE(versions->CurrentBlogWalBlobFilesMatch());
+  versions->TEST_AddDuplicateBlogWalBlobFiles(
+      std::numeric_limits<uint64_t>::max());
+  EXPECT_TRUE(versions->CurrentBlogWalBlobFilesMatch());
+  dbfull()->TEST_UnlockMutex();
+}
+
+TEST_F(DBBlobDirectWriteV2AggregatedPropertiesTest, FeatureOff) {
+  Options options = AggregatedPropertiesOptions();
+  options.blob_direct_write_v2 = false;
+  CreateAndReopenWithCF({"one"}, options);
+  ASSERT_OK(Put(0, "k0", std::string(500, 'a')));
+  ASSERT_OK(Put(1, "k1", std::string(500, 'b')));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  ASSERT_FALSE(dbfull()->TEST_blog_file_registry().HasEverRegisteredBlogFile());
+  ASSERT_EQ(CheckAggregatedProperties(), 0U);
+  uint64_t value = 0;
+  ASSERT_TRUE(
+      db_->GetAggregatedIntProperty(DB::Properties::kNumBlobFiles, &value));
+  ASSERT_EQ(value, 2U);
 }
 
 class BlogFileRegistryTest : public testing::Test {
@@ -5301,193 +6849,100 @@ TEST_F(BlogFileRegistryTest, RangeFunctionsMatchModel) {
   }
 }
 
-TEST_F(BlogFileRegistryTest, WriterClosedGatesPinForRename) {
-  auto make_addition = [](uint64_t file_number, const std::string& identity,
-                          uint64_t body_size) {
-    BlobFileAddition add(file_number, /*total_blob_count=*/1,
-                         /*total_blob_bytes=*/50, /*checksum_method=*/"",
-                         /*checksum_value=*/"",
-                         /*physical_blob_file_size=*/0, /*schema_version=*/1,
-                         identity);
-    add.SetBlogWalFile(body_size,
-                       /*blob_compression_compatibility_name=*/"");
-    return add;
-  };
+// GetSortedWalFiles() lists only WALs: a WAL renamed to a blob file is
+// neither listed nor read, even damaged.
+TEST_F(DBBlobDirectWriteV2PromotionTest, WalListSkipsRenamedBlog) {
+  Options options = PromotionOptions();
+  options.paranoid_checks = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("blob_only", std::string(600, 'b')));
+  BlobIndex blob;
+  ASSERT_TRUE(
+      GetStoredBlobIndex(db_->DefaultColumnFamily(), "blob_only", &blob));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  ASSERT_OK(Put("healthy_wal", "ok"));
+  Close();
+  DamageFile(BlobFileName(dbname_, blog_number), blob.offset() + 10, 1);
 
-  BlogFileRegistry registry;
-  const std::string id10(kBlobFileIdentitySize, 'a');
-  BlogFileRegistry::FileInfo info;
-  info.schema_version = 1;
-  info.file_identity = id10;
-  info.logical_body_size = 100;
-
-  // Live WAL: writer is open until MarkWriterClosed().
-  registry.AddCreatedBlogFile(10, info);
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(10, id10, 100)));
-  ASSERT_TRUE(registry.EndWalRole(10));
-  BlogFileRegistry::FileInfo pinned;
-  // Cannot pin before writer closes; stays pending.
-  ASSERT_FALSE(registry.PinBlogFileForRename(10, &pinned));
-  std::vector<uint64_t> pending;
-  registry.GetPendingRenames(&pending);
-  ASSERT_EQ(pending, std::vector<uint64_t>({10}));
-  // Closing the writer reports that a rename is pending, and unblocks pin.
-  ASSERT_TRUE(registry.MarkWriterClosed(10));
-  // Repeated MarkWriterClosed() is a no-op and returns false.
-  ASSERT_FALSE(registry.MarkWriterClosed(10));
-  ASSERT_TRUE(registry.PinBlogFileForRename(10, &pinned));
-  // A second concurrent pin on the same file is rejected while rename is in
-  // progress.
-  ASSERT_FALSE(registry.PinBlogFileForRename(10, &pinned));
-  // Simulated rename failure: unpinning without MarkRenamed() lets a later
-  // caller pin and complete the rename.
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(10));
-  ASSERT_TRUE(registry.PinBlogFileForRename(10, &pinned));
-  registry.MarkRenamed(10);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(10));
-  pending.clear();
-  registry.GetPendingRenames(&pending);
-  ASSERT_TRUE(pending.empty());
-
-  // Closing the writer BEFORE EndWalRole() returns false (not yet pending),
-  // and pinning succeeds immediately once EndWalRole() runs.
-  const std::string id15(kBlobFileIdentitySize, 'd');
-  BlogFileRegistry::FileInfo info15;
-  info15.schema_version = 1;
-  info15.file_identity = id15;
-  info15.logical_body_size = 150;
-  registry.AddCreatedBlogFile(15, info15);
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(15, id15, 150)));
-  ASSERT_FALSE(registry.MarkWriterClosed(15));
-  ASSERT_TRUE(registry.EndWalRole(15));
-  ASSERT_TRUE(registry.PinBlogFileForRename(15, &pinned));
-  registry.MarkRenamed(15);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(15));
-
-  // Unknown and unreferenced files return false from MarkWriterClosed().
-  ASSERT_FALSE(registry.MarkWriterClosed(999));
-  const std::string id18(kBlobFileIdentitySize, 'e');
-  BlogFileRegistry::FileInfo info18;
-  info18.schema_version = 1;
-  info18.file_identity = id18;
-  info18.logical_body_size = 180;
-  registry.AddCreatedBlogFile(18, info18);
-  ASSERT_FALSE(registry.EndWalRole(18));
-  ASSERT_FALSE(registry.MarkWriterClosed(18));
-  std::vector<BlogFileRegistry::RetiredFile> retired;
-  registry.TakeRetiredBlogFiles(&retired);
-  ASSERT_EQ(retired.size(), 1U);
-  ASSERT_EQ(retired[0].file_number, 18U);
-  ASSERT_FALSE(retired[0].renamed);
-
-  // Open-time recovery-flush branch: EndWalRole() drops references 1 -> 0, then
-  // RefPromotedBlogFile() re-references it before TakeRetiredBlogFiles(). The
-  // file must stay registered and remain in pending_.
-  const std::string id25(kBlobFileIdentitySize, 'f');
-  BlogFileRegistry::FileInfo info25;
-  info25.schema_version = 1;
-  info25.file_identity = id25;
-  info25.logical_body_size = 250;
-  ASSERT_OK(registry.AddReplayedBlogFile(25, info25));
-  ASSERT_FALSE(registry.EndWalRole(25));
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(25, id25, 250)));
-  retired.clear();
-  registry.TakeRetiredBlogFiles(&retired);
-  ASSERT_TRUE(retired.empty());
-  pending.clear();
-  registry.GetPendingRenames(&pending);
-  ASSERT_EQ(pending, std::vector<uint64_t>({25}));
-  ASSERT_TRUE(registry.PinBlogFileForRename(25, &pinned));
-  registry.MarkRenamed(25);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(25));
-
-  // Replayed WAL: no active writer, so pinning succeeds immediately after
-  // EndWalRole().
-  const std::string id20(kBlobFileIdentitySize, 'b');
-  BlogFileRegistry::FileInfo replayed_info;
-  replayed_info.schema_version = 1;
-  replayed_info.file_identity = id20;
-  replayed_info.logical_body_size = 200;
-  ASSERT_OK(registry.AddReplayedBlogFile(20, replayed_info));
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(20, id20, 200)));
-  ASSERT_TRUE(registry.EndWalRole(20));
-  ASSERT_TRUE(registry.PinBlogFileForRename(20, &pinned));
-  registry.MarkRenamed(20);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(20));
-
-  // MANIFEST-recovered promoted WAL (no active writer): pin succeeds right
-  // away.
-  const std::string id30(kBlobFileIdentitySize, 'c');
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(30, id30, 300)));
-  ASSERT_TRUE(registry.PinBlogFileForRename(30, &pinned));
-  registry.MarkRenamed(30);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(30));
+  Reopen(options);
+  ASSERT_EQ(Get("healthy_wal"), "ok");
+  VectorWalPtr files;
+  ASSERT_OK(db_->GetSortedWalFiles(files));
+  ASSERT_FALSE(files.empty());
+  for (const auto& wal : files) {
+    ASSERT_NE(wal->LogNumber(), blog_number);
+  }
 }
 
-TEST_F(BlogFileRegistryTest, GetRenamedBlogFilesReadOnly) {
-  auto make_addition = [](uint64_t file_number, const std::string& identity,
-                          uint64_t body_size) {
-    BlobFileAddition add(file_number, /*total_blob_count=*/1,
-                         /*total_blob_bytes=*/50, /*checksum_method=*/"",
-                         /*checksum_value=*/"",
-                         /*physical_blob_file_size=*/0, /*schema_version=*/1,
-                         identity);
-    add.SetBlogWalFile(body_size,
-                       /*blob_compression_compatibility_name=*/"");
-    return add;
+// A read-only instance, which does not own the files, reads a former WAL
+// whether or not the primary has renamed it yet.
+TEST_F(DBBlobDirectWriteV2PromotionTest, ReadOnlyReadsBeforeAndAfterRename) {
+  Options options = PromotionOptions();
+  DestroyAndReopen(options);
+  const std::string value(500, 'v');
+  ASSERT_OK(Put("k", value));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(LogFileName(dbname_, blog_number)));
+  auto verify_read_only = [&]() {
+    std::unique_ptr<DB> read_only;
+    ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only));
+    std::string result;
+    ASSERT_OK(read_only->Get(ReadOptions(), "k", &result));
+    ASSERT_EQ(result, value);
   };
+  verify_read_only();
+  ASSERT_OK(db_->EnableFileDeletions());
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
+  verify_read_only();
+}
 
-  BlogFileRegistry registry;
-  BlogFileRegistry::FileInfo info;
-  info.schema_version = 1;
-  info.logical_body_size = 100;
+// A read-only instance keeps the N.log name of a former WAL whose rename the
+// primary deferred (file deletions disabled), so the file names it lists
+// exist.
+TEST_F(DBBlobDirectWriteV2PromotionTest, ReadOnlyListsDeferredRenameName) {
+  Options options = PromotionOptions();
+  DestroyAndReopen(options);
+  const std::string value(600, 'x');
+  ASSERT_OK(Put("large", value));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(Flush());
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(LogFileName(dbname_, blog_number)));
 
-  // File 10: still kWal (excluded).
-  info.file_identity = std::string(kBlobFileIdentitySize, 'a');
-  registry.AddCreatedBlogFile(10, info);
-
-  // File 20: kPendingRename, unreferenced/retired (excluded, must stay in
-  // files_ and retired_).
-  info.file_identity = std::string(kBlobFileIdentitySize, 'b');
-  ASSERT_OK(registry.AddReplayedBlogFile(20, info));
-  ASSERT_FALSE(registry.EndWalRole(20));
-
-  // File 30: kBlobOnly, still referenced (included).
-  const std::string id30(kBlobFileIdentitySize, 'c');
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(30, id30, 300)));
-  BlogFileRegistry::FileInfo pinned;
-  ASSERT_TRUE(registry.PinBlogFileForRename(30, &pinned));
-  registry.MarkRenamed(30);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(30));
-
-  // File 40: kBlobOnly, retired (included, and must stay in files_ / retired_).
-  const std::string id40(kBlobFileIdentitySize, 'd');
-  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(40, id40, 400)));
-  ASSERT_TRUE(registry.PinBlogFileForRename(40, &pinned));
-  registry.MarkRenamed(40);
-  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(40));
-  ASSERT_FALSE(registry.UnrefBlogFile(40));
-
-  std::vector<uint64_t> renamed = registry.GetRenamedBlogFiles();
-  std::sort(renamed.begin(), renamed.end());
-  ASSERT_EQ(renamed, std::vector<uint64_t>({30, 40}));
-
-  // GetRenamedBlogFiles() is read-only: entries remain registered and retired_
-  // is not consumed.
-  ASSERT_TRUE(registry.IsBlogFile(20));
-  ASSERT_TRUE(registry.IsBlogFile(40));
-  std::vector<BlogFileRegistry::RetiredFile> retired;
-  registry.TakeRetiredBlogFiles(&retired);
-  std::sort(retired.begin(), retired.end(),
-            [](const BlogFileRegistry::RetiredFile& a,
-               const BlogFileRegistry::RetiredFile& b) {
-              return a.file_number < b.file_number;
-            });
-  ASSERT_EQ(retired.size(), 2U);
-  ASSERT_EQ(retired[0].file_number, 20U);
-  ASSERT_FALSE(retired[0].renamed);
-  ASSERT_EQ(retired[1].file_number, 40U);
-  ASSERT_TRUE(retired[1].renamed);
+  std::unique_ptr<DB> read_only;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only));
+  std::string result;
+  ASSERT_OK(read_only->Get(ReadOptions(), "large", &result));
+  ASSERT_EQ(result, value);
+  LiveFilesStorageInfoOptions live_options;
+  live_options.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> files;
+  ASSERT_OK(read_only->GetLiveFilesStorageInfo(live_options, &files));
+  size_t listed = 0;
+  for (const LiveFileStorageInfo& file : files) {
+    listed += file.file_number == blog_number ? 1 : 0;
+    ASSERT_OK(env_->FileExists(file.directory + "/" + file.relative_filename))
+        << file.relative_filename;
+  }
+  ASSERT_EQ(listed, 1);
+  std::vector<std::string> names;
+  uint64_t manifest_size = 0;
+  ASSERT_OK(read_only->GetLiveFiles(names, &manifest_size,
+                                    /*flush_memtable=*/false));
+  for (const std::string& name : names) {
+    ASSERT_OK(env_->FileExists(dbname_ + name)) << name;
+  }
+  read_only.reset();
+  ASSERT_OK(db_->EnableFileDeletions());
+  WaitForPurges();
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
 }
 
 // Blob GC compaction relocates the live blobs of a promoted blog WAL into blob
@@ -6084,6 +7539,195 @@ TEST_F(DBBlobDirectWriteV2PromotionTest, RecordedWalNeverRecycled) {
     ASSERT_OK(read_only->DestroyColumnFamilyHandle(handle));
   }
   ASSERT_OK(read_only->Close());
+}
+
+TEST_F(BlogFileRegistryTest, WriterClosedGatesPinForRename) {
+  auto make_addition = [](uint64_t file_number, const std::string& identity,
+                          uint64_t body_size) {
+    BlobFileAddition add(file_number, /*total_blob_count=*/1,
+                         /*total_blob_bytes=*/50, /*checksum_method=*/"",
+                         /*checksum_value=*/"",
+                         /*physical_blob_file_size=*/0, /*schema_version=*/1,
+                         identity);
+    add.SetBlogWalFile(body_size,
+                       /*blob_compression_compatibility_name=*/"");
+    return add;
+  };
+
+  BlogFileRegistry registry;
+  const std::string id10(kBlobFileIdentitySize, 'a');
+  BlogFileRegistry::FileInfo info;
+  info.schema_version = 1;
+  info.file_identity = id10;
+  info.logical_body_size = 100;
+
+  // Live WAL: writer is open until MarkWriterClosed().
+  registry.AddCreatedBlogFile(10, info);
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(10, id10, 100)));
+  ASSERT_TRUE(registry.EndWalRole(10));
+  BlogFileRegistry::FileInfo pinned;
+  // Cannot pin before writer closes; stays pending.
+  ASSERT_FALSE(registry.PinBlogFileForRename(10, &pinned));
+  std::vector<uint64_t> pending;
+  registry.GetPendingRenames(&pending);
+  ASSERT_EQ(pending, std::vector<uint64_t>({10}));
+  // Closing the writer reports that a rename is pending, and unblocks pin.
+  ASSERT_TRUE(registry.MarkWriterClosed(10));
+  // Repeated MarkWriterClosed() is a no-op and returns false.
+  ASSERT_FALSE(registry.MarkWriterClosed(10));
+  ASSERT_TRUE(registry.PinBlogFileForRename(10, &pinned));
+  // A second concurrent pin on the same file is rejected while rename is in
+  // progress.
+  ASSERT_FALSE(registry.PinBlogFileForRename(10, &pinned));
+  // Simulated rename failure: unpinning without MarkRenamed() lets a later
+  // caller pin and complete the rename.
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(10));
+  ASSERT_TRUE(registry.PinBlogFileForRename(10, &pinned));
+  registry.MarkRenamed(10);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(10));
+  pending.clear();
+  registry.GetPendingRenames(&pending);
+  ASSERT_TRUE(pending.empty());
+
+  // Closing the writer BEFORE EndWalRole() returns false (not yet pending),
+  // and pinning succeeds immediately once EndWalRole() runs.
+  const std::string id15(kBlobFileIdentitySize, 'd');
+  BlogFileRegistry::FileInfo info15;
+  info15.schema_version = 1;
+  info15.file_identity = id15;
+  info15.logical_body_size = 150;
+  registry.AddCreatedBlogFile(15, info15);
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(15, id15, 150)));
+  ASSERT_FALSE(registry.MarkWriterClosed(15));
+  ASSERT_TRUE(registry.EndWalRole(15));
+  ASSERT_TRUE(registry.PinBlogFileForRename(15, &pinned));
+  registry.MarkRenamed(15);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(15));
+
+  // Unknown and unreferenced files return false from MarkWriterClosed().
+  ASSERT_FALSE(registry.MarkWriterClosed(999));
+  const std::string id18(kBlobFileIdentitySize, 'e');
+  BlogFileRegistry::FileInfo info18;
+  info18.schema_version = 1;
+  info18.file_identity = id18;
+  info18.logical_body_size = 180;
+  registry.AddCreatedBlogFile(18, info18);
+  ASSERT_FALSE(registry.EndWalRole(18));
+  ASSERT_FALSE(registry.MarkWriterClosed(18));
+  std::vector<BlogFileRegistry::RetiredFile> retired;
+  registry.TakeRetiredBlogFiles(&retired);
+  ASSERT_EQ(retired.size(), 1U);
+  ASSERT_EQ(retired[0].file_number, 18U);
+  ASSERT_FALSE(retired[0].renamed);
+
+  // Open-time recovery-flush branch: EndWalRole() drops references 1 -> 0, then
+  // RefPromotedBlogFile() re-references it before TakeRetiredBlogFiles(). The
+  // file must stay registered and remain in pending_.
+  const std::string id25(kBlobFileIdentitySize, 'f');
+  BlogFileRegistry::FileInfo info25;
+  info25.schema_version = 1;
+  info25.file_identity = id25;
+  info25.logical_body_size = 250;
+  ASSERT_OK(registry.AddReplayedBlogFile(25, info25));
+  ASSERT_FALSE(registry.EndWalRole(25));
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(25, id25, 250)));
+  retired.clear();
+  registry.TakeRetiredBlogFiles(&retired);
+  ASSERT_TRUE(retired.empty());
+  pending.clear();
+  registry.GetPendingRenames(&pending);
+  ASSERT_EQ(pending, std::vector<uint64_t>({25}));
+  ASSERT_TRUE(registry.PinBlogFileForRename(25, &pinned));
+  registry.MarkRenamed(25);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(25));
+
+  // Replayed WAL: no active writer, so pinning succeeds immediately after
+  // EndWalRole().
+  const std::string id20(kBlobFileIdentitySize, 'b');
+  BlogFileRegistry::FileInfo replayed_info;
+  replayed_info.schema_version = 1;
+  replayed_info.file_identity = id20;
+  replayed_info.logical_body_size = 200;
+  ASSERT_OK(registry.AddReplayedBlogFile(20, replayed_info));
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(20, id20, 200)));
+  ASSERT_TRUE(registry.EndWalRole(20));
+  ASSERT_TRUE(registry.PinBlogFileForRename(20, &pinned));
+  registry.MarkRenamed(20);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(20));
+
+  // MANIFEST-recovered promoted WAL (no active writer): pin succeeds right
+  // away.
+  const std::string id30(kBlobFileIdentitySize, 'c');
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(30, id30, 300)));
+  ASSERT_TRUE(registry.PinBlogFileForRename(30, &pinned));
+  registry.MarkRenamed(30);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(30));
+}
+
+TEST_F(BlogFileRegistryTest, GetRenamedBlogFilesReadOnly) {
+  auto make_addition = [](uint64_t file_number, const std::string& identity,
+                          uint64_t body_size) {
+    BlobFileAddition add(file_number, /*total_blob_count=*/1,
+                         /*total_blob_bytes=*/50, /*checksum_method=*/"",
+                         /*checksum_value=*/"",
+                         /*physical_blob_file_size=*/0, /*schema_version=*/1,
+                         identity);
+    add.SetBlogWalFile(body_size,
+                       /*blob_compression_compatibility_name=*/"");
+    return add;
+  };
+
+  BlogFileRegistry registry;
+  BlogFileRegistry::FileInfo info;
+  info.schema_version = 1;
+  info.logical_body_size = 100;
+
+  // File 10: still kWal (excluded).
+  info.file_identity = std::string(kBlobFileIdentitySize, 'a');
+  registry.AddCreatedBlogFile(10, info);
+
+  // File 20: kPendingRename, unreferenced/retired (excluded, must stay in
+  // files_ and retired_).
+  info.file_identity = std::string(kBlobFileIdentitySize, 'b');
+  ASSERT_OK(registry.AddReplayedBlogFile(20, info));
+  ASSERT_FALSE(registry.EndWalRole(20));
+
+  // File 30: kBlobOnly, still referenced (included).
+  const std::string id30(kBlobFileIdentitySize, 'c');
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(30, id30, 300)));
+  BlogFileRegistry::FileInfo pinned;
+  ASSERT_TRUE(registry.PinBlogFileForRename(30, &pinned));
+  registry.MarkRenamed(30);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(30));
+
+  // File 40: kBlobOnly, retired (included, and must stay in files_ / retired_).
+  const std::string id40(kBlobFileIdentitySize, 'd');
+  ASSERT_OK(registry.RefPromotedBlogFile(make_addition(40, id40, 400)));
+  ASSERT_TRUE(registry.PinBlogFileForRename(40, &pinned));
+  registry.MarkRenamed(40);
+  ASSERT_TRUE(registry.UnpinBlogFileAfterRename(40));
+  ASSERT_FALSE(registry.UnrefBlogFile(40));
+
+  std::vector<uint64_t> renamed = registry.GetRenamedBlogFiles();
+  std::sort(renamed.begin(), renamed.end());
+  ASSERT_EQ(renamed, std::vector<uint64_t>({30, 40}));
+
+  // GetRenamedBlogFiles() is read-only: entries remain registered and retired_
+  // is not consumed.
+  ASSERT_TRUE(registry.IsBlogFile(20));
+  ASSERT_TRUE(registry.IsBlogFile(40));
+  std::vector<BlogFileRegistry::RetiredFile> retired;
+  registry.TakeRetiredBlogFiles(&retired);
+  std::sort(retired.begin(), retired.end(),
+            [](const BlogFileRegistry::RetiredFile& a,
+               const BlogFileRegistry::RetiredFile& b) {
+              return a.file_number < b.file_number;
+            });
+  ASSERT_EQ(retired.size(), 2U);
+  ASSERT_EQ(retired[0].file_number, 20U);
+  ASSERT_FALSE(retired[0].renamed);
+  ASSERT_EQ(retired[1].file_number, 40U);
+  ASSERT_TRUE(retired[1].renamed);
 }
 
 // With file deletions disabled, a promoted blog WAL that nothing else
@@ -6951,6 +8595,7 @@ TEST_F(DBBlobDirectWriteV2PromotionTest, RecoveryFlushPromotesReplayedBlogs) {
     VerifyContents(handles_[cf], expected[cf]);
   }
 }
+
 // Merging operands onto a base value in a blog WAL reads the blob, also in the
 // flush at DB::Open, before the replayed file is promoted. The flush writes
 // the merge result elsewhere (here a regular blob file), so the base value
@@ -6979,6 +8624,7 @@ TEST_F(DBBlobDirectWriteV2PromotionTest, MergeOntoBlobBaseAtFlush) {
                    {{"kept", base}, {"merged", base + ",op"}});
   }
 }
+
 // A failed footer write at close leaves a file promoted before it, or by the
 // recovery flush after it, readable.
 TEST_F(DBBlobDirectWriteV2PromotionTest, FailedFooterWrite) {
@@ -8561,6 +10207,1663 @@ TEST_F(DBBlobDirectWriteV2FlushTriggerTest, UnflushedSwitchesReplayed) {
     }
     Reopen(options);
     VerifyContents(db_->DefaultColumnFamily(), expected);
+  }
+}
+
+// Consumers of blog WALs that hold blobs, other than the DB's own reads:
+// live-file listings, checkpoints, backups, read-only instances, the refusal
+// of secondary instances and followers, GetUpdatesSince(), WalFilter refusal
+// and the DB-wide blob properties.
+// Each runs against a blog WAL shared by two column families in each of its
+// states (BlogState).
+class DBBlobDirectWriteV2CompatibilityTest
+    : public DBBlobDirectWriteV2PromotionTest {
+ protected:
+  enum class BlogState {
+    // The active WAL of both column families.
+    kActive,
+    // Recorded as a blob file of "default", still the WAL of "b".
+    kPromotedAndLive,
+    // Recorded as a blob file of both, no longer a WAL, renamed to
+    // NNNNNN.blob.
+    kPromoted,
+    // Blob GC moved every blob to blob files and the file is gone.
+    kGarbageCollected,
+    // As kPromoted, but its WAL role ended while file deletions were
+    // disabled, so it keeps its NNNNNN.log name (its rename waits). File
+    // deletions stay disabled until the caller enables them. Not in
+    // kBlogStates.
+    kPromotedRenameWaits,
+  };
+  static constexpr std::array<BlogState, 4> kBlogStates = {
+      BlogState::kActive, BlogState::kPromotedAndLive, BlogState::kPromoted,
+      BlogState::kGarbageCollected};
+
+  static std::string BlogStateName(BlogState state) {
+    switch (state) {
+      case BlogState::kActive:
+        return "active";
+      case BlogState::kPromotedAndLive:
+        return "promoted and live";
+      case BlogState::kPromoted:
+        return "promoted";
+      case BlogState::kGarbageCollected:
+        return "garbage collected";
+      case BlogState::kPromotedRenameWaits:
+        return "promoted, rename waits";
+    }
+    return "?";
+  }
+
+  static constexpr int kNumColumnFamilies = 2;
+  using Contents = std::array<std::map<std::string, std::string>, 2>;
+
+  Options CompatibilityOptions() {
+    Options options = PromotionOptions();
+    options.enable_blob_garbage_collection = true;
+    options.blob_garbage_collection_age_cutoff = 1.0;
+    return options;
+  }
+
+  std::vector<ColumnFamilyDescriptor> ColumnFamilies(const Options& options) {
+    return {{kDefaultColumnFamilyName, options}, {"b", options}};
+  }
+
+  // Builds `state` in a fresh DB with column families "default" and "b",
+  // whose large values share WAL `*blog_number`, and fills `*expected`.
+  // Unless `write_after`, the active WAL holds no data afterwards (except in
+  // kActive and kPromotedAndLive, where it is the shared file).
+  void BuildBlogState(const Options& options, BlogState state, bool write_after,
+                      uint64_t* blog_number, Contents* expected) {
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"b"}, options);
+    Random rnd(301);
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      (*expected)[cf].clear();
+      for (int i = 0; i < 4; ++i) {
+        const std::string key = "k" + std::to_string(cf) + std::to_string(i);
+        (*expected)[cf][key] = rnd.RandomString(300 + i);
+        ASSERT_OK(Put(cf, key, (*expected)[cf][key]));
+      }
+      const std::string small_key = "s" + std::to_string(cf);
+      (*expected)[cf][small_key] = "small";
+      ASSERT_OK(Put(cf, small_key, "small"));
+    }
+    *blog_number = dbfull()->TEST_LogfileNumber();
+    if (state == BlogState::kActive) {
+      return;
+    }
+    ASSERT_OK(Flush(0));
+    const bool rename_waits = state == BlogState::kPromotedRenameWaits;
+    if (rename_waits) {
+      WaitForPurges();
+      // The purge after the flush that ends the WAL role starts with
+      // deletions disabled.
+      bool disabled = false;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::PurgeObsoleteFiles:Begin", [&](void* /*arg*/) {
+            if (!disabled) {
+              disabled = true;
+              ASSERT_OK(db_->DisableFileDeletions());
+            }
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      ASSERT_OK(Flush(1));
+      WaitForPurges();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      ASSERT_TRUE(disabled);
+    } else if (state != BlogState::kPromotedAndLive) {
+      ASSERT_OK(Flush(1));
+    }
+    // A flush returns before its purge, which renames a file whose WAL role
+    // ended.
+    WaitForPurges();
+    if (state == BlogState::kPromoted || rename_waits) {
+      const std::string wal_dir =
+          options.wal_dir.empty() ? dbname_ : options.wal_dir;
+      ASSERT_EQ(env_->FileExists(BlobFileName(wal_dir, *blog_number)).ok(),
+                !rename_waits);
+      ASSERT_EQ(env_->FileExists(LogFileName(wal_dir, *blog_number)).ok(),
+                rename_waits);
+    }
+    if (state == BlogState::kGarbageCollected) {
+      CompactWithGarbageCollection(handles_[0]);
+      CompactWithGarbageCollection(handles_[1]);
+      ASSERT_FALSE(BlogRegistered(*blog_number));
+      // Renamed to a blob file when its WAL role ended, so never recycled.
+      ASSERT_FALSE(BlogExists(*blog_number));
+    } else {
+      ASSERT_EQ(BlobFiles(handles_[0]).count(*blog_number), 1);
+      ASSERT_EQ(BlobFiles(handles_[1]).count(*blog_number),
+                state == BlogState::kPromoted || rename_waits ? 1 : 0);
+    }
+    if (write_after) {
+      const std::string key = "after";
+      (*expected)[0][key] = rnd.RandomString(400);
+      ASSERT_OK(Put(0, key, (*expected)[0][key]));
+    }
+  }
+
+  static void VerifyDb(DB* db, ColumnFamilyHandle* column_family,
+                       const std::map<std::string, std::string>& expected) {
+    for (const auto& [key, value] : expected) {
+      PinnableSlice result;
+      ASSERT_OK(db->Get(ReadOptions(), column_family, key, &result)) << key;
+      ASSERT_EQ(result, value) << key;
+    }
+    std::unique_ptr<Iterator> iter(
+        db->NewIterator(ReadOptions(), column_family));
+    auto it = expected.begin();
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++it) {
+      ASSERT_NE(it, expected.end());
+      ASSERT_EQ(iter->key(), it->first);
+      ASSERT_EQ(iter->value(), it->second);
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(it, expected.end());
+  }
+
+  // Opens the DB at `path` (its WALs in `path` too), verifies it holds
+  // `expected`, and closes it.
+  void OpenAndVerify(const std::string& path, const Options& options,
+                     const Contents& expected) {
+    Options open_options = options;
+    open_options.wal_dir.clear();
+    open_options.create_if_missing = false;
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(open_options, path, ColumnFamilies(open_options),
+                       &handles, &db));
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      VerifyDb(db.get(), handles[cf], expected[cf]);
+    }
+    for (ColumnFamilyHandle* handle : handles) {
+      ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+    }
+    ASSERT_OK(db->Close());
+  }
+
+  // Destroys the copy of the DB at `path`, whose WALs are in `path` too.
+  void DestroyCopy(const std::string& path) {
+    Options options;
+    options.env = env_;
+    ASSERT_OK(DestroyDB(path, options));
+  }
+
+  // Leaves WAL `*retained_wal` alive for an inline value of "default" only:
+  // it also holds a separated value of "b", which is flushed past the WAL and
+  // relocated by blob GC, so that no current Version records the WAL.
+  // `before_separated` runs before the separated value is written.
+  void BuildRetainedWalWithFlushedReferences(
+      const Options& options, const std::function<void()>& before_separated,
+      uint64_t* retained_wal) {
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"b"}, options);
+    ASSERT_OK(Put(0, "cold", "inline"));
+    before_separated();
+    ASSERT_OK(Put(1, "large", std::string(500, 'v')));
+    *retained_wal = dbfull()->TEST_LogfileNumber();
+    RetainWalForDefaultOnly(*retained_wal);
+  }
+
+  // As BuildRetainedWalWithFlushedReferences(), with both values in one
+  // batch.
+  void BuildRetainedWalWithMixedBatch(const Options& options) {
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"b"}, options);
+    WriteBatch batch;
+    ASSERT_OK(batch.Put(handles_[0], "cold", "inline"));
+    ASSERT_OK(batch.Put(handles_[1], "large", std::string(500, 'v')));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    RetainWalForDefaultOnly(dbfull()->TEST_LogfileNumber());
+  }
+
+  // Flushes "b" past the active WAL `retained_wal` and relocates its blobs.
+  void RetainWalForDefaultOnly(uint64_t retained_wal) {
+    ASSERT_OK(Flush(1));
+    ASSERT_EQ(BlobFiles(handles_[1]).count(retained_wal), 1);
+    CompactWithGarbageCollection(handles_[1]);
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      ColumnFamilyData* cfd =
+          static_cast_with_check<ColumnFamilyHandleImpl>(handles_[cf])->cfd();
+      ASSERT_TRUE(
+          cfd->current()->storage_info()->GetBlogWalBlobFiles().empty());
+      ASSERT_EQ(cfd->GetLogNumber() > retained_wal, cf == 1);
+    }
+    ASSERT_OK(env_->FileExists(LogFileName(dbname_, retained_wal)));
+  }
+
+  // The logical body size that the MANIFEST records for `blog_number`.
+  uint64_t RecordedBlogSize(uint64_t blog_number) {
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      std::map<uint64_t, BlobMetaData> files = BlobFiles(handles_[cf]);
+      const auto it = files.find(blog_number);
+      if (it != files.end()) {
+        return it->second.blob_file_size;
+      }
+    }
+    ADD_FAILURE() << "#" << blog_number << " is not a blob file";
+    return 0;
+  }
+};
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, LiveFilesListBlogOnce) {
+  Options options = CompatibilityOptions();
+  for (BlogState state : kBlogStates) {
+    SCOPED_TRACE(BlogStateName(state));
+    uint64_t blog_number = 0;
+    Contents expected;
+    BuildBlogState(options, state, /*write_after=*/true, &blog_number,
+                   &expected);
+    const bool promoted =
+        state == BlogState::kPromotedAndLive || state == BlogState::kPromoted;
+    const bool wal =
+        state == BlogState::kActive || state == BlogState::kPromotedAndLive;
+
+    LiveFilesStorageInfoOptions no_flush;
+    no_flush.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+    std::vector<LiveFileStorageInfo> infos;
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(no_flush, &infos));
+    int listed = 0;
+    for (const LiveFileStorageInfo& info : infos) {
+      uint64_t number = 0;
+      FileType type = kTempFile;
+      ASSERT_TRUE(ParseFileName(info.relative_filename, &number, &type))
+          << info.relative_filename;
+      if (number != blog_number) {
+        continue;
+      }
+      ++listed;
+      ASSERT_EQ("/" + info.relative_filename,
+                BlogPath(env_, dbname_, blog_number).substr(dbname_.size()));
+      ASSERT_EQ(info.directory, dbname_);
+      if (!promoted) {
+        ASSERT_EQ(info.file_type, kWalFile);
+        continue;
+      }
+      ASSERT_EQ(info.file_type, kBlobFile);
+      if (state == BlogState::kPromoted) {
+        // Renamed, immutable, handled whole.
+        ASSERT_EQ(info.relative_filename, BlobFileName(blog_number));
+        ASSERT_GE(info.size, RecordedBlogSize(blog_number));
+        ASSERT_FALSE(info.trim_to_size);
+      } else {
+        ASSERT_GE(info.size, RecordedBlogSize(blog_number));
+      }
+    }
+    ASSERT_EQ(listed, state == BlogState::kGarbageCollected ? 0 : 1);
+
+    std::vector<std::string> live_files;
+    uint64_t manifest_size = 0;
+    ASSERT_OK(db_->GetLiveFiles(live_files, &manifest_size,
+                                /*flush_memtable=*/false));
+    ASSERT_EQ(std::count(live_files.begin(), live_files.end(),
+                         LogFileName("", blog_number)),
+              state == BlogState::kPromotedAndLive ? 1 : 0);
+    ASSERT_EQ(std::count(live_files.begin(), live_files.end(),
+                         BlobFileName("", blog_number)),
+              state == BlogState::kPromoted ? 1 : 0);
+
+    VectorWalPtr wals;
+    ASSERT_OK(db_->GetSortedWalFiles(wals));
+    ASSERT_EQ(std::count_if(wals.begin(), wals.end(),
+                            [&](const std::unique_ptr<WalFile>& w) {
+                              return w->LogNumber() == blog_number;
+                            }),
+              wal ? 1 : 0);
+
+    // DB-wide blob properties count the shared file once.
+    std::set<uint64_t> numbers;
+    uint64_t live_size = 0;
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      for (const auto& [number, meta] : BlobFiles(handles_[cf])) {
+        if (numbers.insert(number).second) {
+          live_size += meta.blob_file_size;
+        }
+      }
+    }
+    uint64_t value = 0;
+    ASSERT_TRUE(
+        db_->GetAggregatedIntProperty(DB::Properties::kNumBlobFiles, &value));
+    ASSERT_EQ(value, numbers.size());
+    ASSERT_TRUE(db_->GetAggregatedIntProperty(DB::Properties::kLiveBlobFileSize,
+                                              &value));
+    ASSERT_EQ(value, live_size);
+    ASSERT_TRUE(db_->GetAggregatedIntProperty(
+        DB::Properties::kTotalBlobFileSize, &value));
+    ASSERT_EQ(value, live_size);
+
+    // A flush moves everything out of the WALs: the file is then listed once
+    // at its recorded size.
+    if (state != BlogState::kGarbageCollected) {
+      ASSERT_OK(
+          db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(), &infos));
+      ASSERT_EQ(std::count_if(infos.begin(), infos.end(),
+                              [&](const LiveFileStorageInfo& info) {
+                                return info.file_number == blog_number &&
+                                       info.file_type == kBlobFile &&
+                                       info.size >=
+                                           RecordedBlogSize(blog_number);
+                              }),
+                1);
+    }
+  }
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, LiveFilesWithSeparateWalDir) {
+  Options options = CompatibilityOptions();
+  options.wal_dir = alternative_wal_dir_;
+  uint64_t blog_number = 0;
+  Contents expected;
+  BuildBlogState(options, BlogState::kPromoted, /*write_after=*/true,
+                 &blog_number, &expected);
+  std::vector<std::string> live_files;
+  uint64_t manifest_size = 0;
+  ASSERT_EQ(db_->GetLiveFiles(live_files, &manifest_size,
+                              /*flush_memtable=*/false)
+                .code(),
+            Status::Code::kNotSupported);
+  std::vector<LiveFileStorageInfo> infos;
+  ASSERT_OK(
+      db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(), &infos));
+  ASSERT_EQ(std::count_if(infos.begin(), infos.end(),
+                          [&](const LiveFileStorageInfo& info) {
+                            return info.file_number == blog_number &&
+                                   info.file_type == kBlobFile &&
+                                   info.directory == alternative_wal_dir_;
+                          }),
+            1);
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  DestroyCopy(checkpoint_dir);
+  Checkpoint* checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  OpenAndVerify(checkpoint_dir, options, expected);
+  DestroyCopy(checkpoint_dir);
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, CheckpointOpensAndVerifies) {
+  for (int variant = 0; variant < 3; ++variant) {
+    Options options = CompatibilityOptions();
+    // Copies must cover the synced sizes the MANIFEST records for WALs, and
+    // recycled WALs are copied whole.
+    options.track_and_verify_wals_in_manifest = variant == 1;
+    options.recycle_log_file_num = variant == 2 ? 2 : 0;
+    for (BlogState state :
+         {BlogState::kActive, BlogState::kPromotedAndLive, BlogState::kPromoted,
+          BlogState::kPromotedRenameWaits, BlogState::kGarbageCollected}) {
+      for (uint64_t log_size_for_flush :
+           {uint64_t{0}, std::numeric_limits<uint64_t>::max()}) {
+        SCOPED_TRACE("variant=" + std::to_string(variant) +
+                     " state=" + BlogStateName(state) + " log_size_for_flush=" +
+                     std::to_string(log_size_for_flush));
+        uint64_t blog_number = 0;
+        Contents expected;
+        BuildBlogState(options, state, /*write_after=*/true, &blog_number,
+                       &expected);
+        const std::string checkpoint_dir = dbname_ + "_checkpoint";
+        DestroyCopy(checkpoint_dir);
+        Checkpoint* checkpoint = nullptr;
+        ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+        std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+        ASSERT_OK(
+            checkpoint->CreateCheckpoint(checkpoint_dir, log_size_for_flush));
+        const bool rename_waits = state == BlogState::kPromotedRenameWaits;
+        const bool promoted = state == BlogState::kPromoted || rename_waits;
+        const std::string log_path = LogFileName(checkpoint_dir, blog_number);
+        const std::string blob_path = BlobFileName(checkpoint_dir, blog_number);
+        if (promoted) {
+          // Copied under its name in the DB, which is stable while the
+          // checkpoint has file deletions disabled.
+          uint64_t size = 0;
+          ASSERT_OK(
+              env_->GetFileSize(rename_waits ? log_path : blob_path, &size));
+          ASSERT_GE(size, RecordedBlogSize(blog_number));
+          ASSERT_TRUE(env_->FileExists(rename_waits ? blob_path : log_path)
+                          .IsNotFound());
+        }
+        OpenAndVerify(checkpoint_dir, options, expected);
+        if (promoted) {
+          // The first open renames a copied NNNNNN.log.
+          ASSERT_TRUE(env_->FileExists(log_path).IsNotFound());
+          ASSERT_OK(env_->FileExists(blob_path));
+        }
+        // Twice: the first open may promote replayed files.
+        OpenAndVerify(checkpoint_dir, options, expected);
+        DestroyCopy(checkpoint_dir);
+        if (rename_waits) {
+          ASSERT_OK(db_->EnableFileDeletions());
+          WaitForPurges();
+          ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, BackupRestores) {
+  Options options = CompatibilityOptions();
+  const std::string restore_dir = dbname_ + "_restore";
+  int backup_round = 0;
+  for (BlogState state : kBlogStates) {
+    for (int sharing = 0; sharing < 3; ++sharing) {
+      for (bool flush_before_backup : {false, true}) {
+        for (bool backup_log_files : {true, false}) {
+          if (!backup_log_files && !flush_before_backup) {
+            // Unflushed data is only in the WALs.
+            continue;
+          }
+          SCOPED_TRACE("state=" + BlogStateName(state) + " sharing=" +
+                       std::to_string(sharing) + " flush_before_backup=" +
+                       std::to_string(flush_before_backup) +
+                       " backup_log_files=" + std::to_string(backup_log_files));
+          uint64_t blog_number = 0;
+          Contents expected;
+          BuildBlogState(options, state, /*write_after=*/true, &blog_number,
+                         &expected);
+          const std::string backup_dir =
+              dbname_ + "_backup_" + std::to_string(++backup_round);
+          ASSERT_OK(DestroyDir(env_, backup_dir));
+          DestroyCopy(restore_dir);
+          BackupEngineOptions backup_options(backup_dir);
+          backup_options.backup_log_files = backup_log_files;
+          // Shared with checksum naming, shared (blog WAL still uses checksum
+          // naming), or private.
+          backup_options.share_table_files = sharing != 2;
+          backup_options.share_files_with_checksum = sharing == 0;
+          BackupEngine* backup_engine = nullptr;
+          ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine));
+          std::unique_ptr<BackupEngine> backup_engine_guard(backup_engine);
+          CreateBackupOptions create_options;
+          create_options.flush_before_backup = flush_before_backup;
+          ASSERT_OK(backup_engine->CreateNewBackup(create_options, db_.get()));
+          ASSERT_OK(
+              backup_engine->VerifyBackup(1, /*verify_with_checksum=*/true));
+          ASSERT_OK(backup_engine->RestoreDBFromLatestBackup(restore_dir,
+                                                             restore_dir));
+          OpenAndVerify(restore_dir, options, expected);
+          ASSERT_OK(DestroyDir(env_, backup_dir));
+        }
+      }
+    }
+  }
+  DestroyCopy(restore_dir);
+}
+
+// While file deletions are disabled, a promoted file whose WAL role ended
+// keeps its NNNNNN.log name (its rename waits). Copies list it as a blob file
+// in wal_dir, copied up to its logical body size; opening a copy renames it
+// to NNNNNN.blob and every key reads back.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, CopiesWhileRenameWaits) {
+  class LinkRefusingFS : public FileSystemWrapper {
+   public:
+    explicit LinkRefusingFS(const std::shared_ptr<FileSystem>& base)
+        : FileSystemWrapper(base) {}
+    const char* Name() const override { return "LinkRefusingFS"; }
+    IOStatus LinkFile(const std::string& src, const std::string& dst,
+                      const IOOptions& options, IODebugContext* dbg) override {
+      if (refuse_links) {
+        return IOStatus::NotSupported("links refused");
+      }
+      return target()->LinkFile(src, dst, options, dbg);
+    }
+    bool refuse_links = false;
+  };
+  const std::shared_ptr<LinkRefusingFS> fs =
+      std::make_shared<LinkRefusingFS>(env_->GetFileSystem());
+  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
+  Defer close_db([this]() { Close(); });
+  Options options = CompatibilityOptions();
+  options.env = fs_env.get();
+  uint64_t blog_number = 0;
+  Contents expected;
+  BuildBlogState(options, BlogState::kPromotedRenameWaits,
+                 /*write_after=*/false, &blog_number, &expected);
+  const uint64_t logical_body_size = RecordedBlogSize(blog_number);
+
+  std::vector<LiveFileStorageInfo> infos;
+  ASSERT_OK(
+      db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(), &infos));
+  std::vector<LiveFileStorageInfo> listed;
+  std::copy_if(infos.begin(), infos.end(), std::back_inserter(listed),
+               [&](const LiveFileStorageInfo& info) {
+                 return info.file_number == blog_number;
+               });
+  ASSERT_EQ(listed.size(), 1);
+  EXPECT_EQ(listed[0].file_type, kBlobFile);
+  EXPECT_EQ(listed[0].directory, dbname_);
+  EXPECT_EQ(listed[0].relative_filename,
+            LogFileName("", blog_number).substr(1));
+  // Not the live-WAL sizing: the logical body size, which covers every blob.
+  EXPECT_EQ(listed[0].size, logical_body_size);
+  EXPECT_TRUE(listed[0].trim_to_size);
+
+  const auto verify_copy = [&](const std::string& path) {
+    uint64_t copied_size = 0;
+    ASSERT_OK(env_->GetFileSize(LogFileName(path, blog_number), &copied_size));
+    ASSERT_EQ(copied_size, logical_body_size);
+    OpenAndVerify(path, options, expected);
+    ASSERT_TRUE(env_->FileExists(LogFileName(path, blog_number)).IsNotFound());
+    ASSERT_OK(env_->FileExists(BlobFileName(path, blog_number)));
+    OpenAndVerify(path, options, expected);
+  };
+  const std::string backup_dir = dbname_ + "_backup";
+  const std::string restore_dir = dbname_ + "_restore";
+  for (bool flush_before_backup : {false, true}) {
+    SCOPED_TRACE("flush_before_backup=" + std::to_string(flush_before_backup));
+    ASSERT_OK(DestroyDir(env_, backup_dir));
+    DestroyCopy(restore_dir);
+    BackupEngineOptions backup_options(backup_dir);
+    backup_options.backup_log_files = false;
+    BackupEngine* backup_engine = nullptr;
+    ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine));
+    std::unique_ptr<BackupEngine> backup_engine_guard(backup_engine);
+    CreateBackupOptions create_options;
+    create_options.flush_before_backup = flush_before_backup;
+    ASSERT_OK(backup_engine->CreateNewBackup(create_options, db_.get()));
+    ASSERT_OK(backup_engine->VerifyBackup(1, /*verify_with_checksum=*/true));
+    ASSERT_OK(
+        backup_engine->RestoreDBFromLatestBackup(restore_dir, restore_dir));
+    verify_copy(restore_dir);
+  }
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  for (bool refuse_links : {false, true}) {
+    SCOPED_TRACE("refuse_links=" + std::to_string(refuse_links));
+    fs->refuse_links = refuse_links;
+    DestroyCopy(checkpoint_dir);
+    Checkpoint* checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+    ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+    verify_copy(checkpoint_dir);
+  }
+  fs->refuse_links = false;
+  ASSERT_OK(env_->FileExists(LogFileName(dbname_, blog_number)));
+  ASSERT_OK(db_->EnableFileDeletions());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_OK(env_->FileExists(BlobFileName(dbname_, blog_number)));
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+  DestroyCopy(restore_dir);
+  DestroyCopy(checkpoint_dir);
+  Close();
+}
+
+// GetLiveFilesStorageInfo() waits for a rename in progress before it builds
+// its list, so every name it returns exists.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, LiveFilesWaitForRename) {
+  const std::shared_ptr<BlockingRenameFS> fs =
+      std::make_shared<BlockingRenameFS>(env_->GetFileSystem());
+  const std::unique_ptr<Env> fs_env(new CompositeEnvWrapper(env_, fs));
+  Defer close_db([this]() { Close(); });
+  Options options = CompatibilityOptions();
+  options.env = fs_env.get();
+  uint64_t blog_number = 0;
+  Contents expected;
+  BuildBlogState(options, BlogState::kPromotedAndLive, /*write_after=*/false,
+                 &blog_number, &expected);
+  std::vector<LiveFileStorageInfo> infos;
+  std::thread lister;
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::DisableFileDeletionsWithLock:WaitForRenames",
+        "LiveFilesWaitForRename:Rename"}});
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockingRenameFS::RenameFile:Begin", [&](void* /*arg*/) {
+        lister = std::thread([&]() {
+          // No flush: the rename blocks a flush thread.
+          LiveFilesStorageInfoOptions opts;
+          opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+          ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+        });
+        TEST_SYNC_POINT("LiveFilesWaitForRename:Rename");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush(1));
+  WaitForPurges();
+  lister.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->ClearTrace();
+  size_t listed = 0;
+  for (const LiveFileStorageInfo& info : infos) {
+    if (info.file_number == blog_number) {
+      ++listed;
+      EXPECT_EQ(info.relative_filename,
+                BlobFileName("", blog_number).substr(1));
+    }
+    ASSERT_OK(env_->FileExists(info.directory + "/" + info.relative_filename))
+        << info.relative_filename;
+  }
+  ASSERT_EQ(listed, 1);
+}
+
+// BackupEngine cannot restore a blob file that was a WAL into a separate
+// wal_dir, so it refuses to back up a DB whose wal_dir is not the DB
+// directory while one exists, and changes nothing.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, BackupRefusesSeparateWalDir) {
+  Options options = CompatibilityOptions();
+  options.wal_dir = alternative_wal_dir_;
+  const std::string backup_dir = dbname_ + "_backup";
+  for (BlogState state : {BlogState::kPromotedAndLive, BlogState::kPromoted}) {
+    for (bool backup_log_files : {true, false}) {
+      SCOPED_TRACE("state=" + BlogStateName(state) +
+                   " backup_log_files=" + std::to_string(backup_log_files));
+      uint64_t blog_number = 0;
+      Contents expected;
+      BuildBlogState(options, state, /*write_after=*/true, &blog_number,
+                     &expected);
+      ASSERT_OK(DestroyDir(env_, backup_dir));
+      BackupEngineOptions backup_options(backup_dir);
+      backup_options.backup_log_files = backup_log_files;
+      BackupEngine* backup_engine = nullptr;
+      ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine));
+      std::unique_ptr<BackupEngine> backup_engine_guard(backup_engine);
+      CreateBackupOptions create_options;
+      create_options.flush_before_backup = true;
+      const Status s =
+          backup_engine->CreateNewBackup(create_options, db_.get());
+      ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+      std::vector<BackupInfo> infos;
+      backup_engine->GetBackupInfo(&infos);
+      ASSERT_TRUE(infos.empty());
+      for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+        VerifyDb(db_.get(), handles_[cf], expected[cf]);
+      }
+    }
+  }
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+}
+
+// A backup of a DB with the default wal_dir, restored with a separate
+// wal_dir: a WAL renamed to a blob file is restored into the DB directory,
+// while the MANIFEST says it is in the WAL directory. As for any missing blob
+// file, the open succeeds and reads of its values fail; moving the file to
+// the WAL directory makes them readable again.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest,
+       RestoreIntoSeparateWalDirMissesBlobFile) {
+  Options options = CompatibilityOptions();
+  const std::string backup_dir = dbname_ + "_backup";
+  const std::string restore_dir = dbname_ + "_restore";
+  const std::string restore_wal_dir = dbname_ + "_restore_wal";
+  uint64_t blog_number = 0;
+  Contents expected;
+  BuildBlogState(options, BlogState::kPromoted, /*write_after=*/true,
+                 &blog_number, &expected);
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+  DestroyCopy(restore_dir);
+  ASSERT_OK(DestroyDir(env_, restore_wal_dir));
+  BackupEngine* backup_engine = nullptr;
+  ASSERT_OK(BackupEngine::Open(env_, BackupEngineOptions(backup_dir),
+                               &backup_engine));
+  std::unique_ptr<BackupEngine> backup_engine_guard(backup_engine);
+  CreateBackupOptions create_options;
+  create_options.flush_before_backup = true;
+  ASSERT_OK(backup_engine->CreateNewBackup(create_options, db_.get()));
+  ASSERT_OK(
+      backup_engine->RestoreDBFromLatestBackup(restore_dir, restore_wal_dir));
+  ASSERT_OK(env_->FileExists(BlobFileName(restore_dir, blog_number)));
+  ASSERT_TRUE(env_->FileExists(BlobFileName(restore_wal_dir, blog_number))
+                  .IsNotFound());
+
+  Options open_options = options;
+  open_options.wal_dir = restore_wal_dir;
+  open_options.create_if_missing = false;
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(open_options, restore_dir, ColumnFamilies(open_options),
+                     &handles, &db));
+  // Written before the file was recorded as a blob file.
+  std::string value;
+  const Status s = db->Get(ReadOptions(), handles[0], "k00", &value);
+  ASSERT_EQ(s.code(), Status::Code::kIOError) << s.ToString();
+  for (ColumnFamilyHandle* handle : handles) {
+    ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+  }
+  handles.clear();
+  db.reset();
+
+  ASSERT_OK(env_->RenameFile(BlobFileName(restore_dir, blog_number),
+                             BlobFileName(restore_wal_dir, blog_number)));
+  ASSERT_OK(DB::Open(open_options, restore_dir, ColumnFamilies(open_options),
+                     &handles, &db));
+  for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+    VerifyDb(db.get(), handles[cf], expected[cf]);
+  }
+  for (ColumnFamilyHandle* handle : handles) {
+    ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+  }
+  db.reset();
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+  DestroyCopy(restore_dir);
+  ASSERT_OK(DestroyDir(env_, restore_wal_dir));
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, IncrementalBackupSharesBlog) {
+  Options options = CompatibilityOptions();
+  const std::string backup_dir = dbname_ + "_backup";
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+  uint64_t blog_number = 0;
+  Contents expected;
+  BuildBlogState(options, BlogState::kPromoted, /*write_after=*/false,
+                 &blog_number, &expected);
+  BackupEngineOptions backup_options(backup_dir);
+  BackupEngine* backup_engine = nullptr;
+  ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine));
+  std::unique_ptr<BackupEngine> backup_engine_guard(backup_engine);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(backup_engine->CreateNewBackup(db_.get()));
+  }
+  std::vector<std::string> shared;
+  ASSERT_OK(env_->GetChildren(backup_dir + "/shared_checksum", &shared));
+  // Renamed, so named and shared as a blob file.
+  const std::string prefix = BlobFileName(blog_number).substr(0, 6) + "_";
+  uint64_t blog_copies = 0;
+  for (const std::string& name : shared) {
+    if (name.rfind(prefix, 0) == 0) {
+      ++blog_copies;
+      ASSERT_EQ(name.substr(name.size() - 5), ".blob");
+    }
+  }
+  ASSERT_EQ(blog_copies, 1);
+  std::vector<BackupInfo> infos;
+  backup_engine->GetBackupInfo(&infos, /*include_file_details=*/true);
+  ASSERT_EQ(infos.size(), 3);
+  for (const BackupInfo& info : infos) {
+    uint64_t blog_size = 0;
+    for (const BackupFileInfo& file : info.file_details) {
+      if (file.relative_filename.find("/" + prefix) != std::string::npos) {
+        blog_size += file.size;
+      }
+    }
+    ASSERT_GE(blog_size, RecordedBlogSize(blog_number));
+  }
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, BackupRestoreDuringWrites) {
+  Options options = CompatibilityOptions();
+  options.max_blog_wal_file_size = 16 << 10;
+  const std::string backup_dir = dbname_ + "_backup";
+  const std::string restore_dir = dbname_ + "_restore";
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+  DestroyAndReopen(options);
+  auto value_of = [](int i) {
+    return std::string(200 + i % 300, static_cast<char>('a' + i % 26)) +
+           std::to_string(i);
+  };
+  std::atomic<bool> stop{false};
+  std::atomic<int> written{0};
+  std::thread writer([&]() {
+    for (int i = 0; !stop.load(); ++i) {
+      ASSERT_OK(Put(Key(i), value_of(i)));
+      written.store(i + 1);
+    }
+  });
+  BackupEngine* backup_engine = nullptr;
+  ASSERT_OK(BackupEngine::Open(env_, BackupEngineOptions(backup_dir),
+                               &backup_engine));
+  std::unique_ptr<BackupEngine> backup_engine_guard(backup_engine);
+  std::vector<int> written_before;
+  for (int i = 0; i < 4; ++i) {
+    while (written.load() < (i + 1) * 300) {
+      std::this_thread::yield();
+    }
+    written_before.push_back(written.load());
+    CreateBackupOptions create_options;
+    create_options.flush_before_backup = i % 2 == 1;
+    ASSERT_OK(backup_engine->CreateNewBackup(create_options, db_.get()));
+  }
+  stop.store(true);
+  writer.join();
+  std::vector<BackupInfo> infos;
+  backup_engine->GetBackupInfo(&infos);
+  ASSERT_EQ(infos.size(), written_before.size());
+  for (size_t b = 0; b < infos.size(); ++b) {
+    SCOPED_TRACE("backup " + std::to_string(infos[b].backup_id));
+    DestroyCopy(restore_dir);
+    ASSERT_OK(backup_engine->RestoreDBFromBackup(infos[b].backup_id,
+                                                 restore_dir, restore_dir));
+    Options open_options = options;
+    open_options.create_if_missing = false;
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(open_options, restore_dir, &db));
+    // A prefix of the writes, at least those done before the backup began.
+    std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ++count;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_GE(count, written_before[b]);
+    iter.reset();
+    for (int i = 0; i < count; ++i) {
+      std::string value;
+      ASSERT_OK(db->Get(ReadOptions(), Key(i), &value)) << i;
+      ASSERT_EQ(value, value_of(i)) << i;
+    }
+    ASSERT_OK(db->Close());
+  }
+  ASSERT_OK(DestroyDir(env_, backup_dir));
+  DestroyCopy(restore_dir);
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, ReadOnlyOpen) {
+  Options options = CompatibilityOptions();
+  for (BlogState state : kBlogStates) {
+    SCOPED_TRACE(BlogStateName(state));
+    uint64_t blog_number = 0;
+    Contents expected;
+    BuildBlogState(options, state, /*write_after=*/true, &blog_number,
+                   &expected);
+    Close();
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::OpenForReadOnly(options, dbname_, ColumnFamilies(options),
+                                  &handles, &db));
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      VerifyDb(db.get(), handles[cf], expected[cf]);
+    }
+    for (ColumnFamilyHandle* handle : handles) {
+      ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+    }
+    db.reset();
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+  }
+}
+
+// error_if_wal_file_exists ignores a blog WAL that is only a blob file, but
+// not one that a column family still replays.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest,
+       ReadOnlyWalCheckIgnoresBlobOnlyBlog) {
+  Options options = CompatibilityOptions();
+  for (BlogState state : {BlogState::kPromotedAndLive, BlogState::kPromoted}) {
+    SCOPED_TRACE(BlogStateName(state));
+    uint64_t blog_number = 0;
+    Contents expected;
+    BuildBlogState(options, state, /*write_after=*/false, &blog_number,
+                   &expected);
+    Close();
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<DB> db;
+    Status s = DB::OpenForReadOnly(options, dbname_, ColumnFamilies(options),
+                                   &handles, &db,
+                                   /*error_if_wal_file_exists=*/true);
+    if (state == BlogState::kPromoted) {
+      ASSERT_OK(s);
+      for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+        VerifyDb(db.get(), handles[cf], expected[cf]);
+      }
+    } else {
+      ASSERT_EQ(s.code(), Status::Code::kCorruption) << s.ToString();
+    }
+    for (ColumnFamilyHandle* handle : handles) {
+      ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+    }
+    db.reset();
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+  }
+}
+
+// error_if_data_exists_in_wals ignores a blog WAL that is only a blob file,
+// so a fully flushed single-file DB qualifies for the compacted read-only DB,
+// which does not resolve blob references: it must open as a regular
+// read-only DB.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, ReadOnlyOpenOfCompactedDB) {
+  Options options = PromotionOptions();
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  Random rnd(301);
+  std::map<std::string, std::string> expected;
+  for (int i = 0; i < 3; ++i) {
+    const std::string key = "k" + std::to_string(i);
+    expected[key] = rnd.RandomString(500);
+    ASSERT_OK(Put(key, expected[key]));
+  }
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Flush());
+  ASSERT_EQ(BlobFiles(db_->DefaultColumnFamily()).count(blog_number), 1);
+  Close();
+
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &db));
+  ASSERT_EQ(db->Put(WriteOptions(), "new", "value").ToString(),
+            "Not implemented: Not supported operation in read only mode.");
+  VerifyDb(db.get(), db->DefaultColumnFamily(), expected);
+}
+
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, WalTrackingAcrossStates) {
+  for (bool in_manifest : {true, false}) {
+    Options options = CompatibilityOptions();
+    options.track_and_verify_wals_in_manifest = in_manifest;
+    options.track_and_verify_wals = !in_manifest;
+    for (BlogState state : kBlogStates) {
+      SCOPED_TRACE(BlogStateName(state) +
+                   " in_manifest=" + std::to_string(in_manifest));
+      uint64_t blog_number = 0;
+      Contents expected;
+      BuildBlogState(options, state, /*write_after=*/true, &blog_number,
+                     &expected);
+      for (int i = 0; i < 2; ++i) {
+        ReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+        for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+          VerifyDb(db_.get(), handles_[cf], expected[cf]);
+        }
+      }
+    }
+  }
+}
+
+// Best-efforts recovery of a DB whose blog WAL is recorded as a blob file. As
+// without the option, best-efforts recovery replays no WAL, so only flushed
+// data survives, and a missing blob file makes it fall back to an earlier
+// point in time.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, BestEffortsRecovery) {
+  for (BlogState state : {BlogState::kPromoted, BlogState::kPromotedAndLive}) {
+    for (bool remove_file : {false, true}) {
+      if (remove_file && state != BlogState::kPromoted) {
+        continue;
+      }
+      SCOPED_TRACE(BlogStateName(state) +
+                   " remove_file=" + std::to_string(remove_file));
+      Options options = CompatibilityOptions();
+      uint64_t blog_number = 0;
+      Contents expected;
+      BuildBlogState(options, state, /*write_after=*/false, &blog_number,
+                     &expected);
+      Close();
+      if (remove_file) {
+        ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, blog_number)));
+      }
+      options.best_efforts_recovery = true;
+      ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"},
+                                            options));
+      for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+        const bool kept =
+            !remove_file && (cf == 0 || state == BlogState::kPromoted);
+        for (const auto& [key, value] : expected[cf]) {
+          ASSERT_EQ(Get(cf, key), kept ? value : "NOT_FOUND") << cf << key;
+        }
+      }
+      Close();
+    }
+  }
+}
+
+// Secondary instances do not support WAL-backed blob files: OpenAsSecondary()
+// returns NotSupported while the current Version of a column family records a
+// WAL as a blob file, or when a tailed WAL holds a batch with an entry that
+// replay inserts referencing its blob records. Once blob GC has removed the
+// file, the DB opens as a secondary although its MANIFEST still records the
+// file's history. DB followers refuse to read such files.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, SecondaryRefusesBlogWalBlobFiles) {
+  Options options = CompatibilityOptions();
+  for (BlogState state : kBlogStates) {
+    SCOPED_TRACE(BlogStateName(state));
+    uint64_t blog_number = 0;
+    Contents expected;
+    BuildBlogState(options, state, /*write_after=*/false, &blog_number,
+                   &expected);
+    Options secondary_options = options;
+    secondary_options.max_open_files = -1;
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<DB> secondary;
+    const Status s = DB::OpenAsSecondary(
+        secondary_options, dbname_, dbname_ + "_secondary",
+        ColumnFamilies(secondary_options), &handles, &secondary);
+    if (state != BlogState::kGarbageCollected) {
+      ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+      ASSERT_NE(s.ToString().find(std::to_string(blog_number)),
+                std::string::npos)
+          << s.ToString();
+    } else {
+      ASSERT_OK(s);
+      for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+        VerifyDb(secondary.get(), handles[cf], expected[cf]);
+      }
+      for (ColumnFamilyHandle* handle : handles) {
+        ASSERT_OK(secondary->DestroyColumnFamilyHandle(handle));
+      }
+      ASSERT_OK(secondary->Close());
+    }
+    if (state != BlogState::kPromoted) {
+      continue;
+    }
+    std::unique_ptr<DB> follower;
+    ASSERT_OK(DB::OpenAsFollower(options, dbname_ + "_follower", dbname_,
+                                 ColumnFamilies(options), &handles, &follower));
+    std::string value;
+    const Status read = follower->Get(ReadOptions(), handles[0],
+                                      expected[0].begin()->first, &value);
+    ASSERT_EQ(read.code(), Status::Code::kNotSupported) << read.ToString();
+    for (ColumnFamilyHandle* handle : handles) {
+      ASSERT_OK(follower->DestroyColumnFamilyHandle(handle));
+    }
+    ASSERT_OK(follower->Close());
+  }
+}
+
+// A secondary opened before any blob record is written follows the DB until
+// one is: TryCatchUpWithPrimary() returns NotSupported from the first batch
+// that references blob records of its WAL on, and while the current Version
+// records that WAL as a blob file. Once the primary has flushed the WAL and
+// blob GC has removed the file, catch-ups succeed again.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, SecondaryCatchUpRefusesBlogWal) {
+  Options options = CompatibilityOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("small", "s"));
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  std::unique_ptr<DB> secondary;
+  ASSERT_OK(DB::OpenAsSecondary(secondary_options, dbname_,
+                                dbname_ + "_secondary", &secondary));
+  auto secondary_get = [&](const std::string& key) {
+    std::string value;
+    const Status s = secondary->Get(ReadOptions(), key, &value);
+    return s.ok() ? value : s.ToString();
+  };
+  ASSERT_OK(Put("small2", "s2"));
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  ASSERT_EQ(secondary_get("small2"), "s2");
+
+  const std::string large(500, 'l');
+  ASSERT_OK(Put("large", large));
+  const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+  for (int i = 0; i < 2; ++i) {
+    const Status s = secondary->TryCatchUpWithPrimary();
+    ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  }
+  ASSERT_EQ(secondary_get("large"), Status::NotFound().ToString());
+  ASSERT_OK(Flush());
+  ASSERT_EQ(BlobFiles(db_->DefaultColumnFamily()).count(blog_number), 1);
+  Status s = secondary->TryCatchUpWithPrimary();
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+
+  CompactWithGarbageCollection(db_->DefaultColumnFamily());
+  ASSERT_FALSE(BlogExists(blog_number));
+  ASSERT_OK(Put("small3", "s3"));
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  ASSERT_EQ(secondary_get("large"), large);
+  ASSERT_EQ(secondary_get("small3"), "s3");
+  ASSERT_OK(secondary->Close());
+}
+
+// A secondary on an otherwise inline-only DB scans no column family at an
+// idle catch-up.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest,
+       IdleSecondaryCatchUpScansNoColumnFamilies) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  DestroyAndReopen(options);
+  std::vector<std::string> names;
+  names.reserve(32);
+  for (int i = 0; i < 32; ++i) {
+    names.push_back("cf" + std::to_string(i));
+  }
+  CreateAndReopenWithCF(names, options);
+  names.insert(names.begin(), kDefaultColumnFamilyName);
+  options.max_open_files = -1;
+  std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(names.size());
+  for (const std::string& name : names) {
+    column_families.emplace_back(name, options);
+  }
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> secondary;
+  ASSERT_OK(DB::OpenAsSecondary(options, dbname_, dbname_ + "_secondary",
+                                column_families, &handles, &secondary));
+  int scans = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::CheckNoBlogWalBlobFiles:Scan",
+      [&](void* /*arg*/) { ++scans; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  ASSERT_OK(Put(1, "k", "v"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(scans, 0);
+  for (ColumnFamilyHandle* handle : handles) {
+    ASSERT_OK(secondary->DestroyColumnFamilyHandle(handle));
+  }
+  ASSERT_OK(secondary->Close());
+}
+
+// Replay skips the entries of a column family flushed past their WAL, so
+// their references to the WAL's blob records refuse nothing. Run for a
+// secondary opened after the WAL is written, and for one that catches up.
+class DBBlobDirectWriteV2RetainedWalTest
+    : public DBBlobDirectWriteV2CompatibilityTest,
+      public testing::WithParamInterface<bool> {};
+
+TEST_P(DBBlobDirectWriteV2RetainedWalTest,
+       SecondaryReplaysWalWithFlushedReferences) {
+  const bool catch_up = GetParam();
+  Options options = CompatibilityOptions();
+  options.max_open_files = -1;
+  std::unique_ptr<DB> secondary;
+  std::vector<ColumnFamilyHandle*> handles;
+  auto open_secondary = [&]() {
+    return DB::OpenAsSecondary(options, dbname_, dbname_ + "_secondary",
+                               ColumnFamilies(options), &handles, &secondary);
+  };
+  uint64_t retained_wal = 0;
+  BuildRetainedWalWithFlushedReferences(
+      options,
+      [&]() {
+        if (catch_up) {
+          ASSERT_OK(open_secondary());
+        }
+      },
+      &retained_wal);
+  ASSERT_OK(catch_up ? secondary->TryCatchUpWithPrimary() : open_secondary());
+  std::string value;
+  ASSERT_OK(secondary->Get(ReadOptions(), handles[0], "cold", &value));
+  ASSERT_EQ(value, "inline");
+  ASSERT_OK(secondary->Get(ReadOptions(), handles[1], "large", &value));
+  ASSERT_EQ(value, std::string(500, 'v'));
+  for (ColumnFamilyHandle* handle : handles) {
+    ASSERT_OK(secondary->DestroyColumnFamilyHandle(handle));
+  }
+  ASSERT_OK(secondary->Close());
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteV2RetainedWalTest,
+                        DBBlobDirectWriteV2RetainedWalTest, testing::Bool());
+
+// With paranoid_checks=false and the option off, the retained WAL replays
+// like any WAL: entries of a column family flushed past their WAL are
+// skipped, sequence numbers included, and nothing is lost, also when one
+// batch holds both an inline value to replay and a reference to skip. The
+// reopen after the lenient one finds the same contents.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest,
+       LenientReplaySkipsFlushedReferences) {
+  for (bool mixed_batch : {false, true}) {
+    for (WALRecoveryMode mode : kWalRecoveryModes) {
+      SCOPED_TRACE("mixed_batch=" + std::to_string(mixed_batch) +
+                   " mode=" + std::to_string(static_cast<int>(mode)));
+      Options options = CompatibilityOptions();
+      if (mixed_batch) {
+        BuildRetainedWalWithMixedBatch(options);
+      } else {
+        uint64_t retained_wal = 0;
+        BuildRetainedWalWithFlushedReferences(options, []() {}, &retained_wal);
+      }
+      const SequenceNumber latest = db_->GetLatestSequenceNumber();
+      Close();
+      options.blob_direct_write_v2 = false;
+      options.wal_recovery_mode = mode;
+      for (bool paranoid_checks : {false, true}) {
+        options.paranoid_checks = paranoid_checks;
+        ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"},
+                                              options));
+        ASSERT_EQ(db_->GetLatestSequenceNumber(), latest);
+        ASSERT_EQ(Get(0, "cold"), "inline");
+        ASSERT_EQ(Get(1, "large"), std::string(500, 'v'));
+        Close();
+      }
+    }
+  }
+}
+
+// A WalFilter never sees a BlobIndex: a batch that references blob records
+// of its own WAL fails the open with NotSupported before the filter sees it,
+// also when every such reference belongs to a column family flushed past the
+// WAL, and also when the batch holds an inline value replay needs. Without
+// the filter the DB opens with every key intact.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest,
+       WalFilterRefusesBatchWithFlushedReferences) {
+  for (bool mixed_batch : {false, true}) {
+    SCOPED_TRACE("mixed_batch=" + std::to_string(mixed_batch));
+    Options options = CompatibilityOptions();
+    if (mixed_batch) {
+      BuildRetainedWalWithMixedBatch(options);
+    } else {
+      uint64_t retained_wal = 0;
+      BuildRetainedWalWithFlushedReferences(options, []() {}, &retained_wal);
+    }
+    Close();
+    options.blob_direct_write_v2 = false;
+    options.wal_recovery_mode = mixed_batch
+                                    ? WALRecoveryMode::kSkipAnyCorruptedRecords
+                                    : WALRecoveryMode::kAbsoluteConsistency;
+    CountingWalFilter filter;
+    options.wal_filter = &filter;
+    const Status s =
+        TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+    ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+    ASSERT_NE(s.ToString().find("wal_filter"), std::string::npos);
+    // With separate batches the filter sees the inline batch first; with a
+    // mixed batch, refusal comes before the filter sees any batch.
+    ASSERT_EQ(filter.records, mixed_batch ? 0 : 1);
+    ASSERT_EQ(filter.unreadable_records, 0);
+    options.wal_filter = nullptr;
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+    ASSERT_EQ(Get(0, "cold"), "inline");
+    ASSERT_EQ(Get(1, "large"), std::string(500, 'v'));
+    Close();
+  }
+}
+
+// GetUpdatesSince() creates the decoder getter of a WAL's blob records at the
+// first value it takes from them: reading a legacy WAL, or a blog WAL whose
+// batches reference none of its blob records, creates none.
+TEST_F(DBBlobDirectWriteV2Test,
+       HistoryCreatesBlobDecoderGetterAtFirstReference) {
+  struct Case {
+    bool blog_format;
+    bool separate;
+    int expected_getters;
+  };
+  for (const Case& c :
+       {Case{false, false, 0}, Case{true, false, 0}, Case{true, true, 1}}) {
+    SCOPED_TRACE("blog_format=" + std::to_string(c.blog_format) +
+                 " separate=" + std::to_string(c.separate));
+    Options options = c.separate ? BdwV2Options() : CurrentOptions();
+    options.create_if_missing = true;
+    options.use_blog_format_for_wals = c.blog_format;
+    DestroyAndReopen(options);
+    const std::string value(c.separate ? 600 : 10, 'v');
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_OK(Put("key" + std::to_string(i), value));
+    }
+    std::atomic<int> getters{0};
+    SyncPoint::GetInstance()->SetCallBack("NewWalBlobDecompressorGetter",
+                                          [&](void*) { ++getters; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    std::unique_ptr<WalIterator> iter;
+    ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+    int batches = 0;
+    for (; iter->Valid(); iter->Next()) {
+      ++batches;
+    }
+    ASSERT_OK(iter->status());
+    iter.reset();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(batches, 3);
+    ASSERT_EQ(getters.load(), c.expected_getters);
+    Close();
+  }
+}
+
+// With the sequence gap filler before the blob preamble, GetUpdatesSince()
+// delivers the value of the batch after the filler.
+TEST_F(DBBlobDirectWriteV2Test, GapFillerKeepsHistoryExpanded) {
+  struct Counter : public WriteBatch::Handler {
+    std::map<std::string, std::string> puts;
+    int indexes = 0;
+    Status PutCF(uint32_t, const Slice& key, const Slice& v) override {
+      puts[key.ToString()] = v.ToString();
+      return Status::OK();
+    }
+    Status PutBlobIndexCF(uint32_t, const Slice&, const Slice&) override {
+      ++indexes;
+      return Status::OK();
+    }
+  };
+  Options options = BdwV2Options();
+  options.recycle_log_file_num = 1;
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("seed", "s"));
+  ASSERT_OK(Flush());
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(no_wal, "unlogged", "u"));
+  const std::string value(600, 'v');
+  ASSERT_OK(Put("logged", value));
+
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(db_->GetUpdatesSince(3, &iter));
+  ASSERT_TRUE(iter->Valid());
+  BatchResult result = iter->GetBatch();
+  ASSERT_EQ(result.sequence, 3U);
+  Counter history;
+  ASSERT_OK(result.writeBatchPtr->Iterate(&history));
+  ASSERT_EQ(history.indexes, 0);
+  ASSERT_EQ(history.puts,
+            (std::map<std::string, std::string>{{"logged", value}}));
+  iter.reset();
+
+  Reopen(options);
+  ASSERT_EQ(Get("logged"), value);
+}
+
+// GetUpdatesSince() delivers the values of BlobIndex entries into blog WALs
+// named NNNNNN.log: the shared file in each state that keeps that name, and a
+// later WAL recorded as a blob file, both kept by disabling file deletions
+// before the flushes that end their WAL role. A file renamed to NNNNNN.blob,
+// or garbage collected, is not in the history, which then starts at the next
+// WAL; once file deletions are enabled, the renames leave only the active WAL.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, GetUpdatesSinceExpandsValues) {
+  // A Put, a PutEntity or a BlobIndex the iterator delivered.
+  struct Update {
+    uint32_t cf;
+    std::string key;
+    std::string value;
+    bool operator==(const Update& other) const {
+      return cf == other.cf && key == other.key && value == other.value;
+    }
+  };
+  struct Collector : public WriteBatch::Handler {
+    std::vector<Update>* updates = nullptr;
+    int* blob_indexes = nullptr;
+    Status PutCF(uint32_t cf, const Slice& key, const Slice& value) override {
+      updates->push_back({cf, key.ToString(), value.ToString()});
+      return Status::OK();
+    }
+    Status PutEntityCF(uint32_t cf, const Slice& key,
+                       const Slice& entity) override {
+      WideColumns columns;
+      Status s = WideColumnSerialization::DeserializeSimple(entity, columns);
+      if (!s.ok()) {
+        return s;
+      }
+      std::string flattened;
+      for (const WideColumn& column : columns) {
+        flattened +=
+            column.name().ToString() + "=" + column.value().ToString() + ";";
+      }
+      updates->push_back({cf, key.ToString(), flattened});
+      return Status::OK();
+    }
+    Status PutBlobIndexCF(uint32_t, const Slice&, const Slice&) override {
+      ++*blob_indexes;
+      return Status::OK();
+    }
+  };
+
+  for (bool compress : {false, true}) {
+    if (compress && SupportedBlobCompression() == kNoCompression) {
+      continue;
+    }
+    Options options = CompatibilityOptions();
+    if (compress) {
+      options.blob_compression_type = SupportedBlobCompression();
+    }
+    for (BlogState state :
+         {BlogState::kActive, BlogState::kPromotedAndLive,
+          BlogState::kPromotedRenameWaits, BlogState::kPromoted,
+          BlogState::kGarbageCollected}) {
+      SCOPED_TRACE(BlogStateName(state) +
+                   " compress=" + std::to_string(compress));
+      uint64_t blog_number = 0;
+      Contents expected;
+      BuildBlogState(options, state, /*write_after=*/false, &blog_number,
+                     &expected);
+      if (state != BlogState::kPromotedRenameWaits) {
+        ASSERT_OK(db_->DisableFileDeletions());
+      }
+      // Then a WAL with an entity with a large column, recorded as a blob
+      // file by its flush while the shared file may still be one, and the
+      // active WAL.
+      Random rnd(5);
+      const std::string column_value = rnd.RandomString(700);
+      ASSERT_OK(db_->PutEntity(WriteOptions(), handles_[0], "entity",
+                               {{"big", column_value}, {"small", "x"}}));
+      ASSERT_OK(Flush(0));
+      ASSERT_OK(Flush(1));
+      const std::string last_value = rnd.RandomString(600);
+      ASSERT_OK(Put(1, "last", last_value));
+      ASSERT_OK(dbfull()->TEST_WaitForPurge());
+
+      std::vector<Update> want;
+      for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+        for (int i = 0; i < 4; ++i) {
+          const std::string key = "k" + std::to_string(cf) + std::to_string(i);
+          want.push_back({lossless_cast<uint32_t>(cf), key, expected[cf][key]});
+        }
+        const std::string small_key = "s" + std::to_string(cf);
+        want.push_back({lossless_cast<uint32_t>(cf), small_key, "small"});
+      }
+      // BuildBlogState() writes all of "default", then all of "b".
+      const bool shared_file_gone = state == BlogState::kPromoted ||
+                                    state == BlogState::kGarbageCollected;
+      ASSERT_EQ(env_->FileExists(LogFileName(dbname_, blog_number)).ok(),
+                !shared_file_gone);
+      std::vector<Update> in_write_order;
+      if (!shared_file_gone) {
+        in_write_order = want;
+      }
+      in_write_order.push_back(
+          {0, "entity", "big=" + column_value + ";small=x;"});
+      in_write_order.push_back({1, "last", last_value});
+
+      auto verify_history = [&](bool from_start,
+                                const std::vector<Update>& want_updates) {
+        std::vector<Update> updates;
+        int blob_indexes = 0;
+        std::unique_ptr<WalIterator> iter;
+        ASSERT_OK(db_->GetUpdatesSince(1, &iter));
+        // Any start unless it is the first WAL's; contiguous from there.
+        SequenceNumber expected_seq = from_start ? 1 : 0;
+        for (; iter->Valid(); iter->Next()) {
+          BatchResult batch = iter->GetBatch();
+          if (expected_seq != 0) {
+            ASSERT_EQ(batch.sequence, expected_seq);
+          }
+          expected_seq = batch.sequence +
+                         WriteBatchInternal::Count(batch.writeBatchPtr.get());
+          Collector collector;
+          collector.updates = &updates;
+          collector.blob_indexes = &blob_indexes;
+          ASSERT_OK(batch.writeBatchPtr->Iterate(&collector));
+        }
+        ASSERT_OK(iter->status());
+        ASSERT_EQ(blob_indexes, 0);
+        ASSERT_EQ(updates.size(), want_updates.size());
+        for (size_t i = 0; i < updates.size(); ++i) {
+          ASSERT_TRUE(updates[i] == want_updates[i])
+              << i << ": " << updates[i].key << " vs " << want_updates[i].key;
+        }
+      };
+      verify_history(!shared_file_gone, in_write_order);
+      ASSERT_OK(db_->EnableFileDeletions());
+      ASSERT_OK(dbfull()->TEST_WaitForPurge());
+      verify_history(/*from_start=*/false, {in_write_order.back()});
+    }
+  }
+}
+
+// A WalFilter is refused while a blog WAL whose batches reference its blob
+// records is replayed (kActive: by both column families; kPromotedAndLive:
+// by "b"), and accepted once no column family replays it (kPromoted). The
+// DB then opens without the filter with every value intact.
+TEST_F(DBBlobDirectWriteV2CompatibilityTest, WalFilterRefusedWhileReplayed) {
+  for (BlogState state : {BlogState::kActive, BlogState::kPromotedAndLive,
+                          BlogState::kPromoted}) {
+    SCOPED_TRACE(BlogStateName(state));
+    Options options = CompatibilityOptions();
+    uint64_t blog_number = 0;
+    Contents expected;
+    BuildBlogState(options, state, /*write_after=*/false, &blog_number,
+                   &expected);
+    Close();
+    options.blob_direct_write_v2 = false;
+    options.avoid_flush_during_recovery = true;
+    CountingWalFilter filter;
+    options.wal_filter = &filter;
+    const Status s =
+        TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+    if (state == BlogState::kPromoted) {
+      ASSERT_OK(s);
+    } else {
+      ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+      options.wal_filter = nullptr;
+      ReopenWithColumnFamilies({kDefaultColumnFamilyName, "b"}, options);
+    }
+    for (int cf = 0; cf < kNumColumnFamilies; ++cf) {
+      VerifyContents(handles_[cf], expected[cf]);
+    }
+    Close();
+  }
+}
+
+// ResolveWalBlobReferences(), which builds the batch GetUpdatesSince()
+// delivers, keeps the type of each begin-prepare marker,
+// including WritePrepared's (kTypeBeginPersistedPrepareXID), which
+// WriteBatch::Handler::MarkBeginPrepare() does not tell from WriteCommitted's.
+// No write path separates values of the 2PC policies that use it today
+// (seq_per_batch), so the batch is built here.
+TEST(DBBlobDirectWriteV2WalExpansionTest, KeepsBeginPrepareMarkerTypes) {
+  constexpr uint64_t kWalNumber = 7;
+  constexpr uint64_t kPayloadOffset = 100;
+  const std::string value = "separated value";
+  BlogPreambleBlobs blobs;
+  blobs.Add(kPayloadOffset, kNoCompression, value, WalBlobRetention::kPayloads);
+  std::string blob_index;
+  BlobIndex::EncodeBlob(&blob_index, kWalNumber, kPayloadOffset, value.size(),
+                        kNoCompression);
+
+  // A plain separated value, then one prepare section per write policy and
+  // a commit marker, as one WAL record can hold them. The expected batch has
+  // the value inline.
+  WriteBatch built;
+  WriteBatch expected;
+  ASSERT_OK(WriteBatchInternal::PutBlobIndex(&built, 0, "plain", blob_index));
+  ASSERT_OK(WriteBatchInternal::Put(&expected, 0, "plain", value));
+  struct Policy {
+    bool write_after_commit;
+    bool unprepared;
+  };
+  // WriteCommitted, WritePrepared, WriteUnprepared.
+  const std::array<Policy, 3> policies = {
+      {{true, false}, {false, false}, {false, true}}};
+  for (size_t i = 0; i < policies.size(); ++i) {
+    const std::string key = "k" + std::to_string(i);
+    const std::string xid = "xid" + std::to_string(i);
+    for (WriteBatch* b : {&built, &expected}) {
+      ASSERT_OK(WriteBatchInternal::InsertBeginPrepare(
+          b, policies[i].write_after_commit, policies[i].unprepared));
+      ASSERT_OK(b == &built
+                    ? WriteBatchInternal::PutBlobIndex(b, 0, key, blob_index)
+                    : WriteBatchInternal::Put(b, 0, key, value));
+      ASSERT_OK(WriteBatchInternal::InsertEndPrepare(b, xid));
+    }
+  }
+  for (WriteBatch* b : {&built, &expected}) {
+    ASSERT_OK(WriteBatchInternal::MarkCommit(b, "xid0"));
+    WriteBatchInternal::SetSequence(b, 42);
+  }
+  // As read from a WAL.
+  WriteBatch batch;
+  ASSERT_OK(WriteBatchInternal::SetContents(&batch, built.Data()));
+
+  WriteBatch expanded;
+  bool references_wal = false;
+  ASSERT_OK(ResolveWalBlobReferences(batch, kWalNumber, blobs,
+                                     /*decompressor=*/nullptr, &expanded,
+                                     &references_wal));
+  ASSERT_TRUE(references_wal);
+  ASSERT_EQ(expanded.Data(), expected.Data());
+}
+
+// ResolveWalBlobReferences() by case: a batch without references to the WAL
+// is not copied; resolved references become values; an unresolved reference
+// fails the call; references to other files and values that do not decode
+// are copied.
+TEST(DBBlobDirectWriteV2WalExpansionTest, ResolvesReferencesPerEntry) {
+  constexpr uint64_t kWal = 7;
+  const std::string v1 = "value one";
+  const std::string v2 = "value two";
+  BlogPreambleBlobs blobs;
+  blobs.Add(100, kNoCompression, v1, WalBlobRetention::kPayloads);
+  blobs.Add(200, kNoCompression, v2, WalBlobRetention::kPayloads);
+  const BlogPreambleBlobs no_blobs;
+  auto index = [](uint64_t file, uint64_t offset, uint64_t size) {
+    std::string encoded;
+    BlobIndex::EncodeBlob(&encoded, file, offset, size, kNoCompression);
+    return encoded;
+  };
+  BlobIndex other_file;
+  ASSERT_OK(other_file.DecodeFrom(index(5, 100, v1.size())));
+  BlobIndex wal_column;
+  ASSERT_OK(wal_column.DecodeFrom(index(kWal, 200, v2.size())));
+  BlobIndex lost_column;
+  ASSERT_OK(lost_column.DecodeFrom(index(kWal, 300, 4)));
+  auto entity = [](const std::vector<std::pair<size_t, BlobIndex>>& blob_cols) {
+    std::string encoded;
+    EXPECT_OK(WideColumnSerialization::SerializeV2(
+        WideColumns{{"a", "inline"}, {"b", ""}, {"c", ""}}, blob_cols,
+        encoded));
+    return encoded;
+  };
+  std::string resolved_entity;
+  ASSERT_OK(WideColumnSerialization::SerializeV2(
+      WideColumns{{"a", "inline"}, {"b", v2}, {"c", ""}},
+      std::vector<std::pair<size_t, BlobIndex>>{{2, other_file}},
+      resolved_entity));
+
+  struct Case {
+    const char* name;
+    std::function<void(WriteBatch*)> build;
+    const BlogPreambleBlobs* pool;
+    bool references_wal;
+    // Expected batch; null: Corruption.
+    std::function<void(WriteBatch*)> expected;
+  };
+  auto other = [&](WriteBatch* b) {
+    ASSERT_OK(WriteBatchInternal::Put(b, 0, "put", "p"));
+    ASSERT_OK(WriteBatchInternal::PutBlobIndex(b, 0, "other",
+                                               index(5, 100, v1.size())));
+    ASSERT_OK(WriteBatchInternal::PutBlobIndex(b, 0, "bad", "x"));
+  };
+  auto resolved = [&](WriteBatch* b) {
+    other(b);
+    ASSERT_OK(WriteBatchInternal::Put(b, 1, "k1", v1));
+    ASSERT_OK(
+        WriteBatchInternal::PutEntitySerialized(b, 0, "e", resolved_entity));
+  };
+  auto with_refs = [&](WriteBatch* b) {
+    other(b);
+    ASSERT_OK(WriteBatchInternal::PutBlobIndex(b, 1, "k1",
+                                               index(kWal, 100, v1.size())));
+    ASSERT_OK(WriteBatchInternal::PutEntitySerialized(
+        b, 0, "e", entity({{1, wal_column}, {2, other_file}})));
+  };
+  auto with_lost = [&](WriteBatch* b) {
+    with_refs(b);
+    ASSERT_OK(WriteBatchInternal::PutEntitySerialized(
+        b, 0, "lost_entity", entity({{1, lost_column}})));
+    ASSERT_OK(
+        WriteBatchInternal::PutBlobIndex(b, 0, "lost", index(kWal, 9, 9)));
+  };
+  const std::vector<Case> cases{
+      {"no references", other, &blobs, false, nullptr},
+      {"all resolved", with_refs, &blobs, true, resolved},
+      {"some lost", with_lost, &blobs, true, nullptr},
+      {"empty pool", with_refs, &no_blobs, true, nullptr},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    WriteBatch input;
+    c.build(&input);
+    WriteBatchInternal::SetSequence(&input, 42);
+    WriteBatch expanded;
+    ASSERT_OK(WriteBatchInternal::Put(&expanded, 0, "untouched", "u"));
+    const std::string before = expanded.Data();
+    bool references_wal = false;
+    Status s = ResolveWalBlobReferences(input, kWal, *c.pool, nullptr,
+                                        &expanded, &references_wal);
+    ASSERT_EQ(references_wal, c.references_wal);
+    ASSERT_EQ(BatchReferencesWal(input.Data(), kWal), c.references_wal);
+    if (!c.references_wal) {
+      ASSERT_OK(s);
+      ASSERT_EQ(expanded.Data(), before);
+      continue;
+    }
+    if (!c.expected) {
+      ASSERT_EQ(s.code(), Status::Code::kCorruption);
+      continue;
+    }
+    ASSERT_OK(s);
+    WriteBatch expected;
+    c.expected(&expected);
+    WriteBatchInternal::SetSequence(&expected, 42);
+    ASSERT_EQ(expanded.Data(), expected.Data());
   }
 }
 

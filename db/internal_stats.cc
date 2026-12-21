@@ -2272,6 +2272,68 @@ class SumPropertyAggregator : public IntPropertyAggregator {
   uint64_t aggregated_value_;
 };
 
+// Blob file counts and sizes, counting each WAL-backed blob file
+// (blob_direct_write_v2) once DB-wide, although the per-column-family values
+// count it once per column family that records it. For the current Versions,
+// the sum of the per-column-family values minus the duplicates the VersionSet
+// keeps; for the total size over all Versions, the sum minus the files that
+// an earlier column family's Versions already list
+// (VersionStorageInfo::GetBlogWalBlobFiles()). Called with the DB mutex held,
+// as the per-column-family handlers are.
+class BlobFilePropertyAggregator : public IntPropertyAggregator {
+ public:
+  enum class Kind {
+    // DB::Properties::kNumBlobFiles: files in the current Versions.
+    kNumFiles,
+    // DB::Properties::kLiveBlobFileSize: files in the current Versions.
+    kLiveFileSize,
+    // DB::Properties::kTotalBlobFileSize: files in all Versions.
+    kTotalFileSize,
+  };
+
+  explicit BlobFilePropertyAggregator(Kind kind) : kind_(kind) {}
+  ~BlobFilePropertyAggregator() override = default;
+
+  void Add(ColumnFamilyData* cfd, uint64_t value) override {
+    assert(cfd != nullptr);
+    aggregated_value_ += value;
+    if (kind_ != Kind::kTotalFileSize) {
+      const VersionSet* const versions = cfd->current()->version_set();
+      duplicates_ = kind_ == Kind::kNumFiles
+                        ? versions->duplicate_blog_wal_blob_files()
+                        : versions->duplicate_blog_wal_blob_file_bytes();
+      return;
+    }
+    // As the per-column-family value counts them: once, with the size in
+    // the first Version that records them.
+    cf_files_.clear();
+    Version* const dummy_versions = cfd->dummy_versions();
+    for (Version* v = dummy_versions->Next(); v != dummy_versions;
+         v = v->Next()) {
+      for (const std::pair<uint64_t, uint64_t>& file :
+           v->storage_info()->GetBlogWalBlobFiles()) {
+        if (cf_files_.insert(file.first).second &&
+            !files_.insert(file.first).second) {
+          aggregated_value_ -= file.second;
+        }
+      }
+    }
+  }
+
+  uint64_t Aggregate() const override {
+    return aggregated_value_ - duplicates_;
+  }
+
+ private:
+  const Kind kind_;
+  uint64_t aggregated_value_ = 0;
+  uint64_t duplicates_ = 0;
+  // kTotalFileSize: the files of the column family being added, and of all
+  // added so far.
+  UnorderedSet<uint64_t> cf_files_;
+  UnorderedSet<uint64_t> files_;
+};
+
 // A block cache may be shared by multiple column families.
 // BlockCachePropertyAggregator ensures that the same cache is only added once.
 class BlockCachePropertyAggregator : public IntPropertyAggregator {
@@ -2309,6 +2371,15 @@ std::unique_ptr<IntPropertyAggregator> CreateIntPropertyAggregator(
       property == DB::Properties::kBlockCacheUsage ||
       property == DB::Properties::kBlockCachePinnedUsage) {
     return std::make_unique<BlockCachePropertyAggregator>();
+  } else if (property == DB::Properties::kNumBlobFiles) {
+    return std::make_unique<BlobFilePropertyAggregator>(
+        BlobFilePropertyAggregator::Kind::kNumFiles);
+  } else if (property == DB::Properties::kLiveBlobFileSize) {
+    return std::make_unique<BlobFilePropertyAggregator>(
+        BlobFilePropertyAggregator::Kind::kLiveFileSize);
+  } else if (property == DB::Properties::kTotalBlobFileSize) {
+    return std::make_unique<BlobFilePropertyAggregator>(
+        BlobFilePropertyAggregator::Kind::kTotalFileSize);
   } else {
     return std::make_unique<SumPropertyAggregator>();
   }

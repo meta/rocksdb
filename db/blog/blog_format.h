@@ -592,6 +592,21 @@ class BlogRecordChecksumWriter {
   uint64_t payload_file_offset_ = 0;
 };
 
+// Longest full-format record prefix: escape sequence, a 9-byte length varint,
+// type, compression and prefix checksum.
+static constexpr size_t kBlogMaxFullRecordPrefixSize =
+    kBlogEscapeSequenceSize + kMaxPrefixVarint64Length +
+    kBlogFullFormatPrefixRestSize;
+
+// Returns whether the `window_size` bytes at `window`, the bytes just before a
+// record payload, end with the framing of a full-format record that starts
+// with `escape_sequence`: the escape sequence, a length varint of at least
+// three bytes (any encoded value, so also an unspecified size) and the six
+// bytes after it. Checks framing only, no checksum. A WAL's blob records are
+// always full format (its compact records are write batches).
+bool BlogFullRecordPrefixEndsAt(const char* window, size_t window_size,
+                                const char* escape_sequence);
+
 // Verify a blog record's 5-byte trailer (compression_type + checksum).
 // payload points to the record payload of payload_size bytes; the trailer
 // immediately follows. Returns OK if checksum matches, Corruption otherwise.

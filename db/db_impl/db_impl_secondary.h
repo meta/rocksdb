@@ -492,6 +492,11 @@ class DBImplSecondary : public DBImpl {
       std::unordered_set<ColumnFamilyData*>* cfds_changed,
       JobContext* job_context);
   Status FindNewLogNumbers(std::vector<uint64_t>* logs);
+  // NotSupported if the current Version of a column family records a WAL
+  // as a blob file (blob_direct_write_v2): the primary renames and deletes
+  // such files by state that only it has. While no current Version records
+  // one, costs one empty check.
+  Status CheckNoBlogWalBlobFiles();
   // Replays WALs after manifest recovery, refreshes log_readers_ as needed, and
   // drops recovered transactions the primary resolved. Cleanup runs even when
   // `log_numbers` is empty.

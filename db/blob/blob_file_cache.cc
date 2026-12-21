@@ -267,8 +267,8 @@ Status BlobFileCache::OpenBlobFileReader(
       blog_wal_file, configured_compression_manager,
       /*skip_footer_validation=*/blog_wal_file, blob_file_reader);
   if (blog_wal_file && (s.IsNotFound() || s.IsPathNotFound())) {
-    // Renamed from NNNNNN.log to NNNNNN.blob since the path was resolved:
-    // try the other name.
+    // Renamed from NNNNNN.log to NNNNNN.blob since the path was resolved, or
+    // (instances that do not own the files) not yet: try the other name.
     const std::string& wal_dir = immutable_options_->GetWalDir();
     const std::string log_path = LogFileName(wal_dir, blob_file.file_number);
     file_path = file_path == log_path

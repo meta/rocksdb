@@ -19,7 +19,12 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+class BlogPreambleBlobs;
 class Logger;
+
+// What WalReader::GetPreambleBlobs() retains of each blob record: nothing,
+// its file offset and size, or also its payload.
+enum class WalBlobRetention : uint8_t { kNone, kOffsets, kPayloads };
 class PredecessorWALInfo;
 class SequentialFileReader;
 
@@ -51,6 +56,19 @@ class WalReader {
                           WALRecoveryMode wal_recovery_mode,
                           uint64_t* record_checksum) = 0;
 
+  // Makes ReadRecord() retain the blob records (blob_direct_write_v2) of
+  // the blob preamble before each WriteBatch record it delivers, for
+  // GetPreambleBlobs(). Off by default: WAL readers skip blob records. Only
+  // blog-format WALs hold blob records.
+  virtual void SetRetainPreambleBlobs(WalBlobRetention /*retention*/) {}
+  // The blob records retained from the preamble before the WriteBatch record
+  // that the last ReadRecord() delivered (empty if none were retained since the
+  // previous delivered batch; after a dropped damaged batch whose next batch
+  // has no preamble start record, entries from the earlier preamble may remain
+  // until the next delivery or preamble start), or null if the reader retains
+  // none. Valid until the next ReadRecord().
+  virtual const BlogPreambleBlobs* GetPreambleBlobs() const { return nullptr; }
+
   virtual void UnmarkEOF() = 0;
   // True when no data record has been read yet but the file is not
   // physically empty: a legacy compression preamble, or a blog file header
@@ -71,8 +89,11 @@ class WalReader {
   // deliver WriteBatch records, never blob records.
   virtual Slice GetBlobCompressionCompatibilityName() const = 0;
   // True once ReadRecord() has read a blob or blob preamble record
-  // (blob_direct_write_v2): the WAL may hold blobs that its batches
-  // reference.
+  // (blob_direct_write_v2). Whether a batch references blobs is decided by
+  // its contents: a zeroed preamble longer than kBlogMaxPaddingSize (4 bytes)
+  // is reported as corruption by BlogReader rather than skipped as padding, so
+  // under kSkipAnyCorruptedRecords a batch referencing the WAL can still be
+  // delivered before this is true.
   virtual bool HasReadBlobRecords() const { return false; }
   // The file identity (escape sequence) and schema version the file's header
   // records, once the header has been read and accepted; empty and zero

@@ -499,18 +499,6 @@ int db_stress_tool(int argc, char** argv) {
     return ReturnValidationError(
         "nooverwritepercent must not be 100 when using merge operands");
   }
-  // Allow once backups, checkpoints and secondary instances (also remote
-  // compaction workers) handle blog WALs recorded as blob files.
-  if (FLAGS_blob_direct_write_v2 &&
-      (FLAGS_enable_blob_files ||
-       FLAGS_allow_setting_blob_options_dynamically) &&
-      (FLAGS_backup_one_in > 0 || FLAGS_checkpoint_one_in > 0 ||
-       FLAGS_test_secondary || FLAGS_remote_compaction_worker_threads > 0)) {
-    return ReturnValidationError(
-        "blob_direct_write_v2 stress with blob files does not support "
-        "backup_one_in, checkpoint_one_in, test_secondary or "
-        "remote_compaction_worker_threads yet");
-  }
   if (FLAGS_enable_blob_direct_write) {
     // Blob direct write is intentionally validated as a reduced-scope stress
     // feature. We allow the WAL-disabled crash-test profile, including

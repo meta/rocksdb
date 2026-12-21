@@ -110,6 +110,7 @@ class WalReader;
 class WriteCallback;
 struct JobContext;
 struct ExternalSstFileInfo;
+struct WalBlobReplay;
 struct MemTableInfo;
 
 // Captured under the same DB mutex hold as a subset checkpoint's MANIFEST
@@ -1927,11 +1928,6 @@ class DBImpl : public DB
   static std::string GenerateDbSessionId(Env* env);
 
   bool seq_per_batch() const { return seq_per_batch_; }
-  // Recovery only: whether the WAL record being replayed was read after a
-  // blob record, and so may hold BlobIndex entries into its WAL.
-  bool ReplayingAfterBlobRecords() const {
-    return replaying_after_blob_records_;
-  }
 
 #if USE_COROUTINES
   CoroDB* GetCoroDB() override { return this; }
@@ -2515,6 +2511,11 @@ class DBImpl : public DB
       RecoveryContext* recovery_ctx = nullptr, bool* can_retry = nullptr);
 
   virtual bool OwnTablesAndLogs() const { return true; }
+
+  // The blog WAL files that the current Version of a live column family
+  // records as blob files (blob_direct_write_v2), with their logical body
+  // sizes. REQUIRES: mutex_ held.
+  void GetBlogBlobFiles(std::map<uint64_t, uint64_t>* blog_blob_files);
 
   // Sets *has_data to whether WAL `fname`, numbered `wal_number`, holds data
   // for the read-only WAL checks of Recover(): any byte of a legacy WAL; a
@@ -3192,7 +3193,9 @@ class DBImpl : public DB
   // which `reader` reads, before the first memtable entry referencing it is
   // inserted, and records it in `recovery_ctx` for the sync before promotion.
   // Returns NotSupported if the file declares a blob compression manager
-  // other than the built-in one (GetWalBlobCompressionManager()).
+  // other than the built-in one (GetWalBlobCompressionManager()). A read-only
+  // open has no `recovery_ctx`; the file keeps the WAL's reference until the
+  // instance closes.
   Status RegisterReplayedBlogFile(uint64_t wal_number, const WalReader& reader,
                                   RecoveryContext* recovery_ctx);
   // Called once MANIFEST recovery has registered the blog WAL files that
@@ -3227,10 +3230,12 @@ class DBImpl : public DB
       SequenceNumber sequence, SequenceNumber const* const next_sequence,
       bool* stop_replay_for_corruption);
 
+  // `wal_blob_replay`: see WriteBatchInternal::InsertInto(); may be null.
   Status InsertLogRecordToMemtable(WriteBatch* batch_to_use,
                                    uint64_t wal_number,
                                    SequenceNumber* next_sequence,
-                                   bool* has_valid_writes, bool read_only);
+                                   bool* has_valid_writes, bool read_only,
+                                   WalBlobReplay* wal_blob_replay);
 
   Status MaybeWriteLevel0TableForRecovery(
       bool has_valid_writes, bool read_only, uint64_t wal_number, int job_id,
@@ -4415,8 +4420,6 @@ class DBImpl : public DB
   // Set only while ResumeImpl performs a file-scoped WAL recovery. Protected
   // by mutex_; SwitchMemtable uses it to avoid touching the failed writer.
   bool recovering_from_wal_write_error_ = false;
-  // See ReplayingAfterBlobRecords(). Protected by mutex_.
-  bool replaying_after_blob_records_ = false;
   uint64_t recover_wal_through_number_ = 0;
 
   // Once a file-scoped WAL error is reported, all writers through this

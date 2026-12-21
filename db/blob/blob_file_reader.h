@@ -302,6 +302,16 @@ class BlobFileReader {
                                        const Slice& user_key,
                                        uint64_t value_size);
 
+  // Without checksum verification, the only check that the bytes read from a
+  // blog WAL are a record of this file: the bytes before the payload must end
+  // with a record prefix carrying the escape sequence this reader read from
+  // the header. A WAL that was recycled (renamed and overwritten) after this
+  // reader opened it carries a different escape sequence. `record_slice`
+  // starts kBlogMaxFullRecordPrefixSize bytes before the payload at
+  // `value_file_offset`.
+  Status VerifyBlogWalRecordPrefix(const Slice& record_slice,
+                                   uint64_t value_file_offset) const;
+
   // Verify a blob record's checksum, dispatching to the format-appropriate
   // method. On success, sets *actual_compression_type from the record.
   Status VerifyBlobRecord(const Slice& record_slice, const Slice& user_key,

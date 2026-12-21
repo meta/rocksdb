@@ -2558,6 +2558,18 @@ class DB {
   // enough to cover how far behind a consumer may fall, or the WAL will be
   // cleared before the consumer reads it.
   //
+  // With DBOptions::blob_direct_write_v2, which does not support WAL archival,
+  // values are read from the WALs' blob records. The history includes a WAL
+  // while it is named NNNNNN.log. Once its role as a WAL ends (no column family
+  // needs it for recovery), it may be renamed to a blob file at any time (not
+  // while file deletions are disabled), and from then on it is not in the
+  // history, as a WAL deleted when its role ends is not. As for any WAL missing
+  // from the history, a gap it leaves inside the requested range ends iteration
+  // with Status::NotFound (see the WARNING below for the start). WALs archived
+  // before the option was enabled are still read. Turning the option off and
+  // WAL archival on does not combine them: the history over WALs written while
+  // the option was on is then unspecified, and they may be omitted.
+  //
   // After successful live resumption from a supported file-scoped WAL write
   // error, and while that DB instance remains open, iteration stops with
   // Status::NotFound before the reserved sequence range. This remains true if
@@ -2567,7 +2579,9 @@ class DB {
   // but must treat the intervening sequence numbers as a gap.
   //
   // Returns Status::NotSupported() for TransactionDB with the WritePrepared
-  // or WriteUnprepared write policies.
+  // or WriteUnprepared write policies, and (DBOptions::blob_direct_write_v2)
+  // when delivering a value from a WAL whose header declares a blob
+  // compression manager other than the built-in one, compressed or not.
   //
   // WARNING: if seq_number itself is no longer available, this positions at
   // the next available write-batch (start_seq > seq_number) and still returns
@@ -2660,7 +2674,9 @@ class DB {
   // a lossless backup, GetLiveFilesStorageInfo() is strongly recommended
   // instead, because it ensures a single consistent view of all files is
   // captured in one call. See DisableFileDeletions() for when blob file names
-  // are stable.
+  // are stable. With DBOptions::blob_direct_write_v2, a WAL-backed blob file
+  // still named NNNNNN.log can appear in both GetLiveFiles() and
+  // GetSortedWalFiles() and must be copied only once.
   virtual Status GetLiveFiles(std::vector<std::string>&,
                               uint64_t* manifest_file_size,
                               bool flush_memtable = true) = 0;

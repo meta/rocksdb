@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -21,15 +22,74 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/wide_columns.h"
+#include "test_util/sync_point.h"
 #include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
+class BlobIndex;
 class BlogFileReader;
 class CompressionManager;
 class Decompressor;
 class SequentialFileReader;
 class StreamingUncompress;
+class WriteBatch;
+struct WalBlobReference;
+
+// The blob records of one blob preamble of a blog-format WAL
+// (blob_direct_write_v2), as retained by a WAL reader
+// (WalReader::SetRetainPreambleBlobs()): each payload as written, possibly
+// compressed, with its file offset.
+class BlogPreambleBlobs {
+ public:
+  bool empty() const { return records_.empty(); }
+  void Clear();
+  // `payload_offset` must exceed that of every record added since Clear().
+  // `payload` is kept only with kPayloads.
+  void Add(uint64_t payload_offset, CompressionType compression_type,
+           const Slice& payload, WalBlobRetention retention);
+  // Finds the record whose payload starts at `payload_offset` and is
+  // `payload_size` bytes long, as a BlobIndex into the WAL names it. Sets
+  // `*payload` and `*compression_type` if non-null; `payload` needs
+  // kPayloads.
+  bool Find(uint64_t payload_offset, uint64_t payload_size, Slice* payload,
+            CompressionType* compression_type) const;
+
+ private:
+  struct Record {
+    uint64_t payload_offset;
+    size_t data_offset;
+    size_t size;
+    CompressionType compression_type;
+  };
+  std::vector<Record> records_;
+  // Payloads, concatenated.
+  std::string data_;
+};
+
+// Checks the blob compression manager that a WAL declares
+// (GetWalBlobCompressionManager()) and, if `decompressor` is not null, sets
+// `*decompressor` to the decompressor of the WAL's blob records (null if the
+// WAL declares none).
+using WalBlobDecompressorGetter = std::function<Status(Decompressor**)>;
+
+// The WalBlobDecompressorGetter of the WAL that `reader` reads, named
+// `wal_name` in errors; `reader` must outlive it. Copies share the
+// decompressor, created at the first call that asks for it.
+WalBlobDecompressorGetter NewWalBlobDecompressorGetter(const WalReader& reader,
+                                                       std::string wal_name);
+
+// Sets *value to the value of `blob_index`, a BlobIndex into WAL `wal_number`,
+// from `blobs`, the records of the preamble before the batch holding it.
+// Calls `get_decompressor` (if not null) for every value it sets, compressed
+// or not, and returns its error; decompresses with the decompressor it
+// returns. Corruption if no record of `blobs` matches, or the record is
+// compressed and there is no decompressor. With a null `value`, only checks
+// that a record matches.
+Status GetWalBlobValue(uint64_t wal_number, const BlobIndex& blob_index,
+                       const BlogPreambleBlobs& blobs,
+                       const WalBlobDecompressorGetter& get_decompressor,
+                       std::string* value);
 
 // Sets `*manager` (if not null) to the manager that decodes the blob records
 // of `file_name`, a blog-format WAL or WAL-backed blob file whose header
@@ -53,6 +113,42 @@ inline bool NamesWal(const BlobIndex& blob_index, uint64_t wal_number) {
 Status DecodeEntityBlobColumns(
     const Slice& entity, WideColumns* columns,
     std::vector<std::pair<size_t, BlobIndex>>* blob_columns);
+
+// Whether the WriteBatch record `record`, read from WAL `wal_number`, holds a
+// BlobIndex or an entity blob column naming the WAL. Values that do not
+// decode are not references.
+bool BatchReferencesWal(const Slice& record, uint64_t wal_number);
+
+// Classifies, before it is replayed, each entry of the WriteBatch record
+// `record` read from WAL `wal_number` whose column family `replays` accepts.
+// Sets `*references` to the entries with a reference to the WAL, each
+// resolved against `blobs`, the records of the preamble before the batch (see
+// GetWalBlobValue(); all resolve if null). Entries that do not reference the
+// WAL are replayed as written. With `reject_foreign`, a decoded reference to
+// any other file (blob direct write data) fails the call with NotSupported. A
+// record that does not decode is left to its consumer.
+Status ClassifyWalBlobReferences(const Slice& record, uint64_t wal_number,
+                                 const BlogPreambleBlobs* blobs,
+                                 bool reject_foreign,
+                                 const std::function<bool(uint32_t)>& replays,
+                                 std::vector<WalBlobReference>* references);
+
+// Resolves the references of `batch`, read from WAL `wal_number`, to the
+// WAL: its BlobIndex entries and entity blob columns that name the WAL.
+// Values that do not decode are not references. Sets `*references_wal`
+// to whether there are any; without any, leaves `*expanded` alone.
+// Otherwise sets `*expanded` to the batch with each reference's value taken
+// from `blobs`, the records of the preamble before `batch` (see
+// GetWalBlobValue()): a BlobIndex becomes a Put, an entity's blob columns
+// become inline columns. A reference that no record resolves fails the call
+// with Corruption; an error of `get_decompressor` is returned unchanged.
+// Everything else, including references to other files (blob files of BDW v1
+// or the stacked BlobDB), is copied.
+Status ResolveWalBlobReferences(
+    const WriteBatch& batch, uint64_t wal_number,
+    const BlogPreambleBlobs& blobs,
+    const WalBlobDecompressorGetter& get_decompressor, WriteBatch* expanded,
+    bool* references_wal);
 
 // WalReader implementation for the blog WAL format. Owns the file framing
 // reader plus all WAL-level record semantics (header properties, predecessor
@@ -84,6 +180,15 @@ class BlogWalReader final : public WalReader {
   log::Reader::Reporter* GetReporter() const override;
   Slice GetBlobCompressionCompatibilityName() const override {
     return blob_compression_compatibility_name_;
+  }
+  void SetRetainPreambleBlobs(WalBlobRetention retention) override {
+    TEST_SYNC_POINT_CALLBACK("BlogWalReader::SetRetainPreambleBlobs",
+                             &retention);
+    blob_retention_ = retention;
+  }
+  const BlogPreambleBlobs* GetPreambleBlobs() const override {
+    return blob_retention_ != WalBlobRetention::kNone ? &preamble_blobs_
+                                                      : nullptr;
   }
   bool HasReadBlobRecords() const override { return read_blob_records_; }
   Slice GetFileIdentity() const override { return file_identity_; }
@@ -177,7 +282,9 @@ class BlogWalReader final : public WalReader {
   std::shared_ptr<Decompressor> decompressor_;
   bool header_read_ = false;
   bool recycled_ = false;
+  WalBlobRetention blob_retention_ = WalBlobRetention::kNone;
   bool read_blob_records_ = false;
+  bool batch_delivered_ = false;
   // End of input as of the last read, reported by IsEOF(). UnmarkEOF(), or
   // the next ReadRecord(), resumes where that read stopped.
   bool eof_ = false;
@@ -201,6 +308,9 @@ class BlogWalReader final : public WalReader {
   // Set when the header declares cross-record streaming compression.
   std::unique_ptr<StreamingUncompress> streaming_uncompress_;
   std::unique_ptr<char[]> streaming_uncompress_chunk_;
+  // Blob records read since the last delivered WriteBatch record or blob
+  // preamble start, per blob_retention_.
+  BlogPreambleBlobs preamble_blobs_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
