@@ -22,6 +22,7 @@
 namespace ROCKSDB_NAMESPACE {
 namespace {
 
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 TEST_BlogNoncanonicalConfig g_blog_noncanonical_config;
 
 enum BlogDecisionTag : uint64_t {

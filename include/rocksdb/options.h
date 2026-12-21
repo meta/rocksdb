@@ -1658,6 +1658,16 @@ struct DBOptions {
   // unified file structure shared with WAL. Existing legacy blob files are
   // still readable regardless of this setting.
   //
+  // Not downgrade-safe: once a blog-format blob file exists, a release without
+  // blog blob file support fails to open the DB with "Forward incompatible
+  // custom field encountered". Turning this option off does not help until
+  // no blog-format blob file remains and the MANIFEST has been rewritten (as
+  // DB::Open does), so keep the option on until then.
+  //
+  // With `compaction_service` (remote compaction), a compaction that writes
+  // blog-format blob files currently falls back to local compaction, with no
+  // data loss.
+  //
   // Default: false
   bool use_blog_format_for_blobs = false;
 
