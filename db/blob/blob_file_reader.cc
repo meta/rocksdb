@@ -334,6 +334,18 @@ Status BlobFileReader::VerifyAgainstManifestMetadata(
   return Status::OK();
 }
 
+Status BlobFileReader::VerifyCoversLogicalBodySize(
+    uint64_t logical_body_size) const {
+  if (GetFileSize() < logical_body_size) {
+    return Status::Corruption(
+        "BlobFileAddition", "Blog WAL file is " +
+                                std::to_string(GetFileSize()) +
+                                " bytes, shorter than its logical body size " +
+                                std::to_string(logical_body_size));
+  }
+  return Status::OK();
+}
+
 Status BlobFileReader::OpenFile(
     const ImmutableOptions& immutable_options, const FileOptions& file_opts,
     HistogramImpl* blob_file_read_hist, const std::string& blob_file_path,
@@ -351,7 +363,10 @@ Status BlobFileReader::OpenFile(
   std::unique_ptr<FSRandomAccessFile> file;
   FileOptions reader_file_opts = file_opts;
 
-  if (skip_footer_size_check && reader_file_opts.use_direct_reads) {
+  // For a blog WAL file, `file_opts` already says whether to read it with
+  // direct I/O.
+  if (skip_footer_size_check && !blog_wal_file &&
+      reader_file_opts.use_direct_reads) {
     reader_file_opts.use_direct_reads = false;
   }
   if (blog_wal_file) {
@@ -728,16 +743,20 @@ BlobFileReader::BlobFileReader(
 
 BlobFileReader::~BlobFileReader() = default;
 
-Status BlobFileReader::RefreshFileSize(FileSystem* fs) {
+Status BlobFileReader::RefreshFileSize(
+    FileSystem* fs, const std::function<bool(uint64_t*)>& final_size) {
   assert(MayGrow());
   assert(fs != nullptr);
   uint64_t current_size = 0;
   constexpr IODebugContext* dbg = nullptr;
-  Status s = GetFileSizeFromOpenFileOrPath(
-      file_reader_->file(), fs, file_reader_->file_name(), &current_size, dbg,
-      FileSizeFallback::kNotSupportedOnly, /*before_path_fallback=*/nullptr);
-  if (!s.ok()) {
-    return s;
+  if (!final_size(&current_size)) {
+    Status s = GetFileSizeFromOpenFileOrPath(
+        file_reader_->file(), fs, file_reader_->file_name(), &current_size, dbg,
+        FileSizeFallback::kNotSupportedOnly, /*before_path_fallback=*/nullptr);
+    if (!s.ok() && !((s.IsNotFound() || s.IsPathNotFound()) &&
+                     final_size(&current_size))) {
+      return s;
+    }
   }
   uint64_t known_size = file_size_.load(std::memory_order_relaxed);
   while (known_size < current_size &&

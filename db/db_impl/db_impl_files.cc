@@ -6,6 +6,7 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include <algorithm>
 #include <array>
 #include <cinttypes>
 #include <set>
@@ -25,6 +26,7 @@
 #include "port/port.h"
 #include "rocksdb/options.h"
 #include "util/autovector.h"
+#include "util/cast_util.h"
 #include "util/defer.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -71,6 +73,7 @@ Env::IOActivity GetCurrentThreadIOActivityForMetadataRead() {
 // footer-less blob file here rather than risk deleting a live write-path file.
 // A blog-format file has no legacy footer: it is sealed once it ends with a
 // complete footer locator record.
+// A WAL renamed to a blob file (blob_direct_write_v2) is not kept.
 bool ShouldKeepFooterlessBlobFile(FileSystem* fs,
                                   const FileOptions& file_options,
                                   const std::string& blob_file_path) {
@@ -130,6 +133,10 @@ bool ShouldKeepFooterlessBlobFile(FileSystem* fs,
       !BlogFileHeader::IsBlogFormat(header.data(), header.size()) ||
       !BlogFileHeader::VerifyFixedHeaderChecksum(header.data()).ok()) {
     return true;
+  }
+  if (BlogFileHeader::FixedHeaderIsWal(header.data())) {
+    // A WAL renamed to a blob file (blob_direct_write_v2), never written to.
+    return false;
   }
   // The tail read above covers the footer locator record (29 bytes as this
   // version writes it), which starts at a 4-byte-aligned file offset. The
@@ -208,6 +215,11 @@ Status DBImpl::DisableFileDeletions() {
 Status DBImpl::DisableFileDeletionsWithLock() {
   mutex_.AssertHeld();
   ++disable_delete_obsolete_files_;
+  // No file name changes while deletions are disabled.
+  while (renames_in_flight_ > 0) {
+    TEST_SYNC_POINT("DBImpl::DisableFileDeletionsWithLock:WaitForRenames");
+    bg_cv_.Wait();
+  }
   return Status::OK();
 }
 
@@ -477,6 +489,9 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
 
   if (alive_wal_files_.empty() || logs_.empty()) {
     mutex_.AssertHeld();
+    if (doing_the_full_scan) {
+      blog_file_registry_.GetBlogFileNumbers(&job_context->blog_live);
+    }
     // We may reach here if the db is DBImplSecondary
     wal_write_mutex_.Unlock();
     return;
@@ -492,19 +507,11 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
       auto& earliest = *alive_wal_files_.begin();
       if (blog_file_registry_.HasEverRegisteredBlogFile() &&
           blog_file_registry_.IsBlogFile(earliest.number)) {
-        // About to be deleted or recycled: stop resolving blob indexes to it.
-        blog_file_registry_.RemoveBlogFile(earliest.number);
-        obsolete_blog_files.push_back(earliest.number);
-      }
-      if (immutable_db_options_.recycle_log_file_num >
-              wal_recycle_files_.size() &&
-          earliest.number >= MinLogNumberToRecycle()) {
-        ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                       "adding log %" PRIu64 " to recycle list\n",
-                       earliest.number);
-        wal_recycle_files_.push_back(earliest.number);
+        // Deleted or recycled below once unreferenced; otherwise now a blob
+        // file only (promoted), due to be renamed.
+        blog_file_registry_.EndWalRole(earliest.number);
       } else {
-        job_context->log_delete_files.push_back(earliest.number);
+        MaybeRecycleOrDeleteObsoleteWal(earliest.number, job_context);
       }
       if (job_context->size_log_to_delete == 0) {
         job_context->prev_wals_total_size = wals_total_size_.LoadRelaxed();
@@ -518,9 +525,44 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
       // number < MinLogNumber().
       assert(alive_wal_files_.size());
     }
+    // Files whose last reference went away, here or when a Version or
+    // memtable released it.
+    std::vector<BlogFileRegistry::RetiredFile> retired_blog_files;
+    if (blog_file_registry_.HasEverRegisteredBlogFile()) {
+      blog_file_registry_.TakeRetiredBlogFiles(&retired_blog_files);
+    }
+    for (const BlogFileRegistry::RetiredFile& retired : retired_blog_files) {
+      // About to be deleted or recycled: blob indexes no longer resolve to
+      // it, and its cached reader is evicted below.
+      const uint64_t blog_file_number = retired.file_number;
+      obsolete_blog_files.push_back(blog_file_number);
+      if (!retired.renamed && retired.recorded) {
+        // Queued with the obsolete WALs, never recycled.
+        job_context->log_delete_files.push_back(blog_file_number);
+      } else if (!retired.renamed) {
+        MaybeRecycleOrDeleteObsoleteWal(blog_file_number, job_context);
+      } else if (blog_file_number < job_context->min_pending_output) {
+        MarkAsGrabbedForPurge(blog_file_number);
+        job_context->blob_delete_files.emplace_back(
+            blog_file_number, immutable_db_options_.GetWalDir());
+      } else {
+        versions_->AddObsoleteBlobFile(blog_file_number,
+                                       immutable_db_options_.GetWalDir());
+      }
+    }
+    if (doing_the_full_scan) {
+      blog_file_registry_.GetBlogFileNumbers(&job_context->blog_live);
+    }
     wal_write_mutex_.Unlock();
     mutex_.Unlock();
     mutex_unlocked = true;
+    if (blog_file_registry_.HasEverRegisteredBlogFile()) {
+      TEST_SYNC_POINT("DBImpl::FindObsoleteFiles:BeforeGetPendingRenames");
+      // Pending renames can belong to any column family and stay pending
+      // while file deletions are disabled, so collect them without the DB
+      // mutex. The renames pin each file and skip those gone or renamed.
+      blog_file_registry_.GetPendingRenames(&job_context->blog_wals_to_rename);
+    }
     for (uint64_t blog_file_number : obsolete_blog_files) {
       // Close a cached reader (see BlobFileCache) before the file goes away.
       TableCache::Evict(table_cache_.get(), blog_file_number);
@@ -539,20 +581,31 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
       // !background_close_inactive_wals then we need to Close it before
       // removing from logs_ but not blocking while holding wal_write_mutex_.
       // A WAL that may be recycled must also be closed before it leaves
-      // logs_, because it can be reused as soon as it is gone from there.
+      // logs_, because it can be reused as soon as it is gone from there, and
+      // so must a registered one, which may be renamed to a blob file.
       if ((!immutable_db_options_.background_close_inactive_wals ||
-           immutable_db_options_.recycle_log_file_num > 0) &&
+           immutable_db_options_.recycle_log_file_num > 0 ||
+           (blog_file_registry_.HasEverRegisteredBlogFile() &&
+            blog_file_registry_.IsBlogFile(log.number))) &&
           log.writer->file()) {
         // We are taking ownership of and pinning the front entry, so we can
         // expect it to be the same after releasing and re-acquiring the lock
         log.PrepareForSync();
         wal_write_mutex_.Unlock();
+        TEST_SYNC_POINT("DBImpl::FindObsoleteFiles:BeforeWalClose");
         // TODO: maybe check the return value of Close.
         // TODO: plumb Env::IOActivity, Env::IOPriority
-        auto s = log.writer->file()->Close({});
-        s.PermitUncheckedError();
+        IOStatus close_s = log.writer->file()->Close({});
+        close_s.PermitUncheckedError();
         wal_write_mutex_.Lock();
         log.writer->PublishIfClosed();
+        if (blog_file_registry_.HasEverRegisteredBlogFile() &&
+            blog_file_registry_.MarkWriterClosed(log.number) &&
+            std::find(job_context->blog_wals_to_rename.begin(),
+                      job_context->blog_wals_to_rename.end(),
+                      log.number) == job_context->blog_wals_to_rename.end()) {
+          job_context->blog_wals_to_rename.push_back(log.number);
+        }
         assert(&log == &logs_.front());
         log.FinishSync();
         wal_sync_cv_.SignalAll();
@@ -575,6 +628,125 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   }
   job_context->log_recycle_files.assign(wal_recycle_files_.begin(),
                                         wal_recycle_files_.end());
+}
+
+void DBImpl::MaybeRecycleOrDeleteObsoleteWal(uint64_t wal_number,
+                                             JobContext* job_context) {
+  mutex_.AssertHeld();
+  wal_write_mutex_.AssertHeld();
+  if (immutable_db_options_.recycle_log_file_num > wal_recycle_files_.size() &&
+      wal_number >= MinLogNumberToRecycle()) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "adding log %" PRIu64 " to recycle list\n", wal_number);
+    wal_recycle_files_.push_back(wal_number);
+  } else {
+    job_context->log_delete_files.push_back(wal_number);
+  }
+}
+
+bool DBImpl::RenameFormerBlogWals(const std::vector<uint64_t>& file_numbers,
+                                  bool fenced, bool* renamed_any_out) {
+  const std::string& wal_dir = immutable_db_options_.GetWalDir();
+  SstFileManagerImpl* const sfm = static_cast_with_check<SstFileManagerImpl>(
+      immutable_db_options_.sst_file_manager.get());
+  bool renamed_any = false;
+  bool all_renamed = true;
+  for (uint64_t file_number : file_numbers) {
+    if (fenced) {
+      InstrumentedMutexLock l(&mutex_);
+      if (disable_delete_obsolete_files_ > 0 || close_disable_blog_renames_) {
+        // Names stay stable while file deletions are disabled, and DB close
+        // fences off further renames before untracking files.
+        all_renamed = false;
+        break;
+      }
+      ++renames_in_flight_;
+    }
+    const Defer end_rename([this, fenced]() {
+      if (fenced) {
+        InstrumentedMutexLock l(&mutex_);
+        if (--renames_in_flight_ == 0) {
+          bg_cv_.SignalAll();
+        }
+      }
+    });
+    BlogFileRegistry::FileInfo info;
+    // The pin keeps the file from retiring (being deleted or recycled under
+    // its .log name) and excludes concurrent renames of the same file while it
+    // is renamed.
+    if (!blog_file_registry_.PinBlogFileForRename(file_number, &info)) {
+      continue;
+    }
+    const std::string log_path = LogFileName(wal_dir, file_number);
+    const std::string blob_path = BlobFileName(wal_dir, file_number);
+    Status rename_s =
+        fs_->RenameFile(log_path, blob_path, IOOptions(), /*dbg=*/nullptr);
+    TEST_SYNC_POINT_CALLBACK("DBImpl::RenameFormerBlogWals:Renamed", &rename_s);
+    if (!rename_s.ok()) {
+      // A rename may fail after taking effect; done once only N.blob exists.
+      const Status log_exists = env_->FileExists(log_path);
+      if ((log_exists.IsNotFound() || log_exists.IsPathNotFound()) &&
+          env_->FileExists(blob_path).ok()) {
+        rename_s = Status::OK();
+      }
+    }
+    if (rename_s.ok()) {
+      blog_file_registry_.MarkRenamed(file_number);
+      // New readers open the new name; existing handles stay valid.
+      TableCache::Evict(table_cache_.get(), file_number);
+      if (sfm != nullptr) {
+        sfm->OnAddFile(blob_path, info.logical_body_size)
+            .PermitUncheckedError();
+      }
+      renamed_any = true;
+    } else {
+      // Kept as NNNNNN.log, still due to be renamed.
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "Failed to rename blog WAL #%" PRIu64 " to %s: %s",
+                     file_number, blob_path.c_str(),
+                     rename_s.ToString().c_str());
+      all_renamed = false;
+    }
+    blog_file_registry_.UnpinBlogFileAfterRename(file_number);
+  }
+  if (renamed_any) {
+    // Otherwise an open after a crash redoes the renames.
+    const IOStatus sync_s = directories_.GetWalDir()->FsyncWithDirOptions(
+        IOOptions(), /*dbg=*/nullptr, DirFsyncOptions());
+    if (!sync_s.ok()) {
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "Failed to sync the WAL directory after renames: %s",
+                     sync_s.ToString().c_str());
+      all_renamed = false;
+    }
+  }
+  if (renamed_any_out != nullptr) {
+    *renamed_any_out = renamed_any;
+  }
+  return all_renamed;
+}
+
+void DBImpl::RenameFormerBlogWalsAndCheckSpaceLimit(
+    const std::vector<uint64_t>& file_numbers) {
+  if (file_numbers.empty()) {
+    return;
+  }
+  bool renamed_any = false;
+  // A number listed twice is skipped once renamed.
+  RenameFormerBlogWals(file_numbers, /*fenced=*/true, &renamed_any);
+  if (!renamed_any) {
+    return;
+  }
+  SstFileManagerImpl* const sfm = static_cast_with_check<SstFileManagerImpl>(
+      immutable_db_options_.sst_file_manager.get());
+  if (sfm != nullptr && sfm->IsMaxAllowedSpaceReached()) {
+    // The renames charged their files to the SstFileManager, which a flush
+    // checks after adding its files.
+    InstrumentedMutexLock l(&mutex_);
+    error_handler_.SetBGError(
+        Status::SpaceLimit("Max allowed space was reached"),
+        BackgroundErrorReason::kFlush);
+  }
 }
 
 // Delete obsolete files and log status and information of file deletion
@@ -650,6 +822,8 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
                                              state.blob_live.end());
   std::unordered_set<uint64_t> wal_recycle_files_set(
       state.log_recycle_files.begin(), state.log_recycle_files.end());
+  std::unordered_set<uint64_t> blog_live_set(state.blog_live.begin(),
+                                             state.blog_live.end());
   std::unordered_set<uint64_t> quarantine_files_set(
       state.files_to_quarantine.begin(), state.files_to_quarantine.end());
 
@@ -754,16 +928,30 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
 
   optsfile_num2 = std::min(optsfile_num2, state.min_options_file_number);
 
-  // Close WALs before trying to delete them.
-  for (const auto w : state.wals_to_free) {
+  // Close WALs before trying to delete them. A registered blog WAL detached by
+  // WAL-write-error recovery can reach wals_to_free_ still open, so mark it
+  // closed here and pick up any pending rename.
+  std::vector<uint64_t> closed_blog_wals_to_rename;
+  for (WalWriter* const w : state.wals_to_free) {
     // TODO: maybe check the return value of Close.
     // TODO: plumb Env::IOActivity, Env::IOPriority
-    auto s = w->Close({});
-    s.PermitUncheckedError();
+    IOStatus close_s = w->Close({});
+    close_s.PermitUncheckedError();
+    if (blog_file_registry_.HasEverRegisteredBlogFile() &&
+        blog_file_registry_.MarkWriterClosed(w->get_log_number())) {
+      closed_blog_wals_to_rename.push_back(w->get_log_number());
+    }
   }
 
   bool own_files = OwnTablesAndLogs();
   std::unordered_set<uint64_t> files_to_del;
+  std::vector<uint64_t> blog_wals_to_rename = state.blog_wals_to_rename;
+  for (uint64_t file_number : closed_blog_wals_to_rename) {
+    if (std::find(blog_wals_to_rename.begin(), blog_wals_to_rename.end(),
+                  file_number) == blog_wals_to_rename.end()) {
+      blog_wals_to_rename.push_back(file_number);
+    }
+  }
   for (const auto& candidate_file : candidate_files) {
     const std::string& to_delete = candidate_file.file_name;
     uint64_t number;
@@ -784,6 +972,14 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
                 (number == state.prev_log_number) ||
                 (wal_recycle_files_set.find(number) !=
                  wal_recycle_files_set.end()));
+        if (!keep && blog_live_set.find(number) != blog_live_set.end()) {
+          // Registered below the WAL threshold: a blob file that is not
+          // renamed yet, also one the registry does not know as due to be
+          // (replayed after a reopen with no memtable entry from its blob
+          // records, so never registered as replayed).
+          keep = true;
+          blog_wals_to_rename.push_back(number);
+        }
         break;
       case kDescriptorFile:
         // Keep my manifest file, and any newer incarnations'
@@ -817,6 +1013,7 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
         keep = number >= state.min_pending_output ||
                number >= state.min_blob_file_number_to_keep ||
                (blob_live_set.find(number) != blob_live_set.end()) ||
+               (blog_live_set.find(number) != blog_live_set.end()) ||
                (state.active_blob_direct_write_files.find(number) !=
                 state.active_blob_direct_write_files.end());
         if (!keep) {
@@ -914,6 +1111,10 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
     }
   }
 
+  if (own_files && !schedule_only) {
+    RenameFormerBlogWalsAndCheckSpaceLimit(blog_wals_to_rename);
+  }
+
   {
     // After purging obsolete files, remove them from files_grabbed_for_purge_.
     InstrumentedMutexLock guard_lock(&mutex_);
@@ -971,6 +1172,11 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
   --pending_purge_obsolete_files_;
   assert(pending_purge_obsolete_files_ >= 0);
   if (schedule_only) {
+    if (own_files && !close_disable_blog_renames_ &&
+        !blog_wals_to_rename.empty()) {
+      blog_wals_to_rename_queue_.insert(blog_wals_to_rename.begin(),
+                                        blog_wals_to_rename.end());
+    }
     // Must change from pending_purge_obsolete_files_ to bg_purge_scheduled_
     // while holding mutex (for GetSortedWalFiles() etc.)
     SchedulePurge();
@@ -997,6 +1203,12 @@ void DBImpl::DeleteObsoleteFiles() {
 
 bool DBImpl::ShouldKeepBlobFileDuringPurge(uint64_t number,
                                            const std::string& blob_file_path) {
+  if (immutable_db_options_.blob_direct_write_v2) {
+    // Blob direct write cannot run with this option, nor can its files be
+    // awaiting recovery (DB::Open rejects such WALs), so no file is in flight
+    // outside pending_outputs_.
+    return false;
+  }
   {
     InstrumentedMutexLock lock(&mutex_);
     for (auto* cfd : *versions_->GetColumnFamilySet()) {

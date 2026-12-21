@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1215,6 +1216,33 @@ class DBImpl : public DB
 
   uint64_t MinLogNumberToKeep();
 
+  // Adds obsolete WAL `wal_number` to the recycle list if it may be reused,
+  // or to `job_context`'s files to delete otherwise.
+  // REQUIRES: mutex_ and wal_write_mutex_ held.
+  void MaybeRecycleOrDeleteObsoleteWal(uint64_t wal_number,
+                                       JobContext* job_context);
+  // Renames each file in `file_numbers` that is still registered, referenced,
+  // not renamed yet, has its WAL writer closed, and is not currently pinned
+  // for rename by another caller, from wal_dir/NNNNNN.log to
+  // wal_dir/NNNNNN.blob, evicts its cached reader and charges it to the
+  // SstFileManager; syncs wal_dir once if any file was renamed. Files that do
+  // not pass PinBlogFileForRename() are skipped (counting as neither renamed
+  // nor failed). A file whose rename fails keeps its .log name and stays due
+  // to be renamed. `fenced` (REQUIRES: mutex_ not held): renames nothing while
+  // file deletions are disabled or DB close has fenced off further renames. If
+  // `renamed_any_out` is non-null, sets `*renamed_any_out` to whether at least
+  // one file was renamed (or reconciled as already renamed). Returns false
+  // (failures are logged) if a rename failed, file deletions were disabled, DB
+  // close fenced off renames, or the sync failed.
+  bool RenameFormerBlogWals(const std::vector<uint64_t>& file_numbers,
+                            bool fenced, bool* renamed_any_out);
+  // Runs RenameFormerBlogWals(file_numbers, /*fenced=*/true) and, if at least
+  // one file was renamed, checks SstFileManager::IsMaxAllowedSpaceReached()
+  // without holding mutex_ during I/O, taking mutex_ only to record a
+  // SpaceLimit background error.
+  // REQUIRES: mutex_ not held.
+  void RenameFormerBlogWalsAndCheckSpaceLimit(
+      const std::vector<uint64_t>& file_numbers);
   uint64_t MinLogNumberToRecycle();
 
   // Whether the WAL is still in logs_, i.e. its writer may still be open. Such
@@ -1248,6 +1276,10 @@ class DBImpl : public DB
   // Diffs the files listed in filenames and those that do not
   // belong to live files are possibly removed. Also, removes all the
   // files in sst_delete_files and log_delete_files.
+  // With schedule_only=true, file deletions and pending former blog WAL renames
+  // (including wal_dir fsync, SstFileManager accounting, and the SpaceLimit
+  // check) are deferred to BackgroundCallPurge() via purge_files_ and
+  // blog_wals_to_rename_queue_.
   // It is not necessary to hold the mutex when invoking this method.
   // If FindObsoleteFiles() was run, we need to also run
   // PurgeObsoleteFiles(), even if disable_delete_obsolete_files_ is true
@@ -1895,6 +1927,11 @@ class DBImpl : public DB
   static std::string GenerateDbSessionId(Env* env);
 
   bool seq_per_batch() const { return seq_per_batch_; }
+  // Recovery only: whether the WAL record being replayed was read after a
+  // blob record, and so may hold BlobIndex entries into its WAL.
+  bool ReplayingAfterBlobRecords() const {
+    return replaying_after_blob_records_;
+  }
 
 #if USE_COROUTINES
   CoroDB* GetCoroDB() override { return this; }
@@ -2048,10 +2085,41 @@ class DBImpl : public DB
     std::unordered_map<uint32_t, uint32_t> map_;  // cf_id to index;
     autovector<ColumnFamilyData*> cfds_;
     autovector<autovector<VersionEdit*>> edit_lists_;
-    // Replayed WALs that some memtable entry read after a blob record came
-    // from, to be registered (RestoreAliveLogFiles()): WAL number to the
-    // BlobCompressionCompatibilityName it declares (empty if none).
-    std::unordered_map<uint64_t, std::string> blog_blob_compression_names_;
+    // Replayed blog WAL files (blob_direct_write_v2) through recovery:
+    // replay registers each file at its first referencing entry
+    // (`replayed_blog_files_`), recovery flushes accumulate the references
+    // they read and write (`recovery_flush_blog_file_flows_`),
+    // SyncReplayedBlogFiles() makes the files durable, and after replay,
+    // before the MANIFEST write, AddRecoveryFlushBlogFilesToEdits() builds one
+    // BlobFileAddition per key of the flows.
+    //
+    // Replayed blog WAL files that some memtable entry came from, in replay
+    // order. Each was registered in the BlogFileRegistry, with the WAL's
+    // reference, when its first entry was inserted.
+    std::vector<uint64_t> replayed_blog_files_;
+    // References to blobs in replayed blog WAL files that recovery flushes read
+    // from memtables (in) and wrote to SSTs (out).
+    struct BlogFileFlow {
+      uint64_t in_count = 0;
+      uint64_t in_bytes = 0;
+      uint64_t out_count = 0;
+      uint64_t out_bytes = 0;
+    };
+    // Keyed by column family ID and blog WAL file number, summed over all
+    // recovery flushes of the column family; one BlobFileAddition per key once
+    // replay has finished.
+    std::map<std::pair<uint32_t, uint64_t>, BlogFileFlow>
+        recovery_flush_blog_file_flows_;
+    // Whether AddRecoveryFlushBlogFilesToEdits() records some replayed blog
+    // WAL file as a blob file: its column family's SSTs reference it.
+    bool RecordsReplayedBlogFile() const {
+      for (const auto& [key, flow] : recovery_flush_blog_file_flows_) {
+        if (flow.out_count > 0) {
+          return true;
+        }
+      }
+      return false;
+    }
     // Files found in the primary DB directory by MaybeUpdateNextFileNumber().
     // Reused for OPTIONS selection so writable open performs one directory
     // scan instead of two.
@@ -2378,6 +2446,11 @@ class DBImpl : public DB
   // families.
   // REQUIRES: mutex_ held.
   void UpdateBlogBlobColumnFamilyState();
+  // What the header of the newly created blog WAL file `writer` writes says
+  // about the file (BlogFileRegistry::FileInfo); the body size is not known
+  // yet.
+  static BlogFileRegistry::FileInfo CreatedBlogFileInfo(
+      const WalWriter& writer);
   // Flushes or syncs all blob direct-write managers touched by the current
   // transformed write before the write can proceed.
   Status SyncBlobDirectWriteManagers(
@@ -2632,6 +2705,14 @@ class DBImpl : public DB
   struct WriteContext {
     SuperVersionContext superversion_context;
     autovector<ReadOnlyMemTable*> memtables_to_free_;
+    // Numbers of blob files whose readers the destructor evicts from
+    // `table_cache_`. Erasing the last reference to a reader closes its file,
+    // so the caller destroys the WriteContext after releasing the DB mutex,
+    // or moves the numbers out and clears the list first and evicts them
+    // after unlocking (IngestWBWIAsMemtable()). Erasing by key also covers a
+    // reader that replaced the entry in the meantime.
+    Cache* table_cache_ = nullptr;
+    autovector<uint64_t> blob_file_readers_to_evict_;
 
     explicit WriteContext(bool create_superversion = false)
         : superversion_context(create_superversion) {}
@@ -2646,6 +2727,9 @@ class DBImpl : public DB
       superversion_context.Clean();
       for (auto& m : memtables_to_free_) {
         delete m;
+      }
+      for (uint64_t file_number : blob_file_readers_to_evict_) {
+        TableCache::Evict(table_cache_, file_number);
       }
     }
   };
@@ -2745,6 +2829,19 @@ class DBImpl : public DB
     void SetAttemptTruncateSize(uint64_t size) {
       assert(attempt_truncate_size == SIZE_MAX);
       attempt_truncate_size = size;
+    }
+
+    // blob_direct_write_v2: for a blog WAL no longer appended to, the end
+    // of its last record that a published BlobIndex may reference: the
+    // writer's body, less any bytes that never reached the file (a failed
+    // write) or that closing it truncates (a failed memtable insert).
+    uint64_t GetBlogLogicalBodySize() const {
+      uint64_t size = writer->GetVerificationSize();
+      const WritableFileWriter* const file = writer->file();
+      if (file != nullptr) {
+        size = std::min(size, file->GetFlushedSize());
+      }
+      return std::min(size, attempt_truncate_size);
     }
 
     uint64_t number;
@@ -2944,6 +3041,10 @@ class DBImpl : public DB
       const WriteOptions& write_options,
       const std::vector<const ColumnFamilyOptions*>& cf_options);
 
+  // Makes the memtables of `cfd`, which is being dropped, hold references
+  // to the blog WAL files they may hold BlobIndex entries into.
+  // REQUIRES: mutex_ held.
+  void ProtectBlogFilesOfDroppedColumnFamily(ColumnFamilyData* cfd);
   Status DropColumnFamilyImpl(ColumnFamilyHandle* column_family);
   Status DropColumnFamilyWithOptionsFile(ColumnFamilyHandle* column_family,
                                          uint64_t options_file_number,
@@ -3085,7 +3186,36 @@ class DBImpl : public DB
       bool* stop_replay_for_corruption, Status* status,
       bool* stop_replay_by_wal_filter,
       std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-      bool* blog_wal_registered);
+      bool* blog_wal_registered, RecoveryContext* recovery_ctx);
+
+  // blob_direct_write_v2: registers the replayed blog WAL file `wal_number`,
+  // which `reader` reads, before the first memtable entry referencing it is
+  // inserted, and records it in `recovery_ctx` for the sync before promotion.
+  // Returns NotSupported if the file declares a blob compression manager
+  // other than the built-in one (GetWalBlobCompressionManager()).
+  Status RegisterReplayedBlogFile(uint64_t wal_number, const WalReader& reader,
+                                  RecoveryContext* recovery_ctx);
+  // Called once MANIFEST recovery has registered the blog WAL files that
+  // Versions record as blob files, before WALs are listed: marks those that
+  // are no longer WALs (numbered below the MANIFEST's minimum log number to
+  // keep) as renamed to NNNNNN.blob, first finishing, in a read-write open,
+  // the renames that a crash interrupted. A read-only instance does not own
+  // the files and only expects them renamed. Fails with any error other than
+  // NotFound or PathNotFound from checking a name (BlogFileNameExists()).
+  Status RollForwardBlogWalRenames(bool read_only);
+  // Sets `*exists` to whether `path` exists. Only NotFound and PathNotFound
+  // mean that it does not; any other error is returned, since the file's state
+  // is then unknown.
+  Status BlogFileNameExists(const std::string& path, bool* exists) const;
+  // Makes the body and directory entry of each blog WAL in `recovery_ctx`
+  // durable: the crashed process may never have synced them, and recovery or
+  // a later flush can record the file as a blob file.
+  Status SyncReplayedBlogFiles(const RecoveryContext& recovery_ctx);
+  // Adds to `version_edits` a BlobFileAddition (and garbage) for every
+  // replayed blog WAL file that recovery flushes of a column family referenced.
+  Status AddRecoveryFlushBlogFilesToEdits(
+      const RecoveryContext& recovery_ctx,
+      std::unordered_map<int, VersionEdit>* version_edits);
 
   Status InitializeWriteBatchForLogRecord(
       Slice record, const std::unique_ptr<WalReader>& reader,
@@ -3105,7 +3235,8 @@ class DBImpl : public DB
   Status MaybeWriteLevel0TableForRecovery(
       bool has_valid_writes, bool read_only, uint64_t wal_number, int job_id,
       SequenceNumber const* const next_sequence,
-      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed);
+      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+      RecoveryContext* recovery_ctx);
 
   Status HandleNonOkStatusOrOldLogRecord(
       uint64_t wal_number, SequenceNumber const* const next_sequence,
@@ -3144,7 +3275,8 @@ class DBImpl : public DB
   // for the entire period. The second method WriteLevel0Table supports
   // concurrent flush memtables to storage.
   Status WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
-                                     MemTable* mem, VersionEdit* edit);
+                                     MemTable* mem, VersionEdit* edit,
+                                     RecoveryContext* recovery_ctx);
 
   // Get the size of a log file and, if truncate is true, truncate the
   // log file to its actual size, thereby freeing preallocated space.
@@ -3156,10 +3288,9 @@ class DBImpl : public DB
   // It needs to run only when there's no flush during recovery
   // (e.g. avoid_flush_during_recovery=true). May also trigger flush
   // in case wals_total_size > max_total_wal_size.
-  // Registers the replayed WALs among `wal_numbers` that stay alive and that
-  // memtable entries read after a blob record came from (see RecoveryContext);
-  // fails with NotSupported if one declares a blob compression manager other
-  // than the built-in one (GetWalBlobCompressionManager()).
+  // Takes the WAL's reference to each registered file among `wal_numbers`
+  // that stays alive and was not registered during replay (one the MANIFEST
+  // records as a blob file).
   Status RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers,
                               const RecoveryContext& recovery_ctx);
 
@@ -4269,6 +4400,8 @@ class DBImpl : public DB
   // Set only while ResumeImpl performs a file-scoped WAL recovery. Protected
   // by mutex_; SwitchMemtable uses it to avoid touching the failed writer.
   bool recovering_from_wal_write_error_ = false;
+  // See ReplayingAfterBlobRecords(). Protected by mutex_.
+  bool replaying_after_blob_records_ = false;
   uint64_t recover_wal_through_number_ = 0;
 
   // Once a file-scoped WAL error is reported, all writers through this
@@ -4564,6 +4697,16 @@ class DBImpl : public DB
   // A map to store file numbers and filenames of the files to be purged
   std::unordered_map<uint64_t, PurgeFileInfo> purge_files_;
 
+  // Deduplicated former blog WAL file numbers deferred for rename by
+  // PurgeObsoleteFiles(..., /*schedule_only=*/true) or by background WAL
+  // writer closes, and drained by BackgroundCallPurge(). Entries are
+  // best-effort: a drained batch skipped when file deletions are disabled, on a
+  // rename failure, or at DB close is dropped rather than re-queued; the
+  // registry keeps the file in kPendingRename so it is rediscovered by the
+  // forced scan on EnableFileDeletions(), by a subsequent FindObsoleteFiles(),
+  // or by RollForwardBlogWalRenames() on reopen. Protected by mutex_.
+  UnorderedSet<uint64_t> blog_wals_to_rename_queue_;
+
   // A vector to store the file numbers that have been assigned to certain
   // JobContext. Current implementation tracks table and blob files only.
   std::unordered_set<uint64_t> files_grabbed_for_purge_;
@@ -4743,6 +4886,13 @@ class DBImpl : public DB
   // needs it and how it uses it.
   std::atomic<uint64_t> ingestion_state_counter_{0};
 
+  // Renames of former WALs to blob files in progress (RenameFormerBlogWals()),
+  // which DisableFileDeletions() and CloseHelper() wait for.
+  int renames_in_flight_ = 0;
+  // Set by CloseHelper() before UntrackDataFiles() to fence off any further
+  // blog WAL renames (and their SstFileManager::OnAddFile() accounting) for
+  // the rest of DB teardown. Protected by mutex_.
+  bool close_disable_blog_renames_ = false;
   WalManager wal_manager_;
 
   // A value of > 0 temporarily disables scheduling of background work

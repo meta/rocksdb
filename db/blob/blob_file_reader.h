@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cinttypes>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -105,13 +106,15 @@ class BlobFileReader {
 
   // First step of opening a reader: opens `blob_file_path`, the full path of
   // blob file `blob_file_number`, and reads its header. `blog_wal_file` is
-  // true for a blog-format WAL (blob_direct_write_v2), which keeps the WAL
-  // header and holds blob records next to the WAL's own records; false for a
-  // blob file. A blog WAL
+  // true for a file created as a blog-format WAL (blob_direct_write_v2), also
+  // after its rename to NNNNNN.blob, which keeps the WAL header and holds blob
+  // records next to the WAL's own records; false for a blob file. A blog WAL
   // file has no blob footer to validate and may still be growing, so
-  // `skip_footer_validation` must be true for it (see MayGrow()). The reader
-  // reads no blob until FinishOpen() succeeds. On failure `*reader` is left
-  // empty.
+  // `skip_footer_validation` must be true for it (see MayGrow()). A blog WAL
+  // file is read with direct I/O exactly when `file_options` asks for it;
+  // other files opened with `skip_footer_validation` are read buffered. The
+  // reader reads no blob until FinishOpen() succeeds. On failure `*reader` is
+  // left empty.
   static Status Open(const ImmutableOptions& immutable_options,
                      const ReadOptions& read_options,
                      const FileOptions& file_options, uint32_t column_family_id,
@@ -222,7 +225,10 @@ class BlobFileReader {
   // retirement (deletion or recycling) removes it from the registry and
   // evicts its cached reader before the file is touched (see BlogFileRegistry
   // for the legitimate shrinks).
-  Status RefreshFileSize(FileSystem* fs);
+  // `final_size` gives the size of a file that no longer grows, if known; it
+  // is asked first, and again if the path is not found.
+  Status RefreshFileSize(FileSystem* fs,
+                         const std::function<bool(uint64_t*)>& final_size);
   uint8_t GetBlogSchemaVersion() const { return blog_schema_version_; }
   Slice GetBlogFileIdentity() const {
     return is_blog_format_
@@ -244,6 +250,13 @@ class BlobFileReader {
   Status VerifyAgainstManifestMetadata(
       uint64_t expected_physical_size, uint8_t expected_schema_version,
       const Slice& expected_file_identity) const;
+
+  // For a blog-format WAL recorded as a blob file in place, whose MANIFEST
+  // entry records only the logical body size: Corruption unless the file is
+  // at least `logical_body_size` bytes long, so every record a BlobIndex can
+  // reference is present. The footer is best-effort, so the file may be
+  // longer.
+  Status VerifyCoversLogicalBodySize(uint64_t logical_body_size) const;
 
  private:
   // `has_footer` tracks whether offset validation should reserve footer space.

@@ -11,6 +11,7 @@
 #include "db/blob/blob_constants.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
+#include "db/blob/blog_file_registry.h"
 #include "db/blog/blog_format.h"
 #include "db/dbformat.h"
 #include "db/version_set.h"
@@ -100,7 +101,15 @@ Status BlobGarbageMeter::GetBlobReferenceDetails(const ParsedInternalKey& ikey,
   }
 
   *blob_file_number = blob_index.file_number();
-  const auto it = blob_file_schema_versions_.find(*blob_file_number);
+  BlobFileSchemaVersions::iterator it =
+      blob_file_schema_versions_.find(*blob_file_number);
+  if (it == blob_file_schema_versions_.end() &&
+      blog_file_registry_ != nullptr) {
+    uint8_t schema_version = default_blob_file_schema_version_;
+    blog_file_registry_->GetSchemaVersion(*blob_file_number, &schema_version);
+    it = blob_file_schema_versions_.emplace(*blob_file_number, schema_version)
+             .first;
+  }
   const uint8_t schema_version = it != blob_file_schema_versions_.end()
                                      ? it->second
                                      : default_blob_file_schema_version_;

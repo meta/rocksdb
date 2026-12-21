@@ -1719,21 +1719,30 @@ struct DBOptions {
   //
   // If true, values may be separated into the WAL. WAL files keep their
   // "NNNNNN.log" name and use the blog format, so they are recovered, recycled,
-  // deleted, backed up and checkpointed like any WAL. WAL files are read the
-  // same way whatever this setting.
+  // deleted, backed up and checkpointed like any WAL while they are WALs. WAL
+  // files are read the same way whatever this setting.
   //
   // Separation: for a column family with `enable_blob_files`, non-empty values
   // of at least `min_blob_size` from writes with the WAL enabled (Put values,
   // PutEntity column values, also in a WriteBatch) are written once, into the
   // active WAL, as blob records; the memtable holds a BlobIndex referencing
   // them. Merge operands, TimedPut values, and writes with `disableWAL` or
-  // transaction markers stay inline. Flushing a memtable that holds such
-  // references is not supported yet: the values are lost once the WAL is
-  // deleted. Until then, use blob files with this option only where memtables
-  // are never flushed: no manual or automatic flush (a full write buffer, or
-  // `max_total_wal_size`, which counts the separated values),
-  // `avoid_flush_during_recovery` set, and also `avoid_flush_during_shutdown`
-  // if any write uses `disableWAL`.
+  // transaction markers stay inline.
+  //
+  // Lifetime: a flush (including the one at DB::Open after replay) records each
+  // WAL that its output SST files reference as a blob file of the column
+  // family, in place: the values are not copied. Before that, the file is
+  // synced. When no column family needs the file as a WAL any more, it is
+  // renamed in the WAL directory to "NNNNNN.blob" if a column family still
+  // records it as a blob file or a memtable still needs it, and is deleted or
+  // recycled like any WAL otherwise (never recycled if it was ever recorded as
+  // a blob file); a renamed file is deleted once nothing references it. Names
+  // of live WAL-backed blob files are stable while file deletions are disabled;
+  // otherwise a live one may change from NNNNNN.log to NNNNNN.blob: resolve it
+  // by number. Blob garbage collection in compaction moves live values to blob
+  // files. The file stops counting toward `max_total_wal_size` when no column
+  // family needs it as a WAL, and counts toward the SstFileManager's space
+  // limit from its rename until it is deleted.
   //
   // Compression: blob records are compressed per record with
   // `blob_compression_type` by the built-in compression manager, as for legacy
@@ -1743,15 +1752,22 @@ struct DBOptions {
   // Blob records written to a WAL created while no column family compressed
   // blobs are uncompressed. Whatever this option's value, DB::Open returns
   // NotSupported for a WAL whose header declares another manager for its blob
-  // records if replay inserts an entry referencing it and the replayed WAL
-  // stays alive; so do reads of its blob records, compressed or not.
+  // records if replay inserts an entry referencing it, or if a current Version
+  // records it as a blob file; so do reads of its blob records, compressed or
+  // not.
   //
   // Recovery: damaged blob records found during replay are handled like any
   // damaged WAL record; under `kSkipAnyCorruptedRecords` the batch referencing
   // them is still replayed, and reading an affected value returns Corruption.
+  // After a WAL write error that leaves a WAL with blob records unsyncable,
+  // flushes that would record it (including the one DB::Resume() starts) fail
+  // with NotSupported; reopen the DB to recover.
   //
   // History: iterators returned by GetUpdatesSince() deliver separated values
   // as their BlobIndex entries, not the values.
+  //
+  // Other APIs: BackupEngine, Checkpoint, GetLiveFiles() and
+  // GetLiveFilesStorageInfo() do not handle WALs recorded as blob files yet.
   //
   // Unsupported combinations: requires `use_blog_format_for_wals` to be true.
   // DB::Open returns NotSupported if it is combined with
@@ -1774,6 +1790,12 @@ struct DBOptions {
   // `wal_filter` and `paranoid_checks=false` are not supported with this
   // option: DB::Open returns NotSupported for either combination.
   //
+  // With `use_direct_reads`, blob values are read with direct I/O from WALs no
+  // longer written to (not from the active WAL), so DB::Open returns
+  // InvalidArgument if a separate `wal_dir` does not support direct reads.
+  // This also applies with this option off while WALs written with it still
+  // hold blob values the DB references.
+  //
   // Compatibility: a DB that used `enable_blob_direct_write` may enable this
   // option only after it was closed cleanly with `enable_blob_direct_write`
   // still set and only if no prior crash-recovery flush under
@@ -1781,7 +1803,8 @@ struct DBOptions {
   // then WALs or SSTs can reference blob files the MANIFEST does not list.
   // DB::Open returns NotSupported when it replays such a WAL reference.
   // Not downgrade-safe: a release without this option cannot read separated
-  // values. It does not resolve values in WALs not flushed yet.
+  // values. It refuses to open a DB whose MANIFEST records a WAL as a blob
+  // file, and does not resolve values in WALs not flushed yet.
   bool blob_direct_write_v2 = false;
 
   // If true, new blob files use the blog file format instead of the legacy

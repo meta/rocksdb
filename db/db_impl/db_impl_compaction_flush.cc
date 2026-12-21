@@ -221,10 +221,14 @@ Status DBImpl::FlushMemTableToOutputFile(
   // even when there is only one CF in the DB, for prepared transactions that
   // had not been committed yet. Make sure we sync them to keep the persisted
   // WAL state at least as new as the persisted SST state.
+  //
+  // With blob_direct_write_v2, the flush records the closed WALs its
+  // memtables reference as blob files, so their bodies must be durable before
+  // the MANIFEST commit, whatever the number of column families.
   const bool needs_to_sync_closed_wals =
       cur_wal_number_ > 0 &&
       (versions_->GetColumnFamilySet()->NumberOfColumnFamilies() > 1 ||
-       allow_2pc());
+       allow_2pc() || immutable_db_options_.blob_direct_write_v2);
 
   // If needs_to_sync_closed_wals is true, we need to record the current
   // maximum memtable ID of this column family so that a later PickMemtables()
@@ -295,6 +299,8 @@ Status DBImpl::FlushMemTableToOutputFile(
     TEST_SYNC_POINT("DBImpl::SyncClosedWals:Skip");
   }
   s = log_io_s;
+  flush_job.SetQuarantinedWalCutoff(
+      wal_recovery_cutoff_.load(std::memory_order_acquire));
 
   // If the log sync failed, we do not need to pick memtable. Otherwise,
   // num_flush_not_started_ needs to be rollback.
@@ -663,6 +669,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     }
   }
   s = log_io_s;
+  for (const std::unique_ptr<FlushJob>& job : jobs) {
+    job->SetQuarantinedWalCutoff(
+        wal_recovery_cutoff_.load(std::memory_order_acquire));
+  }
 
   // exec_status stores the execution status of flush_jobs as
   // <bool /* executed */, Status /* status code */>
@@ -6450,9 +6460,15 @@ void DBImpl::BuildCompactionJobInfo(
 
   // Update BlobFilesGarbageInfo.
   for (const auto& blob_file : c->edit()->GetBlobFileGarbages()) {
+    const std::shared_ptr<BlobFileMetaData> blob_file_meta =
+        c->input_version()->storage_info()->GetBlobFileMetaData(
+            blob_file.GetBlobFileNumber());
     BlobFileGarbageInfo blob_file_garbage_info(
-        BlobFileName(c->immutable_options().cf_paths.front().path,
-                     blob_file.GetBlobFileNumber()) /*blob_file_path*/,
+        blob_file_meta != nullptr && blob_file_meta->IsBlogWalFile()
+            ? blog_file_registry_.GetPath(c->immutable_options().GetWalDir(),
+                                          blob_file.GetBlobFileNumber())
+            : BlobFileName(c->immutable_options().cf_paths.front().path,
+                           blob_file.GetBlobFileNumber()) /*blob_file_path*/,
         blob_file.GetBlobFileNumber(), blob_file.GetGarbageBlobCount(),
         blob_file.GetGarbageBlobBytes());
     compaction_job_info->blob_file_garbage_infos.emplace_back(

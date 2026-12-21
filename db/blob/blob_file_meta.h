@@ -38,7 +38,9 @@ class SharedBlobFileMetaData {
     return std::shared_ptr<SharedBlobFileMetaData>(new SharedBlobFileMetaData(
         blob_file_number, total_blob_count, total_blob_bytes,
         std::move(checksum_method), std::move(checksum_value),
-        physical_blob_file_size, schema_version, std::move(file_identity)));
+        physical_blob_file_size, schema_version, std::move(file_identity),
+        /*logical_body_size=*/0,
+        /*blob_compression_compatibility_name=*/std::string()));
   }
 
   template <typename Deleter>
@@ -51,7 +53,29 @@ class SharedBlobFileMetaData {
         new SharedBlobFileMetaData(
             blob_file_number, total_blob_count, total_blob_bytes,
             std::move(checksum_method), std::move(checksum_value),
-            physical_blob_file_size, schema_version, std::move(file_identity)),
+            physical_blob_file_size, schema_version, std::move(file_identity),
+            /*logical_body_size=*/0,
+            /*blob_compression_compatibility_name=*/std::string()),
+        deleter);
+  }
+
+  // Metadata of the blob file that `blob_file_addition` adds, including the
+  // blog WAL fields (BlobFileAddition::SetBlogWalFile()).
+  template <typename Deleter>
+  static std::shared_ptr<SharedBlobFileMetaData> CreateFromAddition(
+      const BlobFileAddition& blob_file_addition, Deleter deleter) {
+    return std::shared_ptr<SharedBlobFileMetaData>(
+        new SharedBlobFileMetaData(
+            blob_file_addition.GetBlobFileNumber(),
+            blob_file_addition.GetTotalBlobCount(),
+            blob_file_addition.GetTotalBlobBytes(),
+            blob_file_addition.GetChecksumMethod(),
+            blob_file_addition.GetChecksumValue(),
+            blob_file_addition.GetPhysicalBlobFileSize(),
+            blob_file_addition.GetSchemaVersion(),
+            blob_file_addition.GetFileIdentity(),
+            blob_file_addition.GetLogicalBodySize(),
+            blob_file_addition.GetBlobCompressionCompatibilityName()),
         deleter);
   }
 
@@ -72,6 +96,19 @@ class SharedBlobFileMetaData {
   const std::string& GetChecksumValue() const { return checksum_value_; }
   uint8_t GetSchemaVersion() const { return schema_version_; }
   const std::string& GetFileIdentity() const { return file_identity_; }
+  // True for a blog-format WAL recorded as a blob file in place
+  // (BlobFileAddition::SetBlogWalFile()), which lives in wal_dir.
+  bool IsBlogWalFile() const { return blog_wal_file_ != nullptr; }
+  // Only for a blog WAL file; zero otherwise.
+  uint64_t GetLogicalBodySize() const {
+    return blog_wal_file_ != nullptr ? blog_wal_file_->logical_body_size : 0;
+  }
+  // Only for a blog WAL file; empty otherwise.
+  const std::string& GetBlobCompressionCompatibilityName() const {
+    static const std::string kNone;
+    const BlogWalFile* const wal = blog_wal_file_.get();
+    return wal != nullptr ? wal->blob_compression_compatibility_name : kNone;
+  }
 
   std::string DebugString() const;
 
@@ -80,7 +117,9 @@ class SharedBlobFileMetaData {
                          uint64_t total_blob_bytes, std::string checksum_method,
                          std::string checksum_value,
                          uint64_t physical_blob_file_size,
-                         uint8_t schema_version, std::string file_identity)
+                         uint8_t schema_version, std::string file_identity,
+                         uint64_t logical_body_size,
+                         std::string blob_compression_compatibility_name)
       : blob_file_number_(blob_file_number),
         total_blob_count_(total_blob_count),
         total_blob_bytes_(total_blob_bytes),
@@ -89,6 +128,12 @@ class SharedBlobFileMetaData {
         physical_blob_file_size_(physical_blob_file_size),
         schema_version_(schema_version),
         file_identity_(std::move(file_identity)) {
+    if (logical_body_size != 0) {
+      blog_wal_file_.reset(new BlogWalFile{
+          logical_body_size, std::move(blob_compression_compatibility_name)});
+    } else {
+      assert(blob_compression_compatibility_name.empty());
+    }
     assert(checksum_method_.empty() == checksum_value_.empty());
     assert(!physical_blob_file_size_ ||
            physical_blob_file_size_ >= total_blob_bytes_);
@@ -106,6 +151,12 @@ class SharedBlobFileMetaData {
   uint64_t physical_blob_file_size_;
   uint8_t schema_version_;
   std::string file_identity_;
+  struct BlogWalFile {
+    uint64_t logical_body_size;
+    std::string blob_compression_compatibility_name;
+  };
+  // Only for a blog WAL file, so other blob files pay one pointer.
+  std::unique_ptr<const BlogWalFile> blog_wal_file_;
 };
 
 std::ostream& operator<<(std::ostream& os,
@@ -180,6 +231,14 @@ class BlobFileMetaData {
   const std::string& GetFileIdentity() const {
     assert(shared_meta_);
     return shared_meta_->GetFileIdentity();
+  }
+  bool IsBlogWalFile() const {
+    assert(shared_meta_);
+    return shared_meta_->IsBlogWalFile();
+  }
+  uint64_t GetLogicalBodySize() const {
+    assert(shared_meta_);
+    return shared_meta_->GetLogicalBodySize();
   }
 
   const LinkedSsts& GetLinkedSsts() const { return linked_ssts_; }

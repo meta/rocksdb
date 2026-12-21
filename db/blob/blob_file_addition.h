@@ -14,6 +14,7 @@
 
 #include "db/blob/blob_constants.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -62,6 +63,37 @@ class BlobFileAddition {
   uint8_t GetSchemaVersion() const { return schema_version_; }
   const std::string& GetFileIdentity() const { return file_identity_; }
 
+  // Makes this the addition of a blog-format WAL, wal_dir/NNNNNN.log, that
+  // holds blob records (blob_direct_write_v2) and is recorded as a blob file
+  // in place, with no copy. The file stays in wal_dir: renamed to
+  // wal_dir/NNNNNN.blob once it is no longer a WAL. `logical_body_size` is
+  // the file offset just after the last body record's trailer, so it includes
+  // the header and excludes trailing padding and footer records: every record
+  // a BlobIndex can reference lies below it, and only the bytes below it must
+  // be durable (the footer is best-effort).
+  // `blob_compression_compatibility_name` is the file's own
+  // BlobCompressionCompatibilityName declaration, empty if it declares none.
+  // Requires a blog schema version and file identity, and no physical size
+  // or checksum.
+  void SetBlogWalFile(uint64_t logical_body_size,
+                      std::string blob_compression_compatibility_name) {
+    assert(schema_version_ != kLegacyBlobFileSchemaVersion);
+    assert(physical_blob_file_size_ == 0);
+    assert(checksum_method_.empty());
+    assert(logical_body_size > 0);
+    logical_body_size_ = logical_body_size;
+    blob_compression_compatibility_name_ =
+        std::move(blob_compression_compatibility_name);
+  }
+  // True for a blog WAL file (SetBlogWalFile()).
+  bool IsBlogWalFile() const { return logical_body_size_ != 0; }
+  // Only for a blog WAL file; zero otherwise.
+  uint64_t GetLogicalBodySize() const { return logical_body_size_; }
+  // Only for a blog WAL file; empty otherwise.
+  const std::string& GetBlobCompressionCompatibilityName() const {
+    return blob_compression_compatibility_name_;
+  }
+
   void EncodeTo(std::string* output) const;
   Status DecodeFrom(Slice* input);
 
@@ -79,6 +111,8 @@ class BlobFileAddition {
   uint64_t physical_blob_file_size_ = 0;
   uint8_t schema_version_ = kLegacyBlobFileSchemaVersion;
   std::string file_identity_;
+  uint64_t logical_body_size_ = 0;
+  std::string blob_compression_compatibility_name_;
 };
 
 bool operator==(const BlobFileAddition& lhs, const BlobFileAddition& rhs);

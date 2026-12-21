@@ -2525,7 +2525,8 @@ TEST_F(BlobFileReaderTest, ReadsBlobsFromBlogWal) {
   write_preamble(1);
   ASSERT_EQ(get_blob(1, /*verify_checksums=*/true).code(),
             Status::Code::kCorruption);
-  ASSERT_OK(reader->RefreshFileSize(mock_env_->GetFileSystem().get()));
+  ASSERT_OK(reader->RefreshFileSize(mock_env_->GetFileSystem().get(),
+                                    [](uint64_t*) { return false; }));
   ASSERT_OK(get_blob(1, /*verify_checksums=*/true));
   ASSERT_OK(get_blob(0, /*verify_checksums=*/true));
 

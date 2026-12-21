@@ -13,6 +13,11 @@
 
 namespace ROCKSDB_NAMESPACE {
 uint64_t SharedBlobFileMetaData::GetBlobFileSize() const {
+  if (IsBlogWalFile()) {
+    // Promoted in place; only the body is recorded (the footer is
+    // best-effort).
+    return GetLogicalBodySize();
+  }
   if (physical_blob_file_size_ != 0) {
     return physical_blob_file_size_;
   }
@@ -48,6 +53,12 @@ std::ostream& operator<<(std::ostream& os,
     os << " schema_version: " << uint32_t{shared_meta.GetSchemaVersion()}
        << " file_identity: "
        << Slice(shared_meta.GetFileIdentity()).ToString(/* hex */ true);
+  }
+  if (shared_meta.IsBlogWalFile()) {
+    os << " blog_wal_file_logical_body_size: "
+       << shared_meta.GetLogicalBodySize()
+       << " blob_compression_compatibility_name: "
+       << shared_meta.GetBlobCompressionCompatibilityName();
   }
 
   return os;

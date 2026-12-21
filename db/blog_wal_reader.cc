@@ -760,6 +760,8 @@ bool BlogWalReader::EnsureHeaderRead(WALRecoveryMode wal_recovery_mode) {
   }
   blob_compression_compatibility_name_ =
       header.GetProperty(kBlogPropBlobCompressionCompatibilityName);
+  file_identity_.assign(header.escape_sequence, kBlogEscapeSequenceSize);
+  schema_version_ = header.schema_version;
   header_read_ = true;
   return true;
 }

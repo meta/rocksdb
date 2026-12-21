@@ -47,12 +47,22 @@ Status AppendBlobRefreshRetryFailure(const Status& stale_status,
       stale_status, "; ", "refresh retry failed: " + retry_status.ToString());
 }
 
+// A promoted blog WAL file is never replaced while registered: it grows only
+// while it is the active WAL, its cached reader refreshes its size in place,
+// it decodes with the built-in manager, and retirement evicts the reader before
+// the file is reused. A fresh reader could only hide real damage.
+bool RetriesCorruptionWithFreshReader(
+    const SharedBlobFileMetaData* expected_meta) {
+  return expected_meta == nullptr || !expected_meta->IsBlogWalFile();
+}
+
 // Runs read(reader) against the blob-file reader for `file_number`. On a
 // Corruption -- which a stale cached reader (e.g. the physical file was
 // replaced) can surface -- evicts the cached reader, reopens it uncached,
 // retries read() once, and refreshes the cache on success. Shared by the
 // single-blob read paths (GetBlob / GetBlobRange) so the stale-file recovery
-// lives in one place.
+// lives in one place. Not for a promoted blog WAL file (see
+// RetriesCorruptionWithFreshReader()).
 //
 // `read` is invoked with a BlobFileReader* and returns a Status; because it may
 // run twice, it must re-initialize any output it populates on each call (and is
@@ -73,7 +83,7 @@ Status ReadBlobWithReaderRetry(
   assert(blob_file_reader.GetValue());
 
   s = read(blob_file_reader.GetValue());
-  if (!s.IsCorruption()) {
+  if (!s.IsCorruption() || !RetriesCorruptionWithFreshReader(expected_meta)) {
     return s;
   }
 
@@ -1023,7 +1033,8 @@ void BlobSource::MultiGetBlobFromOneFile(
       }
     }
 
-    if (needs_reader_refresh) {
+    if (needs_reader_refresh &&
+        RetriesCorruptionWithFreshReader(expected_meta)) {
       blob_file_reader.Reset();
       blob_file_cache_->Evict(file_number);
 

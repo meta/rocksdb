@@ -15,6 +15,7 @@
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_source.h"
 #include "db/version_edit.h"
+#include "file/filename.h"
 #include "logging/logging.h"
 #include "monitoring/persistent_stats_history.h"
 #include "rocksdb/slice.h"
@@ -1021,6 +1022,27 @@ Status VersionEditHandlerPointInTime::VerifyBlobFile(
   if (trust_manifest_recovery_) {
     // Trust the MANIFEST: do not open the blob file to classify it.
     return Status::OK();
+  }
+  if (blob_addition.IsBlogWalFile()) {
+    // Classified by presence and size; the reader verifies the header when
+    // the file is first read. Named NNNNNN.log (a WAL, or a rename that a
+    // crash interrupted), then NNNNNN.blob once no longer a WAL, never back:
+    // probing in rename order, a concurrent rename cannot make both miss.
+    const ImmutableOptions& ioptions = cfd->ioptions();
+    uint64_t file_size = 0;
+    Status s = ioptions.fs->GetFileSize(
+        LogFileName(ioptions.GetWalDir(), blob_file_num), IOOptions(),
+        &file_size, /*dbg=*/nullptr);
+    if (s.IsNotFound() || s.IsPathNotFound()) {
+      s = ioptions.fs->GetFileSize(
+          BlobFileName(ioptions.GetWalDir(), blob_file_num), IOOptions(),
+          &file_size, /*dbg=*/nullptr);
+    }
+    if (s.ok() && file_size < blob_addition.GetLogicalBodySize()) {
+      s = Status::Corruption("Blog WAL file #" + std::to_string(blob_file_num) +
+                             " is shorter than its logical body size");
+    }
+    return s;
   }
   BlobSource* blob_source = cfd->blob_source();
   assert(blob_source);

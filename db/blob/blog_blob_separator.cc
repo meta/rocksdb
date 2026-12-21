@@ -236,30 +236,33 @@ bool BlogBlobSeparator::MayHaveSeparableValue(const WriteBatch& batch,
 
 bool BlogBlobSeparator::HasSeparableValue(const WriteBatch& batch) {
   return FindSeparableValue(batch, [this](uint32_t column_family_id) {
+    ColumnFamilyData* cfd = nullptr;
     const BlogBlobColumnFamilySettings* settings =
-        GetSettings(column_family_id);
+        GetSettings(column_family_id, &cfd);
     return settings != nullptr ? settings->min_blob_size
                                : std::numeric_limits<uint64_t>::max();
   });
 }
 
 const BlogBlobColumnFamilySettings* BlogBlobSeparator::GetSettings(
-    uint32_t column_family_id) {
+    uint32_t column_family_id, ColumnFamilyData** column_family) {
   if (!has_cached_settings_ || cached_cf_id_ != column_family_id) {
     ColumnFamilyData* const cfd =
         column_families_->GetColumnFamily(column_family_id);
     cached_settings_ = cfd == nullptr || cfd->IsDropped()
                            ? nullptr
                            : cfd->GetBlogBlobSettings(db_);
+    cached_cfd_ = cfd;
     cached_cf_id_ = column_family_id;
     has_cached_settings_ = true;
   }
+  *column_family = cached_cfd_;
   return cached_settings_;
 }
 
 Status BlogBlobSeparator::WriteBlob(
-    const BlogBlobColumnFamilySettings& settings, const Slice& value,
-    std::string* blob_index) {
+    ColumnFamilyData* cfd, const BlogBlobColumnFamilySettings& settings,
+    const Slice& value, std::string* blob_index) {
   if (!preamble_started_) {
     io_status_ = wal_writer_->AddPreambleStartRecord(write_options_);
     if (!io_status_.ok()) {
@@ -282,6 +285,9 @@ Status BlogBlobSeparator::WriteBlob(
   ++blob_count_;
   BlobIndex::EncodeBlob(blob_index, wal_writer_->get_log_number(), blob_offset,
                         blob_size, compression_type);
+  // Memtables switch only between write groups, so the group inserts into
+  // this one.
+  cfd->mem()->MarkReferencesBlogFiles();
   return Status::OK();
 }
 
@@ -289,11 +295,13 @@ Status BlogBlobSeparator::AppendPut(WriteBatch* batch,
                                     uint32_t column_family_id, const Slice& key,
                                     const Slice& value, bool* separated) {
   *separated = false;
-  const BlogBlobColumnFamilySettings* settings = GetSettings(column_family_id);
+  ColumnFamilyData* cfd = nullptr;
+  const BlogBlobColumnFamilySettings* settings =
+      GetSettings(column_family_id, &cfd);
   if (settings == nullptr || !IsSeparable(value, settings->min_blob_size)) {
     return WriteBatchInternal::Put(batch, column_family_id, key, value);
   }
-  Status s = WriteBlob(*settings, value, &blob_index_buf_);
+  Status s = WriteBlob(cfd, *settings, value, &blob_index_buf_);
   if (!s.ok()) {
     return s;
   }
@@ -309,13 +317,16 @@ Status BlogBlobSeparator::AppendEntity(WriteBatch* batch,
                                        bool* separated) {
   *separated = false;
   std::vector<std::pair<size_t, BlobIndex>> blob_columns;
-  const BlogBlobColumnFamilySettings* settings = GetSettings(column_family_id);
+  ColumnFamilyData* cfd = nullptr;
+  const BlogBlobColumnFamilySettings* settings =
+      GetSettings(column_family_id, &cfd);
   if (settings != nullptr) {
     for (size_t i = 0; i < columns.size(); ++i) {
       if (!IsSeparable(columns[i].value(), settings->min_blob_size)) {
         continue;
       }
-      Status s = WriteBlob(*settings, columns[i].value(), &blob_index_buf_);
+      Status s =
+          WriteBlob(cfd, *settings, columns[i].value(), &blob_index_buf_);
       if (!s.ok()) {
         return s;
       }

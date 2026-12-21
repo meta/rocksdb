@@ -339,6 +339,11 @@ struct BlogFileHeader {
 
   bool is_recycled() const { return flags & kBlogFileRecycled; }
   bool is_wal() const { return compact_record_type == kBlogWriteBatchRecord; }
+  // is_wal() of the header whose fixed header (kBlogFileFixedHeaderSize bytes,
+  // its checksum verified) is at `fixed_header`.
+  static bool FixedHeaderIsWal(const char* fixed_header) {
+    return fixed_header[14] == kBlogWriteBatchRecord;
+  }
 
   // Required (uppercase) properties. These are the only properties encoded
   // in the physical header property section by EncodeTo().

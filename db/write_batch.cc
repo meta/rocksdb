@@ -2389,6 +2389,18 @@ class MemTableInserter : public WriteBatch::Handler {
     }
 
     MemTable* mem = cf_mems_->GetMemTable();
+    bool has_blob_columns = false;
+    if (UNLIKELY(recovering_log_number_ != 0) && db_ != nullptr &&
+        db_->ReplayingAfterBlobRecords() &&
+        (value_type == kTypeBlobIndex ||
+         (value_type == kTypeWideColumnEntity &&
+          WideColumnSerialization::HasBlobColumns(value, has_blob_columns)
+              .ok() &&
+          has_blob_columns))) {
+      // Only blob_direct_write_v2 writes blob records, and in a WAL that it
+      // wrote, every BlobIndex and blob column references the WAL.
+      mem->MarkReferencesBlogFiles();
+    }
     auto* moptions = mem->GetImmutableMemTableOptions();
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch

@@ -74,6 +74,11 @@ class WalReader {
   // (blob_direct_write_v2): the WAL may hold blobs that its batches
   // reference.
   virtual bool HasReadBlobRecords() const { return false; }
+  // The file identity (escape sequence) and schema version the file's header
+  // records, once the header has been read and accepted; empty and zero
+  // before that and for formats without them.
+  virtual Slice GetFileIdentity() const = 0;
+  virtual uint8_t GetSchemaVersion() const = 0;
 
  protected:
   WalReader() = default;
