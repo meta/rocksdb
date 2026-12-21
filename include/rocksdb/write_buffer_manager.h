@@ -28,8 +28,16 @@ class CacheReservationManager;
 class FlushInitiator;
 
 // Selects which mutable memtable to flush when the WBM exceeds its limit.
+//
+// kFlushOldest and kFlushLargest pick only from the DB whose write found the
+// limit exceeded. When several DBs share one WBM, a DB that holds most of the
+// memory but receives no writes is never flushed by them. With
+// allow_stall = true, writes to the other DBs can then stall indefinitely,
+// because their own flushes cannot bring usage below the limit. Use
+// kFlushLargestAcrossDBs for a shared WBM with allow_stall = true.
 enum class WriteBufferFlushPolicy {
-  // Flush the oldest mutable memtable; this is the historical default.
+  // Flush the oldest mutable memtable in the current DB; this is the
+  // historical default.
   kFlushOldest,
   // Flush the largest mutable memtable in the current DB.
   kFlushLargest,
@@ -60,7 +68,10 @@ class WriteBufferManager final {
   //
   // allow_stall: if set true, it will enable stalling of writes when
   // memory_usage() exceeds buffer_size. It will wait for flush to complete and
-  // memory usage to drop down.
+  // memory usage to drop down. The stall has no timeout: if the configured
+  // flush policy cannot free enough memory, it does not end until memory is
+  // freed some other way. See WriteBufferFlushPolicy for the case of several
+  // DBs sharing this manager.
   //
   explicit WriteBufferManager(size_t _buffer_size,
                               std::shared_ptr<Cache> cache = {},
