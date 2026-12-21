@@ -21,6 +21,8 @@
 #include "db/column_family.h"
 #include "db/compaction/compaction_picker.h"
 #include "db/dbformat.h"
+#include "db/range_tombstone_fragmenter.h"
+#include "db/table_cache.h"
 #include "db/version_set.h"
 #include "file/filename.h"
 #include "logging/logging.h"
@@ -365,7 +367,10 @@ Compaction::Compaction(
               ? Compaction::kInvalidLevel
               : EvaluateProximalLevel(vstorage, mutable_cf_options_,
                                       immutable_options_, start_level_,
-                                      output_level_)) {
+                                      output_level_)),
+      places_output_by_user_key_(
+          proximal_level_ != kInvalidLevel &&
+          OutputPlacementByUserKeyConfigured(immutable_options_)) {
   MarkFilesBeingCompacted(true);
   if (max_subcompactions_ == 0) {
     max_subcompactions_ = _mutable_db_options.max_subcompactions;
@@ -609,6 +614,12 @@ bool Compaction::IsTrivialMove() const {
 
   if (compaction_reason_ == CompactionReason::kChangeTemperature) {
     // Changing temperature usually requires rewriting the file.
+    return false;
+  }
+
+  if (places_output_by_user_key_) {
+    // A moved file would keep its hot keys on the last level. Rewrite it so
+    // that GetOutputDecision() can move them to the proximal level.
     return false;
   }
 
@@ -1110,7 +1121,8 @@ int Compaction::EvaluateProximalLevel(
   }
 
   bool supports_per_key_placement =
-      mutable_cf_options.preclude_last_level_data_seconds > 0;
+      mutable_cf_options.preclude_last_level_data_seconds > 0 ||
+      OutputPlacementByUserKeyConfigured(immutable_options);
 
   // it could be overridden by unittest
   TEST_SYNC_POINT_CALLBACK("Compaction::SupportsPerKeyPlacement:Enabled",
@@ -1120,6 +1132,110 @@ int Compaction::EvaluateProximalLevel(
   }
 
   return proximal_level;
+}
+
+CompactionFilter::OutputPlacementMode
+Compaction::GetConfiguredOutputPlacementMode(
+    const CompactionFilter* compaction_filter,
+    const CompactionFilterFactory* compaction_filter_factory) {
+  if (compaction_filter != nullptr) {
+    return compaction_filter->GetOutputPlacementMode();
+  }
+  if (compaction_filter_factory != nullptr) {
+    return compaction_filter_factory->GetOutputPlacementMode();
+  }
+  return CompactionFilter::OutputPlacementMode::kDefault;
+}
+
+bool Compaction::OutputPlacementByUserKeyConfigured(
+    const ImmutableOptions& immutable_options) {
+  return immutable_options.compaction_style == kCompactionStyleUniversal &&
+         GetConfiguredOutputPlacementMode(
+             immutable_options.compaction_filter,
+             immutable_options.compaction_filter_factory.get()) ==
+             CompactionFilter::OutputPlacementMode::kByUserKey;
+}
+
+bool Compaction::InputsMayHaveRangeDeletions(
+    const ReadOptions& read_options, const FileOptions& file_options,
+    bool open_ephemeral_table_reader) const {
+  size_t num_input_files = 0;
+  for (const auto& input_level : inputs_) {
+    num_input_files += input_level.files.size();
+  }
+  if (input_table_properties_.size() != num_input_files) {
+    return true;
+  }
+  // First check the properties of all files, because that needs no table
+  // lookup.
+  // Each entry is a file and its level.
+  std::vector<std::pair<const FileMetaData*, int>> files_to_check;
+  for (const auto& input_level : inputs_) {
+    for (const FileMetaData* file : input_level.files) {
+      const std::string file_name =
+          TableFileName(immutable_options_.cf_paths, file->fd.GetNumber(),
+                        file->fd.GetPathId());
+      TablePropertiesCollection::const_iterator it =
+          input_table_properties_.find(file_name);
+      if (it == input_table_properties_.end() || it->second == nullptr) {
+        return true;
+      }
+      uint64_t num_range_deletions = it->second->num_range_deletions;
+      TEST_SYNC_POINT_CALLBACK(
+          "Compaction::InputsMayHaveRangeDeletions:NumRangeDeletions",
+          &num_range_deletions);
+      if (num_range_deletions > 0) {
+        return true;
+      }
+      files_to_check.emplace_back(file, input_level.level);
+    }
+  }
+  // A count of 0 can also mean that the file has no such property (see
+  // InputsMayHaveRangeDeletions() in compaction.h). Ask the table reader for
+  // its range tombstones. Open the file with the same settings as
+  // VersionSet::MakeInputIterator().
+  TableCache* const table_cache = cfd_->table_cache();
+  const TableCacheOpenOptions open_options =
+      GetCompactionTableCacheOpenOptions(open_ephemeral_table_reader);
+  for (const auto& [file, level] : files_to_check) {
+    TableCache::TypedHandle* handle = nullptr;
+    TableReader* table_reader = nullptr;
+    std::unique_ptr<TableReader> ephemeral_reader;
+    Status s = table_cache->FindTable(
+        read_options, file_options, cfd_->internal_comparator(), *file, &handle,
+        mutable_cf_options_, &table_reader, /*no_io=*/false,
+        /*file_read_hist=*/nullptr, /*skip_filters=*/false, level,
+        /*prefetch_index_and_filter_in_cache=*/
+        !open_options.avoid_shared_metadata_cache,
+        MaxFileSizeForL0MetaPin(mutable_cf_options_), file->temperature,
+        /*pin_table_handle=*/false, /*file_open_metadata=*/nullptr,
+        open_options.open_ephemeral_table_reader ? &ephemeral_reader : nullptr,
+        open_options);
+    bool has_range_deletions = false;
+    if (s.ok()) {
+      std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+          table_reader->NewRangeTombstoneIterator(read_options));
+      has_range_deletions = range_del_iter != nullptr;
+    }
+    if (handle != nullptr) {
+      table_cache->get_cache().Release(handle);
+    }
+    TEST_SYNC_POINT_CALLBACK(
+        "Compaction::InputsMayHaveRangeDeletions:TableStatus", &s);
+    if (!s.ok()) {
+      ROCKS_LOG_WARN(immutable_options_.info_log,
+                     "[%s] Unable to read range tombstones of file %" PRIu64
+                     " --- %s. The compaction writes every key to the last "
+                     "level.",
+                     cfd_->GetName().c_str(), file->fd.GetNumber(),
+                     s.ToString().c_str());
+      return true;
+    }
+    if (has_range_deletions) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void Compaction::FilterInputsForCompactionIterator() {
