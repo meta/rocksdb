@@ -994,6 +994,27 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   void ReadUnsynced(const std::string& fname, uint64_t offset, size_t n,
                     Slice* result, char* scratch, int64_t* pos_at_last_sync);
 
+  // Completes a positioned read of [offset, offset + n) of `fname` that the
+  // target file served short into `*result`: moves `*result` to the start of
+  // `scratch` if needed, then appends the unsynced data that follows the
+  // target's bytes, up to the end of the data appended so far, in the
+  // corresponding range of `scratch`. If a sync since the target read moved
+  // bytes the read needs from the unsynced buffer into the target file,
+  // `read_target` must repeat the original target read into `scratch`; it
+  // then runs under the filesystem mutex, so that the target bytes and the
+  // unsynced data come from one point in time. Requires ReadUnsyncedData(), a
+  // non-null `scratch`, and `result->size() < n`. Returns the status of
+  // `read_target` if it ran and failed, else OK.
+  IOStatus ReadUnsyncedAfterShortRead(
+      const std::string& fname, uint64_t offset, size_t n, char* scratch,
+      Slice* result, const std::function<IOStatus(Slice*)>& read_target);
+
+  // If `fname` has tracked state and ReadUnsyncedData() is set, replaces
+  // `*file_size` with the size including unsynced appends. Note: handles
+  // opened with use_mmap_reads map only the synced prefix (BDWv2 disables mmap
+  // for blog WAL files).
+  void MaybeAddUnsyncedFileSize(const std::string& fname, uint64_t* file_size);
+
   // Flush recently injected errors to the configured binary log file and sync
   // it to storage.
   void FlushRecentInjectedErrors() const { injected_error_log_.Flush(); }

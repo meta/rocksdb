@@ -740,10 +740,21 @@ IOStatus TestFSWritableFile::RangeSync(uint64_t offset, uint64_t nbytes,
   state_.buffer_ = state_.buffer_.substr(num_to_sync);
   // Ignore sync errors
   target_->RangeSync(offset, nbytes, options, dbg).PermitUncheckedError();
-  state_.pos_at_last_sync_ = offset + num_to_sync;
+  state_.pos_at_last_sync_ += num_to_sync;
   fs_->WritableFileSynced(state_);
   return io_s;
 }
+
+namespace {
+// Whether a positioned read that returned `s` and `result` for `n` bytes
+// into `scratch` should be completed with unsynced data from `fs`.
+bool ShouldReadUnsyncedAfter(const FaultInjectionTestFS* fs, const IOStatus& s,
+                             const Slice& result, size_t n,
+                             const char* scratch) {
+  return s.ok() && result.size() < n && scratch != nullptr &&
+         fs->ReadUnsyncedData();
+}
+}  // namespace
 
 TestFSRandomRWFile::TestFSRandomRWFile(const std::string& fname,
                                        std::unique_ptr<FSRandomRWFile>&& f,
@@ -773,8 +784,14 @@ IOStatus TestFSRandomRWFile::Read(uint64_t offset, size_t n,
   if (!fs_->IsFilesystemActive()) {
     return fs_->GetError();
   }
-  // TODO (low priority): fs_->ReadUnsyncedData()
-  return target_->Read(offset, n, options, result, scratch, dbg);
+  IOStatus s = target_->Read(offset, n, options, result, scratch, dbg);
+  if (ShouldReadUnsyncedAfter(fs_, s, *result, n, scratch)) {
+    s = fs_->ReadUnsyncedAfterShortRead(
+        fname_, offset, n, scratch, result, [&](Slice* target_result) {
+          return target_->Read(offset, n, options, target_result, scratch, dbg);
+        });
+  }
+  return s;
 }
 
 IOStatus TestFSRandomRWFile::Close(const IOOptions& options,
@@ -832,7 +849,12 @@ IOStatus TestFSRandomAccessFile::Read(uint64_t offset, size_t n,
   }
 
   s = target_->Read(offset, n, options, result, scratch, dbg);
-  // TODO (low priority): fs_->ReadUnsyncedData()
+  if (ShouldReadUnsyncedAfter(fs_, s, *result, n, scratch)) {
+    s = fs_->ReadUnsyncedAfterShortRead(
+        fname_, offset, n, scratch, result, [&](Slice* target_result) {
+          return target_->Read(offset, n, options, target_result, scratch, dbg);
+        });
+  }
   return s;
 }
 
@@ -841,7 +863,7 @@ IOStatus TestFSRandomAccessFile::ReadAsync(
     std::function<void(FSReadRequest&, void*)> cb, void* cb_arg,
     void** io_handle, IOHandleDeleter* del_fn, IODebugContext* /*dbg*/) {
   IOStatus res_status;
-  FSReadRequest res;
+  Slice res_result;
   IOStatus s;
   if (!fs_->IsFilesystemActive()) {
     res_status = fs_->GetError();
@@ -850,18 +872,38 @@ IOStatus TestFSRandomAccessFile::ReadAsync(
     res_status = fs_->MaybeInjectThreadLocalError(
         FaultInjectionIOType::kRead, opts, "ReadAsync", fname_,
         fault_injection_detail::OffsetAndSize(req.offset, req.len),
-        FaultInjectionTestFS::ErrorOperation::kRead, &res.result,
+        FaultInjectionTestFS::ErrorOperation::kRead, &res_result,
         use_direct_io(), req.scratch, /*need_count_increase=*/true,
         /*fault_injected=*/nullptr);
   }
-  if (res_status.ok()) {
+  if (res_status.ok() && fs_->ReadUnsyncedData()) {
+    // Completes a short read before handing it to `cb`, wherever the target
+    // invokes the callback.
+    std::function<void(FSReadRequest&, void*)> unsynced_cb =
+        [this, opts, cb](FSReadRequest& done_req, void* done_cb_arg) {
+          if (ShouldReadUnsyncedAfter(fs_, done_req.status, done_req.result,
+                                      done_req.len, done_req.scratch)) {
+            done_req.status = fs_->ReadUnsyncedAfterShortRead(
+                fname_, done_req.offset, done_req.len, done_req.scratch,
+                &done_req.result, [&](Slice* target_result) {
+                  return target_->Read(done_req.offset, done_req.len, opts,
+                                       target_result, done_req.scratch,
+                                       nullptr /* dbg */);
+                });
+          }
+          cb(done_req, done_cb_arg);
+        };
+    s = target_->ReadAsync(req, opts, unsynced_cb, cb_arg, io_handle, del_fn,
+                           nullptr);
+  } else if (res_status.ok()) {
     s = target_->ReadAsync(req, opts, cb, cb_arg, io_handle, del_fn, nullptr);
-    // TODO (low priority): fs_->ReadUnsyncedData()
   } else {
     // If there's no injected error, then cb will be called asynchronously when
     // target_ actually finishes the read. But if there's an injected error, it
     // needs to immediately call cb(res, cb_arg) s since target_->ReadAsync()
     // isn't invoked at all.
+    FSReadRequest res;
+    res.result = res_result;
     res.status = res_status;
     cb(res, cb_arg);
   }
@@ -880,7 +922,18 @@ IOStatus TestFSRandomAccessFile::MultiRead(FSReadRequest* reqs, size_t num_reqs,
     return fs_->GetError();
   }
   IOStatus s = target_->MultiRead(reqs, num_reqs, options, dbg);
-  // TODO (low priority): fs_->ReadUnsyncedData()
+  for (size_t i = 0; s.ok() && i < num_reqs; i++) {
+    FSReadRequest& req = reqs[i];
+    if (ShouldReadUnsyncedAfter(fs_, req.status, req.result, req.len,
+                                req.scratch)) {
+      req.status = fs_->ReadUnsyncedAfterShortRead(
+          fname_, req.offset, req.len, req.scratch, &req.result,
+          [&](Slice* target_result) {
+            return target_->Read(req.offset, req.len, options, target_result,
+                                 req.scratch, dbg);
+          });
+    }
+  }
   bool injected_error = false;
   for (size_t i = 0; i < num_reqs; i++) {
     if (!reqs[i].status.ok()) {
@@ -920,9 +973,12 @@ size_t TestFSRandomAccessFile::GetUniqueId(char* id, size_t max_size) const {
 IOStatus TestFSRandomAccessFile::GetFileSize(uint64_t* file_size) {
   if (is_sst_ && fs_->ShouldFailRandomAccessGetFileSizeSst()) {
     return IOStatus::IOError("FSRandomAccessFile::GetFileSize failed");
-  } else {
-    return target_->GetFileSize(file_size);
   }
+  IOStatus s = target_->GetFileSize(file_size);
+  if (s.ok()) {
+    fs_->MaybeAddUnsyncedFileSize(fname_, file_size);
+  }
+  return s;
 }
 
 namespace {
@@ -964,6 +1020,65 @@ void FaultInjectionTestFS::ReadUnsynced(const std::string& fname,
                   scratch + offset_in_scratch);
       *result = Slice(scratch + offset_in_scratch, end - begin);
     }
+  }
+}
+
+IOStatus FaultInjectionTestFS::ReadUnsyncedAfterShortRead(
+    const std::string& fname, uint64_t offset, size_t n, char* scratch,
+    Slice* result, const std::function<IOStatus(Slice*)>& read_target) {
+  assert(ReadUnsyncedData());
+  assert(scratch != nullptr);
+  assert(result->size() < n);
+  MoveToScratchIfNeeded(result, scratch);
+
+  MutexLock l(&mutex_);
+  std::map<std::string, FSFileState>::iterator it = db_file_state_.find(fname);
+  if (it == db_file_state_.end()) {
+    return IOStatus::OK();
+  }
+  // The writer appends synced bytes to the target file before updating
+  // db_file_state_ under this mutex, so while this mutex is held the target
+  // file holds at least [0, pos_at_last_sync_), and any bytes already appended
+  // to target past pos_at_last_sync_ match the prefix of buffer_.
+  const FSFileState& state = it->second;
+  const uint64_t read_end = offset + n;
+  const uint64_t synced_end = state.pos_at_last_sync_;
+  const uint64_t needed_from_target = std::min(read_end, synced_end);
+  if (offset + result->size() < needed_from_target) {
+    IOStatus s = read_target(result);
+    if (!s.ok()) {
+      return s;
+    }
+    MoveToScratchIfNeeded(result, scratch);
+    if (offset + result->size() < needed_from_target) {
+      // The target file ends before the tracked synced size (e.g. after a
+      // racing truncation); return only the target bytes.
+      return IOStatus::OK();
+    }
+  }
+  const uint64_t begin = offset + result->size();
+  const uint64_t end = std::min(
+      read_end, synced_end + lossless_cast<uint64_t>(state.buffer_.size()));
+  if (begin < end) {
+    assert(begin >= synced_end);
+    std::memcpy(
+        scratch + lossless_cast<size_t>(begin - offset),
+        state.buffer_.data() + lossless_cast<size_t>(begin - synced_end),
+        lossless_cast<size_t>(end - begin));
+    *result = Slice(scratch, lossless_cast<size_t>(end - offset));
+  }
+  return IOStatus::OK();
+}
+
+void FaultInjectionTestFS::MaybeAddUnsyncedFileSize(const std::string& fname,
+                                                    uint64_t* file_size) {
+  if (!ReadUnsyncedData()) {
+    return;
+  }
+  MutexLock l(&mutex_);
+  std::map<std::string, FSFileState>::iterator it = db_file_state_.find(fname);
+  if (it != db_file_state_.end()) {
+    *file_size = it->second.pos_at_last_append_;
   }
 }
 
@@ -1132,7 +1247,13 @@ IOStatus TestFSSequentialFile::PositionedRead(uint64_t offset, size_t n,
   }
 
   s = target()->PositionedRead(offset, n, options, result, scratch, dbg);
-  // TODO (low priority): fs_->ReadUnsyncedData()
+  if (ShouldReadUnsyncedAfter(fs_, s, *result, n, scratch)) {
+    s = fs_->ReadUnsyncedAfterShortRead(
+        fname_, offset, n, scratch, result, [&](Slice* target_result) {
+          return target()->PositionedRead(offset, n, options, target_result,
+                                          scratch, dbg);
+        });
+  }
   return s;
 }
 
@@ -1621,14 +1742,8 @@ IOStatus FaultInjectionTestFS::GetFileSize(const std::string& f,
     return io_s;
   }
 
-  if (ReadUnsyncedData()) {
-    // Need to report flushed size, not synced size
-    MutexLock l(&mutex_);
-    auto it = db_file_state_.find(f);
-    if (it != db_file_state_.end()) {
-      *file_size = it->second.pos_at_last_append_;
-    }
-  }
+  // Need to report flushed size, not synced size
+  MaybeAddUnsyncedFileSize(f, file_size);
   return io_s;
 }
 

@@ -2469,13 +2469,6 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("inplace_update_support", 0)
     ):
         dest_params["blob_direct_write_v2"] = 0
-    # FaultInjectionTestFS keeps unsynced appends in memory, while reads of
-    # values separated into the active blog WAL need them in the file.
-    if dest_params.get("blob_direct_write_v2", 0) and (
-        dest_params.get("enable_blob_files", 0)
-        or dest_params.get("allow_setting_blob_options_dynamically", 0)
-    ):
-        dest_params["sync_fault_injection"] = 0
 
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on
