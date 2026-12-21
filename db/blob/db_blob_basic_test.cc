@@ -319,6 +319,55 @@ TEST_F(DBBlobBasicTest, GetBlob) {
                   .IsIncomplete());
 }
 
+// The fully compacted read-only DB (CompactedDBImpl) does not resolve blob
+// references, so a DB with blob files opens as a regular read-only DB, with
+// its table file in L0 or in another level.
+TEST_F(DBBlobBasicTest, ReadOnlyOpenOfCompactedDBWithBlobFiles) {
+  Options options = GetDefaultOptions();
+  options.create_if_missing = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 8;
+  options.max_open_files = -1;
+
+  for (bool compact : {false, true}) {
+    SCOPED_TRACE("compact=" + std::to_string(compact));
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("blob_key", "blob_value"));
+    ASSERT_OK(Put("inline_key", "v"));
+    ASSERT_OK(Flush());
+    if (compact) {
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+      ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+    } else {
+      ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+    }
+    ASSERT_EQ(GetBlobFileNumbers().size(), 1U);
+    Close();
+
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &db));
+    // Distinguishes a regular read-only DB from the compacted one.
+    EXPECT_EQ(db->Put(WriteOptions(), "new", "value").ToString(),
+              "Not implemented: Not supported operation in read only mode.");
+    std::string blob_value;
+    EXPECT_OK(db->Get(ReadOptions(), "blob_key", &blob_value));
+    EXPECT_EQ(blob_value, "blob_value");
+    std::string inline_value;
+    EXPECT_OK(db->Get(ReadOptions(), "inline_key", &inline_value));
+    EXPECT_EQ(inline_value, "v");
+
+    const std::vector<Slice> keys{"blob_key", "inline_key"};
+    std::vector<std::string> values;
+    const std::vector<Status> statuses =
+        db->MultiGet(ReadOptions(), keys, &values);
+    ASSERT_EQ(statuses.size(), 2U);
+    EXPECT_OK(statuses[0]);
+    EXPECT_OK(statuses[1]);
+    EXPECT_EQ(values, (std::vector<std::string>{"blob_value", "v"}));
+    ASSERT_OK(db->Close());
+  }
+}
+
 TEST_F(DBBlobBasicTest, BlobFileChecksumInFileOptions) {
   auto capturing_fs =
       std::make_shared<BlobFileChecksumCapturingFS>(env_->GetFileSystem());
