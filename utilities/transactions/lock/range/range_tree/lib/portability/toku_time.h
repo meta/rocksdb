@@ -141,9 +141,9 @@ static inline tokutime_t toku_time_now(void) {
   uint32_t cycles_lo, cycles_hi0, cycles_hi1;
   // Implemented in assembly because Clang insisted on branching.
   asm volatile(
-      "rdcycleh %0\n"
-      "rdcycle %1\n"
-      "rdcycleh %2\n"
+      "rdtimeh %0\n"
+      "rdtime %1\n"
+      "rdtimeh %2\n"
       "sub %0, %0, %2\n"
       "seqz %0, %0\n"
       "sub %0, zero, %0\n"
@@ -152,7 +152,7 @@ static inline tokutime_t toku_time_now(void) {
   return (static_cast<uint64_t>(cycles_hi1) << 32) | cycles_lo;
 #elif defined(__riscv) && __riscv_xlen == 64
   uint64_t cycles;
-  asm volatile("rdcycle %0" : "=r"(cycles));
+  asm volatile("rdtime %0" : "=r"(cycles));
   return cycles;
 #elif defined(__loongarch64)
   unsigned long result;
