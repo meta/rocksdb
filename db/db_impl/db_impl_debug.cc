@@ -461,6 +461,12 @@ void DBImpl::TEST_VerifyNoObsoleteFilesCached(
     } while (ver != current);
   }
   {
+    // Registered blog WAL files (blob_direct_write_v2) may have cached readers.
+    std::vector<uint64_t> blog_files;
+    blog_file_registry_.GetBlogFileNumbers(&blog_files);
+    live_and_quar_files.insert(blog_files.begin(), blog_files.end());
+  }
+  {
     const auto& quar_files = error_handler_.GetFilesToQuarantine();
     live_and_quar_files.insert(quar_files.begin(), quar_files.end());
   }

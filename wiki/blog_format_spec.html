@@ -94,7 +94,8 @@
 <h3>Known Required Header Properties (uppercase, in header property section)</h3>
 <table>
 <tr><th>Name</th><th>When present</th><th>Description</th></tr>
-<tr><td><code>"CompressionCompatibilityName"</code></td><td>If any compression</td><td>Compression manager compatibility name (e.g. <code>"BuiltinV2"</code>)</td></tr>
+<tr><td><code>"CompressionCompatibilityName"</code></td><td>If the file may contain compressed records of any type other than <code>kBlogBlobRecord</code></td><td>Compatibility name (e.g. <code>"BuiltinV2"</code>) of the compression manager for compressed records of every type except <code>kBlogBlobRecord</code> (e.g. WriteBatch records, including streaming-compressed ones). A compressed non-blob record in a file without it is corruption. It never applies to blob records.</td></tr>
+<tr><td><code>"BlobCompressionCompatibilityName"</code></td><td>If the file may contain compressed <code>kBlogBlobRecord</code> records</td><td>Compatibility name of the compression manager for compressed <code>kBlogBlobRecord</code> records, in any blog file (WAL or blob file). A compressed blob record in a file without it is corruption. It never applies to other record types.</td></tr>
 <tr><td><code>"WriteBatchStreamingCompressionType"</code></td><td>If streaming active</td><td>2-digit hex of CompressionType for streaming WriteBatch compression (e.g. "07" for ZSTD). Presence means WriteBatch records with <code>kStreamingCompressionSentinel</code> (0x7F) trailer are part of a cross-record streaming context.</td></tr>
 <tr><td><code>"TimestampSize"</code></td><td>If &gt;0</td><td>Size of user timestamps. Omission unambiguously means zero; a zero value is never encoded. WAL writers never set this property, and WAL readers ignore it: per-column-family timestamp widths are supplied by <code>kBlogUserDefinedTimestampSizeRecord</code> records, as in legacy WALs.</td></tr>
 <tr><td><code>"PredecessorWalInfo"</code></td><td>If tracking</td><td>Predecessor WAL metadata for verification. For a blog predecessor, the size is the byte offset immediately after its last non-footer record's checksum trailer, excluding trailing padding and footer records. For a header-only predecessor, it is the end of the header property-section trailer.</td></tr>
@@ -142,7 +143,7 @@
 <tr><td>0x03-0x0F</td><td></td><td><em>Reserved for future blog meta record types</em></td></tr>
 <tr><td colspan="3"><em>Body record types (0x10-0x7F)</em></td></tr>
 <tr><td>0x10</td><td><code>kBlogBlobRecord</code></td><td>Blob data (typically a separated value)</td></tr>
-<tr><td>0x11</td><td><code>kBlogPreambleStartRecord</code></td><td>Preamble marker (stub)</td></tr>
+<tr><td>0x11</td><td><code>kBlogPreambleStartRecord</code></td><td>Starts a <a href="#s9">blob preamble</a></td></tr>
 <tr><td>0x12</td><td><code>kBlogWriteBatchRecord</code></td><td>Serialized WriteBatch</td></tr>
 <tr><td>0x13</td><td><code>kBlogManifestRecord</code></td><td>Manifest (version edit) record (placeholder)</td></tr>
 <tr><td>0x14-0x7F</td><td></td><td><em>Reserved for future body record types</em></td></tr>
@@ -385,9 +386,9 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 <!-- ======================================================================= -->
 <h2 id="s9">WriteBatch Blob Preamble</h2>
 
-<p>A <strong>blob preamble</strong> is a sequence of blob records preceded by a preamble-start record (type 0x11, trivial format, length=0) and followed by the associated WriteBatch record. The blob records contain separated values referenced by <code>file_number = 0</code> blob references in the WriteBatch.</p>
+<p>A <strong>blob preamble</strong> is a preamble-start record (type 0x11, trivial format, length=0), then one or more blob records, then the WriteBatch record that references them. The blob records hold values separated out of that WriteBatch (<code>blob_direct_write_v2</code>). Each such value is a <code>BlobIndex</code> entry in the WriteBatch whose blob reference names the file's own number (the WAL's log number), the file offset of the blob record's payload, its size and its compression type. A WriteBatch with no separated value has no preamble. No other record comes between a preamble-start record and the WriteBatch record that ends it: a user-defined timestamp size record that the WriteBatch needs, and an empty WriteBatch that fills a sequence gap, come before the preamble. A writer whose write fails after starting a preamble writes no WriteBatch for it, so recovery ignores a preamble with no WriteBatch record after it; such blob records are referenced by nothing.</p>
 
-<p>This functionality is stubbed in the current implementation: the preamble-start record type is defined and can be written/read, but the full preamble flow (in-memory serialization, blob reference encoding) is deferred.</p>
+<p>File number 0 stays reserved in blob references: it denotes a blob in the same physical file as the table entry (embedded-blob SSTs) and is invalid elsewhere, so a blob preamble never uses it.</p>
 
 <!-- ======================================================================= -->
 <h2 id="s-ign-props">Ignorable Properties Records</h2>
@@ -437,9 +438,10 @@ Currently only ZSTD is supported for streaming compression. The <code>WriteBatch
 <p>All are immutable <code>DBOptions</code>. Existing legacy WAL and blob files are always readable regardless of these settings.</p>
 
 <h3>Compression Manager Integration</h3>
+<p>Each compression manager header property is scoped by record type only, independent of the file's role or any other field: <code>"BlobCompressionCompatibilityName"</code> names the manager for compressed blob records, <code>"CompressionCompatibilityName"</code> the manager for every other compressed record. A file declares either, both or neither, each only when the file may contain compressed records of its scope. A reader resolves each declared name against the compression manager it is configured with (falling back to managers creatable from the name), and only for the records it decodes.</p>
 <ul>
-  <li><strong>Blog blob files</strong> use the CF's configured compression manager (via <code>MutableCFOptions::compression_manager</code>). Legacy blob files continue to use the builtin manager for backward compatibility.</li>
-  <li><strong>Blog WAL files</strong> use per-record compression via <code>Compressor::CompressBlock</code>. The actual <code>CompressionType</code> from <code>CompressBlock</code> output is stored in the record trailer.</li>
+  <li><strong>Blog blob files</strong> use the CF's configured compression manager (via <code>MutableCFOptions::compression_manager</code>) and declare it in <code>"BlobCompressionCompatibilityName"</code> when blob compression is enabled; they hold no other compressed records, so they do not declare <code>"CompressionCompatibilityName"</code>. Blob direct write (v1) blog blob files compress with the builtin manager and declare it the same way. Legacy blob files continue to use the builtin manager for backward compatibility.</li>
+  <li><strong>Blog WAL files</strong> use per-record compression via <code>Compressor::CompressBlock</code>. The actual <code>CompressionType</code> from <code>CompressBlock</code> output is stored in the record trailer. WriteBatch records (<code>wal_compression</code>) use the builtin manager, declared in <code>"CompressionCompatibilityName"</code>. Blob records in a WAL written with <code>blob_direct_write_v2</code> use the built-in compression manager, declared in <code>"BlobCompressionCompatibilityName"</code>; WAL readers skip blob records and do not resolve that property.</li>
   <li>With <code>blog_wal_streaming_compression</code>, <code>BlogWalWriter</code> instead writes ZSTD cross-record streaming compression, declaring <code>WriteBatchStreamingCompressionType</code> and marking records with <code>kStreamingCompressionSentinel</code> (0x7F). <code>BlogWalReader</code> decodes the stream in file order and accepts <code>kNoCompression</code> records among streamed ones.</li>
 </ul>
 

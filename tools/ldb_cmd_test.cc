@@ -17,6 +17,7 @@
 #include <sstream>
 #include <utility>
 
+#include "db/blog/blog_reader.h"
 #include "db/blog/blog_writer.h"
 #include "db/db_test_util.h"
 #include "db/log_format.h"
@@ -25,6 +26,7 @@
 #include "env/composite_env_wrapper.h"
 #include "file/file_util.h"
 #include "file/filename.h"
+#include "file/sequence_file_reader.h"
 #include "gtest/gtest.h"
 #include "options/db_options.h"
 #include "port/stack_trace.h"
@@ -988,6 +990,64 @@ TEST_F(LdbCmdTest, DumpBlogBlobFile) {
   ASSERT_NE(output.find("total blob records: 2"), std::string::npos);
   ASSERT_NE(output.find("total auxiliary body records: 2"), std::string::npos);
   ASSERT_EQ(output.find("total key size"), std::string::npos);
+}
+
+// Compressed blob records of a blog blob file are decoded through the
+// manager its header declares in BlobCompressionCompatibilityName.
+TEST_F(LdbCmdTest, DumpCompressedBlogBlobFile) {
+  CompressionType compression = kNoCompression;
+  for (CompressionType candidate : {kSnappyCompression, kLZ4Compression, kZSTD,
+                                    kZlibCompression, kBZip2Compression}) {
+    if (CompressionTypeSupported(candidate)) {
+      compression = candidate;
+      break;
+    }
+  }
+  if (compression == kNoCompression) {
+    ROCKSDB_GTEST_SKIP("This test requires a supported blob compression");
+    return;
+  }
+
+  Options opts;
+  opts.env = Env::Default();
+  opts.create_if_missing = true;
+  opts.enable_blob_files = true;
+  opts.min_blob_size = 0;
+  opts.use_blog_format_for_blobs = true;
+  opts.blob_compression_type = compression;
+  opts.disable_auto_compactions = true;
+
+  const std::string dbname = test::PerThreadDBPath(opts.env, "ldb_cmd_test");
+  ASSERT_OK(DestroyDB(dbname, opts));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(opts, dbname, &db));
+  const std::string value0 = std::string(500, 'a') + "-blog-blob-value-zero";
+  const std::string value1 = std::string(500, 'b') + "-blog-blob-value-one";
+  ASSERT_OK(db->Put(WriteOptions(), "key0", value0));
+  ASSERT_OK(db->Put(WriteOptions(), "key1", value1));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  db.reset();
+
+  std::vector<std::string> blob_files;
+  ASSERT_OK(GetBlobFiles(opts.env, dbname, &blob_files));
+  ASSERT_EQ(blob_files.size(), 1U);
+  const std::string blob_path = dbname + "/" + blob_files.front();
+
+  char arg0[] = "./ldb";
+  char arg1[] = "dump";
+  std::string arg2 = "--path=" + blob_path;
+  char arg3[] = "--dump_uncompressed_blobs";
+  char* argv[] = {arg0, arg1, const_cast<char*>(arg2.c_str()), arg3};
+
+  ::testing::internal::CaptureStdout();
+  const int rc =
+      LDBCommandRunner::RunCommand(4, argv, opts, LDBOptions(), nullptr);
+  const std::string output = ::testing::internal::GetCapturedStdout();
+
+  ASSERT_EQ(rc, 0);
+  ASSERT_NE(output.find(value0), std::string::npos);
+  ASSERT_NE(output.find(value1), std::string::npos);
+  ASSERT_NE(output.find("total blob records: 2"), std::string::npos);
 }
 
 TEST_F(LdbCmdTest, DumpCompressedLegacyBlobSummary) {

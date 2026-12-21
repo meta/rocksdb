@@ -305,6 +305,7 @@ Status BlogFileHeader::DecodeFrom(Slice* input) {
     }
     // Check for unrecognized required properties
     if (name != kBlogPropCompressionCompatibilityName &&
+        name != kBlogPropBlobCompressionCompatibilityName &&
         name != kBlogPropTimestampSize && name != kBlogPropPredecessorWalInfo &&
         name != kBlogPropWriteBatchStreamingCompressionType) {
       return Status::NotSupported(

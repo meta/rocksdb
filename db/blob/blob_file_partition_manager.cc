@@ -271,7 +271,7 @@ Status BlobFilePartitionManager::OpenNewBlobFile(Partition* partition,
       // GetDirectWriteCompressionState() currently obtains compressors from
       // BuiltinV2. Keep this property in sync if that ownership changes.
       blog_header.SetProperty(
-          kBlogPropCompressionCompatibilityName,
+          kBlogPropBlobCompressionCompatibilityName,
           GetBuiltinV2CompressionManager()->CompatibilityName());
     }
     int64_t cur_time = 0;
@@ -657,7 +657,8 @@ Status BlobFilePartitionManager::WriteBlob(
     Status s;
     if (partition->blog_writer) {
       IOStatus ios = partition->blog_writer->AddBlobRecord(
-          write_options, write_value, compression, blob_offset, value.size());
+          write_options, write_value, compression, blob_offset, value.size(),
+          /*flush=*/true);
       s = static_cast<Status>(ios);
     } else {
       uint64_t key_offset = 0;
@@ -1028,6 +1029,17 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
     return s;
   }
 
+  BlobFileReader* const blob_reader = reader.GetValue();
+  if (blob_reader->MayGrow() &&
+      !IsBlogPayloadWithinFile(blob_idx.offset(), blob_idx.size(),
+                               blob_reader->GetFileSize())) {
+    // The cached reader saw the file before this blob was appended.
+    s = blob_file_cache->RefreshFileSize(blob_reader);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
   std::unique_ptr<BlobContents> blob_contents;
   s = reader.GetValue()->GetBlob(read_options, user_key, blob_idx.offset(),
                                  blob_idx.size(), blob_idx.compression(),
@@ -1039,6 +1051,17 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
   }
 
   if (!s.IsCorruption()) {
+    return s;
+  }
+
+  // A registered blog WAL file grows only through the in-place refresh above,
+  // its reader decodes with the built-in manager, and retirement evicts
+  // its reader before the file is reused, so a fresh reader would see the same
+  // bytes: the Corruption is real damage (or a broken invariant) and is
+  // returned rather than retried. A BDW v1 blob file may need a fresh reader:
+  // a legacy-format active file cannot refresh in place, and a sealed file's
+  // reader must see the footer.
+  if (blob_reader->IsBlogWal()) {
     return s;
   }
 

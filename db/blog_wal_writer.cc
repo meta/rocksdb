@@ -74,6 +74,7 @@ BlogWalWriter::BlogWalWriter(
     std::unique_ptr<WritableFileWriter>&& dest, uint64_t log_number,
     bool is_recycled, bool manual_flush, CompressionType compression_type,
     bool use_streaming_compression, bool track_and_verify_wals,
+    bool blob_records, const std::string& blob_compression_compatibility_name,
     ChecksumType checksum_type, const std::string& db_id,
     const std::string& db_session_id, const std::string& db_host_id,
     uint64_t creation_time)
@@ -82,7 +83,11 @@ BlogWalWriter::BlogWalWriter(
       manual_flush_(manual_flush),
       compression_type_(compression_type),
       use_streaming_compression_(use_streaming_compression),
-      track_and_verify_wals_(track_and_verify_wals) {
+      track_and_verify_wals_(track_and_verify_wals),
+      blob_records_(blob_records),
+      blob_compression_compatibility_name_(
+          blob_compression_compatibility_name) {
+  assert(blob_records_ || blob_compression_compatibility_name_.empty());
   header_.checksum_type = checksum_type;
   header_.compact_record_type = kBlogWriteBatchRecord;
   if (is_recycled) {
@@ -93,6 +98,10 @@ BlogWalWriter::BlogWalWriter(
   header_.SetDiagnosticProperties(db_host_id, BlogFileHeader::kNoCfId, "",
                                   creation_time);
 
+  if (!blob_compression_compatibility_name_.empty()) {
+    header_.SetProperty(kBlogPropBlobCompressionCompatibilityName,
+                        blob_compression_compatibility_name_);
+  }
   if (compression_type_ != kNoCompression) {
     std::shared_ptr<CompressionManager> compression_manager =
         GetBuiltinV2CompressionManager();
@@ -187,6 +196,14 @@ IOStatus BlogWalWriter::AddRecord(const WriteOptions& write_options,
                                   size_t num_sequences) {
   if (closing_) {
     return IOStatus::InvalidArgument("Blog WAL writer: file is sealed");
+  }
+  if (preamble_open_) {
+    if (num_sequences == 0) {
+      return IOStatus::InvalidArgument(
+          "Blog WAL writer: record without sequence numbers inside a blob "
+          "preamble");
+    }
+    preamble_open_ = false;
   }
   IOStatus io_s = EnsureHeaderWritten(write_options);
   if (!io_s.ok()) {
@@ -304,11 +321,16 @@ IOStatus BlogWalWriter::MaybeAddUserDefinedTimestampSizeRecord(
     }
 
     timestamp_sizes_to_record.emplace_back(cf_id, timestamp_size);
-    recorded_cf_to_ts_sz_.emplace(cf_id, timestamp_size);
   }
   if (timestamp_sizes_to_record.empty()) {
     return IOStatus::OK();
   }
+  if (preamble_open_) {
+    return IOStatus::InvalidArgument(
+        "Blog WAL writer: timestamp size record inside a blob preamble");
+  }
+  recorded_cf_to_ts_sz_.insert(timestamp_sizes_to_record.begin(),
+                               timestamp_sizes_to_record.end());
 
   UserDefinedTimestampSizeRecord timestamp_record(
       std::move(timestamp_sizes_to_record));
@@ -322,7 +344,69 @@ IOStatus BlogWalWriter::MaybeAddUserDefinedTimestampSizeRecord(
     return io_s;
   }
   return writer_->AddUserDefinedTimestampSizeRecord(write_options, encoded);
-  ;
+}
+
+IOStatus BlogWalWriter::AddPreambleStartRecord(
+    const WriteOptions& write_options) {
+  if (!blob_records_) {
+    return IOStatus::NotSupported("Blog WAL writer: no blob records");
+  }
+  if (closing_) {
+    return IOStatus::InvalidArgument("Blog WAL writer: file is sealed");
+  }
+  IOStatus io_s = EnsureHeaderWritten(write_options);
+  if (!io_s.ok()) {
+    return io_s;
+  }
+  preamble_open_ = true;
+  return writer_->AddPreambleStartRecord(write_options, /*flush=*/false);
+}
+
+IOStatus BlogWalWriter::AddBlobRecord(
+    const WriteOptions& write_options, const Slice& value,
+    Compressor* compressor, Compressor::ManagedWorkingArea* working_area,
+    uint64_t* blob_offset, uint64_t* blob_size,
+    CompressionType* compression_type) {
+  assert(blob_offset != nullptr);
+  assert(blob_size != nullptr);
+  assert(compression_type != nullptr);
+  if (!blob_records_) {
+    return IOStatus::NotSupported("Blog WAL writer: no blob records");
+  }
+  if (closing_) {
+    return IOStatus::InvalidArgument("Blog WAL writer: file is sealed");
+  }
+  // A preamble always starts with AddPreambleStartRecord(), which writes the
+  // header.
+  assert(header_state_ == HeaderState::kWritten);
+  if (header_state_ != HeaderState::kWritten) {
+    return IOStatus::InvalidArgument("Blog WAL writer: no preamble started");
+  }
+
+  CompressionType actual_compression_type = kNoCompression;
+  Slice payload = value;
+  // Without BlobCompressionCompatibilityName in the header the file cannot
+  // hold compressed blob records.
+  if (compressor != nullptr && !blob_compression_compatibility_name_.empty()) {
+    compressed_blob_.ResetForSize(value.size());
+    Status s = compressor->CompressBlock(
+        value, compressed_blob_.data(), &compressed_blob_.MutableSize(),
+        &actual_compression_type, working_area);
+    if (!s.ok()) {
+      return status_to_io_status(std::move(s));
+    }
+    if (actual_compression_type != kNoCompression) {
+      payload = Slice(compressed_blob_);
+    }
+  }
+  IOStatus io_s =
+      writer_->AddBlobRecord(write_options, payload, actual_compression_type,
+                             blob_offset, value.size(), /*flush=*/false);
+  if (io_s.ok()) {
+    *blob_size = payload.size();
+    *compression_type = actual_compression_type;
+  }
+  return io_s;
 }
 
 WritableFileWriter* BlogWalWriter::file() {

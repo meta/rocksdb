@@ -486,9 +486,16 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   if (!alive_wal_files_.empty() && !logs_.empty()) {
     uint64_t min_log_number = job_context->log_number;
     size_t num_alive_wal_files = alive_wal_files_.size();
+    autovector<uint64_t> obsolete_blog_files;
     // find newly obsoleted log files
     while (alive_wal_files_.begin()->number < min_log_number) {
       auto& earliest = *alive_wal_files_.begin();
+      if (blog_file_registry_.HasEverRegisteredBlogFile() &&
+          blog_file_registry_.IsBlogFile(earliest.number)) {
+        // About to be deleted or recycled: stop resolving blob indexes to it.
+        blog_file_registry_.RemoveBlogFile(earliest.number);
+        obsolete_blog_files.push_back(earliest.number);
+      }
       if (immutable_db_options_.recycle_log_file_num >
               wal_recycle_files_.size() &&
           earliest.number >= MinLogNumberToRecycle()) {
@@ -514,6 +521,10 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
     wal_write_mutex_.Unlock();
     mutex_.Unlock();
     mutex_unlocked = true;
+    for (uint64_t blog_file_number : obsolete_blog_files) {
+      // Close a cached reader (see BlobFileCache) before the file goes away.
+      TableCache::Evict(table_cache_.get(), blog_file_number);
+    }
     TEST_SYNC_POINT_CALLBACK("FindObsoleteFiles::PostMutexUnlock", nullptr);
     wal_write_mutex_.Lock();
     while (!logs_.empty() && logs_.front().number < min_log_number) {

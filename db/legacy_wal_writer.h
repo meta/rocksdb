@@ -36,6 +36,16 @@ class LegacyWalWriter final : public WalWriter {
       const WriteOptions& write_options,
       const UnorderedMap<uint32_t, size_t>& cf_to_ts_sz) override;
 
+  bool SupportsBlobRecords() const override { return false; }
+  Slice GetBlobCompressionCompatibilityName() const override { return Slice(); }
+  IOStatus AddPreambleStartRecord(const WriteOptions& write_options) override;
+  IOStatus AddBlobRecord(const WriteOptions& write_options, const Slice& value,
+                         Compressor* compressor,
+                         Compressor::ManagedWorkingArea* working_area,
+                         uint64_t* blob_offset, uint64_t* blob_size,
+                         CompressionType* compression_type) override;
+  void AbandonPreamble() override {}
+
   WritableFileWriter* file() override;
   const WritableFileWriter* file() const override;
   uint64_t get_log_number() const override;

@@ -791,6 +791,8 @@ set(SOURCES
         db/blob/blob_log_writer.cc
         db/blob/blob_source.cc
         db/blob/blob_write_batch_transformer.cc
+        db/blob/blog_blob_separator.cc
+        db/blob/blog_file_registry.cc
         db/blob/prefetch_buffer_collection.cc
         db/blog/blog_format.cc
         db/blog/blog_input_window.cc
@@ -1500,6 +1502,7 @@ if(WITH_TESTS)
         db/blob/blob_source_test.cc
         db/blob/db_blob_basic_test.cc
         db/blob/db_blob_direct_write_test.cc
+        db/blob/db_blob_direct_write_v2_test.cc
         db/blob/db_blob_compaction_test.cc
         db/blob/db_blob_corruption_test.cc
         db/blob/db_blob_index_test.cc

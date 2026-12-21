@@ -409,6 +409,7 @@ class BlogFileReader {
   uint32_t incarnation_id_ = 0;
   bool header_read_ = false;
   bool has_compression_compatibility_name_ = false;
+  bool has_blob_compression_compatibility_name_ = false;
   bool has_streaming_compression_type_ = false;
   bool compact_type_valid_ = false;
   // What the latest ReadRecord() attempt's authenticated prefix shows about

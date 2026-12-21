@@ -5,9 +5,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <cinttypes>
 #include <cstddef>
 #include <memory>
+#include <string>
 
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_read_request.h"
@@ -19,6 +21,7 @@
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
 #include "trace_replay/io_tracer.h"
 #include "util/aligned_buffer.h"
 #include "util/autovector.h"
@@ -33,20 +36,26 @@ class Slice;
 class FilePrefetchBuffer;
 class BlobContents;
 class Statistics;
+class FileSystem;
 
 class BlobFileReader {
  public:
+  // Convenience overloads for a blob file (kBlobFile) whose header declares
+  // no blob compression manager (legacy format, or blog format without
+  // compressed blob records): no decoding manager.
   static Status Create(const ImmutableOptions& immutable_options,
                        const ReadOptions& read_options,
                        const FileOptions& file_options,
                        uint32_t column_family_id,
                        HistogramImpl* blob_file_read_hist,
                        uint64_t blob_file_number,
+                       const std::string& blob_file_path,
                        const std::shared_ptr<IOTracer>& io_tracer,
                        std::unique_ptr<BlobFileReader>* reader) {
     return Create(immutable_options, read_options, file_options,
                   column_family_id, blob_file_read_hist, blob_file_number,
-                  io_tracer, /*configured_compression_manager=*/nullptr,
+                  blob_file_path, /*blog_wal_file=*/false, io_tracer,
+                  /*decoding_compression_manager=*/nullptr,
                   /*skip_footer_validation=*/false, reader);
   }
 
@@ -56,12 +65,14 @@ class BlobFileReader {
                        uint32_t column_family_id,
                        HistogramImpl* blob_file_read_hist,
                        uint64_t blob_file_number,
+                       const std::string& blob_file_path,
                        const std::shared_ptr<IOTracer>& io_tracer,
-                       CompressionManager* configured_compression_manager,
+                       CompressionManager* decoding_compression_manager,
                        std::unique_ptr<BlobFileReader>* reader) {
     return Create(immutable_options, read_options, file_options,
                   column_family_id, blob_file_read_hist, blob_file_number,
-                  io_tracer, configured_compression_manager,
+                  blob_file_path, /*blog_wal_file=*/false, io_tracer,
+                  decoding_compression_manager,
                   /*skip_footer_validation=*/false, reader);
   }
 
@@ -71,21 +82,62 @@ class BlobFileReader {
       const ImmutableOptions& immutable_options,
       const ReadOptions& read_options, const FileOptions& file_options,
       uint32_t column_family_id, HistogramImpl* blob_file_read_hist,
-      uint64_t blob_file_number, const std::shared_ptr<IOTracer>& io_tracer,
-      bool skip_footer_validation, std::unique_ptr<BlobFileReader>* reader) {
+      uint64_t blob_file_number, const std::string& blob_file_path,
+      const std::shared_ptr<IOTracer>& io_tracer, bool skip_footer_validation,
+      std::unique_ptr<BlobFileReader>* reader) {
     return Create(immutable_options, read_options, file_options,
                   column_family_id, blob_file_read_hist, blob_file_number,
-                  io_tracer, /*configured_compression_manager=*/nullptr,
+                  blob_file_path, /*blog_wal_file=*/false, io_tracer,
+                  /*decoding_compression_manager=*/nullptr,
                   skip_footer_validation, reader);
   }
 
+  // Open() then FinishOpen(), for a caller that already has the decoding
+  // compression manager. On failure `*reader` is left empty.
   static Status Create(
       const ImmutableOptions& immutable_options,
       const ReadOptions& read_options, const FileOptions& file_options,
       uint32_t column_family_id, HistogramImpl* blob_file_read_hist,
-      uint64_t blob_file_number, const std::shared_ptr<IOTracer>& io_tracer,
-      CompressionManager* configured_compression_manager,
+      uint64_t blob_file_number, const std::string& blob_file_path,
+      bool blog_wal_file, const std::shared_ptr<IOTracer>& io_tracer,
+      CompressionManager* decoding_compression_manager,
       bool skip_footer_validation, std::unique_ptr<BlobFileReader>* reader);
+
+  // First step of opening a reader: opens `blob_file_path`, the full path of
+  // blob file `blob_file_number`, and reads its header. `blog_wal_file` is
+  // true for a blog-format WAL (blob_direct_write_v2), which keeps the WAL
+  // header and holds blob records next to the WAL's own records; false for a
+  // blob file. A blog WAL
+  // file has no blob footer to validate and may still be growing, so
+  // `skip_footer_validation` must be true for it (see MayGrow()). The reader
+  // reads no blob until FinishOpen() succeeds. On failure `*reader` is left
+  // empty.
+  static Status Open(const ImmutableOptions& immutable_options,
+                     const ReadOptions& read_options,
+                     const FileOptions& file_options, uint32_t column_family_id,
+                     HistogramImpl* blob_file_read_hist,
+                     uint64_t blob_file_number,
+                     const std::string& blob_file_path, bool blog_wal_file,
+                     const std::shared_ptr<IOTracer>& io_tracer,
+                     bool skip_footer_validation,
+                     std::unique_ptr<BlobFileReader>* reader);
+
+  // Between Open() and FinishOpen(): the BlobCompressionCompatibilityName the
+  // header declares for the file's compressed blob records, or empty if it
+  // declares none (always for a legacy blob file).
+  const std::string& GetDeclaredBlobCompressionName() const {
+    return declared_blob_compression_name_;
+  }
+
+  // Second step of opening a reader. `decoding_compression_manager` is the
+  // manager this reader decodes compressed blob records with, chosen by the
+  // caller; the reader does not look for one. It must resolve the name the
+  // header declares (through FindCompatibleCompressionManager()), and be null
+  // if the header declares none; otherwise the result is Corruption. Then
+  // validates the footer unless Open() was told to skip it. On failure the
+  // caller discards the reader.
+  Status FinishOpen(const ReadOptions& read_options,
+                    CompressionManager* decoding_compression_manager);
 
   BlobFileReader(const BlobFileReader&) = delete;
   BlobFileReader& operator=(const BlobFileReader&) = delete;
@@ -149,7 +201,28 @@ class BlobFileReader {
     assert(!is_blog_format_);
     return compression_type_;
   }
-  uint64_t GetFileSize() const { return file_size_; }
+  uint64_t GetFileSize() const {
+    return file_size_.load(std::memory_order_relaxed);
+  }
+
+  // True for a blog-format WAL (its header says so), which can be recycled.
+  bool IsBlogWal() const { return is_blog_wal_; }
+
+  // True for a blog-format reader opened without a footer: the file may still
+  // be appended to, so a blob past GetFileSize() may exist on disk already.
+  bool MayGrow() const { return is_blog_format_ && !has_footer_; }
+
+  // For a reader whose file may grow (MayGrow()): updates the size this
+  // reader bounds reads by to the file's current size, never shrinking it.
+  // Safe to call concurrently with reads through this reader.
+  //
+  // The size is only ever raised, which is sound because the file never
+  // shrinks below a byte that a reader may be asked for: a registered blog
+  // WAL file never shrinks below any byte a published BlobIndex references, and
+  // retirement (deletion or recycling) removes it from the registry and
+  // evicts its cached reader before the file is touched (see BlogFileRegistry
+  // for the legitimate shrinks).
+  Status RefreshFileSize(FileSystem* fs);
   uint8_t GetBlogSchemaVersion() const { return blog_schema_version_; }
   Slice GetBlogFileIdentity() const {
     return is_blog_format_
@@ -183,7 +256,7 @@ class BlobFileReader {
   static Status OpenFile(const ImmutableOptions& immutable_options,
                          const FileOptions& file_opts,
                          HistogramImpl* blob_file_read_hist,
-                         uint64_t blob_file_number,
+                         const std::string& blob_file_path, bool blog_wal_file,
                          const std::shared_ptr<IOTracer>& io_tracer,
                          uint64_t* file_size,
                          std::unique_ptr<RandomAccessFileReader>* file_reader,
@@ -192,11 +265,9 @@ class BlobFileReader {
   // Read and validate the file header. Detects blog format vs legacy format,
   // setting is_blog_format_ and related fields accordingly. For legacy format,
   // validates column_family_id and sets compression_type_. For blog format,
-  // resolves the per-file compatible compression manager needed by ReadFooter.
-  Status ReadHeader(
-      const ReadOptions& read_options, uint32_t column_family_id,
-      CompressionManager* configured_compression_manager,
-      std::shared_ptr<CompressionManager>* blog_compression_manager);
+  // records the declared blob compression manager name.
+  Status ReadHeader(const ReadOptions& read_options, uint32_t column_family_id,
+                    uint64_t blob_file_number);
 
   // Validate the file footer. For legacy format, reads and validates the
   // BlobLogFooter. For blog format, scans backward for the footer locator
@@ -204,7 +275,7 @@ class BlobFileReader {
   // decompressor based on footer properties.
   Status ReadFooter(
       const ReadOptions& read_options,
-      const std::shared_ptr<CompressionManager>& blog_compression_manager);
+      const std::shared_ptr<CompressionManager>& blob_compression_manager);
 
   using Buffer = std::unique_ptr<char[]>;
 
@@ -233,15 +304,26 @@ class BlobFileReader {
                                        std::unique_ptr<BlobContents>* result);
 
   std::unique_ptr<RandomAccessFileReader> file_reader_;
-  uint64_t file_size_;
+  // Grows through RefreshFileSize() while readers use it, hence atomic. Never
+  // above a size the file had and never decreases, but the file may later
+  // shrink below it (a recycled WAL's old tail trimmed at close), never below
+  // a byte a published BlobIndex references; see RefreshFileSize().
+  std::atomic<uint64_t> file_size_;
+  // Set by Open() and consumed by FinishOpen().
+  std::string declared_blob_compression_name_;
   CompressionType compression_type_ = kNoCompression;
   std::shared_ptr<Decompressor> decompressor_;
   SystemClock* clock_;
   Statistics* statistics_;
   // False when the reader was opened before the blob file footer was written.
   bool has_footer_;
+  // Set by Open() unless it skipped footer validation; FinishOpen() then
+  // validates the footer.
+  bool validate_footer_ = false;
   // True when the file uses blog format instead of legacy blob log format.
   bool is_blog_format_ = false;
+  // True for a blog-format WAL, which can be recycled.
+  bool is_blog_wal_ = false;
   uint8_t blog_schema_version_ = kLegacyBlobFileSchemaVersion;
   // For blog format: fields from the file header used for record checksum
   // verification and footer validation.

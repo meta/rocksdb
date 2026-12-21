@@ -75,12 +75,11 @@ bool WBWIMemTable::GetImpl(const LookupKey& key, std::string* value,
   (void)immutable_memtable;
   (void)timestamp;
   (void)columns;
+  // This memtable holds no blob indexes (see the value type assertions
+  // below), so blob_fetcher is unused.
   (void)blob_fetcher;
   assert(immutable_memtable);
   assert(!timestamp);  // TODO: support UDT
-  // IngestWriteBatchWithIndex() is rejected while any live column family has
-  // blob direct write enabled, so WBWI should never need blob resolution.
-  assert(blob_fetcher == nullptr);
   assert(assigned_seqno_.upper_bound != kMaxSequenceNumber);
   assert(assigned_seqno_.lower_bound != kMaxSequenceNumber);
   // WBWI does not support DeleteRange yet.
@@ -187,12 +186,8 @@ void WBWIMemTable::MultiGet(const ReadOptions& read_options,
                             bool immutable_memtable,
                             const BlobFetcher* blob_fetcher) {
   (void)immutable_memtable;
-  (void)blob_fetcher;
   // Should only be used as immutable memtable.
   assert(immutable_memtable);
-  // IngestWriteBatchWithIndex() is rejected while any live column family has
-  // blob direct write enabled, so WBWI should never need blob resolution.
-  assert(blob_fetcher == nullptr);
   // TODO: reuse the InternalIterator created in Get().
   for (auto iter = range->begin(); iter != range->end(); ++iter) {
     SequenceNumber dummy_seq = 0;
@@ -200,7 +195,7 @@ void WBWIMemTable::MultiGet(const ReadOptions& read_options,
         *iter->lkey, iter->value ? iter->value->GetSelf() : nullptr,
         iter->columns, iter->timestamp, iter->s, &(iter->merge_context),
         &(iter->max_covering_tombstone_seq), &dummy_seq, read_options, true,
-        callback, nullptr, true, /*blob_fetcher=*/nullptr,
+        callback, nullptr, true, blob_fetcher,
         callback != nullptr && callback->GetMetadataReadBounds() != nullptr
             ? &iter->newer_version_present
             : nullptr);

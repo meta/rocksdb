@@ -41,6 +41,7 @@ class LegacyWalReaderImpl final : public WalReader {
   bool IsEOF() override;
   uint64_t GetLogNumber() const override;
   log::Reader::Reporter* GetReporter() const override;
+  Slice GetBlobCompressionCompatibilityName() const override { return Slice(); }
 
  private:
   friend class WalReaderOpenState;

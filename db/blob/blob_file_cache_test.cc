@@ -116,7 +116,7 @@ void WriteBlogBlobFile(const ImmutableOptions& immutable_options,
   uint64_t blob_offset = 0;
   ASSERT_OK(blog_writer.AddBlobRecord(WriteOptions(), "blob", kNoCompression,
                                       &blob_offset,
-                                      /*uncompressed_size=*/4));
+                                      /*uncompressed_size=*/4, /*flush=*/true));
 
   ASSERT_OK(
       blog_writer.WriteFooter(WriteOptions(), BlogFileFooterProperties{}));

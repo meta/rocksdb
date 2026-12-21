@@ -158,6 +158,37 @@ TEST_F(WideColumnSerializationTest, SerializeOutOfOrderError) {
       WideColumnSerialization::Serialize(columns, output).IsCorruption());
 }
 
+// ValidateSorted() returns what Serialize() returns, without reading values:
+// sizes over the limits are given as Slices whose bytes are never read.
+TEST_F(WideColumnSerializationTest, ValidateSortedMatchesSerialize) {
+  const char byte = 'x';
+  const size_t over_limit = size_t{std::numeric_limits<uint32_t>::max()} + 1;
+  const Slice huge(&byte, over_limit);
+  const std::vector<WideColumns> cases{
+      {},
+      {{"a", "1"}, {"b", "2"}},
+      {{"a", "1"}, {"a", "2"}},
+      {{"b", "1"}, {"a", "2"}},
+      {{"a", "1"}, {huge, "2"}},
+      {{"a", huge}, {"b", "2"}},
+  };
+  for (size_t i = 0; i < cases.size(); ++i) {
+    SCOPED_TRACE("case " + std::to_string(i));
+    std::string output;
+    const Status expected =
+        WideColumnSerialization::Serialize(cases[i], output);
+    const Status actual = WideColumnSerialization::ValidateSorted(cases[i]);
+    ASSERT_EQ(actual.code(), expected.code());
+    ASSERT_EQ(actual.ToString(), expected.ToString());
+  }
+  // Each value is within its limit, the entity is not.
+  const Slice large(&byte, size_t{std::numeric_limits<uint32_t>::max()} / 2);
+  ASSERT_EQ(
+      WideColumnSerialization::ValidateSorted({{"a", large}, {"b", large}})
+          .code(),
+      Status::Code::kInvalidArgument);
+}
+
 TEST_F(WideColumnSerializationTest, DeserializeVersionError) {
   // Can't decode version
 

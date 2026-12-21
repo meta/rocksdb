@@ -29,6 +29,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+struct BlogBlobWriteRequest;
+
 class WriteThread {
  public:
   enum State : uint8_t {
@@ -154,6 +156,13 @@ class WriteThread {
     Writer* link_newer;  // lazy, read/write only before linking, or as leader
 
     bool ingest_wbwi = false;
+    // Set when the group leader may write large values of this writer into
+    // the WAL as blob records (blob_direct_write_v2) and then point `batch` at
+    // a batch referencing them. Owned by the writing thread.
+    BlogBlobWriteRequest* blog_blob_write_request;
+    // Bytes of this write that are not in `batch` yet because the leader
+    // builds it later (deferred ops); counted towards the group size.
+    size_t deferred_bytes;
 
     Writer()
         : batch(nullptr),
@@ -177,7 +186,10 @@ class WriteThread {
           write_group(nullptr),
           sequence(kMaxSequenceNumber),
           link_older(nullptr),
-          link_newer(nullptr) {}
+          link_newer(nullptr),
+          ingest_wbwi(false),
+          blog_blob_write_request(nullptr),
+          deferred_bytes(0) {}
 
     Writer(const WriteOptions& write_options, WriteBatch* _batch,
            WriteCallback* _callback, UserWriteCallback* _user_write_cb,
@@ -209,7 +221,9 @@ class WriteThread {
           sequence(kMaxSequenceNumber),
           link_older(nullptr),
           link_newer(nullptr),
-          ingest_wbwi(_ingest_wbwi) {}
+          ingest_wbwi(_ingest_wbwi),
+          blog_blob_write_request(nullptr),
+          deferred_bytes(0) {}
 
     // No copying allowed
     Writer(const Writer&) = delete;
@@ -225,6 +239,10 @@ class WriteThread {
       status.PermitUncheckedError();
       callback_status.PermitUncheckedError();
     }
+
+    // Bytes this writer contributes to a write group's size: its batch plus
+    // its deferred bytes.
+    size_t GroupSizeBytes() const;
 
     bool CheckCallback(DB* db) {
       if (callback != nullptr) {

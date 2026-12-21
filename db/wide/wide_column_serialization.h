@@ -131,6 +131,11 @@ class WideColumnSerialization {
   // Serialize columns using version 1 format (no blob support)
   static Status Serialize(const WideColumns& columns, std::string& output);
 
+  // Returns the status Serialize() returns for `columns`, which must be sorted
+  // by name, without serializing them, or InvalidArgument if the result would
+  // exceed the entity size limit.
+  static Status ValidateSorted(const WideColumns& columns);
+
   // Returns the exact number of bytes Serialize() would produce for `columns`
   // (the version 1 serialized size), computed without allocating.
   static size_t SerializedSizeV1(const WideColumns& columns);

@@ -49,6 +49,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "db/blob/blob_index.h"
+#include "db/blog_wal_reader.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
@@ -1118,6 +1120,14 @@ Status WriteBatchInternal::PutEntity(WriteBatch* b, uint32_t column_family_id,
   }
 
   return PutEntitySerialized(b, column_family_id, key, entity);
+}
+
+Status WriteBatchInternal::ValidatePutEntity(
+    const Slice& key, const WideColumns& sorted_columns) {
+  if (key.size() > kMaxWriteBatchKeySize) {
+    return Status::InvalidArgument("key is too large");
+  }
+  return WideColumnSerialization::ValidateSorted(sorted_columns);
 }
 
 Status WriteBatchInternal::PutEntitySerialized(WriteBatch* b,
@@ -2303,6 +2313,42 @@ class MemTableInserter : public WriteBatch::Handler {
     return true;
   }
 
+  // With blob_direct_write_v2, replayed blob references (a value that does
+  // not decode in full has none) must name the WAL they are replayed from or
+  // be inlined. Any other is left by blob direct write (v1), whose files the
+  // MANIFEST lists only after a clean close.
+  Status CheckReplayedBlobReferences(ValueType value_type,
+                                     const Slice& value) const {
+    const auto check = [this](const BlobIndex& blob_index) {
+      if (blob_index.IsInlined() ||
+          NamesWal(blob_index, recovering_log_number_)) {
+        return Status::OK();
+      }
+      return Status::NotSupported(
+          "WAL holds blob direct write (enable_blob_direct_write) references "
+          "not registered in the MANIFEST; reopen with "
+          "enable_blob_direct_write and close cleanly before enabling "
+          "blob_direct_write_v2");
+    };
+    BlobIndex blob_index;
+    WideColumns columns;
+    std::vector<std::pair<size_t, BlobIndex>> blob_columns;
+    Status s = value_type == kTypeWideColumnEntity
+                   ? DecodeEntityBlobColumns(value, &columns, &blob_columns)
+                   : blob_index.DecodeFrom(value);
+    if (!s.ok()) {
+      // A value that does not decode is replayed as written.
+      return Status::OK();
+    }
+    if (value_type != kTypeWideColumnEntity) {
+      return check(blob_index);
+    }
+    for (size_t i = 0; s.ok() && i < blob_columns.size(); ++i) {
+      s = check(blob_columns[i].second);
+    }
+    return s;
+  }
+
   template <typename RebuildTxnOp>
   Status PutCFImpl(uint32_t column_family_id, const Slice& key,
                    const Slice& value, ValueType value_type,
@@ -2333,6 +2379,14 @@ class MemTableInserter : public WriteBatch::Handler {
       return ret_status;
     }
     assert(ret_status.ok());
+    if (UNLIKELY(recovering_log_number_ != 0) &&
+        (value_type == kTypeBlobIndex || value_type == kTypeWideColumnEntity) &&
+        db_ != nullptr && db_->immutable_db_options().blob_direct_write_v2) {
+      ret_status = CheckReplayedBlobReferences(value_type, value);
+      if (!ret_status.ok()) {
+        return ret_status;
+      }
+    }
 
     MemTable* mem = cf_mems_->GetMemTable();
     auto* moptions = mem->GetImmutableMemTableOptions();

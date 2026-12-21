@@ -94,6 +94,10 @@ class WriteBatchInternal {
 
   static Status PutEntity(WriteBatch* batch, uint32_t column_family_id,
                           const Slice& key, const WideColumns& columns);
+  // Returns the status PutEntity() returns for `key` and `sorted_columns`
+  // (sorted by name), without building the entity.
+  static Status ValidatePutEntity(const Slice& key,
+                                  const WideColumns& sorted_columns);
 
   // Appends an already-serialized wide-column entity. This is used by
   // WriteBatch handlers that need to preserve the original entity bytes
@@ -258,6 +262,9 @@ class WriteBatchInternal {
 
   static void SetDefaultColumnFamilyTimestampSize(WriteBatch* wb,
                                                   size_t default_cf_ts_sz);
+  static size_t GetDefaultColumnFamilyTimestampSize(const WriteBatch& wb) {
+    return wb.default_cf_ts_sz_;
+  }
 
   static std::tuple<Status, uint32_t, size_t> GetColumnFamilyIdAndTimestampSize(
       WriteBatch* b, ColumnFamilyHandle* column_family);

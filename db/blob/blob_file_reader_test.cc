@@ -5,6 +5,7 @@
 
 #include "db/blob/blob_file_reader.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <functional>
@@ -17,6 +18,7 @@
 #include "db/blob/blob_log_writer.h"
 #include "db/blog/blog_format.h"
 #include "db/blog/blog_writer.h"
+#include "db/blog_wal_writer.h"
 #include "env/composite_env_wrapper.h"
 #include "env/mock_env.h"
 #include "file/file_prefetch_buffer.h"
@@ -40,6 +42,12 @@
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
+
+std::string TestBlobFilePath(const ImmutableOptions& immutable_options,
+                             uint64_t blob_file_number) {
+  return BlobFileName(immutable_options.cf_paths.front().path,
+                      blob_file_number);
+}
 
 class CustomBlogCompressionManager : public CompressionManager {
  public:
@@ -137,7 +145,7 @@ void WriteBlobFile(const ImmutableOptions& immutable_options,
   assert(num == blob_sizes.size());
 
   const std::string blob_file_path =
-      BlobFileName(immutable_options.cf_paths.front().path, blob_file_number);
+      TestBlobFilePath(immutable_options, blob_file_number);
   std::unique_ptr<FSWritableFile> file;
   ASSERT_OK(NewWritableFile(immutable_options.fs.get(), blob_file_path, &file,
                             FileOptions()));
@@ -234,7 +242,7 @@ void WriteBlogBlobFile(
   assert(num == blob_sizes.size());
 
   const std::string blob_file_path =
-      BlobFileName(immutable_options.cf_paths.front().path, blob_file_number);
+      TestBlobFilePath(immutable_options, blob_file_number);
 
   std::unique_ptr<FSWritableFile> file;
   ASSERT_OK(NewWritableFile(immutable_options.fs.get(), blob_file_path, &file,
@@ -257,7 +265,7 @@ void WriteBlogBlobFile(
     compressor = manager_to_use->GetCompressor({}, compression);
     ASSERT_NE(compressor, nullptr);
     compressor_wa = compressor->ObtainWorkingArea();
-    blog_header.SetProperty(kBlogPropCompressionCompatibilityName,
+    blog_header.SetProperty(kBlogPropBlobCompressionCompatibilityName,
                             manager_to_use->CompatibilityName());
   }
 
@@ -281,7 +289,7 @@ void WriteBlogBlobFile(
 
     ASSERT_OK(blog_writer.AddBlobRecord(WriteOptions(), blob_to_write,
                                         actual_type, &blob_offsets[i],
-                                        blobs[i].size()));
+                                        blobs[i].size(), /*flush=*/true));
     blob_sizes[i] = blob_to_write.size();
   }
 
@@ -557,7 +565,9 @@ TEST_F(BlobFileReaderTest, CreateReaderAndGetBlob) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   // Make sure the blob can be retrieved with and without checksum verification
   read_options.verify_checksums = false;
@@ -852,8 +862,9 @@ TEST_F(BlobFileReaderTest, CreateReaderUsesOpenedFileSizeWhenPathSizeIsStale) {
   read_options.verify_checksums = false;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      /*blob_file_read_hist=*/nullptr, blob_file_number, nullptr /*IOTracer*/,
-      &reader));
+      /*blob_file_read_hist=*/nullptr, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
   ASSERT_NE(reader, nullptr);
 
   std::unique_ptr<BlobContents> value;
@@ -909,8 +920,9 @@ TEST_F(BlobFileReaderTest,
   read_options.verify_checksums = false;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      /*blob_file_read_hist=*/nullptr, blob_file_number, nullptr /*IOTracer*/,
-      &reader));
+      /*blob_file_read_hist=*/nullptr, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
   ASSERT_NE(reader, nullptr);
 
   std::unique_ptr<BlobContents> value;
@@ -963,8 +975,9 @@ TEST_F(BlobFileReaderTest, CreateReaderPropagatesOpenedFileSizeError) {
   ReadOptions read_options;
   Status s = BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      /*blob_file_read_hist=*/nullptr, blob_file_number, nullptr /*IOTracer*/,
-      &reader);
+      /*blob_file_read_hist=*/nullptr, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader);
   ASSERT_TRUE(s.IsIOError());
   ASSERT_EQ(reader, nullptr);
 }
@@ -1012,8 +1025,9 @@ TEST_F(
   ReadOptions read_options;
   Status s = BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      /*blob_file_read_hist=*/nullptr, blob_file_number, nullptr /*IOTracer*/,
-      &reader);
+      /*blob_file_read_hist=*/nullptr, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader);
   ASSERT_TRUE(s.IsIOError());
   ASSERT_EQ(reader, nullptr);
 }
@@ -1039,7 +1053,7 @@ TEST_F(BlobFileReaderTest, Malformed) {
     constexpr ExpirationRange expiration_range;
 
     const std::string blob_file_path =
-        BlobFileName(immutable_options.cf_paths.front().path, blob_file_number);
+        TestBlobFilePath(immutable_options, blob_file_number);
 
     std::unique_ptr<FSWritableFile> file;
     ASSERT_OK(NewWritableFile(immutable_options.fs.get(), blob_file_path, &file,
@@ -1067,10 +1081,11 @@ TEST_F(BlobFileReaderTest, Malformed) {
 
   std::unique_ptr<BlobFileReader> reader;
   const ReadOptions read_options;
-  ASSERT_TRUE(BlobFileReader::Create(immutable_options, read_options,
-                                     FileOptions(), column_family_id,
-                                     blob_file_read_hist, blob_file_number,
-                                     nullptr /*IOTracer*/, &reader)
+  ASSERT_TRUE(BlobFileReader::Create(
+                  immutable_options, read_options, FileOptions(),
+                  column_family_id, blob_file_read_hist, blob_file_number,
+                  TestBlobFilePath(immutable_options, blob_file_number),
+                  nullptr /*IOTracer*/, &reader)
                   .IsCorruption());
 }
 
@@ -1101,10 +1116,11 @@ TEST_F(BlobFileReaderTest, TTL) {
 
   std::unique_ptr<BlobFileReader> reader;
   const ReadOptions read_options;
-  ASSERT_TRUE(BlobFileReader::Create(immutable_options, read_options,
-                                     FileOptions(), column_family_id,
-                                     blob_file_read_hist, blob_file_number,
-                                     nullptr /*IOTracer*/, &reader)
+  ASSERT_TRUE(BlobFileReader::Create(
+                  immutable_options, read_options, FileOptions(),
+                  column_family_id, blob_file_read_hist, blob_file_number,
+                  TestBlobFilePath(immutable_options, blob_file_number),
+                  nullptr /*IOTracer*/, &reader)
                   .IsCorruption());
 }
 
@@ -1140,10 +1156,11 @@ TEST_F(BlobFileReaderTest, ExpirationRangeInHeader) {
 
   std::unique_ptr<BlobFileReader> reader;
   const ReadOptions read_options;
-  ASSERT_TRUE(BlobFileReader::Create(immutable_options, read_options,
-                                     FileOptions(), column_family_id,
-                                     blob_file_read_hist, blob_file_number,
-                                     nullptr /*IOTracer*/, &reader)
+  ASSERT_TRUE(BlobFileReader::Create(
+                  immutable_options, read_options, FileOptions(),
+                  column_family_id, blob_file_read_hist, blob_file_number,
+                  TestBlobFilePath(immutable_options, blob_file_number),
+                  nullptr /*IOTracer*/, &reader)
                   .IsCorruption());
 }
 
@@ -1179,10 +1196,11 @@ TEST_F(BlobFileReaderTest, ExpirationRangeInFooter) {
 
   std::unique_ptr<BlobFileReader> reader;
   const ReadOptions read_options;
-  ASSERT_TRUE(BlobFileReader::Create(immutable_options, read_options,
-                                     FileOptions(), column_family_id,
-                                     blob_file_read_hist, blob_file_number,
-                                     nullptr /*IOTracer*/, &reader)
+  ASSERT_TRUE(BlobFileReader::Create(
+                  immutable_options, read_options, FileOptions(),
+                  column_family_id, blob_file_read_hist, blob_file_number,
+                  TestBlobFilePath(immutable_options, blob_file_number),
+                  nullptr /*IOTracer*/, &reader)
                   .IsCorruption());
 }
 
@@ -1217,10 +1235,12 @@ TEST_F(BlobFileReaderTest, IncorrectColumnFamily) {
 
   constexpr uint32_t incorrect_column_family_id = 2;
   const ReadOptions read_options;
-  ASSERT_TRUE(BlobFileReader::Create(immutable_options, read_options,
-                                     FileOptions(), incorrect_column_family_id,
-                                     blob_file_read_hist, blob_file_number,
-                                     nullptr /*IOTracer*/, &reader)
+  ASSERT_TRUE(BlobFileReader::Create(
+                  immutable_options, read_options, FileOptions(),
+                  incorrect_column_family_id, blob_file_read_hist,
+                  blob_file_number,
+                  TestBlobFilePath(immutable_options, blob_file_number),
+                  nullptr /*IOTracer*/, &reader)
                   .IsCorruption());
 }
 
@@ -1254,7 +1274,9 @@ TEST_F(BlobFileReaderTest, BlobCRCError) {
   const ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   SyncPoint::GetInstance()->SetCallBack(
       "BlobFileReader::VerifyBlob:CheckBlobCRC", [](void* arg) {
@@ -1318,7 +1340,9 @@ TEST_F(BlobFileReaderTest, Compression) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   // Make sure the blob can be retrieved with and without checksum verification
   read_options.verify_checksums = false;
@@ -1392,7 +1416,9 @@ TEST_F(BlobFileReaderTest, UncompressionError) {
   const ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   SyncPoint::GetInstance()->SetCallBack(
       "BlobFileReader::UncompressBlobIfNeeded:TamperWithResult", [](void* arg) {
@@ -1483,7 +1509,9 @@ TEST_P(BlobFileReaderIOErrorTest, IOError) {
   const ReadOptions read_options;
   const Status s = BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader);
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader);
 
   const bool fail_during_create =
       (sync_point_ != "BlobFileReader::GetBlob:ReadFromFile");
@@ -1571,7 +1599,9 @@ TEST_P(BlobFileReaderDecodingErrorTest, DecodingError) {
   const ReadOptions read_options;
   const Status s = BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader);
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader);
 
   const bool fail_during_create =
       sync_point_ != "BlobFileReader::GetBlob:TamperWithResult";
@@ -1640,7 +1670,9 @@ TEST_F(BlobFileReaderTest, MultiGetBlobWithFailedValidation) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   // Enable checksum verification so adjustments are non-zero
   read_options.verify_checksums = true;
@@ -1720,7 +1752,9 @@ TEST_F(BlobFileReaderTest, BlogFormatGetBlob) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr /*IOTracer*/, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   // Test with and without checksum verification
   for (bool verify : {false, true}) {
@@ -1807,7 +1841,8 @@ TEST_F(BlobFileReaderTest, BlogFormatGetBlobWithNoncanonicalWriterFeatures) {
   read_options.verify_checksums = true;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number), nullptr, &reader));
 
   constexpr FilePrefetchBuffer* prefetch_buffer = nullptr;
   constexpr MemoryAllocator* allocator = nullptr;
@@ -1846,7 +1881,7 @@ TEST_F(BlobFileReaderTest, BlogFormatChecksumCorruption) {
 
   // Corrupt a byte in the blob payload
   const std::string blob_file_path =
-      BlobFileName(immutable_options.cf_paths.front().path, blob_file_number);
+      TestBlobFilePath(immutable_options, blob_file_number);
   {
     std::unique_ptr<FSRandomRWFile> rw_file;
     ASSERT_OK(mock_env_->GetFileSystem()->NewRandomRWFile(
@@ -1865,7 +1900,8 @@ TEST_F(BlobFileReaderTest, BlogFormatChecksumCorruption) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number), nullptr, &reader));
 
   // With checksum verification, the corruption should be detected
   read_options.verify_checksums = true;
@@ -1920,8 +1956,9 @@ TEST_F(BlobFileReaderTest, BlogFormatCustomCompressionManager) {
   read_options.verify_checksums = true;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr, compression_manager.get(),
-      &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number), nullptr,
+      compression_manager.get(), &reader));
 
   constexpr FilePrefetchBuffer* prefetch_buffer = nullptr;
   constexpr MemoryAllocator* allocator = nullptr;
@@ -1965,7 +2002,8 @@ TEST_F(BlobFileReaderTest, BlogFormatGetBlobRange) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr, &reader));
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number), nullptr, &reader));
 
   constexpr MemoryAllocator* allocator = nullptr;
   // Keys longer than the blob payload offset minus the legacy header prefix
@@ -2038,7 +2076,8 @@ TEST_F(BlobFileReaderTest, BlogFormatMalformedFooterLocatorRejected) {
   ReadOptions read_options;
   Status s = BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), column_family_id,
-      blob_file_read_hist, blob_file_number, nullptr, &reader);
+      blob_file_read_hist, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number), nullptr, &reader);
   ASSERT_TRUE(s.IsCorruption()) << s.ToString();
 }
 
@@ -2061,13 +2100,14 @@ TEST_F(BlobFileReaderTest, BlogFormatReservedFooterLocatorEntryNotSupported) {
                     offsets, sizes);
 
   std::unique_ptr<BlobFileReader> reader;
-  ASSERT_OK(BlobFileReader::Create(immutable_options, ReadOptions(),
-                                   FileOptions(), 1, nullptr, blob_file_number,
-                                   nullptr, &reader));
+  ASSERT_OK(BlobFileReader::Create(
+      immutable_options, ReadOptions(), FileOptions(), 1, nullptr,
+      blob_file_number, TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr, &reader));
   reader.reset();
 
   const std::string path =
-      BlobFileName(options.cf_paths.front().path, blob_file_number);
+      TestBlobFilePath(immutable_options, blob_file_number);
   std::string contents;
   ASSERT_OK(ReadFileToString(mock_env_.get(), path, &contents));
   BlogFileHeader header;
@@ -2098,9 +2138,10 @@ TEST_F(BlobFileReaderTest, BlogFormatReservedFooterLocatorEntryNotSupported) {
     std::string edited = contents;
     edited[payload_offset] = lossless_cast<char>(reserved_type);
     ASSERT_OK(WriteStringToFile(mock_env_.get(), edited, path));
-    const Status s =
-        BlobFileReader::Create(immutable_options, ReadOptions(), FileOptions(),
-                               1, nullptr, blob_file_number, nullptr, &reader);
+    const Status s = BlobFileReader::Create(
+        immutable_options, ReadOptions(), FileOptions(), 1, nullptr,
+        blob_file_number, TestBlobFilePath(immutable_options, blob_file_number),
+        nullptr, &reader);
     ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
     ASSERT_EQ(reader, nullptr);
   }
@@ -2141,17 +2182,19 @@ TEST_F(BlobFileReaderTest, VerifyAgainstManifestMetadata) {
   ReadOptions read_options;
 
   std::unique_ptr<BlobFileReader> legacy_reader;
-  ASSERT_OK(BlobFileReader::Create(immutable_options, read_options,
-                                   FileOptions(), column_family_id,
-                                   blob_file_read_hist, legacy_file_number,
-                                   nullptr /*IOTracer*/, &legacy_reader));
+  ASSERT_OK(BlobFileReader::Create(
+      immutable_options, read_options, FileOptions(), column_family_id,
+      blob_file_read_hist, legacy_file_number,
+      TestBlobFilePath(immutable_options, legacy_file_number),
+      nullptr /*IOTracer*/, &legacy_reader));
   ASSERT_FALSE(legacy_reader->IsBlogFormat());
 
   std::unique_ptr<BlobFileReader> blog_reader;
-  ASSERT_OK(BlobFileReader::Create(immutable_options, read_options,
-                                   FileOptions(), column_family_id,
-                                   blob_file_read_hist, blog_file_number,
-                                   nullptr /*IOTracer*/, &blog_reader));
+  ASSERT_OK(BlobFileReader::Create(
+      immutable_options, read_options, FileOptions(), column_family_id,
+      blob_file_read_hist, blog_file_number,
+      TestBlobFilePath(immutable_options, blog_file_number),
+      nullptr /*IOTracer*/, &blog_reader));
   ASSERT_TRUE(blog_reader->IsBlogFormat());
 
   const uint64_t legacy_size = legacy_reader->GetFileSize();
@@ -2260,7 +2303,7 @@ TEST_F(BlobFileReaderTest, BlogFormatReferenceOutsideFileIsCorruption) {
                     blob_offsets, blob_sizes);
 
   const std::string blob_file_path =
-      BlobFileName(immutable_options.cf_paths.front().path, blob_file_number);
+      TestBlobFilePath(immutable_options, blob_file_number);
   uint64_t file_size = 0;
   ASSERT_OK(immutable_options.fs->GetFileSize(blob_file_path, IOOptions(),
                                               &file_size, /*dbg=*/nullptr));
@@ -2269,8 +2312,9 @@ TEST_F(BlobFileReaderTest, BlogFormatReferenceOutsideFileIsCorruption) {
   ReadOptions read_options;
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, FileOptions(), /*column_family_id=*/1,
-      /*blob_file_read_hist=*/nullptr, blob_file_number, nullptr /*IOTracer*/,
-      &reader));
+      /*blob_file_read_hist=*/nullptr, blob_file_number,
+      TestBlobFilePath(immutable_options, blob_file_number),
+      nullptr /*IOTracer*/, &reader));
 
   struct OutOfRangeCase {
     const char* name;
@@ -2385,6 +2429,7 @@ TEST_F(BlobFileReaderTest, BlogFormatStaleShortFileViewIsCorruption) {
   ASSERT_OK(BlobFileReader::Create(
       read_immutable_options, read_options, FileOptions(),
       /*column_family_id=*/1, /*blob_file_read_hist=*/nullptr, blob_file_number,
+      TestBlobFilePath(read_immutable_options, blob_file_number),
       nullptr /*IOTracer*/, /*skip_footer_validation=*/true, &reader));
 
   // The first blob is fully inside the frozen view and still reads back.
@@ -2404,6 +2449,361 @@ TEST_F(BlobFileReaderTest, BlogFormatStaleShortFileViewIsCorruption) {
       /*prefetch_buffer=*/nullptr, /*allocator=*/nullptr, &value,
       /*bytes_read=*/nullptr);
   ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+}
+
+// A blob_direct_write_v2 blog WAL read as a blob file: no footer,
+// full-format blob records next to WriteBatch records, and a size refreshed
+// while the file grows.
+TEST_F(BlobFileReaderTest, ReadsBlobsFromBlogWal) {
+  const std::string wal_dir =
+      test::PerThreadDBPath(mock_env_.get(), "BlobFileReaderTest_BlogWal");
+  ASSERT_OK(mock_env_->CreateDirIfMissing(wal_dir));
+  Options options;
+  options.env = mock_env_.get();
+  options.wal_dir = wal_dir;
+  options.cf_paths.emplace_back(wal_dir + "/cf_path_unused", 0);
+  ImmutableOptions immutable_options(options);
+  constexpr uint64_t kLogNumber = 9;
+  const std::string path = LogFileName(wal_dir, kLogNumber);
+
+  std::unique_ptr<WritableFileWriter> file_writer;
+  ASSERT_OK(WritableFileWriter::Create(mock_env_->GetFileSystem(), path,
+                                       FileOptions(), &file_writer, nullptr));
+  BlogWalWriter wal_writer(std::move(file_writer), kLogNumber,
+                           /*is_recycled=*/false, /*manual_flush=*/false,
+                           kNoCompression, /*use_streaming_compression=*/false,
+                           /*track_and_verify_wals=*/false,
+                           /*blob_records=*/true,
+                           /*blob_compression_compatibility_name=*/"", kXXH3,
+                           "db-id", "session-id", "host-id",
+                           /*creation_time=*/0);
+  const WriteOptions wo;
+  ASSERT_OK(wal_writer.WriteFileStart(wo, PredecessorWALInfo()));
+  const std::vector<std::string> blobs = {std::string(100, 'a'),
+                                          std::string(3000, 'b')};
+  std::vector<uint64_t> offsets(blobs.size());
+  std::vector<uint64_t> sizes(blobs.size());
+  std::vector<CompressionType> types(blobs.size());
+  auto write_preamble = [&](size_t i) {
+    ASSERT_OK(wal_writer.AddPreambleStartRecord(wo));
+    ASSERT_OK(wal_writer.AddBlobRecord(wo, blobs[i], /*compressor=*/nullptr,
+                                       /*working_area=*/nullptr, &offsets[i],
+                                       &sizes[i], &types[i]));
+    ASSERT_OK(wal_writer.AddRecord(wo, "batch", /*first_sequence=*/i + 1,
+                                   /*num_sequences=*/1));
+  };
+  write_preamble(0);
+
+  std::unique_ptr<BlobFileReader> reader;
+  ReadOptions read_options;
+  ASSERT_OK(BlobFileReader::Create(
+      immutable_options, read_options, FileOptions(), /*column_family_id=*/1,
+      /*blob_file_read_hist=*/nullptr, kLogNumber,
+      LogFileName(wal_dir, kLogNumber), /*blog_wal_file=*/true,
+      /*io_tracer=*/nullptr, /*decoding_compression_manager=*/nullptr,
+      /*skip_footer_validation=*/true, &reader));
+  ASSERT_TRUE(reader->IsBlogFormat());
+  ASSERT_TRUE(reader->MayGrow());
+
+  auto get_blob = [&](size_t i, bool verify_checksums) {
+    ReadOptions ro;
+    ro.verify_checksums = verify_checksums;
+    std::unique_ptr<BlobContents> value;
+    Status s = reader->GetBlob(ro, /*user_key=*/"", offsets[i], sizes[i],
+                               types[i], /*prefetch_buffer=*/nullptr,
+                               /*allocator=*/nullptr, &value,
+                               /*bytes_read=*/nullptr);
+    if (s.ok()) {
+      EXPECT_EQ(value->data(), blobs[i]);
+    }
+    return s;
+  };
+  ASSERT_OK(get_blob(0, /*verify_checksums=*/true));
+  ASSERT_OK(get_blob(0, /*verify_checksums=*/false));
+
+  // Appended after the reader opened: past its recorded size until refreshed.
+  write_preamble(1);
+  ASSERT_EQ(get_blob(1, /*verify_checksums=*/true).code(),
+            Status::Code::kCorruption);
+  ASSERT_OK(reader->RefreshFileSize(mock_env_->GetFileSystem().get()));
+  ASSERT_OK(get_blob(1, /*verify_checksums=*/true));
+  ASSERT_OK(get_blob(0, /*verify_checksums=*/true));
+
+  // A closed WAL has a WAL footer, not a blob footer; reads skip it alike.
+  ASSERT_OK(wal_writer.Close(wo));
+  reader.reset();
+  ASSERT_OK(BlobFileReader::Create(
+      immutable_options, read_options, FileOptions(), /*column_family_id=*/1,
+      /*blob_file_read_hist=*/nullptr, kLogNumber,
+      LogFileName(wal_dir, kLogNumber), /*blog_wal_file=*/true,
+      /*io_tracer=*/nullptr, /*decoding_compression_manager=*/nullptr,
+      /*skip_footer_validation=*/true, &reader));
+  ASSERT_OK(get_blob(0, /*verify_checksums=*/true));
+  ASSERT_OK(get_blob(1, /*verify_checksums=*/true));
+
+  // The header belongs to WAL kLogNumber: under another number the file is a
+  // different incarnation.
+  ASSERT_OK(mock_env_->RenameFile(path, LogFileName(wal_dir, kLogNumber + 1)));
+  reader.reset();
+  ASSERT_EQ(
+      BlobFileReader::Create(immutable_options, read_options, FileOptions(),
+                             /*column_family_id=*/1,
+                             /*blob_file_read_hist=*/nullptr, kLogNumber + 1,
+                             LogFileName(wal_dir, kLogNumber + 1),
+                             /*blog_wal_file=*/true,
+                             /*io_tracer=*/nullptr,
+                             /*decoding_compression_manager=*/nullptr,
+                             /*skip_footer_validation=*/true, &reader)
+          .code(),
+      Status::Code::kCorruption);
+}
+
+// A reader decodes with the compression manager it is given and does not look
+// for one: the given manager must resolve the BlobCompressionCompatibilityName
+// the header declares, and be absent if it declares none, or the open fails
+// with Corruption instead of decoding with it. The check is the same for a
+// blog WAL and for a blog blob file.
+TEST_F(BlobFileReaderTest, DecodingCompressionManagerMustResolveDeclaredName) {
+  if (!test::CompressorCustomAlg<kCustomCompression8A>::Supported()) {
+    ROCKSDB_GTEST_SKIP("Requires LZ4");
+    return;
+  }
+  const std::string wal_dir = test::PerThreadDBPath(
+      mock_env_.get(), "BlobFileReaderTest_DecodingCompressionManager");
+  ASSERT_OK(mock_env_->CreateDirIfMissing(wal_dir));
+  Options options;
+  options.env = mock_env_.get();
+  options.wal_dir = wal_dir;
+  options.cf_paths.emplace_back(wal_dir + "/cf_path", 0);
+  ASSERT_OK(mock_env_->CreateDirIfMissing(wal_dir + "/cf_path"));
+  ImmutableOptions immutable_options(options);
+  constexpr char kManagerName[] = "BlobFileReaderTestManager";
+  const std::shared_ptr<CompressionManager> matching =
+      std::make_shared<test::CustomAlgCompressionManager>(kManagerName);
+  const std::shared_ptr<CompressionManager> other =
+      std::make_shared<test::CustomAlgCompressionManager>("OtherManager");
+
+  // blog WAL 1 declares kManagerName, blog WAL 2 declares no blob compression
+  // manager; blob file 3 declares kManagerName (its blob is compressed by
+  // it), blob file 4 declares none.
+  const std::string blob(500, 'x');
+  std::array<uint64_t, 5> offsets{};
+  std::array<uint64_t, 5> sizes{};
+  std::array<CompressionType, 5> types{};
+  for (uint64_t log_number : {1, 2}) {
+    std::unique_ptr<WritableFileWriter> file_writer;
+    ASSERT_OK(WritableFileWriter::Create(mock_env_->GetFileSystem(),
+                                         LogFileName(wal_dir, log_number),
+                                         FileOptions(), &file_writer, nullptr));
+    BlogWalWriter wal_writer(
+        std::move(file_writer), log_number, /*is_recycled=*/false,
+        /*manual_flush=*/false, kNoCompression,
+        /*use_streaming_compression=*/false,
+        /*track_and_verify_wals=*/false, /*blob_records=*/true,
+        log_number == 1 ? kManagerName : "", kXXH3, "db-id", "session-id",
+        "host-id",
+        /*creation_time=*/0);
+    const WriteOptions wo;
+    ASSERT_OK(wal_writer.WriteFileStart(wo, PredecessorWALInfo()));
+    ASSERT_OK(wal_writer.AddPreambleStartRecord(wo));
+    ASSERT_OK(wal_writer.AddBlobRecord(
+        wo, blob, /*compressor=*/nullptr, /*working_area=*/nullptr,
+        &offsets[log_number], &sizes[log_number], &types[log_number]));
+    ASSERT_OK(wal_writer.AddRecord(wo, "batch", /*first_sequence=*/1,
+                                   /*num_sequences=*/1));
+    ASSERT_OK(wal_writer.Close(wo));
+  }
+  for (uint64_t blob_file_number : {3, 4}) {
+    const bool compressed = blob_file_number == 3;
+    std::vector<uint64_t> blob_offsets(1);
+    std::vector<uint64_t> blob_sizes(1);
+    WriteBlogBlobFile(immutable_options, blob_file_number, {blob},
+                      compressed ? kCustomCompression8A : kNoCompression,
+                      blob_offsets, blob_sizes,
+                      compressed ? matching : nullptr);
+    offsets[blob_file_number] = blob_offsets[0];
+    sizes[blob_file_number] = blob_sizes[0];
+    types[blob_file_number] =
+        compressed ? kCustomCompression8A : kNoCompression;
+  }
+
+  struct Case {
+    uint64_t file_number;
+    CompressionManager* given;
+    bool ok;
+  };
+  for (const Case& c :
+       {Case{1, matching.get(), true}, Case{1, nullptr, false},
+        Case{1, other.get(), false}, Case{2, nullptr, true},
+        Case{2, matching.get(), false}, Case{3, matching.get(), true},
+        Case{3, nullptr, false}, Case{3, other.get(), false},
+        Case{4, nullptr, true}, Case{4, matching.get(), false}}) {
+    const bool blog_wal_file = c.file_number <= 2;
+    SCOPED_TRACE("file=" + std::to_string(c.file_number) + " given=" +
+                 (c.given != nullptr ? c.given->CompatibilityName() : "none"));
+    std::unique_ptr<BlobFileReader> reader;
+    const Status s = BlobFileReader::Create(
+        immutable_options, ReadOptions(), FileOptions(),
+        /*column_family_id=*/1, /*blob_file_read_hist=*/nullptr, c.file_number,
+        blog_wal_file ? LogFileName(wal_dir, c.file_number)
+                      : TestBlobFilePath(immutable_options, c.file_number),
+        blog_wal_file, /*io_tracer=*/nullptr, c.given,
+        /*skip_footer_validation=*/blog_wal_file, &reader);
+    if (!c.ok) {
+      ASSERT_EQ(s.code(), Status::Code::kCorruption) << s.ToString();
+      ASSERT_EQ(reader, nullptr);
+      continue;
+    }
+    ASSERT_OK(s);
+    ASSERT_EQ(reader->IsBlogWal(), blog_wal_file);
+    std::unique_ptr<BlobContents> value;
+    ASSERT_OK(reader->GetBlob(ReadOptions(), /*user_key=*/"",
+                              offsets[c.file_number], sizes[c.file_number],
+                              types[c.file_number], /*prefetch_buffer=*/nullptr,
+                              /*allocator=*/nullptr, &value,
+                              /*bytes_read=*/nullptr));
+    ASSERT_EQ(value->data(), blob);
+  }
+}
+
+// A compressed blob record in a blog file whose header declares no blob
+// compression manager is corruption, even if a built-in decompressor could
+// decode it: GetBlob() and MultiGetBlob() agree with the sequential reader.
+// Writers never produce such a file, so the test removes the declaration
+// from a valid file, padding the header to keep every record in place.
+TEST_F(BlobFileReaderTest, CompressedBlobRequiresDeclaredManager) {
+  if (!Snappy_Supported()) {
+    ROCKSDB_GTEST_SKIP("Requires Snappy");
+    return;
+  }
+  const std::string dir = test::PerThreadDBPath(
+      mock_env_.get(), "BlobFileReaderTest_CompressedBlobRequiresManager");
+  ASSERT_OK(mock_env_->CreateDirIfMissing(dir));
+  Options options;
+  options.env = mock_env_.get();
+  options.wal_dir = dir;
+  options.cf_paths.emplace_back(dir, 0);
+  const ImmutableOptions immutable_options(options);
+  const std::shared_ptr<CompressionManager> manager =
+      GetBuiltinV2CompressionManager();
+  std::unique_ptr<Compressor> compressor =
+      manager->GetCompressor({}, kSnappyCompression);
+  Compressor::ManagedWorkingArea working_area = compressor->ObtainWorkingArea();
+  const std::string blob(10000, 'x');
+  GrowableBuffer compressed;
+  compressed.ResetForSize(((19 * blob.size()) >> 4) + 609);
+  CompressionType type = kNoCompression;
+  ASSERT_OK(compressor->CompressBlock(blob, compressed.data(),
+                                      &compressed.MutableSize(), &type,
+                                      &working_area));
+  ASSERT_EQ(type, kSnappyCompression);
+
+  // What the header declares when it is read.
+  enum class Declaration { kBlob, kNone, kNonBlobOnly, kUnresolvedNonBlobOnly };
+  const std::array<std::pair<Declaration, const char*>, 4> declarations{
+      {{Declaration::kBlob, "blob"},
+       {Declaration::kNone, "none"},
+       {Declaration::kNonBlobOnly, "non-blob only"},
+       {Declaration::kUnresolvedNonBlobOnly, "unresolved non-blob only"}}};
+  uint64_t number = 0;
+  for (bool wal : {false, true}) {
+    for (const auto& [declaration, declaration_name] : declarations) {
+      ++number;
+      SCOPED_TRACE("wal=" + std::to_string(wal) +
+                   " declaration=" + declaration_name);
+      const std::string path =
+          wal ? LogFileName(dir, number) : BlobFileName(dir, number);
+      std::unique_ptr<WritableFileWriter> file;
+      ASSERT_OK(WritableFileWriter::Create(mock_env_->GetFileSystem(), path,
+                                           FileOptions(), &file, nullptr));
+      BlogFileHeader header;
+      header.checksum_type = kXXH3;
+      header.compact_record_type =
+          wal ? kBlogWriteBatchRecord : kBlogBlobRecord;
+      if (wal) {
+        header.GenerateWalFromUniqueId("", "", number);
+      } else {
+        header.GenerateRandomFields();
+      }
+      if (declaration == Declaration::kNonBlobOnly) {
+        header.SetProperty(kBlogPropCompressionCompatibilityName,
+                           manager->CompatibilityName());
+      } else if (declaration == Declaration::kUnresolvedNonBlobOnly) {
+        header.SetProperty(kBlogPropCompressionCompatibilityName,
+                           "UnresolvedReaderTestManager");
+      }
+      header.SetProperty(kBlogPropBlobCompressionCompatibilityName,
+                         manager->CompatibilityName());
+      std::string written_header;
+      header.EncodeTo(&written_header);
+      BlogFileWriter writer(std::move(file), header,
+                            BlogUnspecifiedSizeRecords::kAllowed);
+      ASSERT_OK(writer.WriteHeader(WriteOptions()));
+      uint64_t offset = 0;
+      ASSERT_OK(writer.AddBlobRecord(WriteOptions(), compressed.AsSlice(), type,
+                                     &offset, blob.size(),
+                                     /*flush=*/true));
+      if (!wal) {
+        ASSERT_OK(
+            writer.WriteFooter(WriteOptions(), BlogFileFooterProperties{}));
+      }
+      ASSERT_OK(writer.Close(WriteOptions()));
+      if (declaration != Declaration::kBlob) {
+        auto& props = header.required_properties;
+        props.erase(
+            std::remove_if(props.begin(), props.end(),
+                           [](const std::pair<std::string, std::string>& p) {
+                             return p.first ==
+                                    kBlogPropBlobCompressionCompatibilityName;
+                           }),
+            props.end());
+        std::string contents;
+        ASSERT_OK(ReadFileToString(mock_env_.get(), path, &contents));
+        std::string edited;
+        header.EncodeTo(&edited);
+        ASSERT_LE(edited.size(), written_header.size());
+        edited.resize(written_header.size(), '\0');
+        edited.append(contents, written_header.size(), std::string::npos);
+        ASSERT_OK(WriteStringToFile(mock_env_.get(), edited, path));
+      }
+
+      std::unique_ptr<BlobFileReader> reader;
+      ASSERT_OK(BlobFileReader::Create(
+          immutable_options, ReadOptions(), FileOptions(),
+          /*column_family_id=*/0, /*blob_file_read_hist=*/nullptr, number, path,
+          /*blog_wal_file=*/wal, /*io_tracer=*/nullptr,
+          declaration == Declaration::kBlob ? manager.get() : nullptr,
+          /*skip_footer_validation=*/wal, &reader));
+      for (bool verify_checksums : {false, true}) {
+        SCOPED_TRACE("verify_checksums=" + std::to_string(verify_checksums));
+        ReadOptions read_options;
+        read_options.verify_checksums = verify_checksums;
+        std::unique_ptr<BlobContents> value;
+        const Status get = reader->GetBlob(
+            read_options, "key", offset, compressed.size(), type,
+            /*prefetch_buffer=*/nullptr, /*allocator=*/nullptr, &value,
+            /*bytes_read=*/nullptr);
+        Status multi_get;
+        BlobReadRequest request("key", offset, compressed.size(), type,
+                                /*_result=*/nullptr, &multi_get);
+        autovector<std::pair<BlobReadRequest*, std::unique_ptr<BlobContents>>>
+            requests;
+        requests.emplace_back(&request, std::unique_ptr<BlobContents>());
+        reader->MultiGetBlob(read_options, /*allocator=*/nullptr, requests,
+                             /*bytes_read=*/nullptr);
+        if (declaration == Declaration::kBlob) {
+          ASSERT_OK(get);
+          ASSERT_EQ(value->data(), blob);
+          ASSERT_OK(multi_get);
+          ASSERT_EQ(requests[0].second->data(), blob);
+        } else {
+          ASSERT_EQ(get.code(), Status::Code::kCorruption) << get.ToString();
+          ASSERT_EQ(multi_get.code(), Status::Code::kCorruption)
+              << multi_get.ToString();
+        }
+      }
+    }
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

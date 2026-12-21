@@ -65,6 +65,15 @@ class WalReader {
   virtual bool IsEOF() = 0;
   virtual uint64_t GetLogNumber() const = 0;
   virtual log::Reader::Reporter* GetReporter() const = 0;
+  // The BlobCompressionCompatibilityName the file's header declares, once
+  // the header has been read and accepted; empty before that, if the file
+  // declares none, and for formats without it. Readers do not use it: they
+  // deliver WriteBatch records, never blob records.
+  virtual Slice GetBlobCompressionCompatibilityName() const = 0;
+  // True once ReadRecord() has read a blob or blob preamble record
+  // (blob_direct_write_v2): the WAL may hold blobs that its batches
+  // reference.
+  virtual bool HasReadBlobRecords() const { return false; }
 
  protected:
   WalReader() = default;

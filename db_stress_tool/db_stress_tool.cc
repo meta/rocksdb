@@ -499,6 +499,16 @@ int db_stress_tool(int argc, char** argv) {
     return ReturnValidationError(
         "nooverwritepercent must not be 100 when using merge operands");
   }
+  // Allow once memtables holding blob indexes into blog WALs can be flushed.
+  // Until then, stress runs that flush would lose the values that
+  // blob_direct_write_v2 separated into the WAL.
+  if (FLAGS_blob_direct_write_v2 &&
+      (FLAGS_enable_blob_files ||
+       FLAGS_allow_setting_blob_options_dynamically)) {
+    return ReturnValidationError(
+        "blob_direct_write_v2 stress does not support enable_blob_files or "
+        "allow_setting_blob_options_dynamically yet");
+  }
   if (FLAGS_enable_blob_direct_write) {
     // Blob direct write is intentionally validated as a reduced-scope stress
     // feature. We allow the WAL-disabled crash-test profile, including

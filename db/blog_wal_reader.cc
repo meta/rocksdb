@@ -7,10 +7,12 @@
 
 #include <cassert>
 #include <utility>
+#include <vector>
 
 #include "db/blog/blog_format.h"
 #include "db/blog/blog_reader.h"
 #include "db/dbformat.h"
+#include "db/wide/wide_column_serialization.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
 #include "util/udt_util.h"
@@ -64,6 +66,35 @@ BlogWalReader::BlogWalReader(
 
 BlogWalReader::~BlogWalReader() = default;
 
+Status GetWalBlobCompressionManager(
+    const Slice& declared_name, const std::string& file_name,
+    std::shared_ptr<CompressionManager>* manager) {
+  const std::shared_ptr<CompressionManager>& builtin =
+      GetBuiltinV2CompressionManager();
+  if (!declared_name.empty() &&
+      declared_name != Slice(builtin->CompatibilityName())) {
+    return Status::NotSupported(
+        "blob_direct_write_v2 supports only the built-in compression manager "
+        "for blob records, but " +
+        file_name + " declares \"" + declared_name.ToString() + "\"");
+  }
+  if (manager != nullptr) {
+    *manager = declared_name.empty() ? nullptr : builtin;
+  }
+  return Status::OK();
+}
+
+Status DecodeEntityBlobColumns(
+    const Slice& entity, WideColumns* columns,
+    std::vector<std::pair<size_t, BlobIndex>>* blob_columns) {
+  bool has_blob_columns = false;
+  Status s = WideColumnSerialization::HasBlobColumns(entity, has_blob_columns);
+  if (!s.ok() || !has_blob_columns) {
+    return s;
+  }
+  return WideColumnSerialization::Deserialize(entity, *columns, blob_columns);
+}
+
 bool BlogWalReader::ReadRecord(Slice* record, std::string* scratch,
                                WALRecoveryMode wal_recovery_mode,
                                uint64_t* record_checksum) {
@@ -98,7 +129,15 @@ bool BlogWalReader::ReadRecord(Slice* record, std::string* scratch,
     allow_retry = true;
     eof_ = false;
 
-    if (record_type == kBlogPreambleStartRecord) {
+    // Blob preambles hold values that the following WriteBatch references
+    // through BlobIndex entries; WAL readers deliver only the batches. A
+    // preamble that no batch follows (an interrupted write) carries nothing
+    // to replay. Damage to blob records is handled like damage to any other
+    // record, and a batch whose blobs were lost to it is still delivered: a
+    // read of such a blob fails with Corruption.
+    if (record_type == kBlogPreambleStartRecord ||
+        record_type == kBlogBlobRecord) {
+      read_blob_records_ = true;
       continue;
     }
     if (record_type == kBlogUserDefinedTimestampSizeRecord) {
@@ -719,6 +758,8 @@ bool BlogWalReader::EnsureHeaderRead(WALRecoveryMode wal_recovery_mode) {
           predecessor.size(), predecessor_wal_info);
     }
   }
+  blob_compression_compatibility_name_ =
+      header.GetProperty(kBlogPropBlobCompressionCompatibilityName);
   header_read_ = true;
   return true;
 }

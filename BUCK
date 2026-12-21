@@ -42,6 +42,8 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "db/blob/blob_log_writer.cc",
         "db/blob/blob_source.cc",
         "db/blob/blob_write_batch_transformer.cc",
+        "db/blob/blog_blob_separator.cc",
+        "db/blob/blog_file_registry.cc",
         "db/blob/prefetch_buffer_collection.cc",
         "db/blog/blog_format.cc",
         "db/blog/blog_input_window.cc",
@@ -4926,6 +4928,12 @@ cpp_unittest_wrapper(name="db_blob_corruption_test",
 
 cpp_unittest_wrapper(name="db_blob_direct_write_test",
             srcs=["db/blob/db_blob_direct_write_test.cc"],
+            deps=[":rocksdb_test_lib"],
+            extra_compiler_flags=[])
+
+
+cpp_unittest_wrapper(name="db_blob_direct_write_v2_test",
+            srcs=["db/blob/db_blob_direct_write_v2_test.cc"],
             deps=[":rocksdb_test_lib"],
             extra_compiler_flags=[])
 

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
+#include "db/blob/blog_file_registry.h"
 #include "db/dbformat.h"
 #include "db/memtable.h"
 #include "db/memtable_list.h"
@@ -35,6 +36,7 @@
 #include "options/cf_options.h"
 #include "options/db_options.h"
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_compression.h"
 #include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
@@ -315,6 +317,16 @@ void GetInternalTblPropCollFactory(
     const ImmutableCFOptions& ioptions,
     InternalTblPropCollFactories* internal_tbl_prop_coll_factories);
 
+// How one column family separates values into the WAL (blob_direct_write_v2),
+// derived from its mutable options.
+struct BlogBlobColumnFamilySettings {
+  // Non-empty values of at least this size are separated.
+  uint64_t min_blob_size = 0;
+  // Compresses each blob record when non-null.
+  Compressor* compressor = nullptr;
+  Compressor::ManagedWorkingArea* working_area = nullptr;
+};
+
 class ColumnFamilySet;
 
 // This class keeps all the data that a column family needs.
@@ -511,6 +523,28 @@ class ColumnFamilyData {
   }
   // Installs the write-path blob partition manager for this CF.
   void SetBlobPartitionManager(std::shared_ptr<BlobFilePartitionManager> mgr);
+  // Makes this CF resolve BlobIndex entries naming files registered in
+  // `registry` (blob_direct_write_v2 blog WALs). `registry` must outlive
+  // this object.
+  void SetBlogFileRegistry(const BlogFileRegistry* registry);
+  // True if this CF's memtables may hold BlobIndex entries for blob files that
+  // its Version does not track: BDW v1 partition files or blog WALs. Read
+  // paths then resolve memtable blob indexes outside the Version.
+  bool MayHaveWritePathBlobFiles() const {
+    if (blob_partition_manager_ != nullptr) {
+      return true;
+    }
+    const BlogFileRegistry* registry =
+        blog_file_registry_.load(std::memory_order_acquire);
+    return registry != nullptr && registry->HasEverRegisteredBlogFile();
+  }
+  // blob_direct_write_v2: how this column family separates values into the
+  // WAL, or null if its values stay inline (no `enable_blob_files`). Refreshed
+  // from the current SuperVersion when its number has changed since the last
+  // call, which every mutable option change causes. The result stays valid
+  // until the next call. Only the write-group leader may call this (see
+  // blog_blob_settings_).
+  const BlogBlobColumnFamilySettings* GetBlogBlobSettings(DBImpl* db);
 
   // See documentation in compaction_picker.h
   // REQUIRES: DB mutex held
@@ -803,6 +837,21 @@ class ColumnFamilyData {
   std::unique_ptr<BlobSource> blob_source_;
   // Per-CF manager for write-path blob direct-write files.
   std::shared_ptr<BlobFilePartitionManager> blob_partition_manager_;
+  std::atomic<const BlogFileRegistry*> blog_file_registry_{nullptr};
+  // blob_direct_write_v2 settings cached for GetBlogBlobSettings(). Leader-only
+  // state with no synchronization of its own: only the write-group leader
+  // reads or writes it, and dropping the column family also goes through the
+  // write thread, so a drop never runs concurrently with a use.
+  struct BlogBlobSettingsSlot {
+    // 0 until the first refresh; SuperVersion numbers start at 1.
+    uint64_t super_version_number = 0;
+    bool enabled = false;
+    BlogBlobColumnFamilySettings settings;
+    // Declared before working_area, which must be released first.
+    std::unique_ptr<Compressor> compressor;
+    Compressor::ManagedWorkingArea working_area;
+  };
+  BlogBlobSettingsSlot blog_blob_settings_;
 
   std::unique_ptr<InternalStats> internal_stats_;
 

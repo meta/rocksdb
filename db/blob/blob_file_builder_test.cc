@@ -715,11 +715,14 @@ TEST_F(BlobFileBuilderTest, BufferedSmallBlobWrites) {
 
     std::unique_ptr<BlobFileReader> reader;
     ReadOptions read_options;
-    ASSERT_OK(BlobFileReader::Create(immutable_options, read_options,
-                                     file_options_, /*column_family_id=*/123,
-                                     /*blob_file_read_hist=*/nullptr,
-                                     blob_file_additions[0].GetBlobFileNumber(),
-                                     nullptr /*IOTracer*/, &reader));
+    ASSERT_OK(BlobFileReader::Create(
+        immutable_options, read_options, file_options_,
+        /*column_family_id=*/123,
+        /*blob_file_read_hist=*/nullptr,
+        blob_file_additions[0].GetBlobFileNumber(),
+        BlobFileName(immutable_options.cf_paths.front().path,
+                     blob_file_additions[0].GetBlobFileNumber()),
+        nullptr /*IOTracer*/, &reader));
     for (const std::string& encoded_index : blob_indexes) {
       BlobIndex index;
       ASSERT_OK(index.DecodeFrom(encoded_index));
@@ -781,6 +784,8 @@ TEST_F(BlobFileBuilderTest, BlogFormatManifestMetadata) {
   ASSERT_OK(BlobFileReader::Create(
       immutable_options, read_options, file_options_, column_family_id,
       blob_file_read_hist, blob_file_addition.GetBlobFileNumber(),
+      BlobFileName(immutable_options.cf_paths.front().path,
+                   blob_file_addition.GetBlobFileNumber()),
       std::shared_ptr<IOTracer>() /*io_tracer*/, &reader));
   ASSERT_TRUE(reader->IsBlogFormat());
   ASSERT_EQ(reader->GetFileSize(),

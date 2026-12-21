@@ -11,6 +11,7 @@
 #include <memory>
 
 #include "db/blob/blob_file_partition_manager.h"
+#include "db/blog_wal_reader.h"
 #include "db/blog_wal_writer.h"
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
@@ -35,6 +36,7 @@
 #include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
+#include "util/compression.h"
 #include "util/rate_limiter_impl.h"
 #include "util/string_util.h"
 #include "util/udt_util.h"
@@ -277,6 +279,14 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
       return Status::NotSupported(
           "blob_direct_write_v2 does not support WAL archival "
           "(WAL_ttl_seconds or WAL_size_limit_MB)");
+    }
+    if (db_options.wal_filter != nullptr) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support wal_filter");
+    }
+    if (!db_options.paranoid_checks) {
+      return Status::NotSupported(
+          "blob_direct_write_v2 does not support paranoid_checks=false");
     }
   }
 
@@ -1440,11 +1450,12 @@ Status DBImpl::ProcessLogFiles(
     }
     SequenceNumber prev_next_sequence = *next_sequence;
     if (status.ok()) {
-      status = ProcessLogFile(
-          wal_number, min_wal_number, is_retry, read_only, job_id,
-          next_sequence, &stop_replay_for_corruption,
-          &stop_replay_by_wal_filter, &corrupted_wal_number,
-          corrupted_wal_found, version_edits, &flushed, predecessor_wal_info);
+      status =
+          ProcessLogFile(wal_number, min_wal_number, is_retry, read_only,
+                         job_id, next_sequence, &stop_replay_for_corruption,
+                         &stop_replay_by_wal_filter, &corrupted_wal_number,
+                         corrupted_wal_found, version_edits, &flushed,
+                         predecessor_wal_info, recovery_ctx);
     }
     if (status.ok()) {
       status = CheckSeqnoNotSetBackDuringRecovery(prev_next_sequence,
@@ -1470,7 +1481,7 @@ Status DBImpl::ProcessLogFile(
     bool* stop_replay_by_wal_filter, uint64_t* corrupted_wal_number,
     bool* corrupted_wal_found,
     std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-    PredecessorWALInfo& predecessor_wal_info) {
+    PredecessorWALInfo& predecessor_wal_info, RecoveryContext* recovery_ctx) {
   assert(stop_replay_by_wal_filter);
 
   // Variable initialization starts
@@ -1502,6 +1513,7 @@ Status DBImpl::ProcessLogFile(
   // `last_seqno_observed != *next_sequence` when there are multiple key-value
   // pairs in one WAL entry
   SequenceNumber last_seqno_observed = 0;
+  bool blog_wal_registered = false;
   // Variable initialization ends
 
   if (wal_number < min_wal_number) {
@@ -1563,7 +1575,8 @@ Status DBImpl::ProcessLogFile(
         record, reader, running_ts_sz, wal_number, fname, read_only, job_id,
         logFileDropped, &reporter, &record_checksum, &last_seqno_observed,
         next_sequence, stop_replay_for_corruption, &status,
-        stop_replay_by_wal_filter, version_edits, flushed);
+        stop_replay_by_wal_filter, version_edits, flushed,
+        &blog_wal_registered);
 
     if (!process_status.ok()) {
       return process_status;
@@ -1581,6 +1594,16 @@ Status DBImpl::ProcessLogFile(
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Recovered to log #%" PRIu64 " next seq #%" PRIu64, wal_number,
                  *next_sequence);
+
+  // Replayed BlobIndex entries reference the WAL holding their batch, so
+  // only a WAL that memtable entries read after a blob record came from is
+  // registered (see RestoreAliveLogFiles()). Read-only instances have no
+  // `recovery_ctx` and register no files.
+  if (recovery_ctx != nullptr && blog_wal_registered) {
+    assert(reader);
+    recovery_ctx->blog_blob_compression_names_[wal_number] =
+        reader->GetBlobCompressionCompatibilityName().ToString();
+  }
 
   if (status.ok()) {
     status = UpdatePredecessorWALInfo(wal_number, last_seqno_observed, fname,
@@ -1672,12 +1695,14 @@ Status DBImpl::ProcessLogRecord(
     SequenceNumber* last_seqno_observed, SequenceNumber* next_sequence,
     bool* stop_replay_for_corruption, Status* status,
     bool* stop_replay_by_wal_filter,
-    std::unordered_map<int, VersionEdit>* version_edits, bool* flushed) {
+    std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+    bool* blog_wal_registered) {
   assert(reporter);
   assert(last_seqno_observed);
   assert(stop_replay_for_corruption);
   assert(status);
   assert(stop_replay_by_wal_filter);
+  assert(blog_wal_registered);
 
   Status process_status;
   bool has_valid_writes = false;
@@ -1734,6 +1759,20 @@ Status DBImpl::ProcessLogRecord(
   assert(process_status.ok());
   process_status = InsertLogRecordToMemtable(
       batch_to_use, wal_number, next_sequence, &has_valid_writes, read_only);
+  if (immutable_db_options_.blob_direct_write_v2 &&
+      process_status.IsNotSupported()) {
+    // A blob reference the option cannot resolve: fails the open in every
+    // recovery mode.
+    return process_status;
+  }
+  // Before the error check: a batch that fails part-way keeps the entries
+  // inserted before the failure, and kSkipAnyCorruptedRecords then goes on.
+  // Only a batch read after a blob record can hold BlobIndex entries into
+  // the WAL, so a WAL with none (any WAL without blob_direct_write_v2) is
+  // never registered.
+  if (has_valid_writes && reader->HasReadBlobRecords()) {
+    *blog_wal_registered = true;
+  }
   MaybeIgnoreError(&process_status);
   // We are treating this as a failure while reading since we read valid
   // blocks that do not form coherent data
@@ -2166,7 +2205,8 @@ Status DBImpl::MaybeFlushFinalMemtableOrRestoreActiveLogFiles(
 
   if (status.ok()) {
     if (data_seen && !flushed) {
-      status = RestoreAliveLogFiles(wal_numbers);
+      assert(recovery_ctx != nullptr);
+      status = RestoreAliveLogFiles(wal_numbers, *recovery_ctx);
     } else if (!wal_numbers.empty() && !read_only &&
                fs_->IsPreallocationSupported()) {
       // If there's no data in the WAL, or we flushed all the data, still
@@ -2235,7 +2275,8 @@ Status DBImpl::GetLogSizeAndMaybeTruncate(uint64_t wal_number, bool truncate,
   return s;
 }
 
-Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers) {
+Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers,
+                                    const RecoveryContext& recovery_ctx) {
   if (wal_numbers.empty()) {
     return Status::OK();
   }
@@ -2268,6 +2309,21 @@ Status DBImpl::RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers) {
     }
     wals_total_size_.FetchAddRelaxed(log.size);
     alive_wal_files_.push_back(log);
+    const std::unordered_map<uint64_t, std::string>::const_iterator it =
+        recovery_ctx.blog_blob_compression_names_.find(wal_number);
+    if (it != recovery_ctx.blog_blob_compression_names_.end()) {
+      // Replayed memtables may hold BlobIndex entries into this file.
+      s = GetWalBlobCompressionManager(
+          it->second,
+          LogFileName(immutable_db_options_.GetWalDir(), wal_number),
+          /*manager=*/nullptr);
+      if (!s.ok()) {
+        break;
+      }
+      TEST_SYNC_POINT_CALLBACK("DBImpl::RestoreAliveLogFiles:RegisterBlog",
+                               &wal_number);
+      blog_file_registry_.AddBlogFile(wal_number);
+    }
   }
   return s;
 }
@@ -2671,11 +2727,27 @@ IOStatus DBImpl::CreateWALWriter(const DBOptions& db_options,
       // whether the DB has recycling enabled. A fresh file must not carry the
       // flag even when recycle_log_file_num > 0.
       const bool is_recycled = recycle_log_number != 0;
+      const bool blob_records = db_options.blob_direct_write_v2;
+      // A WAL that may hold blob records declares the built-in compression
+      // manager if some column family with blob files compresses them.
+      // Otherwise blob records written to it, after blob files or blob
+      // compression are enabled while it is active, are uncompressed (see
+      // BlogWalWriter).
+      std::string blob_compression_compatibility_name;
+      if (blob_records &&
+          blog_blob_compression_.load(std::memory_order_relaxed)) {
+        blob_compression_compatibility_name =
+            GetBuiltinV2CompressionManager()->CompatibilityName();
+      }
+      TEST_SYNC_POINT_CALLBACK(
+          "DBImpl::CreateWAL:BlobCompressionCompatibilityName",
+          &blob_compression_compatibility_name);
       new_wal->writer = std::make_unique<BlogWalWriter>(
           std::move(file_writer), log_file_num, is_recycled,
           db_options.manual_wal_flush, db_options.wal_compression,
           db_options.blog_wal_streaming_compression,
-          db_options.track_and_verify_wals, db_options.blog_checksum, db_id_,
+          db_options.track_and_verify_wals, blob_records,
+          blob_compression_compatibility_name, db_options.blog_checksum, db_id_,
           db_session_id_, db_options.db_host_id,
           lossless_cast<uint64_t>(current_time));
     } else {
@@ -2928,6 +3000,18 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   }
 
   impl->wal_in_db_path_ = impl->immutable_db_options_.IsWalDirSameAsDBPath();
+  if (impl->immutable_db_options_.blob_direct_write_v2) {
+    // Before the first blog WAL file is created, so that it declares the
+    // manager. Column families created below with
+    // create_missing_column_families count too.
+    bool blob_compression = false;
+    for (const auto& cf : column_families) {
+      blob_compression |= cf.options.enable_blob_files &&
+                          cf.options.blob_compression_type != kNoCompression;
+    }
+    impl->blog_blob_compression_.store(blob_compression,
+                                       std::memory_order_relaxed);
+  }
   RecoveryContext recovery_ctx;
   DeferredInstrumentedMutexLock options_lock(
       &impl->options_mutex_,
@@ -2982,6 +3066,9 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
     if (s.ok()) {
       impl->alive_wal_files_.emplace_back(impl->cur_wal_number_);
+      if (impl->immutable_db_options_.blob_direct_write_v2) {
+        impl->blog_file_registry_.AddBlogFile(impl->cur_wal_number_);
+      }
       // In WritePrepared there could be gap in sequence numbers. This breaks
       // the trick we use in kPointInTimeRecovery which assumes the first seq in
       // the log right after the corrupted log is one larger than the last seq
@@ -3127,6 +3214,12 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
       auto* cfd = static_cast<ColumnFamilyHandleImpl*>((*handles)[i])->cfd();
       impl->MaybeInitBlobDirectWriteColumnFamily(cfd, cf.options, cf.name);
     }
+    // Whatever the options say, so that blob indexes replayed from blog WAL
+    // file WALs resolve (BlogFileRegistry).
+    for (ColumnFamilyData* cfd : *impl->versions_->GetColumnFamilySet()) {
+      cfd->SetBlogFileRegistry(&impl->blog_file_registry_);
+    }
+    impl->UpdateBlogBlobColumnFamilyState();
   }
 
   if (s.ok() && impl->immutable_db_options_.persist_stats_to_disk) {

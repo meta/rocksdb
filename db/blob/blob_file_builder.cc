@@ -282,7 +282,7 @@ Status BlobFileBuilder::OpenBlobFileIfNeeded() {
                                         column_family_id_, column_family_name_,
                                         creation_time);
     if (blob_compressor_) {
-      blog_header.SetProperty(kBlogPropCompressionCompatibilityName,
+      blog_header.SetProperty(kBlogPropBlobCompressionCompatibilityName,
                               blob_compression_manager_->CompatibilityName());
     }
 
@@ -400,7 +400,7 @@ Status BlobFileBuilder::WriteBlobToFile(
     Slice write_data =
         (actual_type != kNoCompression) ? Slice(compressed) : blob;
     s = blog_writer_->AddBlobRecord(*write_options_, write_data, actual_type,
-                                    blob_offset, blob.size());
+                                    blob_offset, blob.size(), /*flush=*/true);
     *blob_on_disk_size = write_data.size();
     *actual_compression_type = actual_type;
   } else {

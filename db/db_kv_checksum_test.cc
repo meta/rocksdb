@@ -328,6 +328,36 @@ TEST_P(DbKvChecksumTest, WriteToWALCorrupted) {
   }
 }
 
+// As WriteToWALCorrupted, with blob_direct_write_v2 separating the value
+// into the WAL: the batch the leader rewrites is protected too. The
+// separated blob records may already be in the WAL (unreferenced), so the WAL
+// size is not checked.
+TEST_P(DbKvChecksumTest, WriteToWALCorruptedWithBlobDirectWriteV2) {
+  if (op_type_ != WriteBatchOpType::kPut &&
+      op_type_ != WriteBatchOpType::kPutEntity) {
+    ROCKSDB_GTEST_BYPASS("Only values separate");
+    return;
+  }
+  Options options = CurrentOptions();
+  options.use_blog_format_for_wals = true;
+  options.blob_direct_write_v2 = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 1;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteToWAL:log_entry",
+      std::bind(&DbKvChecksumTest::CorruptNextByteCallBack, this,
+                std::placeholders::_1));
+  corrupt_byte_offset_ = 8;
+  while (MoreBytesToCorrupt()) {
+    Reopen(options);
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_TRUE(ExecuteWrite(nullptr /* cf_handle */).IsCorruption());
+    ASSERT_TRUE(dbfull()->TEST_GetBGError().IsCorruption());
+    SyncPoint::GetInstance()->DisableProcessing();
+    ASSERT_TRUE(entry_len_ < std::numeric_limits<size_t>::max());
+  }
+}
+
 TEST_P(DbKvChecksumTest, WriteToWALWithColumnFamilyCorrupted) {
   // This test repeatedly attempts to write `WriteBatch`es containing a single
   // entry of type `op_type_`. Each attempt has one byte corrupted by adding

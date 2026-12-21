@@ -1,1 +1,1 @@
-Added experimental DB option `blob_direct_write_v2` (requires `use_blog_format_for_wals`). For now it only validates the options it is combined with; WAL files stay blog-format `.log` files.
+Added experimental DB option `blob_direct_write_v2` (requires `use_blog_format_for_wals`). Large values of column families with `enable_blob_files` are written into the WAL instead of the memtable, compressed with the built-in compression manager as for legacy blob files; flushing such memtables is not supported yet. Not downgrade-safe.

@@ -58,11 +58,11 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       user_comparator_(cmp),
       merge_operator_(ioptions.merge_operator.get()),
       iter_(iter),
-      // Enable the direct-write blob fallback only when this CF has a
-      // write-path partition manager; otherwise the fetcher stays on the
-      // version-backed path.
+      // Enable the write-path blob fallback only when this CF's memtables may
+      // reference blob files outside its Version; otherwise the fetcher stays
+      // on the version-backed path.
       blob_state_(version, read_options, cfd ? cfd->blob_file_cache() : nullptr,
-                  cfd != nullptr && cfd->blob_partition_manager() != nullptr,
+                  cfd != nullptr && cfd->MayHaveWritePathBlobFiles(),
                   mutable_cf_options.compression_manager.get()),
       read_callback_(read_callback),
       sequence_(s),

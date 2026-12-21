@@ -8849,16 +8849,25 @@ TEST_F(DBWALTest, BlogWalReaderUnexpectedTypeHandling) {
   constexpr uint64_t kLogNumber = 7;
   std::string contents;
   {
-    std::unique_ptr<BlogFileWriter> writer =
-        MakeHandBuiltWalWriter(&contents, kLogNumber, /*recycled=*/false);
-    ASSERT_OK(writer->WriteHeader(WriteOptions()));
-    uint64_t blob_offset = 0;
-    ASSERT_OK(writer->AddBlobRecord(WriteOptions(), "not-a-batch",
-                                    kNoCompression, &blob_offset,
-                                    strlen("not-a-batch")));
-    ASSERT_OK(writer->AddWriteBatchRecord(WriteOptions(), "batch-after-blob",
-                                          kNoCompression));
-    ASSERT_OK(writer->Close(WriteOptions()));
+    BlogFileHeader header;
+    header.checksum_type = kXXH3;
+    header.compact_record_type = kBlogWriteBatchRecord;
+    header.GenerateWalFromUniqueId("db-id", "session-id", kLogNumber);
+    // Unspecified-size records are the public way to write a record of an
+    // arbitrary body type, here one that WALs never hold.
+    BlogFileWriter writer(std::make_unique<WritableFileWriter>(
+                              std::unique_ptr<FSWritableFile>(
+                                  new test::StringFS::StringSink(&contents)),
+                              "" /* file name */, FileOptions()),
+                          header, BlogUnspecifiedSizeRecords::kAllowed);
+    ASSERT_OK(writer.WriteHeader(WriteOptions()));
+    ASSERT_OK(writer.BeginUnspecifiedSizeRecord(
+        WriteOptions(), kBlogManifestRecord, kNoCompression));
+    ASSERT_OK(writer.AppendUnspecifiedSizeChunk(WriteOptions(), "not-a-batch"));
+    ASSERT_OK(writer.FinishUnspecifiedSizeRecord(WriteOptions()));
+    ASSERT_OK(writer.AddWriteBatchRecord(WriteOptions(), "batch-after-blob",
+                                         kNoCompression));
+    ASSERT_OK(writer.Close(WriteOptions()));
   }
 
   // SkipAny reports the unexpected type but continues past it.
@@ -8887,6 +8896,258 @@ TEST_F(DBWALTest, BlogWalReaderUnexpectedTypeHandling) {
     std::string scratch;
     ASSERT_FALSE(reader->ReadRecord(&record, &scratch, mode));
     ASSERT_EQ(reporter.failing_count(), 1u);
+  }
+}
+
+// Blob preambles (blob_direct_write_v2) are read over, complete or not: WAL
+// readers deliver only WriteBatch records.
+TEST_F(DBWALTest, BlogWalReaderSkipsBlobPreambles) {
+  constexpr uint64_t kLogNumber = 7;
+  std::string contents;
+  {
+    std::unique_ptr<BlogFileWriter> writer =
+        MakeHandBuiltWalWriter(&contents, kLogNumber, /*recycled=*/false);
+    ASSERT_OK(writer->WriteHeader(WriteOptions()));
+    auto add_preamble = [&](const char* blob) {
+      ASSERT_OK(writer->AddPreambleStartRecord(WriteOptions(), /*flush=*/true));
+      uint64_t blob_offset = 0;
+      ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression,
+                                      &blob_offset, strlen(blob),
+                                      /*flush=*/true));
+    };
+    add_preamble("blob");
+    ASSERT_OK(writer->AddWriteBatchRecord(WriteOptions(), "batch-one",
+                                          kNoCompression));
+    // Preambles that no batch follows, as a failed write group leaves: one
+    // followed by the next group's preamble, one at the end.
+    add_preamble("orphan");
+    add_preamble("blob");
+    ASSERT_OK(writer->AddWriteBatchRecord(WriteOptions(), "batch-two",
+                                          kNoCompression));
+    add_preamble("orphan");
+    ASSERT_OK(writer->Close(WriteOptions()));
+  }
+  for (WALRecoveryMode mode : {WALRecoveryMode::kTolerateCorruptedTailRecords,
+                               WALRecoveryMode::kAbsoluteConsistency,
+                               WALRecoveryMode::kPointInTimeRecovery,
+                               WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+    SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(mode)));
+    CountingWalReporter reporter;
+    std::unique_ptr<WalReader> reader =
+        NewMemWalReader(&contents, &reporter, kLogNumber);
+    Slice record;
+    std::string scratch;
+    ASSERT_TRUE(reader->ReadRecord(&record, &scratch, mode));
+    ASSERT_EQ(record, "batch-one");
+    ASSERT_TRUE(reader->ReadRecord(&record, &scratch, mode));
+    ASSERT_EQ(record, "batch-two");
+    ASSERT_FALSE(reader->ReadRecord(&record, &scratch, mode));
+    ASSERT_EQ(reporter.failing_count(), 0u);
+  }
+}
+
+// Damage to a blob preamble is handled like damage to any other record: under
+// kSkipAnyCorruptedRecords the damaged records are skipped and the batch after
+// them is delivered (a read of a lost blob fails with Corruption), including
+// when the damage covers the preamble start and every blob record of the
+// batch; the other modes stop or fail at the damage.
+TEST_F(DBWALTest, BlogWalReaderDeliversBatchAfterDamagedPreamble) {
+  constexpr uint64_t kLogNumber = 7;
+  enum class Damage { kBlobRecord, kPreambleStart, kWholePreamble };
+  for (Damage damage :
+       {Damage::kBlobRecord, Damage::kPreambleStart, Damage::kWholePreamble}) {
+    SCOPED_TRACE("damage=" + std::to_string(static_cast<int>(damage)));
+    std::string contents;
+    uint64_t preamble_offset = 0;
+    uint64_t blob_offset = 0;
+    uint64_t batch_offset = 0;
+    {
+      std::unique_ptr<BlogFileWriter> writer =
+          MakeHandBuiltWalWriter(&contents, kLogNumber, /*recycled=*/false);
+      ASSERT_OK(writer->WriteHeader(WriteOptions()));
+      for (const char* batch : {"batch-one", "batch-two", "batch-three"}) {
+        const bool damaged_batch = std::string(batch) == "batch-two";
+        if (damaged_batch) {
+          preamble_offset = contents.size();
+        }
+        ASSERT_OK(
+            writer->AddPreambleStartRecord(WriteOptions(), /*flush=*/true));
+        for (const char* blob : {"first-blob", "second-blob"}) {
+          uint64_t offset = 0;
+          ASSERT_OK(writer->AddBlobRecord(WriteOptions(), blob, kNoCompression,
+                                          &offset, strlen(blob),
+                                          /*flush=*/true));
+          if (damaged_batch) {
+            blob_offset = offset;
+          }
+        }
+        if (damaged_batch) {
+          batch_offset = contents.size();
+        }
+        ASSERT_OK(
+            writer->AddWriteBatchRecord(WriteOptions(), batch, kNoCompression));
+      }
+      ASSERT_OK(writer->Close(WriteOptions()));
+    }
+    ASSERT_LT(preamble_offset, blob_offset);
+    ASSERT_LT(blob_offset, batch_offset);
+    switch (damage) {
+      case Damage::kBlobRecord:
+        // The second blob's payload.
+        contents[blob_offset] ^= 0x55;
+        break;
+      case Damage::kPreambleStart:
+        // The preamble start's escape sequence.
+        contents[preamble_offset] ^= 0x55;
+        break;
+      case Damage::kWholePreamble:
+        // Everything before the batch's WriteBatch record, back to its
+        // preamble start, so no record of the preamble is recognizable.
+        for (uint64_t i = preamble_offset; i < batch_offset; ++i) {
+          contents[i] ^= 0x55;
+        }
+        break;
+    }
+
+    {
+      CountingWalReporter reporter;
+      std::unique_ptr<WalReader> reader =
+          NewMemWalReader(&contents, &reporter, kLogNumber);
+      Slice record;
+      std::string scratch;
+      constexpr WALRecoveryMode kMode =
+          WALRecoveryMode::kSkipAnyCorruptedRecords;
+      for (const char* batch : {"batch-one", "batch-two", "batch-three"}) {
+        ASSERT_TRUE(reader->ReadRecord(&record, &scratch, kMode)) << batch;
+        ASSERT_EQ(record, batch);
+      }
+      ASSERT_FALSE(reader->ReadRecord(&record, &scratch, kMode));
+      ASSERT_GE(reporter.corruption_count, 1u);
+    }
+    for (WALRecoveryMode mode : {WALRecoveryMode::kTolerateCorruptedTailRecords,
+                                 WALRecoveryMode::kAbsoluteConsistency,
+                                 WALRecoveryMode::kPointInTimeRecovery}) {
+      SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(mode)));
+      CountingWalReporter reporter;
+      std::unique_ptr<WalReader> reader =
+          NewMemWalReader(&contents, &reporter, kLogNumber);
+      Slice record;
+      std::string scratch;
+      ASSERT_TRUE(reader->ReadRecord(&record, &scratch, mode));
+      ASSERT_EQ(record, "batch-one");
+      ASSERT_FALSE(reader->ReadRecord(&record, &scratch, mode));
+      ASSERT_GE(reporter.corruption_count, 1u);
+    }
+  }
+}
+
+// Under kSkipAnyCorruptedRecords, a damaged blob record in a streaming WAL
+// keeps the stream only when the record's authenticated prefix shows that it
+// holds no streamed bytes and the next record boundary follows its
+// authenticated end. Damage that may have hidden streamed bytes breaks the
+// stream from that point: the later streamed records are dropped without
+// decoding, and raw records are still delivered.
+TEST_F(DBWALTest, BlogWalSkipAnyKeepsStreamOnlyPastProvenNonStreamDamage) {
+  if (!StreamingCompressionTypeSupported(kZSTD)) {
+    ROCKSDB_GTEST_BYPASS("Test requires ZSTD streaming support");
+    return;
+  }
+  constexpr uint64_t kLogNumber = 7;
+  constexpr WALRecoveryMode kMode = WALRecoveryMode::kSkipAnyCorruptedRecords;
+  const WriteOptions wo;
+  // Incompressible, so the second streamed record is a sized full-format
+  // record (its prefix declares the streaming sentinel).
+  Random rnd(1307);
+  std::string large(32 * 1024, '\0');
+  for (char& c : large) {
+    c = static_cast<char>(rnd.Next());
+  }
+  const std::vector<std::string> fragments =
+      CompressStreamFragments({"s1", large, "s3"});
+  ASSERT_GT(fragments[1].size(), kBlogMaxCompactPayloadSize);
+  const std::string blob(100, 'b');
+
+  enum class Damage {
+    kBlobPayload,
+    kBlobPayloadAndStreamedEscape,
+    kBlobPayloadAndStreamedPayload,
+    kBlobPrefix,
+    kBlobTrailerWithoutChecksums,
+  };
+  for (Damage damage :
+       {Damage::kBlobPayload, Damage::kBlobPayloadAndStreamedEscape,
+        Damage::kBlobPayloadAndStreamedPayload, Damage::kBlobPrefix,
+        Damage::kBlobTrailerWithoutChecksums}) {
+    SCOPED_TRACE("damage=" + std::to_string(static_cast<int>(damage)));
+    BlogFileHeader header = MakeStreamingWalHeader(kLogNumber, "07");
+    if (damage == Damage::kBlobTrailerWithoutChecksums) {
+      header.checksum_type = kNoChecksum;
+    }
+    std::string contents;
+    uint64_t blob_offset = 0;
+    {
+      std::unique_ptr<BlogFileWriter> writer =
+          MakeHandBuiltWalWriterWithHeader(&contents, header);
+      ASSERT_OK(writer->WriteHeader(wo));
+      ASSERT_OK(writer->AddWriteBatchRecord(wo, fragments[0],
+                                            kStreamingCompressionSentinel));
+      ASSERT_OK(writer->AddPreambleStartRecord(wo, /*flush=*/true));
+      ASSERT_OK(writer->AddBlobRecord(wo, blob, kNoCompression, &blob_offset,
+                                      blob.size(), /*flush=*/true));
+      ASSERT_OK(writer->AddWriteBatchRecord(wo, fragments[1],
+                                            kStreamingCompressionSentinel));
+      ASSERT_OK(writer->AddWriteBatchRecord(wo, "raw", kNoCompression));
+      ASSERT_OK(writer->AddWriteBatchRecord(wo, fragments[2],
+                                            kStreamingCompressionSentinel));
+      ASSERT_OK(writer->Close(wo));
+    }
+    const std::vector<BlogWalRecordLayout> layout =
+        ParseBlogWalRecordLayout(contents);
+    ASSERT_EQ(layout.size(), 4u);
+    const BlogWalRecordLayout& streamed = layout[1];
+    ASSERT_GT(streamed.record_offset, blob_offset);
+    // Payload, then trailer: compression type and checksum.
+    const size_t trailer_checksum = blob_offset + blob.size() + 1;
+    switch (damage) {
+      case Damage::kBlobPayload:
+        contents[blob_offset + 10] ^= 0x55;
+        break;
+      case Damage::kBlobPayloadAndStreamedEscape:
+        contents[blob_offset + 10] ^= 0x55;
+        contents[streamed.record_offset] ^= 0x55;
+        break;
+      case Damage::kBlobPayloadAndStreamedPayload:
+        contents[blob_offset + 10] ^= 0x55;
+        contents[streamed.payload_offset + 10] ^= 0x55;
+        break;
+      case Damage::kBlobPrefix:
+        // The last byte of the prefix checksum, just before the payload.
+        contents[blob_offset - 1] ^= 0x55;
+        break;
+      case Damage::kBlobTrailerWithoutChecksums:
+        contents[trailer_checksum] ^= 0x55;
+        break;
+    }
+
+    std::vector<std::string> expected = {"s1", "raw"};
+    if (damage == Damage::kBlobPayload) {
+      expected = {"s1", large, "raw", "s3"};
+    }
+    CountingWalReporter reporter;
+    std::unique_ptr<WalReader> reader =
+        NewMemWalReader(&contents, &reporter, kLogNumber);
+    Slice record;
+    std::string scratch;
+    std::vector<std::string> records;
+    while (reader->ReadRecord(&record, &scratch, kMode)) {
+      records.emplace_back(record.data(), record.size());
+    }
+    ASSERT_EQ(records, expected);
+    if (damage == Damage::kBlobPayload) {
+      ASSERT_EQ(reporter.failing_count(), 1u);
+    } else {
+      ASSERT_GE(reporter.failing_count(), 2u);
+    }
   }
 }
 
@@ -9007,9 +9268,9 @@ TEST_F(DBWALTest, BlogWalRecordErasedWithPaddingIsDamage) {
             writer->AddWriteBatchRecord(wo, streamed ? fragments[0] : y, type));
         ASSERT_OK(
             writer->AddWriteBatchRecord(wo, streamed ? fragments[1] : a, type));
-        ASSERT_OK(writer->AddPreambleStartRecord(wo));
-        ASSERT_OK(
-            writer->AddBlobRecord(wo, "blob", kNoCompression, nullptr, 4));
+        ASSERT_OK(writer->AddPreambleStartRecord(wo, /*flush=*/true));
+        ASSERT_OK(writer->AddBlobRecord(wo, "blob", kNoCompression, nullptr, 4,
+                                        /*flush=*/true));
         ASSERT_OK(
             writer->AddWriteBatchRecord(wo, streamed ? fragments[2] : a, type));
         ASSERT_OK(writer->AddWriteBatchRecord(wo, "raw", kNoCompression));

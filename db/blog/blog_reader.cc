@@ -125,6 +125,8 @@ Status BlogFileReader::ReadHeader(BlogFileHeader* header) {
   incarnation_id_ = header_.incarnation_id();
   has_compression_compatibility_name_ =
       header_.HasProperty(kBlogPropCompressionCompatibilityName);
+  has_blob_compression_compatibility_name_ =
+      header_.HasProperty(kBlogPropBlobCompressionCompatibilityName);
   has_streaming_compression_type_ =
       header_.HasProperty(kBlogPropWriteBatchStreamingCompressionType);
   // Compact lengths are never 0 or unspecified, so only the type itself can
@@ -696,8 +698,17 @@ Status BlogFileReader::ValidateCompressedType(uint8_t compression_type,
             MakeFileOffsetString(record_offset));
   }
 
-  if (compression_type != kNoCompression &&
-      !has_compression_compatibility_name_) {
+  // Blob records and all other record types each have their own compression
+  // manager property.
+  if (record_type == kBlogBlobRecord) {
+    if (!has_blob_compression_compatibility_name_) {
+      return ReportCorruption(
+          1,
+          "compressed blob record without BlobCompressionCompatibilityName "
+          "at " +
+              MakeFileOffsetString(record_offset));
+    }
+  } else if (!has_compression_compatibility_name_) {
     return ReportCorruption(
         1, "compressed record without CompressionCompatibilityName at " +
                MakeFileOffsetString(record_offset));

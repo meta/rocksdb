@@ -66,6 +66,16 @@ Status ResolveCompressionManagerByCompatibilityName(
     CompressionManager* configured_compression_manager,
     std::shared_ptr<CompressionManager>* resolved_manager);
 
+// Resolves `compatibility_name` (non-empty), the compression manager that
+// persisted data declares, to a manager that decodes that data: through
+// `configured`'s FindCompatibleCompressionManager() (a null `configured`
+// stands for the built-in manager, as a null `compression_manager` option
+// does), then CompressionManager::CreateFromString(), by registered name.
+// Returns NotSupported, with `*resolved` reset, if neither resolves the name.
+Status ResolveDeclaredCompressionManager(
+    Slice compatibility_name, CompressionManager* configured,
+    std::shared_ptr<CompressionManager>* resolved);
+
 // Need this for the context allocation override
 // On windows we need to do this explicitly
 #if defined(ZSTD) && defined(ROCKSDB_JEMALLOC) && defined(OS_WIN) && \
