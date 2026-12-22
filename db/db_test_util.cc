@@ -111,6 +111,7 @@ DBTestBase::DBTestBase(const std::string& path, bool env_do_fsync)
   db_.reset();
   Reopen(options);
   Random::GetTLSInstance()->Reset(0xdeadbeef);
+  Random32::GetTLSInstance()->Seed(0xdeadbeef);
 }
 
 DBTestBase::~DBTestBase() {

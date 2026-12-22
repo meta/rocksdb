@@ -33,6 +33,19 @@ Random* Random::GetTLSInstance() {
   return rv;
 }
 
+Random32* Random32::GetTLSInstance() {
+  STORAGE_DECL Random32* tls_instance;
+  STORAGE_DECL aligned_storage<Random32>::type tls_instance_bytes;
+
+  Random32* rv = tls_instance;
+  if (UNLIKELY(rv == nullptr)) {
+    size_t seed = std::hash<std::thread::id>()(std::this_thread::get_id());
+    rv = new (&tls_instance_bytes) Random32(seed);
+    tls_instance = rv;
+  }
+  return rv;
+}
+
 std::string Random::HumanReadableString(int len) {
   std::string ret;
   ret.resize(len);

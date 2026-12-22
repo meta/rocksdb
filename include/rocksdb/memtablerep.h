@@ -486,9 +486,12 @@ class VectorRepFactory : public MemTableRepFactory {
 // This class contains a fixed array of buckets, each
 // pointing to a skiplist (null if the bucket is empty).
 // bucket_count: number of fixed array buckets
-// skiplist_height: the max height of the skiplist
+// skiplist_height: the max height of the skiplist. Values outside [1, 32]
+//                  are replaced by the nearest value in that range.
 // skiplist_branching_factor: probabilistic size ratio between adjacent
-//                            link lists in the skiplist
+//                            link lists in the skiplist. Values outside
+//                            [2, 65535] are replaced by the nearest value
+//                            in that range.
 MemTableRepFactory* NewHashSkipListRepFactory(
     size_t bucket_count = 1000000, int32_t skiplist_height = 4,
     int32_t skiplist_branching_factor = 4);
