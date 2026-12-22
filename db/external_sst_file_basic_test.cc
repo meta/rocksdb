@@ -3057,6 +3057,9 @@ class ExternalSSTFileReplaceKeepHistoryTest : public ExternalSSTFileBasicTest {
     ASSERT_EQ(1U, old_files_.size());
     s1_ = db_->GetSnapshot();
     replacement_ = sst_files_dir_ + "replacement.sst";
+    // FaultInjectionTestEnv refuses to create a file that already exists.
+    const Status del = env_->DeleteFile(replacement_);
+    ASSERT_TRUE(del.ok() || del.IsPathNotFound()) << del.ToString();
     ASSERT_OK(
         WriteSstFile(options, replacement_, {{"b", "new-b"}, {"c", "new-c"}}));
   }
@@ -5576,6 +5579,599 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest,
   ASSERT_EQ("old-a", Get(0, "a", s1_));
   db_->ReleaseSnapshot(s_after);
   db_->ReleaseSnapshot(s1_);
+}
+
+// Checks that every SST file in the DB directory is a live file of the DB.
+void AssertNoUnreferencedSst(DB* db, Env* env, const std::string& dbname) {
+  std::vector<LiveFileMetaData> live;
+  db->GetLiveFilesMetaData(&live);
+  ASSERT_EQ(live.size(), CountFilesOnDisk(env, dbname, ".sst"));
+}
+
+// Crash and failure tests of a whole-CF replacement that keeps the replaced
+// Version. The DB runs on FaultInjectionTestEnv. A crash makes the file
+// system inactive at a point of the replacement, closes the DB, drops all
+// unsynced file data, and reopens. The writes in PrepareCrash() are synced
+// to the WAL. The sync also makes the earlier unsynced writes in the same
+// WAL durable, such as x of CF "other" from Prepare().
+//
+// State before the replacement, in addition to Prepare():
+//   default CF: m=old-m (WAL only)
+//   "other" CF: y=other-y (WAL only)
+class ExternalSSTFileReplaceKeepHistoryCrashTest
+    : public ExternalSSTFileReplaceKeepHistoryTest {
+ public:
+  // The DB uses fault_injection_test_env_, which the base fixture destroys
+  // before DBTestBase closes the DB, so close it first.
+  ~ExternalSSTFileReplaceKeepHistoryCrashTest() override { Close(); }
+
+ protected:
+  // Options for the crash tests. Auto compactions stay off, as in Prepare().
+  // WalAfterReplacement needs the merge operator for its Merge.
+  Options CrashOptions() {
+    Options options = CurrentOptions();
+    options.env = fault_injection_test_env_.get();
+    options.disable_auto_compactions = true;
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    return options;
+  }
+
+  void PrepareCrash(const Options& options) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(options));
+    WriteOptions sync;
+    sync.sync = true;
+    ASSERT_OK(db_->Put(sync, handles_[0], "m", "old-m"));
+    ASSERT_OK(db_->Put(sync, handles_[1], "y", "other-y"));
+  }
+
+  // Simulates a crash: the file system is off while the DB closes, so
+  // Close() can neither write nor delete files. Then the unsynced data is
+  // dropped and the file system is on again, as after a restart.
+  void Crash() {
+    fault_injection_test_env_->SetFilesystemActive(false);
+    Close();
+    ASSERT_OK(fault_injection_test_env_->DropUnsyncedFileData());
+    fault_injection_test_env_->SetFilesystemActive(true);
+  }
+
+  // Simulates a crash, then reopens the DB.
+  void CrashAndReopen(const Options& options) {
+    ASSERT_NO_FATAL_FAILURE(Crash());
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  }
+
+  // Checks after reopen: the default CF has the old or the new state, CF
+  // "other" has all its data, no SST file outside the MANIFEST is left, and
+  // writes work.
+  void CheckAfterReopen(bool expect_new) {
+    if (expect_new) {
+      ASSERT_EQ("NOT_FOUND", Get(0, "a"));
+      ASSERT_EQ("new-b", Get(0, "b"));
+      ASSERT_EQ("new-c", Get(0, "c"));
+      ASSERT_EQ("NOT_FOUND", Get(0, "m"));
+    } else {
+      ASSERT_EQ("old-a", Get(0, "a"));
+      ASSERT_EQ("old-b", Get(0, "b"));
+      ASSERT_EQ("NOT_FOUND", Get(0, "c"));
+      ASSERT_EQ("old-m", Get(0, "m"));
+    }
+    ASSERT_EQ("other-x", Get(1, "x"));
+    ASSERT_EQ("other-y", Get(1, "y"));
+    ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    ASSERT_OK(Put(0, "after", "reopen"));
+    ASSERT_EQ("reopen", Get(0, "after"));
+  }
+
+  // Makes the file system inactive at `point` during the replacement. With
+  // `only_in_commit`, only after the replacement reached its MANIFEST write.
+  void ArmCrash(const std::string& point, bool only_in_commit) {
+    in_commit_ = !only_in_commit;
+    crashed_ = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+        [&](void*) { in_commit_ = true; });
+    SyncPoint::GetInstance()->SetCallBack(point, [&](void*) {
+      if (in_commit_ && !crashed_) {
+        crashed_ = true;
+        fault_injection_test_env_->SetFilesystemActive(false);
+      }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+  }
+
+  void Disarm() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // The ArmCrash() callbacks set these flags: in_commit_ when the
+  // replacement reaches its MANIFEST write, crashed_ when the file system
+  // turns off.
+  bool in_commit_ = false;
+  bool crashed_ = false;
+};
+
+// A crash at each point of the replacement reopens to the old or the new
+// state, never a mix. After the reopen, the old file exists only in the old
+// state.
+TEST_F(ExternalSSTFileReplaceKeepHistoryCrashTest, CrashPoints) {
+  struct CrashPoint {
+    const char* name;
+    bool only_in_commit;
+    bool expect_new;
+  };
+  const std::vector<CrashPoint> points = {
+      // Before the flush of the column family.
+      {"DBImpl::AddFile:MutexLock", false, false},
+      // After the flush, before the MANIFEST write.
+      {"DBImpl::IngestExternalFiles:BeforeLogAndApply", false, false},
+      // The MANIFEST append fails, so the record is not written.
+      {"VersionSet::ProcessManifestWrites:AddRecord", true, false},
+      // After the MANIFEST write, before the publish and SuperVersion install.
+      {"VersionSet::LogAndApply:WriteManifestDone", true, true},
+  };
+  for (const CrashPoint& point : points) {
+    SCOPED_TRACE(point.name);
+    Options options = CrashOptions();
+    DestroyAndReopen(options);
+    ASSERT_NO_FATAL_FAILURE(PrepareCrash(options));
+    // The cutoff is the next sequence number: no write runs until the
+    // replacement.
+    const SequenceNumber cutoff = db_->GetLatestSequenceNumber() + 1;
+    ArmCrash(point.name, point.only_in_commit);
+    const Status s = ReplaceKeepHistory(dbfull(), handles_[0], replacement_);
+    Disarm();
+    ASSERT_TRUE(crashed_);
+    if (!point.expect_new) {
+      // The inactive file system fails writes with Corruption.
+      ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+      ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    } else {
+      // The MANIFEST record was written and synced before the file system
+      // turned off. The rest of the commit runs in memory and cannot fail.
+      ASSERT_OK(s);
+      ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+    }
+    db_->ReleaseSnapshot(s1_);
+    ASSERT_NO_FATAL_FAILURE(CrashAndReopen(options));
+    // Right after the reopen, before any write: the cutoff survives as the
+    // last sequence number in the MANIFEST only in the new state.
+    ASSERT_EQ(point.expect_new ? cutoff : cutoff - 1,
+              db_->GetLatestSequenceNumber());
+    ASSERT_NO_FATAL_FAILURE(CheckAfterReopen(point.expect_new));
+    if (point.expect_new) {
+      // The replacement file keeps sequence number 0.
+      std::vector<LiveFileMetaData> live;
+      db_->GetLiveFilesMetaData(&live);
+      size_t default_files = 0;
+      for (const auto& file : live) {
+        if (file.column_family_name == kDefaultColumnFamilyName) {
+          ++default_files;
+          ASSERT_EQ(0U, file.smallest_seqno);
+          ASSERT_EQ(0U, file.largest_seqno);
+        }
+      }
+      ASSERT_EQ(1U, default_files);
+    }
+    ASSERT_EQ(point.expect_new, env_->FileExists(old_files_[0]).IsNotFound());
+  }
+}
+
+// After a replacement, writes that are only in the WAL survive a crash, and
+// no write of the column family from before the replacement replays on top
+// of the new files. Unflushed writes of another column family from before
+// the replacement also survive, because only the replaced column family's
+// log number moved. A snapshot that was open at the crash leaves no history
+// after reopen, and the old files are deleted at open.
+TEST_F(ExternalSSTFileReplaceKeepHistoryCrashTest, WalAfterReplacement) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(PrepareCrash(options));
+  db_->ReleaseSnapshot(s1_);
+  // m is after s1, so take a snapshot that sees it.
+  const Snapshot* s_pre = db_->GetSnapshot();
+  ASSERT_NO_FATAL_FAILURE(Replace());
+  WriteOptions sync;
+  sync.sync = true;
+  ASSERT_OK(db_->Put(sync, handles_[0], "p", "post-p"));
+  ASSERT_OK(db_->Merge(sync, handles_[0], "b", "m1"));
+  ASSERT_OK(db_->Put(sync, handles_[1], "z", "other-z"));
+  ASSERT_EQ("old-m", Get(0, "m", s_pre));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  // Crash with s_pre still open. The DB object is gone after the crash, so
+  // the snapshot object is freed directly.
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen(options));
+  delete static_cast<const SnapshotImpl*>(s_pre);
+
+  ASSERT_EQ("post-p", Get(0, "p"));
+  ASSERT_EQ("new-b,m1", Get(0, "b"));
+  ASSERT_EQ("new-c", Get(0, "c"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "a"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "m"));
+  ASSERT_EQ("other-x", Get(1, "x"));
+  ASSERT_EQ("other-y", Get(1, "y"));
+  ASSERT_EQ("other-z", Get(1, "z"));
+  ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+}
+
+// A failed MANIFEST append (no crash): the replacement fails, the
+// replaced-Version entry is removed, and both s1 and latest read the old
+// state. Then a replacement succeeds. FaultInjectionTestEnv fails the append
+// with Corruption, not IOError, so no background error is set.
+TEST_F(ExternalSSTFileReplaceKeepHistoryCrashTest, ManifestWriteFails) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(PrepareCrash(options));
+  ArmCrash("VersionSet::ProcessManifestWrites:AddRecord", true);
+  // The file system comes back before the failed replacement rolls back, so
+  // the rollback can delete the copied replacement file.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AddFile:MutexUnlock",
+      [&](void*) { fault_injection_test_env_->SetFilesystemActive(true); });
+  Status s = ReplaceKeepHistory(dbfull(), handles_[0], replacement_);
+  Disarm();
+  ASSERT_TRUE(crashed_);
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  fault_injection_test_env_->SetFilesystemActive(true);
+  // The rollback deleted the copied replacement file.
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("old-a", Get(0, "a"));
+  ASSERT_EQ("old-m", Get(0, "m"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c"));
+
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], replacement_));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(0, "a"));
+  ASSERT_EQ("new-c", Get(0, "c"));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+}
+
+// The MANIFEST record is written and synced, but the write reports a
+// non-retryable IOError (injected after the sync). The call returns the
+// error, leaves no replaced-Version entry, and the in-process state stays
+// old. The failed commit then rolls back and deletes the copied file, which
+// the durable MANIFEST record names. The error is fatal, so only a reopen
+// clears it, and that reopen fails with Corruption because the copied file
+// is missing. A plain ingestion (no replacement) does the same: this is a bug
+// in existing ingestion code, checked here for both.
+TEST_F(ExternalSSTFileReplaceKeepHistoryCrashTest, ManifestSyncedButFails) {
+  for (bool replace : {true, false}) {
+    SCOPED_TRACE(replace ? "keep-history replacement" : "base ingestion");
+    Options options = CrashOptions();
+    DestroyAndReopen(options);
+    ASSERT_NO_FATAL_FAILURE(PrepareCrash(options));
+    std::vector<std::string> files_before;
+    ASSERT_OK(env_->GetChildren(dbname_, &files_before));
+    bool in_commit = false;
+    bool injected = false;
+    bool sync_ok = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+        [&](void*) { in_commit = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+          if (in_commit && !injected) {
+            injected = true;
+            sync_ok = static_cast<IOStatus*>(arg)->ok();
+            *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status s;
+    if (replace) {
+      s = ReplaceKeepHistory(dbfull(), handles_[0], replacement_);
+    } else {
+      s = db_->IngestExternalFile(handles_[0], {replacement_},
+                                  IngestExternalFileOptions());
+    }
+    Disarm();
+    ASSERT_TRUE(injected);
+    // The MANIFEST record was synced before the error was injected.
+    ASSERT_TRUE(sync_ok);
+    ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    ASSERT_EQ("old-a", Get(0, "a"));
+    ASSERT_EQ("NOT_FOUND", Get(0, "c"));
+    db_->ReleaseSnapshot(s1_);
+    ASSERT_NO_FATAL_FAILURE(Crash());
+    s = TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"},
+                                    options);
+    // When the rollback stops deleting a file that a durable MANIFEST record
+    // may name, this reopen succeeds; change the check then.
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+    // The missing file is the copied file: a table file in the DB directory
+    // that was not there before the call and is not there now. The search
+    // starts after the DB path, so a directory name with ".sst" cannot match.
+    const std::string msg = s.ToString();
+    const std::string db_prefix = dbname_ + "/";
+    const size_t prefix_pos = msg.find(db_prefix);
+    ASSERT_NE(std::string::npos, prefix_pos) << msg;
+    const size_t name_begin = prefix_pos + db_prefix.size();
+    const size_t sst_end = msg.find(".sst", name_begin);
+    ASSERT_NE(std::string::npos, sst_end) << msg;
+    const std::string missing =
+        msg.substr(name_begin, sst_end + 4 - name_begin);
+    uint64_t missing_number = 0;
+    FileType missing_type = kWalFile;
+    ASSERT_TRUE(ParseFileName(missing, &missing_number, &missing_type)) << msg;
+    ASSERT_EQ(kTableFile, missing_type) << msg;
+    ASSERT_EQ(files_before.end(),
+              std::find(files_before.begin(), files_before.end(), missing))
+        << msg;
+    ASSERT_EQ(Status::Code::kNotFound,
+              env_->FileExists(dbname_ + "/" + missing).code())
+        << msg;
+  }
+}
+
+// The flush before the replacement fails when it switches the memtable: the
+// file system is off, so creating the new WAL returns Corruption from
+// FaultInjectionTestEnv, and no SST is written. The replacement fails with no
+// replaced-Version entry and releases the write thread. The error stops
+// writes until reopen, as in base. The data is intact before and after reopen.
+TEST_F(ExternalSSTFileReplaceKeepHistoryCrashTest, MemtableSwitchFails) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  ASSERT_NO_FATAL_FAILURE(PrepareCrash(options));
+  ArmCrash("DBImpl::AddFile:MutexLock", false);
+  Status s = ReplaceKeepHistory(dbfull(), handles_[0], replacement_);
+  Disarm();
+  ASSERT_TRUE(crashed_);
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  fault_injection_test_env_->SetFilesystemActive(true);
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  // The write returns (the write thread was released) with the stored error.
+  ASSERT_EQ(Status::Code::kCorruption, Put(0, "w", "after").code());
+  ASSERT_EQ("old-m", Get(0, "m"));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("old-a", Get(0, "a"));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c"));
+  db_->ReleaseSnapshot(s1_);
+  Close();
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_NO_FATAL_FAILURE(CheckAfterReopen(/*expect_new=*/false));
+}
+
+// A replacement file that cannot be copied in (missing or not an SST file)
+// fails. Nothing changes.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, BadReplacementFile) {
+  ASSERT_NO_FATAL_FAILURE(Prepare(CurrentOptions()));
+  const std::string garbage = sst_files_dir_ + "garbage.sst";
+  ASSERT_OK(WriteStringToFile(env_, "not an sst file", garbage));
+  for (const std::string& file : {sst_files_dir_ + "missing.sst", garbage}) {
+    SCOPED_TRACE(file);
+    ASSERT_NOK(ReplaceKeepHistory(dbfull(), handles_[0], file));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    ASSERT_EQ("old-a", Get(0, "a"));
+    ASSERT_EQ("old-a", Get(0, "a", s1_));
+  }
+  ASSERT_OK(Put(0, "w", "after"));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+}
+
+// A replacement that runs while a compaction of the column family is in
+// progress fails in Run(), as the base replacement does. No replaced-Version
+// entry is left and nothing changes.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, CompactionInProgress) {
+  ASSERT_NO_FATAL_FAILURE(Prepare(CurrentOptions()));
+  ASSERT_OK(Put(0, "a", "old-a2"));
+  ASSERT_OK(Flush(0));
+  Status replace_status;
+  bool ran = false;
+  // The replacement runs on the compaction thread after the compaction was
+  // picked and before it runs, with the DB mutex released.
+  auto replace_once = [&](void*) {
+    if (!ran) {
+      ran = true;
+      replace_status = ReplaceKeepHistory(dbfull(), handles_[0], replacement_);
+    }
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCompaction:NonTrivial:BeforeRun", replace_once);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCompaction:NonTrivial:BeforeRunBottomPri",
+      replace_once);
+
+  SyncPoint::GetInstance()->EnableProcessing();
+  // kForce makes a non-trivial compaction at the last level.
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, handles_[0], nullptr, nullptr));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(ran);
+  ASSERT_EQ(Status::Code::kInvalidArgument, replace_status.code())
+      << replace_status.ToString();
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ("old-a2", Get(0, "a"));
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(0, "c"));
+  // The copied replacement file was deleted by the rollback. The compaction
+  // deletes its input files after it signals the waiter, so wait for the
+  // background work before counting.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+  db_->ReleaseSnapshot(s1_);
+}
+
+// Writes after the replacement land above the cutoff: visible at latest,
+// invisible at s1. A Merge uses the new value as its base, a Delete removes
+// a new-only key, and a DeleteRange covers new keys. Flush and compaction do
+// not change the results.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, WritesAfterReplacement) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_NO_FATAL_FAILURE(Prepare(options));
+  ASSERT_OK(WriteSstFile(
+      options, replacement_,
+      {{"b", "new-b"}, {"c", "new-c"}, {"d", "new-d"}, {"e", "new-e"}}));
+  ASSERT_NO_FATAL_FAILURE(Replace());
+  // The replacement publishes its cutoff; no write runs in between.
+  const SequenceNumber cutoff = db_->GetLatestSequenceNumber();
+  ASSERT_GT(cutoff, s1_->GetSequenceNumber());
+  ASSERT_OK(Merge(0, "b", "m"));
+  ASSERT_OK(Delete(0, "c"));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[0], "d", "f"));
+  ASSERT_OK(Put(0, "g", "post-g"));
+  ASSERT_GT(db_->GetLatestSequenceNumber(), cutoff);
+
+  auto check = [&]() {
+    ASSERT_EQ("new-b,m", Get(0, "b"));
+    ASSERT_EQ("NOT_FOUND", Get(0, "c"));
+    ASSERT_EQ("NOT_FOUND", Get(0, "d"));
+    ASSERT_EQ("NOT_FOUND", Get(0, "e"));
+    ASSERT_EQ("post-g", Get(0, "g"));
+    std::unique_ptr<Iterator> latest(
+        db_->NewIterator(ReadOptions(), handles_[0]));
+    ASSERT_EQ("b=new-b,m;g=post-g;", Scan(latest.get()));
+    ASSERT_EQ("old-a", Get(0, "a", s1_));
+    ASSERT_EQ("old-b", Get(0, "b", s1_));
+    ASSERT_EQ("NOT_FOUND", Get(0, "d", s1_));
+    ASSERT_EQ("NOT_FOUND", Get(0, "g", s1_));
+    std::unique_ptr<Iterator> old(db_->NewIterator(AtS1(), handles_[0]));
+    ASSERT_EQ(kOldScan, Scan(old.get()));
+  };
+  check();
+  ASSERT_OK(Flush(0));
+  check();
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, handles_[0], nullptr, nullptr));
+  check();
+  db_->ReleaseSnapshot(s1_);
+}
+
+// The replacement commits in one MANIFEST write (one LogAndApply() batch) and
+// adds no range tombstone: after it, the column family has only the
+// replacement file, with no deletions.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, OneManifestWriteNoTombstone) {
+  ASSERT_NO_FATAL_FAILURE(Prepare(CurrentOptions()));
+  int manifest_writes = 0;
+  bool in_commit = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { in_commit = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        if (in_commit) {
+          ++manifest_writes;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NO_FATAL_FAILURE(Replace());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(1, manifest_writes);
+
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  size_t default_files = 0;
+  for (const auto& file : live) {
+    if (file.column_family_name == kDefaultColumnFamilyName) {
+      ++default_files;
+      ASSERT_EQ(0U, file.num_deletions);
+    }
+  }
+  ASSERT_EQ(1U, default_files);
+  TablePropertiesCollection props;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[0], &props));
+  ASSERT_EQ(1U, props.size());
+  ASSERT_EQ(0U, props.begin()->second->num_range_deletions);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// A deadlock smoke test: a writer thread writes to both column families while
+// five replacements run. Every finished write to the other column family
+// survives, and the last replacement and a later write are visible at
+// latest. The test does not control whether a write runs at the same time as
+// a replacement.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ConcurrentWriters) {
+  ASSERT_NO_FATAL_FAILURE(Prepare(CurrentOptions()));
+  db_->ReleaseSnapshot(s1_);
+  std::atomic<bool> done{false};
+  std::atomic<int> other_writes{0};
+  std::thread writer([&]() {
+    int n = 0;
+    while (!done.load()) {
+      EXPECT_OK(
+          db_->Put(WriteOptions(), handles_[0], "w" + std::to_string(n), "x"));
+      EXPECT_OK(
+          db_->Put(WriteOptions(), handles_[1], "o" + std::to_string(n), "x"));
+      other_writes.store(++n);
+    }
+  });
+  // A failed ASSERT returns from the test early. Stop and join the writer then,
+  // so that its std::thread is not destroyed while still joinable.
+  Defer stop_writer([&]() {
+    if (writer.joinable()) {
+      done.store(true);
+      writer.join();
+    }
+  });
+  for (int i = 0; i < 5; ++i) {
+    const std::string file = sst_files_dir_ + "r" + std::to_string(i) + ".sst";
+    ASSERT_OK(
+        WriteSstFile(CurrentOptions(), file, {{"k", "v" + std::to_string(i)}}));
+    ManagedSnapshot snap(db_.get());
+    ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], file));
+    ASSERT_EQ("v" + std::to_string(i), Get(0, "k"));
+  }
+  done.store(true);
+  writer.join();
+  for (int n = 0; n < other_writes.load(); ++n) {
+    ASSERT_EQ("x", Get(1, "o" + std::to_string(n)));
+  }
+  ASSERT_OK(Put(0, "after", "x"));
+  ASSERT_EQ("x", Get(0, "after"));
+  ASSERT_EQ("v4", Get(0, "k"));
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+}
+
+// A smoke test with unordered_write and with two_write_queues: the
+// replacement routes snapshot reads as with the default options. No write is
+// pending when the replacement starts, so the wait for pending writes in the
+// base ingestion path has nothing to wait for.
+TEST_F(ExternalSSTFileReplaceKeepHistoryTest, WriteQueueOptions) {
+  for (int mode = 0; mode < 2; ++mode) {
+    SCOPED_TRACE(mode == 0 ? "unordered_write" : "two_write_queues");
+    Options options = CurrentOptions();
+    if (mode == 0) {
+      options.unordered_write = true;
+    } else {
+      options.two_write_queues = true;
+    }
+    DestroyAndReopen(options);
+    ASSERT_NO_FATAL_FAILURE(Prepare(options));
+    ASSERT_OK(Put(0, "m", "old-m"));
+    const Snapshot* s_pre = db_->GetSnapshot();
+    ASSERT_NO_FATAL_FAILURE(Replace());
+    ASSERT_OK(Put(0, "p", "post-p"));
+    ASSERT_EQ("old-a", Get(0, "a", s1_));
+    ASSERT_EQ("old-m", Get(0, "m", s_pre));
+    ASSERT_EQ("NOT_FOUND", Get(0, "c", s_pre));
+    ASSERT_EQ("NOT_FOUND", Get(0, "p", s_pre));
+    ASSERT_EQ("NOT_FOUND", Get(0, "m"));
+    ASSERT_EQ("new-c", Get(0, "c"));
+    ASSERT_EQ("post-p", Get(0, "p"));
+    ASSERT_EQ("other-x", Get(1, "x"));
+    db_->ReleaseSnapshot(s_pre);
+    db_->ReleaseSnapshot(s1_);
+    ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  }
 }
 
 TEST_F(ExternalSSTFileBasicTest, AtomicReplaceRangeDeletesReplacedFiles) {
