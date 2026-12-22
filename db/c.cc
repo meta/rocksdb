@@ -3827,6 +3827,10 @@ const char* rocksdb_iter_timestamp(const rocksdb_iterator_t* iter,
   return s.data();
 }
 
+unsigned char rocksdb_iter_prepare_value(rocksdb_iterator_t* iter) {
+  return iter->rep->PrepareValue();
+}
+
 void rocksdb_iter_get_error(const rocksdb_iterator_t* iter, char** errptr) {
   SaveError(errptr, iter->rep->status());
 }
