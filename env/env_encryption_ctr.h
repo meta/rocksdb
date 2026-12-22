@@ -21,8 +21,8 @@ namespace ROCKSDB_NAMESPACE {
 // Counter operations mode.
 // See https://en.wikipedia.org/wiki/Block_cipher_mode_of_operation
 //
-// Note: This is a possible implementation of BlockAccessCipherStream,
-// it is considered suitable for use.
+// Note: This is a demo implementation of BlockAccessCipherStream that has not
+// been evaluated by security professionals.
 class CTRCipherStream final : public BlockAccessCipherStream {
  private:
   std::shared_ptr<BlockCipher> cipher_;
@@ -48,8 +48,8 @@ class CTRCipherStream final : public BlockAccessCipherStream {
 // This encryption provider uses a CTR cipher stream, with a given block cipher
 // and IV.
 //
-// Note: This is a possible implementation of EncryptionProvider,
-// it is considered suitable for use, provided a safe BlockCipher is used.
+// Note: This is a demo implementation of EncryptionProvider that has not been
+// evaluated by security professionals.
 class CTREncryptionProvider : public EncryptionProvider {
  private:
   std::shared_ptr<BlockCipher> cipher_;
