@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 
@@ -218,6 +219,48 @@ TEST_F(CreateMemoryAllocatorTest, NewJemallocNodumpAllocator) {
   ASSERT_EQ(opts->tcache_size_lower_bound, jopts.tcache_size_lower_bound);
   ASSERT_EQ(opts->limit_tcache_size, jopts.limit_tcache_size);
 }
+
+#ifdef ROCKSDB_JEMALLOC
+TEST_F(CreateMemoryAllocatorTest, JemallocNodumpAllocatorUsesAllArenas) {
+  if (!JemallocNodumpAllocator::IsSupported()) {
+    ROCKSDB_GTEST_BYPASS("JEMALLOC not supported");
+    return;
+  }
+  // Each allocation goes to an arena chosen by a thread-local pseudorandom
+  // generator. With this many allocations, a correct allocator leaves some
+  // arena unused with probability below 1e-57, so the test does not fail by
+  // chance.
+  constexpr int kNumAllocations = 1000;
+  for (size_t num_arenas : {2, 3, 4, 8}) {
+    SCOPED_TRACE("num_arenas=" + std::to_string(num_arenas));
+    JemallocAllocatorOptions jopts;
+    jopts.num_arenas = num_arenas;
+    // Allocations of this size bypass the thread cache, so each comes from
+    // the arena chosen for it
+    constexpr size_t kAllocationSize = 64 * 1024;
+    jopts.limit_tcache_size = true;
+    jopts.tcache_size_upper_bound = kAllocationSize / 2;
+    std::shared_ptr<MemoryAllocator> allocator;
+    ASSERT_OK(NewJemallocNodumpAllocator(jopts, &allocator));
+
+    std::set<unsigned> arenas_used;
+    for (int i = 0; i < kNumAllocations; ++i) {
+      void* p = allocator->Allocate(kAllocationSize);
+      ASSERT_NE(p, nullptr);
+      unsigned arena = 0;
+      size_t arena_size = sizeof(arena);
+      int ret = mallctl("arenas.lookup", &arena, &arena_size, &p, sizeof(p));
+      allocator->Deallocate(p);
+      if (ret != 0) {
+        ROCKSDB_GTEST_BYPASS("arenas.lookup not supported");
+        return;
+      }
+      arenas_used.insert(arena);
+    }
+    EXPECT_EQ(arenas_used.size(), num_arenas);
+  }
+}
+#endif  // ROCKSDB_JEMALLOC
 
 INSTANTIATE_TEST_CASE_P(DefaultMemoryAllocator, MemoryAllocatorTest,
                         ::testing::Values(std::make_tuple(
