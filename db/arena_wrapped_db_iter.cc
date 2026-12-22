@@ -293,11 +293,15 @@ SuperVersion* ArenaWrappedDBIter::GetReferencedSuperVersionForRefresh() {
   // reference count drops from 2 to 1, which happens only after its last
   // handle is destroyed. Until then (for example, while this iterator pins an
   // older SuperVersion), a newer SuperVersion can still be installed. After
-  // that, no SuperVersion is installed again, and the only SuperVersion left
-  // is the last one installed, which is the one this iterator reads.
+  // that, no SuperVersion is installed again. This iterator then refreshes to
+  // the SuperVersion it holds: sv_, or, when sv_ is a replaced Version view,
+  // the SuperVersion the view was built from. So this never returns a view.
   InstrumentedMutexLock lock(db_impl_->mutex());
   SuperVersion* installed = cfd_->GetSuperVersion();
-  return (installed != nullptr ? installed : sv_)->Ref();
+  if (installed != nullptr) {
+    return installed->Ref();
+  }
+  return (sv_->view_base != nullptr ? sv_->view_base : sv_)->Ref();
 }
 
 Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
@@ -312,13 +316,11 @@ Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
   RefreshColumnFamilyRef cfd_ref(cfd_, db_impl_);
   Env* env = db_iter_->env();
 
-  // Reference the new SuperVersion before releasing the current one. With no
-  // installed SuperVersion, the new SuperVersion is sv_ itself, and destroying
-  // the old iterator first could release the last reference to sv_ and free
-  // it.
+  // Reference the new SuperVersion before releasing the current one.
   SuperVersion* sv = GetReferencedSuperVersionForRefresh();
   assert(sv->version_number >= sv_number);
   TEST_SYNC_POINT("ArenaWrappedDBIter::DoRefresh:AfterRefSV");
+  assert(!sv->is_replaced_version_view);
   // Read the sequence number after referencing the SuperVersion (see
   // DBImpl::SuperVersionMissesIngestion()). Without a snapshot, it is read
   // here. With a snapshot, it is read after the timestamp check below, which
@@ -361,6 +363,17 @@ Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
   }
   if (snapshot != nullptr) {
     read_seq = GetSeqNum(db_impl_, snapshot);
+    // A snapshot older than a whole-CF replacement reads the replaced Version
+    // (see ColumnFamilyData::AddReplacedVersion()). sv is an independent
+    // reference, and so is the view.
+    SuperVersion* view =
+        UNLIKELY(cfd_->MayReadReplacedVersion(read_seq))
+            ? db_impl_->GetReplacedVersionView(cfd_, read_seq, sv)
+            : nullptr;
+    if (view != nullptr) {
+      db_impl_->CleanupSuperVersion(sv);
+      sv = view;
+    }
   }
   // Nothing above changes the iterator. From DestroyDBIterAndArena() on, an
   // error leaves the iterator in error. So a check that can reject sv must go
@@ -381,10 +394,15 @@ Status ArenaWrappedDBIter::DoRefresh(const Snapshot* snapshot,
     read_callback_->Refresh(read_seq);
   }
   // The new DBIter does not keep the scan options of an earlier Prepare().
+  // Init() sets allow_mark_memtable_for_flush_ from the active memtable, which
+  // a replaced Version view does not have. Keep the setting for later
+  // refreshes.
+  const bool allow_mark_memtable_for_flush = allow_mark_memtable_for_flush_;
   Init(env, read_options_, cfd_->ioptions(), sv->mutable_cf_options,
        sv->current, read_seq, sv->version_number, read_callback_, nullptr,
        expose_blob_index_, allow_refresh_,
-       allow_mark_memtable_for_flush_ ? sv->mem : nullptr, db_impl_, cfd_);
+       allow_mark_memtable_for_flush ? sv->mem : nullptr, db_impl_, cfd_);
+  allow_mark_memtable_for_flush_ = allow_mark_memtable_for_flush;
 
   InternalIterator* internal_iter = db_impl_->NewInternalIterator(
       read_options_, cfd_, sv, &arena_, read_seq,
@@ -428,8 +446,15 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
     // would keep the error, for example the error of a failed rebuild. An
     // error that DBIter sets itself, such as a seek that does not match a
     // prepared scan, takes the in-place path, which keeps the prepared scan.
+    // A replaced Version view is not the current state, and a snapshot
+    // older than a replacement needs one, so both cases rebuild. A view
+    // copies the version number of the SuperVersion it was built from, so the
+    // number check alone does not catch these cases.
     if (sv_number_ != cur_sv_number || !memtable_iter_sees_new_writes ||
-        !db_iter_->InternalIteratorStatus().ok()) {
+        !db_iter_->InternalIteratorStatus().ok() ||
+        (sv_ != nullptr && sv_->is_replaced_version_view) ||
+        (snapshot != nullptr &&
+         cfd_->MayReadReplacedVersion(snapshot->GetSequenceNumber()))) {
       return DoRefresh(snapshot, cur_sv_number, /*read_ts_too_old=*/nullptr);
     } else {
       // Refresh in place. This reads only sv_, which this iterator pins, and

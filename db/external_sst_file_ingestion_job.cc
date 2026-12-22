@@ -732,6 +732,12 @@ Status ExternalSstFileIngestionJob::NeedsFlush(bool* flush_needed,
   if (atomic_replace_range_.has_value() && atomic_replace_range_->unset()) {
     // For replacing whole CF, we can simply check whether memtable is empty
     *flush_needed = !super_version->mem->IsEmpty();
+    if (keep_replaced_version_) {
+      // The replaced Version must hold every write of this column family
+      // below the cutoff, and no flush of older data may install into the
+      // new Version later. So data in immutable memtables needs a flush too.
+      *flush_needed |= super_version->imm->NumNotFlushed() > 0;
+    }
   } else {
     autovector<UserKeyRange> ranges;
     if (atomic_replace_range_.has_value()) {
@@ -779,8 +785,12 @@ Status ExternalSstFileIngestionJob::Run() {
   // If column family is flushed after Prepare and before Run, we should have a
   // specific state of Memtables. The mutable Memtable should be empty, and the
   // immutable Memtable list should be empty.
-  if (flushed_before_run_ && (super_version->imm->NumNotFlushed() != 0 ||
-                              !super_version->mem->IsEmpty())) {
+  // A replacement that keeps the replaced Version needs empty memtables here
+  // even when no flush ran: the replaced Version must hold every write of
+  // this column family below the cutoff (see NeedsFlush()).
+  if ((flushed_before_run_ || keep_replaced_version_) &&
+      (super_version->imm->NumNotFlushed() != 0 ||
+       !super_version->mem->IsEmpty())) {
     return Status::TryAgain(
         "Inconsistent memtable state detected when flushed before run.");
   }
@@ -804,7 +814,7 @@ Status ExternalSstFileIngestionJob::Run() {
 
   bool force_global_seqno = false;
 
-  if (ingestion_options_.snapshot_consistency) {
+  if (ingestion_options_.snapshot_consistency && !keep_replaced_version_) {
     // We need to assign a global sequence number to all the files even
     // if they don't overlap with any ranges since we have snapshots. Snapshots
     // whose readers detect a concurrent ingestion by themselves do not count
@@ -816,6 +826,26 @@ Status ExternalSstFileIngestionJob::Run() {
   // LastSequence() with LastAllocatedSequence().
   SequenceNumber last_seqno = versions_->LastSequence();
   edit_.SetColumnFamily(cfd_->GetID());
+  if (keep_replaced_version_) {
+    // Every replacement reserves one new sequence number as its cutoff, also
+    // when no snapshot exists now. A snapshot can still be taken before the
+    // install: LogAndApply() releases the DB mutex for the MANIFEST write, and
+    // GetSnapshot() then gets the old last sequence number. That snapshot must
+    // read the old state after the install, so it needs an entry whose cutoff
+    // is above it. The files keep the base sequence number assignment of a
+    // whole-CF replacement: 0, unless they overlap each other, and then numbers
+    // after the cutoff. Routed reads at old snapshots never read the new files
+    // (see ColumnFamilyData::AddReplacedVersion()), so the files need no global
+    // sequence number, and files that do not overlap need no later bottommost
+    // compaction to zero their numbers. The MANIFEST edit records at least the
+    // cutoff as the last sequence number (AddFile() raises it for files with
+    // numbers after the cutoff), so the cutoff survives a reopen.
+    assert(atomic_replace_range_.has_value() && atomic_replace_range_->unset());
+    assert(!force_global_seqno);
+    replace_cutoff_ = last_seqno + 1;
+    last_seqno = replace_cutoff_;
+    edit_.SetLastSequence(replace_cutoff_);
+  }
 
   if (atomic_replace_range_.has_value()) {
     // A grouped MANIFEST write can advance current before publishing its SV.
