@@ -4782,7 +4782,7 @@ class TrieSeekBenchmark : public testing::Test {
   static std::vector<size_t> GenerateRandomIndices(size_t count,
                                                    size_t num_keys,
                                                    uint64_t seed = 42) {
-    std::mt19937_64 rng(seed);
+    Random64 rng(seed);
     std::uniform_int_distribution<size_t> dist(0, num_keys - 1);
     std::vector<size_t> indices(count);
     for (auto& idx : indices) {

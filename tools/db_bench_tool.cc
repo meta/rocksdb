@@ -2420,7 +2420,7 @@ class NormalDistribution : public BaseDistribution,
     return static_cast<unsigned int>((*this)(gen_));
   }
   std::random_device rd_;
-  std::mt19937 gen_;
+  Random32 gen_;
 };
 
 class UniformDistribution : public BaseDistribution,
@@ -2435,7 +2435,7 @@ class UniformDistribution : public BaseDistribution,
   unsigned int Get() override { return (*this)(gen_); }
   bool NeedTruncate() override { return false; }
   std::random_device rd_;
-  std::mt19937 gen_;
+  Random32 gen_;
 };
 
 // Helper for quickly generating random data.

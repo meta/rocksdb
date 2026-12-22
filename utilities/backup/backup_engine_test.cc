@@ -4558,7 +4558,7 @@ TEST_F(BackupEngineTest, Concurrency) {
   BackupEngineOptions be_opts = *engine_options_;
   be_opts.destroy_old_data = false;
 
-  std::mt19937 rng{std::random_device()()};
+  Random32 rng{std::random_device()()};
 
   std::array<std::thread, 4> read_threads;
   std::array<std::thread, 4> restore_verify_threads;

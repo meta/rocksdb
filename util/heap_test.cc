@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "port/stack_trace.h"
+#include "util/random.h"
 
 #ifndef GFLAGS
 const int64_t FLAGS_iters = 100000;
@@ -52,7 +53,7 @@ TEST_P(HeapTest, Test) {
   BinaryHeap<HeapTestValue> heap;
   std::priority_queue<HeapTestValue> ref;
 
-  std::mt19937 rng(static_cast<unsigned int>(RNG_SEED));
+  Random32 rng(static_cast<uint64_t>(RNG_SEED));
   std::uniform_int_distribution<HeapTestValue> value_dist(0, MAX_VALUE);
   int ndrains = 0;
   bool draining = false;  // hit max size, draining until we empty the heap
