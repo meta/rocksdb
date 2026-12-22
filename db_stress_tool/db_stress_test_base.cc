@@ -2171,6 +2171,9 @@ void StressTest::PrintStatistics() {
   if (FLAGS_merge_before_compaction_filter) {
     GetDbStressMergeFilterCounters().Print();
   }
+  if (FLAGS_coldest_temperature_to_read_one_in > 0) {
+    GetDbStressColdestTemperatureCounters().Print();
+  }
   // Print statistics from the DB instance instead of global dbstats
   if (db_) {
     auto stats = db_->GetOptions().statistics;
@@ -3232,7 +3235,12 @@ void StressTest::OperateDb(ThreadState* thread) {
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_DBITERATOR);
           Status s;
-          if (FLAGS_use_multi_cf_iterator && FLAGS_use_attribute_group) {
+          if (FLAGS_coldest_temperature_to_read_one_in > 0 &&
+              thread->rand.OneIn(FLAGS_coldest_temperature_to_read_one_in)) {
+            s = TestIterateWithColdestTemperatureToRead(
+                thread, read_opts, rand_column_families, rand_keys);
+            ProcessStatus(shared, "IterateWithColdestTemperatureToRead", s);
+          } else if (FLAGS_use_multi_cf_iterator && FLAGS_use_attribute_group) {
             s = TestIterateAttributeGroups(thread, read_opts,
                                            rand_column_families, rand_keys);
             ProcessStatus(shared, "IterateAttributeGroups", s);
@@ -3325,6 +3333,51 @@ std::vector<std::string> StressTest::GetWhiteBoxKeys(ThreadState* thread,
     ret.push_back(k);
   }
   return ret;
+}
+
+bool StressTest::MaybeSetColdestTemperatureToRead(ThreadState* thread,
+                                                  ReadOptions* read_opts) {
+  if (FLAGS_coldest_temperature_to_read_one_in == 0 ||
+      !thread->rand.OneIn(FLAGS_coldest_temperature_to_read_one_in)) {
+    return false;
+  }
+  read_opts->coldest_temperature_to_read =
+      RandomColdestTemperatureToRead(thread);
+  return true;
+}
+
+Temperature StressTest::RandomColdestTemperatureToRead(ThreadState* thread) {
+  static constexpr Temperature kCutoffs[] = {
+      Temperature::kHot, Temperature::kWarm, Temperature::kCool,
+      Temperature::kCold, Temperature::kIce};
+  return kCutoffs[thread->rand.Uniform(std::size(kCutoffs))];
+}
+
+Status StressTest::TestIterateWithColdestTemperatureToRead(
+    ThreadState* thread, const ReadOptions& read_opts,
+    const std::vector<int>& rand_column_families,
+    const std::vector<int64_t>& rand_keys) {
+  ReadOptions ro = read_opts;
+  // Tailing iterators reject the option.
+  ro.tailing = false;
+  ro.coldest_temperature_to_read = RandomColdestTemperatureToRead(thread);
+  GetDbStressColdestTemperatureCounters().iterator_scans.fetch_add(
+      1, std::memory_order_relaxed);
+  ColumnFamilyHandle* cfh = column_families_[rand_column_families[0]];
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro, cfh));
+  // The number of entries read after each seek is an arbitrary small number.
+  constexpr int kNextsPerSeek = 10;
+  for (int64_t key : rand_keys) {
+    const std::string key_str = Key(key);
+    iter->Seek(key_str);
+    for (int i = 0; i < kNextsPerSeek && iter->Valid(); ++i) {
+      iter->Next();
+    }
+    if (!iter->status().ok()) {
+      break;
+    }
+  }
+  return iter->status();
 }
 
 // Given a key K, this creates an iterator which scans to K and then

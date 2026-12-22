@@ -5013,6 +5013,15 @@ void DBImpl::MultiGetWithCallbackImpl(
   if (num_keys == 0) {
     return;
   }
+  {
+    const Status s = ValidateColdestTemperatureToRead(read_options);
+    if (!s.ok()) {
+      for (KeyContext* key : *sorted_keys) {
+        *key->s = s;
+      }
+      return;
+    }
+  }
   SequenceNumber consistent_seqnum = kMaxSequenceNumber;
   bool sv_from_thread_local = false;
   Status s = MultiCFSnapshot<std::array<ColumnFamilySuperVersionPair, 1>>(
@@ -6010,6 +6019,16 @@ bool DBImpl::KeyMayExist(const ReadOptions& read_options,
                          bool* value_found) {
   assert(read_options.io_activity == Env::IOActivity::kUnknown);
 
+  // KeyMayExist() has no Status to report an invalid
+  // ReadOptions::coldest_temperature_to_read, so it returns true without a
+  // value, which means that the key may exist.
+  if (!ValidateColdestTemperatureToRead(read_options).ok()) {
+    if (value_found != nullptr) {
+      *value_found = false;
+    }
+    return true;
+  }
+
   if (value_found != nullptr) {
     // falsify later if key-may-exist but can't fetch value
     *value_found = true;
@@ -6064,6 +6083,12 @@ Iterator* DBImpl::NewIterator(const ReadOptions& _read_options,
   if (read_options.read_tier == kPersistedTier) {
     return NewErrorIterator(Status::NotSupported(
         "ReadTier::kPersistedData is not yet supported in iterators."));
+  }
+  {
+    const Status s = FailIfColdestTemperatureToReadUnsupported(read_options);
+    if (!s.ok()) {
+      return NewErrorIterator(s);
+    }
   }
   assert(column_family);
 
@@ -6364,6 +6389,12 @@ Status DBImpl::NewIterators(
     if (options.tailing != tailing) {
       return Status::InvalidArgument(
           "All ReadOptions must use the same tailing setting");
+    }
+    {
+      const Status s = FailIfColdestTemperatureToReadUnsupported(options);
+      if (!s.ok()) {
+        return s;
+      }
     }
 
     auto* cf = column_families[i];

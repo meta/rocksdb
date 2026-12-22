@@ -2051,6 +2051,12 @@ Iterator* BlobDBImpl::NewIterator(const ReadOptions& _read_options) {
         "Can only call NewIterator with `ReadOptions::io_activity` is "
         "`Env::IOActivity::kUnknown` or `Env::IOActivity::kDBIterator`"));
   }
+  {
+    const Status s = ValidateColdestTemperatureToRead(_read_options);
+    if (!s.ok()) {
+      return NewErrorIterator(s);
+    }
+  }
   ReadOptions read_options(_read_options);
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kDBIterator;

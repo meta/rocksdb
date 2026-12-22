@@ -720,6 +720,8 @@ Status TableCache::MultiGetFilter(
   TableReader* t = nullptr;
   MultiGetContext::Range tombstone_range(*mget_range, mget_range->begin(),
                                          mget_range->end());
+  TEST_SYNC_POINT_CALLBACK("TableCache::MultiGetFilter::BeforeFindTable",
+                           const_cast<FileDescriptor*>(&file_meta.fd));
   s = FindTable(options, file_options_, internal_comparator, file_meta, handle,
                 mutable_cf_options, &t,
                 options.read_tier == kBlockCacheTier /* no_io */,
