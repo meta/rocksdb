@@ -1480,6 +1480,84 @@ TEST_F(DBBasicTest, ReuseManifestOnOpenSkipsOnTailCorruption) {
   ASSERT_EQ("v", Get("k"));
 }
 
+// Fails ReopenWritableFile() on MANIFEST files while fail_manifest_reopen is
+// set.
+class FailManifestReopenFS : public FileSystemWrapper {
+ public:
+  explicit FailManifestReopenFS(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+
+  static const char* kClassName() { return "FailManifestReopenFS"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus ReopenWritableFile(const std::string& fname,
+                              const FileOptions& file_opts,
+                              std::unique_ptr<FSWritableFile>* result,
+                              IODebugContext* dbg) override {
+    if (fail_manifest_reopen.load() &&
+        fname.find("MANIFEST-") != std::string::npos) {
+      manifest_reopen_failures.fetch_add(1);
+      return IOStatus::IOError("Injected MANIFEST reopen failure");
+    }
+    return target()->ReopenWritableFile(fname, file_opts, result, dbg);
+  }
+
+  std::atomic<bool> fail_manifest_reopen{false};
+  std::atomic<int> manifest_reopen_failures{0};
+};
+
+// A failure to reopen the MANIFEST for append must not fail DB::Open(). The
+// open creates a fresh MANIFEST instead, as it does for the other conditions
+// that prevent reuse. The next open must recover from the fresh MANIFEST,
+// including data that is still only in the WAL, and reuse it.
+TEST_F(DBBasicTest, ReuseManifestOnOpenCreatesFreshManifestOnReopenFailure) {
+  auto fs = std::make_shared<FailManifestReopenFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  // Closes the DB before `env` is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.env = env.get();
+  options.optimize_manifest_for_recovery = true;
+  options.reuse_manifest_on_open = true;
+  options.avoid_flush_during_recovery = true;
+  options.write_dbid_to_manifest = false;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+  // With avoid_flush_during_recovery, no reopen below flushes "k2", so the
+  // fresh MANIFEST must keep its WAL live.
+  ASSERT_OK(Put("k2", "v2"));
+  Close();
+
+  auto current_manifest_number = [this]() {
+    std::string manifest_path;
+    uint64_t manifest_number = 0;
+    EXPECT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                     /*is_retry=*/false, &manifest_path,
+                                     &manifest_number));
+    return manifest_number;
+  };
+  const uint64_t old_manifest_number = current_manifest_number();
+
+  fs->fail_manifest_reopen = true;
+  Reopen(options);
+  fs->fail_manifest_reopen = false;
+
+  ASSERT_EQ(1, fs->manifest_reopen_failures.load());
+  const uint64_t fresh_manifest_number = current_manifest_number();
+  ASSERT_GT(fresh_manifest_number, old_manifest_number);
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("v2", Get("k2"));
+
+  Close();
+  Reopen(options);
+  ASSERT_EQ(fresh_manifest_number, current_manifest_number());
+  ASSERT_EQ("v1", Get("k1"));
+  ASSERT_EQ("v2", Get("k2"));
+}
+
 // Regression test for corrupted atomic group when reuse_manifest_on_open
 // appends after an incomplete atomic group at the MANIFEST tail.
 // Before the fix, last_valid_record_end_ included records from an incomplete

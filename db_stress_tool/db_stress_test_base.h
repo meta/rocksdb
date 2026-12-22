@@ -474,7 +474,10 @@ class StressTest {
 
   // Enum used to track MANIFEST verification mode during DB reopen.
   // Verification is skipped when metadata write fault injection is enabled
-  // because recovery may have to abandon a partially written MANIFEST.
+  // because recovery may have to abandon a partially written MANIFEST. A
+  // reopen that had a fault injected while opening the DB, or whose opened DB
+  // has avoid_flush_during_recovery=false, is verified in NO_WRITE mode instead
+  // of STRICT mode (see VerifyManifestNotRewritten()).
   enum ManifestVerifyMode {
     MANIFEST_VERIFY_NONE,
     // MANIFEST file should be reused (same file number), CURRENT should not
@@ -492,12 +495,19 @@ class StressTest {
     // Conditions for STRICT mode:
     // - Both reuse_manifest_on_open=1 and optimize_manifest_for_recovery=1
     // - Not in best_efforts_recovery mode
-    // - avoid_flush_during_recovery=true (no flush during recovery)
+    // - avoid_flush_during_recovery=true (no flush during recovery), in the
+    //   flag and in the opened DB (checked per reopen), since DB::Open() turns
+    //   it off when allow_2pc is set, as for a TransactionDB
     // - No WriteBufferManager limit enforced during recovery
     // - write_dbid_to_manifest=0 (no DB_ID write on open)
     // - metadata_write_fault_one_in=0 (no fault injection)
     // - open_metadata_write_fault_one_in=0 (no fault injection)
+    // - No fault injected while reopening the DB (checked per reopen)
     // - MANIFEST not corrupted, not at size limit
+    // The check reads the MANIFEST that CURRENT names before and after the
+    // reopen. Known gap: a memtable that fills up during WAL replay is still
+    // flushed (DBImpl::MaybeWriteLevel0TableForRecovery()), and STRICT mode
+    // reports the MANIFEST write of that flush as a failure.
     // Note: avoid_flush_during_shutdown is NOT required. If it leaves data
     // in WAL but avoid_flush_during_recovery=true prevents flushing it,
     // MANIFEST still won't be written.
@@ -694,6 +704,10 @@ class StressTest {
   uint64_t manifest_file_number_before_reopen_;
   uint64_t manifest_file_size_before_reopen_;
   std::string current_file_content_before_reopen_;
+  // Faults injected while the latest Open() opened the DB, counted over all of
+  // its open attempts, because a failed attempt can leave changes, such as a
+  // new WAL or a MANIFEST edit, that the next attempt inherits.
+  int num_open_faults_injected_ = 0;
   bool verify_options_manifest_tracking_ = false;
   // True while a reopen holds auto compactions off so that a background
   // compaction cannot append to the MANIFEST before
