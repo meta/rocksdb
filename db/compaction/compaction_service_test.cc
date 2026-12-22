@@ -3280,6 +3280,150 @@ TEST_F(CompactionServiceTest, RemoteBlobGarbageIsInstalledExactlyOnce) {
   EXPECT_EQ(Get("key3"), value);
 }
 
+// A compaction whose input SSTs may reference a WAL-backed blob file
+// (blob_direct_write_v2) runs locally, decided before anything is sent:
+// Schedule() is never called, so a service that copies the input files it is
+// sent never sees such a file, whose name changes from NNNNNN.log to
+// NNNNNN.blob by state that only the primary has. Covered while another
+// column family still replays the file as a WAL (NNNNNN.log) and once it is
+// renamed. Blob garbage collection in that compaction moves the values to
+// blob files that it writes; the next compaction, touching no WAL-backed blob
+// file, goes remote, and the service copies every input blob file it is sent.
+// A later WAL-backed blob file, numbered above the oldest blob file the inputs
+// record, keeps the compaction local again.
+TEST_F(CompactionServiceTest, CompactionReadingWalBackedBlobFileRunsLocally) {
+  class CopyingCompactionService : public MyTestCompactionService {
+   public:
+    CopyingCompactionService(const std::string& db_path, Options& options,
+                             std::shared_ptr<Statistics>& statistics,
+                             const std::shared_ptr<FileSystem>& fs)
+        : MyTestCompactionService(db_path, options, statistics, {}, {}),
+          fs_(fs) {}
+
+    CompactionServiceScheduleResponse Schedule(
+        const CompactionServiceJobInfo& info,
+        const std::string& serialized_input) override {
+      ++schedule_calls;
+      CompactionServiceInput input;
+      copy_status = CompactionServiceInput::Read(serialized_input, &input);
+      for (const std::string& name : input.input_blob_files) {
+        if (!copy_status.ok()) {
+          break;
+        }
+        ++copied_files;
+        copy_status = ROCKSDB_NAMESPACE::CopyFile(
+            fs_.get(), info.db_name + "/" + name, Temperature::kUnknown,
+            info.db_name + "/copy_" + name, Temperature::kUnknown, /*size=*/0,
+            /*use_fsync=*/false, /*io_tracer=*/nullptr);
+      }
+      if (!copy_status.ok()) {
+        return CompactionServiceScheduleResponse(
+            "copy_failed", CompactionServiceJobStatus::kFailure);
+      }
+      return MyTestCompactionService::Schedule(info, serialized_input);
+    }
+
+    int schedule_calls = 0;
+    int copied_files = 0;
+    Status copy_status;
+
+   private:
+    const std::shared_ptr<FileSystem> fs_;
+  };
+
+  for (bool renamed : {false, true}) {
+    SCOPED_TRACE("renamed=" + std::to_string(renamed));
+    Options options = CurrentOptions();
+    options.env = env_;
+    options.disable_auto_compactions = true;
+    options.use_blog_format_for_wals = true;
+    options.blob_direct_write_v2 = true;
+    options.enable_blob_files = true;
+    options.min_blob_size = 64;
+    options.enable_blob_garbage_collection = true;
+    options.blob_garbage_collection_age_cutoff = 1.0;
+    std::shared_ptr<Statistics> worker_statistics = CreateDBStatistics();
+    const std::shared_ptr<CopyingCompactionService> service =
+        std::make_shared<CopyingCompactionService>(
+            dbname_, options, worker_statistics, env_->GetFileSystem());
+    options.compaction_service = service;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"cf_1"}, options);
+    service->SetCanceled(false);
+
+    if (!renamed) {
+      // Column family 1 keeps the shared WAL in its WAL role.
+      ASSERT_OK(Put(1, "unflushed", "inline"));
+    }
+    const std::string value(1000, 'b');
+    ASSERT_OK(Put(0, "separated", value));
+    const uint64_t blog_number = dbfull()->TEST_LogfileNumber();
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(handles_[0], &meta);
+    ASSERT_EQ(meta.blob_files.size(), 1);
+    ASSERT_EQ(meta.blob_files[0].blob_file_number, blog_number);
+    ASSERT_EQ(env_->FileExists(LogFileName(dbname_, blog_number)).ok(),
+              !renamed);
+    ASSERT_EQ(env_->FileExists(BlobFileName(dbname_, blog_number)).ok(),
+              renamed);
+
+    CompactRangeOptions compact_options;
+    compact_options.bottommost_level_compaction =
+        BottommostLevelCompaction::kForce;
+    ASSERT_OK(
+        db_->CompactRange(compact_options, handles_[0], nullptr, nullptr));
+    ASSERT_EQ(service->schedule_calls, 0);
+    ASSERT_EQ(service->GetCompactionNum(), 0);
+    ASSERT_EQ(Get(0, "separated"), value);
+    db_->GetColumnFamilyMetaData(handles_[0], &meta);
+    ASSERT_EQ(meta.blob_files.size(), 1);
+    ASSERT_NE(meta.blob_files[0].blob_file_number, blog_number);
+
+    ASSERT_OK(
+        db_->CompactRange(compact_options, handles_[0], nullptr, nullptr));
+    ASSERT_GT(service->schedule_calls, 0);
+    ASSERT_GT(service->copied_files, 0);
+    ASSERT_OK(service->copy_status);
+    ASSERT_GT(service->GetCompactionNum(), 0);
+    ASSERT_EQ(Get(0, "separated"), value);
+
+    // A WAL-backed blob file numbered above the oldest blob file the inputs
+    // record, which an input may reference too: the compaction runs locally.
+    // Flushing column family 1 switches to a WAL numbered above the ordinary
+    // blob file the first compaction wrote.
+    ASSERT_OK(Put(1, "switch", "x"));
+    ASSERT_OK(Flush(1));
+    if (!renamed) {
+      ASSERT_OK(Put(1, "unflushed2", "inline"));
+    }
+    const std::string later_value(1000, 'l');
+    ASSERT_OK(Put(0, "later", later_value));
+    const uint64_t later_number = dbfull()->TEST_LogfileNumber();
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    ASSERT_OK(db_->SetOptions(handles_[0],
+                              {{"enable_blob_garbage_collection", "false"}}));
+    db_->GetColumnFamilyMetaData(handles_[0], &meta);
+    ASSERT_EQ(meta.blob_files.size(), 2);
+    ASSERT_LT(meta.blob_files[0].blob_file_number, later_number);
+    ASSERT_EQ(meta.blob_files[1].blob_file_number, later_number);
+    const int schedule_calls = service->schedule_calls;
+    ASSERT_OK(
+        db_->CompactRange(compact_options, handles_[0], nullptr, nullptr));
+    ASSERT_EQ(service->schedule_calls, schedule_calls);
+    ASSERT_EQ(Get(0, "separated"), value);
+    ASSERT_EQ(Get(0, "later"), later_value);
+    if (!renamed) {
+      ASSERT_EQ(Get(1, "unflushed"), "inline");
+    }
+    Close();
+  }
+}
+
 TEST_F(CompactionServiceTest, PartialBlobRenameFailureRollsBackFiles) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;

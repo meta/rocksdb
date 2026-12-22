@@ -684,7 +684,9 @@ TEST_F(DBReadSourceTest, ColdBlobGetExcludesHeaderAndFooterReads) {
     if (read.file_type != kBlobFile) {
       continue;
     }
-    if (read.offset == 0 && read.length == BlobLogHeader::kSize) {
+    // The header read starts at offset 0 and can be longer than the legacy
+    // header, because it also covers a blog-format header.
+    if (read.offset == 0 && read.length >= BlobLogHeader::kSize) {
       ++headers;
       EXPECT_EQ(nullptr, read.source_state);
     }

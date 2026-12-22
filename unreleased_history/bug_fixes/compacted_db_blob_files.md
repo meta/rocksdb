@@ -1,0 +1,1 @@
+Fixed `DB::OpenForReadOnly()` (the overload without column families, with `max_open_files = -1`) returning `NotFound` for every value stored in a blob file when the DB had all its table files in one level; such a DB now opens as a regular read-only DB.

@@ -9,6 +9,17 @@
 
 #include "test_util/testutil.h"
 
+#ifdef OS_LINUX
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+extern char** environ;
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -355,6 +366,7 @@ void RandomInitDBOptions(DBOptions* db_opt, Random* rnd) {
   db_opt->delete_obsolete_files_period_micros = uint_max + rnd->Uniform(100000);
   db_opt->max_manifest_file_size = uint_max + rnd->Uniform(100000);
   db_opt->max_total_wal_size = uint_max + rnd->Uniform(100000);
+  db_opt->max_blog_wal_file_size = uint_max + rnd->Uniform(100000);
   db_opt->wal_bytes_per_sync = uint_max + rnd->Uniform(100000);
 
   // unsigned int options
@@ -1036,6 +1048,91 @@ IOStatus AtomicReplaceOnCloseFS::NewDirectory(
     result->reset(new AtomicReplaceOnCloseDirectory(this, std::move(*result)));
   }
   return s;
+}
+
+Status RunKilledTestsInChildProcess(const std::string& gtest_filter,
+                                    const std::string& env_var) {
+#ifdef OS_LINUX
+  std::string filter_arg = "--gtest_filter=" + gtest_filter;
+  std::string env_arg = env_var;
+  std::vector<char*> envp;
+  for (char** e = environ; *e != nullptr; ++e) {
+    // gtest settings of this process, such as sharding, could make the child
+    // select none of the tests of `gtest_filter`. Runner output-reporting
+    // variables (e.g. TEST_RESULTS_OUTPUT_*, XML_OUTPUT_FILE) would make the
+    // child append its intentionally killed test to the parent's results file.
+    const Slice entry(*e);
+    if (!entry.starts_with("GTEST_") &&
+        !entry.starts_with("TEST_RESULTS_OUTPUT_") &&
+        !entry.starts_with("XML_OUTPUT_FILE=")) {
+      envp.push_back(*e);
+    }
+  }
+  envp.push_back(env_arg.data());
+  envp.push_back(nullptr);
+  char exe[] = "/proc/self/exe";
+  char* const argv[] = {exe, filter_arg.data(), nullptr};
+  fflush(stdout);
+  fflush(stderr);
+  int pipefd[2] = {-1, -1};
+  if (pipe(pipefd) != 0) {
+    return Status::IOError("Cannot create child output pipe");
+  }
+  const pid_t pid = fork();
+  if (pid == 0) {
+    // Redirect child stdout/stderr away from the parent's stream so gtest test
+    // runners do not parse the child's intentionally killed test output.
+    (void)dup2(pipefd[1], STDOUT_FILENO);
+    (void)dup2(pipefd[1], STDERR_FILENO);
+    close(pipefd[0]);
+    close(pipefd[1]);
+    execve(exe, argv, envp.data());
+    _exit(127);
+  }
+  close(pipefd[1]);
+  if (pid < 0) {
+    close(pipefd[0]);
+    return Status::IOError("Cannot run a child process");
+  }
+  std::string child_output;
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+    if (n > 0) {
+      child_output.append(buf, static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+  close(pipefd[0]);
+  int status = 0;
+  pid_t waited = -1;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited != pid) {
+    return Status::IOError("Cannot run a child process");
+  }
+  if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) {
+    return Status::OK();
+  }
+  return Status::Aborted("Child process was not killed, status " +
+                         std::to_string(status) +
+                         (child_output.empty() ? "" : "\n" + child_output));
+#else
+  (void)gtest_filter;
+  (void)env_var;
+  return Status::NotSupported("Child processes need Linux");
+#endif
+}
+
+void KillThisProcess() {
+#ifdef OS_LINUX
+  kill(getpid(), SIGKILL);
+#endif
+  std::abort();
 }
 
 }  // namespace ROCKSDB_NAMESPACE::test

@@ -27,6 +27,7 @@
 #include "cache/cache_reservation_manager.h"
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_file_meta.h"
+#include "db/blob/blog_file_registry.h"
 #include "db/dbformat.h"
 #include "db/internal_stats.h"
 #include "db/table_cache.h"
@@ -1062,29 +1063,52 @@ class VersionBuilder::Rep : public MutableScalars {
       return Status::Corruption("VersionBuilder", oss.str());
     }
 
-    auto deleter = [vs = version_set_, ioptions = ioptions_,
-                    bc = cfd_ ? cfd_->blob_file_cache()
-                              : nullptr](SharedBlobFileMetaData* shared_meta) {
-      if (vs) {
-        assert(ioptions);
-        assert(!ioptions->cf_paths.empty());
-        assert(shared_meta);
-
-        vs->AddObsoleteBlobFile(shared_meta->GetBlobFileNumber(),
-                                ioptions->cf_paths.front().path);
+    std::shared_ptr<SharedBlobFileMetaData> shared_meta;
+    if (blob_file_addition.IsBlogWalFile()) {
+      // A promoted blog WAL file stays a file of the DB-level BlogFileRegistry:
+      // every column family that records it holds one reference there, and
+      // only the registry deletes it and evicts its reader, which all column
+      // families share.
+      BlogFileRegistry* const blog_file_registry =
+          version_set_ != nullptr ? version_set_->blog_file_registry()
+                                  : nullptr;
+      if (blog_file_registry != nullptr) {
+        const Status s =
+            blog_file_registry->RefPromotedBlogFile(blob_file_addition);
+        if (!s.ok()) {
+          return s;
+        }
       }
-      if (bc) {
-        bc->Evict(shared_meta->GetBlobFileNumber());
-      }
+      shared_meta = SharedBlobFileMetaData::CreateFromAddition(
+          blob_file_addition,
+          [blog_file_registry](SharedBlobFileMetaData* meta) {
+            if (blog_file_registry != nullptr) {
+              blog_file_registry->UnrefBlogFile(meta->GetBlobFileNumber());
+            }
+            delete meta;
+          });
+    } else {
+      auto deleter = [vs = version_set_, ioptions = ioptions_,
+                      bc = cfd_ ? cfd_->blob_file_cache()
+                                : nullptr](SharedBlobFileMetaData* meta) {
+        if (vs) {
+          assert(ioptions);
+          assert(!ioptions->cf_paths.empty());
+          assert(meta);
 
-      delete shared_meta;
-    };
+          vs->AddObsoleteBlobFile(meta->GetBlobFileNumber(),
+                                  ioptions->cf_paths.front().path);
+        }
+        if (bc) {
+          bc->Evict(meta->GetBlobFileNumber());
+        }
 
-    auto shared_meta = SharedBlobFileMetaData::Create(
-        blob_file_number, blob_file_addition.GetTotalBlobCount(),
-        blob_file_addition.GetTotalBlobBytes(),
-        blob_file_addition.GetChecksumMethod(),
-        blob_file_addition.GetChecksumValue(), std::move(deleter));
+        delete meta;
+      };
+
+      shared_meta = SharedBlobFileMetaData::CreateFromAddition(
+          blob_file_addition, std::move(deleter));
+    }
 
     mutable_blob_file_metas_.emplace(
         blob_file_number, MutableBlobFileMetaData(std::move(shared_meta)));
@@ -1633,11 +1657,11 @@ class VersionBuilder::Rep : public MutableScalars {
   }
 
   // Add the blob file specified by meta to *vstorage if it is determined to
-  // contain valid data (blobs). With record_missing_blob_files_as_dropped_, a
-  // missing blob file that SST files might reference is appended to
-  // *dropped_blob_files instead.
+  // contain valid data (blobs), and return whether it was added. With
+  // record_missing_blob_files_as_dropped_, a missing blob file that SST files
+  // might reference is appended to *dropped_blob_files instead.
   template <typename Meta>
-  void AddBlobFileIfNeeded(VersionStorageInfo* vstorage, Meta&& meta,
+  bool AddBlobFileIfNeeded(VersionStorageInfo* vstorage, Meta&& meta,
                            uint64_t blob_file_number,
                            std::vector<uint64_t>* dropped_blob_files) const {
     assert(vstorage);
@@ -1654,7 +1678,7 @@ class VersionBuilder::Rep : public MutableScalars {
             !HasNoLinkedSstsAndOnlyGarbage(*meta)) {
           dropped_blob_files->push_back(blob_file_number);
         }
-        return;
+        return false;
       }
       // Leave the empty case for the below blob garbage collection logic.
       if (!linked_ssts.empty() && OnlyLinkedToMissingL0Files(linked_ssts)) {
@@ -1663,15 +1687,16 @@ class VersionBuilder::Rep : public MutableScalars {
         if (record_missing_blob_files_as_dropped_) {
           dropped_blob_files->push_back(blob_file_number);
         }
-        return;
+        return false;
       }
     }
 
     if (HasNoLinkedSstsAndOnlyGarbage(*meta)) {
-      return;
+      return false;
     }
 
     vstorage->AddBlobFile(std::forward<Meta>(meta));
+    return true;
   }
 
   // Merge the blob file metadata from the base version with the changes (edits)
@@ -1687,31 +1712,60 @@ class VersionBuilder::Rep : public MutableScalars {
     vstorage->ReserveBlob(base_vstorage_->GetBlobFiles().size() +
                           mutable_blob_file_metas_.size());
 
+    // Records the changes of the blog WAL blob files, visiting only them: the
+    // base files below `min_oldest_blob_file_num` are all dropped.
+    VersionStorageInfo::BlogWalBlobFileChanges* const blog_changes =
+        vstorage->GetBlogWalBlobFileChanges();
+    blog_changes->base = base_vstorage_;
+    for (const std::pair<uint64_t, uint64_t>& file :
+         base_vstorage_->GetBlogWalBlobFiles()) {
+      if (min_oldest_blob_file_num != kInvalidBlobFileNumber &&
+          file.first >= min_oldest_blob_file_num) {
+        break;
+      }
+      blog_changes->removed.push_back(file);
+    }
+    const auto note_dropped_base =
+        [blog_changes](const std::shared_ptr<BlobFileMetaData>& base_meta) {
+          if (base_meta->IsBlogWalFile()) {
+            blog_changes->removed.emplace_back(base_meta->GetBlobFileNumber(),
+                                               base_meta->GetBlobFileSize());
+          }
+        };
+
     if (min_oldest_blob_file_num == kInvalidBlobFileNumber) {
       return;
     }
 
     auto process_base =
-        [this, vstorage, dropped_blob_files](
+        [this, vstorage, dropped_blob_files, &note_dropped_base](
             const std::shared_ptr<BlobFileMetaData>& base_meta) {
           assert(base_meta);
 
-          AddBlobFileIfNeeded(vstorage, base_meta,
-                              base_meta->GetBlobFileNumber(),
-                              dropped_blob_files);
+          if (!AddBlobFileIfNeeded(vstorage, base_meta,
+                                   base_meta->GetBlobFileNumber(),
+                                   dropped_blob_files)) {
+            note_dropped_base(base_meta);
+          }
 
           return true;
         };
 
-    auto process_mutable = [this, vstorage, dropped_blob_files](
+    auto process_mutable = [this, vstorage, dropped_blob_files, blog_changes](
                                const MutableBlobFileMetaData& mutable_meta) {
-      AddBlobFileIfNeeded(vstorage, CreateBlobFileMetaData(mutable_meta),
-                          mutable_meta.GetBlobFileNumber(), dropped_blob_files);
+      // A blog WAL file AddBlobFileIfNeeded() keeps is last in both lists.
+      if (AddBlobFileIfNeeded(vstorage, CreateBlobFileMetaData(mutable_meta),
+                              mutable_meta.GetBlobFileNumber(),
+                              dropped_blob_files) &&
+          vstorage->GetBlobFiles().back()->IsBlogWalFile()) {
+        blog_changes->added.push_back(vstorage->GetBlogWalBlobFiles().back());
+      }
 
       return true;
     };
 
-    auto process_both = [this, vstorage, dropped_blob_files](
+    auto process_both = [this, vstorage, dropped_blob_files, &note_dropped_base,
+                         &process_base](
                             const std::shared_ptr<BlobFileMetaData>& base_meta,
                             const MutableBlobFileMetaData& mutable_meta) {
       assert(base_meta);
@@ -1724,14 +1778,14 @@ class VersionBuilder::Rep : public MutableScalars {
                mutable_meta.GetGarbageBlobBytes());
         assert(base_meta->GetLinkedSsts() == mutable_meta.GetLinkedSsts());
 
-        AddBlobFileIfNeeded(vstorage, base_meta, base_meta->GetBlobFileNumber(),
-                            dropped_blob_files);
-
-        return true;
+        return process_base(base_meta);
       }
 
-      AddBlobFileIfNeeded(vstorage, CreateBlobFileMetaData(mutable_meta),
-                          mutable_meta.GetBlobFileNumber(), dropped_blob_files);
+      if (!AddBlobFileIfNeeded(vstorage, CreateBlobFileMetaData(mutable_meta),
+                               mutable_meta.GetBlobFileNumber(),
+                               dropped_blob_files)) {
+        note_dropped_base(base_meta);
+      }
 
       return true;
     };

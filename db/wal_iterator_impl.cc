@@ -6,7 +6,9 @@
 #include "db/wal_iterator_impl.h"
 
 #include <cinttypes>
+#include <limits>
 
+#include "db/blog_wal_reader.h"
 #include "db/write_batch_internal.h"
 #include "file/sequence_file_reader.h"
 #include "util/defer.h"
@@ -109,6 +111,11 @@ Status WalIteratorImpl::OpenLogFile(
     file_reader->reset(new SequentialFileReader(std::move(file), fname,
                                                 io_tracer_, options_->listeners,
                                                 options_->rate_limiter.get()));
+    if (log_file->Type() != kArchivedLogFile) {
+      (*file_reader)
+          ->SetReopenOptions(options_->fs, optimized_env_options,
+                             /*readahead_size=*/0, io_tracer_);
+    }
   }
   return s;
 }
@@ -133,6 +140,62 @@ bool WalIteratorImpl::RestrictedRead(Slice* record) {
   return current_log_reader_->ReadRecord(record, &scratch_);
 }
 
+bool WalIteratorImpl::TryOpenLogReader() {
+  if (pending_log_reader_) {
+    const WalReaderOpenState::Result result =
+        pending_log_reader_->TryOpen(&current_log_reader_);
+    if (result != WalReaderOpenState::Result::kReady) {
+      pending_log_reader_read_error_ =
+          result == WalReaderOpenState::Result::kReadError;
+      return false;
+    }
+    pending_log_reader_.reset();
+    if (current_log_reader_ != nullptr) {
+      InitLogReader();
+    }
+  }
+  return current_log_reader_ != nullptr;
+}
+
+void WalIteratorImpl::InitLogReader() {
+  assert(current_log_reader_ != nullptr);
+  // The values of BlobIndex entries into the WAL are in the blob records
+  // before each batch; keep them to deliver the values.
+  current_log_reader_->SetRetainPreambleBlobs(WalBlobRetention::kPayloads);
+  get_blob_decompressor_ = nullptr;
+}
+
+Status WalIteratorImpl::MaybeExpandBlobIndexes(
+    std::unique_ptr<WriteBatch>* batch) {
+  assert(current_log_reader_ != nullptr);
+  const BlogPreambleBlobs* blobs = current_log_reader_->GetPreambleBlobs();
+  if (blobs == nullptr) {
+    return Status::OK();
+  }
+  // The batch's references decide, not whether a blob record was read: damaged
+  // or zeroed blob records (a zero run longer than kBlogMaxPaddingSize, 4
+  // bytes, is reported as corruption by BlogReader rather than skipped as
+  // padding) can leave a batch referencing blobs that were never retained.
+  const uint64_t wal_number = current_log_reader_->GetLogNumber();
+  WriteBatch expanded;
+  bool references_wal = false;
+  Status s = ResolveWalBlobReferences(
+      **batch, wal_number, *blobs,
+      [this](Decompressor** decompressor) {
+        if (!get_blob_decompressor_) {
+          get_blob_decompressor_ = NewWalBlobDecompressorGetter(
+              *current_log_reader_,
+              "WAL #" + std::to_string(current_log_reader_->GetLogNumber()));
+        }
+        return get_blob_decompressor_(decompressor);
+      },
+      &expanded, &references_wal);
+  if (s.ok() && references_wal) {
+    *batch = std::make_unique<WriteBatch>(std::move(expanded));
+  }
+  return s;
+}
+
 void WalIteratorImpl::SeekToStartSequence(uint64_t start_file_index,
                                           bool strict, bool reseek_in_next) {
   Slice record;
@@ -155,41 +218,49 @@ void WalIteratorImpl::SeekToStartSequence(uint64_t start_file_index,
     // Already spent; see the comment on current_status_.
     return;
   }
-  current_file_index_ = static_cast<size_t>(start_file_index);
-  Status s = OpenLogReader(files_->at(current_file_index_).get());
+  const size_t file_index = static_cast<size_t>(start_file_index);
+  Status s;
+  if (!pending_log_reader_ || pending_log_reader_read_error_ ||
+      current_file_index_ != file_index) {
+    current_file_index_ = file_index;
+    s = OpenLogReader(files_->at(current_file_index_).get());
+  }
   if (!s.ok() && !SkipMissingArchivedWal(files_->at(current_file_index_).get(),
                                          s, reseek_in_next)) {
     current_status_ = s;
     reporter_.Info(current_status_.ToString().c_str());
     return;
   }
-  while (current_log_reader_ && RestrictedRead(&record)) {
-    if (record.size() < WriteBatchInternal::kHeader) {
-      reporter_.Corruption(record.size(),
-                           Status::Corruption("very small log record"));
-      continue;
-    }
-    UpdateCurrentWriteBatch(record);
-    if (!current_status_.ok()) {
-      return;
-    }
-    if (current_last_seq_ >= starting_sequence_number_) {
-      if (strict && current_batch_seq_ != starting_sequence_number_) {
-        current_status_ = Status::Corruption(
-            "Gap in sequence number. Could not "
-            "seek to required sequence number");
-        reporter_.Info(current_status_.ToString().c_str());
-        return;
-      } else if (strict) {
-        reporter_.Info(
-            "Could seek required sequence number. Iterator will "
-            "continue.");
+  if (TryOpenLogReader()) {
+    while (current_log_reader_ && RestrictedRead(&record)) {
+      if (record.size() < WriteBatchInternal::kHeader) {
+        reporter_.Corruption(record.size(),
+                             Status::Corruption("very small log record"));
+        continue;
       }
-      is_valid_ = true;
-      started_ = true;  // set started_ as we could seek till starting sequence
-      return;
-    } else {
-      is_valid_ = false;
+      UpdateCurrentWriteBatch(record);
+      if (!current_status_.ok()) {
+        return;
+      }
+      if (current_last_seq_ >= starting_sequence_number_) {
+        if (strict && current_batch_seq_ != starting_sequence_number_) {
+          current_status_ = Status::Corruption(
+              "Gap in sequence number. Could not "
+              "seek to required sequence number");
+          reporter_.Info(current_status_.ToString().c_str());
+          return;
+        } else if (strict) {
+          reporter_.Info(
+              "Could seek required sequence number. Iterator will "
+              "continue.");
+        }
+        is_valid_ = true;
+        started_ =
+            true;  // set started_ as we could seek till starting sequence
+        return;
+      } else {
+        is_valid_ = false;
+      }
     }
   }
 
@@ -254,39 +325,43 @@ void WalIteratorImpl::NextImpl(bool internal, bool reseek_in_next) {
     return;
   }
   while (true) {
-    // The reader is null only after a re-seek read a missing archived WAL as
+    // The reader is null only while a blog-format WAL waits for its header
+    // (pending_log_reader_), or after a re-seek read a missing archived WAL as
     // empty (see SkipMissingArchivedWal()).
-    assert(current_log_reader_ || (internal && reseek_in_next));
+    assert(current_log_reader_ || pending_log_reader_ ||
+           (internal && reseek_in_next));
     if (current_log_reader_ && current_log_reader_->IsEOF()) {
       current_log_reader_->UnmarkEOF();
     }
-    while (current_log_reader_ && RestrictedRead(&record)) {
-      if (record.size() < WriteBatchInternal::kHeader) {
-        reporter_.Corruption(record.size(),
-                             Status::Corruption("very small log record"));
-        continue;
-      } else {
-        // started_ should be true if called by application
-        assert(internal || started_);
-        // started_ should be false if called internally
-        assert(!internal || !started_);
-        UpdateCurrentWriteBatch(record);
-        if (internal && !started_) {
-          // The iterator is still looking for the target sequence. Drop the
-          // batches that end below the target here too, as
-          // SeekToStartSequence() does in the first file. A file after the
-          // first can hold such batches: with manual_wal_flush, a WAL that
-          // the listing gave as having no writes can get buffered writes
-          // after GetUpdatesSince(), also writes below the target (see
-          // WalManager::RetainProbableWalFiles()).
-          if (is_valid_ && current_last_seq_ < starting_sequence_number_) {
-            is_valid_ = false;
-            current_batch_.reset();
-            continue;
+    if (current_log_reader_ || TryOpenLogReader()) {
+      while (RestrictedRead(&record)) {
+        if (record.size() < WriteBatchInternal::kHeader) {
+          reporter_.Corruption(record.size(),
+                               Status::Corruption("very small log record"));
+          continue;
+        } else {
+          // started_ should be true if called by application
+          assert(internal || started_);
+          // started_ should be false if called internally
+          assert(!internal || !started_);
+          UpdateCurrentWriteBatch(record);
+          if (internal && !started_) {
+            // The iterator is still looking for the target sequence. Drop the
+            // batches that end below the target here too, as
+            // SeekToStartSequence() does in the first file. A file after the
+            // first can hold such batches: with manual_wal_flush, a WAL that
+            // the listing gave as having no writes can get buffered writes
+            // after GetUpdatesSince(), also writes below the target (see
+            // WalManager::RetainProbableWalFiles()).
+            if (is_valid_ && current_last_seq_ < starting_sequence_number_) {
+              is_valid_ = false;
+              current_batch_.reset();
+              continue;
+            }
+            started_ = true;
           }
-          started_ = true;
+          return;
         }
-        return;
       }
     }
 
@@ -370,6 +445,17 @@ void WalIteratorImpl::UpdateCurrentWriteBatch(const Slice& record) {
     return;
   }
 
+  // Batches before the starting sequence are only skipped.
+  if (batch_last_sequence >= starting_sequence_number_) {
+    s = MaybeExpandBlobIndexes(&batch);
+    if (!s.ok()) {
+      is_valid_ = false;
+      current_status_ = s;
+      reporter_.Info(current_status_.ToString().c_str());
+      return;
+    }
+  }
+
   current_batch_seq_ = batch_sequence;
   current_last_seq_ = batch_last_sequence;
   // currentBatchSeq_ can only change here
@@ -443,6 +529,8 @@ bool WalIteratorImpl::SkipMissingArchivedWal(const WalFile* log_file,
       "An archived WAL file was deleted, reading it as empty while seeking to "
       "the start sequence again");
   current_log_reader_.reset();
+  pending_log_reader_.reset();
+  pending_log_reader_read_error_ = false;
   return true;
 }
 
@@ -453,9 +541,16 @@ Status WalIteratorImpl::OpenLogReader(const WalFile* log_file) {
     return s;
   }
   assert(file);
-  current_log_reader_.reset(
-      new log::Reader(options_->info_log, std::move(file), &reporter_,
-                      read_options_.verify_checksums_, log_file->LogNumber()));
+  pending_log_reader_read_error_ = false;
+  current_log_reader_ = NewWalReader(
+      options_->info_log, std::move(file), &reporter_,
+      read_options_.verify_checksums_, log_file->LogNumber(),
+      /*track_and_verify_wals=*/false, /*stop_replay_for_corruption=*/false,
+      std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
+      /*buffered=*/false, &pending_log_reader_);
+  if (current_log_reader_ != nullptr) {
+    InitLogReader();
+  }
   return Status::OK();
 }
 }  // namespace ROCKSDB_NAMESPACE

@@ -77,6 +77,7 @@ class MemTable;
 class SameFileBlobReader;
 class Version;
 class VersionSet;
+class BlogFileRegistry;
 class WriteBufferManager;
 class MergeContext;
 class ColumnFamilySet;
@@ -474,6 +475,29 @@ class VersionStorageInfo {
   using BlobFiles = std::vector<std::shared_ptr<BlobFileMetaData>>;
   const BlobFiles& GetBlobFiles() const { return blob_files_; }
 
+  // The blob files that are blog WAL files (blob_direct_write_v2), as
+  // (number, file size), sorted by number. 16 bytes per such file.
+  // REQUIRES: This version has been saved (see VersionBuilder::SaveTo)
+  using BlogWalBlobFiles = std::vector<std::pair<uint64_t, uint64_t>>;
+  const BlogWalBlobFiles& GetBlogWalBlobFiles() const {
+    return blog_wal_blob_files_;
+  }
+  // How GetBlogWalBlobFiles() differs from that of `base`, the Version that
+  // VersionBuilder::SaveTo() saved this one from (null if none), both lists
+  // sorted by number: making this Version current while `base` is current
+  // visits only the changes (VersionSet::AppendVersion()). `base` is only
+  // compared, never dereferenced. AppendVersion() uses the full lists when
+  // `base` is not the current Version, and clears the changes once it installs
+  // this Version.
+  struct BlogWalBlobFileChanges {
+    const VersionStorageInfo* base = nullptr;
+    BlogWalBlobFiles removed;
+    BlogWalBlobFiles added;
+  };
+  BlogWalBlobFileChanges* GetBlogWalBlobFileChanges() {
+    return &blog_wal_blob_file_changes_;
+  }
+
   // REQUIRES: This version has been saved (see VersionBuilder::SaveTo)
   BlobFiles::const_iterator GetBlobFileMetaDataLB(
       uint64_t blob_file_number) const;
@@ -842,6 +866,8 @@ class VersionStorageInfo {
 
   // Vector of blob files in version sorted by blob file number.
   BlobFiles blob_files_;
+  BlogWalBlobFiles blog_wal_blob_files_;
+  BlogWalBlobFileChanges blog_wal_blob_file_changes_;
 
   // See GetDroppedBlobFiles().
   std::vector<uint64_t> dropped_blob_files_;
@@ -1292,7 +1318,9 @@ class Version {
   // Prerequisite for this API is max_open_files = -1
   void GetCreationTimeOfOldestFile(uint64_t* creation_time);
 
-  const MutableCFOptions& GetMutableCFOptions() { return mutable_cf_options_; }
+  const MutableCFOptions& GetMutableCFOptions() const {
+    return mutable_cf_options_;
+  }
 
   InternalIterator* TEST_GetLevelIterator(
       const ReadOptions& read_options, MergeIteratorBuilder* merge_iter_builder,
@@ -1687,6 +1715,11 @@ class VersionSet {
     return has_committed_options_file_number_;
   }
 
+  bool blog_wals_may_exist() const { return blog_wals_may_exist_; }
+  // The marker stays in the current MANIFEST; the caller must roll to a new
+  // one (LogAndApply with new_descriptor_log=true) to drop it.
+  void ClearBlogWalsMayExist() { blog_wals_may_exist_ = false; }
+
   OptionsFileManifestState options_file_manifest_state() const {
     OptionsFileManifestState state;
     state.committed_options_file_number = options_file_number_;
@@ -1980,6 +2013,41 @@ class VersionSet {
     obsolete_blob_files_.emplace_back(blob_file_number, std::move(path));
   }
 
+  // The DB's registry of blog WAL files, which counts the references that
+  // Versions hold to promoted ones (BlobFileAddition::SetBlogWalFile()), or
+  // null in offline tools. Set before recovery; must outlive this
+  // VersionSet.
+  void SetBlogFileRegistry(BlogFileRegistry* blog_file_registry) {
+    blog_file_registry_ = blog_file_registry;
+  }
+  BlogFileRegistry* blog_file_registry() const { return blog_file_registry_; }
+
+  // For the DB-wide blob file properties: the blog WAL blob files that the
+  // current Versions of several column families record, counted once per
+  // column family beyond the first, and their bytes. REQUIRES: DB mutex held.
+  uint64_t duplicate_blog_wal_blob_files() const {
+    return duplicate_blog_wal_blob_files_;
+  }
+  uint64_t duplicate_blog_wal_blob_file_bytes() const {
+    return duplicate_blog_wal_blob_file_bytes_;
+  }
+  // The blog WAL blob files that the current Versions record, each with the
+  // number of column families recording it. REQUIRES: DB mutex held.
+  const UnorderedMap<uint64_t, uint32_t>& current_blog_wal_blob_files() const {
+    return current_blog_wal_blob_files_;
+  }
+  // Updates those for a column family whose current Version changes from one
+  // recording `removed` to one recording `added` (GetBlogWalBlobFiles()
+  // lists, or the changes between them); a file in both is unchanged.
+  void SwitchCurrentBlogWalBlobFiles(
+      const VersionStorageInfo::BlogWalBlobFiles& removed,
+      const VersionStorageInfo::BlogWalBlobFiles& added);
+  // Whether those match a count over the current Versions.
+  bool CurrentBlogWalBlobFilesMatch();
+  void TEST_AddDuplicateBlogWalBlobFiles(uint64_t n) {
+    duplicate_blog_wal_blob_files_ += n;
+  }
+
   // Obsolete blob files numbered at or above `min_pending_output`, and
   // obsolete SST files numbered at or above `min_listener_pending_output`, are
   // left for a later call.
@@ -2222,6 +2290,9 @@ class VersionSet {
   uint64_t options_file_number_;
   uint64_t options_file_size_;
   bool has_committed_options_file_number_;
+  // Whether the MANIFEST carries kBlogWalsMayExist. Written into every new
+  // MANIFEST while true; cleared only by rolling to a new MANIFEST.
+  bool blog_wals_may_exist_ = false;
   uint64_t pending_manifest_file_number_;
   // The last seq visible to reads. It normally indicates the last sequence in
   // the memtable but when using two write queues it could also indicate the
@@ -2310,7 +2381,13 @@ class VersionSet {
   // left of the in-memory LSM state.
   std::vector<ObsoleteFileInfo> obsolete_files_;
   std::vector<ObsoleteBlobFileInfo> obsolete_blob_files_;
+  BlogFileRegistry* blog_file_registry_ = nullptr;
   std::vector<std::string> obsolete_manifests_;
+  // The number of column families whose current Version records each blog
+  // WAL blob file, and the duplicates (see duplicate_blog_wal_blob_files()).
+  UnorderedMap<uint64_t, uint32_t> current_blog_wal_blob_files_;
+  uint64_t duplicate_blog_wal_blob_files_ = 0;
+  uint64_t duplicate_blog_wal_blob_file_bytes_ = 0;
 
   // env options for all reads and writes except compactions
   FileOptions file_options_;

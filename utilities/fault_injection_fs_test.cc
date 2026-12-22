@@ -5,8 +5,12 @@
 
 #include "utilities/fault_injection_fs.h"
 
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -15,6 +19,7 @@
 #include "file/filename.h"
 #include "port/port.h"
 #include "test_util/testharness.h"
+#include "util/cast_util.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -835,6 +840,655 @@ TEST(FaultInjectionTestFSAtomicReplaceBareNameTest, HiddenUntilClose) {
                          IOOptions(), nullptr /* dbg */)
             .IsNotFound());
   }
+}
+
+namespace {
+
+// Opens a file for write through a FaultInjectionTestFS that holds unsynced
+// appends in memory.
+std::shared_ptr<FaultInjectionTestFS> NewUnsyncedDataLossFsAndFile(
+    Env* env, const std::string& test_name, std::string* file_name,
+    std::unique_ptr<FSWritableFile>* file) {
+  const std::string dbname = test::PerThreadDBPath(test_name);
+  *file_name = dbname + "/test-file";
+  EXPECT_OK(env->CreateDirIfMissing(dbname));
+
+  std::shared_ptr<FaultInjectionTestFS> fault_fs =
+      std::make_shared<FaultInjectionTestFS>(env->GetFileSystem());
+  fault_fs->SetFilesystemDirectWritable(false);
+  fault_fs->SetInjectUnsyncedDataLoss(true);
+  EXPECT_OK(fault_fs->NewWritableFile(*file_name, FileOptions(), file,
+                                      nullptr /* dbg */));
+  return fault_fs;
+}
+
+class FailTruncateWritableFile : public FSWritableFileOwnerWrapper {
+ public:
+  explicit FailTruncateWritableFile(std::unique_ptr<FSWritableFile>&& target)
+      : FSWritableFileOwnerWrapper(std::move(target)) {}
+
+  IOStatus Truncate(uint64_t /*size*/, const IOOptions& /*options*/,
+                    IODebugContext* /*dbg*/) override {
+    return IOStatus::IOError("injected truncate failure");
+  }
+};
+
+class FailTruncateFS : public FileSystemWrapper {
+ public:
+  explicit FailTruncateFS(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+  const char* Name() const override { return "FailTruncateFS"; }
+
+  IOStatus NewWritableFile(const std::string& fname, const FileOptions& opts,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    IOStatus s = target()->NewWritableFile(fname, opts, result, dbg);
+    if (s.ok()) {
+      result->reset(new FailTruncateWritableFile(std::move(*result)));
+    }
+    return s;
+  }
+};
+
+}  // namespace
+
+TEST_F(FaultInjectionTestFSTest, TruncatePreservesAndShrinksUnsyncedData) {
+  Env* env = Env::Default();
+  std::string file_name;
+  std::unique_ptr<FSWritableFile> file;
+  std::shared_ptr<FaultInjectionTestFS> fault_fs = NewUnsyncedDataLossFsAndFile(
+      env, "fault_injection_fs_test_truncate_unsynced", &file_name, &file);
+  ASSERT_NE(nullptr, file);
+
+  ASSERT_OK(file->Append("synced", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+
+  ASSERT_OK(file->Append("unsynced", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Truncate(/*size=*/14, IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+
+  ASSERT_OK(file->Append("keepdiscard", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Truncate(/*size=*/18, IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Close(IOOptions(), nullptr /* dbg */));
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env, file_name, &contents));
+  ASSERT_EQ("syncedunsyncedkeep", contents);
+  ASSERT_OK(env->DeleteFile(file_name));
+}
+
+// Truncating below the last sync point discards everything still buffered.
+TEST_F(FaultInjectionTestFSTest, TruncateBelowSyncPointDropsUnsyncedData) {
+  Env* env = Env::Default();
+  std::string file_name;
+  std::unique_ptr<FSWritableFile> file;
+  std::shared_ptr<FaultInjectionTestFS> fault_fs = NewUnsyncedDataLossFsAndFile(
+      env, "fault_injection_fs_test_truncate_below_sync", &file_name, &file);
+  ASSERT_NE(nullptr, file);
+
+  ASSERT_OK(file->Append("synced", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+
+  ASSERT_OK(file->Append("unsynced", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Truncate(/*size=*/3, IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+
+  // Writing again after the truncation must resume from the new end of file.
+  ASSERT_OK(file->Append("tail", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Close(IOOptions(), nullptr /* dbg */));
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env, file_name, &contents));
+  ASSERT_EQ("syntail", contents);
+  ASSERT_OK(env->DeleteFile(file_name));
+}
+
+// A reopened handle models offsets from zero while the file already holds
+// data, so its truncation must still reach the file.
+TEST_F(FaultInjectionTestFSTest, TruncateReopenedFileReachesTarget) {
+  Env* env = Env::Default();
+  std::string file_name;
+  std::unique_ptr<FSWritableFile> file;
+  std::shared_ptr<FaultInjectionTestFS> fault_fs = NewUnsyncedDataLossFsAndFile(
+      env, "fault_injection_fs_test_truncate_reopened", &file_name, &file);
+  ASSERT_NE(nullptr, file);
+  ASSERT_OK(file->Append("synced", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Close(IOOptions(), nullptr /* dbg */));
+
+  ASSERT_OK(fault_fs->ReopenWritableFile(file_name, FileOptions(), &file,
+                                         nullptr /* dbg */));
+  ASSERT_OK(file->Truncate(/*size=*/0, IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Close(IOOptions(), nullptr /* dbg */));
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env, file_name, &contents));
+  ASSERT_EQ("", contents);
+  ASSERT_OK(env->DeleteFile(file_name));
+}
+
+// A failed below-sync truncation must not discard buffered data: the file
+// must still hold everything the caller wrote.
+TEST_F(FaultInjectionTestFSTest, TruncateBelowSyncPointFailureKeepsBuffer) {
+  Env* env = Env::Default();
+  const std::string dbname =
+      test::PerThreadDBPath("fault_injection_fs_test_truncate_fail");
+  const std::string file_name = dbname + "/test-file";
+  ASSERT_OK(env->CreateDirIfMissing(dbname));
+  env->DeleteFile(file_name).PermitUncheckedError();
+
+  auto base_fs = std::make_shared<FailTruncateFS>(env->GetFileSystem());
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(base_fs);
+  fault_fs->SetFilesystemDirectWritable(false);
+  fault_fs->SetInjectUnsyncedDataLoss(true);
+
+  std::unique_ptr<FSWritableFile> file;
+  ASSERT_OK(
+      fault_fs->NewWritableFile(file_name, FileOptions(), &file, nullptr));
+  ASSERT_NE(nullptr, file);
+
+  ASSERT_OK(file->Append("synced", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+
+  ASSERT_OK(file->Append("unsynced", IOOptions(), nullptr /* dbg */));
+  ASSERT_NOK(file->Truncate(/*size=*/3, IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Sync(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(file->Close(IOOptions(), nullptr /* dbg */));
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env, file_name, &contents));
+  ASSERT_EQ("syncedunsynced", contents);
+  ASSERT_OK(env->DeleteFile(file_name));
+}
+
+// Absent a crash, FaultInjectionTestFS must produce byte-for-byte what the
+// real filesystem would. Unsynced-data-loss injection defers appends into
+// buffer_ instead of making them non-durable, so every operation that depends
+// on the file's length needs a matching compensation; this replays randomized
+// Append/Truncate/Sync sequences against both and compares the result. It is
+// the guard that the injection machinery models POSIX rather than diverging
+// from it.
+TEST_F(FaultInjectionTestFSTest, UnsyncedInjectionMatchesRealFsWithoutCrash) {
+  Env* env = Env::Default();
+  const std::string dbname =
+      test::PerThreadDBPath("fault_injection_fs_test_differential");
+  ASSERT_OK(env->CreateDirIfMissing(dbname));
+  const std::string real_name = dbname + "/real";
+  const std::string fault_name = dbname + "/fault";
+
+  const uint32_t seed = static_cast<uint32_t>(env->NowMicros());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random rnd(seed);
+
+  for (int trial = 0; trial < 200; ++trial) {
+    env->DeleteFile(real_name).PermitUncheckedError();
+    env->DeleteFile(fault_name).PermitUncheckedError();
+
+    std::shared_ptr<FaultInjectionTestFS> fault_fs =
+        std::make_shared<FaultInjectionTestFS>(env->GetFileSystem());
+    fault_fs->SetFilesystemDirectWritable(false);
+    fault_fs->SetInjectUnsyncedDataLoss(true);
+
+    std::unique_ptr<FSWritableFile> real_file;
+    std::unique_ptr<FSWritableFile> fault_file;
+    ASSERT_OK(env->GetFileSystem()->NewWritableFile(real_name, FileOptions(),
+                                                    &real_file, nullptr));
+    ASSERT_OK(fault_fs->NewWritableFile(fault_name, FileOptions(), &fault_file,
+                                        nullptr));
+
+    uint64_t logical_size = 0;
+    const int num_ops = 1 + static_cast<int>(rnd.Uniform(12));
+    for (int op = 0; op < num_ops; ++op) {
+      switch (rnd.Uniform(3)) {
+        case 0: {  // Append
+          const std::string data =
+              rnd.RandomString(1 + static_cast<int>(rnd.Uniform(64)));
+          ASSERT_OK(real_file->Append(data, IOOptions(), nullptr));
+          ASSERT_OK(fault_file->Append(data, IOOptions(), nullptr));
+          logical_size += data.size();
+          break;
+        }
+        case 1: {  // Truncate somewhere at or below the logical end
+          const uint64_t size =
+              logical_size == 0
+                  ? 0
+                  : rnd.Uniform(static_cast<int>(logical_size + 1));
+          ASSERT_OK(real_file->Truncate(size, IOOptions(), nullptr));
+          ASSERT_OK(fault_file->Truncate(size, IOOptions(), nullptr));
+          logical_size = size;
+          break;
+        }
+        default: {  // Sync
+          ASSERT_OK(real_file->Sync(IOOptions(), nullptr));
+          ASSERT_OK(fault_file->Sync(IOOptions(), nullptr));
+          break;
+        }
+      }
+    }
+    // A final Sync is what makes the two comparable: it is the point at which
+    // the injected filesystem has promised the same durability as the real one.
+    ASSERT_OK(real_file->Sync(IOOptions(), nullptr));
+    ASSERT_OK(fault_file->Sync(IOOptions(), nullptr));
+    ASSERT_OK(real_file->Close(IOOptions(), nullptr));
+    ASSERT_OK(fault_file->Close(IOOptions(), nullptr));
+
+    std::string real_contents;
+    std::string fault_contents;
+    ASSERT_OK(ReadFileToString(env, real_name, &real_contents));
+    ASSERT_OK(ReadFileToString(env, fault_name, &fault_contents));
+    ASSERT_EQ(real_contents.size(), logical_size) << "trial=" << trial;
+    ASSERT_EQ(real_contents, fault_contents) << "trial=" << trial;
+  }
+  ASSERT_OK(env->DeleteFile(real_name));
+  ASSERT_OK(env->DeleteFile(fault_name));
+}
+
+// Truncate must stay a fault injection point: the logical fast path above
+// runs only after error injection has had its chance.
+TEST_F(FaultInjectionTestFSTest, TruncateStillHonorsInjectedWriteError) {
+  Env* env = Env::Default();
+  std::string file_name;
+  std::unique_ptr<FSWritableFile> file;
+  std::shared_ptr<FaultInjectionTestFS> fault_fs = NewUnsyncedDataLossFsAndFile(
+      env, "fault_injection_fs_test_truncate_injection", &file_name, &file);
+  ASSERT_NE(nullptr, file);
+
+  ASSERT_OK(file->Append("0123456789", IOOptions(), nullptr));
+  fault_fs->SetThreadLocalErrorContext(FaultInjectionIOType::kWrite, /*seed=*/0,
+                                       /*one_in=*/1, /*retryable=*/false,
+                                       /*has_data_loss=*/false);
+  fault_fs->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+  // Size 10 is the logical no-op that the fast path would otherwise short
+  // circuit; injection still has to win.
+  ASSERT_NOK(file->Truncate(/*size=*/10, IOOptions(), nullptr));
+  fault_fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+
+  ASSERT_OK(file->Close(IOOptions(), nullptr));
+  ASSERT_OK(env->DeleteFile(file_name));
+}
+
+namespace {
+
+// Runs a test hook once, right after the next target Read() returns, and
+// serves ReadAsync() through Read() with the default synchronous callback.
+class HookedRandomAccessFile : public FSRandomAccessFileOwnerWrapper {
+ public:
+  HookedRandomAccessFile(std::unique_ptr<FSRandomAccessFile>&& target,
+                         std::function<void()>* after_read)
+      : FSRandomAccessFileOwnerWrapper(std::move(target)),
+        after_read_(after_read) {}
+
+  IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                Slice* result, char* scratch,
+                IODebugContext* dbg) const override {
+    IOStatus s = target()->Read(offset, n, options, result, scratch, dbg);
+    if (*after_read_) {
+      std::function<void()> hook = std::move(*after_read_);
+      *after_read_ = nullptr;
+      hook();
+    }
+    return s;
+  }
+
+  IOStatus ReadAsync(FSReadRequest& req, const IOOptions& opts,
+                     std::function<void(FSReadRequest&, void*)> cb,
+                     void* cb_arg, void** io_handle, IOHandleDeleter* del_fn,
+                     IODebugContext* dbg) override {
+    return FSRandomAccessFile::ReadAsync(req, opts, cb, cb_arg, io_handle,
+                                         del_fn, dbg);
+  }
+
+ private:
+  std::function<void()>* after_read_;
+};
+
+class HookedReadFS : public FileSystemWrapper {
+ public:
+  explicit HookedReadFS(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+  const char* Name() const override { return "HookedReadFS"; }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    IOStatus s = target()->NewRandomAccessFile(fname, opts, result, dbg);
+    if (s.ok()) {
+      result->reset(
+          new HookedRandomAccessFile(std::move(*result), &after_read));
+    }
+    return s;
+  }
+
+  // Run once after the next target Read() of any file opened here.
+  std::function<void()> after_read;
+};
+
+// A FaultInjectionTestFS holding unsynced appends in memory, over a
+// HookedReadFS, with a file open for write through it.
+struct UnsyncedReadSetup {
+  UnsyncedReadSetup(Env* env, const std::string& test_name) {
+    const std::string dbname = test::PerThreadDBPath(test_name);
+    file_name = dbname + "/test-file";
+    EXPECT_OK(env->CreateDirIfMissing(dbname));
+    hooked_fs = std::make_shared<HookedReadFS>(env->GetFileSystem());
+    fault_fs = std::make_shared<FaultInjectionTestFS>(hooked_fs);
+    fault_fs->SetFilesystemDirectWritable(false);
+    fault_fs->SetInjectUnsyncedDataLoss(true);
+    EXPECT_OK(fault_fs->NewWritableFile(file_name, FileOptions(), &writer,
+                                        nullptr /* dbg */));
+  }
+
+  std::unique_ptr<FSRandomAccessFile> OpenReader() {
+    std::unique_ptr<FSRandomAccessFile> reader;
+    EXPECT_OK(fault_fs->NewRandomAccessFile(file_name, FileOptions(), &reader,
+                                            nullptr /* dbg */));
+    return reader;
+  }
+
+  std::string file_name;
+  std::shared_ptr<HookedReadFS> hooked_fs;
+  std::shared_ptr<FaultInjectionTestFS> fault_fs;
+  std::unique_ptr<FSWritableFile> writer;
+};
+
+struct ReadRange {
+  uint64_t offset;
+  size_t n;
+};
+
+// What a read of `range` returns from a file holding `contents`.
+std::string ExpectedRead(const std::string& contents, const ReadRange& range) {
+  if (range.offset >= contents.size()) {
+    return std::string();
+  }
+  return contents.substr(lossless_cast<size_t>(range.offset), range.n);
+}
+
+std::string ReadToString(FSRandomAccessFile* file, const ReadRange& range) {
+  std::unique_ptr<char[]> scratch(new char[range.n]);
+  Slice result;
+  EXPECT_OK(file->Read(range.offset, range.n, IOOptions(), &result,
+                       scratch.get(), nullptr /* dbg */));
+  return result.ToString();
+}
+
+std::string ReadAsyncToString(FSRandomAccessFile* file,
+                              const ReadRange& range) {
+  std::unique_ptr<char[]> scratch(new char[range.n]);
+  FSReadRequest req;
+  req.offset = range.offset;
+  req.len = range.n;
+  req.scratch = scratch.get();
+  bool called = false;
+  std::string data;
+  void* io_handle = nullptr;
+  IOHandleDeleter del_fn = nullptr;
+  EXPECT_OK(file->ReadAsync(
+      req, IOOptions(),
+      [&](FSReadRequest& done_req, void* /*cb_arg*/) {
+        called = true;
+        EXPECT_OK(done_req.status);
+        data = done_req.result.ToString();
+      },
+      nullptr /* cb_arg */, &io_handle, &del_fn, nullptr /* dbg */));
+  EXPECT_TRUE(called);
+  EXPECT_EQ(nullptr, io_handle);
+  return data;
+}
+
+// Checks Read(), ReadAsync() and one MultiRead() of `ranges` (sorted by
+// offset) against a file holding `contents`.
+template <size_t N>
+void CheckRandomReads(FSRandomAccessFile* file,
+                      const std::array<ReadRange, N>& ranges,
+                      const std::string& contents) {
+  std::vector<FSReadRequest> reqs(ranges.size());
+  std::vector<std::unique_ptr<char[]>> scratches;
+  scratches.reserve(ranges.size());
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const ReadRange& range = ranges[i];
+    SCOPED_TRACE("offset=" + std::to_string(range.offset) +
+                 " n=" + std::to_string(range.n));
+    const std::string expected = ExpectedRead(contents, range);
+    ASSERT_EQ(expected, ReadToString(file, range));
+    ASSERT_EQ(expected, ReadAsyncToString(file, range));
+    scratches.emplace_back(new char[range.n]);
+    reqs[i].offset = range.offset;
+    reqs[i].len = range.n;
+    reqs[i].scratch = scratches.back().get();
+  }
+  ASSERT_OK(file->MultiRead(reqs.data(), reqs.size(), IOOptions(),
+                            nullptr /* dbg */));
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    SCOPED_TRACE("MultiRead request " + std::to_string(i));
+    ASSERT_OK(reqs[i].status);
+    ASSERT_EQ(ExpectedRead(contents, ranges[i]), reqs[i].result.ToString());
+  }
+}
+
+// Reads within, across, and past the end of the 10 synced and 10 unsynced
+// bytes the tests below start with.
+constexpr std::array<ReadRange, 10> kUnsyncedReadRanges = {{{0, 20},
+                                                            {2, 5},
+                                                            {5, 10},
+                                                            {9, 2},
+                                                            {10, 1},
+                                                            {12, 5},
+                                                            {15, 10},
+                                                            {19, 8},
+                                                            {20, 4},
+                                                            {25, 3}}};
+
+}  // namespace
+
+// With ReadUnsyncedData(), random-access reads see appended data whether or
+// not it is synced, and a simulated crash removes the unsynced part.
+TEST_F(FaultInjectionTestFSTest, RandomReadsSeeUnsyncedData) {
+  UnsyncedReadSetup setup(Env::Default(),
+                          "fault_injection_fs_test_random_read_unsynced");
+  ASSERT_NE(nullptr, setup.writer);
+  ASSERT_TRUE(setup.fault_fs->ReadUnsyncedData());
+  FSWritableFile* writer = setup.writer.get();
+  ASSERT_OK(writer->Append("0123456789", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(writer->Sync(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(writer->Append("abcdefghij", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(writer->Flush(IOOptions(), nullptr /* dbg */));
+  std::string contents = "0123456789abcdefghij";
+
+  std::unique_ptr<FSRandomAccessFile> reader = setup.OpenReader();
+  ASSERT_NE(nullptr, reader);
+  uint64_t file_size = 0;
+  ASSERT_OK(reader->GetFileSize(&file_size));
+  ASSERT_EQ(contents.size(), file_size);
+  CheckRandomReads(reader.get(), kUnsyncedReadRanges, contents);
+
+  // Partial sync: the boundary between target and buffered bytes moves.
+  ASSERT_OK(writer->RangeSync(/*offset=*/10, /*nbytes=*/4, IOOptions(),
+                              nullptr /* dbg */));
+  CheckRandomReads(reader.get(), kUnsyncedReadRanges, contents);
+  ASSERT_OK(writer->Append("KLM", IOOptions(), nullptr /* dbg */));
+  contents += "KLM";
+  ASSERT_OK(reader->GetFileSize(&file_size));
+  ASSERT_EQ(contents.size(), file_size);
+  CheckRandomReads(reader.get(), kUnsyncedReadRanges, contents);
+
+  // A simulated crash keeps only the 14 synced bytes, for open and new
+  // readers alike.
+  ASSERT_OK(setup.fault_fs->DropUnsyncedFileData());
+  contents = "0123456789abcd";
+  CheckRandomReads(reader.get(), kUnsyncedReadRanges, contents);
+  CheckRandomReads(setup.OpenReader().get(), kUnsyncedReadRanges, contents);
+
+  ASSERT_OK(writer->Close(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(Env::Default()->DeleteFile(setup.file_name));
+}
+
+// RangeSync whose offset lies before pos_at_last_sync_ advances
+// pos_at_last_sync_ by the newly synced bytes rather than setting it to
+// offset + num_to_sync, so subsequent random reads see the right unsynced
+// bytes.
+TEST_F(FaultInjectionTestFSTest, RangeSyncBeforeLastSyncUpdatesPosition) {
+  UnsyncedReadSetup setup(Env::Default(),
+                          "fault_injection_fs_test_range_sync_overlap");
+  ASSERT_NE(nullptr, setup.writer);
+  FSWritableFile* writer = setup.writer.get();
+
+  std::string contents(300, '\0');
+  for (size_t i = 0; i < contents.size(); ++i) {
+    contents[i] = static_cast<char>('a' + (i % 26));
+  }
+  ASSERT_OK(writer->Append(Slice(contents.data(), 100), IOOptions(), nullptr));
+  ASSERT_OK(writer->Sync(IOOptions(), nullptr));
+  ASSERT_OK(
+      writer->Append(Slice(contents.data() + 100, 200), IOOptions(), nullptr));
+  ASSERT_OK(
+      writer->RangeSync(/*offset=*/50, /*nbytes=*/100, IOOptions(), nullptr));
+
+  std::unique_ptr<FSRandomAccessFile> reader = setup.OpenReader();
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(contents.substr(150, 50), ReadToString(reader.get(), {150, 50}));
+  ASSERT_EQ(contents.substr(250, 50), ReadToString(reader.get(), {250, 50}));
+
+  ASSERT_OK(writer->Close(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(Env::Default()->DeleteFile(setup.file_name));
+}
+
+// Without ReadUnsyncedData(), random-access reads still see only the synced
+// data.
+TEST_F(FaultInjectionTestFSTest, RandomReadsWithoutReadUnsyncedData) {
+  UnsyncedReadSetup setup(Env::Default(),
+                          "fault_injection_fs_test_random_read_synced_only");
+  ASSERT_NE(nullptr, setup.writer);
+  setup.fault_fs->SetReadUnsyncedData(false);
+  FSWritableFile* writer = setup.writer.get();
+  ASSERT_OK(writer->Append("0123456789", IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(writer->Sync(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(writer->Append("abcdefghij", IOOptions(), nullptr /* dbg */));
+
+  std::unique_ptr<FSRandomAccessFile> reader = setup.OpenReader();
+  ASSERT_NE(nullptr, reader);
+  uint64_t file_size = 0;
+  ASSERT_OK(reader->GetFileSize(&file_size));
+  ASSERT_EQ(uint64_t{10}, file_size);
+  CheckRandomReads(reader.get(), kUnsyncedReadRanges, "0123456789");
+
+  ASSERT_OK(writer->Close(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(Env::Default()->DeleteFile(setup.file_name));
+}
+
+// A sync between the target read and the unsynced-data lookup moves bytes
+// the read needs out of the buffer; the read must still return them.
+TEST_F(FaultInjectionTestFSTest, RandomReadRacingSyncSeesWholeRange) {
+  for (bool full_sync : {false, true}) {
+    SCOPED_TRACE("full_sync=" + std::to_string(full_sync));
+    UnsyncedReadSetup setup(Env::Default(),
+                            "fault_injection_fs_test_random_read_racing_sync");
+    ASSERT_NE(nullptr, setup.writer);
+    FSWritableFile* writer = setup.writer.get();
+    ASSERT_OK(writer->Append("0123", IOOptions(), nullptr /* dbg */));
+    ASSERT_OK(writer->Sync(IOOptions(), nullptr /* dbg */));
+    ASSERT_OK(writer->Append("456789ab", IOOptions(), nullptr /* dbg */));
+    std::unique_ptr<FSRandomAccessFile> reader = setup.OpenReader();
+    ASSERT_NE(nullptr, reader);
+
+    for (bool async : {false, true}) {
+      SCOPED_TRACE("async=" + std::to_string(async));
+      // With RangeSync, round 1 syncs "4567" and round 2 syncs "89ab"; with
+      // full Sync, round 1 syncs all remaining bytes ("456789ab") and round 2
+      // exercises a racing Sync when the buffer is already empty.
+      int syncs = 0;
+      setup.hooked_fs->after_read = [&]() {
+        ++syncs;
+        if (full_sync) {
+          ASSERT_OK(writer->Sync(IOOptions(), nullptr /* dbg */));
+        } else {
+          ASSERT_OK(writer->RangeSync(/*offset=*/async ? 8 : 4, /*nbytes=*/4,
+                                      IOOptions(), nullptr /* dbg */));
+        }
+      };
+      const ReadRange range{0, 16};
+      const std::string data = async ? ReadAsyncToString(reader.get(), range)
+                                     : ReadToString(reader.get(), range);
+      ASSERT_EQ(1, syncs);
+      ASSERT_EQ("0123456789ab", data);
+    }
+
+    ASSERT_OK(writer->Close(IOOptions(), nullptr /* dbg */));
+    ASSERT_OK(Env::Default()->DeleteFile(setup.file_name));
+  }
+}
+
+// Random-access reads racing appends, syncs and partial syncs of the same file
+// see every byte appended before the read started.
+TEST_F(FaultInjectionTestFSTest, RandomReadsRacingWriterSeeAppendedData) {
+  UnsyncedReadSetup setup(Env::Default(),
+                          "fault_injection_fs_test_random_read_racing_writer");
+  ASSERT_NE(nullptr, setup.writer);
+  std::unique_ptr<FSRandomAccessFile> reader = setup.OpenReader();
+  ASSERT_NE(nullptr, reader);
+
+  const uint32_t seed = static_cast<uint32_t>(Env::Default()->NowMicros());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random writer_rnd(seed);
+  const std::string contents = writer_rnd.RandomString(256 << 10);
+  std::atomic<size_t> appended{0};
+
+  std::thread writer_thread([&]() {
+    size_t synced = 0;
+    size_t pos = 0;
+    while (pos < contents.size()) {
+      const size_t len =
+          std::min<size_t>(contents.size() - pos, 1 + writer_rnd.Uniform(4096));
+      ASSERT_OK(setup.writer->Append(Slice(contents.data() + pos, len),
+                                     IOOptions(), nullptr /* dbg */));
+      pos += len;
+      appended.store(pos, std::memory_order_release);
+      if (writer_rnd.OneIn(4)) {
+        ASSERT_OK(setup.writer->Sync(IOOptions(), nullptr /* dbg */));
+        synced = pos;
+      } else if (writer_rnd.OneIn(3)) {
+        const size_t nbytes =
+            writer_rnd.Uniform(static_cast<int>(pos - synced + 1));
+        ASSERT_OK(setup.writer->RangeSync(synced, nbytes, IOOptions(),
+                                          nullptr /* dbg */));
+        synced += nbytes;
+      }
+    }
+  });
+
+  std::vector<std::thread> reader_threads;
+  reader_threads.reserve(4);
+  for (uint32_t t = 0; t < 4; ++t) {
+    reader_threads.emplace_back([&, t]() {
+      Random rnd(seed + 1 + t);
+      std::unique_ptr<char[]> scratch(new char[8192]);
+      size_t available = 0;
+      while (available < contents.size()) {
+        available = appended.load(std::memory_order_acquire);
+        if (available == 0) {
+          continue;
+        }
+        const uint64_t offset = rnd.Uniform(static_cast<int>(available));
+        const size_t n = std::min<size_t>(
+            available - lossless_cast<size_t>(offset), 1 + rnd.Uniform(8192));
+        Slice result;
+        ASSERT_OK(reader->Read(offset, n, IOOptions(), &result, scratch.get(),
+                               nullptr /* dbg */));
+        ASSERT_EQ(n, result.size());
+        ASSERT_EQ(0, result.compare(Slice(contents.data() + offset, n)));
+      }
+    });
+  }
+  writer_thread.join();
+  for (std::thread& t : reader_threads) {
+    t.join();
+  }
+
+  ASSERT_OK(setup.writer->Close(IOOptions(), nullptr /* dbg */));
+  ASSERT_OK(Env::Default()->DeleteFile(setup.file_name));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -261,6 +261,13 @@ bool DBTestBase::ChangeWalOptions() {
     Destroy(options);
     Reopen(options);
     return true;
+  } else if (option_config_ == kRecycleLogFiles) {
+    option_config_ = kBlobDirectWriteV2;
+    Destroy(last_options_);
+    Options options = CurrentOptions();
+    Destroy(options);
+    Reopen(options);
+    return true;
   } else {
     return false;
   }
@@ -560,6 +567,11 @@ Options DBTestBase::GetOptions(
     }
     case kRecycleLogFiles: {
       options.recycle_log_file_num = 2;
+      break;
+    }
+    case kBlobDirectWriteV2: {
+      options.use_blog_format_for_wals = true;
+      options.blob_direct_write_v2 = true;
       break;
     }
     case kLevelSubcompactions: {

@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -27,9 +28,12 @@
 #include <variant>
 #include <vector>
 
+#include "db/blob/blog_blob_separator.h"
+#include "db/blob/blog_file_registry.h"
 #include "db/column_family.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/compaction/compaction_job.h"
+#include "db/deferred_write_ops.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
 #include "db/external_sst_file_ingestion_job.h"
@@ -37,7 +41,6 @@
 #include "db/flush_scheduler.h"
 #include "db/import_column_family_job.h"
 #include "db/internal_stats.h"
-#include "db/log_writer.h"
 #include "db/logs_with_prep_tracker.h"
 #include "db/memtable_list.h"
 #include "db/periodic_task_scheduler.h"
@@ -51,6 +54,7 @@
 #include "db/trim_history_scheduler.h"
 #include "db/version_edit.h"
 #include "db/wal_manager.h"
+#include "db/wal_writer.h"
 #include "db/write_controller.h"
 #include "db/write_thread.h"
 #include "logging/event_logger.h"
@@ -102,9 +106,11 @@ class TaskLimiterToken;
 class Version;
 class VersionEdit;
 class VersionSet;
+class WalReader;
 class WriteCallback;
 struct JobContext;
 struct ExternalSstFileInfo;
+struct WalBlobReplay;
 struct MemTableInfo;
 
 // Captured under the same DB mutex hold as a subset checkpoint's MANIFEST
@@ -239,17 +245,28 @@ struct DBOpenLogRecordReadReporter : public log::Reader::Reporter {
   Env* env;
   Logger* info_log;
   const char* fname;
-  Status* status;  // nullptr if immutable_db_options_.paranoid_checks==false
+  // nullptr when corruption should not fail the open.
+  Status* status;
+  // Set even when `status` is nullptr.
+  Status* unrecoverable_status = nullptr;
   bool* old_log_record;
   void Corruption(size_t bytes, const Status& s,
                   uint64_t log_number = kMaxSequenceNumber) override;
+  void UnrecoverableError(size_t bytes, const Status& s,
+                          uint64_t log_number = kMaxSequenceNumber) override;
+  void ToleratedCorruption(size_t bytes, const Status& s,
+                           uint64_t log_number = kMaxSequenceNumber) override;
 
   void OldLogRecord(size_t bytes) override;
 
   uint64_t GetCorruptedLogNumber() const { return corrupted_wal_number_; }
 
+  // True when the WAL reader stored an error into `unrecoverable_status`.
+  bool HasUnrecoverableError() const { return has_unrecoverable_error_; }
+
  private:
   uint64_t corrupted_wal_number_ = kMaxSequenceNumber;
+  bool has_unrecoverable_error_ = false;
 };
 
 // While DB is the public interface of RocksDB, and DBImpl is the actual
@@ -1200,6 +1217,33 @@ class DBImpl : public DB
 
   uint64_t MinLogNumberToKeep();
 
+  // Adds obsolete WAL `wal_number` to the recycle list if it may be reused,
+  // or to `job_context`'s files to delete otherwise.
+  // REQUIRES: mutex_ and wal_write_mutex_ held.
+  void MaybeRecycleOrDeleteObsoleteWal(uint64_t wal_number,
+                                       JobContext* job_context);
+  // Renames each file in `file_numbers` that is still registered, referenced,
+  // not renamed yet, has its WAL writer closed, and is not currently pinned
+  // for rename by another caller, from wal_dir/NNNNNN.log to
+  // wal_dir/NNNNNN.blob, evicts its cached reader and charges it to the
+  // SstFileManager; syncs wal_dir once if any file was renamed. Files that do
+  // not pass PinBlogFileForRename() are skipped (counting as neither renamed
+  // nor failed). A file whose rename fails keeps its .log name and stays due
+  // to be renamed. `fenced` (REQUIRES: mutex_ not held): renames nothing while
+  // file deletions are disabled or DB close has fenced off further renames. If
+  // `renamed_any_out` is non-null, sets `*renamed_any_out` to whether at least
+  // one file was renamed (or reconciled as already renamed). Returns false
+  // (failures are logged) if a rename failed, file deletions were disabled, DB
+  // close fenced off renames, or the sync failed.
+  bool RenameFormerBlogWals(const std::vector<uint64_t>& file_numbers,
+                            bool fenced, bool* renamed_any_out);
+  // Runs RenameFormerBlogWals(file_numbers, /*fenced=*/true) and, if at least
+  // one file was renamed, checks SstFileManager::IsMaxAllowedSpaceReached()
+  // without holding mutex_ during I/O, taking mutex_ only to record a
+  // SpaceLimit background error.
+  // REQUIRES: mutex_ not held.
+  void RenameFormerBlogWalsAndCheckSpaceLimit(
+      const std::vector<uint64_t>& file_numbers);
   uint64_t MinLogNumberToRecycle();
 
   // Whether the WAL is still in logs_, i.e. its writer may still be open. Such
@@ -1233,6 +1277,10 @@ class DBImpl : public DB
   // Diffs the files listed in filenames and those that do not
   // belong to live files are possibly removed. Also, removes all the
   // files in sst_delete_files and log_delete_files.
+  // With schedule_only=true, file deletions and pending former blog WAL renames
+  // (including wal_dir fsync, SstFileManager accounting, and the SpaceLimit
+  // check) are deferred to BackgroundCallPurge() via purge_files_ and
+  // blog_wals_to_rename_queue_.
   // It is not necessary to hold the mutex when invoking this method.
   // If FindObsoleteFiles() was run, we need to also run
   // PurgeObsoleteFiles(), even if disable_delete_obsolete_files_ is true
@@ -1519,7 +1567,7 @@ class DBImpl : public DB
     recovered_transactions_.clear();
   }
 
-  void AddToLogsToFreeQueue(log::Writer* log_writer) {
+  void AddToLogsToFreeQueue(WalWriter* log_writer) {
     mutex_.AssertHeld();
     wals_to_free_queue_.push_back(log_writer);
   }
@@ -1704,6 +1752,9 @@ class DBImpl : public DB
                                         MutableCFOptions* mutable_cf_options);
 
   Cache* TEST_table_cache() { return table_cache_.get(); }
+  const BlogFileRegistry& TEST_blog_file_registry() const {
+    return blog_file_registry_;
+  }
 
   WriteController& TEST_write_controler() { return write_controller_; }
 
@@ -1893,6 +1944,8 @@ class DBImpl : public DB
   // Declared before versions_ so memtables cannot outlive their allocation
   // accounting target during destruction.
   std::unique_ptr<FlushInitiator> wbm_flush_initiator_;
+  // Declared before versions_: column families hold pointers to it.
+  BlogFileRegistry blog_file_registry_;
   std::unique_ptr<VersionSet> versions_;
   // Flag to check whether we allocated and own the info log file
   bool own_info_log_;
@@ -2028,13 +2081,53 @@ class DBImpl : public DB
     std::unordered_map<uint32_t, uint32_t> map_;  // cf_id to index;
     autovector<ColumnFamilyData*> cfds_;
     autovector<autovector<VersionEdit*>> edit_lists_;
+    // Replayed blog WAL files (blob_direct_write_v2) through recovery:
+    // replay registers each file at its first referencing entry
+    // (`replayed_blog_files_`), recovery flushes accumulate the references
+    // they read and write (`recovery_flush_blog_file_flows_`),
+    // SyncReplayedBlogFiles() makes the files durable, and after replay,
+    // before the MANIFEST write, AddRecoveryFlushBlogFilesToEdits() builds one
+    // BlobFileAddition per key of the flows.
+    //
+    // Replayed blog WAL files that some memtable entry came from, in replay
+    // order. Each was registered in the BlogFileRegistry, with the WAL's
+    // reference, when its first entry was inserted.
+    std::vector<uint64_t> replayed_blog_files_;
+    // References to blobs in replayed blog WAL files that recovery flushes read
+    // from memtables (in) and wrote to SSTs (out).
+    struct BlogFileFlow {
+      uint64_t in_count = 0;
+      uint64_t in_bytes = 0;
+      uint64_t out_count = 0;
+      uint64_t out_bytes = 0;
+    };
+    // Keyed by column family ID and blog WAL file number, summed over all
+    // recovery flushes of the column family; one BlobFileAddition per key once
+    // replay has finished.
+    std::map<std::pair<uint32_t, uint64_t>, BlogFileFlow>
+        recovery_flush_blog_file_flows_;
+    // Whether AddRecoveryFlushBlogFilesToEdits() records some replayed blog
+    // WAL file as a blob file: its column family's SSTs reference it.
+    bool RecordsReplayedBlogFile() const {
+      for (const auto& [key, flow] : recovery_flush_blog_file_flows_) {
+        if (flow.out_count > 0) {
+          return true;
+        }
+      }
+      return false;
+    }
     // Files found in the primary DB directory by MaybeUpdateNextFileNumber().
     // Reused for OPTIONS selection so writable open performs one directory
     // scan instead of two.
     std::vector<std::string> existing_db_files_;
     // All existing data files (SST files and Blob files) found during DB::Open.
     std::vector<std::string> existing_data_files_;
+    // Largest WAL number found in wal_dir during recovery, or 0 if none.
+    uint64_t max_wal_number_ = 0;
     bool is_new_db_ = false;
+    // DB::Open logged kBlogWalsMayExist before the recovery edits, so they
+    // are appended to a MANIFEST that is already current.
+    bool recovery_edits_append_to_current_manifest_ = false;
   };
 
   // Persist options to options file. Must be holding options_mutex_.
@@ -2201,26 +2294,26 @@ class DBImpl : public DB
   // apply, but tracing should still record the original user-visible batch.
   // `skip_blob_direct_write_transform` indicates the caller has already
   // performed any needed batch-level blob direct-write preprocessing.
-  // `deferred_put_entities`, when non-null, carries structured `PutEntity()`
+  // `deferred_ops`, when non-null, carries structured `Put()` / `PutEntity()`
   // ops that should be materialized into `updates` after `PreprocessWrite()`
-  // has selected the target memtable/blob generation.
+  // has selected the target memtable/blob generation (BDW v1: `PutEntity()`
+  // only; blob_direct_write_v2: built by the write-group leader).
   //
   // The main write queue. This is the only write queue that updates
   // LastSequence. When using one write queue, the same sequence also indicates
   // the last published sequence.
-  struct DeferredPutEntityBatch;
-  Status WriteImpl(
-      const WriteOptions& options, WriteBatch* updates,
-      WriteCallback* callback = nullptr,
-      UserWriteCallback* user_write_cb = nullptr, uint64_t* wal_used = nullptr,
-      uint64_t log_ref = 0, bool disable_memtable = false,
-      uint64_t* seq_used = nullptr, size_t batch_cnt = 0,
-      PreReleaseCallback* pre_release_callback = nullptr,
-      PostMemTableCallback* post_memtable_callback = nullptr,
-      std::shared_ptr<WriteBatchWithIndex> wbwi = nullptr,
-      WriteBatch* trace_batch_override = nullptr,
-      bool skip_blob_direct_write_transform = false,
-      const DeferredPutEntityBatch* deferred_put_entities = nullptr);
+  Status WriteImpl(const WriteOptions& options, WriteBatch* updates,
+                   WriteCallback* callback = nullptr,
+                   UserWriteCallback* user_write_cb = nullptr,
+                   uint64_t* wal_used = nullptr, uint64_t log_ref = 0,
+                   bool disable_memtable = false, uint64_t* seq_used = nullptr,
+                   size_t batch_cnt = 0,
+                   PreReleaseCallback* pre_release_callback = nullptr,
+                   PostMemTableCallback* post_memtable_callback = nullptr,
+                   std::shared_ptr<WriteBatchWithIndex> wbwi = nullptr,
+                   WriteBatch* trace_batch_override = nullptr,
+                   bool skip_blob_direct_write_transform = false,
+                   const DeferredWriteOps* deferred_ops = nullptr);
 
   // Per-WriteImpl state that keeps BDW column families pinned through
   // referenced SuperVersions until the transformed write either commits or
@@ -2234,42 +2327,23 @@ class DBImpl : public DB
   //       -> WritePreprocessedPutEntityBatch()
   //       -> WriteImpl(skip_blob_direct_write_transform = true)
   //
-  //   BDW-enabled target CF:
+  //   BDW v1 target CF:
   //     PutEntityFastPath()
-  //       -> sort columns and stash DeferredPutEntityBatch::Op
+  //       -> sort columns and stash DeferredWriteOps::Op
   //       -> WritePreprocessedPutEntityBatch()
-  //       -> WriteImpl(..., deferred_put_entities)
+  //       -> WriteImpl(..., deferred_ops)
   //       -> after PreprocessWrite() picks the memtable/blob generation:
   //            AppendSortedPutEntityToBatch()
+  //
+  //   blob_direct_write_v2 (also `Put()`):
+  //     stash DeferredWriteOps::Op -> WriteImpl(..., deferred_ops)
+  //       -> the write-group leader separates large values into the WAL
+  //          while it builds the final batch (SeparateBlogBlobs())
   //
   // The BDW branch defers final serialization until `WriteImpl()` knows the
   // target memtable/blob generation, avoiding the old
   // serialize -> deserialize -> serialize cycle on the write hot path.
-  // Staging buffer for the `PutEntity()` fast path when blob direct write may
-  // need to rewrite wide-column values. `PutEntityFastPath()` records the
-  // logical operations here instead of serializing them into a `WriteBatch`
-  // immediately, then passes this struct to `WriteImpl()`. Once
-  // `PreprocessWrite()` has selected the memtable/blob-file generation,
-  // `WriteImpl()` materializes each op directly into the final batch with blob
-  // direct-write preprocessing applied. This avoids the old
-  // serialize-deserialize-serialize cycle on the write hot path.
-  struct DeferredPutEntityBatch {
-    // The fast path sorts columns up front so `WriteImpl()` can append the
-    // final serialized entity without redoing that work.
-    struct Op {
-      // Target column family for the logical `PutEntity()` op.
-      uint32_t column_family_id = 0;
-      // Owned key bytes kept alive until `WriteImpl()` rebuilds the batch.
-      std::string key;
-      // Pre-sorted columns ready for final serialization and blob
-      // direct-write preprocessing.
-      WideColumns sorted_columns;
-    };
-
-    // Logical `PutEntity()` ops collected by the fast path and replayed into
-    // the final `WriteBatch` inside `WriteImpl()`.
-    std::vector<Op> ops;
-  };
+  // blob_direct_write_v2 writes join write groups normally.
   // Rewrites a write batch for blob direct write when the current DB and batch
   // shape are compatible, recording touched managers and rollback metadata in
   // `blob_direct_write_ctx`.
@@ -2304,15 +2378,75 @@ class DBImpl : public DB
   Status PutEntityFastPath(const WriteOptions& write_options, const Slice& key,
                            const AttributeGroups& attribute_groups);
   // Writes a batch prepared by the `PutEntity()` fast path. When
-  // `deferred_put_entities` is present, `WriteImpl()` rebuilds `batch`
-  // internally after `PreprocessWrite()` and disables normal write batching to
+  // `deferred_ops` is present, `WriteImpl()` rebuilds `batch` internally after
+  // `PreprocessWrite()`; for BDW v1 it also disables normal write batching to
   // keep the staging state local to this write. `trace_batch` stays separate
   // so tracing can still emit the logical `PutEntity()` batch even when the
   // applied batch is materialized later inside `WriteImpl()`.
-  Status WritePreprocessedPutEntityBatch(
-      const WriteOptions& write_options, WriteBatch* batch,
-      WriteBatch* trace_batch,
-      const DeferredPutEntityBatch* deferred_put_entities = nullptr);
+  Status WritePreprocessedPutEntityBatch(const WriteOptions& write_options,
+                                         WriteBatch* batch,
+                                         WriteBatch* trace_batch,
+                                         const DeferredWriteOps* deferred_ops);
+  // blob_direct_write_v2: whether a write with `write_options` may separate
+  // values into the WAL at all. Writes that cannot separate values keep every
+  // value inline.
+  bool MaySeparateBlogBlobs(const WriteOptions& write_options) const;
+  // blob_direct_write_v2: whether a value of `value_size` bytes may be
+  // separated into the WAL by some column family, judged against
+  // `blog_blob_min_size_`. The write-group leader decides per column family.
+  bool MayBeSeparableBlogBlob(size_t value_size) const {
+    return value_size > 0 &&
+           value_size >= blog_blob_min_size_.load(std::memory_order_relaxed);
+  }
+  bool MayHaveSeparableBlogBlob(const WideColumns& columns) const {
+    for (const WideColumn& column : columns) {
+      if (MayBeSeparableBlogBlob(column.value().size())) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // blob_direct_write_v2 fast path of `Put()`: records the logical op so the
+  // write-group leader can write the value straight from the caller's memory
+  // into the WAL. `ts` is empty unless the column family has user-defined
+  // timestamps.
+  Status BlogBlobPutFastPath(const WriteOptions& write_options,
+                             ColumnFamilyHandle* column_family,
+                             const Slice& key, const Slice& ts,
+                             const Slice& value);
+  // blob_direct_write_v2: decides whether the group leader may separate values
+  // of this write into the WAL, and if so sets up `request`. Writes from the
+  // fast paths (`deferred_ops`) always qualify; a batch qualifies when it may
+  // hold a large enough value and carries no transaction or WAL-only state.
+  void PrepareBlogBlobWrite(const WriteOptions& write_options,
+                            const WriteBatch* batch, bool disable_memtable,
+                            uint64_t log_ref, bool has_wbwi,
+                            const DeferredWriteOps* deferred_ops,
+                            std::optional<BlogBlobWriteRequest>* request);
+  // blob_direct_write_v2, write-group leader only: verifies the protection of
+  // each batch it may rewrite, writes the records due before the group's
+  // WriteBatch (WriteWalRecordPrologue(), with `sequence`), then the large
+  // values of the group's writers that have a BlogBlobWriteRequest into
+  // `log_writer` as one blob preamble, and points those writers at batches
+  // that reference them. Fails only on a protection mismatch, before writing
+  // anything, on a WAL I/O error or on a fatal compressor error. Contents it
+  // cannot decode pass through inline, and a value the compressor leaves
+  // uncompressed is written as an uncompressed blob record. `bytes_written`
+  // receives the bytes appended to the WAL by the separation.
+  IOStatus SeparateBlogBlobs(const WriteThread::WriteGroup& write_group,
+                             WalWriter* log_writer,
+                             const WriteOptions& write_options,
+                             SequenceNumber sequence, uint64_t* bytes_written);
+  // blob_direct_write_v2: recomputes `blog_blob_min_size_` and
+  // `blog_blob_compression_` from the latest options of the live column
+  // families.
+  // REQUIRES: mutex_ held.
+  void UpdateBlogBlobColumnFamilyState();
+  // What the header of the newly created blog WAL file `writer` writes says
+  // about the file (BlogFileRegistry::FileInfo); the body size is not known
+  // yet.
+  static BlogFileRegistry::FileInfo CreatedBlogFileInfo(
+      const WalWriter& writer);
   // Flushes or syncs all blob direct-write managers touched by the current
   // transformed write before the write can proceed.
   Status SyncBlobDirectWriteManagers(
@@ -2377,6 +2511,18 @@ class DBImpl : public DB
       RecoveryContext* recovery_ctx = nullptr, bool* can_retry = nullptr);
 
   virtual bool OwnTablesAndLogs() const { return true; }
+
+  // The blog WAL files that the current Version of a live column family
+  // records as blob files (blob_direct_write_v2), with their logical body
+  // sizes. REQUIRES: mutex_ held.
+  void GetBlogBlobFiles(std::map<uint64_t, uint64_t>* blog_blob_files);
+
+  // Sets *has_data to whether WAL `fname`, numbered `wal_number`, holds data
+  // for the read-only WAL checks of Recover(): any byte of a legacy WAL; a
+  // blog-format WAL unless IsEmptyBlogFormatWalFile() proves it empty. A
+  // failed format probe means data; only a GetFileSize() error is returned.
+  Status WalFileHasData(uint64_t wal_number, const std::string& fname,
+                        bool* has_data);
 
   // Read/create DB identity file (as appropriate), and write DB ID to
   // version_edit if provided.
@@ -2560,6 +2706,14 @@ class DBImpl : public DB
   struct WriteContext {
     SuperVersionContext superversion_context;
     autovector<ReadOnlyMemTable*> memtables_to_free_;
+    // Numbers of blob files whose readers the destructor evicts from
+    // `table_cache_`. Erasing the last reference to a reader closes its file,
+    // so the caller destroys the WriteContext after releasing the DB mutex,
+    // or moves the numbers out and clears the list first and evicts them
+    // after unlocking (IngestWBWIAsMemtable()). Erasing by key also covers a
+    // reader that replaced the entry in the meantime.
+    Cache* table_cache_ = nullptr;
+    autovector<uint64_t> blob_file_readers_to_evict_;
 
     explicit WriteContext(bool create_superversion = false)
         : superversion_context(create_superversion) {}
@@ -2575,6 +2729,9 @@ class DBImpl : public DB
       for (auto& m : memtables_to_free_) {
         delete m;
       }
+      for (uint64_t file_number : blob_file_readers_to_evict_) {
+        TableCache::Evict(table_cache_, file_number);
+      }
     }
   };
 
@@ -2589,25 +2746,54 @@ class DBImpl : public DB
 
   struct LogWriterNumber {
     // pass ownership of _writer
-    LogWriterNumber(uint64_t _number, log::Writer* _writer)
+    LogWriterNumber(uint64_t _number, WalWriter* _writer)
         : number(_number), writer(_writer) {}
 
-    log::Writer* ReleaseWriter() {
+    WalWriter* ReleaseWriter() {
       auto* w = writer;
       writer = nullptr;
       return w;
     }
-    Status ClearWriter() {
+    Status ClearWriter(FileSystem* fs) {
       Status s;
       if (writer->file()) {
-        // TODO: plumb Env::IOActivity, Env::IOPriority
-        s = writer->WriteBuffer(WriteOptions());
+        const WriteOptions write_options;
         if (attempt_truncate_size < SIZE_MAX &&
             attempt_truncate_size < writer->file()->GetFileSize()) {
-          Status s2 = writer->file()->writable_file()->Truncate(
-              attempt_truncate_size, IOOptions{}, nullptr);
-          // This is just a best effort attempt
-          s2.PermitUncheckedError();
+          TEST_SYNC_POINT("DBImpl::ClearWriter:SkippedSealForTruncate");
+          const std::string fname = writer->file()->file_name();
+          const bool use_direct_io = writer->file()->use_direct_io();
+          s = writer->WriteBuffer(write_options);
+          // Removing the failed batch remains best effort.
+          Status truncate_s;
+          if (!use_direct_io) {
+            // Buffered writes are all issued by now, so truncate the open
+            // handle; this needs no FileSystem::ReopenWritableFile support.
+            truncate_s = writer->file()->writable_file()->Truncate(
+                attempt_truncate_size, IOOptions{}, nullptr);
+          }
+          Status close_s = writer->file()->Close(IOOptions{}, nullptr);
+          if (s.ok()) {
+            s = close_s;
+          }
+          close_s.PermitUncheckedError();
+          writer->PublishIfClosed();
+          if (use_direct_io) {
+            // Direct I/O Close rewrites the aligned tail and trims to its own
+            // logical size, so truncate only after it can issue no more
+            // writes.
+            std::unique_ptr<FSWritableFile> truncate_file;
+            truncate_s = fs->ReopenWritableFile(fname, FileOptions(),
+                                                &truncate_file, nullptr);
+            if (truncate_s.ok()) {
+              truncate_s = truncate_file->Truncate(attempt_truncate_size,
+                                                   IOOptions{}, nullptr);
+              truncate_file->Close(IOOptions{}, nullptr).PermitUncheckedError();
+            }
+          }
+          truncate_s.PermitUncheckedError();
+        } else {
+          s = writer->Close(write_options);
         }
       }
       delete writer;
@@ -2646,10 +2832,23 @@ class DBImpl : public DB
       attempt_truncate_size = size;
     }
 
+    // blob_direct_write_v2: for a blog WAL no longer appended to, the end
+    // of its last record that a published BlobIndex may reference: the
+    // writer's body, less any bytes that never reached the file (a failed
+    // write) or that closing it truncates (a failed memtable insert).
+    uint64_t GetBlogLogicalBodySize() const {
+      uint64_t size = writer->GetVerificationSize();
+      const WritableFileWriter* const file = writer->file();
+      if (file != nullptr) {
+        size = std::min(size, file->GetFlushedSize());
+      }
+      return std::min(size, attempt_truncate_size);
+    }
+
     uint64_t number;
     // Visual Studio doesn't support deque's member to be noncopyable because
     // of a std::unique_ptr as a member.
-    log::Writer* writer;  // own
+    WalWriter* writer;  // own
 
    private:
     // true for some prefix of logs_
@@ -2669,7 +2868,7 @@ class DBImpl : public DB
         : need_wal_sync(need_sync), need_wal_dir_sync(need_sync) {}
     bool need_wal_sync = false;
     bool need_wal_dir_sync = false;
-    log::Writer* writer = nullptr;
+    WalWriter* writer = nullptr;
     WalFileNumberSize* wal_file_number_size = nullptr;
     uint64_t prev_size = SIZE_MAX;
   };
@@ -2843,6 +3042,10 @@ class DBImpl : public DB
       const WriteOptions& write_options,
       const std::vector<const ColumnFamilyOptions*>& cf_options);
 
+  // Makes the memtables of `cfd`, which is being dropped, hold references
+  // to the blog WAL files they may hold BlobIndex entries into.
+  // REQUIRES: mutex_ held.
+  void ProtectBlogFilesOfDroppedColumnFamily(ColumnFamilyData* cfd);
   Status DropColumnFamilyImpl(ColumnFamilyHandle* column_family);
   Status DropColumnFamilyWithOptionsFile(ColumnFamilyHandle* column_family,
                                          uint64_t options_file_number,
@@ -2957,24 +3160,25 @@ class DBImpl : public DB
       bool* stop_replay_for_corruption, bool* stop_replay_by_wal_filter,
       uint64_t* corrupted_wal_number, bool* corrupted_wal_found,
       std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
-      PredecessorWALInfo& predecessor_wal_info);
+      PredecessorWALInfo& predecessor_wal_info, RecoveryContext* recovery_ctx);
 
   void SetupLogFileProcessing(uint64_t wal_number);
 
-  // On success, `reader` is set to read the WAL. If the WAL file cannot be
-  // opened, returns that error and leaves `reader` unset.
+  // On success, `reader` is set to read the WAL (or left null if initial
+  // probing did not yield a reader, with any read error recorded in
+  // `reporter_status`). If the WAL file cannot be opened, returns that error
+  // and leaves `reader` unset.
   Status InitializeLogReader(uint64_t wal_number, bool is_retry,
                              std::string& fname,
-
                              bool stop_replay_for_corruption,
                              uint64_t min_wal_number,
                              const PredecessorWALInfo& predecessor_wal_info,
                              bool* const old_log_record,
                              Status* const reporter_status,
                              DBOpenLogRecordReadReporter* reporter,
-                             std::unique_ptr<log::Reader>& reader);
+                             std::unique_ptr<WalReader>& reader);
   Status ProcessLogRecord(
-      Slice record, const std::unique_ptr<log::Reader>& reader,
+      Slice record, const std::unique_ptr<WalReader>& reader,
       const UnorderedMap<uint32_t, size_t>& running_ts_sz, uint64_t wal_number,
       const std::string& fname, bool read_only, int job_id,
       const std::function<void()>& logFileDropped,
@@ -2982,10 +3186,42 @@ class DBImpl : public DB
       SequenceNumber* last_seqno_observed, SequenceNumber* next_sequence,
       bool* stop_replay_for_corruption, Status* status,
       bool* stop_replay_by_wal_filter,
-      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed);
+      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+      bool* blog_wal_registered, RecoveryContext* recovery_ctx);
+
+  // blob_direct_write_v2: registers the replayed blog WAL file `wal_number`,
+  // which `reader` reads, before the first memtable entry referencing it is
+  // inserted, and records it in `recovery_ctx` for the sync before promotion.
+  // Returns NotSupported if the file declares a blob compression manager
+  // other than the built-in one (GetWalBlobCompressionManager()). A read-only
+  // open has no `recovery_ctx`; the file keeps the WAL's reference until the
+  // instance closes.
+  Status RegisterReplayedBlogFile(uint64_t wal_number, const WalReader& reader,
+                                  RecoveryContext* recovery_ctx);
+  // Called once MANIFEST recovery has registered the blog WAL files that
+  // Versions record as blob files, before WALs are listed: marks those that
+  // are no longer WALs (numbered below the MANIFEST's minimum log number to
+  // keep) as renamed to NNNNNN.blob, first finishing, in a read-write open,
+  // the renames that a crash interrupted. A read-only instance does not own
+  // the files and only expects them renamed. Fails with any error other than
+  // NotFound or PathNotFound from checking a name (BlogFileNameExists()).
+  Status RollForwardBlogWalRenames(bool read_only);
+  // Sets `*exists` to whether `path` exists. Only NotFound and PathNotFound
+  // mean that it does not; any other error is returned, since the file's state
+  // is then unknown.
+  Status BlogFileNameExists(const std::string& path, bool* exists) const;
+  // Makes the body and directory entry of each blog WAL in `recovery_ctx`
+  // durable: the crashed process may never have synced them, and recovery or
+  // a later flush can record the file as a blob file.
+  Status SyncReplayedBlogFiles(const RecoveryContext& recovery_ctx);
+  // Adds to `version_edits` a BlobFileAddition (and garbage) for every
+  // replayed blog WAL file that recovery flushes of a column family referenced.
+  Status AddRecoveryFlushBlogFilesToEdits(
+      const RecoveryContext& recovery_ctx,
+      std::unordered_map<int, VersionEdit>* version_edits);
 
   Status InitializeWriteBatchForLogRecord(
-      Slice record, const std::unique_ptr<log::Reader>& reader,
+      Slice record, const std::unique_ptr<WalReader>& reader,
       const UnorderedMap<uint32_t, size_t>& running_ts_sz, WriteBatch* batch,
       std::unique_ptr<WriteBatch>& new_batch, WriteBatch*& batch_to_use,
       uint64_t* record_checksum);
@@ -2994,15 +3230,18 @@ class DBImpl : public DB
       SequenceNumber sequence, SequenceNumber const* const next_sequence,
       bool* stop_replay_for_corruption);
 
+  // `wal_blob_replay`: see WriteBatchInternal::InsertInto(); may be null.
   Status InsertLogRecordToMemtable(WriteBatch* batch_to_use,
                                    uint64_t wal_number,
                                    SequenceNumber* next_sequence,
-                                   bool* has_valid_writes, bool read_only);
+                                   bool* has_valid_writes, bool read_only,
+                                   WalBlobReplay* wal_blob_replay);
 
   Status MaybeWriteLevel0TableForRecovery(
       bool has_valid_writes, bool read_only, uint64_t wal_number, int job_id,
       SequenceNumber const* const next_sequence,
-      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed);
+      std::unordered_map<int, VersionEdit>* version_edits, bool* flushed,
+      RecoveryContext* recovery_ctx);
 
   Status HandleNonOkStatusOrOldLogRecord(
       uint64_t wal_number, SequenceNumber const* const next_sequence,
@@ -3013,6 +3252,7 @@ class DBImpl : public DB
   Status UpdatePredecessorWALInfo(uint64_t wal_number,
                                   const SequenceNumber last_seqno_observed,
                                   const std::string& fname,
+                                  const WalReader* reader,
                                   PredecessorWALInfo& predecessor_wal_info);
 
   void FinishLogFileProcessing(const Status& status,
@@ -3040,7 +3280,8 @@ class DBImpl : public DB
   // for the entire period. The second method WriteLevel0Table supports
   // concurrent flush memtables to storage.
   Status WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
-                                     MemTable* mem, VersionEdit* edit);
+                                     MemTable* mem, VersionEdit* edit,
+                                     RecoveryContext* recovery_ctx);
 
   // Get the size of a log file and, if truncate is true, truncate the
   // log file to its actual size, thereby freeing preallocated space.
@@ -3052,7 +3293,11 @@ class DBImpl : public DB
   // It needs to run only when there's no flush during recovery
   // (e.g. avoid_flush_during_recovery=true). May also trigger flush
   // in case wals_total_size > max_total_wal_size.
-  Status RestoreAliveLogFiles(const std::vector<uint64_t>& log_numbers);
+  // Takes the WAL's reference to each registered file among `wal_numbers`
+  // that stays alive and was not registered during replay (one the MANIFEST
+  // records as a blob file).
+  Status RestoreAliveLogFiles(const std::vector<uint64_t>& wal_numbers,
+                              const RecoveryContext& recovery_ctx);
 
   // num_bytes: for slowdown case, delay time is calculated based on
   //            `num_bytes` going through.
@@ -3063,8 +3308,11 @@ class DBImpl : public DB
   // threshold.
   Status WriteBufferManagerStallWrites(WriteContext* write_context);
 
+  // `deferred_bytes`: bytes of the write that `my_batch` does not hold yet
+  // (see DeferredWriteOps::EncodedSize()), charged like the batch's own.
   Status ThrottleLowPriWritesIfNeeded(const WriteOptions& write_options,
-                                      WriteBatch* my_batch);
+                                      WriteBatch* my_batch,
+                                      size_t deferred_bytes);
 
   // REQUIRES: mutex locked and in write thread.
   Status ScheduleFlushes(WriteContext* context);
@@ -3258,6 +3506,21 @@ class DBImpl : public DB
   // REQUIRES: mutex locked and in write thread.
   Status HandleWriteBufferManagerFlush(WriteContext* write_context);
 
+  // True when the current WAL is a blog WAL file that writes have filled to
+  // max_blog_wal_file_size. REQUIRES: in write thread.
+  bool BlogWalFileFull() const {
+    if (!immutable_db_options_.blob_direct_write_v2) {
+      return false;
+    }
+    const uint64_t cap = max_blog_wal_file_size_.LoadRelaxed();
+    return cap > 0 && cur_wal_file_size_ >= cap;
+  }
+
+  // Switches memtables so that writes go to a new WAL, for
+  // max_blog_wal_file_size.
+  // REQUIRES: mutex locked and in write thread.
+  Status SwitchFullBlogWal(WriteContext* write_context);
+
   // Column families and memory eligible for a WriteBufferManager flush.
   struct FlushableCFs {
     ColumnFamilyData* largest = nullptr;  // most reclaimable memtable memory
@@ -3297,11 +3560,17 @@ class DBImpl : public DB
   // `sequence` is the sequence number of `merged_batch` and `seq_inc` is how
   // many sequence numbers WAL recovery advances by when replaying it.
   IOStatus WriteToWAL(const WriteBatch& merged_batch,
-                      const WriteOptions& write_options,
-                      log::Writer* log_writer, uint64_t* wal_used,
-                      uint64_t* log_size,
+                      const WriteOptions& write_options, WalWriter* log_writer,
+                      uint64_t* wal_used, uint64_t* log_size,
                       WalFileNumberSize& wal_file_number_size,
                       SequenceNumber sequence, size_t seq_inc);
+
+  // Writes the records due before the WriteBatch with sequence number
+  // `sequence`: a timestamp size record, and a sequence gap filler.
+  // REQUIRES: same synchronization as WriteToWAL()
+  IOStatus WriteWalRecordPrologue(const WriteOptions& write_options,
+                                  WalWriter* log_writer,
+                                  SequenceNumber sequence);
 
   // With recycle_log_file_num > 0, point-in-time recovery treats a record left
   // over from a previous incarnation of a recycled WAL as possible corruption,
@@ -3313,7 +3582,7 @@ class DBImpl : public DB
   // with the expected sequence number. Not done with seq_per_batch_.
   // REQUIRES: same synchronization as WriteToWAL()
   IOStatus MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
-                                     log::Writer* log_writer,
+                                     WalWriter* log_writer,
                                      SequenceNumber sequence);
 
   // The state of the current WAL after a WAL I/O error, as far as the caller
@@ -3335,11 +3604,14 @@ class DBImpl : public DB
   // fails. With need_wal_sync, it syncs every WAL in logs_, closed WALs
   // first, so a failed sync can be on a closed WAL. Then, with
   // need_wal_dir_sync, it fsyncs the WAL directory.
+  // `separate_blog_blobs`: some writer of the group has a
+  // BlogBlobWriteRequest (see SeparateBlogBlobs()).
   IOStatus WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
-                           log::Writer* log_writer, uint64_t* wal_used,
+                           WalWriter* log_writer, uint64_t* wal_used,
                            bool need_wal_sync, bool need_wal_dir_sync,
                            SequenceNumber sequence, size_t seq_inc,
                            WalFileNumberSize& wal_file_number_size,
+                           bool separate_blog_blobs,
                            CurrentWALState* current_wal_state);
 
   IOStatus ConcurrentWriteGroupToWAL(const WriteThread::WriteGroup& write_group,
@@ -3797,7 +4069,7 @@ class DBImpl : public DB
   // (logs_ and alive_wal_files_).
   struct UnpublishedWAL {
     uint64_t log_number = 0;
-    std::unique_ptr<log::Writer> writer;
+    std::unique_ptr<WalWriter> writer;
 
     UnpublishedWAL() = default;
     UnpublishedWAL(const UnpublishedWAL&) = delete;
@@ -3848,12 +4120,12 @@ class DBImpl : public DB
   // can be installed as the current WAL for foreground writes.
   IOStatus StartWALFile(const WriteOptions& write_options,
                         const PredecessorWALInfo& predecessor_wal_info,
-                        log::Writer* new_log);
+                        WalWriter* new_log);
   IOStatus CreateWAL(const DBOptions& db_options,
                      const WriteOptions& write_options, uint64_t log_file_num,
                      uint64_t recycle_log_number, size_t preallocate_block_size,
                      const PredecessorWALInfo& predecessor_wal_info,
-                     log::Writer** new_log);
+                     WalWriter** new_log);
 
   // Validate self-consistency of DB options
   static Status ValidateOptions(const DBOptions& db_options);
@@ -4181,6 +4453,11 @@ class DBImpl : public DB
   // comment there).
   SequenceNumber next_seq_after_last_wal_record_ = 0;
 
+  // With blob_direct_write_v2, the size of the current WAL file as of the
+  // last WriteToWAL() into it; 0 until then, and always 0 without
+  // blob_direct_write_v2. Same synchronization as wal_empty_.
+  uint64_t cur_wal_file_size_ = 0;
+
   // Protected by wal_write_mutex_.
   bool wal_dir_synced_ = false;
 
@@ -4298,7 +4575,7 @@ class DBImpl : public DB
 
   // If this is non-empty, we need to delete these log files in background
   // threads. Protected by wal_write_mutex_.
-  autovector<log::Writer*> wals_to_free_;
+  autovector<WalWriter*> wals_to_free_;
 
   // Written with mutex_ held. Read without mutex_ when creating a snapshot.
   std::atomic<bool> is_snapshot_supported_{true};
@@ -4443,12 +4720,22 @@ class DBImpl : public DB
   // A map to store file numbers and filenames of the files to be purged
   std::unordered_map<uint64_t, PurgeFileInfo> purge_files_;
 
+  // Deduplicated former blog WAL file numbers deferred for rename by
+  // PurgeObsoleteFiles(..., /*schedule_only=*/true) or by background WAL
+  // writer closes, and drained by BackgroundCallPurge(). Entries are
+  // best-effort: a drained batch skipped when file deletions are disabled, on a
+  // rename failure, or at DB close is dropped rather than re-queued; the
+  // registry keeps the file in kPendingRename so it is rediscovered by the
+  // forced scan on EnableFileDeletions(), by a subsequent FindObsoleteFiles(),
+  // or by RollForwardBlogWalRenames() on reopen. Protected by mutex_.
+  UnorderedSet<uint64_t> blog_wals_to_rename_queue_;
+
   // A vector to store the file numbers that have been assigned to certain
   // JobContext. Current implementation tracks table and blob files only.
   std::unordered_set<uint64_t> files_grabbed_for_purge_;
 
   // A queue to store log writers to close. Protected by db mutex_.
-  std::deque<log::Writer*> wals_to_free_queue_;
+  std::deque<WalWriter*> wals_to_free_queue_;
 
   std::deque<SuperVersion*> superversions_to_free_queue_;
 
@@ -4570,6 +4857,18 @@ class DBImpl : public DB
   // completely disabled for the DB.
   std::atomic<uint32_t> blob_direct_write_cf_count_{0};
 
+  // blob_direct_write_v2: smallest min_blob_size of the live column families
+  // with enable_blob_files, or the maximum value when none separates values.
+  // A lower bound used to pick writes that may have values to separate; see
+  // UpdateBlogBlobColumnFamilyState().
+  std::atomic<uint64_t> blog_blob_min_size_{
+      std::numeric_limits<uint64_t>::max()};
+  // blob_direct_write_v2: whether a live column family with enable_blob_files
+  // has a blob_compression_type, so that a new blog WAL file may hold
+  // compressed blob records and declares the built-in compression manager.
+  // See UpdateBlogBlobColumnFamilyState().
+  std::atomic<bool> blog_blob_compression_{false};
+
   // if an attempt was made to flush all column families that
   // the oldest log depends on but uncommitted data in the oldest
   // log prevents the log from being released.
@@ -4610,6 +4909,13 @@ class DBImpl : public DB
   // needs it and how it uses it.
   std::atomic<uint64_t> ingestion_state_counter_{0};
 
+  // Renames of former WALs to blob files in progress (RenameFormerBlogWals()),
+  // which DisableFileDeletions() and CloseHelper() wait for.
+  int renames_in_flight_ = 0;
+  // Set by CloseHelper() before UntrackDataFiles() to fence off any further
+  // blog WAL renames (and their SstFileManager::OnAddFile() accounting) for
+  // the rest of DB teardown. Protected by mutex_.
+  bool close_disable_blog_renames_ = false;
   WalManager wal_manager_;
 
   // A value of > 0 temporarily disables scheduling of background work
@@ -4704,6 +5010,8 @@ class DBImpl : public DB
 
   bool wal_in_db_path_ = false;
   std::atomic<uint64_t> max_total_wal_size_;
+  // mutable_db_options_.max_blog_wal_file_size, readable without mutex_.
+  RelaxedAtomic<uint64_t> max_blog_wal_file_size_{0};
 
   BlobFileCompletionCallback blob_callback_;
 

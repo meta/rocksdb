@@ -33,6 +33,8 @@
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
+#include "db/blog/blog_format.h"
+#include "db/blog_wal_writer.h"
 #include "db/builder.h"
 #include "db/coalescing_iterator.h"
 #include "db/compaction/compaction_job.h"
@@ -49,7 +51,6 @@
 #include "db/import_column_family_job.h"
 #include "db/job_context.h"
 #include "db/log_reader.h"
-#include "db/log_writer.h"
 #include "db/malloc_stats.h"
 #include "db/memtable.h"
 #include "db/memtable_list.h"
@@ -324,6 +325,7 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
       table_cache_.get(), write_buffer_manager_, &write_controller_,
       &block_cache_tracer_, io_tracer_, db_id_, db_session_id_,
       options.daily_offpeak_time_utc, &error_handler_, read_only));
+  versions_->SetBlogFileRegistry(&blog_file_registry_);
   versions_->GetColumnFamilySet()->SetFlushInitiator(
       wbm_flush_initiator_.get());
   column_family_memtables_.reset(
@@ -343,6 +345,8 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
 
   max_total_wal_size_.store(mutable_db_options_.max_total_wal_size,
                             std::memory_order_relaxed);
+  max_blog_wal_file_size_.StoreRelaxed(
+      mutable_db_options_.max_blog_wal_file_size);
   if (write_buffer_manager_) {
     wbm_stall_.reset(new WBMStallInterface());
   }
@@ -952,6 +956,55 @@ Status DBImpl::MaybeReleaseTimestampedSnapshotsAndCheck() {
 void DBImpl::UntrackDataFiles() {
   TrackOrUntrackFiles(/*existing_data_files=*/{},
                       /*track=*/false);
+  if (blog_file_registry_.HasEverRegisteredBlogFile()) {
+    // TrackOrUntrackFiles() enumerates files from current ColumnFamilyMetaData,
+    // which omits renamed (N.blob) former blog WALs held only by memtables or
+    // retired during close after being renamed. Query the registry without
+    // consuming retired_ so close-time debug cache verification still sees
+    // registered blog files; OnUntrackFile() is idempotent for files already
+    // untracked above.
+    SstFileManagerImpl* const sfm = static_cast_with_check<SstFileManagerImpl>(
+        immutable_db_options_.sst_file_manager.get());
+    assert(sfm);
+    const std::string& wal_dir = immutable_db_options_.GetWalDir();
+    for (uint64_t file_number : blog_file_registry_.GetRenamedBlogFiles()) {
+      sfm->OnUntrackFile(BlobFileName(wal_dir, file_number))
+          .PermitUncheckedError();
+    }
+  }
+}
+
+void DBImpl::UpdateBlogBlobColumnFamilyState() {
+  mutex_.AssertHeld();
+  if (!immutable_db_options_.blob_direct_write_v2) {
+    return;
+  }
+  uint64_t min_blob_size = std::numeric_limits<uint64_t>::max();
+  bool blob_compression = false;
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    const MutableCFOptions& options = cfd->GetLatestMutableCFOptions();
+    if (options.enable_blob_files) {
+      min_blob_size = std::min(min_blob_size, options.min_blob_size);
+      blob_compression |= options.blob_compression_type != kNoCompression;
+    }
+  }
+  blog_blob_min_size_.store(min_blob_size, std::memory_order_relaxed);
+  blog_blob_compression_.store(blob_compression, std::memory_order_relaxed);
+}
+
+BlogFileRegistry::FileInfo DBImpl::CreatedBlogFileInfo(
+    const WalWriter& writer) {
+  const BlogFileHeader& header =
+      static_cast_with_check<const BlogWalWriter>(&writer)->header();
+  BlogFileRegistry::FileInfo info;
+  info.schema_version = header.schema_version;
+  info.file_identity.assign(header.escape_sequence, kBlogEscapeSequenceSize);
+  info.blob_compression_compatibility_name =
+      writer.GetBlobCompressionCompatibilityName().ToString();
+  return info;
 }
 
 bool DBImpl::HasAnyBlobDirectWriteColumnFamily() {
@@ -1013,10 +1066,13 @@ void DBImpl::MaybeInitBlobDirectWriteColumnFamily(
       column_family_name, cf_options.blob_file_size,
       immutable_db_options_.use_fsync,
       cf_options.blob_file_writable_file_max_buffer_size,
-      cfd->blob_file_cache(), &blob_callback_, immutable_db_options_.listeners,
+      immutable_db_options_.use_blog_format_for_blobs,
+      immutable_db_options_.blog_checksum, cfd->blob_file_cache(),
+      &blob_callback_, immutable_db_options_.listeners,
       immutable_db_options_.file_checksum_gen_factory.get(),
       immutable_db_options_.checksum_handoff_file_types, io_tracer_, db_id_,
-      db_session_id_, immutable_db_options_.info_log.get());
+      db_session_id_, immutable_db_options_.db_host_id,
+      immutable_db_options_.info_log.get());
 
   cfd->SetBlobPartitionManager(std::move(mgr));
   RegisterBlobDirectWriteColumnFamily();
@@ -1287,7 +1343,7 @@ Status DBImpl::CloseHelper() {
   // Release any opened-but-unpublished WAL writer after the in-flight worker
   // has published its result. Clear the DB-owned async slot while holding
   // mutex_, but destroy the detached writer after dropping mutex_ because
-  // log::Writer / WritableFileWriter destruction can flush and close the file.
+  // WalWriter / WritableFileWriter destruction can flush and close the file.
   // The file itself can be left behind as an empty future WAL; recovery already
   // tolerates it and marks its file number used if observed.
   UnpublishedWAL unused_async_wal = std::move(async_wal_precreate_wal_);
@@ -1392,7 +1448,7 @@ Status DBImpl::CloseHelper() {
     }
     for (auto& log : logs_) {
       uint64_t log_number = log.writer->get_log_number();
-      Status s = log.ClearWriter();
+      Status s = log.ClearWriter(fs_.get());
       if (!s.ok()) {
         ROCKS_LOG_WARN(
             immutable_db_options_.info_log,
@@ -1410,6 +1466,16 @@ Status DBImpl::CloseHelper() {
 
   for (auto& txn_entry : recovered_transactions_) {
     delete txn_entry.second;
+  }
+
+  // Stop admitting new blog WAL renames and wait for any in-flight rename
+  // (through MarkRenamed() and SstFileManager::OnAddFile()) to finish before
+  // UntrackDataFiles() runs. Any unrenamed N.log files are rolled forward on
+  // the next DB::Open().
+  close_disable_blog_renames_ = true;
+  while (renames_in_flight_ > 0) {
+    TEST_SYNC_POINT("DBImpl::CloseHelper:WaitForBlogRenames");
+    bg_cv_.Wait();
   }
 
   // Return an unowned SstFileManager to a consistent state
@@ -1449,6 +1515,8 @@ Status DBImpl::CloseHelper() {
     TEST_SYNC_POINT("DBImpl::CloseHelper:FinalPurgeDrainWait");
     bg_cv_.Wait();
   }
+  assert(blog_wals_to_rename_queue_.empty());
+  assert(renames_in_flight_ == 0);
 
   // Table cache may have table handles holding blocks from the block cache.
   // We need to release them before the block cache is destroyed. The block
@@ -2181,6 +2249,8 @@ Status DBImpl::SetOptions(
         break;
       }
     }
+    // Also after a failure: the options already changed stay.
+    UpdateBlogBlobColumnFamilyState();
 
     if (s.ok()) {
       // Trigger possible flush/compactions. This has to be before we persist
@@ -2472,6 +2542,7 @@ Status DBImpl::SetDBOptions(
         max_total_wal_size_.store(new_options.max_total_wal_size,
                                   std::memory_order_release);
       }
+      max_blog_wal_file_size_.StoreRelaxed(new_options.max_blog_wal_file_size);
       if (s.ok()) {
         if (new_options.stats_persist_period_sec == 0) {
           s = periodic_task_scheduler_.Unregister(
@@ -2648,7 +2719,7 @@ Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
     // wal_write_mutex_ is held here. Inside DB::Open(), the DB mutex is held
     // too. So a test callback must take neither.
     TEST_SYNC_POINT("DBImpl::FlushWAL:BeforeWriteBuffer");
-    log::Writer* cur_log_writer = logs_.back().writer;
+    WalWriter* cur_log_writer = logs_.back().writer;
     // Another call can fail on this writer and set the WAL-failure mark
     // before it records its error. For example, another FlushWAL() call
     // (call A) fails its buffer write and sets the mark at once, under
@@ -2713,7 +2784,7 @@ Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
 
 bool DBImpl::WALBufferIsEmpty() {
   InstrumentedMutexLock l(&wal_write_mutex_);
-  log::Writer* cur_log_writer = logs_.back().writer;
+  WalWriter* cur_log_writer = logs_.back().writer;
   auto res = cur_log_writer->BufferIsEmpty();
   return res;
 }
@@ -2774,7 +2845,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                              const WriteOptions& write_options,
                              JobContext* job_context, VersionEdit* synced_wals,
                              bool retry_failed_wals) {
-  autovector<log::Writer*, 1> wals_to_sync;
+  autovector<WalWriter*, 1> wals_to_sync;
   bool need_wal_dir_sync;
   // Number of a WAL that was active at the start of call and maybe is by
   // the end of the call.
@@ -2835,11 +2906,11 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
   RecordTick(stats_, WAL_FILE_SYNCED);
   IOOptions opts;
   IOStatus io_s = WritableFileWriter::PrepareIOOptions(write_options, opts);
-  std::list<log::Writer*> wals_internally_closed;
+  std::list<WalWriter*> wals_internally_closed;
   uint64_t failed_wal_number = 0;
   bool failed_with_previous_error = false;
   if (io_s.ok()) {
-    for (log::Writer* log : wals_to_sync) {
+    for (WalWriter* log : wals_to_sync) {
       if (log->get_log_number() <=
           wal_recovery_cutoff_.load(std::memory_order_acquire)) {
         continue;
@@ -2861,7 +2932,7 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
         io_s = log->file()->Sync(opts, immutable_db_options_.use_fsync,
                                  &failed_with_previous_error);
       }
-      std::pair<log::Writer*, IOStatus*> wal_and_status(log, &io_s);
+      std::pair<WalWriter*, IOStatus*> wal_and_status(log, &io_s);
       TEST_SYNC_POINT_CALLBACK("DBImpl::SyncWalImpl:AfterSyncWAL",
                                &wal_and_status);
       if (!io_s.ok()) {
@@ -2928,10 +2999,13 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
   {
     InstrumentedMutexLock l(&wal_write_mutex_);
     for (auto* wal : wals_internally_closed) {
-      // We can only modify the state of log::Writer under the mutex
+      // We can only modify the state of WalWriter under the mutex
       bool was_closed = wal->PublishIfClosed();
       assert(was_closed);
       (void)was_closed;
+      if (blog_file_registry_.HasEverRegisteredBlogFile()) {
+        blog_file_registry_.MarkWriterClosed(wal->get_log_number());
+      }
     }
     if (io_s.ok()) {
       MarkLogsSynced(up_to_number, need_wal_dir_sync, synced_wals);
@@ -3076,10 +3150,13 @@ void DBImpl::MarkLogsSynced(uint64_t up_to, bool synced_dir,
       // (Probably not worth extra code and mutex release to opportunistically
       // close WALs that became eligible since last holding the mutex.
       // FindObsoleteFiles can take care of it.)
+      // FindObsoleteFiles() closes registered WALs, which may be renamed.
       if (wal.writer->file() == nullptr ||
           (immutable_db_options_.background_close_inactive_wals &&
            immutable_db_options_.recycle_log_file_num == 0 &&
-           wal.GetPreSyncSize() == wal.writer->file()->GetFlushedSize())) {
+           wal.GetPreSyncSize() == wal.writer->file()->GetFlushedSize() &&
+           !(blog_file_registry_.HasEverRegisteredBlogFile() &&
+             blog_file_registry_.IsBlogFile(wal.number)))) {
         // Fully synced
         wals_to_free_.push_back(wal.ReleaseWriter());
         it = logs_.erase(it);
@@ -3238,11 +3315,21 @@ void DBImpl::BackgroundCallPurge() {
 
   while (!wals_to_free_queue_.empty()) {
     assert(!wals_to_free_queue_.empty());
-    log::Writer* log_writer = *(wals_to_free_queue_.begin());
+    WalWriter* log_writer = *(wals_to_free_queue_.begin());
     wals_to_free_queue_.pop_front();
     mutex_.Unlock();
+    const uint64_t log_number = log_writer->get_log_number();
     delete log_writer;
+    // A registered blog WAL detached by WAL-write-error recovery can reach
+    // wals_to_free_queue_ still open; mark it closed and queue any pending
+    // rename for the loop below.
+    const bool pending_rename =
+        blog_file_registry_.HasEverRegisteredBlogFile() &&
+        blog_file_registry_.MarkWriterClosed(log_number);
     mutex_.Lock();
+    if (pending_rename && OwnTablesAndLogs() && !close_disable_blog_renames_) {
+      blog_wals_to_rename_queue_.insert(log_number);
+    }
   }
   while (!superversions_to_free_queue_.empty()) {
     assert(!superversions_to_free_queue_.empty());
@@ -3276,6 +3363,22 @@ void DBImpl::BackgroundCallPurge() {
       continue;
     }
     DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    mutex_.Lock();
+  }
+
+  while (!blog_wals_to_rename_queue_.empty()) {
+    if (close_disable_blog_renames_) {
+      blog_wals_to_rename_queue_.clear();
+      break;
+    }
+    {
+      UnorderedSet<uint64_t> local_set;
+      std::swap(local_set, blog_wals_to_rename_queue_);
+      mutex_.Unlock();
+      std::vector<uint64_t> renames(local_set.begin(), local_set.end());
+      std::sort(renames.begin(), renames.end());
+      RenameFormerBlogWalsAndCheckSpaceLimit(renames);
+    }
     mutex_.Lock();
   }
 
@@ -3789,7 +3892,7 @@ Status DBImpl::GetEntityLazyImpl(const ReadOptions& read_options,
 
   s = LazyWideColumnsHelper::Finalize(
       result, key, version, read_options, cfd->blob_file_cache(),
-      /*allow_write_path_fallback=*/cfd->blob_partition_manager() != nullptr,
+      /*allow_write_path_fallback=*/cfd->MayHaveWritePathBlobFiles(),
       same_file_reader, std::move(pin));
   if (!s.ok()) {
     result->Reset();
@@ -3830,7 +3933,7 @@ Status DBImpl::GetEntityLazyForBatch(const ReadOptions& read_options,
 
   s = LazyWideColumnsHelper::FinalizeInBatch(
       result, key, version, read_options, cfd->blob_file_cache(),
-      /*allow_write_path_fallback=*/cfd->blob_partition_manager() != nullptr,
+      /*allow_write_path_fallback=*/cfd->MayHaveWritePathBlobFiles(),
       same_file_reader);
   if (!s.ok()) {
     result->Reset();
@@ -4130,6 +4233,11 @@ Status DBImpl::ResolveDirectWriteWideColumns(const Slice& key,
         unresolved_columns[column_idx].value(), &blob_idx);
     if (!s.ok()) {
       return s;
+    }
+    if (blob_idx.IsSameFile()) {
+      // An entity of a table file with embedded blobs, read lazily: only that
+      // table file resolves its blob columns, later.
+      return Status::OK();
     }
 
     Slice resolved_value;
@@ -5681,6 +5789,7 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
       assert(cfd != nullptr);
       MaybeInitBlobDirectWriteColumnFamily(cfd, sanitized_cf_options,
                                            column_family_name);
+      cfd->SetBlogFileRegistry(&blog_file_registry_);
       InstallSuperVersionForConfigChange(cfd, &sv_context);
 
       if (!cfd->mem()->IsSnapshotSupported()) {
@@ -5692,7 +5801,12 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
           is_snapshot_supported_.store(false, std::memory_order_relaxed);
         });
       }
-
+      UpdateBlogBlobColumnFamilyState();
+    }
+    if (s.ok()) {
+      auto* cfd =
+          versions_->GetColumnFamilySet()->GetColumnFamily(column_family_name);
+      assert(cfd != nullptr);
       cfd->set_initialized();
 
       *handle = new ColumnFamilyHandleImpl(cfd, this, &mutex_);
@@ -5818,6 +5932,23 @@ Status DBImpl::DropColumnFamilies(
   return s;
 }
 
+void DBImpl::ProtectBlogFilesOfDroppedColumnFamily(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  // A dropped column family stops holding back WAL deletion, while
+  // iterators and old SuperVersions can still read its memtables. Their
+  // entries lie in WALs from its log number on. Done before the drop
+  // commits; if the drop fails, the references only last until the
+  // memtables are freed.
+  const uint64_t min_wal_number = cfd->GetLogNumber();
+  constexpr uint64_t kMaxWalNumber = std::numeric_limits<uint64_t>::max();
+  if (cfd->mem()->ReferencesBlogFiles()) {
+    cfd->mem()->ProtectBlogFiles(&blog_file_registry_, min_wal_number,
+                                 kMaxWalNumber);
+  }
+  cfd->imm()->ProtectBlogFilesOfUnflushedMemTables(
+      &blog_file_registry_, min_wal_number, kMaxWalNumber);
+}
+
 Status DBImpl::DropColumnFamilyImpl(ColumnFamilyHandle* column_family) {
   options_mutex_.AssertHeld();
 
@@ -5915,6 +6046,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
         }
       }
       if (s.ok()) {
+        ProtectBlogFilesOfDroppedColumnFamily(cfd);
         s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                    &mutex_, directories_.GetDbDir());
       }
@@ -5940,6 +6072,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       max_total_in_memory_state_ -=
           moptions.write_buffer_size * moptions.max_write_buffer_number;
       preserve_info.Combine(moptions);
+      UpdateBlogBlobColumnFamilyState();
     }
 
     if (!cf_support_snapshot) {
@@ -5983,7 +6116,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
     bg_cv_.SignalAll();
   }
 
-  if (preserve_info.IsEnabled()) {
+  if (s.ok() && preserve_info.IsEnabled()) {
     s = RegisterRecordSeqnoTimeWorker();
   }
 
@@ -7560,6 +7693,8 @@ Status DBImpl::GetUpdatesSince(SequenceNumber seq,
   if (seq > versions_->LastSequence()) {
     return Status::NotFound("Requested sequence not yet written in the db");
   }
+  // Values separated into blog-format WALs (blob_direct_write_v2) are
+  // delivered; a WAL renamed to a blob file has left the history.
   return wal_manager_.GetUpdatesSince(seq, iter, read_options, versions_.get());
 }
 
@@ -8162,10 +8297,12 @@ Status DestroyDB(const std::string& dbname, const Options& options,
           if (!del.ok() && result.ok()) {
             result = del;
           }
-        } else if (ParseFileName(file, &number, &type) && type == kWalFile) {
+        } else if (ParseFileName(file, &number, &type) &&
+                   (type == kWalFile || type == kBlobFile)) {
+          // Also the blob files that were WALs (blob_direct_write_v2).
           Status del = DeleteUnaccountedDBFile(
-              &soptions, LogFileName(soptions.wal_dir, number),
-              soptions.wal_dir, /*force_bg=*/false,
+              &soptions, soptions.wal_dir + "/" + file, soptions.wal_dir,
+              /*force_bg=*/false,
               /*force_fg=*/!wal_in_db_path, bucket);
           if (!del.ok() && result.ok()) {
             result = del;
@@ -8688,10 +8825,11 @@ Status DBImpl::GetLatestSequenceForKey(
   *seq = kMaxSequenceNumber;
   *found_record_for_key = false;
   std::optional<VersionBlobFetcher> memtable_blob_fetcher;
-  if (cfd->blob_partition_manager() != nullptr) {
-    memtable_blob_fetcher.emplace(sv->current, read_options,
-                                  cfd->blob_file_cache(),
-                                  /*allow_write_path_fallback=*/true);
+  if (cfd->MayHaveWritePathBlobFiles()) {
+    memtable_blob_fetcher.emplace(
+        sv->current, read_options, cfd->blob_file_cache(),
+        /*allow_write_path_fallback=*/true,
+        sv->current->GetMutableCFOptions().compression_manager.get());
   }
   const BlobFetcher* memtable_blob_fetcher_ptr =
       memtable_blob_fetcher ? &*memtable_blob_fetcher : nullptr;
@@ -10011,6 +10149,12 @@ Status DBImpl::VerifyChecksumInternal(const ReadOptions& read_options,
       for (const auto& meta : blob_files) {
         assert(meta);
 
+        // A promoted blog WAL file records no whole-file checksum; its records
+        // carry their own.
+        if (meta->IsBlogWalFile()) {
+          continue;
+        }
+
         const uint64_t blob_file_number = meta->GetBlobFileNumber();
 
         const std::string blob_file_name = BlobFileName(
@@ -10765,6 +10909,13 @@ void DBImpl::TrackOrUntrackFiles(
       // The BlobMetaData.blob_file_name may start with "/".
       if (!name.empty() && name[0] == kFilePathSeparator) {
         name = name.substr(1);
+      }
+      uint64_t number = 0;
+      FileType type = kTempFile;
+      if (ParseFileName(name, &number, &type) && type == kWalFile) {
+        // Still a WAL as well (blob_direct_write_v2); charged once renamed to
+        // a blob file.
+        continue;
       }
       // We're assuming that each blob file name exists in at most one of
       // the paths.

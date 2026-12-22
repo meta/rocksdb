@@ -39,7 +39,7 @@ struct FileMetaData;
 
 class VersionSet;
 class BlobFileAddition;
-class BlobFileGarbage;
+class BlobGarbageMeter;
 class SnapshotChecker;
 class TableCache;
 class TableBuilder;
@@ -66,6 +66,9 @@ void ExtractTimestampFromTableProperties(const TableProperties& tp,
 // @param column_family_name Name of the column family that is also identified
 //    by column_family_id, or empty string if unknown.
 // @param flush_stats treat flush as level 0 compaction in internal stats
+// @param blob_garbage_meter if not null, receives the blob references of
+//    every input entry as inflow and of every output entry as outflow, so
+//    the caller learns which blob references the output dropped.
 Status BuildTable(
     const std::string& dbname, VersionSet* versions,
     const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
@@ -89,7 +92,6 @@ Status BuildTable(
     Version* version = nullptr, uint64_t* memtable_payload_bytes = nullptr,
     uint64_t* memtable_garbage_bytes = nullptr,
     InternalStats::CompactionStats* flush_stats = nullptr,
-    std::vector<BlobFileGarbage>* blob_file_garbages = nullptr,
-    bool fast_sst_open = false);
+    BlobGarbageMeter* blob_garbage_meter = nullptr, bool fast_sst_open = false);
 
 }  // namespace ROCKSDB_NAMESPACE

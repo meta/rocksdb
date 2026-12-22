@@ -581,8 +581,8 @@ class SeqStringSource : public FSSequentialFile {
       offset_ += n;
       *result = Slice(scratch, n);
     } else {
-      return IOStatus::InvalidArgument(
-          "Attempt to read when it already reached eof.");
+      *result = Slice();
+      return IOStatus::OK();
     }
     (*read_count_)++;
     return IOStatus::OK();
@@ -1042,6 +1042,51 @@ struct DecompressorCustomAlg : public DecompressorWrapper {
   SmallEnumSet<CompressionType, kDisableCompressionOption> allowed_types_;
 };
 
+// A compression manager with its own CompatibilityName() that compresses
+// every block it is asked to compress through GetCompressor() (any type but
+// kNoCompression; SST blocks use the builtin compressors) with
+// CompressorCustomAlg<kCustomCompression8A>, and decompresses with
+// DecompressorCustomAlg. Data it compressed carries that custom type, so only
+// this manager can read it, and since its CompatibilityName() is not
+// registered, a reader finds it only through a configured instance.
+class CustomAlgCompressionManager : public CompressionManagerWrapper {
+ public:
+  explicit CustomAlgCompressionManager(std::string compatibility_name)
+      : CompressionManagerWrapper(GetBuiltinV2CompressionManager()),
+        compatibility_name_(std::move(compatibility_name)) {}
+
+  const char* Name() const override { return "CustomAlgCompressionManager"; }
+  const char* CompatibilityName() const override {
+    return compatibility_name_.c_str();
+  }
+  bool SupportsCompressionType(CompressionType type) const override {
+    return type == kCustomCompression8A ||
+           wrapped_->SupportsCompressionType(type);
+  }
+  std::unique_ptr<Compressor> GetCompressor(const CompressionOptions& opts,
+                                            CompressionType type) override {
+    if (type == kNoCompression) {
+      return wrapped_->GetCompressor(opts, type);
+    }
+    return std::make_unique<CompressorCustomAlg<kCustomCompression8A>>();
+  }
+  std::shared_ptr<Decompressor> GetDecompressor() override {
+    return std::make_shared<DecompressorCustomAlg>();
+  }
+  std::shared_ptr<Decompressor> GetDecompressorOptimizeFor(
+      CompressionType /*optimize_for_type*/) override {
+    return GetDecompressor();
+  }
+  std::shared_ptr<Decompressor> GetDecompressorForTypes(
+      const CompressionType* /*types_begin*/,
+      const CompressionType* /*types_end*/) override {
+    return GetDecompressor();
+  }
+
+ private:
+  const std::string compatibility_name_;
+};
+
 // Randomly initialize the given DBOptions
 void RandomInitDBOptions(DBOptions* db_opt, Random* rnd);
 
@@ -1216,6 +1261,18 @@ struct ReadOptionsNoIo : public ReadOptions {
 extern const ReadOptionsNoIo kReadOptionsNoIo;
 
 extern const std::string kUnitTestDbId;
+
+// Runs the tests that `gtest_filter` selects in a new process of this test
+// binary, with this process's environment without its gtest settings (the
+// GTEST_* variables, such as those of sharding) and with `env_var`
+// ("NAME=value") added, and waits for it. Returns OK if KillThisProcess()
+// ended it, NotSupported if child processes are not supported (only Linux
+// is), and an error otherwise.
+Status RunKilledTestsInChildProcess(const std::string& gtest_filter,
+                                    const std::string& env_var);
+
+// Terminates this process at once, as a crash would.
+[[noreturn]] void KillThisProcess();
 
 }  // namespace test
 }  // namespace ROCKSDB_NAMESPACE

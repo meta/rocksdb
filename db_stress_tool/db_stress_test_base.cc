@@ -4415,6 +4415,11 @@ bool StressTest::VerifyIterator(
   return false;
 }
 
+namespace {
+// BackupInfo::app_metadata of a backup created without log files.
+constexpr char kBackupWithoutLogFilesMetadata[] = "backup_log_files=false";
+}  // namespace
+
 Status StressTest::TestBackupRestore(
     ThreadState* thread, const std::vector<int>& rand_column_families,
     const std::vector<int64_t>& rand_keys) {
@@ -4479,6 +4484,10 @@ Status StressTest::TestBackupRestore(
         1 /* refill_period_us */));
   }
   backup_opts.current_temperatures_override_manifest = thread->rand.OneIn(2);
+  // Without WALs, the backup needs an atomic flush (below).
+  // With blob_direct_write_v2, the blog WALs that the flush records as
+  // blob files must still be backed up.
+  backup_opts.backup_log_files = !thread->rand.OneIn(4);
   std::ostringstream backup_opt_oss;
   backup_opt_oss << "share_table_files: " << backup_opts.share_table_files
                  << ", share_files_with_checksum: "
@@ -4493,7 +4502,8 @@ Status StressTest::TestBackupRestore(
                  << ", restore_rate_limiter: "
                  << backup_opts.restore_rate_limiter.get()
                  << ", current_temperatures_override_manifest: "
-                 << backup_opts.current_temperatures_override_manifest;
+                 << backup_opts.current_temperatures_override_manifest
+                 << ", backup_log_files: " << backup_opts.backup_log_files;
 
   std::ostringstream create_backup_opt_oss;
   std::ostringstream restore_opts_oss;
@@ -4533,6 +4543,13 @@ Status StressTest::TestBackupRestore(
       // lock and wait on a background operation (flush).
       create_opts.flush_before_backup = true;
     }
+    if (!backup_opts.backup_log_files) {
+      // Without WALs, the latest value of `key` must be in table and blob
+      // files, and no column family may still need a WAL: an atomic flush of
+      // all of them (see CreateBackupOptions::atomic_flush).
+      create_opts.flush_before_backup = true;
+      create_opts.atomic_flush = true;
+    }
     if (FLAGS_atomic_flush) {
       // When atomic flush is enabled for the DB, use it for backup too.
       // This ensures cross-CF consistency without needing WAL files.
@@ -4551,7 +4568,9 @@ Status StressTest::TestBackupRestore(
                           << ", background_thread_cpu_priority: "
                           << static_cast<int>(
                                  create_opts.background_thread_cpu_priority);
-    s = backup_engine->CreateNewBackup(create_opts, db_);
+    s = backup_engine->CreateNewBackupWithMetadata(
+        create_opts, db_,
+        backup_opts.backup_log_files ? "" : kBackupWithoutLogFilesMetadata);
     if (!s.ok()) {
       from = "BackupEngine::CreateNewBackup";
     }
@@ -4565,10 +4584,26 @@ Status StressTest::TestBackupRestore(
     }
   }
   std::vector<BackupInfo> backup_info;
+  // A backup without log files, this one or one that an earlier call left
+  // in backup_dir (a killed or failed run, or a persistent backup), is
+  // restored and opened with WAL tracking off (below); a read-only open
+  // cannot turn tracking off for a MANIFEST that tracks WALs.
+  bool all_backups_have_log_files = true;
+  if (s.ok()) {
+    backup_engine->GetBackupInfo(&backup_info,
+                                 /*include_file_details=*/false);
+    for (const BackupInfo& info : backup_info) {
+      if (info.app_metadata == kBackupWithoutLogFilesMetadata) {
+        all_backups_have_log_files = false;
+      }
+    }
+    backup_info.clear();
+  }
   // If inplace_not_restore, we verify the backup by opening it as a
   // read-only DB. If !inplace_not_restore, we restore it to a temporary
   // directory for verification.
-  bool inplace_not_restore = thread->rand.OneIn(3);
+  bool inplace_not_restore =
+      all_backups_have_log_files && thread->rand.OneIn(3);
   if (s.ok()) {
     backup_engine->GetBackupInfo(&backup_info,
                                  /*include_file_details*/ inplace_not_restore);
@@ -4591,16 +4626,19 @@ Status StressTest::TestBackupRestore(
   RestoreOptions restore_options;
   restore_options.keep_log_files = thread->rand.OneIn(2);
   restore_opts_oss << "keep_log_files: " << restore_options.keep_log_files;
+  const BackupInfo* restored_backup = nullptr;
   if (s.ok() && !inplace_not_restore) {
     if (count > 1) {
+      restored_backup = &backup_info[thread->rand.Uniform(count)];
       s = backup_engine->RestoreDBFromBackup(
-          restore_options, backup_info[thread->rand.Uniform(count)].backup_id,
-          restore_dir /* db_dir */, restore_dir /* wal_dir */);
+          restore_options, restored_backup->backup_id, restore_dir /* db_dir */,
+          restore_dir /* wal_dir */);
       if (!s.ok()) {
         from = "BackupEngine::RestoreDBFromBackup";
       }
     } else {
       from_latest = true;
+      restored_backup = &backup_info.front();
       s = backup_engine->RestoreDBFromLatestBackup(
           restore_options, restore_dir /* db_dir */, restore_dir /* wal_dir */);
       if (!s.ok()) {
@@ -4630,6 +4668,13 @@ Status StressTest::TestBackupRestore(
     s = PrepareOptionsForRestoredDB(&db_opt);
     if (!s.ok()) {
       from = "PrepareRestoredDBOptions in backup/restore";
+    }
+    if (restored_backup != nullptr &&
+        restored_backup->app_metadata == kBackupWithoutLogFilesMetadata) {
+      // The MANIFEST may still track WALs the backup left out, although the
+      // atomic flush put all their data in table and blob files.
+      db_opt.track_and_verify_wals_in_manifest = false;
+      db_opt.track_and_verify_wals = false;
     }
   }
   if (s.ok() && !FLAGS_use_txn && !FLAGS_use_blob_db) {
@@ -7463,6 +7508,32 @@ void InitializeOptionsFromFlags(
 
   options.wal_compression =
       StringToCompressionType(FLAGS_wal_compression.c_str());
+  options.use_blog_format_for_wals = FLAGS_use_blog_format_for_wals;
+  options.blog_wal_streaming_compression = FLAGS_blog_wal_streaming_compression;
+  options.blob_direct_write_v2 = FLAGS_blob_direct_write_v2;
+  options.max_blog_wal_file_size = FLAGS_max_blog_wal_file_size;
+  options.use_blog_format_for_blobs = FLAGS_use_blog_format_for_blobs;
+  // Parse blog_checksum from string. Use the options system for correct
+  // handling of all ChecksumType values.
+  {
+    ConfigOptions config_options;
+    config_options.ignore_unknown_options = true;
+    DBOptions tmp_opts;
+    GetDBOptionsFromString(config_options, tmp_opts,
+                           "blog_checksum=" + FLAGS_blog_checksum, &tmp_opts)
+        .PermitUncheckedError();
+    options.blog_checksum = tmp_opts.blog_checksum;
+  }
+  {
+    ConfigOptions config_options;
+    config_options.ignore_unknown_options = true;
+    DBOptions tmp_opts;
+    GetDBOptionsFromString(config_options, tmp_opts,
+                           "wal_recovery_mode=" + FLAGS_wal_recovery_mode,
+                           &tmp_opts)
+        .PermitUncheckedError();
+    options.wal_recovery_mode = tmp_opts.wal_recovery_mode;
+  }
 
   options.last_level_temperature =
       StringToTemperature(FLAGS_last_level_temperature.c_str());

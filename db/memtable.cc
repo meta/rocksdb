@@ -20,6 +20,7 @@
 
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_partition_manager.h"
+#include "db/blob/blog_file_registry.h"
 #include "db/dbformat.h"
 #include "db/kv_checksum.h"
 #include "db/merge_context.h"
@@ -188,6 +189,42 @@ void ReadOnlyMemTable::ReleaseProtectedSealedBlobFiles() {
   blob_partition_manager->UnprotectSealedBlobFileNumbers(
       protected_blob_file_numbers_);
   protected_blob_file_numbers_.clear();
+}
+
+UnorderedSet<uint64_t>* ReadOnlyMemTable::ProtectedBlogFileNumbers(
+    BlogFileRegistry* blog_file_registry) {
+  assert(blog_file_registry != nullptr);
+  if (protected_blog_files_ == nullptr) {
+    protected_blog_files_.reset(
+        new ProtectedBlogFiles{blog_file_registry, UnorderedSet<uint64_t>()});
+  }
+  assert(protected_blog_files_->registry == blog_file_registry);
+  return &protected_blog_files_->file_numbers;
+}
+
+void ReadOnlyMemTable::ProtectBlogFiles(BlogFileRegistry* blog_file_registry,
+                                        uint64_t min_file_number,
+                                        uint64_t max_file_number) {
+  blog_file_registry->RefBlogFilesInRange(
+      min_file_number, max_file_number,
+      ProtectedBlogFileNumbers(blog_file_registry));
+}
+
+void ReadOnlyMemTable::ProtectBlogFiles(
+    BlogFileRegistry* blog_file_registry,
+    const std::vector<uint64_t>& file_numbers) {
+  blog_file_registry->RefBlogFiles(
+      file_numbers, ProtectedBlogFileNumbers(blog_file_registry));
+}
+
+void ReadOnlyMemTable::ReleaseProtectedBlogFiles() {
+  if (protected_blog_files_ == nullptr) {
+    return;
+  }
+  for (uint64_t file_number : protected_blog_files_->file_numbers) {
+    protected_blog_files_->registry->UnrefBlogFile(file_number);
+  }
+  protected_blog_files_.reset();
 }
 
 MemTable::MemTable(const InternalKeyComparator& cmp,

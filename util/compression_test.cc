@@ -2030,6 +2030,54 @@ TEST_P(DBCompressionTestMaybeParallel, CompressionManagerCustomCompression) {
   // compression type
 }
 
+TEST_F(DBCompressionTest, ResolveDeclaredCompressionManager) {
+  const std::string builtin_name =
+      GetBuiltinV2CompressionManager()->CompatibilityName();
+  const std::string registered_name = UniqueName("ResolveRegistered");
+  ObjectLibrary::Default()->AddFactory<CompressionManager>(
+      registered_name,
+      [registered_name](const std::string& /*uri*/,
+                        std::unique_ptr<CompressionManager>* guard,
+                        std::string* /*errmsg*/) {
+        *guard = std::make_unique<test::CustomAlgCompressionManager>(
+            registered_name);
+        return guard->get();
+      });
+  const std::shared_ptr<CompressionManager> configured =
+      std::make_shared<test::CustomAlgCompressionManager>(registered_name);
+  const std::shared_ptr<CompressionManager> other =
+      std::make_shared<test::CustomAlgCompressionManager>(
+          UniqueName("ResolveOther"));
+  std::shared_ptr<CompressionManager> resolved;
+
+  // The configured manager of the declared name wins over one found by name.
+  ASSERT_OK(ResolveDeclaredCompressionManager(registered_name, configured.get(),
+                                              &resolved));
+  ASSERT_EQ(resolved, configured);
+
+  // Otherwise the configured manager's own resolution (here the built-in
+  // manager that `other` wraps, or the built-in manager for null), then by
+  // registered name.
+  ASSERT_OK(
+      ResolveDeclaredCompressionManager(builtin_name, other.get(), &resolved));
+  ASSERT_EQ(resolved, GetBuiltinV2CompressionManager());
+  ASSERT_OK(
+      ResolveDeclaredCompressionManager(builtin_name, nullptr, &resolved));
+  ASSERT_EQ(resolved, GetBuiltinV2CompressionManager());
+  ASSERT_OK(
+      ResolveDeclaredCompressionManager(registered_name, nullptr, &resolved));
+  ASSERT_NE(resolved, nullptr);
+  ASSERT_NE(resolved, configured);
+  ASSERT_EQ(resolved->CompatibilityName(), registered_name);
+
+  // Nothing resolves an unknown name.
+  const std::string unknown_name = UniqueName("ResolveUnknown");
+  Status s = ResolveDeclaredCompressionManager(unknown_name, configured.get(),
+                                               &resolved);
+  ASSERT_EQ(s.code(), Status::Code::kNotSupported) << s.ToString();
+  ASSERT_EQ(resolved, nullptr);
+}
+
 TEST_F(DBCompressionTest, FailWhenCompressionNotSupportedTest) {
   CompressionType compressions[] = {kZlibCompression, kBZip2Compression,
                                     kLZ4Compression, kLZ4HCCompression,

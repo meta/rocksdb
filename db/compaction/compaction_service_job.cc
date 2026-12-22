@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -226,6 +227,23 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
   const MutableCFOptions& mutable_cf_options = compaction->mutable_cf_options();
   const VersionStorageInfo* const storage_info =
       compaction->input_version()->storage_info();
+  // The input SSTs may reference any blob file numbered from the oldest one
+  // they record, as the input blob file list below says. A WAL-backed blob
+  // file (blob_direct_write_v2) among them changes name and lifetime by state
+  // that only this instance has, so such a compaction runs locally, before
+  // anything is sent.
+  const VersionStorageInfo::BlogWalBlobFiles& blog_wal_blob_files =
+      storage_info->GetBlogWalBlobFiles();
+  if (!blog_wal_blob_files.empty() &&
+      oldest_input_blob_file_number != kInvalidBlobFileNumber &&
+      blog_wal_blob_files.back().first >= oldest_input_blob_file_number) {
+    ROCKS_LOG_INFO(db_options_.info_log,
+                   "[%s] [JOB %d] Inputs may reference WAL-backed blob file "
+                   "#%" PRIu64 "; running the compaction locally",
+                   compaction->column_family_data()->GetName().c_str(), job_id_,
+                   blog_wal_blob_files.back().first);
+    return CompactionServiceJobStatus::kUseLocal;
+  }
   if (mutable_cf_options.enable_blob_garbage_collection) {
     const CompactionIterator::RealCompaction compaction_proxy(compaction);
     compaction_input.has_blob_gc_cutoff_file_number = true;
@@ -1153,7 +1171,10 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
 
   if (!compaction_result.blob_file_garbages.empty()) {
     BlobGarbageMeter* const garbage_meter =
-        current_outputs->CreateBlobGarbageMeter();
+        current_outputs->CreateBlobGarbageMeter(
+            db_options_.use_blog_format_for_blobs,
+            BlobGarbageMeter::CollectBlobFileSchemaVersions(
+                compaction->input_version()->storage_info()));
     for (const auto& garbage : compaction_result.blob_file_garbages) {
       garbage_meter->AddGarbage(garbage.GetBlobFileNumber(),
                                 garbage.GetGarbageBlobCount(),

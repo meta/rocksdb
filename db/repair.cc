@@ -23,6 +23,21 @@
 // based on their file name. Any file that cannot be identified by name will be
 // ignored.
 //
+// If a blog-format WAL holds any blob record (blob_direct_write_v2), the
+// repair stops with NotSupported before it changes anything.
+//
+// It stops the same way at a blob file in the WAL directory whose header
+// declares the WAL role, which only a WAL renamed when its WAL role ended has,
+// however damaged its records are, or whose blog-format fixed header fails its
+// checksum, as such a WAL's may.
+//
+// Only the MANIFEST records which WALs flushes already wrote to tables,
+// keeping them as blob files, so without it such a file cannot be told from
+// one holding unflushed writes: converting it again would bring back values
+// that later writes overwrote or deleted, and moving it to "lost" would lose
+// the values its tables reference. Legacy-format WALs are repaired as without
+// the option.
+//
 // (b) Convert logs to table
 //
 // Every log file that is active is replayed. All sections of the file where the
@@ -59,8 +74,11 @@
 //   Store per-table metadata (smallest, largest, largest-seq#, ...)
 //   in the table's meta section to speed up ScanTable.
 
+#include <array>
 #include <cinttypes>
 
+#include "db/blog/blog_format.h"
+#include "db/blog_wal_reader.h"
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
@@ -70,8 +88,10 @@
 #include "db/table_cache.h"
 #include "db/version_builder.h"
 #include "db/version_edit.h"
+#include "db/wal_reader.h"
 #include "db/write_batch_internal.h"
 #include "file/filename.h"
+#include "file/sequence_file_reader.h"
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
 #include "options/cf_options.h"
@@ -206,6 +226,9 @@ class Repairer {
       return status;
     }
     status = FindFiles();
+    if (status.ok()) {
+      status = CheckNoBlogWalHoldsBlobRecords();
+    }
     DBImpl* db_impl = nullptr;
     if (status.ok()) {
       // Discard older manifests and start a fresh one
@@ -344,6 +367,137 @@ class Repairer {
     return Status::OK();
   }
 
+  // Returns NotSupported naming the first WAL that holds a blob record (see
+  // the file comment), or an error reading one.
+  Status CheckNoBlogWalHoldsBlobRecords() {
+    const std::string& wal_dir = immutable_db_options_.GetWalDir();
+    const std::shared_ptr<FileSystem>& fs = env_->GetFileSystem();
+    std::vector<std::string> wal_dir_filenames;
+    Status list_s = env_->GetChildren(wal_dir, &wal_dir_filenames);
+    if (!list_s.ok()) {
+      return list_s;
+    }
+    for (const std::string& child : wal_dir_filenames) {
+      uint64_t number = 0;
+      FileType type;
+      if (!ParseFileName(child, &number, &type) || type != kBlobFile) {
+        continue;
+      }
+      // Renamed WALs are refused by their header, whatever their records.
+      // A damaged blog-format header may be one's.
+      const std::string fname = BlobFileName(wal_dir, number);
+      std::unique_ptr<SequentialFileReader> file;
+      Status s = SequentialFileReader::Create(
+          fs, fname, fs->OptimizeForLogRead(file_options_), &file,
+          nullptr /* dbg */, nullptr /* rate limiter */);
+      std::array<char, kBlogFileFixedHeaderSize> scratch{};
+      Slice header;
+      if (s.ok()) {
+        s = file->Read(scratch.size(), &header, scratch.data(), Env::IO_TOTAL);
+      }
+      if (!s.ok()) {
+        return s;
+      }
+      if (!BlogFileHeader::IsBlogFormat(header.data(), header.size())) {
+        continue;
+      }
+      if (header.size() < kBlogFileFixedHeaderSize ||
+          !BlogFileHeader::VerifyFixedHeaderChecksum(header.data()).ok()) {
+        return Status::NotSupported(
+            "RepairDB does not support a blog-format blob file in the WAL "
+            "directory whose header is damaged, as a WAL renamed to a blob "
+            "file (blob_direct_write_v2) may be",
+            fname);
+      }
+      if (BlogFileHeader::FixedHeaderIsWal(header.data())) {
+        return Status::NotSupported(
+            "RepairDB does not support a WAL renamed to a blob file "
+            "(blob_direct_write_v2)",
+            fname);
+      }
+    }
+    for (uint64_t number : logs_) {
+      // As in ConvertLogFilesToTables().
+      const std::string fname = LogFileName(wal_dir, number);
+      bool has_blob_records = false;
+      Status s = BlogWalHasBlobRecords(fname, number, &has_blob_records);
+      if (!s.ok()) {
+        return s;
+      }
+      if (has_blob_records) {
+        return Status::NotSupported(
+            "RepairDB does not support a WAL holding blob records "
+            "(blob_direct_write_v2)",
+            fname);
+      }
+    }
+    return Status::OK();
+  }
+
+  // Sets `*has_blob_records` to whether WAL `fname` holds a blob or blob
+  // preamble record, or a batch referencing blob records in it. Only a
+  // blog-format WAL can; for one, reads the records ConvertLogToTable() would
+  // read. A legacy-format WAL is left to ConvertLogToTable() unread.
+  Status BlogWalHasBlobRecords(const std::string& fname, uint64_t number,
+                               bool* has_blob_records) {
+    // Corruption is skipped as in ConvertLogToTable(); other errors are kept.
+    struct ReadErrorReporter : public log::Reader::Reporter {
+      Status read_error;
+      void Corruption(size_t /*bytes*/, const Status& s,
+                      uint64_t /*log_number*/ = kMaxSequenceNumber) override {
+        Keep(s);
+      }
+      void ToleratedCorruption(
+          size_t /*bytes*/, const Status& s,
+          uint64_t /*log_number*/ = kMaxSequenceNumber) override {
+        Keep(s);
+      }
+      void Keep(const Status& s) {
+        if (!s.IsCorruption() && read_error.ok()) {
+          read_error = s;
+        }
+      }
+    };
+
+    *has_blob_records = false;
+    const std::shared_ptr<FileSystem>& fs = env_->GetFileSystem();
+    const FileOptions log_file_options = fs->OptimizeForLogRead(file_options_);
+    bool is_blog = false;
+    Status s = IsBlogFormatWalFile(fs, fname, log_file_options, &is_blog);
+    if (!s.ok() || !is_blog) {
+      return s;
+    }
+    std::unique_ptr<SequentialFileReader> file_reader;
+    s = SequentialFileReader::Create(fs, fname, log_file_options, &file_reader,
+                                     nullptr /* dbg */,
+                                     nullptr /* rate limiter */);
+    if (!s.ok()) {
+      return s;
+    }
+    ReadErrorReporter reporter;
+    std::unique_ptr<WalReaderOpenState> pending_open;
+    std::unique_ptr<WalReader> reader = NewWalReader(
+        db_options_.info_log, std::move(file_reader), &reporter,
+        true /*enable checksum*/, number, /*track_and_verify_wals=*/false,
+        /*stop_replay_for_corruption=*/false,
+        std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
+        /*buffered=*/false, &pending_open);
+    if (reader != nullptr) {
+      Slice record;
+      std::string scratch;
+      bool more = true;
+      while (more && !*has_blob_records) {
+        more = reader->ReadRecord(&record, &scratch,
+                                  WALRecoveryMode::kSkipAnyCorruptedRecords);
+        // Either check alone misses a WAL whose blob records, or whose
+        // referencing batches, were all lost.
+        *has_blob_records = reader->HasReadBlobRecords() ||
+                            (more && BatchReferencesWal(record, number));
+      }
+    }
+    return reporter.read_error;
+  }
+
   void ConvertLogFilesToTables() {
     const auto& wal_dir = immutable_db_options_.GetWalDir();
     for (size_t i = 0; i < logs_.size(); i++) {
@@ -372,15 +526,30 @@ class Repairer {
                         log_number == kMaxSequenceNumber ? lognum : log_number,
                         static_cast<int>(bytes), s.ToString().c_str());
       }
+      void ToleratedCorruption(
+          size_t bytes, const Status& s,
+          uint64_t log_number = kMaxSequenceNumber) override {
+        ROCKS_LOG_WARN(info_log,
+                       "Log #%" PRIu64 ": dropping %d bytes (tolerated); %s",
+                       log_number == kMaxSequenceNumber ? lognum : log_number,
+                       static_cast<int>(bytes), s.ToString().c_str());
+      }
     };
 
     // Open the log file
     std::string logname = LogFileName(wal_dir, log);
     const auto& fs = env_->GetFileSystem();
+    const FileOptions log_file_options = fs->OptimizeForLogRead(file_options_);
+    bool is_blog_wal = false;
+    Status status =
+        IsBlogFormatWalFile(fs, logname, log_file_options, &is_blog_wal);
+    if (!status.ok()) {
+      return status;
+    }
     std::unique_ptr<SequentialFileReader> lfile_reader;
-    Status status = SequentialFileReader::Create(
-        fs, logname, fs->OptimizeForLogRead(file_options_), &lfile_reader,
-        nullptr /* dbg */, nullptr /* rate limiter */);
+    status = SequentialFileReader::Create(fs, logname, log_file_options,
+                                          &lfile_reader, nullptr /* dbg */,
+                                          nullptr /* rate limiter */);
     if (!status.ok()) {
       return status;
     }
@@ -394,8 +563,13 @@ class Repairer {
     // corruptions cause entire commits to be skipped instead of
     // propagating bad information (like overly large sequence
     // numbers).
-    log::Reader reader(db_options_.info_log, std::move(lfile_reader), &reporter,
-                       true /*enable checksum*/, log);
+    std::unique_ptr<WalReaderOpenState> pending_open;
+    std::unique_ptr<WalReader> reader = NewWalReader(
+        db_options_.info_log, std::move(lfile_reader), &reporter,
+        true /*enable checksum*/, log, /*track_and_verify_wals=*/false,
+        /*stop_replay_for_corruption=*/false,
+        std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
+        /*buffered=*/false, &pending_open);
 
     // Initialize per-column family memtables
     for (auto* cfd : *vset_.GetColumnFamilySet()) {
@@ -410,8 +584,13 @@ class Repairer {
     Slice record;
     WriteBatch batch;
 
+    // See "WAL Recovery Modes" in wiki/blog_format_spec.html for why the
+    // formats need different modes to recover past corrupted records.
+    const WALRecoveryMode read_mode =
+        is_blog_wal ? WALRecoveryMode::kSkipAnyCorruptedRecords
+                    : WALRecoveryMode::kTolerateCorruptedTailRecords;
     int counter = 0;
-    while (reader.ReadRecord(&record, &scratch)) {
+    while (reader && reader->ReadRecord(&record, &scratch, read_mode)) {
       if (record.size() < WriteBatchInternal::kHeader) {
         reporter.Corruption(record.size(),
                             Status::Corruption("log record too small"));
@@ -420,7 +599,7 @@ class Repairer {
       Status record_status = WriteBatchInternal::SetContents(&batch, record);
       if (record_status.ok()) {
         const UnorderedMap<uint32_t, size_t>& record_ts_sz =
-            reader.GetRecordedTimestampSize();
+            reader->GetRecordedTimestampSize();
         // Use same value for `seq_per_batch` and `batch_per_txn` as
         // WriteBatchInternal::InsertInto does below.
         record_status = HandleWriteBatchTimestampSizeDifference(

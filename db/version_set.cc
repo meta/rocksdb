@@ -2477,12 +2477,20 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
   for (const auto& meta : vstorage->GetBlobFiles()) {
     assert(meta);
 
+    // A blog WAL file stays in wal_dir, under its current name.
+    const bool blog_wal_file = meta->IsBlogWalFile();
+    const BlogFileRegistry* const blog_file_registry =
+        blog_wal_file ? vset_->blog_file_registry() : nullptr;
     cf_meta->blob_files.emplace_back(
-        meta->GetBlobFileNumber(), BlobFileName("", meta->GetBlobFileNumber()),
-        ioptions.cf_paths.front().path, meta->GetBlobFileSize(),
-        meta->GetTotalBlobCount(), meta->GetTotalBlobBytes(),
-        meta->GetGarbageBlobCount(), meta->GetGarbageBlobBytes(),
-        meta->GetChecksumMethod(), meta->GetChecksumValue());
+        meta->GetBlobFileNumber(),
+        blog_file_registry != nullptr
+            ? blog_file_registry->GetPath("", meta->GetBlobFileNumber())
+            : BlobFileName("", meta->GetBlobFileNumber()),
+        blog_wal_file ? ioptions.GetWalDir() : ioptions.cf_paths.front().path,
+        meta->GetBlobFileSize(), meta->GetTotalBlobCount(),
+        meta->GetTotalBlobBytes(), meta->GetGarbageBlobCount(),
+        meta->GetGarbageBlobBytes(), meta->GetChecksumMethod(),
+        meta->GetChecksumValue());
     ++cf_meta->blob_file_count;
     cf_meta->blob_file_size += meta->GetBlobFileSize();
   }
@@ -3054,7 +3062,8 @@ Status Version::GetBlob(const ReadOptions& read_options, const Slice& user_key,
                                    blob_file_meta->GetChecksumValue(),
                                    blob_file_meta->GetChecksumMethod()};
   const Status s = blob_source_->GetBlob(
-      read_options, user_key, blob_file, blob_index.offset(),
+      read_options, user_key, mutable_cf_options_.compression_manager.get(),
+      blob_file, blob_file_meta->GetSharedMeta().get(), blob_index.offset(),
       blob_file_meta->GetBlobFileSize(), blob_index.size(),
       blob_index.compression(), prefetch_buffer, value, bytes_read);
 
@@ -3093,7 +3102,8 @@ Status Version::GetBlobRange(const ReadOptions& read_options,
                                    blob_file_meta->GetChecksumValue(),
                                    blob_file_meta->GetChecksumMethod()};
   return blob_source_->GetBlobRange(
-      read_options, user_key, blob_file, blob_index.offset(),
+      read_options, user_key, mutable_cf_options_.compression_manager.get(),
+      blob_file, blob_file_meta->GetSharedMeta().get(), blob_index.offset(),
       blob_file_meta->GetBlobFileSize(), blob_index.size(),
       blob_index.compression(), range_offset, range_length, value, bytes_read);
 }
@@ -3116,6 +3126,12 @@ void Version::MultiGetBlobLazy(const ReadOptions& read_options,
   autovector<BlobFileRangeReadRequests> range_reqs;
   std::unordered_map<uint64_t, size_t> whole_idx;
   std::unordered_map<uint64_t, size_t> range_idx;
+  // Owns the metadata borrowed by the whole-value per-file tuples below for
+  // the duration of the MultiGetBlob call.
+  std::vector<std::shared_ptr<BlobFileMetaData>> whole_metadatas;
+  // Owns the metadata borrowed by the range per-file tuples below for the
+  // duration of the MultiGetBlobRange call.
+  std::vector<std::shared_ptr<BlobFileMetaData>> range_metadatas;
 
   for (auto& req : reqs) {
     assert(req.user_key);
@@ -3158,8 +3174,10 @@ void Version::MultiGetBlobLazy(const ReadOptions& read_options,
       } else {
         idx = whole_reqs.size();  // no batch yet for this file, or it is full
         whole_idx[file_number] = idx;
+        whole_metadatas.push_back(blob_file_meta);
         whole_reqs.emplace_back(blob_file, file_size,
-                                autovector<BlobReadRequest>());
+                                autovector<BlobReadRequest>(),
+                                whole_metadatas.back()->GetSharedMeta().get());
       }
       std::get<2>(whole_reqs[idx])
           .emplace_back(*req.user_key, blob_index.offset(), blob_index.size(),
@@ -3181,8 +3199,10 @@ void Version::MultiGetBlobLazy(const ReadOptions& read_options,
       } else {
         idx = range_reqs.size();  // no batch yet for this file, or it is full
         range_idx[file_number] = idx;
+        range_metadatas.push_back(blob_file_meta);
         range_reqs.emplace_back(blob_file, file_size,
-                                autovector<BlobRangeReadRequest>());
+                                autovector<BlobRangeReadRequest>(),
+                                range_metadatas.back()->GetSharedMeta().get());
       }
       std::get<2>(range_reqs[idx])
           .emplace_back(*req.user_key, blob_index.offset(), blob_index.size(),
@@ -3193,12 +3213,14 @@ void Version::MultiGetBlobLazy(const ReadOptions& read_options,
 
   // Resolve every batch; BlobSource issues one coalesced MultiRead per batch.
   if (!whole_reqs.empty()) {
-    blob_source_->MultiGetBlob(read_options, whole_reqs,
-                               /*bytes_read=*/nullptr);
+    blob_source_->MultiGetBlob(
+        read_options, mutable_cf_options_.compression_manager.get(), whole_reqs,
+        /*bytes_read=*/nullptr);
   }
   if (!range_reqs.empty()) {
-    blob_source_->MultiGetBlobRange(read_options, range_reqs,
-                                    /*bytes_read=*/nullptr);
+    blob_source_->MultiGetBlobRange(
+        read_options, mutable_cf_options_.compression_manager.get(), range_reqs,
+        /*bytes_read=*/nullptr);
   }
 }
 
@@ -3208,6 +3230,9 @@ void Version::MultiGetBlob(
   assert(!blob_ctxs.empty());
 
   autovector<BlobFileReadRequests> blob_reqs;
+  // Owns the metadata borrowed by the per-file tuples below for the duration
+  // of the MultiGetBlob call.
+  std::vector<std::shared_ptr<BlobFileMetaData>> blob_metadatas;
 
   for (auto& ctx : blob_ctxs) {
     const auto file_number = ctx.first;
@@ -3249,17 +3274,21 @@ void Version::MultiGetBlob(
           &blob.result, key_context->s);
     }
     if (blob_reqs_in_file.size() > 0) {
+      assert(blob_file_meta);
       const auto file_size = blob_file_meta->GetBlobFileSize();
       const BlobFileOpenInfo blob_file{file_number,
                                        blob_file_meta->GetChecksumValue(),
                                        blob_file_meta->GetChecksumMethod()};
-      blob_reqs.emplace_back(blob_file, file_size, blob_reqs_in_file);
+      blob_metadatas.push_back(blob_file_meta);
+      blob_reqs.emplace_back(blob_file, file_size, blob_reqs_in_file,
+                             blob_metadatas.back()->GetSharedMeta().get());
     }
   }
 
   if (blob_reqs.size() > 0) {
-    blob_source_->MultiGetBlob(read_options, blob_reqs,
-                               /*bytes_read=*/nullptr);
+    blob_source_->MultiGetBlob(
+        read_options, mutable_cf_options_.compression_manager.get(), blob_reqs,
+        /*bytes_read=*/nullptr);
   }
 
   for (auto& ctx : blob_ctxs) {
@@ -4512,6 +4541,10 @@ void VersionStorageInfo::AddBlobFile(
          (blob_files_.back() && blob_files_.back()->GetBlobFileNumber() <
                                     blob_file_meta->GetBlobFileNumber()));
 
+  if (blob_file_meta->IsBlogWalFile()) {
+    blog_wal_blob_files_.emplace_back(blob_file_meta->GetBlobFileNumber(),
+                                      blob_file_meta->GetBlobFileSize());
+  }
   blob_files_.emplace_back(std::move(blob_file_meta));
 }
 
@@ -6029,6 +6062,8 @@ Status VersionSet::Close(FSDirectory* db_dir, InstrumentedMutex* mu) {
 VersionSet::~VersionSet() {
   // Must clean up column families to make all files "obsolete"
   column_family_set_.reset();
+  assert(current_blog_wal_blob_files_.empty());
+  assert(duplicate_blog_wal_blob_files_ == 0);
 
   for (auto& file : obsolete_files_) {
     // NOTE: DB is shutting down, so file is probably not obsolete, just
@@ -6096,6 +6131,7 @@ void VersionSet::Reset() {
   options_file_number_ = 0;
   options_file_size_ = 0;
   has_committed_options_file_number_ = false;
+  blog_wals_may_exist_ = false;
   pending_manifest_file_number_ = 0;
   last_sequence_.store(0);
   last_allocated_sequence_.store(0);
@@ -6216,18 +6252,83 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   assert(v->refs_ == 0);
   Version* current = column_family_data->current();
   assert(v != current);
+  VersionStorageInfo::BlogWalBlobFileChanges* const changes =
+      v->storage_info()->GetBlogWalBlobFileChanges();
+  if (current != nullptr && changes->base == current->storage_info()) {
+    SwitchCurrentBlogWalBlobFiles(changes->removed, changes->added);
+  } else {
+    SwitchCurrentBlogWalBlobFiles(
+        current != nullptr ? current->storage_info()->GetBlogWalBlobFiles()
+                           : VersionStorageInfo::BlogWalBlobFiles(),
+        v->storage_info()->GetBlogWalBlobFiles());
+  }
+  *changes = VersionStorageInfo::BlogWalBlobFileChanges();
   if (current != nullptr) {
     assert(current->refs_ > 0);
     current->Unref();
   }
   column_family_data->SetCurrent(v);
   v->Ref();
+  assert(CurrentBlogWalBlobFilesMatch());
 
   // Append to linked list
   v->prev_ = column_family_data->dummy_versions()->prev_;
   v->next_ = column_family_data->dummy_versions();
   v->prev_->next_ = v;
   v->next_->prev_ = v;
+}
+
+void VersionSet::SwitchCurrentBlogWalBlobFiles(
+    const VersionStorageInfo::BlogWalBlobFiles& removed,
+    const VersionStorageInfo::BlogWalBlobFiles& added) {
+  size_t i = 0;
+  size_t j = 0;
+  while (i < removed.size() || j < added.size()) {
+    TEST_SYNC_POINT("VersionSet::SwitchCurrentBlogWalBlobFiles:File");
+    if (j == added.size() ||
+        (i < removed.size() && removed[i].first < added[j].first)) {
+      const UnorderedMap<uint64_t, uint32_t>::iterator it =
+          current_blog_wal_blob_files_.find(removed[i].first);
+      assert(it != current_blog_wal_blob_files_.end());
+      if (--it->second == 0) {
+        current_blog_wal_blob_files_.erase(it);
+      } else {
+        --duplicate_blog_wal_blob_files_;
+        duplicate_blog_wal_blob_file_bytes_ -= removed[i].second;
+      }
+      ++i;
+    } else if (i == removed.size() || added[j].first < removed[i].first) {
+      if (++current_blog_wal_blob_files_[added[j].first] > 1) {
+        ++duplicate_blog_wal_blob_files_;
+        duplicate_blog_wal_blob_file_bytes_ += added[j].second;
+      }
+      ++j;
+    } else {
+      ++i;
+      ++j;
+    }
+  }
+}
+
+bool VersionSet::CurrentBlogWalBlobFilesMatch() {
+  UnorderedMap<uint64_t, uint32_t> files;
+  uint64_t duplicates = 0;
+  uint64_t duplicate_bytes = 0;
+  for (ColumnFamilyData* cfd : *column_family_set_) {
+    if (cfd->current() == nullptr) {
+      continue;
+    }
+    for (const std::pair<uint64_t, uint64_t>& file :
+         cfd->current()->storage_info()->GetBlogWalBlobFiles()) {
+      if (++files[file.first] > 1) {
+        ++duplicates;
+        duplicate_bytes += file.second;
+      }
+    }
+  }
+  return files == current_blog_wal_blob_files_ &&
+         duplicates == duplicate_blog_wal_blob_files_ &&
+         duplicate_bytes == duplicate_blog_wal_blob_file_bytes_;
 }
 
 Status VersionSet::ProcessManifestWrites(
@@ -6869,6 +6970,9 @@ Status VersionSet::ProcessManifestWrites(
         if (edit->HasNextFile()) {
           committed_next_file_number_ =
               std::max(committed_next_file_number_, edit->GetNextFile());
+        }
+        if (edit->HasBlogWalsMayExist()) {
+          blog_wals_may_exist_ = true;
         }
       }
       assert(max_last_sequence >= descriptor_last_sequence_);
@@ -8501,6 +8605,20 @@ Status VersionSet::WriteCurrentStateToManifest(
     }
   }
 
+  if (blog_wals_may_exist_) {
+    VersionEdit edit;
+    edit.SetBlogWalsMayExist();
+    std::string record;
+    if (!edit.EncodeTo(&record)) {
+      return Status::Corruption("Unable to Encode VersionEdit:" +
+                                edit.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
+
   // Save WALs.
   if (!wal_additions.GetWalAdditions().empty()) {
     TEST_SYNC_POINT_CALLBACK("VersionSet::WriteCurrentStateToManifest:SaveWal",
@@ -8594,9 +8712,17 @@ Status VersionSet::WriteCurrentStateToManifest(
 
         const uint64_t blob_file_number = meta->GetBlobFileNumber();
 
-        edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
-                         meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
-                         meta->GetChecksumValue());
+        BlobFileAddition blob_file_addition(
+            blob_file_number, meta->GetTotalBlobCount(),
+            meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
+            meta->GetChecksumValue(), meta->GetPhysicalBlobFileSize(),
+            meta->GetSchemaVersion(), meta->GetFileIdentity());
+        if (meta->IsBlogWalFile()) {
+          blob_file_addition.SetBlogWalFile(
+              meta->GetLogicalBodySize(),
+              meta->GetSharedMeta()->GetBlobCompressionCompatibilityName());
+        }
+        edit.AddBlobFile(std::move(blob_file_addition));
         if (meta->GetGarbageBlobCount() > 0) {
           edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
                                   meta->GetGarbageBlobBytes());

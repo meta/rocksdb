@@ -675,6 +675,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_blob_direct_write_partitions(obj) == 1);
   rocksdb_options_set_blob_direct_write_partitions(obj, 0);
   CheckCondition(rocksdb_options_get_blob_direct_write_partitions(obj) == 0);
+  rocksdb_options_set_blob_direct_write_v2(obj, 1);
+  CheckCondition(rocksdb_options_get_blob_direct_write_v2(obj) == 1);
+  rocksdb_options_set_blob_direct_write_v2(obj, 0);
+  CheckCondition(rocksdb_options_get_blob_direct_write_v2(obj) == 0);
   rocksdb_options_set_blob_file_writable_file_max_buffer_size(obj, 1);
   CheckCondition(
       rocksdb_options_get_blob_file_writable_file_max_buffer_size(obj) == 1);
@@ -685,6 +689,14 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_block_protection_bytes_per_key(obj) == 1);
   rocksdb_options_set_block_protection_bytes_per_key(obj, 0);
   CheckCondition(rocksdb_options_get_block_protection_bytes_per_key(obj) == 0);
+  rocksdb_options_set_blog_checksum(obj, 1);
+  CheckCondition(rocksdb_options_get_blog_checksum(obj) == 1);
+  rocksdb_options_set_blog_checksum(obj, 0);
+  CheckCondition(rocksdb_options_get_blog_checksum(obj) == 0);
+  rocksdb_options_set_blog_wal_streaming_compression(obj, 1);
+  CheckCondition(rocksdb_options_get_blog_wal_streaming_compression(obj) == 1);
+  rocksdb_options_set_blog_wal_streaming_compression(obj, 0);
+  CheckCondition(rocksdb_options_get_blog_wal_streaming_compression(obj) == 0);
   rocksdb_options_set_bottommost_file_compaction_delay(obj, 1);
   CheckCondition(rocksdb_options_get_bottommost_file_compaction_delay(obj) ==
                  1);
@@ -813,6 +825,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_max_bgerror_resume_count(obj) == 1);
   rocksdb_options_set_max_bgerror_resume_count(obj, 0);
   CheckCondition(rocksdb_options_get_max_bgerror_resume_count(obj) == 0);
+  rocksdb_options_set_max_blog_wal_file_size(obj, 1);
+  CheckCondition(rocksdb_options_get_max_blog_wal_file_size(obj) == 1);
+  rocksdb_options_set_max_blog_wal_file_size(obj, 0);
+  CheckCondition(rocksdb_options_get_max_blog_wal_file_size(obj) == 0);
   rocksdb_options_set_max_manifest_space_amp_pct(obj, 1);
   CheckCondition(rocksdb_options_get_max_manifest_space_amp_pct(obj) == 1);
   rocksdb_options_set_max_manifest_space_amp_pct(obj, 0);
@@ -951,6 +967,14 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_uncache_aggressiveness(obj) == 1);
   rocksdb_options_set_uncache_aggressiveness(obj, 0);
   CheckCondition(rocksdb_options_get_uncache_aggressiveness(obj) == 0);
+  rocksdb_options_set_use_blog_format_for_blobs(obj, 1);
+  CheckCondition(rocksdb_options_get_use_blog_format_for_blobs(obj) == 1);
+  rocksdb_options_set_use_blog_format_for_blobs(obj, 0);
+  CheckCondition(rocksdb_options_get_use_blog_format_for_blobs(obj) == 0);
+  rocksdb_options_set_use_blog_format_for_wals(obj, 1);
+  CheckCondition(rocksdb_options_get_use_blog_format_for_wals(obj) == 1);
+  rocksdb_options_set_use_blog_format_for_wals(obj, 0);
+  CheckCondition(rocksdb_options_get_use_blog_format_for_wals(obj) == 0);
   rocksdb_options_set_use_direct_io_for_compaction_reads(obj, 1);
   CheckCondition(rocksdb_options_get_use_direct_io_for_compaction_reads(obj) ==
                  1);

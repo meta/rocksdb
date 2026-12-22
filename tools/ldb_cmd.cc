@@ -37,6 +37,7 @@
 #include <version>
 
 #include "db/blob/blob_index.h"
+#include "db/blog_wal_reader.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
@@ -45,6 +46,7 @@
 #include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/version_util.h"
+#include "db/wal_reader.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
 #include "db/write_batch_internal.h"
@@ -3044,6 +3046,20 @@ struct StdErrReporter : public log::Reader::Reporter {
                   uint64_t /*log_number*/ = kMaxSequenceNumber) override {
     std::cerr << "Corruption detected in log file " << s.ToString() << "\n";
   }
+  void ToleratedCorruption(
+      size_t /*bytes*/, const Status& s,
+      uint64_t /*log_number*/ = kMaxSequenceNumber) override {
+    std::cerr << "Tolerated corruption in log file " << s.ToString() << "\n";
+  }
+  void OldLogRecord(size_t bytes) override {
+    std::cerr << "Skipped " << bytes
+              << " bytes of WAL data that does not belong to log number "
+              << log_number
+              << " (a stale incarnation of a recycled WAL, or a file name "
+                 "that does not match the WAL's log number)\n";
+  }
+
+  uint64_t log_number = 0;
 };
 
 class InMemoryHandler : public WriteBatch::Handler {
@@ -3077,12 +3093,34 @@ class InMemoryHandler : public WriteBatch::Handler {
   Status PutEntityCF(uint32_t cf, const Slice& key,
                      const Slice& value) override {
     row_ << "PUT_ENTITY(" << cf << ") : " << PrintKey(cf, key);
-    if (print_values_) {
-      row_ << " : ";
-      const Status s =
-          WideColumnsHelper::DumpSliceAsWideColumns(value, row_, true);
+    if (print_values_ || wal_blobs_ != nullptr) {
+      WideColumns columns;
+      std::vector<std::pair<size_t, BlobIndex>> blob_columns;
+      Status s =
+          WideColumnSerialization::Deserialize(value, columns, &blob_columns);
       if (!s.ok()) {
-        return s;
+        // An entity that does not decode is printed as written; it has no
+        // references.
+        if (print_values_) {
+          row_ << " : " << LDBCommand::StringToHex(value.ToString());
+        }
+        row_ << ' ';
+        return Status::OK();
+      }
+      // Blob columns: the value if it is in the WAL, else the BlobIndex.
+      std::vector<std::string> blob_values(blob_columns.size());
+      for (size_t i = 0; i < blob_columns.size(); ++i) {
+        s = GetBlobValueOrIndex(blob_columns[i].second,
+                                print_values_ ? &blob_values[i] : nullptr);
+        if (!s.ok()) {
+          return ReportUnresolved(s);
+        }
+        WideColumn& column = columns[blob_columns[i].first];
+        column = WideColumn(column.name(), blob_values[i]);
+      }
+      if (print_values_) {
+        row_ << " : ";
+        WideColumnsHelper::DumpWideColumns(columns, row_, /*hex=*/true);
       }
     }
 
@@ -3090,10 +3128,69 @@ class InMemoryHandler : public WriteBatch::Handler {
     return Status::OK();
   }
 
+  // A value separated into the WAL (blob_direct_write_v2): the decoded
+  // BlobIndex, and with values, the value from the WAL's blob records.
+  Status PutBlobIndexCF(uint32_t cf, const Slice& key,
+                        const Slice& value) override {
+    BlobIndex blob_index;
+    Status s = blob_index.DecodeFrom(value);
+    if (!s.ok()) {
+      return s;
+    }
+    row_ << "PUT_BLOB_INDEX(" << cf << ") : " << PrintKey(cf, key) << " "
+         << blob_index.DebugString(/*output_hex=*/true) << " ";
+    std::string blob_value;
+    s = GetBlobValueOrIndex(blob_index, print_values_ ? &blob_value : nullptr);
+    if (s.ok() && print_values_ && NamesWal(blob_index)) {
+      row_ << ": " << LDBCommand::StringToHex(blob_value) << " ";
+    }
+    return s.ok() ? s : ReportUnresolved(s);
+  }
+
+  // Whether an entry of the batch dumped last had a reference to the WAL
+  // that no blob record resolves.
+  bool HasUnresolvedEntry() const { return has_unresolved_entry_; }
+
+  // The blob records of the preamble before the batch being dumped, from
+  // WAL `wal_number`, to resolve references to the WAL (and, with values,
+  // print them).
+  void SetWalBlobs(uint64_t wal_number, const BlogPreambleBlobs* blobs,
+                   WalBlobDecompressorGetter get_decompressor) {
+    wal_number_ = wal_number;
+    wal_blobs_ = blobs;
+    get_wal_blob_decompressor_ = std::move(get_decompressor);
+  }
+
   Status MergeCF(uint32_t cf, const Slice& key, const Slice& value) override {
     row_ << "MERGE(" << cf << ") : ";
     commonPutMerge(cf, key, value);
     return Status::OK();
+  }
+
+  bool NamesWal(const BlobIndex& blob_index) const {
+    return wal_blobs_ != nullptr &&
+           ROCKSDB_NAMESPACE::NamesWal(blob_index, wal_number_);
+  }
+
+  // An entry with an unresolved reference: reported in its row, and the dump
+  // goes on.
+  Status ReportUnresolved(const Status& s) {
+    row_ << "error: " << s.ToString() << " ";
+    has_unresolved_entry_ = true;
+    return Status::OK();
+  }
+
+  // With a null `value`, only checks that a reference to the WAL resolves.
+  Status GetBlobValueOrIndex(const BlobIndex& blob_index,
+                             std::string* value) const {
+    if (!NamesWal(blob_index)) {
+      if (value != nullptr) {
+        *value = blob_index.DebugString(/*output_hex=*/true);
+      }
+      return Status::OK();
+    }
+    return GetWalBlobValue(wal_number_, blob_index, *wal_blobs_,
+                           get_wal_blob_decompressor_, value);
   }
 
   Status MarkNoop(bool) override {
@@ -3186,6 +3283,10 @@ class InMemoryHandler : public WriteBatch::Handler {
   }
   std::stringstream& row_;
   bool print_values_;
+  uint64_t wal_number_ = 0;
+  const BlogPreambleBlobs* wal_blobs_ = nullptr;
+  WalBlobDecompressorGetter get_wal_blob_decompressor_;
+  bool has_unresolved_entry_ = false;
   bool write_after_commit_;
   const std::map<uint32_t, const Comparator*> ucmps_;
 };
@@ -3256,10 +3357,14 @@ void DumpWalFile(const Options& options, const std::string& wal_file,
                  std::optional<uint32_t>* prev_batch_count) {
   const auto& fs = options.env->GetFileSystem();
   FileOptions soptions(options);
+  bool is_blog_wal = false;
+  Status status = IsBlogFormatWalFile(fs, wal_file, soptions, &is_blog_wal);
   std::unique_ptr<SequentialFileReader> wal_file_reader;
-  Status status = SequentialFileReader::Create(
-      fs, wal_file, soptions, &wal_file_reader, nullptr /* dbg */,
-      nullptr /* rate_limiter */);
+  if (status.ok()) {
+    status = SequentialFileReader::Create(fs, wal_file, soptions,
+                                          &wal_file_reader, nullptr /* dbg */,
+                                          nullptr /* rate_limiter */);
+  }
   if (!status.ok()) {
     if (exec_state) {
       *exec_state = LDBCommandExecuteResult::Failed("Failed to open WAL file " +
@@ -3286,12 +3391,51 @@ void DumpWalFile(const Options& options, const std::string& wal_file,
       sanitized = sanitized.substr(lastslash + 1);
     }
     if (!ParseFileName(sanitized, &log_number, &type)) {
+      if (is_blog_wal) {
+        // A blog WAL header is verified against its log number, so with a
+        // guessed number every record would be rejected.
+        const std::string msg =
+            "Cannot determine the log number of blog-format WAL file " +
+            wal_file +
+            ": the file name must be the WAL's original NNNNNN.log name";
+        if (exec_state) {
+          *exec_state = LDBCommandExecuteResult::Failed(msg);
+        } else {
+          std::cerr << "Error: " << msg << std::endl;
+        }
+        return;
+      }
       // bogus input, carry on as best we can
       log_number = 0;
     }
-    log::Reader reader(options.info_log, std::move(wal_file_reader), &reporter,
-                       true /* checksum */, log_number);
+    reporter.log_number = log_number;
+    // See "WAL Recovery Modes" in wiki/blog_format_spec.html for why the
+    // formats need different modes to dump past corrupted records.
+    const WALRecoveryMode read_mode =
+        is_blog_wal ? WALRecoveryMode::kSkipAnyCorruptedRecords
+                    : WALRecoveryMode::kTolerateCorruptedTailRecords;
+    std::unique_ptr<WalReaderOpenState> pending_open;
+    std::unique_ptr<WalReader> reader = NewWalReader(
+        options.info_log, std::move(wal_file_reader), &reporter,
+        true /* checksum */, log_number, /*track_and_verify_wals=*/false,
+        /*stop_replay_for_corruption=*/false,
+        std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
+        /*buffered=*/false, &pending_open);
+    if (reader != nullptr) {
+      // To resolve references to the WAL, and with values to print them.
+      reader->SetRetainPreambleBlobs(print_values ? WalBlobRetention::kPayloads
+                                                  : WalBlobRetention::kOffsets);
+    }
+    // Checks and decodes the blob records printed; created at the first.
+    WalBlobDecompressorGetter get_blob_decompressor;
+    const auto get_blob_decompressor_once = [&](Decompressor** decompressor) {
+      if (!get_blob_decompressor) {
+        get_blob_decompressor = NewWalBlobDecompressorGetter(*reader, wal_file);
+      }
+      return get_blob_decompressor(decompressor);
+    };
     std::unordered_set<uint32_t> encountered_cf_ids;
+    bool damaged_entries = false;
     std::string scratch;
     WriteBatch batch;
     Slice record;
@@ -3303,7 +3447,8 @@ void DumpWalFile(const Options& options, const std::string& wal_file,
       }
       std::cout << "\n";
     }
-    while (status.ok() && reader.ReadRecord(&record, &scratch)) {
+    while (status.ok() && reader &&
+           reader->ReadRecord(&record, &scratch, read_mode)) {
       row.str("");
       if (record.size() < WriteBatchInternal::kHeader) {
         reporter.Corruption(record.size(),
@@ -3321,7 +3466,7 @@ void DumpWalFile(const Options& options, const std::string& wal_file,
           break;
         }
         const UnorderedMap<uint32_t, size_t> recorded_ts_sz =
-            reader.GetRecordedTimestampSize();
+            reader->GetRecordedTimestampSize();
         if (!running_ts_sz.empty()) {
           status = HandleWriteBatchTimestampSizeDifference(
               &batch, running_ts_sz, recorded_ts_sz,
@@ -3384,12 +3529,17 @@ void DumpWalFile(const Options& options, const std::string& wal_file,
         *prev_batch_seqno = sequence_number;
         *prev_batch_count = batch_count;
         row << WriteBatchInternal::ByteSize(&batch) << ",";
-        row << reader.LastRecordOffset() << ",";
+        row << reader->LastRecordOffset() << ",";
         ColumnFamilyCollector cf_collector;
         status = batch.Iterate(&cf_collector);
         auto cf_ids = cf_collector.column_families();
         encountered_cf_ids.insert(cf_ids.begin(), cf_ids.end());
         InMemoryHandler handler(row, print_values, is_write_committed, ucmps);
+        const BlogPreambleBlobs* blobs = reader->GetPreambleBlobs();
+        if (blobs != nullptr) {
+          handler.SetWalBlobs(log_number, blobs,
+                              std::ref(get_blob_decompressor_once));
+        }
         status = batch.Iterate(&handler);
         if (!status.ok()) {
           if (exec_state) {
@@ -3400,9 +3550,15 @@ void DumpWalFile(const Options& options, const std::string& wal_file,
           row << "error: " << status.ToString();
           break;
         }
+        damaged_entries |= handler.HasUnresolvedEntry();
         row << "\n";
       }
       std::cout << row.str();
+    }
+    if (damaged_entries && exec_state && !exec_state->IsFailed()) {
+      *exec_state = LDBCommandExecuteResult::Failed(
+          "WAL holds entries whose blob records are lost or cannot be "
+          "decoded");
     }
 
     std::stringstream cf_ids_oss;
@@ -5754,12 +5910,17 @@ Status RebindManifestToSelectedOptions(
         return s;
       }
       WalCountReporter reporter;
-      log::Reader reader(nullptr, std::move(wal_file_reader), &reporter,
-                         /*checksum=*/true, wal_number);
+      std::unique_ptr<WalReaderOpenState> pending_open;
+      std::unique_ptr<WalReader> reader = NewWalReader(
+          base_options.info_log, std::move(wal_file_reader), &reporter,
+          /*checksum=*/true, wal_number, /*track_and_verify_wals=*/false,
+          /*stop_replay_for_corruption=*/false,
+          std::numeric_limits<uint64_t>::max(), PredecessorWALInfo(),
+          /*buffered=*/false, &pending_open);
       Slice record;
       std::string scratch;
       WriteBatch batch;
-      while (reader.ReadRecord(&record, &scratch)) {
+      while (reader && reader->ReadRecord(&record, &scratch)) {
         if (record.size() < WriteBatchInternal::kHeader) {
           return Status::Corruption("WAL record too small to bound recovery");
         }

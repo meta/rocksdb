@@ -30,6 +30,8 @@
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_sequential_reader.h"
+#include "db/blog/blog_reader.h"
+#include "db/blog/blog_writer.h"
 #include "db/column_family.h"
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
@@ -38,6 +40,7 @@
 #include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
+#include "file/sequence_file_reader.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
@@ -234,6 +237,18 @@ class DBBlobBasicTest : public DBTestBase {
     ASSERT_EQ(GetDroppedBlobFiles(), std::vector<uint64_t>{*missing_blob_file});
     ASSERT_EQ(TotalTableFiles(), 1);
   }
+
+  CompressionType GetSupportedBlobCompression() {
+    static constexpr std::array<CompressionType, 6> kCandidates{
+        kSnappyCompression, kLZ4Compression,   kZSTD,
+        kZlibCompression,   kBZip2Compression, kLZ4HCCompression};
+    for (CompressionType compression : kCandidates) {
+      if (CompressionTypeSupported(compression)) {
+        return compression;
+      }
+    }
+    return kNoCompression;
+  }
 };
 
 class BlobFileChecksumCapturingFS : public FileSystemWrapper {
@@ -304,6 +319,55 @@ TEST_F(DBBlobBasicTest, GetBlob) {
   PinnableSlice result;
   ASSERT_TRUE(db_->Get(read_options, db_->DefaultColumnFamily(), key, &result)
                   .IsIncomplete());
+}
+
+// The fully compacted read-only DB (CompactedDBImpl) does not resolve blob
+// references, so a DB with blob files opens as a regular read-only DB, with
+// its table file in L0 or in another level.
+TEST_F(DBBlobBasicTest, ReadOnlyOpenOfCompactedDBWithBlobFiles) {
+  Options options = GetDefaultOptions();
+  options.create_if_missing = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 8;
+  options.max_open_files = -1;
+
+  for (bool compact : {false, true}) {
+    SCOPED_TRACE("compact=" + std::to_string(compact));
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("blob_key", "blob_value"));
+    ASSERT_OK(Put("inline_key", "v"));
+    ASSERT_OK(Flush());
+    if (compact) {
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+      ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+    } else {
+      ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+    }
+    ASSERT_EQ(GetBlobFileNumbers().size(), 1U);
+    Close();
+
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &db));
+    // Distinguishes a regular read-only DB from the compacted one.
+    EXPECT_EQ(db->Put(WriteOptions(), "new", "value").ToString(),
+              "Not implemented: Not supported operation in read only mode.");
+    std::string blob_value;
+    EXPECT_OK(db->Get(ReadOptions(), "blob_key", &blob_value));
+    EXPECT_EQ(blob_value, "blob_value");
+    std::string inline_value;
+    EXPECT_OK(db->Get(ReadOptions(), "inline_key", &inline_value));
+    EXPECT_EQ(inline_value, "v");
+
+    const std::vector<Slice> keys{"blob_key", "inline_key"};
+    std::vector<std::string> values;
+    const std::vector<Status> statuses =
+        db->MultiGet(ReadOptions(), keys, &values);
+    ASSERT_EQ(statuses.size(), 2U);
+    EXPECT_OK(statuses[0]);
+    EXPECT_OK(statuses[1]);
+    EXPECT_EQ(values, (std::vector<std::string>{"blob_value", "v"}));
+    ASSERT_OK(db->Close());
+  }
 }
 
 TEST_F(DBBlobBasicTest, BlobFileChecksumInFileOptions) {
@@ -512,6 +576,166 @@ TEST_F(DBBlobBasicTest, GetBlobFromCache) {
     // should already be in their respective caches.
     ASSERT_OK(db_->Get(read_options, db_->DefaultColumnFamily(), key, &result));
     ASSERT_EQ(result, blob_value);
+  }
+}
+
+TEST_F(DBBlobBasicTest, CompressedBlogBlobPointReadsMatchMultiGet) {
+  const CompressionType compression = GetSupportedBlobCompression();
+  if (compression == kNoCompression) {
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.use_blog_format_for_blobs = true;
+  options.blob_compression_type = compression;
+
+  Reopen(options);
+
+  const std::array<std::string, 2> keys{"key0", "key1"};
+  const std::array<std::string, 2> values{std::string(4096, 'a'),
+                                          std::string(4096, 'b')};
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_OK(Put(keys[i], values[i]));
+  }
+  ASSERT_OK(Flush());
+
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_EQ(Get(keys[i]), values[i]);
+  }
+
+  const std::array<Slice, 2> key_slices{Slice(keys[0]), Slice(keys[1])};
+  std::array<PinnableSlice, 2> results;
+  std::array<Status, 2> statuses;
+  db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), key_slices.size(),
+                key_slices.data(), results.data(), statuses.data());
+
+  for (size_t i = 0; i < key_slices.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    ASSERT_EQ(results[i], values[i]);
+  }
+}
+
+// A blog blob file declares the compression manager of its compressed blob
+// records (the column family's) in BlobCompressionCompatibilityName, and
+// nothing in CompressionCompatibilityName, which covers other record types.
+TEST_F(DBBlobBasicTest, BlogBlobFileCompressionManagerProperty) {
+  const CompressionType compression = GetSupportedBlobCompression();
+  if (compression == kNoCompression ||
+      !test::CompressorCustomAlg<kCustomCompression8A>::Supported()) {
+    ROCKSDB_GTEST_SKIP("Requires LZ4");
+    return;
+  }
+  constexpr char kManagerName[] = "DBBlobBasicTestCustomManager";
+  struct Case {
+    std::shared_ptr<CompressionManager> manager;
+    CompressionType blob_compression_type;
+    CompressionType expected_record_compression;
+    std::string expected_property;  // empty for absent
+  };
+  const Case cases[] = {
+      {nullptr, kNoCompression, kNoCompression, ""},
+      {nullptr, compression, compression,
+       GetBuiltinV2CompressionManager()->CompatibilityName()},
+      {std::make_shared<test::CustomAlgCompressionManager>(kManagerName),
+       compression, kCustomCompression8A, kManagerName},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(
+        "compression=" + std::to_string(c.blob_compression_type) +
+        " manager=" + (c.manager ? c.manager->CompatibilityName() : "null"));
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.enable_blob_files = true;
+    options.min_blob_size = 0;
+    options.use_blog_format_for_blobs = true;
+    options.blob_compression_type = c.blob_compression_type;
+    options.compression_manager = c.manager;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    const std::array<std::string, 2> keys{"key0", "key1"};
+    const std::array<std::string, 2> values{std::string(4096, 'a'),
+                                            std::string(4096, 'b')};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_OK(Put(keys[i], values[i]));
+    }
+    ASSERT_OK(Flush());
+
+    const std::vector<uint64_t> blob_files = GetBlobFileNumbers();
+    ASSERT_EQ(blob_files.size(), 1U);
+    std::unique_ptr<SequentialFileReader> file_reader;
+    ASSERT_OK(SequentialFileReader::Create(
+        env_->GetFileSystem(), BlobFileName(dbname_, blob_files[0]),
+        FileOptions(), &file_reader, /*dbg=*/nullptr,
+        /*rate_limiter=*/nullptr));
+    BlogFileReader reader(std::move(file_reader), /*reporter=*/nullptr,
+                          /*verify_checksums=*/true,
+                          /*initial_data=*/std::string());
+    BlogFileHeader header;
+    ASSERT_OK(reader.ReadHeader(&header));
+    ASSERT_FALSE(header.HasProperty(kBlogPropCompressionCompatibilityName));
+    ASSERT_EQ(header.GetProperty(kBlogPropBlobCompressionCompatibilityName),
+              c.expected_property);
+    BlogRecordType type;
+    Slice record;
+    std::string scratch;
+    CompressionType record_compression = kDisableCompressionOption;
+    ASSERT_OK(reader.ReadRecord(&type, &record, &scratch,
+                                /*record_offset=*/nullptr,
+                                &record_compression));
+    ASSERT_EQ(type, kBlogBlobRecord);
+    ASSERT_EQ(record_compression, c.expected_record_compression);
+
+    for (int reopen = 0; reopen < 2; ++reopen) {
+      for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(Get(keys[i]), values[i]);
+      }
+      Reopen(options);
+    }
+  }
+}
+
+TEST_F(DBBlobBasicTest, NoncanonicalBlogBlobFeatures) {
+  TEST_BlogNoncanonicalConfig config;
+  config.enabled = true;
+  config.seed = 41;
+  config.force_full_record_one_in = 1;
+  config.overlong_full_varint_one_in = 1;
+  config.unspecified_size_record_one_in = 1;
+  config.inject_auxiliary_record_one_in = 1;
+  config.max_auxiliary_payload_bytes = 8;
+  config.prefer_padding_with_0xff_one_in = 1;
+  TEST_BlogNoncanonicalConfigScope config_scope(config);
+
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.use_blog_format_for_blobs = true;
+
+  Reopen(options);
+
+  const std::array<std::string, 2> keys{"key0", "key1"};
+  const std::array<std::string, 2> values{std::string(2048, 'x'),
+                                          std::string(3072, 'y')};
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_OK(Put(keys[i], values[i]));
+  }
+  ASSERT_OK(Flush());
+
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_EQ(Get(keys[i]), values[i]);
+  }
+
+  const std::array<Slice, 2> key_slices{Slice(keys[0]), Slice(keys[1])};
+  std::array<PinnableSlice, 2> results;
+  std::array<Status, 2> statuses;
+  db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), key_slices.size(),
+                key_slices.data(), results.data(), statuses.data());
+  for (size_t i = 0; i < key_slices.size(); ++i) {
+    ASSERT_OK(statuses[i]);
+    ASSERT_EQ(results[i], values[i]);
   }
 }
 

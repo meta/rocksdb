@@ -79,6 +79,62 @@ void ExpectRecords(const int expected_no_records,
 }
 }  // anonymous namespace
 
+// A WAL iterator tailing a recycled blog WAL must resume past the stale tail
+// left by the previous incarnation: bytes past the writer's frontier are old
+// data, not corruption, and later appends must become visible via Next().
+TEST_F(DBWalIteratorTest, RecycledWalResumesAfterCachedStaleTail) {
+  Options options = OptionsForLogIterTest();
+  options.use_blog_format_for_wals = true;
+  options.recycle_log_file_num = 1;
+  options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+  DestroyAndReopen(options);
+  Random rnd(301);
+  ASSERT_OK(Put("big", rnd.RandomString(256 * 1024)));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(Put("seed", "s"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(Put("first", "v"));
+  ASSERT_OK(db_->FlushWAL(true));
+  const SequenceNumber first_sequence = db_->GetLatestSequenceNumber();
+  std::unique_ptr<WalIterator> iter = OpenWalIter(first_sequence);
+  ExpectRecords(1, iter);
+  for (int round = 0; round < 4; ++round) {
+    ASSERT_OK(Put(Key(round), rnd.RandomString(40000)));
+    ASSERT_OK(db_->FlushWAL(true));
+    iter->Next();
+    ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+    ASSERT_EQ(iter->GetBatch().sequence, first_sequence + round + 1);
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+}
+
+// A live reader on a non-recycled blog WAL hits short tails as the file
+// grows, but those bytes are never invalidated, so the tail must be
+// continued sequentially without reopening the input.
+TEST_F(DBWalIteratorTest, LiveNonRecycledTailDoesNotRefresh) {
+  Options options = OptionsForLogIterTest();
+  options.use_blog_format_for_wals = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key1", DummyString(128)));
+  auto iter = OpenWalIter(0);
+  ASSERT_TRUE(iter->Valid());
+  // Short tail on a live file: nothing to deliver yet, no error.
+  iter->Next();
+  ASSERT_TRUE(!iter->Valid());
+  ASSERT_OK(iter->status());
+  // The writer finishes the tail; the next poll delivers it in place.
+  ASSERT_OK(Put("key2", DummyString(128)));
+  ASSERT_OK(db_->FlushWAL(true));
+  iter->Next();
+  ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+  ASSERT_EQ(iter->GetBatch().sequence, 2U);
+  ASSERT_OK(iter->status());
+}
+
 TEST_F(DBWalIteratorTest, Basic) {
   do {
     Options options = OptionsForLogIterTest();
@@ -375,6 +431,69 @@ TEST_F(DBWalIteratorTest, CaughtUpThenResumes) {
   ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
   ASSERT_OK(iter->status());
   ASSERT_EQ(2U, iter->GetBatch().sequence);
+}
+
+TEST_F(DBWalIteratorTest, CaughtUpAfterShortReadResumesBothFormats) {
+  for (bool blog : {false, true}) {
+    SCOPED_TRACE(blog ? "blog WAL" : "legacy WAL");
+    Options options = OptionsForLogIterTest();
+    options.use_blog_format_for_wals = blog;
+    options.wal_compression = kNoCompression;
+    DestroyAndReopen(options);
+
+    for (int i = 0; i < 40; ++i) {
+      ASSERT_OK(Put(Key(i), DummyString(1024)));
+    }
+    std::unique_ptr<WalIterator> iter = OpenWalIter(0);
+    ExpectRecords(40, iter);
+    ASSERT_OK(iter->status());
+
+    for (SequenceNumber sequence = 41; sequence <= 43; ++sequence) {
+      ASSERT_OK(Put("tail", DummyString(128)));
+      iter->Next();
+      ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+      ASSERT_OK(iter->status());
+      ASSERT_EQ(sequence, iter->GetBatch().sequence);
+      iter->Next();
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    Close();
+  }
+}
+
+// A WAL with no records yet (blog header only, or a legacy compression type
+// record only) is listed with a placeholder start sequence. Neither listing it
+// in that state nor searching past it may hide the earlier WAL that holds the
+// requested sequence.
+TEST_F(DBWalIteratorTest, NoRecordWalDoesNotHideEarlierWal) {
+  for (bool blog : {false, true}) {
+    if (!blog && !StreamingCompressionTypeSupported(kZSTD)) {
+      continue;
+    }
+    SCOPED_TRACE(blog ? "blog WAL" : "legacy compressed WAL");
+    Options options = OptionsForLogIterTest();
+    options.use_blog_format_for_wals = blog;
+    options.wal_compression = blog ? kNoCompression : kZSTD;
+    DestroyAndReopen(options);
+    for (int i = 0; i < 10; ++i) {
+      ASSERT_OK(Put(Key(i), DummyString(16)));
+    }
+    // The new live WAL holds no records until the next write.
+    Reopen(options);
+    VectorWalPtr wals;
+    ASSERT_OK(db_->GetSortedWalFiles(wals));
+    {
+      std::unique_ptr<WalIterator> iter = OpenWalIter(5);
+      ASSERT_EQ(iter->GetBatch().sequence, 5U);
+    }
+    ASSERT_OK(Put("after", DummyString(16)));
+    {
+      std::unique_ptr<WalIterator> iter = OpenWalIter(5);
+      ASSERT_EQ(iter->GetBatch().sequence, 5U);
+    }
+    Close();
+  }
 }
 
 // Writes that bypass the WAL still consume sequence numbers, so they leave
@@ -1223,6 +1342,43 @@ TEST_F(DBWalIteratorTest, ArchivedWalOpenErrors) {
   ASSERT_FALSE(iter->Valid());
   ASSERT_TRUE(iter->status().IsIOError()) << iter->status().ToString();
   ASSERT_FALSE(iter->status().IsPathNotFound());
+}
+
+// A WAL missing from the history, as one deleted once its role as a WAL
+// ends: in the middle of the requested range, the run ends at the gap it
+// leaves; at the requested start, the iterator silently starts at the next
+// available batch (after logging that the start sequence was not found).
+TEST_F(DBWalIteratorTest, MissingWalInHistory) {
+  Options options = OptionsForLogIterTest();
+  DestroyAndReopen(options);
+  // Sequence numbers 1, 2 and 3, each in its own WAL, archived by the flush.
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_OK(Put(Key(i), DummyString(16)));
+    ASSERT_OK(Flush());
+  }
+  VectorWalPtr wals;
+  ASSERT_OK(db_->GetSortedWalFiles(wals));
+  std::string missing;
+  for (const std::unique_ptr<WalFile>& wal : wals) {
+    if (wal->StartSequence() == 2) {
+      missing = dbname_ + wal->PathName();
+    }
+  }
+  ASSERT_FALSE(missing.empty());
+  ASSERT_OK(env_->DeleteFile(missing));
+
+  std::unique_ptr<WalIterator> iter;
+  ASSERT_OK(dbfull()->GetUpdatesSince(1, &iter));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->GetBatch().sequence, 1U);
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_EQ(iter->status().code(), Status::Code::kNotFound);
+  ASSERT_EQ(iter->status().ToString(), "NotFound: Gap in sequence numbers");
+
+  ASSERT_OK(dbfull()->GetUpdatesSince(2, &iter));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->GetBatch().sequence, 3U);
 }
 }  // namespace ROCKSDB_NAMESPACE
 

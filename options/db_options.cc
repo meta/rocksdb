@@ -88,6 +88,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct MutableDBOptions, max_total_wal_size),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"max_blog_wal_file_size",
+         {offsetof(struct MutableDBOptions, max_blog_wal_file_size),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"delete_obsolete_files_period_micros",
          {offsetof(struct MutableDBOptions,
                    delete_obsolete_files_period_micros),
@@ -458,6 +462,26 @@ static std::unordered_map<std::string, OptionTypeInfo>
         {"wal_compression",
          {offsetof(struct ImmutableDBOptions, wal_compression),
           OptionType::kCompressionType, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"use_blog_format_for_wals",
+         {offsetof(struct ImmutableDBOptions, use_blog_format_for_wals),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"blog_wal_streaming_compression",
+         {offsetof(struct ImmutableDBOptions, blog_wal_streaming_compression),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"blob_direct_write_v2",
+         {offsetof(struct ImmutableDBOptions, blob_direct_write_v2),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"use_blog_format_for_blobs",
+         {offsetof(struct ImmutableDBOptions, use_blog_format_for_blobs),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"blog_checksum",
+         {offsetof(struct ImmutableDBOptions, blog_checksum),
+          OptionType::kChecksumType, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"background_close_inactive_wals",
          {offsetof(struct ImmutableDBOptions, background_close_inactive_wals),
@@ -870,6 +894,11 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       two_write_queues(options.two_write_queues),
       manual_wal_flush(options.manual_wal_flush),
       wal_compression(options.wal_compression),
+      use_blog_format_for_wals(options.use_blog_format_for_wals),
+      blog_wal_streaming_compression(options.blog_wal_streaming_compression),
+      blob_direct_write_v2(options.blob_direct_write_v2),
+      use_blog_format_for_blobs(options.use_blog_format_for_blobs),
+      blog_checksum(options.blog_checksum),
       background_close_inactive_wals(options.background_close_inactive_wals),
       atomic_flush(options.atomic_flush),
       avoid_unnecessary_blocking_io(options.avoid_unnecessary_blocking_io),
@@ -1055,6 +1084,15 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                    manual_wal_flush);
   ROCKS_LOG_HEADER(log, "            Options.wal_compression: %d",
                    wal_compression);
+  ROCKS_LOG_HEADER(log, "      Options.use_blog_format_for_wals: %d",
+                   use_blog_format_for_wals);
+  ROCKS_LOG_HEADER(log, "Options.blog_wal_streaming_compression: %d",
+                   blog_wal_streaming_compression);
+  ROCKS_LOG_HEADER(log, "          Options.blob_direct_write_v2: %d",
+                   blob_direct_write_v2);
+  ROCKS_LOG_HEADER(log, "    Options.use_blog_format_for_blobs: %d",
+                   use_blog_format_for_blobs);
+  ROCKS_LOG_HEADER(log, "            Options.blog_checksum: %d", blog_checksum);
   ROCKS_LOG_HEADER(log,
                    "            Options.background_close_inactive_wals: %d",
                    background_close_inactive_wals);
@@ -1144,6 +1182,7 @@ MutableDBOptions::MutableDBOptions(const DBOptions& options)
     : writable_file_max_buffer_size(options.writable_file_max_buffer_size),
       delayed_write_rate(options.delayed_write_rate),
       max_total_wal_size(options.max_total_wal_size),
+      max_blog_wal_file_size(options.max_blog_wal_file_size),
       delete_obsolete_files_period_micros(
           options.delete_obsolete_files_period_micros),
       mutex_hold_log_threshold_us(options.mutex_hold_log_threshold_us),
@@ -1193,6 +1232,8 @@ void MutableDBOptions::Dump(Logger* log) const {
                    delayed_write_rate);
   ROCKS_LOG_HEADER(log, "            Options.max_total_wal_size: %" PRIu64,
                    max_total_wal_size);
+  ROCKS_LOG_HEADER(log, "        Options.max_blog_wal_file_size: %" PRIu64,
+                   max_blog_wal_file_size);
   ROCKS_LOG_HEADER(
       log, "            Options.delete_obsolete_files_period_micros: %" PRIu64,
       delete_obsolete_files_period_micros);
