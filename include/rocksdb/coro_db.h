@@ -39,13 +39,28 @@ class SstFileReader;
 // started.
 //
 // The reads in this interface, including those of an SstFileReader, run
-// native coroutine reads on an EventBase of the FileSystem's read executor
-// (FileSystem::GetReadExecutor()). When awaited by a coroutine whose executor
-// is one of those EventBases, a read runs on that EventBase without
-// rescheduling, and a read that needs no I/O does not give up the EventBase:
-// other work on it waits until the awaiting coroutine yields. The reads use
-// the synchronous DB or SstFileReader API when native coroutine reads or a
-// read executor are unavailable.
+// native coroutine reads with the FileSystem's read executor
+// (FileSystem::GetReadExecutor()), and use the synchronous DB or SstFileReader
+// API when native coroutine reads or a read executor are unavailable. A native
+// read runs on the awaiting coroutine's executor. If it never suspends, other
+// work on the same thread waits until the awaiting coroutine yields.
+// * On an EventBase of the read executor, it starts inline on that EventBase.
+//   The read executor itself counts as any other executor. To start inline,
+//   await on an EventBase from its getEventBase().
+// * On any other executor, it starts on the awaiting thread and can resume
+//   on another thread of that executor after a suspension. A MultiGet can
+//   submit several file reads together on a read EventBase. Their I/O can
+//   overlap, and their continuations run one at a time.
+// The blocking work described for DB::GetAsync() blocks the thread running
+// the read.
+//
+// Hooks and external table readers may see an executor private to this read
+// via co_current_executor. Use it only for work that is part of the read
+// and finishes before the hook or reader returns. Do not retain it or
+// schedule detached work on it. RocksDB can run ready continuations inline,
+// so rescheduling on this executor does not guarantee that other work on
+// the caller's executor gets a turn. Await the event you need instead of
+// repeatedly rescheduling to wait for it.
 //
 // STATS:
 // CoGet() and CoMultiGet() populate TLS with stats for only that operation.
@@ -56,7 +71,24 @@ class SstFileReader;
 // They can resume their callers on a different thread, so reading TLS after
 // awaiting them is not valid. To consume coroutine stats, override the
 // protected CoroStackableDB hook and copy the TLS values immediately after
-// awaiting the wrapped operation, before suspending again.
+// awaiting the wrapped operation, before suspending again. The hook's code
+// after that await can run on a different thread than its code before it, so
+// get the TLS contexts (get_perf_context(), get_iostats_context()) after the
+// await rather than through pointers taken before it. A read that continues
+// on another thread can overwrite that thread's TLS stats, and leaves its
+// stats configuration disabled. A configuration a hook sets for the wrapped
+// operation is guaranteed to cover it only until the operation first
+// suspends, for example to wait for a file read. A read with stats then
+// continues with the configuration captured when it started. RocksDB moves
+// only the counters that were enabled when the read started, so after the
+// await, a hook that enabled other stats can read another request's
+// counters. To sample a read, enable its stats before starting it.
+// For a read whose awaiting coroutine's executor is not an EventBase of the
+// read executor, timers that span a wait for a file read, such as
+// SST_READ_MICROS, the FILE_READ_* histograms, read_nanos, block_read_time
+// and get_from_output_files_time, also count the time until the read
+// EventBase submits the file read, and from its completion until a thread of
+// that executor continues the read.
 //
 // Stats are generally more expensive in coroutine APIs than sync counterpart
 // due to request context overhead. For optimal performance when stats are not

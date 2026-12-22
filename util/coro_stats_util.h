@@ -44,7 +44,8 @@ bool IsCoroutineStatsEnabled(const CoroutineStatsConfig& stats_config);
 // context, and the scope is destroyed while its own request context is
 // current.
 // Thread safety: counters are collected only on the thread that created the
-// scope, and are published there when the scope is destroyed.
+// scope, or on the last thread that called EnterThread(), and are published
+// on the thread that destroys the scope.
 // Ensures: restoring a captured context on another thread, or after the scope
 // ends, changes no stats and never calls `env`, so a captured context may
 // outlive both the scope and `env`.
@@ -52,6 +53,15 @@ class CoroutineStatsContextScope {
  public:
   CoroutineStatsContextScope(CoroutineStatsConfig stats_config, Env* env);
   ~CoroutineStatsContextScope();
+
+  // Move the request to another thread: LeaveThread(), on the thread that
+  // collects its counters, saves them and leaves TLS stats collection
+  // disabled; EnterThread(), on the thread that continues the request after
+  // that, collects them there. For a request without stats, both only disable
+  // TLS stats collection on their thread, undoing any configuration code in
+  // the request set there.
+  void LeaveThread();
+  void EnterThread();
 
   CoroutineStatsContextScope(const CoroutineStatsContextScope&) = delete;
   CoroutineStatsContextScope& operator=(const CoroutineStatsContextScope&) =

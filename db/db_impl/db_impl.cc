@@ -10648,8 +10648,8 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
 #if USE_COROUTINES
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
-    folly::EventBase* read_event_base =
-        PickReadEventBase(GetFileSystem()->GetReadExecutor());
+    folly::IOExecutor* read_executor = GetFileSystem()->GetReadExecutor();
+    folly::EventBase* read_event_base = PickReadEventBase(read_executor);
     if (read_event_base != nullptr) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task = [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
@@ -10670,7 +10670,7 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
       }(std::move(stats_config), coro_db, options, column_family, key, value,
                                                    timestamp, status, GetEnv(),
                                                    callback);
-      StartAsyncRead(read_event_base, std::move(task));
+      StartAsyncRead(read_executor, read_event_base, std::move(task));
       return;
     }
   }
@@ -10691,8 +10691,8 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
 #if USE_COROUTINES
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
-    folly::EventBase* read_event_base =
-        PickReadEventBase(GetFileSystem()->GetReadExecutor());
+    folly::IOExecutor* read_executor = GetFileSystem()->GetReadExecutor();
+    folly::EventBase* read_event_base = PickReadEventBase(read_executor);
     if (read_event_base != nullptr) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task =
@@ -10714,7 +10714,7 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
       }(std::move(stats_config), coro_db, options, num_keys, column_families,
                                            keys, values, timestamps, statuses,
                                            sorted_input, GetEnv(), callback);
-      StartAsyncRead(read_event_base, std::move(task));
+      StartAsyncRead(read_executor, read_event_base, std::move(task));
       return;
     }
   }
