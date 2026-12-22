@@ -10649,8 +10649,11 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
     folly::IOExecutor* read_executor = GetFileSystem()->GetReadExecutor();
-    folly::EventBase* read_event_base = PickReadEventBase(read_executor);
-    if (read_event_base != nullptr) {
+    folly::Executor::KeepAlive<folly::EventBase> read_event_base =
+        PickReadEventBase(read_executor);
+    if (read_event_base) {
+      TEST_SYNC_POINT_CALLBACK("DB::GetAsync:AfterPickReadEventBase",
+                               read_event_base.get());
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task = [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
                      ReadOptions task_options,
@@ -10670,7 +10673,8 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
       }(std::move(stats_config), coro_db, options, column_family, key, value,
                                                    timestamp, status, GetEnv(),
                                                    callback);
-      StartAsyncRead(read_executor, read_event_base, std::move(task));
+      StartAsyncRead(read_executor, std::move(read_event_base),
+                     std::move(task));
       return;
     }
   }
@@ -10692,8 +10696,9 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
     folly::IOExecutor* read_executor = GetFileSystem()->GetReadExecutor();
-    folly::EventBase* read_event_base = PickReadEventBase(read_executor);
-    if (read_event_base != nullptr) {
+    folly::Executor::KeepAlive<folly::EventBase> read_event_base =
+        PickReadEventBase(read_executor);
+    if (read_event_base) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task =
           [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
@@ -10714,7 +10719,8 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
       }(std::move(stats_config), coro_db, options, num_keys, column_families,
                                            keys, values, timestamps, statuses,
                                            sorted_input, GetEnv(), callback);
-      StartAsyncRead(read_executor, read_event_base, std::move(task));
+      StartAsyncRead(read_executor, std::move(read_event_base),
+                     std::move(task));
       return;
     }
   }

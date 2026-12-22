@@ -48,17 +48,20 @@ std::pair<CoroDB*, folly::IOExecutor*> GetCoroReader(DB* db) {
           file_system == nullptr ? nullptr : file_system->GetReadExecutor()};
 }
 
-// Run synchronously without a read EventBase, or inline on that EventBase.
-// Otherwise drive the read on the caller's executor, submitting only its
-// file reads on the read EventBase.
+// Run synchronously without a read executor or when the first lookup on
+// this thread finds no read EventBase. Otherwise drive the read on the
+// caller's executor, picking an EventBase for file reads only as needed.
 template <typename T, typename GetReader, typename Read, typename SyncRead>
 folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
                              SyncRead sync_read) {
   auto* current_executor = co_await folly::coro::co_current_executor;
   auto [reader, read_executor] = get_reader();
-  folly::EventBase* read_event_base = PickReadEventBase(read_executor);
   CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-  if (read_event_base == nullptr) {
+  // The first read on a thread picks an EventBase, which finds out whether the
+  // thread runs one of the read executor.
+  const OwnReadEventBase& own = CurrentThreadOwnReadEventBase();
+  if (read_executor == nullptr ||
+      (own.executor != read_executor && !PickReadEventBase(read_executor))) {
     CoroutineStatsContextScope stats_scope(
         WithoutAsyncReadCPUTime(std::move(stats_config)), env);
     co_return sync_read();
@@ -66,12 +69,13 @@ folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
   folly::Try<T> result;
   {
     CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
-    if (current_executor == read_event_base) {
+    if (own.event_base == current_executor) {
+      // The awaiting coroutine's executor holds a token for this EventBase.
       co_return co_await folly::coro::co_nothrow(read(reader));
     }
 
     folly::coro::Task<T> task = read(reader);
-    CallerExecutorRead queue(read_event_base);
+    CallerExecutorRead queue(read_executor);
     const folly::CancellationToken& token =
         co_await folly::coro::co_current_cancellation_token;
 

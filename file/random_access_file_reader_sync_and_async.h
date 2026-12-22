@@ -42,7 +42,10 @@ namespace ROCKSDB_NAMESPACE {
 //    SubmitReadAsync() lets its callback run the rest of the query.
 // In a CallerExecutorRead, a thread that does not run its read EventBase
 // leaves the submission to the CallerExecutorRead, which submits on that
-// EventBase when the step ends.
+// EventBase when the step ends. Without a read EventBase, the thread submits
+// the reads itself, and the default FileSystem reads synchronously. A read
+// executor thread outside its EventBase's loop, which is destroying that
+// EventBase, reads synchronously with the default SubmitReadAsync().
 // It must be awaited in a folly::coro::Task, whose co_await supplies the
 // executor through viaIfAsync() and the async stack frame through
 // co_withAsyncStack.
@@ -110,9 +113,13 @@ class SubmitMultiReadAsync {
     // Only this read's own steps defer. A step can start another read, such as
     // a DB::GetAsync() from a hook, which submits its own file reads.
     CallerExecutorRead* caller_executor_read = CallerExecutorRead::Current();
-    if (caller_executor_read != nullptr &&
-        executor_.get() == caller_executor_read &&
-        !caller_executor_read->read_event_base()->inRunningEventBaseThread()) {
+    folly::EventBase* read_event_base =
+        caller_executor_read != nullptr &&
+                executor_.get() == caller_executor_read
+            ? caller_executor_read->ReadEventBase()
+            : nullptr;
+    if (read_event_base != nullptr &&
+        !read_event_base->inRunningEventBaseThread()) {
       // The default FileSystem submits reads only on a read EventBase. The
       // coroutine resumes in a later step of the read.
       caller_executor_read->DeferSubmit([this] {
@@ -135,10 +142,19 @@ class SubmitMultiReadAsync {
 
  private:
   void Submit() {
+    // A read executor thread outside its EventBase's loop is destroying that
+    // EventBase, whose loop would never complete an asynchronous read.
+    const OwnReadEventBase& own = CurrentThreadOwnReadEventBase();
+    const bool read_sync = own.event_base != nullptr &&
+                           !own.event_base->inRunningEventBaseThread();
     for (size_t i = 0; i < num_fs_reqs_; ++i) {
-      if (!file_->SubmitReadAsync(
-              fs_reqs_[i], opts_,
-              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
+      auto on_read_done = [this](FSReadRequest& /*req*/) { OnReadDone(); };
+      const bool submitted_async =
+          read_sync
+              ? file_->FSRandomAccessFile::SubmitReadAsync(fs_reqs_[i], opts_,
+                                                           on_read_done, dbg_)
+              : file_->SubmitReadAsync(fs_reqs_[i], opts_, on_read_done, dbg_);
+      if (!submitted_async) {
         RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
       }
     }

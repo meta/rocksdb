@@ -86,6 +86,7 @@
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
 #include "tools/simulated_hybrid_file_system.h"
+#include "util/async_read_util.h"
 #include "util/atomic.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
@@ -8676,19 +8677,13 @@ class Benchmark {
 #if USE_COROUTINES
   // The executor that runs coroutine jobs: `caller_executor` if any, otherwise
   // an EventBase of `read_executor`.
-  template <typename IOExecutor>
   static folly::Executor::KeepAlive<> GetCoroutineJobExecutor(
-      IOExecutor* read_executor,
+      folly::IOExecutor* read_executor,
       folly::CPUThreadPoolExecutor* caller_executor) {
     if (caller_executor != nullptr) {
       return folly::getKeepAliveToken(caller_executor);
     }
-    // Public builds can pin Folly before the owning acquisition API.
-    if constexpr (requires { read_executor->getEventBaseKeepAlive(); }) {
-      return read_executor->getEventBaseKeepAlive();
-    } else {
-      return folly::getKeepAliveToken(read_executor->getEventBase());
-    }
+    return PickReadEventBase(read_executor);
   }
 
   folly::IOExecutor* GetReadExecutorForCoroutineBenchmark(
