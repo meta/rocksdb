@@ -63,6 +63,49 @@ class ScanWitnessLog {
   bool wrapped_;
 };
 
+// Turns off this thread's read and metadata-read error injection for the
+// lifetime of this object, then restores each of the two switches to the
+// state it had before. Does nothing when `fs` is null. Used around reads that
+// must not see injected errors.
+class ScopedReadErrorInjectionOff {
+ public:
+  explicit ScopedReadErrorInjectionOff(FaultInjectionTestFS* fs) : fs_(fs) {
+    if (fs_ != nullptr) {
+      read_was_on_ =
+          fs_->IsThreadLocalErrorInjectionEnabled(FaultInjectionIOType::kRead);
+      metadata_read_was_on_ = fs_->IsThreadLocalErrorInjectionEnabled(
+          FaultInjectionIOType::kMetadataRead);
+      fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+      fs_->DisableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataRead);
+    }
+  }
+
+  ~ScopedReadErrorInjectionOff() {
+    if (fs_ == nullptr) {
+      return;
+    }
+    if (read_was_on_) {
+      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+    }
+    if (metadata_read_was_on_) {
+      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kMetadataRead);
+    }
+  }
+
+  ScopedReadErrorInjectionOff(const ScopedReadErrorInjectionOff&) = delete;
+  ScopedReadErrorInjectionOff& operator=(const ScopedReadErrorInjectionOff&) =
+      delete;
+  ScopedReadErrorInjectionOff(ScopedReadErrorInjectionOff&&) = delete;
+  ScopedReadErrorInjectionOff& operator=(ScopedReadErrorInjectionOff&&) =
+      delete;
+
+ private:
+  FaultInjectionTestFS* const fs_;
+  bool read_was_on_ = false;
+  bool metadata_read_was_on_ = false;
+};
+
 class StressTest {
  public:
   // Returns true if `error_s` should be treated as retryable rather than a real
@@ -591,6 +634,14 @@ class StressTest {
       const std::vector<int>& /*rand_column_families*/) {
     return Status::NotSupported("TestCustomOperations() must be overridden");
   }
+
+  // Scans the default column family of `db` with `ropt`. For each key that
+  // GetIntVal() parses to an integer k, sets (*key_set)[k]. `key_set` must have
+  // FLAGS_max_key entries, and `db` must use this test's fault injection file
+  // system. Turns off this thread's read and metadata-read error injection
+  // during the scan. Returns the iterator status.
+  Status ScanKeySet(DB* db, const ReadOptions& ropt,
+                    std::vector<bool>* key_set);
 
   void ProcessStatus(SharedState* shared, const std::string& msg,
                      const Status& s, bool ignore_injected_error = true) const;
