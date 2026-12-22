@@ -94,8 +94,10 @@ DEFINE_SYNC_AND_ASYNC(BlocklikeStatus<TBlocklike>,
 
     if (!contents) {
       if (use_block_cache_for_lookup) {
+        const bool no_promotion = for_compaction && !ro.fill_cache &&
+                                  TBlocklike::kBlockType == BlockType::kData;
         s = GetDataBlockFromCache(key, block_cache, out_parsed_block,
-                                  get_context, decomp);
+                                  get_context, decomp, no_promotion);
         // Value could still be null at this point, so check the cache handle
         // and update the read pattern for prefetching
         if (out_parsed_block->GetValue() ||

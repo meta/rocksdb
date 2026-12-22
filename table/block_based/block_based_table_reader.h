@@ -682,7 +682,7 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   WithBlocklikeCheck<Status, TBlocklike> GetDataBlockFromCache(
       const Slice& cache_key, BlockCacheInterface<TBlocklike> block_cache,
       CachableEntry<TBlocklike>* block, GetContext* get_context,
-      UnownedPtr<Decompressor> decomp) const;
+      UnownedPtr<Decompressor> decomp, bool no_promotion) const;
 
   // Put a maybe compressed block to the corresponding block caches.
   // This method will perform decompression against block_contents if needed

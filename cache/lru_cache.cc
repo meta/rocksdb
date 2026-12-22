@@ -296,6 +296,37 @@ void LRUCacheShard::LRU_Insert(LRUHandle* e) {
   lru_usage_ += e->total_charge;
 }
 
+void LRUCacheShard::LRU_InsertAtOldestInPool(LRUHandle* e) {
+  assert(e->next == nullptr);
+  assert(e->prev == nullptr);
+  // LRU_Remove retained the previous pool flags while the entry was pinned.
+  LRUHandle* previous;
+  if (e->InHighPriPool()) {
+    previous = lru_low_pri_;
+    high_pri_pool_usage_ += e->total_charge;
+  } else if (e->InLowPriPool()) {
+    previous = lru_bottom_pri_;
+    if (lru_low_pri_ == lru_bottom_pri_) {
+      lru_low_pri_ = e;
+    }
+    low_pri_pool_usage_ += e->total_charge;
+  } else {
+    previous = &lru_;
+    if (lru_bottom_pri_ == &lru_) {
+      if (lru_low_pri_ == &lru_) {
+        lru_low_pri_ = e;
+      }
+      lru_bottom_pri_ = e;
+    }
+  }
+  e->next = previous->next;
+  e->prev = previous;
+  e->next->prev = e;
+  previous->next = e;
+  lru_usage_ += e->total_charge;
+  MaintainPoolSize();
+}
+
 void LRUCacheShard::MaintainPoolSize() {
   while (high_pri_pool_usage_ > high_pri_pool_capacity_) {
     // Overflow last entry in high-pri pool to low-pri pool.
@@ -433,6 +464,11 @@ LRUHandle* LRUCacheShard::Lookup(const Slice& key, uint32_t hash,
                                  Cache::CreateContext* /*create_context*/,
                                  Cache::Priority /*priority*/,
                                  Statistics* /*stats*/) {
+  return Lookup(key, hash, /*promote=*/true);
+}
+
+LRUHandle* LRUCacheShard::Lookup(const Slice& key, uint32_t hash,
+                                 bool promote) {
   DMutexLock l(mutex_);
   LRUHandle* e = table_.Lookup(key, hash);
   if (e != nullptr) {
@@ -441,9 +477,13 @@ LRUHandle* LRUCacheShard::Lookup(const Slice& key, uint32_t hash,
       // The entry is in LRU since it's in hash and has no external
       // references.
       LRU_Remove(e);
+      e->SetNoPromotion(!promote);
     }
     e->Ref();
-    e->SetHit();
+    if (promote) {
+      e->SetHit();
+      e->SetNoPromotion(false);
+    }
   }
   return e;
 }
@@ -491,7 +531,12 @@ bool LRUCacheShard::Release(LRUHandle* e, bool /*useful*/,
         e->SetInCache(false);
       } else {
         // Put the item back on the LRU list, and don't free it.
-        LRU_Insert(e);
+        if (e->NoPromotion()) {
+          e->SetNoPromotion(false);
+          LRU_InsertAtOldestInPool(e);
+        } else {
+          LRU_Insert(e);
+        }
         must_free = false;
       }
     }
@@ -659,6 +704,11 @@ LRUCache::LRUCache(const LRUCacheOptions& opts) : ShardedCache(opts) {
                            /* max_upper_hash_bits */ 32 - opts.num_shard_bits,
                            alloc, &eviction_callback_);
   });
+}
+
+Cache::Handle* LRUCache::LookupWithoutPromotion(const Slice& key) {
+  const uint32_t hash = LRUCacheShard::ComputeHash(key, hash_seed_);
+  return GetShard(hash).Lookup(key, hash, /*promote=*/false);
 }
 
 Cache::ObjectPtr LRUCache::Value(Handle* handle) {
