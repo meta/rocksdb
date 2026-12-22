@@ -1274,8 +1274,10 @@ const void* BlockBasedTableFactory::GetOptionsPtr(
 //       per key and use_block_based_builder enabled.
 //
 // * block_cache / block_cache_compressed:
-//   We currently only support LRU cache in the GetOptions API.  The LRU
-//   cache can be set by directly specifying its size.
+//   The GetOptions API supports an LRUCache, set by its size or by
+//   name-value pairs, and an S3FifoCache, set with an s3fifo_cache:// string
+//   (see Cache::CreateFromString). The LRU cache can be set by directly
+//   specifying its size.
 //   [Example]:
 //   - Passing {"block_cache", "1M"} in GetBlockBasedTableOptionsFromMap is
 //     equivalent to setting block_cache using NewLRUCache(1024 * 1024).

@@ -709,6 +709,8 @@ class MemTableIterator : public InternalIterator {
     return value_pinned_;
   }
 
+  bool IsValueMutable() const override { return !value_pinned_; }
+
  private:
   DynamicBloom* bloom_;
   const SliceTransform* const prefix_extractor_;

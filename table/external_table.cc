@@ -12,7 +12,9 @@
 #include <unordered_map>
 
 #include "db/dbformat.h"
+#include "db/pinned_iterators_manager.h"
 #include "db/range_tombstone_fragmenter.h"
+#include "db/seqno_to_time_mapping.h"
 #include "logging/logging.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/table.h"
@@ -26,6 +28,7 @@
 #include "table/range_del_block.h"
 #include "table/table_builder.h"
 #include "table/table_reader.h"
+#include "util/cast_util.h"
 #include "util/coro_utils.h"
 #include "util/string_util.h"
 
@@ -292,7 +295,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
   ExternalTableIteratorAdapter& operator=(ExternalTableIteratorAdapter&&) =
       delete;
 
-  ~ExternalTableIteratorAdapter() override {}
+  ~ExternalTableIteratorAdapter() override { ResetValuePin(); }
 
   bool Valid() const override { return valid_; }
 
@@ -400,6 +403,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
           result->key = key();
         }
       } else {
+        ResetValuePin();
         status_ = iterator_->status();
       }
     } else {
@@ -410,6 +414,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
 
   bool PrepareValue() override {
     if (iterator_ && !result_.value_prepared) {
+      ResetValuePin();
       valid_ = iterator_->PrepareValue();
       status_ = iterator_->status();
       if (!status_.ok()) {
@@ -443,9 +448,22 @@ class ExternalTableIteratorAdapter : public InternalIterator {
 
   Slice value() const override {
     if (iterator_) {
+      PinCurrentValue();
       return iterator_->value();
     }
     return Slice();
+  }
+
+  void SetPinnedItersMgr(PinnedIteratorsManager* pinned_iters_mgr) override {
+    if (pinned_iters_mgr_ != pinned_iters_mgr) {
+      ResetValuePin();
+      pinned_iters_mgr_ = pinned_iters_mgr;
+    }
+  }
+
+  bool IsValuePinned() const override {
+    assert(Valid());
+    return PinCurrentValue();
   }
 
   Status status() const override { return status_; }
@@ -454,6 +472,7 @@ class ExternalTableIteratorAdapter : public InternalIterator {
     if (!iterator_) {
       return;
     }
+    ResetValuePin();
     if constexpr (Mode == ExternalTableMode::kFull) {
       // TODO: Support full-mode MultiScan preparation.
       iterator_->Prepare(nullptr, 0);
@@ -468,12 +487,47 @@ class ExternalTableIteratorAdapter : public InternalIterator {
   std::unique_ptr<ExternalTableIteratorBase> iterator_;
   const InternalKeyComparator& internal_comparator_;
   const SequenceNumber global_seqno_;
+  PinnedIteratorsManager* pinned_iters_mgr_ = nullptr;
+  // The pin of the current value. PinValue() runs at most once per position
+  // (value_pin_attempted_), only while pinning is enabled, and each move hands
+  // its cleanups to pinned_iters_mgr_, or runs them once pinning has ended.
+  mutable Cleanable value_pin_;
   IterKey key_;
+  mutable bool value_pinned_ = false;
+  mutable bool value_pin_attempted_ = false;
   bool valid_;
   Status status_;
   IterateResult result_;
 
+  bool PinCurrentValue() const {
+    if (!pinned_iters_mgr_ || !pinned_iters_mgr_->PinningEnabled()) {
+      return false;
+    }
+    if (!value_pin_attempted_) {
+      value_pinned_ = iterator_->PinValue(value_pin_);
+      value_pin_attempted_ = true;
+    }
+    return value_pinned_;
+  }
+
+  void ResetValuePin() {
+    if (!value_pin_attempted_) {
+      return;
+    }
+    value_pin_attempted_ = false;
+    if (!value_pinned_) {
+      return;
+    }
+    if (pinned_iters_mgr_ && pinned_iters_mgr_->PinningEnabled()) {
+      value_pin_.DelegateCleanupsTo(pinned_iters_mgr_);
+    } else {
+      value_pin_.Reset();
+    }
+    value_pinned_ = false;
+  }
+
   void UpdateKey(OptSlice res = OptSlice()) {
+    ResetValuePin();
     if (iterator_) {
       valid_ = iterator_->Valid();
       status_ = iterator_->status();
@@ -629,11 +683,13 @@ class ExternalTableReaderAdapter : public TableReader {
   ExternalTableReaderAdapter(
       const InternalKeyComparator& internal_comparator,
       std::unique_ptr<ExternalTableReaderBase<Mode>>&& reader,
+      uint64_t file_size,
       std::shared_ptr<const TableProperties> table_properties,
       SequenceNumber global_seqno,
       std::unique_ptr<FragmentedRangeTombstoneList> fragmented_range_dels)
       : internal_comparator_(internal_comparator),
         reader_(std::move(reader)),
+        file_size_(file_size),
         table_properties_(std::move(table_properties)),
         global_seqno_(global_seqno),
         fragmented_range_dels_(std::move(fragmented_range_dels)) {}
@@ -687,14 +743,26 @@ class ExternalTableReaderAdapter : public TableReader {
         fragmented_range_dels_, internal_comparator_, read_seqno, timestamp);
   }
 
-  uint64_t ApproximateOffsetOf(const ReadOptions&, const Slice&,
-                               TableReaderCaller) override {
-    return 0;
+  // VersionSet subtracts offsets from the file size, so results are capped at
+  // the file size.
+  uint64_t ApproximateOffsetOf(const ReadOptions& read_options,
+                               const Slice& key,
+                               TableReaderCaller /*caller*/) override {
+    IterKey stored_key;
+    return std::min(reader_->ApproximateOffsetOf(
+                        read_options, ToExternalLookupKey(key, &stored_key)),
+                    file_size_);
   }
 
-  uint64_t ApproximateSize(const ReadOptions&, const Slice&, const Slice&,
-                           TableReaderCaller) override {
-    return 0;
+  uint64_t ApproximateSize(const ReadOptions& read_options, const Slice& start,
+                           const Slice& end,
+                           TableReaderCaller /*caller*/) override {
+    IterKey stored_start;
+    IterKey stored_end;
+    return std::min(reader_->ApproximateSize(
+                        read_options, ToExternalLookupKey(start, &stored_start),
+                        ToExternalLookupKey(end, &stored_end)),
+                    file_size_);
   }
 
   void SetupForCompaction() override {}
@@ -723,8 +791,28 @@ class ExternalTableReaderAdapter : public TableReader {
   }
 
  private:
+  // Returns `internal_key` in the form that the external reader's Get()
+  // receives, using `stored_key` when the key must be rewritten.
+  Slice ToExternalLookupKey(const Slice& internal_key,
+                            IterKey* stored_key) const {
+    if constexpr (Mode == ExternalTableMode::kOnlyZeroSeqnoAndPuts) {
+      return ExtractUserKey(internal_key);
+    } else {
+      Slice lookup_key = internal_key;
+      const Status status = SetExternalTableGlobalSeqnoLookupKey(
+          &lookup_key, global_seqno_, kValueTypeForSeek, stored_key);
+      if (!status.ok()) {
+        // RocksDB only passes well-formed internal keys.
+        assert(false);
+        return internal_key;
+      }
+      return lookup_key;
+    }
+  }
+
   const InternalKeyComparator& internal_comparator_;
   std::unique_ptr<ExternalTableReaderBase<Mode>> reader_;
+  const uint64_t file_size_;
   std::shared_ptr<const TableProperties> table_properties_;
   const SequenceNumber global_seqno_;
   std::shared_ptr<FragmentedRangeTombstoneList> fragmented_range_dels_;
@@ -777,6 +865,8 @@ class ExternalTableBuilderAdapter : public TableBuilder {
                      "db_host_id property will not be set");
     }
     properties_.orig_file_number = topts.cur_file_num;
+    properties_.oldest_key_time = topts.oldest_key_time;
+    properties_.newest_key_time = topts.newest_key_time;
     properties_.comparator_name = topts.ioptions.user_comparator != nullptr
                                       ? topts.ioptions.user_comparator->Name()
                                       : "nullptr";
@@ -892,6 +982,12 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     // Approximate the data size
     properties_.data_size =
         properties_.raw_key_size + properties_.raw_value_size;
+    // As in BlockBasedTableBuilder, read the clock when finishing so that this
+    // time is no earlier than when any entry was added.
+    int64_t now = 0;
+    if (ioptions_.clock->GetCurrentTime(&now).ok()) {
+      properties_.file_creation_time = lossless_cast<uint64_t>(now);
+    }
 
     PropertyBlockBuilder property_block_builder;
     property_block_builder.AddTableProperty(properties_);
@@ -961,6 +1057,11 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     properties.num_deletions = properties_.num_deletions;
     properties.num_range_deletions = properties_.num_range_deletions;
     properties.num_merge_operands = properties_.num_merge_operands;
+    properties.oldest_key_time = properties_.oldest_key_time;
+    properties.newest_key_time = properties_.newest_key_time;
+    properties.file_creation_time = properties_.file_creation_time;
+    properties.oldest_ancestor_time = properties_.oldest_ancestor_time;
+    properties.seqno_to_time_mapping = properties_.seqno_to_time_mapping;
     for (const auto& property : properties_.user_collected_properties) {
       properties.user_collected_properties.insert_or_assign(property.first,
                                                             property.second);
@@ -974,6 +1075,13 @@ class ExternalTableBuilderAdapter : public TableBuilder {
 
   const char* GetFileChecksumFuncName() const override {
     return builder_->GetFileChecksumFuncName();
+  }
+
+  void SetSeqnoTimeTableProperties(const SeqnoToTimeMapping& relevant_mapping,
+                                   uint64_t oldest_ancestor_time) override {
+    assert(properties_.seqno_to_time_mapping.empty());
+    relevant_mapping.EncodeTo(properties_.seqno_to_time_mapping);
+    properties_.oldest_ancestor_time = oldest_ancestor_time;
   }
 
  private:
@@ -1189,7 +1297,7 @@ class ExternalTableFactoryAdapter : public TableFactory {
     }
 
     table_reader->reset(new ExternalTableReaderAdapter<Mode>(
-        topts.internal_comparator, std::move(reader),
+        topts.internal_comparator, std::move(reader), file_size,
         std::move(table_properties), global_seqno,
         std::move(fragmented_range_dels)));
     return Status::OK();

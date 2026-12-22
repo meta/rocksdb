@@ -358,6 +358,40 @@ Status DBImpl::GetLiveFilesStorageInfoForSubsetCheckpoint(
                                      /*pin_request=*/nullptr);
 }
 
+Status DBImpl::CheckNeededWalsListed(
+    const std::vector<uint64_t>& needed_wal_numbers,
+    const VectorWalPtr& listed_wal_files) {
+  std::unordered_set<uint64_t> listed;
+  for (const auto& wal : listed_wal_files) {
+    if (wal->Type() == kAliveLogFile) {
+      listed.insert(wal->LogNumber());
+    }
+  }
+  std::vector<uint64_t> unlisted;
+  for (uint64_t number : needed_wal_numbers) {
+    if (listed.count(number) == 0) {
+      unlisted.push_back(number);
+    }
+  }
+  if (unlisted.empty()) {
+    return Status::OK();
+  }
+  // A WAL that has become obsolete since the state was captured can be gone
+  // legitimately if the caller did not disable file deletions, but a WAL is
+  // only deleted after it leaves alive_wal_files_.
+  InstrumentedMutexLock l(&mutex_);
+  for (uint64_t number : unlisted) {
+    for (const WalFileNumberSize& wal : alive_wal_files_) {
+      if (wal.number == number) {
+        return Status::Corruption(
+            "Missing WAL file needed by the DB",
+            LogFileName(immutable_db_options_.GetWalDir(), number));
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Status DBImpl::GetLiveFilesStorageInfoImpl(
     const LiveFilesStorageInfoOptions& opts,
     const std::vector<uint32_t>& include_cf_ids,
@@ -590,6 +624,14 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   const uint64_t min_log_num = MinLogNumberToKeep();
   // Ensure consistency with manifest for track_and_verify_wals_in_manifest
   const uint64_t max_log_num = cur_wal_number_;
+  // The WALs that the state captured above still needs, which must all be in
+  // the WAL directory listing below
+  std::vector<uint64_t> needed_wal_numbers;
+  for (const WalFileNumberSize& wal : alive_wal_files_) {
+    if (wal.number >= min_log_num && wal.number <= max_log_num) {
+      needed_wal_numbers.push_back(wal.number);
+    }
+  }
 
   if (options_number != 0) {
     // A concurrent SetOptions() may otherwise delete this OPTIONS file before
@@ -722,6 +764,9 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
     // FIXME: avoid querying the filesystem for current WAL state
     s = GetSortedWalFilesImpl(live_wal_files,
                               /* need_seqnos */ false);
+  }
+  if (s.ok()) {
+    s = CheckNeededWalsListed(needed_wal_numbers, live_wal_files);
   }
   if (!s.ok()) {
     return s;

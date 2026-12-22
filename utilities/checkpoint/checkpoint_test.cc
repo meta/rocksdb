@@ -2103,6 +2103,65 @@ TEST_F(CheckpointTest, BackupWithAtomicFlushSkipsWAL) {
   test::DeleteDir(env_, backup_dir);
 }
 
+TEST_F(CheckpointTest, MissingLiveWal) {
+  // A copy of a DB whose live WAL file has gone missing would silently lack
+  // the writes in it, unless a flush first moves them into table files.
+  Options options = CurrentOptions();
+  Reopen(options);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("k2", "v2"));
+  std::unique_ptr<WalFile> live_wal;
+  ASSERT_OK(db_->GetCurrentWalFile(&live_wal));
+  const uint64_t lost_wal_number = live_wal->LogNumber();
+  ASSERT_OK(env_->DeleteFile(LogFileName(dbname_, lost_wal_number)));
+
+  std::vector<LiveFileStorageInfo> files;
+  LiveFilesStorageInfoOptions no_flush;
+  no_flush.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  ASSERT_EQ(db_->GetLiveFilesStorageInfo(no_flush, &files).code(),
+            Status::Code::kCorruption);
+
+  std::string checkpoint_dir =
+      test::PerThreadDBPath(env_, "checkpoint_lost_wal");
+  ASSERT_OK(DestroyDB(checkpoint_dir, options));
+  Checkpoint* checkpoint_ptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint_ptr));
+  std::unique_ptr<Checkpoint> checkpoint(checkpoint_ptr);
+  ASSERT_EQ(checkpoint
+                ->CreateCheckpoint(checkpoint_dir,
+                                   std::numeric_limits<uint64_t>::max())
+                .code(),
+            Status::Code::kCorruption);
+
+  std::string backup_dir = test::PerThreadDBPath(env_, "backup_lost_wal");
+  test::DeleteDir(env_, backup_dir);
+  BackupEngineOptions backup_options(backup_dir);
+  backup_options.destroy_old_data = true;
+  BackupEngine* backup_engine_ptr;
+  ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine_ptr));
+  std::unique_ptr<BackupEngine> backup_engine(backup_engine_ptr);
+  ASSERT_EQ(backup_engine->CreateNewBackup(db_.get()).code(),
+            Status::Code::kCorruption);
+
+  // After a flush, the lost WAL is no longer needed
+  LiveFilesStorageInfoOptions with_flush;
+  with_flush.wal_size_for_flush = 0;
+  ASSERT_OK(db_->GetLiveFilesStorageInfo(with_flush, &files));
+  bool found_wal = false;
+  for (const LiveFileStorageInfo& file : files) {
+    if (file.file_type == kWalFile) {
+      ASSERT_GT(file.file_number, lost_wal_number);
+      found_wal = true;
+    }
+  }
+  ASSERT_TRUE(found_wal);
+
+  backup_engine.reset();
+  test::DeleteDir(env_, backup_dir);
+  ASSERT_OK(DestroyDB(checkpoint_dir, options));
+}
+
 TEST_F(CheckpointTest, BackupWithoutFlushRejectsBlobDirectWrite) {
   Options options = CurrentOptions();
   options.enable_blob_files = true;

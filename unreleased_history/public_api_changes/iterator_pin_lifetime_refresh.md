@@ -1,1 +1,0 @@
-Documented that keys and values an iterator reports as pinned (`rocksdb.iterator.is-key-pinned`, `rocksdb.iterator.is-value-pinned`, `ReadOptions::pin_data`) stay valid only until the iterator is deleted or refreshed, including an automatic refresh with `ReadOptions::auto_refresh_iterator_with_snapshot`. Refreshing could already release them.

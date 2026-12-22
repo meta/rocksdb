@@ -702,7 +702,7 @@ void DBImplSecondary::MaybeWarnAboutRetainedMemtables(
 // The primary keeps min_log_number_to_keep at or below every unresolved prepare
 // and every prepare with unflushed committed data. A recovered transaction
 // entirely below it is therefore committed and flushed, or rolled back; see
-// PrecomputeMinLogNumberToKeep2PC(). FindNewLogNumbers() uses the same
+// VersionSet::ComputeMinLogNumberToKeep(). FindNewLogNumbers() uses the same
 // threshold, so no marker below it can be replayed. If a resolution marker
 // appears in a later WAL, its handler tolerates missing recovery state.
 // Committed writes are skipped because the column family's log number is
@@ -933,7 +933,8 @@ Status DBImplSecondary::NewIterators(
 const Snapshot* DBImplSecondary::GetSnapshot() {
   TEST_SYNC_POINT("DBImplSecondary::GetSnapshot:BeforeMutexLock");
   return GetSnapshotImpl(/*is_write_conflict_boundary=*/false,
-                         SnapshotLockMode::kAcquireDBMutex);
+                         SnapshotLockMode::kAcquireDBMutex,
+                         /*ignored_by_ingestion=*/false);
 }
 
 Status DBImplSecondary::NewIteratorsImpl(
@@ -1955,6 +1956,7 @@ Status DBImplSecondary::CompactWithoutInstallation(
 
   CompactionOptions comp_options;
   comp_options.compression = kDisableCompressionOption;
+  comp_options.output_temperature_override = input.output_temperature_override;
   comp_options.output_file_size_limit = MaxFileSizeForLevel(
       mutable_cf_options, input.output_level, cfd->ioptions().compaction_style,
       vstorage->base_level(),

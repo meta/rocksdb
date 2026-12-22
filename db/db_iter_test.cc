@@ -804,6 +804,88 @@ TEST_F(DBIteratorTest, DBIteratorUseSkipCountSkips) {
   ASSERT_EQ(TestGetTickerCount(options, NUMBER_OF_RESEEKS_IN_ITERATION), 3u);
 }
 
+TEST_F(DBIteratorTest, BackwardIterationWithUnpinnedValues) {
+  class UnpinnedIterator : public TestIterator {
+   public:
+    UnpinnedIterator() : TestIterator(BytewiseComparator()) {}
+
+    bool IsValuePinned() const override { return false; }
+
+    Slice value() const override {
+      scratch_ = TestIterator::value().ToString();
+      return scratch_;
+    }
+
+    void Prev() override {
+      std::fill(scratch_.begin(), scratch_.end(), '?');
+      TestIterator::Prev();
+    }
+
+   private:
+    mutable std::string scratch_;
+  };
+
+  auto* inner = new UnpinnedIterator();
+  inner->AddPut("a", "previous");
+  inner->AddPut("b", "max");
+  inner->AddMerge("b", "low");
+  inner->Finish();
+
+  Options options;
+  options.statistics = CreateDBStatistics();
+  options.merge_operator = MergeOperators::CreateMaxOperator();
+  options.max_sequential_skip_in_iterations = 1;
+  std::unique_ptr<Iterator> iter(DBIter::NewIter(
+      env_, ReadOptions(), ImmutableOptions(options), MutableCFOptions(options),
+      BytewiseComparator(), inner, nullptr /* version */, 10 /* sequence */,
+      nullptr /* read_callback */, /*active_mem=*/nullptr));
+
+  iter->SeekToLast();
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key(), "b");
+  ASSERT_EQ(iter->value(), "max");
+  ASSERT_GT(TestGetTickerCount(options, NUMBER_OF_RESEEKS_IN_ITERATION), 0u);
+
+  iter->Prev();
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key(), "a");
+  ASSERT_EQ(iter->value(), "previous");
+}
+
+TEST_F(DBIteratorTest, BackwardIterationChecksMutabilityBeforeRead) {
+  class MutableIterator : public TestIterator {
+   public:
+    MutableIterator() : TestIterator(BytewiseComparator()) {}
+
+    bool IsValuePinned() const override { return false; }
+    bool IsValueMutable() const override { return true; }
+
+    uint64_t write_unix_time() const override {
+      ADD_FAILURE() << "Read write time from a mutable value";
+      return 0;
+    }
+  };
+
+  Options options;
+  for (auto max_skip : {0, 1}) {
+    options.max_sequential_skip_in_iterations = max_skip;
+    auto* inner = new MutableIterator();
+    inner->AddTimedPut("a", "value", 100);
+    inner->Finish();
+    std::unique_ptr<Iterator> iter(DBIter::NewIter(
+        env_, ReadOptions(), ImmutableOptions(options),
+        MutableCFOptions(options), BytewiseComparator(), inner,
+        nullptr /* version */, 10 /* sequence */, nullptr /* read_callback */,
+        /*active_mem=*/nullptr));
+
+    iter->SeekToLast();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_TRUE(iter->status().IsNotSupported());
+  }
+}
+
 TEST_F(DBIteratorTest, DBIteratorUseSkip) {
   ReadOptions ro;
   Options options;

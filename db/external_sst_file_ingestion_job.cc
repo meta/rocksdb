@@ -806,7 +806,9 @@ Status ExternalSstFileIngestionJob::Run() {
 
   if (ingestion_options_.snapshot_consistency) {
     // We need to assign a global sequence number to all the files even
-    // if the don't overlap with any ranges since we have snapshots
+    // if they don't overlap with any ranges since we have snapshots. Snapshots
+    // whose readers detect a concurrent ingestion by themselves do not count
+    // (see SnapshotImpl::ignored_by_ingestion_).
     force_global_seqno = db_snapshots_->AnySnapshotWhileNewBlocked();
   }
   // No allocated sequence number is above this: the caller stopped all writes

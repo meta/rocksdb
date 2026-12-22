@@ -240,9 +240,7 @@ void FullFilterBlockReader::MayMatch(MultiGetRange* range,
       range->SkipKey(iter);
       PERF_COUNTER_ADD(bloom_sst_miss_count, 1);
     } else {
-      // PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
-      PerfContext* perf_ctx = get_perf_context();
-      perf_ctx->bloom_sst_hit_count++;
+      PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
     }
     ++i;
   }

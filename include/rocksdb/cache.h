@@ -482,6 +482,111 @@ struct HyperClockCacheOptions : public ShardedCacheOptions {
   std::shared_ptr<Cache> MakeSharedCache() const;
 };
 
+// EXPERIMENTAL: the API and the s3fifo_cache:// option string are subject to
+// change.
+// S3FifoCache - A sharded cache with S3-FIFO eviction (SOSP '23): new entries
+// enter a probation queue; an entry hit at least twice before it reaches the
+// probation head moves to a resident queue. In each shard, probation evicts
+// first while its unpinned entries hold more than a small share of the shard,
+// counting the incoming entry when it will enter probation (details in
+// cache/s3fifo_cache.h), or while resident is empty. Keys recently
+// evicted from probation are remembered; re-inserted, they go to resident.
+// Lookup, Ref and most Releases take no lock. Cache::Priority is ignored;
+// pinned entries are never evicted.
+//
+// An insert can also find nothing to evict while nothing is pinned, when no
+// unpinned entry of its shard can be evicted during the insert: probation
+// entries hit twice are promoted rather than evicted, and every resident
+// entry, including those just promoted, is hit often enough to outlast the
+// clock (in practice only small shards whose entries are all hot). This also
+// happens after the insert has evicted some probation entries, when what it
+// still needs must come from resident. The insert is then dropped (no
+// handle), admitted over capacity (with a handle), or under
+// strict_capacity_limit refused with MemoryLimit (with a handle).
+//
+// Unlike LRUCache: a Release never evicts for being over capacity; an entry
+// holds at most 16383 references (then Lookup misses and Ref returns false);
+// it cannot be the primary of NewTieredCache; and without
+// strict_capacity_limit, an insert into a shard whose entries are nearly all
+// pinned looks at a bounded number of them, so it can be dropped or admitted
+// over capacity while an unpinned entry remains (strict_capacity_limit removes
+// the bound).
+//
+// Not cached: an entry whose total charge, including a heap copy of a key that
+// is not 16 bytes, is 4 GiB or more; an entry with the 256th or a later
+// distinct CacheItemHelper of a cache; and, rarely, any entry while its shard
+// has no free entry position. With a handle such an entry is still handed out
+// and charged until released, but Lookup cannot find it (under
+// strict_capacity_limit only if it fits, else MemoryLimit); without one it is
+// dropped.
+//
+// Memory: about 95 to 119 bytes of metadata per entry, remembered keys included
+// (charged against capacity under kFullChargeCacheMetadata, the remembered keys
+// only with charge_ghost_metadata on), plus up to about 2.7 MiB of address
+// space reserved per shard (committed up front on Windows). Not charged:
+// per-thread, per-shard state (one cache line per thread for up to 8192
+// threads, allocated 64 threads at a time), and about 10 KiB of memory per
+// shard from construction (with transparent huge pages not set to "always";
+// with "always", up to a 2 MiB page per shard), so an explicit num_shard_bits
+// near the maximum costs gigabytes (about 5 GiB at 19 bits).
+//
+// Construction: MakeSharedCache returns nullptr if a reservation fails (e.g.
+// under vm.overcommit_memory=2 or a limited address space), if num_shard_bits
+// is 20 or more, or if capacity is above SIZE_MAX - (shards - 1).
+// Cache::CreateFromString("s3fifo_cache://...") reports each of these as
+// InvalidArgument. The string takes no hash_seed.
+//
+// Older releases: a RocksDB release whose Cache::CreateFromString does not know
+// s3fifo_cache:// accepts the string and returns OK under the default
+// ignore_unsupported_options. It leaves the option as it was: block_cache keeps
+// the default cache, and blob_cache stays unset. To detect an ignored string,
+// check after parsing that the cache is non-null and its Name() is
+// "S3FifoCache". On a release that does know s3fifo_cache://, the same check
+// also catches a rejection that ignore_unknown_options=true drops, such as a
+// slot-table reservation that fails on some of the hosts that share one
+// config.
+//
+// Sharding: num_shard_bits = -1 keeps shards in [4 MiB, 128 MiB] (fits 4 KiB
+// entries) up to 512 GiB (at most 12 bits); set it for larger caches or smaller
+// entries, else keep the default (hits take no lock, so more shards do not help
+// concurrent hits). Each shard reserves its index for its capacity at
+// construction, so build a cache that SetCapacity may raise a lot at its
+// largest capacity and lower it.
+//
+// GetPinnedUsage scans every entry position of every shard, under the
+// caller's lock (the DB mutex for rocksdb.block-cache-pinned-usage). Details:
+// cache/s3fifo_cache.h.
+struct S3FifoCacheOptions : public ShardedCacheOptions {
+  // Whether to use adaptive mutexes for cache shards. Note that adaptive
+  // mutexes need to be supported by the platform in order for this to have any
+  // effect. The default value is true if RocksDB is compiled with
+  // -DROCKSDB_DEFAULT_TO_ADAPTIVE_MUTEX, false otherwise.
+  bool use_adaptive_mutex = kDefaultToAdaptiveMutex;
+
+  // Whether the remembered keys (the ghost queue) count against capacity
+  // under kFullChargeCacheMetadata (kDontChargeCacheMetadata charges no
+  // metadata). The ghost lets a key evicted from probation return straight to
+  // resident; it costs 24 to 48 bytes per entry the table holds at its load
+  // factor, at most 1.5 MiB per shard (briefly 2.25 MiB while it resizes).
+  //   true (default): capacity bounds memory. The ghost is charged with the
+  //     slot table it is sized from and takes its room from cached data.
+  //   false: the ghost is not charged, so memory exceeds capacity by about
+  //     24-48 / (average entry charge + 71): about 1% with 4 KiB blocks and
+  //     0.3-0.6% with 8 KiB ones, up to 10% when entries average about 410
+  //     bytes, and more for smaller ones (15% at 256 bytes). Table growth then
+  //     costs the slot table's charge alone, which also moves the points
+  //     where an insert is refused as never fitting or where a growth step
+  //     waits for room.
+  bool charge_ghost_metadata = true;
+
+  // No positional constructor: set the fields (capacity, num_shard_bits, ...)
+  // by name.
+  S3FifoCacheOptions() {}
+
+  // Construct an instance of S3FifoCache using these options
+  std::shared_ptr<Cache> MakeSharedCache() const;
+};
+
 // DEPRECATED - The old Clock Cache implementation had an unresolved bug and
 // has been removed. The new HyperClockCache requires an additional
 // configuration parameter that is not provided by this API. This function

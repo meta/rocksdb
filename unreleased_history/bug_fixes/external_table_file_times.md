@@ -1,0 +1,1 @@
+External table files now record the `oldest_ancestor_time`, `file_creation_time`, `oldest_key_time` and `newest_key_time` table properties, as block-based tables do. Previously `RepairDB()` lost the ages of such files, so `ttl` compaction never selected them again.

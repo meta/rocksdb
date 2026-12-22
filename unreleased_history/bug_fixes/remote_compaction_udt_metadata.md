@@ -1,1 +1,0 @@
-Fixed remote compaction (`CompactionService`) with user-defined timestamps. Previously, the primary installed remote output files without their timestamp metadata, resulting in data loss and other misbehaviors.
