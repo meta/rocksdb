@@ -38,6 +38,7 @@
 #include "util/compression.h"
 #ifdef GFLAGS
 #include "cache/s3fifo_cache.h"
+#include "db/manifest_ops.h"
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_compaction_filter.h"
 #include "db_stress_tool/db_stress_compaction_service.h"
@@ -616,6 +617,40 @@ bool MaybeEnableOpenFaultInjection(
   EnableThreadLocalOpenFault(fault_injection_fs, FaultInjectionIOType::kWrite,
                              open_fault_injection.write_one_in);
   return true;
+}
+
+// Returns how many faults were injected on this thread since the counts were
+// last reset (MaybeEnableOpenFaultInjection() starts them at zero), and resets
+// them.
+int GetAndResetInjectedOpenFaultCount(
+    const std::shared_ptr<FaultInjectionTestFS>& fault_injection_fs) {
+  assert(fault_injection_fs);
+  int count = 0;
+  for (FaultInjectionIOType io_type :
+       {FaultInjectionIOType::kRead, FaultInjectionIOType::kWrite,
+        FaultInjectionIOType::kMetadataRead,
+        FaultInjectionIOType::kMetadataWrite}) {
+    count +=
+        fault_injection_fs->GetAndResetInjectedThreadLocalErrorCount(io_type);
+  }
+  return count;
+}
+
+// Gets the number and size of the MANIFEST that CURRENT names, which is the
+// live MANIFEST. The DB directory can also hold an older MANIFEST: when
+// DB::Close() rolls the MANIFEST, the old one stays until the next open
+// deletes it.
+Status GetLiveManifestNumberAndSize(const std::string& db_path,
+                                    uint64_t* manifest_number,
+                                    uint64_t* manifest_size) {
+  std::string manifest_path;
+  Status s = GetCurrentManifestPath(
+      db_path, Env::Default()->GetFileSystem().get(), /*is_retry=*/false,
+      &manifest_path, manifest_number);
+  if (s.ok()) {
+    s = Env::Default()->GetFileSize(manifest_path, manifest_size);
+  }
+  return s;
 }
 
 bool NeedsFaultInjection() {
@@ -6005,6 +6040,7 @@ void StressTest::Open(SharedState* shared, bool reopen) {
   assert(db_ == nullptr);
   assert(txn_db_ == nullptr);
   assert(optimistic_txn_db_ == nullptr);
+  num_open_faults_injected_ = 0;
   if (FLAGS_use_trie_index) {
     udi_factory_ = std::make_shared<trie_index::TrieIndexFactory>();
   }
@@ -6266,6 +6302,8 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
         if (open_fault_injection_enabled) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
+          num_open_faults_injected_ +=
+              GetAndResetInjectedOpenFaultCount(db_fault_injection_fs_);
 
           if (s.ok()) {
             // Injected errors might happen in background compactions. We
@@ -6666,42 +6704,18 @@ void StressTest::RecordManifestStateBeforeReopen() {
     return;
   }
 
-  // Record MANIFEST file info
-  std::vector<std::string> files;
+  // Record the live MANIFEST
   const std::string& db_path = GetDbPath();
-  Status s = Env::Default()->GetChildren(db_path, &files);
+  Status s = GetLiveManifestNumberAndSize(db_path,
+                                          &manifest_file_number_before_reopen_,
+                                          &manifest_file_size_before_reopen_);
   if (!s.ok()) {
-    fprintf(
-        stderr,
-        "Warning: Failed to list DB directory for MANIFEST verification: %s\n",
-        s.ToString().c_str());
+    fprintf(stderr,
+            "Warning: Failed to get the live MANIFEST for MANIFEST "
+            "verification: %s\n",
+            s.ToString().c_str());
     manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
     return;
-  }
-
-  manifest_file_number_before_reopen_ = 0;
-  manifest_file_size_before_reopen_ = 0;
-
-  for (const auto& f : files) {
-    if (f.find("MANIFEST-") == 0) {
-      // Extract file number from MANIFEST-xxxxxx
-      uint64_t number;
-      FileType type;
-      if (ParseFileName(f, &number, &type) && type == kDescriptorFile) {
-        manifest_file_number_before_reopen_ = number;
-        std::string manifest_path = db_path;
-        manifest_path.append("/").append(f);
-        Status file_s = Env::Default()->GetFileSize(
-            manifest_path, &manifest_file_size_before_reopen_);
-        if (!file_s.ok()) {
-          fprintf(stderr, "Warning: Failed to get MANIFEST file size: %s\n",
-                  file_s.ToString().c_str());
-          manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
-          return;
-        }
-        break;
-      }
-    }
   }
 
   // Record CURRENT file content for both REUSE_ONLY and REUSE_AND_CURRENT
@@ -6724,36 +6738,46 @@ void StressTest::VerifyManifestNotRewritten() {
     return;
   }
 
-  const bool strict_mode = (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT);
-
-  // Get current MANIFEST file info
-  const std::string& db_path = GetDbPath();
-  std::vector<std::string> files;
-  Status s = Env::Default()->GetChildren(db_path, &files);
-  if (!s.ok()) {
-    fprintf(
-        stderr,
-        "Warning: Failed to list DB directory for MANIFEST verification: %s\n",
-        s.ToString().c_str());
-    manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
-    return;
+  // STRICT mode is chosen from the flags before the reopen. Leave it for a
+  // reopen that can write the MANIFEST without a bug:
+  // - A fault injected while reopening can make DB::Open() create a fresh
+  //   MANIFEST: VersionSet::ReopenManifestForAppend() falls back to one when it
+  //   cannot reopen the current MANIFEST for append, for example when
+  //   ReopenWritableFile() or GetFileSize() fails.
+  // - DB::Open() turns off avoid_flush_during_recovery when allow_2pc is set,
+  //   as TransactionDB::Open() does. Recovery then flushes the data in the WAL
+  //   and records the new SST file in the MANIFEST.
+  // MANIFEST writes of such a reopen are reported as warnings.
+  if (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT) {
+    if (num_open_faults_injected_ > 0) {
+      fprintf(stdout,
+              "MANIFEST verification is not strict for this reopen: %d "
+              "fault(s) were injected while opening the DB\n",
+              num_open_faults_injected_);
+      manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    } else if (!db_->GetDBOptions().avoid_flush_during_recovery) {
+      fprintf(stdout,
+              "MANIFEST verification is not strict for this reopen: the DB "
+              "was opened with avoid_flush_during_recovery=false\n");
+      manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    }
   }
 
+  const bool strict_mode = (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT);
+
+  // Get the live MANIFEST after the reopen
+  const std::string& db_path = GetDbPath();
   uint64_t current_manifest_number = 0;
   uint64_t current_manifest_size = 0;
-
-  for (const auto& f : files) {
-    if (f.find("MANIFEST-") == 0) {
-      uint64_t number;
-      FileType type;
-      if (ParseFileName(f, &number, &type) && type == kDescriptorFile) {
-        current_manifest_number = number;
-        std::string manifest_path = db_path;
-        manifest_path.append("/").append(f);
-        Env::Default()->GetFileSize(manifest_path, &current_manifest_size);
-        break;
-      }
-    }
+  Status s = GetLiveManifestNumberAndSize(db_path, &current_manifest_number,
+                                          &current_manifest_size);
+  if (!s.ok()) {
+    fprintf(stderr,
+            "Warning: Failed to get the live MANIFEST for MANIFEST "
+            "verification: %s\n",
+            s.ToString().c_str());
+    manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
+    return;
   }
 
   // Check MANIFEST reuse
@@ -6795,7 +6819,8 @@ void StressTest::VerifyManifestNotRewritten() {
                   "  - reuse_manifest_on_open=1\n"
                   "  - avoid_flush_during_recovery=true\n"
                   "  - write_dbid_to_manifest=0\n"
-                  "  - No fault injection\n"
+                  "  - No metadata write fault injection, and no fault "
+                  "injected while reopening the DB\n"
                   "  - Not in BER mode\n"
                   "Expected complete avoidance (0 bytes growth). "
                   "This indicates a bug in the MANIFEST optimization.\n",
