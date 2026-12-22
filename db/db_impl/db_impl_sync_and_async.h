@@ -241,8 +241,17 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   } else {
     sv = get_impl_options.lazy_columns_shared_sv;
   }
+  // A replaced Version view (see below) never goes back to the thread-local
+  // slot, so it is always freed with CleanupSuperVersion(). A view is the
+  // only SuperVersion with a null `mem` (see
+  // SuperVersion::is_replaced_version_view).
   Defer sv_cleanup([&] {
-    if (own_super_version) {
+    if (!own_super_version) {
+      return;
+    }
+    if (sv->mem == nullptr) {
+      CleanupSuperVersion(sv);
+    } else {
       ReturnAndCleanupSuperVersion(cfd, sv);
     }
   });
@@ -331,14 +340,53 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
       snapshot = get_impl_options.callback->max_visible_seq();
     }
   }
+  // A snapshot older than a whole-CF replacement reads the replaced Version
+  // (see ColumnFamilyData::AddReplacedVersion()). Only reads with an explicit
+  // snapshot are routed. A read without one needs no routing: it reads its
+  // own SuperVersion, which has either the files before the replacement or
+  // the replacement files.
+  bool routed = false;
+  if (own_super_version && read_options.snapshot != nullptr) {
+    SuperVersion* view = UNLIKELY(cfd->MayReadReplacedVersion(snapshot))
+                             ? GetReplacedVersionView(cfd, snapshot, sv)
+                             : nullptr;
+    if (view != nullptr) {
+#if defined(WITH_COROUTINES)
+      CleanupSuperVersion(sv);
+#else
+      ReturnAndCleanupSuperVersion(cfd, sv);
+#endif
+      sv = view;
+      routed = true;
+    }
+  }
   SequenceNumber lookup_snapshot = snapshot;
   const bool newer_version_present_requested =
       get_impl_options.newer_version_present != nullptr &&
       read_options.snapshot != nullptr;
   const SequenceNumber newer_version_upper_bound_seq =
       newer_version_present_requested ? GetLastPublishedSequence() : snapshot;
+  // Newer-version metadata of a routed read. Once it is published, the
+  // replacement that the read skips acts like a range tombstone over the whole
+  // column family at the cutoff plus the new files, so each key has a later
+  // write. So the read reports a newer version for each key when the snapshot
+  // is below the upper bound, the same condition under which a read that is not
+  // routed tracks newer versions. This can report true for a key that the
+  // replacement did not change. While the replacement writes the MANIFEST, a
+  // read at a snapshot taken before that write can report true for a key with
+  // no committed later write, also when the MANIFEST write then fails. That
+  // departs from the promise of OutputMetadata::newer_version_present; a true
+  // result only makes the caller do extra work. The read never tracks newer
+  // versions in the view: the view holds neither the replacement nor any write
+  // after the cutoff, so tracking in it could report false for a key that the
+  // replacement or a later write changed.
   const bool track_newer_versions = newer_version_present_requested &&
-                                    snapshot < newer_version_upper_bound_seq;
+                                    snapshot < newer_version_upper_bound_seq &&
+                                    !routed;
+  if (newer_version_present_requested && routed &&
+      snapshot < newer_version_upper_bound_seq) {
+    *get_impl_options.newer_version_present = true;
+  }
   if (track_newer_versions) {
     lookup_snapshot = newer_version_upper_bound_seq;
   }
@@ -373,8 +421,14 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   LookupKey lkey(key, lookup_snapshot, read_options.timestamp);
   PERF_TIMER_STOP(get_snapshot_time);
 
-  bool skip_memtable = (read_options.read_tier == kPersistedTier &&
-                        has_unpersisted_data_.load(std::memory_order_relaxed));
+  // A replaced Version view has no memtable: a null `mem` means a view (see
+  // SuperVersion::is_replaced_version_view). MultiGetEntityLazy() can pass a
+  // view as lazy_columns_shared_sv (GetEntityLazyForBatch()), which this
+  // function does not route, so the check uses sv, not `routed`.
+  bool skip_memtable =
+      (read_options.read_tier == kPersistedTier &&
+       has_unpersisted_data_.load(std::memory_order_relaxed)) ||
+      sv->mem == nullptr;
   bool done = false;
   bool is_blob_index = false;
   bool* is_blob_ptr = get_impl_options.is_blob_index;
@@ -624,9 +678,12 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
       *mget_iter->s = Status::OK();
     }
 
+    // A replaced Version view has no memtable: a null `mem` means a view (see
+    // SuperVersion::is_replaced_version_view).
     bool skip_memtable =
         (read_options.read_tier == kPersistedTier &&
-         has_unpersisted_data_.load(std::memory_order_relaxed));
+         has_unpersisted_data_.load(std::memory_order_relaxed)) ||
+        super_version->mem == nullptr;
     if (!skip_memtable) {
       super_version->mem->MultiGet(read_options, &range, callback,
                                    false /* immutable_memtable */,
@@ -862,7 +919,8 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
                     MultiGetContext::MAX_BATCH_SIZE>::iterator& cf_iter) {
         return &(*cf_iter);
       },
-      &cf_sv_pairs, kExtraSvRef, &consistent_seqnum, &sv_from_thread_local);
+      &cf_sv_pairs, kExtraSvRef, /*route_by_snapshot=*/true, &consistent_seqnum,
+      &sv_from_thread_local);
 
   if (!s.ok()) {
     for (size_t i = 0; i < num_keys; ++i) {
@@ -903,9 +961,29 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
   auto cf_sv_pair_iter = cf_sv_pairs.begin();
   while (key_range_per_cf_iter != key_range_per_cf.end() &&
          cf_sv_pair_iter != cf_sv_pairs.end()) {
-    s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
-                 key_range_per_cf_iter->num_keys, &sorted_keys,
-                 cf_sv_pair_iter->super_version, lookup_seqnum, read_callback);
+    if (UNLIKELY(track_newer_versions &&
+                 cf_sv_pair_iter->super_version->is_replaced_version_view)) {
+      // A column family routed to a replaced Version reports a newer version
+      // for each of its keys and does not track in the view (see GetImpl()).
+      // The other column families of the batch track as usual. A replaced
+      // column family has no user-defined timestamp, and the timestamp check
+      // above rejects a read timestamp for it, so no callback is needed.
+      assert(!read_options.timestamp);
+      for (size_t i = key_range_per_cf_iter->start;
+           i < key_range_per_cf_iter->start + key_range_per_cf_iter->num_keys;
+           ++i) {
+        sorted_keys[i]->newer_version_present = true;
+      }
+      s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
+                   key_range_per_cf_iter->num_keys, &sorted_keys,
+                   cf_sv_pair_iter->super_version, consistent_seqnum,
+                   /*callback=*/nullptr);
+    } else {
+      s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
+                   key_range_per_cf_iter->num_keys, &sorted_keys,
+                   cf_sv_pair_iter->super_version, lookup_seqnum,
+                   read_callback);
+    }
     if (!s.ok()) {
       break;
     }
