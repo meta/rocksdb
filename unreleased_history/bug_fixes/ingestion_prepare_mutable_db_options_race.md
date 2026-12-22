@@ -1,0 +1,1 @@
+Fixed a data race when `SetDBOptions()` runs at the same time as an external file ingestion with `atomic_replace_range` that writes a range tombstone file. The race could crash the ingestion or corrupt the options it used.
