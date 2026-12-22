@@ -17,6 +17,17 @@ public class Statistics extends RocksObject {
     super(newStatisticsInstance());
   }
 
+  /**
+   * Creates statistics at the given level. Use {@link StatsLevel#EXCEPT_HISTOGRAM_OR_TIMERS}
+   * to collect only tickers and skip histogram storage. If you enable histograms later,
+   * the first recorded sample allocates storage for all cores.
+   *
+   * @param level the initial statistics level
+   */
+  public Statistics(final StatsLevel level) {
+    super(newStatisticsInstance(level));
+  }
+
   public Statistics(final Statistics otherStatistics) {
     super(newStatistics(otherStatistics.nativeHandle_));
   }
@@ -139,6 +150,11 @@ public class Statistics extends RocksObject {
     return newStatistics();
   }
   private static native long newStatistics();
+  private static long newStatisticsInstance(final StatsLevel level) {
+    RocksDB.loadLibrary();
+    return newStatisticsWithLevel(level.getValue());
+  }
+  private static native long newStatisticsWithLevel(final byte level);
   private static native long newStatistics(final long otherStatisticsHandle);
   private static long newStatisticsInstance(final byte[] ignoreHistograms) {
     RocksDB.loadLibrary();

@@ -5402,19 +5402,26 @@ void rocksdb_options_enable_statistics(rocksdb_options_t* opt) {
   opt->rep.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
 }
 
-void rocksdb_options_set_statistics_level(rocksdb_options_t* opt, int level) {
-  if (!opt->rep.statistics) {
-    return;
-  }
-
+static ROCKSDB_NAMESPACE::StatsLevel ClampStatsLevel(int level) {
   if (level < rocksdb_statistics_level_disable_all) {
     level = rocksdb_statistics_level_disable_all;
   }
   if (level > rocksdb_statistics_level_all) {
     level = rocksdb_statistics_level_all;
   }
-  opt->rep.statistics->set_stats_level(
-      static_cast<ROCKSDB_NAMESPACE::StatsLevel>(level));
+  return static_cast<ROCKSDB_NAMESPACE::StatsLevel>(level);
+}
+
+void rocksdb_options_enable_statistics_with_level(rocksdb_options_t* opt,
+                                                  int level) {
+  opt->rep.statistics =
+      ROCKSDB_NAMESPACE::CreateDBStatisticsWithLevel(ClampStatsLevel(level));
+}
+
+void rocksdb_options_set_statistics_level(rocksdb_options_t* opt, int level) {
+  if (opt->rep.statistics) {
+    opt->rep.statistics->set_stats_level(ClampStatsLevel(level));
+  }
 }
 
 int rocksdb_options_get_statistics_level(rocksdb_options_t* opt) {

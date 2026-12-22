@@ -1021,4 +1021,17 @@ class Statistics : public Customizable {
 // Create a concrete DBStatistics object
 std::shared_ptr<Statistics> CreateDBStatistics();
 
+// Choose the initial statistics level before allocating histogram storage.
+// For example, to collect only tickers:
+//   options.statistics =
+//       CreateDBStatisticsWithLevel(StatsLevel::kExceptHistogramOrTimers);
+//
+// kDisableAll and kExceptHistogramOrTimers skip histogram storage. If a
+// caller later enables histograms with set_stats_level(), the first recorded
+// sample allocates storage for all cores. If that allocation fails, RocksDB
+// skips the sample and retries on the next one. Other levels allocate storage
+// up front, as does CreateDBStatistics(). Lowering the level preserves samples.
+// The returned object supports concurrent recording and level changes.
+std::shared_ptr<Statistics> CreateDBStatisticsWithLevel(StatsLevel level);
+
 }  // namespace ROCKSDB_NAMESPACE

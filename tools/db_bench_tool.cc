@@ -12163,9 +12163,9 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     }
   }
   if (FLAGS_statistics) {
-    dbstats = ROCKSDB_NAMESPACE::CreateDBStatistics();
-  }
-  if (dbstats) {
+    dbstats = ROCKSDB_NAMESPACE::CreateDBStatisticsWithLevel(
+        static_cast<StatsLevel>(FLAGS_stats_level));
+  } else if (dbstats) {
     dbstats->set_stats_level(static_cast<StatsLevel>(FLAGS_stats_level));
   }
   FLAGS_compaction_pri_e =
