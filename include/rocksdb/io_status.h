@@ -45,10 +45,10 @@ class IOStatus : public Status {
   ~IOStatus() {}
 
   // Copy the specified status.
-  IOStatus(const IOStatus& s);
-  IOStatus& operator=(const IOStatus& s);
-  IOStatus(IOStatus&& s) noexcept;
-  IOStatus& operator=(IOStatus&& s) noexcept;
+  IOStatus(const IOStatus& s) = default;
+  IOStatus& operator=(const IOStatus& s) = default;
+  IOStatus(IOStatus&& s) noexcept = default;
+  IOStatus& operator=(IOStatus&& s) noexcept = default;
   bool operator==(const IOStatus& rhs) const;
   bool operator!=(const IOStatus& rhs) const;
 
@@ -169,56 +169,6 @@ inline IOStatus::IOStatus(Code _code, SubCode _subcode, const Slice& msg,
   }
   result[size] = '\0';  // null terminator for C style string
   state_.reset(result);
-}
-
-inline IOStatus::IOStatus(const IOStatus& s) : Status(s.code_, s.subcode_) {
-#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
-  s.checked_ = true;
-#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
-  retryable_ = s.retryable_;
-  data_loss_ = s.data_loss_;
-  scope_ = s.scope_;
-  state_ = (s.state_ == nullptr) ? nullptr : CopyState(s.state_.get());
-}
-inline IOStatus& IOStatus::operator=(const IOStatus& s) {
-  // The following condition catches both aliasing (when this == &s),
-  // and the common case where both s and *this are ok.
-  if (this != &s) {
-#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
-    s.checked_ = true;
-    checked_ = false;
-#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
-    code_ = s.code_;
-    subcode_ = s.subcode_;
-    retryable_ = s.retryable_;
-    data_loss_ = s.data_loss_;
-    scope_ = s.scope_;
-    state_ = (s.state_ == nullptr) ? nullptr : CopyState(s.state_.get());
-  }
-  return *this;
-}
-
-inline IOStatus::IOStatus(IOStatus&& s) noexcept : IOStatus() {
-  *this = std::move(s);
-}
-
-inline IOStatus& IOStatus::operator=(IOStatus&& s) noexcept {
-  if (this != &s) {
-#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
-    s.checked_ = true;
-    checked_ = false;
-#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
-    code_ = std::move(s.code_);
-    s.code_ = kOk;
-    subcode_ = std::move(s.subcode_);
-    s.subcode_ = kNone;
-    retryable_ = s.retryable_;
-    data_loss_ = s.data_loss_;
-    scope_ = s.scope_;
-    s.scope_ = kIOErrorScopeFileSystem;
-    state_ = std::move(s.state_);
-  }
-  return *this;
 }
 
 inline bool IOStatus::operator==(const IOStatus& rhs) const {

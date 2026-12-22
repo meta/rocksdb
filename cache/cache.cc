@@ -14,6 +14,7 @@
 #include <unordered_map>
 
 #include "cache/lru_cache.h"
+#include "cache/s3fifo_cache.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/secondary_cache.h"
@@ -152,7 +153,55 @@ Status Cache::CreateFromString(const ConfigOptions& config_options,
       result->swap(cache);
     }
   } else {
-    status = LoadSharedObject<Cache>(config_options, value, result);
+    // s3fifo_cache://<name>=<value>;... builds an S3FifoCache. The string is
+    // rejected with InvalidArgument, and *result is left unchanged, when: a
+    // value does not parse; a name is unknown, unless ignore_unknown_options is
+    // set; capacity is missing or 0; ValidateS3FifoCacheOptions fails; or a
+    // shard cannot reserve its slot table.
+    //
+    // StringToMap keeps the braces of a nested value, so even a plain
+    // block_cache={s3fifo_cache://...} arrives here as {s3fifo_cache://...}.
+    // The value is trimmed inside and outside every brace layer, as StringToMap
+    // trims the LRU form, so a braced or padded value is not passed to the
+    // object registry instead, which would return OK and keep the default.
+    std::string trimmed = trim(value);
+    for (std::string inner = trim(OptionTypeInfo::StripOuterBraces(trimmed));
+         inner != trimmed;
+         inner = trim(OptionTypeInfo::StripOuterBraces(trimmed))) {
+      trimmed = inner;
+    }
+    if (StartsWith(trimmed, "s3fifo_cache://")) {
+      S3FifoCacheOptions cache_opts;
+      status = OptionTypeInfo::ParseStruct(
+          config_options, "s3fifo_cache", &S3FifoCacheOptionsTypeInfo(),
+          "s3fifo_cache", trimmed.substr(std::strlen("s3fifo_cache://")),
+          &cache_opts);
+      if (status.ok() && cache_opts.capacity == 0) {
+        status = Status::InvalidArgument("s3fifo_cache.capacity",
+                                         "must be set and non-zero");
+      }
+      if (status.ok()) {
+        status = ValidateS3FifoCacheOptions(cache_opts);
+      }
+      if (status.ok()) {
+        cache = cache_opts.MakeSharedCache();
+        if (cache == nullptr) {
+          // The options are valid, so a shard could not reserve its table.
+          // InvalidArgument, like every other rejection of the string, so
+          // callers check one status. The remedy is a smaller capacity, fewer
+          // shards, or a larger address-space limit. Not NotSupported: under
+          // the default ignore_unsupported_options, option parsing turns that
+          // into OK, and the option would silently keep its previous cache.
+          status = Status::InvalidArgument(
+              "s3fifo_cache",
+              "could not reserve address space for slot tables");
+        } else {
+          result->swap(cache);
+        }
+      }
+    } else {
+      status = LoadSharedObject<Cache>(config_options, value, result);
+    }
   }
   return status;
 }

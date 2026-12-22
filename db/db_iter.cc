@@ -196,10 +196,15 @@ Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
     return Status::OK();
   } else if (prop_name == "rocksdb.iterator.is-value-pinned") {
     if (valid_) {
-      *prop = (pin_thru_lifetime_ && iter_.Valid() &&
-               iter_.value().data() == value_columns_state_->value().data())
-                  ? "1"
-                  : "0";
+      // In reverse, the child has moved past the value we are returning.
+      const bool exposes_record_value =
+          !current_entry_is_merged_ &&
+          (ikey_.type == kTypeValue || ikey_.type == kTypeValuePreferredSeqno ||
+           (ikey_.type == kTypeBlobIndex && expose_blob_index_));
+      const bool pinned = pin_thru_lifetime_ && exposes_record_value &&
+                          (direction_ == kReverse ? reverse_value_is_pinned_
+                                                  : iter_.IsValuePinned());
+      *prop = pinned ? "1" : "0";
     } else {
       *prop = "Iterator is not valid.";
     }
@@ -242,6 +247,7 @@ void DBIter::Next() {
   iter_step_since_seek_++;
   bool ok = true;
   if (direction_ == kReverse) {
+    ReleaseOversizedReverseValueCopy();
     is_key_seqnum_zero_ = false;
     ResetContiguousTombstoneTracking();
     if (!ReverseToForward()) {
@@ -973,6 +979,7 @@ void DBIter::Prev() {
   ReleaseTempPinnedData();
   ResetBlobData();
   ResetValueAndColumns();
+  ReleaseOversizedReverseValueCopy();
   ResetInternalKeysSkippedCounter();
   bool ok = true;
   if (direction_ == kForward) {
@@ -1081,11 +1088,29 @@ bool DBIter::ReverseToBackward() {
   return FindUserKeyBeforeSavedKey();
 }
 
-void DBIter::PrevInternal() {
-  // Capture saved_key_ (previous live key) into range_tomb_end_key_ before
-  // saved_key_ is overwritten below.
-  if (min_tombstones_for_range_conversion_ > 0) {
-    range_tomb_end_key_.Swap(saved_key_);
+template <bool kConversion>
+void DBIter::PrevInternalImpl() {
+  // Capture saved_key_ into range_tomb_end_key_ before saved_key_ is
+  // overwritten below. saved_key_ holds the end key of a tombstone run that
+  // this call may find: the previous live key (a user key) for Prev(), the
+  // seek target or the upper bound (an internal key) for SeekForPrev(), or an
+  // empty key (no end key) for an unbounded SeekToLast(). TakeKeyFrom() keeps
+  // the format, so an empty user key from a seek target is still an end key:
+  // its internal key is not empty.
+  //
+  // When the inner iterator has no entry, the loop does not run and nothing
+  // overwrites saved_key_, so it is left in place:
+  // GetProperty("rocksdb.iterator.internal-key") reads it as the key where the
+  // iteration stopped. A pending tombstone run still needs its end key for the
+  // flush after the loop, so the capture also runs when
+  // contiguous_tombstone_count_ > 0. The count is expected to be 0 here: a
+  // seek resets it, Prev() resets it when it turns from forward to reverse,
+  // and in reverse order a Prev() follows a call that returned a key, which
+  // flushed any run. The check keeps the end key correct if it is not 0. In
+  // that case TakeKeyFrom() could leave saved_key_ empty, and the property
+  // would return an empty key.
+  if (kConversion && (iter_.Valid() || contiguous_tombstone_count_ > 0)) {
+    range_tomb_end_key_.TakeKeyFrom(saved_key_);
   }
 
   while (iter_.Valid()) {
@@ -1101,7 +1126,7 @@ void DBIter::PrevInternal() {
     if (!PrefixCheck(saved_key_without_ts)) {
       // Insert any pending tombstone run before leaving the seek prefix.
       // Only insert if end_key (previous live key) is within the seek prefix.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1120,7 +1145,7 @@ void DBIter::PrevInternal() {
             saved_key_.GetUserKey(), /*a_has_ts=*/true, *iterate_lower_bound_,
             /*b_has_ts=*/false) < 0) {
       // We've iterated earlier than the user-specified lower bound.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1140,13 +1165,13 @@ void DBIter::PrevInternal() {
     // treated as a tombstone.  Additionally, ikey_ is only updated when a
     // visible entry is found, so reading ikey_.sequence without this guard
     // would use a stale value.
-    if (min_tombstones_for_range_conversion_ > 0 &&
-        range_tomb_end_key_.Size() > 0 && timestamp_lb_ == nullptr) {
+    if (kConversion && range_tomb_end_key_.Size() > 0 &&
+        timestamp_lb_ == nullptr) {
       if (!valid_ && found_visible && PrefixCheck(saved_key_without_ts)) {
         // Key was deleted and is within the seek prefix -- track it.
         TrackContiguousTombstone(saved_key_.GetUserKey(),
                                  /*always_update_first_key=*/true);
-      } else if (valid_) {
+      } else if (valid_ && contiguous_tombstone_count_ > 0) {
         // Live key breaks the run.
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
@@ -1169,13 +1194,40 @@ void DBIter::PrevInternal() {
     }
   }
 
-  if (range_tomb_end_key_.Size() > 0) {
+  if (kConversion && range_tomb_end_key_.Size() > 0) {
     FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                              /*check_prefix_match=*/true);
   }
 
   // We haven't found any key - iterator is not valid
   valid_ = false;
+}
+
+void DBIter::PrevInternal() {
+  // Range tombstone conversion is fixed for the life of this DBIter
+  // (min_tombstones_for_range_conversion_ is const), so the choice is the same
+  // on every call. With conversion off, PrevInternalImpl<false>() does no
+  // tombstone tracking in its loop; the threshold check here is the only cost
+  // left.
+  if (min_tombstones_for_range_conversion_ > 0) {
+    PrevInternalImpl</*kConversion=*/true>();
+  } else {
+    PrevInternalImpl</*kConversion=*/false>();
+  }
+}
+
+inline bool DBIter::SaveValueForReverseIteration(ValueType value_type,
+                                                 Slice* value) {
+  reverse_value_is_pinned_ = iter_.IsValuePinned();
+  if (!reverse_value_is_pinned_) {
+    return CopyUnpinnedReverseValue(value_type, value);
+  }
+
+  *value = iter_.value();
+  if (value_type == kTypeValuePreferredSeqno) {
+    *value = ParsePackedValueForValue(*value);
+  }
+  return true;
 }
 
 // Used for backwards iteration.
@@ -1295,30 +1347,19 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
       case kTypeValuePreferredSeqno:
       case kTypeBlobIndex:
       case kTypeWideColumnEntity:
-        if (iter_.iter()->IsValuePinned()) {
-          saved_write_unix_time_ = iter_.write_unix_time();
-          if (last_key_entry_type == kTypeValuePreferredSeqno) {
-            pinned_value_ = ParsePackedValueForValue(iter_.value());
-          } else {
-            pinned_value_ = iter_.value();
-          }
-          if (timestamp_size_ > 0 && last_key_entry_type == kTypeBlobIndex) {
-            // Take the key from iter_: preparing the value can move it.
-            const Slice blob_user_key = ExtractUserKey(iter_.key());
-            blob_base_user_key_.assign(blob_user_key.data(),
-                                       blob_user_key.size());
-          }
-        } else {
-          valid_ = false;
-          status_ = Status::NotSupported(
-              "Backward iteration not supported if underlying iterator's value "
-              "cannot be pinned.");
-        }
-        merge_context_.Clear();
-        last_not_merge_type = last_key_entry_type;
-        if (!status_.ok()) {
+        if (!SaveValueForReverseIteration(last_key_entry_type,
+                                          &pinned_value_)) {
           return false;
         }
+        if (timestamp_size_ > 0 && last_key_entry_type == kTypeBlobIndex) {
+          // Take the key from iter_: preparing the value can move it.
+          const Slice blob_user_key = ExtractUserKey(iter_.key());
+          blob_base_user_key_.assign(blob_user_key.data(),
+                                     blob_user_key.size());
+        }
+        saved_write_unix_time_ = iter_.write_unix_time();
+        merge_context_.Clear();
+        last_not_merge_type = last_key_entry_type;
         break;
       case kTypeDeletion:
       case kTypeDeletionWithTimestamp:
@@ -1562,13 +1603,10 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   }
   if (ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno ||
       ikey.type == kTypeBlobIndex || ikey.type == kTypeWideColumnEntity) {
-    assert(iter_.iter()->IsValuePinned());
-    saved_write_unix_time_ = iter_.write_unix_time();
-    if (ikey.type == kTypeValuePreferredSeqno) {
-      pinned_value_ = ParsePackedValueForValue(iter_.value());
-    } else {
-      pinned_value_ = iter_.value();
+    if (!SaveValueForReverseIteration(ikey.type, &pinned_value_)) {
+      return false;
     }
+    saved_write_unix_time_ = iter_.write_unix_time();
     if (ikey.type == kTypeBlobIndex) {
       if (!SetValueAndColumnsFromBlob(ikey.user_key, pinned_value_)) {
         return false;
@@ -1641,11 +1679,11 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
     }
 
     if (ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno) {
-      Slice value = iter_.value();
-      if (ikey.type == kTypeValuePreferredSeqno) {
-        value = ParsePackedValueForValue(value);
-      }
-      if (!MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
+      // A merge operator can return the base value itself, so save it first to
+      // keep the result valid after iter_ moves.
+      Slice value;
+      if (!SaveValueForReverseIteration(ikey.type, &value) ||
+          !MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
         return false;
       }
       return true;
@@ -1699,6 +1737,28 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   }
 
   valid_ = true;
+  return true;
+}
+
+bool DBIter::CopyUnpinnedReverseValue(ValueType value_type, Slice* value) {
+  if (iter_.iter()->IsValueMutable()) {
+    // TODO: Copy the value under the per-key read lock in MemTableIterator.
+    valid_ = false;
+    status_ = Status::NotSupported(
+        "Backward iteration requires pinned values with in-place memtable "
+        "updates.");
+    return false;
+  }
+
+  Slice current = iter_.value();
+  if (value_type == kTypeValuePreferredSeqno) {
+    current = ParsePackedValueForValue(current);
+  }
+  if (!unpinned_reverse_value_copy_) {
+    unpinned_reverse_value_copy_ = std::make_unique<std::string>();
+  }
+  unpinned_reverse_value_copy_->assign(current.data(), current.size());
+  *value = Slice(*unpinned_reverse_value_copy_);
   return true;
 }
 
@@ -2507,9 +2567,15 @@ void DBIter::SeekToLast() {
   ClearSavedValue();
   is_key_seqnum_zero_ = false;
 
-  // Clear stale saved_key_ so PrevInternal()'s Swap does not pollute
-  // range_tomb_end_key_ with a key from a previous seek operation.
-  saved_key_.Clear();
+  // Reset saved_key_ to an empty user key. A previous seek can leave a key
+  // there, for example the internal key of a Seek() or SeekForPrev() target.
+  // With range tombstone conversion, PrevInternal() moves saved_key_ into
+  // range_tomb_end_key_ as the end key of a tombstone run, so a stale key must
+  // not stay. GetProperty("rocksdb.iterator.internal-key") reads saved_key_
+  // even when this seek finds no key, so saved_key_ must stay a valid key.
+  // Clear() alone keeps the format. After a Seek() or SeekForPrev() that is the
+  // internal-key format, and an internal key with no bytes is not valid.
+  saved_key_.SetUserKey(Slice());
 
   {
     PERF_TIMER_GUARD(seek_internal_seek_time);

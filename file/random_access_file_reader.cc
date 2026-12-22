@@ -21,14 +21,13 @@
 #include "rocksdb/iostats_context.h"
 #include "table/format.h"
 #include "test_util/sync_point.h"
+#include "util/async_read_util.h"
 #include "util/rate_limiter_impl.h"
 #include "util/stop_watch.h"
 
 #if USE_COROUTINES
 #include <coroutine>
 
-#include "folly/executors/IOExecutor.h"
-#include "folly/futures/Future.h"
 #include "folly/io/async/EventBase.h"
 #endif
 
@@ -355,29 +354,20 @@ bool RandomAccessFileReader::SubmitReadAsync(
     FSReadRequest& req, const IOOptions& opts,
     std::function<void(FSReadRequest&)> cb, IODebugContext* dbg) {
 #if USE_COROUTINES
-  if (file_system_ != nullptr) {
-    auto* read_executor = file_system_->GetReadExecutor();
-    if (read_executor != nullptr) {
-      auto* read_event_base = read_executor->getEventBase();
-      assert(read_event_base != nullptr);
-      auto task = [](RandomAccessFileReader* reader, FSReadRequest* task_req,
-                     IOOptions task_opts,
-                     std::function<void(FSReadRequest&)> task_cb,
-                     IODebugContext* task_dbg) -> folly::coro::Task<void> {
-        co_await folly::coro::co_nothrow(reader->ReadCoroutine(
-            task_opts, task_req,
-            /*direct_io_buffer_context=*/nullptr, task_dbg));
-        task_cb(*task_req);
-      }(this, &req, opts, std::move(cb), dbg);
-      auto task_with_executor = folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base), std::move(task));
-      if (read_event_base->inRunningEventBaseThread()) {
-        std::move(task_with_executor).startInlineUnsafe();
-      } else {
-        std::move(task_with_executor).start();
-      }
-      return true;
-    }
+  folly::EventBase* read_event_base = PickReadEventBase(
+      file_system_ == nullptr ? nullptr : file_system_->GetReadExecutor());
+  if (read_event_base != nullptr) {
+    StartAsyncRead(
+        read_event_base,
+        [](RandomAccessFileReader* reader, FSReadRequest* task_req,
+           IOOptions task_opts, std::function<void(FSReadRequest&)> task_cb,
+           IODebugContext* task_dbg) -> folly::coro::Task<void> {
+          co_await folly::coro::co_nothrow(reader->ReadCoroutine(
+              task_opts, task_req,
+              /*direct_io_buffer_context=*/nullptr, task_dbg));
+          task_cb(*task_req);
+        }(this, &req, opts, std::move(cb), dbg));
+    return true;
   }
 #endif  // USE_COROUTINES
   return FSRandomAccessFile::SubmitReadAsync(req, opts, std::move(cb), dbg);

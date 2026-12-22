@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -102,6 +103,14 @@
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
 #include "utilities/merge_operators.h"
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#include "folly/coro/Task.h"
+#include "folly/executors/IOExecutor.h"
+#include "folly/io/async/EventBase.h"
+#include "folly/io/async/Liburing.h"
+#include "rocksdb/coro_db.h"
+#endif  // USE_COROUTINES
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -2987,6 +2996,211 @@ TEST_P(DBBasicGetWithParam, Snapshot) {
 #if USE_COROUTINES
 INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,
                         testing::Bool());
+
+TEST_F(DBBasicTest, CoroutineGetOnFileOpenedBeforeReadExecutorStarts) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  // A fresh FileSystem, so its read executor is not started yet.
+  std::shared_ptr<FileSystem> fs;
+  ASSERT_OK(FileSystem::CreateFromString(ConfigOptions(), "posix://", &fs));
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  Options options = CurrentOptions();
+  options.env = env.get();
+  options.max_open_files = -1;
+  options.read_io_executor_threads = 0;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+  Defer close_db([this]() { Close(); });
+  ASSERT_OK(Put("key", "value"));
+  // Opens the table file while the FileSystem has no read executor.
+  ASSERT_OK(Flush());
+  ASSERT_EQ(fs->GetReadExecutor(), nullptr);
+
+  fs->SetReadIOExecutorThreads(1);
+  ASSERT_NE(fs->GetReadExecutor(), nullptr);
+  int coroutine_read_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync",
+      [&](void*) { ++coroutine_read_count; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_point([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+  std::string value;
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(db_.get(), read_options, "key", &value)));
+  ASSERT_EQ(value, "value");
+  ASSERT_GT(coroutine_read_count, 0);
+  // Fell back to synchronous reads, which don't use the EventBaseManager.
+  if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) > 0) {
+    ROCKSDB_GTEST_SKIP("Needs io_uring");
+  }
+}
+
+TEST_F(DBBasicTest, CoroutineReadsStartInlineOnReadExecutor) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  Options options = CurrentOptions();
+  // SpecialEnv's FileSystem has no read executor.
+  options.env = Env::Default();
+  Reopen(options);
+  // The synchronous fallbacks would also pass the checks below.
+  ASSERT_NE(db_->GetCoroDB(), nullptr);
+  folly::IOExecutor* read_executor = db_->GetFileSystem()->GetReadExecutor();
+  ASSERT_NE(read_executor, nullptr);
+  ASSERT_OK(Put("key", "value"));
+  folly::EventBase* event_base = read_executor->getEventBase();
+  ASSERT_NE(event_base, nullptr);
+
+  // On a read executor thread, a memtable hit completes before GetAsync()
+  // returns.
+  class Callback final : public DB::AsyncCallback {
+   public:
+    void OnComplete() override { done.set_value(); }
+    std::promise<void> done;
+  } callback;
+  std::future<void> done = callback.done.get_future();
+  Status status;
+  std::string value;
+  bool done_on_return = false;
+  event_base->runInEventBaseThreadAndWait([&] {
+    db_->GetAsync(ReadOptions(), "key", &value, status, callback);
+    done_on_return = done.wait_for(std::chrono::seconds::zero()) ==
+                     std::future_status::ready;
+  });
+  done.wait();
+  ASSERT_TRUE(done_on_return);
+  ASSERT_OK(status);
+  ASSERT_EQ(value, "value");
+
+  // CoMultiGet() awaited on a read executor EventBase runs before work queued
+  // on that EventBase earlier.
+  bool queued_work_ran = false;
+  bool queued_work_ran_first = true;
+  std::promise<void> queued_work_promise;
+  std::future<void> queued_work_done = queued_work_promise.get_future();
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      folly::coro::blockingWait(folly::coro::co_withExecutor(
+          folly::Executor::getKeepAliveToken(event_base),
+          [&]() -> folly::coro::Task<std::vector<Status>> {
+            event_base->runInEventBaseThread([&] {
+              queued_work_ran = true;
+              queued_work_promise.set_value();
+            });
+            std::vector<Status> result = co_await CoroDB::CoMultiGet(
+                db_.get(), ReadOptions(), {"key"}, &values);
+            queued_work_ran_first = queued_work_ran;
+            co_return result;
+          }()));
+  // The queued work references this frame.
+  queued_work_done.wait();
+  ASSERT_FALSE(queued_work_ran_first);
+  ASSERT_EQ(statuses.size(), 1);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values, std::vector<std::string>{"value"});
+}
+
+TEST_F(DBBasicTest, CoroutineGetCountsDataBlockCacheAccessOnce) {
+  if (!FOLLY_HAS_LIBURING || mem_env_ || encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Needs liburing and the posix FileSystem");
+    return;
+  }
+  Options options = CurrentOptions();
+  // SpecialEnv's FileSystem has no read executor.
+  options.env = Env::Default();
+  options.statistics = CreateDBStatistics();
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(1 << 20);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+  // The synchronous fallbacks would also pass the ticker checks below.
+  ASSERT_NE(db_->GetCoroDB(), nullptr);
+  folly::IOExecutor* read_executor = db_->GetFileSystem()->GetReadExecutor();
+  ASSERT_NE(read_executor, nullptr);
+  folly::EventBase* event_base = read_executor->getEventBase();
+  ASSERT_NE(event_base, nullptr);
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(options.statistics->Reset());
+  int coroutine_file_read_count = 0;
+  int data_block_cache_hit_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync",
+      [&](void*) { ++coroutine_file_read_count; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::Get:DataBlockCacheHit",
+      [&](void*) { ++data_block_cache_hit_count; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_point([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  // The first read misses the block cache and reads the data block. It runs
+  // inline on the read EventBase, so work queued there earlier runs while the
+  // read waits for the file, without the read's stats, and the caller gets
+  // the read's stats, including those collected after the wait.
+  std::promise<PerfLevel> queued_work_promise;
+  std::future<PerfLevel> queued_work_perf_level =
+      queued_work_promise.get_future();
+  int file_reads_before_queued_work = -1;
+  bool queued_work_ran_during_read = false;
+  uint64_t block_read_count = 0;
+  std::string value;
+  const Status read_status =
+      folly::coro::blockingWait(folly::coro::co_withExecutor(
+          folly::Executor::getKeepAliveToken(event_base),
+          [&]() -> folly::coro::Task<Status> {
+            event_base->runInEventBaseThread([&] {
+              file_reads_before_queued_work = coroutine_file_read_count;
+              queued_work_promise.set_value(GetPerfLevel());
+            });
+            SetPerfLevel(PerfLevel::kEnableCount);
+            Status status =
+                co_await CoroDB::CoGet(db_.get(), ReadOptions(), "key", &value);
+            queued_work_ran_during_read =
+                queued_work_perf_level.wait_for(std::chrono::seconds::zero()) ==
+                std::future_status::ready;
+            block_read_count = get_perf_context()->block_read_count;
+            co_return status;
+          }()));
+  // The queued work references this frame.
+  const PerfLevel queued_work_level = queued_work_perf_level.get();
+  ASSERT_OK(read_status);
+  ASSERT_EQ(value, "value");
+  ASSERT_EQ(coroutine_file_read_count, 1);
+  ASSERT_EQ(data_block_cache_hit_count, 0);
+  ASSERT_EQ(block_read_count, 1);
+  if (TestGetTickerCount(options, FILE_SUBMIT_ASYNC_READ_FALLBACK) > 0) {
+    // The file read completed synchronously, so the read never waited.
+    ROCKSDB_GTEST_BYPASS("Needs io_uring");
+  } else {
+    // The queued work ran after the read submitted its file read and before it
+    // resumed.
+    ASSERT_EQ(file_reads_before_queued_work, 1);
+    ASSERT_TRUE(queued_work_ran_during_read);
+    ASSERT_EQ(queued_work_level, PerfLevel::kDisable);
+  }
+
+  // The second read finds the block with the lookup in BlockBasedTable::Get()
+  // and reads no file.
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(db_.get(), ReadOptions(), "key", &value)));
+  ASSERT_EQ(value, "value");
+  ASSERT_EQ(coroutine_file_read_count, 1);
+  ASSERT_EQ(data_block_cache_hit_count, 1);
+  ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_MISS), 1);
+  ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_ADD), 1);
+  ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_HIT), 1);
+}
 #else
 INSTANTIATE_TEST_CASE_P(DBBasicGetWithParam, DBBasicGetWithParam,
                         testing::Values(false));
@@ -5824,6 +6038,14 @@ TEST_P(MultiGetPrefixExtractorTest, Batched) {
   ASSERT_EQ(values, expected);
   ASSERT_EQ(get_perf_context()->bloom_sst_miss_count, 2);
   ASSERT_EQ(get_perf_context()->bloom_sst_hit_count, 4);
+
+  // Like the other perf counters, nothing is counted with perf disabled.
+  SetPerfLevel(kDisable);
+  get_perf_context()->Reset();
+  values = MultiGet(keys, nullptr);
+  ASSERT_EQ(values, expected);
+  ASSERT_EQ(get_perf_context()->bloom_sst_hit_count, 0);
+  SetPerfLevel(kEnableCount);
 }
 
 INSTANTIATE_TEST_CASE_P(MultiGetPrefix, MultiGetPrefixExtractorTest,
@@ -6702,6 +6924,32 @@ TEST_F(DBBasicTest, DisableTrackWal) {
   ASSERT_OK(TryReopen(options));
   ASSERT_TRUE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
   Close();
+}
+
+TEST_F(DBBasicTest, ReadOnlyOpenWithTrackedWalsAndTrackingDisabled) {
+  // A read-only open with WAL tracking disabled leaves the WALs that the
+  // MANIFEST tracks for the next writable open to clear.
+  Options options = CurrentOptions();
+  options.avoid_flush_during_shutdown = true;
+  options.track_and_verify_wals_in_manifest = true;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // Leave "k" only in a closed, synced WAL, which the MANIFEST tracks
+  ASSERT_OK(Put(0, "k", "v"));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Put(1, "x", "y"));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Flush(1));
+  ASSERT_FALSE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
+  Close();
+
+  options.track_and_verify_wals_in_manifest = false;
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ("v", Get("k"));
+  Close();
+
+  ReopenWithColumnFamilies({"default", "pikachu"}, options);
+  ASSERT_TRUE(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty());
+  ASSERT_EQ("v", Get(0, "k"));
 }
 
 TEST_F(DBBasicTest, ManifestChecksumMismatch) {

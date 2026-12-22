@@ -337,12 +337,6 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
 
   new_bg_err = Status(bg_err, sev);
 
-  // Check if recovery is currently in progress. If it is, we will save this
-  // error so we can check it at the end to see if recovery succeeded or not
-  if (recovery_in_prog_ && recovery_error_.ok()) {
-    recovery_error_ = status_to_io_status(Status(new_bg_err));
-  }
-
   bool auto_recovery = allow_auto_recovery && auto_recovery_;
   if (new_bg_err.severity() >= Status::Severity::kFatalError && auto_recovery) {
     auto_recovery = false;
@@ -355,9 +349,35 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
   }
 
   if (!new_bg_err.ok()) {
+    uint64_t recorded_recovery_error_gen = 0;
+    if (recovery_in_prog_ && recovery_error_.ok()) {
+      // Record immediately under db_mutex_ before NotifyOnBackgroundError()
+      // unlocks it, so a concurrent ClearBGError() cannot observe OK and a
+      // listener clearing *bg_error to OK cannot leave WaitForFlushMemTables()
+      // hanging. Start with kNoError severity until the listener finalizes s.
+      recovery_error_ =
+          status_to_io_status(Status(new_bg_err, Status::Severity::kNoError));
+      recorded_recovery_error_gen = ++recovery_error_generation_;
+    }
     Status s = new_bg_err;
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason, &s,
                                           db_mutex_, &auto_recovery);
+    if (recorded_recovery_error_gen != 0 && recovery_in_prog_ &&
+        recovery_error_generation_ == recorded_recovery_error_gen && !s.ok()) {
+      // Apply the listener-adjusted severity to recovery_error_ only when:
+      // 1. this call recorded the provisional step-1 entry
+      //    (recorded_recovery_error_gen != 0),
+      // 2. recovery is still active (recovery_in_prog_),
+      // 3. no reset or newer recovery attempt replaced recovery_error_ while
+      //    db_mutex_ was unlocked (generation still matches), and
+      // 4. the listener did not clear *bg_error to OK (!s.ok(); clearing keeps
+      //    the step-1 non-OK kNoError entry so the attempt still fails).
+      // Build from new_bg_err rather than s to preserve new_bg_err's I/O
+      // metadata (retryable, data_loss, scope, subcode) even if a listener
+      // rebuilt s.
+      recovery_error_ = status_to_io_status(Status(new_bg_err, s.severity()));
+      ++recovery_error_generation_;
+    }
     if (!s.ok() && s.severity() > bg_error_.severity()) {
       bg_error_ = s;
       UpdateRecoveryContext(context, /*replace_existing_context=*/true);
@@ -707,6 +727,7 @@ Status ErrorHandler::ClearBGError() {
     manual_wal_write_failed_.store(false, std::memory_order_release);
     bg_error_ = Status::OK();
     recovery_error_ = IOStatus::OK();
+    ++recovery_error_generation_;
     // Recovery facts belong to one background-error episode. Keeping a
     // retired WAL cutoff or reserved sequence here would attach it to a later,
     // unrelated error when UpdateRecoveryContext() merges the next context.
@@ -820,6 +841,7 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
       recover_context_.flush_reason == FlushReason::kErrorRecovery &&
       !soft_error_no_bg_work_on_entry) {
     recovery_error_ = IOStatus::OK();
+    ++recovery_error_generation_;
     Status s = WriteNewManifestBeforeDirectClear();
     if (s.ok()) {
       s = ClearBGError();
@@ -842,11 +864,20 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
     // close can start waiting while WriteNewManifestBeforeDirectClear()
     // releases the DB mutex. DBImpl::ResumeImpl() signals in the same way.
     db_->bg_cv_.SignalAll();
-    if (!s.ok() && bg_error_.severity() >= Status::Severity::kFatalError) {
-      // The SstFileManager stops retrying only for a status with a fatal
-      // severity. The status of the failed MANIFEST write has no severity, so
-      // return the fatal background error instead.
-      return bg_error_;
+    if (!s.ok() && !s.IsShutdownInProgress()) {
+      if (bg_error_.severity() >= Status::Severity::kFatalError) {
+        // The SstFileManager stops retrying only for a status with a fatal
+        // severity. The status of the failed MANIFEST write can lack fatal
+        // severity, so return the fatal background error instead.
+        return bg_error_;
+      }
+      if (!is_manual && recovery_in_prog_ &&
+          s.severity() >= Status::Severity::kFatalError) {
+        // Recovery stays in progress for SstFileManagerImpl to retry. Cap the
+        // returned severity to bg_error_.severity() so SstFileManagerImpl does
+        // not drop this DB on a raw fatal status downgraded by a listener.
+        s = Status(s, bg_error_.severity());
+      }
     }
     return s;
   }
@@ -855,6 +886,7 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
   // during the recovery process. While recovering, the only operations that
   // can generate background errors should be the flush operations
   recovery_error_ = IOStatus::OK();
+  ++recovery_error_generation_;
   recovery_error_.PermitUncheckedError();
   DBRecoverContext context = recover_context_;
   context.flush_after_recovery = true;
@@ -880,6 +912,20 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
   if (is_manual || s.IsShutdownInProgress() ||
       bg_error_.severity() >= Status::Severity::kFatalError) {
     recovery_in_prog_ = false;
+  }
+  if (!is_manual && !s.ok() && !s.IsShutdownInProgress()) {
+    if (bg_error_.severity() >= Status::Severity::kFatalError) {
+      // SstFileManagerImpl stops retrying only for a status with fatal
+      // severity. Return bg_error_ so a raw failure without fatal severity
+      // (e.g., from a replacement MANIFEST write) still stops retries.
+      return bg_error_;
+    }
+    if (recovery_in_prog_ && s.severity() >= Status::Severity::kFatalError) {
+      // Recovery stays in progress for SstFileManagerImpl to retry. Cap the
+      // returned severity to bg_error_.severity() so SstFileManagerImpl does
+      // not drop this DB on a raw fatal status downgraded by a listener.
+      s = Status(s, bg_error_.severity());
+    }
   }
   return s;
 }
@@ -973,6 +1019,7 @@ void ErrorHandler::RecoverFromRetryableBGIOError() {
     TEST_SYNC_POINT("RecoverFromRetryableBGIOError:BeforeResume0");
     TEST_SYNC_POINT("RecoverFromRetryableBGIOError:BeforeResume1");
     recovery_error_ = IOStatus::OK();
+    ++recovery_error_generation_;
     // An error during the previous attempt can require stronger recovery.
     DBRecoverContext context = recover_context_;
     context.flush_after_recovery = true;
@@ -1050,6 +1097,7 @@ void ErrorHandler::CheckAndSetRecoveryAndBGError(
          bg_err.severity() == Status::Severity::kSoftError);
   if (recovery_in_prog_ && recovery_error_.ok()) {
     recovery_error_ = status_to_io_status(Status(bg_err));
+    ++recovery_error_generation_;
   }
   if (!bg_err.ok() && bg_err.severity() > bg_error_.severity()) {
     bg_error_ = bg_err;

@@ -49,6 +49,7 @@
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/EventBaseManager.h"
 #include "folly/io/async/IoUringBackend.h"
+#include "util/async_read_util.h"
 #endif  // USE_COROUTINES && FOLLY_HAS_LIBURING
 
 #if defined(OS_LINUX) && !defined(F_SET_RW_HINT)
@@ -652,7 +653,28 @@ PosixRandomAccessFile::~PosixRandomAccessFile() { close(fd_); }
 #if USE_COROUTINES && FOLLY_HAS_LIBURING
 namespace {
 
-struct PosixSubmitReadAsyncState {
+// One read submitted directly to the io_uring of the calling thread's read
+// EventBase. It is the read's folly::IoSqeBase: processSubmit() fills its
+// io_uring submission queue entry (SQE), and folly calls callback() straight
+// from the completion, so a read needs no other folly object. It owns itself
+// until the read completes.
+struct PosixSubmitReadAsyncState final : public folly::IoSqeBase {
+  PosixSubmitReadAsyncState(int _fd, FSReadRequest* _req,
+                            std::function<void(FSReadRequest&)>&& _cb,
+                            folly::EventBase* _event_base, size_t _alignment)
+      : folly::IoSqeBase(folly::IoSqeBase::Type::Read),
+        fd(_fd),
+        req(_req),
+        cur(_req->scratch),
+        remaining(_req->len),
+        off(_req->offset),
+        cb(std::move(_cb)),
+        event_base(folly::Executor::getKeepAliveToken(_event_base)),
+        alignment(_alignment) {
+    // Counts the completion's work as EventBase busy time.
+    setEventBase(_event_base);
+  }
+
   int fd;
   FSReadRequest* req;
   char* cur;
@@ -661,55 +683,71 @@ struct PosixSubmitReadAsyncState {
   size_t total = 0;
   std::function<void(FSReadRequest&)> cb;
   folly::Executor::KeepAlive<folly::EventBase> event_base;
-  size_t alignment = 0;
+  size_t alignment;
 
   void Complete(IOStatus status) {
     req->status = std::move(status);
     req->result = req->status.ok() ? Slice(req->scratch, total) : Slice();
+    // Lets a coroutine waiting for this read resume directly in this callback.
+    folly::EventBase* const outer_read_event_base =
+        CurrentThreadReadEventBase();
+    CurrentThreadReadEventBase() = event_base.get();
     cb(*req);
+    CurrentThreadReadEventBase() = outer_read_event_base;
     delete this;
   }
 
   void Queue() {
-    auto* backend =
-        static_cast_with_check<folly::IoUringBackend>(event_base->getBackend());
-    backend->queueRead(
-        fd, cur, remaining, static_cast<off_t>(off), [this](int res) {
-          if (res == -EINTR || res == -EAGAIN) {
-            event_base->add([this] { Queue(); });
-            return;
-          }
-          IOStatus status;
-          if (res < 0) {
-            status = IOStatus::IOError("io_uring read failed",
-                                       errnoStr(-res).c_str());
-          } else if (res == 0) {
-            status = IOStatus::OK();
-          } else {
-            const size_t bytes_read = static_cast<size_t>(res);
-            if (bytes_read > remaining) {
-              status = IOStatus::IOError(
-                  "io_uring read returned " + std::to_string(bytes_read) +
-                  " bytes for a " + std::to_string(remaining) +
-                  " byte request");
-            } else {
-              total += bytes_read;
-              if (bytes_read == remaining ||
-                  // If direct io enabled, then it is possible to have a short
-                  // read, which would indicate EOF.
-                  (alignment != 0 && bytes_read % alignment != 0)) {
-                status = IOStatus::OK();
-              } else {
-                remaining -= bytes_read;
-                cur += bytes_read;
-                off += bytes_read;
-                event_base->add([this] { Queue(); });
-                return;
-              }
-            }
-          }
-          Complete(std::move(status));
-        });
+    static_cast_with_check<folly::IoUringBackend>(event_base->getBackend())
+        ->submitNextLoop(*this);
+  }
+
+  void processSubmit(io_uring_sqe* sqe) noexcept override {
+    ::io_uring_prep_read(sqe, fd, cur, static_cast<unsigned int>(remaining),
+                         off);
+  }
+
+  void callback(const io_uring_cqe* cqe) noexcept override { OnRead(cqe->res); }
+
+  // Required by IoSqeBase; this code never cancels a read.
+  void callbackCancelled(const io_uring_cqe* cqe) noexcept override {
+    OnRead(cqe->res);
+  }
+
+  void OnRead(int res) {
+    if (res == -EINTR || res == -EAGAIN) {
+      Queue();
+      return;
+    }
+    IOStatus status;
+    if (res < 0) {
+      status =
+          IOStatus::IOError("io_uring read failed", errnoStr(-res).c_str());
+    } else if (res == 0) {
+      status = IOStatus::OK();
+    } else {
+      const size_t bytes_read = static_cast<size_t>(res);
+      if (bytes_read > remaining) {
+        status = IOStatus::IOError(
+            "io_uring read returned " + std::to_string(bytes_read) +
+            " bytes for a " + std::to_string(remaining) + " byte request");
+      } else {
+        total += bytes_read;
+        if (bytes_read == remaining ||
+            // If direct io enabled, then it is possible to have a short
+            // read, which would indicate EOF.
+            (alignment != 0 && bytes_read % alignment != 0)) {
+          status = IOStatus::OK();
+        } else {
+          remaining -= bytes_read;
+          cur += bytes_read;
+          off += bytes_read;
+          Queue();
+          return;
+        }
+      }
+    }
+    Complete(std::move(status));
   }
 };
 
@@ -738,19 +776,9 @@ bool PosixRandomAccessFile::SubmitReadAsync(
       read_event_base_manager_->getExistingEventBase();
   assert(event_base != nullptr && event_base->inRunningEventBaseThread());
 
-  // Keep the event base alive so that cb is guaranteed to be run on it
-  auto event_base_keep_alive = folly::Executor::getKeepAliveToken(event_base);
-
-  auto* state = new PosixSubmitReadAsyncState{
-      fd_,
-      &req,
-      req.scratch,
-      req.len,
-      req.offset,
-      0,
-      std::move(cb),
-      std::move(event_base_keep_alive),
-      use_direct_io() ? GetRequiredBufferAlignment() : 0};
+  auto* state = new PosixSubmitReadAsyncState(
+      fd_, &req, std::move(cb), event_base,
+      use_direct_io() ? GetRequiredBufferAlignment() : 0);
 
   if (req.len == 0) {
     state->Complete(IOStatus::OK());

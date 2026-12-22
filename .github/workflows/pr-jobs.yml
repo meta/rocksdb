@@ -464,10 +464,20 @@ jobs:
         shard: [0, 1, 2]
     container:
       image: ghcr.io/meta/rocksdb_ubuntu:24.1
-      options: --shm-size=64gb
+      # --privileged lets the step below write the host ASLR setting.
+      options: --shm-size=64gb --privileged
     steps:
     - uses: actions/checkout@v4.1.0
     - uses: "./.github/actions/pre-steps"
+    # Newer runner kernels use 32 bits of mmap ASLR entropy. TSAN cannot run
+    # with that memory layout, and it cannot turn off ASLR inside the
+    # container, so it fails with "encountered an incompatible memory layout".
+    # Lower the entropy to 28 bits, which TSAN supports.
+    - name: Lower ASLR entropy for TSAN
+      run: |
+        cat /proc/sys/vm/mmap_rnd_bits
+        echo 28 > /proc/sys/vm/mmap_rnd_bits
+        cat /proc/sys/vm/mmap_rnd_bits
     - uses: "./.github/actions/setup-ccache"
       with:
         cache-key-prefix: clang21-tsan

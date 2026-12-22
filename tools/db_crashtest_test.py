@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import random
+import shlex
 import shutil
 import struct
 import sys
@@ -47,6 +48,54 @@ def load_fault_injection_log_parser_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def gflags_values(argv, string_flags, environ):
+    # A model of how gflags 2.2 sets flag values from a command line. Parsing
+    # stops at "--", and arguments that are not flags are skipped. A flag name
+    # may use "-" for "_". A flag without "=value" is a string flag, which takes
+    # the next argument as its value, even one that starts with "-", if it is
+    # in `string_flags`, and otherwise a bool flag, which a "no" prefix sets to
+    # false. --flagfile, --fromenv and --tryfromenv set flags at their position
+    # in the command line, from a file or from FLAGS_<name> in `environ`.
+    string_flags = set(string_flags) | {"flagfile", "fromenv", "tryfromenv"}
+    values = {}
+
+    def apply_flag(arg, args):
+        body = arg[2:] if arg.startswith("--") else arg[1:]
+        name, has_value, value = body.partition("=")
+        name = name.replace("-", "_")
+        if not has_value:
+            if name in string_flags:
+                value = next(args, None)
+                if value is None:
+                    raise ValueError("flag --%s is missing its argument" % name)
+            elif name.startswith("no"):
+                name, value = name[2:], "false"
+            else:
+                value = "true"
+        values[name] = value
+        if name == "flagfile":
+            with open(value) as f:
+                for line in f:
+                    if line.startswith("-"):
+                        apply_flag(line.strip(), iter(()))
+        elif name in ("fromenv", "tryfromenv"):
+            for env_name in value.split(","):
+                if "FLAGS_" + env_name in environ:
+                    values[env_name] = environ["FLAGS_" + env_name]
+
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("-") and arg != "-":
+            apply_flag(arg, args)
+    return values
+
+
+def gflags_bool(value):
+    return value.lower() in ("1", "t", "true", "y", "yes")
 
 
 class DBCrashTestTest(unittest.TestCase):
@@ -130,6 +179,30 @@ class DBCrashTestTest(unittest.TestCase):
         }
         args.update(overrides)
         return SimpleNamespace(**args)
+
+    def run_main_with_fake_db_stress(self, db_crashtest):
+        # Runs a liveness main() whose workload reaches the wrapper duration,
+        # and records the db_stress commands instead of running them.
+        workload_calls = []
+        cleanup_calls = []
+
+        def fake_execute_cmd(
+            cmd, timeout=None, timeout_pstack=False, expected_to_timeout=True
+        ):
+            workload_calls.append(cmd)
+            return (True, -15, "Received signal 15 (Terminated)\n", "", 123)
+
+        def fake_cleanup_call(cmd, env=None):
+            cleanup_calls.append(cmd)
+            return 0
+
+        db_crashtest.execute_cmd = fake_execute_cmd
+        db_crashtest.print_fault_injection_log = lambda pid: None
+        with mock.patch.object(
+            db_crashtest.subprocess, "call", side_effect=fake_cleanup_call
+        ):
+            db_crashtest.main()
+        return workload_calls, cleanup_calls
 
     def test_merge_before_filter_profile_selection_and_snapshots(self):
         db_crashtest = self.load_db_crashtest()
@@ -493,6 +566,61 @@ class DBCrashTestTest(unittest.TestCase):
             self.assertEqual(0, choose_tracking())
             self.assertEqual(1, choose_tracking())
 
+    def test_s3fifo_charge_ghost_metadata_is_randomized(self):
+        db_crashtest = self.load_db_crashtest()
+        choose = db_crashtest.default_params["s3fifo_charge_ghost_metadata"]
+
+        with mock.patch.object(db_crashtest.random, "randint", side_effect=[0, 1]):
+            self.assertEqual(0, choose())
+            self.assertEqual(1, choose())
+
+    def test_finalize_s3fifo_drops_secondary_cache_and_picks_auto_shards(self):
+        db_crashtest = self.load_db_crashtest()
+        uri = "compressed_secondary_cache://capacity=8388608"
+
+        def finalize(overrides, coin):
+            params = self.build_params(
+                db_crashtest.default_params,
+                {"cache_type": "s3fifo_cache", **overrides},
+            )
+            with mock.patch.object(
+                db_crashtest.random,
+                "randint",
+                side_effect=lambda a, b: b if coin else a,
+            ):
+                return db_crashtest.finalize_and_sanitize(params)
+
+        drawn_size = {
+            "secondary_cache_uri": lambda: "",
+            "compressed_secondary_cache_size": lambda: 16777216,
+        }
+        drawn_uri = {
+            "secondary_cache_uri": lambda: uri,
+            "compressed_secondary_cache_size": lambda: 16777216,
+        }
+        # Both coins up: no secondary cache, automatic shard count.
+        for drawn in (drawn_size, drawn_uri):
+            finalized = finalize(drawn, coin=True)
+            self.assertEqual("", finalized["secondary_cache_uri"])
+            self.assertEqual(0, finalized["compressed_secondary_cache_size"])
+            self.assertEqual(0.0, finalized["compressed_secondary_cache_ratio"])
+            self.assertEqual(-1, finalized["cache_numshardbits"])
+        # Both coins down: the drawn secondary cache stays, shards untouched.
+        finalized = finalize(drawn_size, coin=False)
+        self.assertEqual(16777216, finalized["compressed_secondary_cache_size"])
+        self.assertNotIn("cache_numshardbits", finalized)
+        self.assertEqual(uri, finalize(drawn_uri, coin=False)["secondary_cache_uri"])
+        # A secondary cache given explicitly is never dropped.
+        explicit_size = {
+            "secondary_cache_uri": "",
+            "compressed_secondary_cache_size": 16777216,
+        }
+        finalized = finalize(explicit_size, coin=True)
+        self.assertEqual(16777216, finalized["compressed_secondary_cache_size"])
+        self.assertEqual(-1, finalized["cache_numshardbits"])
+        finalized = finalize({"secondary_cache_uri": uri}, coin=True)
+        self.assertEqual(uri, finalized["secondary_cache_uri"])
+
     def test_cf_lifecycle_profile_and_schedule(self):
         db_crashtest = self.load_db_crashtest()
         params = db_crashtest.gen_cmd_params(
@@ -599,8 +727,12 @@ class DBCrashTestTest(unittest.TestCase):
 
         terminator_index = cmd.index("--")
         self.assertEqual(
-            ["-test_cf_lifecycle=1", "--test_cf_lifecycle=0"],
-            cmd[terminator_index - 2 : terminator_index],
+            [
+                "-test_cf_lifecycle=1",
+                "--test_cf_lifecycle=0",
+                "--destroy_db_and_exit=0",
+            ],
+            cmd[terminator_index - 3 : terminator_index],
         )
 
     def test_cf_lifecycle_rejects_direct_low_level_controls(self):
@@ -806,7 +938,6 @@ class DBCrashTestTest(unittest.TestCase):
             "preserve_internal_time_seconds": 0,
             "remote_compaction_worker_threads": 0,
             "set_options_one_in": 0,
-            "test_backward_scan": 0,
             "use_full_external_table": 1,
             "use_timed_put_one_in": 0,
             "user_timestamp_size": 0,
@@ -855,6 +986,7 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(10 * 1024 * 1024, finalized["max_bytes_for_level_base"])
         self.assertEqual(1, finalized["verify_sst_unique_id_in_manifest"])
         self.assertGreater(finalized["acquire_snapshot_one_in"], 0)
+        self.assertNotIn("test_backward_scan", finalized)
         self.assertIn("--use_full_external_table=1", command)
         self.assertFalse(
             any(arg.startswith("--test_full_external_table=") for arg in command)
@@ -2408,8 +2540,10 @@ class DBCrashTestTest(unittest.TestCase):
 
         db_crashtest.execute_cmd = fake_execute_cmd
         db_crashtest.print_fault_injection_log = lambda pid: None
-        db_crashtest.cleanup_after_success = lambda db_arg, num_dbs=1: cleanups.append(
-            (db_arg, num_dbs)
+        db_crashtest.cleanup_after_success = (
+            lambda finalized_params, unknown_args: cleanups.append(
+                finalized_params["db"]
+            )
         )
 
         db_crashtest.liveness_main(self.build_mode_args(duration=17), [])
@@ -2452,7 +2586,7 @@ class DBCrashTestTest(unittest.TestCase):
 
         db_crashtest.execute_cmd = fake_execute_cmd
         db_crashtest.print_fault_injection_log = lambda pid: None
-        db_crashtest.cleanup_after_success = lambda db_arg, num_dbs=1: None
+        db_crashtest.cleanup_after_success = lambda finalized_params, unknown_args: None
 
         db_crashtest.liveness_main(self.build_mode_args(duration=17), [])
 
@@ -2496,42 +2630,9 @@ class DBCrashTestTest(unittest.TestCase):
                         + remote_args
                     )
                     self.register_expected_values_dir_cleanup(db_crashtest)
-                    workload_calls = []
-                    cleanup_calls = []
-                    expected_values_dirs = []
-
-                    def fake_execute_cmd(
-                        cmd,
-                        timeout=None,
-                        timeout_pstack=False,
-                        expected_to_timeout=True,
-                    ):
-                        workload_calls.append(cmd)
-                        expected_values_dirs.extend(
-                            arg.split("=", 1)[1]
-                            for arg in cmd
-                            if arg.startswith("--expected_values_dir=")
-                        )
-                        return (
-                            True,
-                            -15,
-                            "Received signal 15 (Terminated)\n",
-                            "",
-                            123,
-                        )
-
-                    def fake_cleanup_call(cmd, env=None):
-                        cleanup_calls.append(cmd)
-                        return 0
-
-                    db_crashtest.execute_cmd = fake_execute_cmd
-                    db_crashtest.print_fault_injection_log = lambda pid: None
-                    with mock.patch.object(
-                        db_crashtest.subprocess,
-                        "call",
-                        side_effect=fake_cleanup_call,
-                    ):
-                        db_crashtest.main()
+                    workload_calls, cleanup_calls = self.run_main_with_fake_db_stress(
+                        db_crashtest
+                    )
 
                     normalized_arg = flag + "=" + uri
                     self.assertTrue(db_crashtest.is_remote_db)
@@ -2542,6 +2643,11 @@ class DBCrashTestTest(unittest.TestCase):
                     self.assertEqual(1, len(cleanup_calls))
                     self.assertEqual(1, cleanup_calls[0].count(normalized_arg))
                     self.assertNotIn(flag, cleanup_calls[0])
+                    expected_values_dirs = [
+                        arg.split("=", 1)[1]
+                        for arg in workload_calls[0]
+                        if arg.startswith("--expected_values_dir=")
+                    ]
                     self.assertEqual(1, len(expected_values_dirs))
                     self.assertTrue(expected_values_dirs[0])
                     self.assertEqual(
@@ -2584,8 +2690,151 @@ class DBCrashTestTest(unittest.TestCase):
                     "call",
                     return_value=0,
                 ) as cleanup_call:
-                    db_crashtest.cleanup_after_success("/remote/db")
-                self.assertEqual(remote_args, cleanup_call.call_args.args[0][4:])
+                    db_crashtest.cleanup_after_success(
+                        {"db": "/remote/db"}, db_crashtest.remain_args[1:]
+                    )
+                self.assertEqual(remote_args, cleanup_call.call_args.args[0][3:-2])
+
+    def test_cleanup_creates_env_with_workload_db_stress_args(self):
+        # Besides --env_uri / --fs_uri, a build can register db_stress flags
+        # that configure the Env or FileSystem created from the URI, such as
+        # the tenant of a remote storage plugin. The cleanup must pass them
+        # too, so that it destroys the DB through the same Env that created it.
+        os.environ[_TEST_DIR_ENV_VAR] = "/dev_test/rocksdb_crash_test/job123"
+        stress_args = [
+            "--env_uri=remote://example",
+            "--remote_env_tenant=tenant1",
+            "--logtostderr=false",
+        ]
+        db_crashtest = self.load_db_crashtest(
+            ["liveness", "--duration=17", "--stress_cmd=/bin/db_stress"]
+            + stress_args
+        )
+        self.register_expected_values_dir_cleanup(db_crashtest)
+        self.register_diagnostics_dir_cleanup(db_crashtest)
+
+        workload_calls, cleanup_calls = self.run_main_with_fake_db_stress(
+            db_crashtest
+        )
+
+        self.assertEqual(1, len(workload_calls))
+        workload = workload_calls[0]
+        self.assertEqual(
+            stress_args + ["--test_cf_lifecycle=0", "--destroy_db_and_exit=0"],
+            workload[-5:],
+        )
+        db_args = [arg for arg in workload if arg.startswith(("--db=", "--num_dbs="))]
+        self.assertEqual(2, len(db_args))
+        self.assertEqual(
+            [
+                ["/bin/db_stress"]
+                + db_args
+                + stress_args
+                + ["--test_cf_lifecycle=0", "--destroy_db_and_exit=1"]
+            ],
+            cleanup_calls,
+        )
+
+    def test_cleanup_parses_passed_through_args_like_workload(self):
+        # Passed-through arguments can set db_stress flags in many ways that
+        # gflags accepts: "-" for "_" in a name, a "no" prefix, a string flag
+        # without "=value" taking the next argument, a "--" that ends the
+        # flags, and --flagfile, --fromenv or --tryfromenv. Whatever they set,
+        # the workload must not destroy the DB, the cleanup must, and both must
+        # select the same Env and DB.
+        string_flags = {"secondaries_base", "env_uri", "remote_env_tenant", "db"}
+        destroying_file = os.path.join(self.test_tmpdir, "destroying_flags")
+        with open(destroying_file, "w") as f:
+            f.write("--destroy_db_and_exit=true\n--env_uri=remote://file\n")
+        keeping_file = os.path.join(self.test_tmpdir, "keeping_flags")
+        with open(keeping_file, "w") as f:
+            f.write("--nodestroy-db-and-exit\n-db=/file/db\n")
+        cases = (
+            ["--env_uri=remote://a", "--remote_env_tenant=t1"],
+            ["--env_uri=remote://a", "--remote_env_tenant=t1", "--secondaries_base"],
+            ["--env_uri=remote://a", "--", "--env_uri=remote://b", "not_a_flag"],
+            [
+                "--env_uri=remote://a",
+                "--secondaries_base",
+                "--",
+                "--env_uri=remote://b",
+                "-db=/other/db",
+            ],
+            ["--env_uri=remote://a", "-db=/other/db", "-num_dbs=3"],
+            ["--destroy-db-and-exit", "--env_uri=remote://a"],
+            ["--nodestroy_db_and_exit"],
+            ["-destroy_db_and_exit=0"],
+            ["--flagfile=" + destroying_file],
+            ["--flagfile", keeping_file],
+            ["--fromenv=destroy_db_and_exit"],
+            ["--tryfromenv=destroy_db_and_exit,env_uri"],
+        )
+
+        for stress_args in cases:
+            db_crashtest = self.load_db_crashtest(
+                ["liveness", "--duration=17", "--stress_cmd=/bin/db_stress"]
+                + stress_args
+            )
+            self.register_expected_values_dir_cleanup(db_crashtest)
+            self.register_diagnostics_dir_cleanup(db_crashtest)
+            workload_calls, cleanup_calls = self.run_main_with_fake_db_stress(
+                db_crashtest
+            )
+            self.assertEqual(1, len(workload_calls))
+            self.assertEqual(1, len(cleanup_calls))
+
+            for destroy_env in ("true", "false"):
+                with self.subTest(stress_args=stress_args, destroy_env=destroy_env):
+                    environ = {
+                        "FLAGS_destroy_db_and_exit": destroy_env,
+                        "FLAGS_env_uri": "remote://environment",
+                    }
+                    workload = gflags_values(workload_calls[0], string_flags, environ)
+                    cleanup = gflags_values(cleanup_calls[0], string_flags, environ)
+                    for flags, destroys in ((workload, False), (cleanup, True)):
+                        self.assertEqual(
+                            destroys,
+                            gflags_bool(flags.get("destroy_db_and_exit", "false")),
+                        )
+                    for name in ("env_uri", "remote_env_tenant", "db", "num_dbs"):
+                        self.assertEqual(workload.get(name), cleanup.get(name), name)
+
+    def test_whitebox_skips_cleanup_when_no_db_stress_command_runs(self):
+        # With a duration that ends before the first iteration, whitebox runs
+        # no workload command, so it has no DB to clean up.
+        db_crashtest = self.load_db_crashtest(
+            [
+                "--simple",
+                "whitebox",
+                "--duration=0",
+                "--stress_cmd=/bin/db_stress",
+                "--verbose=false",
+            ]
+        )
+        self.register_expected_values_dir_cleanup(db_crashtest)
+        self.register_diagnostics_dir_cleanup(db_crashtest)
+
+        workload_calls, cleanup_calls = self.run_main_with_fake_db_stress(
+            db_crashtest
+        )
+
+        self.assertEqual([], workload_calls)
+        self.assertEqual([], cleanup_calls)
+
+    def test_cleanup_command_is_printed_as_run(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.stress_cmd = "/bin/db_stress"
+        output = io.StringIO()
+
+        with mock.patch.object(
+            db_crashtest.subprocess, "call", return_value=0
+        ) as cleanup_call, redirect_stdout(output):
+            db_crashtest.cleanup_after_success(
+                {"db": "/remote/db"}, ["--remote_env_options=a b"]
+            )
+
+        printed = output.getvalue().split("Running DB cleanup command - ", 1)[1]
+        self.assertEqual(cleanup_call.call_args.args[0], shlex.split(printed))
 
     def test_liveness_can_target_transaction_lock_manager(self):
         db_crashtest = self.load_db_crashtest()

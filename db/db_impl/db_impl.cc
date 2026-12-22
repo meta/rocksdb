@@ -113,6 +113,7 @@
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
 #include "trace_replay/trace_replay.h"
+#include "util/async_read_util.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
@@ -1111,10 +1112,10 @@ Status DBImpl::MaybeWriteWalMarkersToManifestOnClose(
       global_edit.SetMinLogNumberToKeep(new_log_num);
       persist_global_edit = true;
     }
-    // Mirror the monotonicity guard in db_impl_files.cc:
-    // PrecomputeWalDeletionEdit emits DeleteWalsBefore only when the
-    // marker actually advances the WalSet's existing min. Skipping
-    // this guard would let a stale-replay edit regress WalSet state.
+    // Mirror the monotonicity guard in VersionSet::FillWalEdit(), which
+    // emits DeleteWalsBefore only when the marker actually advances the
+    // WalSet's existing min. Skipping this guard would let a stale-replay
+    // edit regress WalSet state.
     if (immutable_db_options_.track_and_verify_wals_in_manifest &&
         new_log_num > versions_->GetWalSet().GetMinWalNumberToKeep()) {
       global_edit.DeleteWalsBefore(new_log_num);
@@ -2528,8 +2529,19 @@ Status DBImpl::SetDBOptions(
       if (wal_other_option_changed || wal_size_option_changed) {
         WriteThread::Writer w;
         write_thread_.EnterUnbatched(&w, &mutex_);
-        if (wal_other_option_changed ||
-            wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+        // No LockWAL() can begin while this thread is in the write queue, so
+        // if the WAL is not locked now, it stays unlocked through the switch.
+        if (!lock_wal_owner_thread_id_counts_.empty()) {
+          ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                         "Skipped switching WAL in SetDBOptions() because "
+                         "the WAL is locked (LockWAL())");
+        } else if (wal_other_option_changed ||
+                   wals_total_size_.LoadRelaxed() > GetMaxTotalWalSize()) {
+          // A write can be in the WAL but not yet in its memtable
+          // (unordered_write). Switching the WAL first must wait for it, or
+          // the switch can advance the log number of its column family past
+          // the WAL that holds it.
+          WaitForPendingWrites();
           Status purge_wal_status = SwitchWAL(&write_context);
           if (!purge_wal_status.ok()) {
             ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -2556,9 +2568,9 @@ Status DBImpl::SetDBOptions(
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "SetDBOptions() succeeded");
     new_options.Dump(immutable_db_options_.info_log.get());
     if (!persist_options_status.ok()) {
-      s = Status::IOError(
-          "SetDBOptions() succeeded, but unable to persist options",
-          persist_options_status.ToString());
+      s = WrapOptionsPersistenceError(
+          persist_options_status,
+          "SetDBOptions() succeeded, but unable to persist options");
     }
   } else {
     ROCKS_LOG_WARN(immutable_db_options_.info_log, "SetDBOptions failed");
@@ -4642,14 +4654,14 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
           }
         }
       }
-      // The memtable check above does not see an ingestion that assigns no
-      // new sequence number to some of its files, because *snapshot cannot
-      // hide those files. A file gets sequence number 0 when it overlaps no
-      // data and no snapshot exists, or with ingest_behind, and a DB-generated
-      // file keeps its own sequence number. Such an ingestion can finish
-      // between the sequence number read and the first reference, or between
-      // two references, and the read would see part of it. A compaction or
-      // flush that leads the MANIFEST write group of an ingestion can also
+      // The memtable check above does not see an ingestion that assigns no new
+      // sequence number to some of its files, because *snapshot cannot hide
+      // those files. A file gets sequence number 0 when it overlaps no data and
+      // no snapshot that ingestion counts exists, or with ingest_behind, and a
+      // DB-generated file keeps its own sequence number. Such an ingestion can
+      // finish between the sequence number read and the first reference, or
+      // between two references, and the read would see part of it. A compaction
+      // or flush that leads the MANIFEST write group of an ingestion can also
       // install its own column family's new SuperVersion before the ingestion
       // installs the others.
       //
@@ -5873,8 +5885,39 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
       WaitForPendingWrites();
-      s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
-                                 &mutex_, directories_.GetDbDir());
+      // Once the drop is applied, min_log_number_to_keep can reach the current
+      // WAL without the flush that would have synced the WAL directory (see
+      // SyncClosedWals()), and older WALs can be purged. With
+      // track_and_verify_wals, make the current WAL's directory entry durable
+      // first, or recovery can find no WAL and report corruption. Without it,
+      // losing the entry of a WAL that was never synced loses only unsynced
+      // data. The current WAL cannot change while this thread holds the write
+      // thread.
+      bool sync_wal_dir = false;
+      if (immutable_db_options_.track_and_verify_wals) {
+        InstrumentedMutexLock wl(&wal_write_mutex_);
+        sync_wal_dir = !wal_dir_synced_;
+      }
+      if (sync_wal_dir) {
+        mutex_.Unlock();
+        IOOptions io_options;
+        s = WritableFileWriter::PrepareIOOptions(write_options, io_options);
+        if (s.ok()) {
+          // Not kNewFileSynced, with which btrfs skips the directory fsync,
+          // because the WAL itself might not be synced.
+          s = directories_.GetWalDir()->FsyncWithDirOptions(io_options, nullptr,
+                                                            DirFsyncOptions());
+        }
+        mutex_.Lock();
+        if (s.ok()) {
+          InstrumentedMutexLock wl(&wal_write_mutex_);
+          wal_dir_synced_ = true;
+        }
+      }
+      if (s.ok()) {
+        s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
+                                   &mutex_, directories_.GetDbDir());
+      }
       write_thread_.ExitUnbatched(&w);
       if (s.ok() &&
           immutable_db_options_.track_options_file_number_in_manifest) {
@@ -5910,6 +5953,32 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
         }
       }
       is_snapshot_supported_ = new_is_snapshot_supported;
+    }
+    if (s.ok()) {
+      // The dropped column family may have held the oldest WAL still needed.
+      // Without this, that WAL would be kept until the next flush commit. It
+      // does not need to be in the same MANIFEST write as the drop, and the
+      // drop has happened, so a failure here does not fail the drop. An I/O
+      // error sets a background error.
+      //
+      // TODO: Consider setting min_log_number_to_keep in the drop's own
+      // MANIFEST record instead, as flush commits do, especially if/when
+      // support for track_and_verify_wals_in_manifest is removed. With that
+      // option, raising min_log_number_to_keep also needs a separate WAL
+      // deletion record, which the single-record drop write does not support.
+      Status wal_s = versions_->LogAndApplyMinLogNumberToKeep(
+          &logs_with_prep_tracker_, read_options, write_options, &mutex_,
+          directories_.GetDbDir());
+      if (!wal_s.ok()) {
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "Failed recording min_log_number_to_keep after "
+                       "dropping column family with id %u: %s",
+                       cfd->GetID(), wal_s.ToString().c_str());
+        if (wal_s.IsIOError()) {
+          error_handler_.SetBGError(wal_s,
+                                    BackgroundErrorReason::kManifestWrite);
+        }
+      }
     }
     bg_cv_.SignalAll();
   }
@@ -6397,11 +6466,13 @@ Status DBImpl::NewIterators(
 }
 
 const Snapshot* DBImpl::GetSnapshot() {
-  return GetSnapshotImpl(false, SnapshotLockMode::kTryWithoutDBMutex);
+  return GetSnapshotImpl(false, SnapshotLockMode::kTryWithoutDBMutex,
+                         /*ignored_by_ingestion=*/false);
 }
 
 const Snapshot* DBImpl::GetSnapshotForWriteConflictBoundary() {
-  return GetSnapshotImpl(true, SnapshotLockMode::kTryWithoutDBMutex);
+  return GetSnapshotImpl(true, SnapshotLockMode::kTryWithoutDBMutex,
+                         /*ignored_by_ingestion=*/false);
 }
 
 std::pair<Status, std::shared_ptr<const Snapshot>>
@@ -6446,7 +6517,8 @@ Status DBImpl::GetTimestampedSnapshots(
 }
 
 SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
-                                      SnapshotLockMode lock_mode) {
+                                      SnapshotLockMode lock_mode,
+                                      bool ignored_by_ingestion) {
   int64_t unix_time = 0;
   immutable_db_options_.clock->GetCurrentTime(&unix_time)
       .PermitUncheckedError();  // Ignore error
@@ -6454,8 +6526,8 @@ SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
     mutex_.AssertHeld();
   }
   SnapshotImpl* s = new SnapshotImpl;
-  auto try_new = [this, s, unix_time,
-                  is_write_conflict_boundary](bool db_mutex_held) {
+  auto try_new = [this, s, unix_time, is_write_conflict_boundary,
+                  ignored_by_ingestion](bool db_mutex_held) {
     return snapshots_.TryNew(
         s, [this]() { return GetLastPublishedSequence(); },
         [this]() {
@@ -6463,7 +6535,8 @@ SnapshotImpl* DBImpl::GetSnapshotImpl(bool is_write_conflict_boundary,
         },
         [](SequenceNumber /*seq*/) { return true; },
         [](SequenceNumber /*seq*/) {}, unix_time, is_write_conflict_boundary,
-        std::numeric_limits<uint64_t>::max(), db_mutex_held);
+        std::numeric_limits<uint64_t>::max(), db_mutex_held,
+        ignored_by_ingestion);
   };
 
   ShardedSnapshotList::NewResult result;
@@ -6576,7 +6649,7 @@ DBImpl::CreateTimestampedSnapshotImpl(SequenceNumber snapshot_seq, uint64_t ts,
         }
       },
       unix_time, /*is_write_conflict_boundary=*/true, ts,
-      /*db_mutex_held=*/true);
+      /*db_mutex_held=*/true, /*ignored_by_ingestion=*/false);
 
   if (result != ShardedSnapshotList::NewResult::kSuccess) {
     delete s;
@@ -8196,6 +8269,23 @@ Status DBImpl::WriteOptionsFile(const WriteOptions& write_options,
   return s;
 }
 
+// Wraps an OPTIONS-file persistence failure with context `prefix`.
+// When `s` is already an IOError, preserve its subcode, severity, and
+// IOStatus metadata (GetRetryable(), GetDataLoss(), GetScope()) so callers
+// can distinguish e.g. retryable errors or disk-full failures.
+// Otherwise (e.g. Corruption or InvalidArgument from OPTIONS verification),
+// fall back to a plain Status::IOError constructed from s.ToString(),
+// deliberately preserving legacy behavior for callers and recovery paths
+// that expect kIOError on OPTIONS persistence failure, though not
+// necessarily the best future-proof approach.
+Status DBImpl::WrapOptionsPersistenceError(const Status& s,
+                                           const Slice& prefix) {
+  if (s.IsIOError()) {
+    return Status::CopyPrependMessage(s, ": ", prefix);
+  }
+  return Status::IOError(prefix, s.ToString());
+}
+
 Status DBImpl::PersistOptionsFile(
     const WriteOptions& write_options, const DBOptions& db_options,
     const std::vector<std::string>& cf_names,
@@ -8334,7 +8424,7 @@ Status DBImpl::PersistOptionsFile(
   if (!s.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log,
                    "Unable to persist options -- %s", s.ToString().c_str());
-    s = Status::IOError("Unable to persist options.", s.ToString().c_str());
+    s = WrapOptionsPersistenceError(s, "Unable to persist options.");
   }
   return s;
 }
@@ -9214,11 +9304,12 @@ Status DBImpl::CommitFileIngestionHandles(
       }
     }
     // Run() may decide how to assign sequence numbers based on whether any
-    // snapshot exists, and the last sequence number is published before the
-    // new SuperVersion is installed. Snapshot creation does not normally take
-    // mutex_, so make it fall back to mutex_ until the SuperVersion is
-    // installed. A snapshot can still be created while LogAndApply releases
-    // mutex_, matching the old serialization.
+    // snapshot that ingestion counts exists (see
+    // SnapshotImpl::ignored_by_ingestion_), and the last sequence number is
+    // published before the new SuperVersion is installed. Snapshot creation
+    // does not normally take mutex_, so make it fall back to mutex_ until the
+    // SuperVersion is installed. A snapshot can still be created while
+    // LogAndApply releases mutex_, matching the old serialization.
     const bool snapshots_blocked = status.ok();
     if (snapshots_blocked) {
       snapshots_.BlockNew();
@@ -9406,7 +9497,8 @@ Status DBImpl::CommitFileIngestionHandles(
     }
     // Every path from the MANIFEST write callback reaches this point under the
     // DB mutex, after the sequence numbers are published and the SuperVersions
-    // installed. The waiters in MultiCFSnapshot() are woken by the bg_cv_
+    // installed. The waiters in MultiCFSnapshot() and
+    // WritePreparedTxnDB::WaitForIngestionInstall() are woken by the bg_cv_
     // signal below, in the same critical section. They check the value under
     // the DB mutex before they wait, so the signal is not lost.
     if (installing) {
@@ -10556,10 +10648,9 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
 #if USE_COROUTINES
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
-    auto* read_executor = GetFileSystem()->GetReadExecutor();
-    if (read_executor != nullptr) {
-      auto* read_event_base = read_executor->getEventBase();
-      assert(read_event_base != nullptr);
+    folly::EventBase* read_event_base =
+        PickReadEventBase(GetFileSystem()->GetReadExecutor());
+    if (read_event_base != nullptr) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task = [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
                      ReadOptions task_options,
@@ -10579,9 +10670,7 @@ void DB::GetAsync(const ReadOptions& options, ColumnFamilyHandle* column_family,
       }(std::move(stats_config), coro_db, options, column_family, key, value,
                                                    timestamp, status, GetEnv(),
                                                    callback);
-      folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base), std::move(task))
-          .start();
+      StartAsyncRead(read_event_base, std::move(task));
       return;
     }
   }
@@ -10602,10 +10691,9 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
 #if USE_COROUTINES
   CoroDB* coro_db = GetCoroDB();
   if (coro_db != nullptr) {
-    auto* read_executor = GetFileSystem()->GetReadExecutor();
-    if (read_executor != nullptr) {
-      auto* read_event_base = read_executor->getEventBase();
-      assert(read_event_base != nullptr);
+    folly::EventBase* read_event_base =
+        PickReadEventBase(GetFileSystem()->GetReadExecutor());
+    if (read_event_base != nullptr) {
       auto stats_config = CaptureAndDisableCoroutineStatsConfig();
       auto task =
           [](CoroutineStatsConfig task_stats_config, CoroDB* task_db,
@@ -10626,9 +10714,7 @@ void DB::MultiGetAsync(const ReadOptions& options, const size_t num_keys,
       }(std::move(stats_config), coro_db, options, num_keys, column_families,
                                            keys, values, timestamps, statuses,
                                            sorted_input, GetEnv(), callback);
-      folly::coro::co_withExecutor(
-          folly::Executor::getKeepAliveToken(read_event_base), std::move(task))
-          .start();
+      StartAsyncRead(read_event_base, std::move(task));
       return;
     }
   }

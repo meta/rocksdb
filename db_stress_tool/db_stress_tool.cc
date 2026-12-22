@@ -301,6 +301,12 @@ int db_stress_tool(int argc, char** argv) {
 
   // Handle --destroy_db_and_exit early
   if (FLAGS_destroy_db_and_exit) {
+    // An empty --db names no DB: the workload picks its DB directory from the
+    // Env further down, and DestroyAllDbs() would build its targets from the
+    // empty string, such as "/db_0". Fail before any destructive call.
+    if (FLAGS_db.empty()) {
+      return ReturnValidationError("--destroy_db_and_exit requires --db");
+    }
     return DestroyAllDbs();
   }
 
@@ -358,10 +364,9 @@ int db_stress_tool(int argc, char** argv) {
           "use_full_external_table does not support sequence-number time "
           "tracking");
     }
-    if (FLAGS_test_backward_scan ||
-        (FLAGS_use_multiscan && FLAGS_multiscan_reverse)) {
+    if (FLAGS_use_multiscan && FLAGS_multiscan_reverse) {
       return ReturnValidationError(
-          "use_full_external_table does not support backward iteration");
+          "use_full_external_table does not support reverse MultiScan");
     }
   }
 

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "rocksdb/advanced_iterator.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/file_checksum.h"
@@ -203,6 +204,21 @@ class ExternalTableIteratorBase : public IteratorBase {
   // position is a valid key, kOutOfBound if the key is out of bound (i.e
   // scan has terminated), or kUnknown if end of file.
   virtual IterBoundCheck UpperBoundCheckResult() = 0;
+
+  // Pin the bytes returned by value() at the current position. On success,
+  // return true and keep those bytes valid until RocksDB runs the cleanups
+  // registered with pin. RocksDB can run those cleanups after this iterator
+  // and the table reader that created it are destroyed, so neither the bytes
+  // nor the cleanups may depend on them.
+  // When RocksDB runs the cleanups of a pin, it stops using the values that the
+  // same iterator pinned after it in the same pinning scope, such as one
+  // backward step, or the whole iteration with ReadOptions::pin_data. So an
+  // iterator can return true without registering cleanups while one of its own
+  // earlier pins in that scope, whose cleanups have not run, keeps these bytes
+  // valid. A pin that another iterator took gives no such guarantee.
+  // Return false and register no cleanups if pinning is unavailable.
+  // REQUIRES: Valid() and the current value has been prepared.
+  virtual bool PinValue(Cleanable& /*pin*/) const { return false; }
 };
 
 using ExternalTableIterator = ExternalTableIteratorBase;
@@ -313,6 +329,32 @@ class ExternalTableReaderBase : public ExternalTableReaderLookupBase<Mode> {
 
   virtual Status VerifyChecksum(const ReadOptions& /*ro*/) {
     return Status::OK();
+  }
+
+  // Returns the approximate offset, in bytes from the start of the file, of
+  // the data for `key`. `key` has the form that Get() receives (a user key in
+  // basic mode, an internal key in full mode) and need not be in the file. A
+  // key before the first entry should map to about 0, and a key after the last
+  // entry to about the file size. DB::GetApproximateSizes(), and flush and
+  // compaction when they weigh range deletions, use these offsets for key
+  // ranges that start or end inside the file. The default returns 0, which
+  // counts such ranges as empty. RocksDB treats a result above the file size
+  // as the file size. Must be safe to call concurrently with other reads, and
+  // should avoid I/O when the metadata it needs is cached.
+  virtual uint64_t ApproximateOffsetOf(const ReadOptions& /*read_options*/,
+                                       const Slice& /*key*/) {
+    return 0;
+  }
+
+  // Returns the approximate number of bytes of the file holding keys in
+  // [start, end), with keys in the form that ApproximateOffsetOf() takes.
+  // The default returns the difference of the two ApproximateOffsetOf()
+  // values, or 0 if the end offset is not after the start offset.
+  virtual uint64_t ApproximateSize(const ReadOptions& read_options,
+                                   const Slice& start, const Slice& end) {
+    const uint64_t start_offset = ApproximateOffsetOf(read_options, start);
+    const uint64_t end_offset = ApproximateOffsetOf(read_options, end);
+    return end_offset > start_offset ? end_offset - start_offset : 0;
   }
 
   // Returns the non-owning native coroutine interface, or nullptr when this

@@ -750,6 +750,12 @@ class DBImpl : public DB
       SubsetCheckpointOptionsSnapshot* options_snapshot,
       LiveFilesPinRequest* pin_request);
 
+  // Returns Corruption if a WAL in needed_wal_numbers (WALs that a state
+  // captured by GetLiveFilesStorageInfoImpl() still needs) is missing from
+  // listed_wal_files and still alive. REQUIRES: db mutex not held.
+  Status CheckNeededWalsListed(const std::vector<uint64_t>& needed_wal_numbers,
+                               const VectorWalPtr& listed_wal_files);
+
   // Appends kColumnFamilyDrop records to the MANIFEST file at manifest_path for
   // the given column family ids. Used by Checkpoint to make a subset-CF
   // checkpoint's copied MANIFEST consistent with the reduced file set. Operates
@@ -1635,6 +1641,9 @@ class DBImpl : public DB
 
   // Get the background error status
   Status TEST_GetBGError();
+
+  // Get the recovery error status
+  Status TEST_GetRecoveryError();
 
   void TEST_SetBGError(const IOStatus& error, BackgroundErrorReason reason);
 
@@ -2540,6 +2549,9 @@ class DBImpl : public DB
   Status ReadIteratorSequence(const ReadOptions& read_options,
                               ColumnFamilyData* cfd, SuperVersion** sv,
                               SequenceNumber* snapshot);
+
+  static Status WrapOptionsPersistenceError(const Status& s,
+                                            const Slice& prefix);
 
   struct CompactionState;
   struct PrepickedCompaction;
@@ -3655,8 +3667,12 @@ class DBImpl : public DB
     kDBMutexHeld,
     kAcquireDBMutex,
   };
+
+  // `ignored_by_ingestion` sets SnapshotImpl::ignored_by_ingestion_ on the new
+  // snapshot. See that field for who may ask for it.
   SnapshotImpl* GetSnapshotImpl(bool is_write_conflict_boundary,
-                                SnapshotLockMode lock_mode);
+                                SnapshotLockMode lock_mode,
+                                bool ignored_by_ingestion);
 
   // Updates compaction state after the oldest snapshot advances and also
   // reconciles `installed_cfd`, when non-null, if its Version has not processed
@@ -4579,6 +4595,8 @@ class DBImpl : public DB
   //
   // A multi column family read without a snapshot (MultiCFSnapshot()) uses it
   // to tell whether an ingestion may have changed what the read sees. The
+  // WritePrepared MultiGet() without a snapshot also reads it and waits on
+  // bg_cv_ for it (see WritePreparedTxnDB::WaitForIngestionInstall()). The
   // install starts in the MANIFEST write callback of the commit, under the DB
   // mutex and in the same critical section that makes the ingestion's
   // Versions current. That is before any thread can install a SuperVersion
@@ -4764,53 +4782,6 @@ DBOptions SanitizeOptions(const std::string& db, const DBOptions& src,
 
 CompressionType GetCompressionFlush(const ImmutableCFOptions& ioptions,
                                     const MutableCFOptions& mutable_cf_options);
-
-// Return a VersionEdit for the DB's recovery when the `memtables` of the
-// specified column family are obsolete. Specifically, the min log number to
-// keep, and the WAL files that can be deleted.
-VersionEdit GetDBRecoveryEditForObsoletingMemTables(
-    VersionSet* vset, const ColumnFamilyData& cfd,
-    const autovector<VersionEdit*>& edit_list,
-    const autovector<ReadOnlyMemTable*>& memtables,
-    LogsWithPrepTracker* prep_tracker);
-
-// Return the earliest log file to keep after the memtable flush is
-// finalized.
-// `cfd_to_flush` is the column family whose memtable (specified in
-// `memtables_to_flush`) will be flushed and thus will not depend on any WAL
-// file.
-// The function is only applicable to 2pc mode.
-uint64_t PrecomputeMinLogNumberToKeep2PC(
-    VersionSet* vset, const ColumnFamilyData& cfd_to_flush,
-    const autovector<VersionEdit*>& edit_list,
-    const autovector<ReadOnlyMemTable*>& memtables_to_flush,
-    LogsWithPrepTracker* prep_tracker);
-// For atomic flush.
-uint64_t PrecomputeMinLogNumberToKeep2PC(
-    VersionSet* vset, const autovector<ColumnFamilyData*>& cfds_to_flush,
-    const autovector<autovector<VersionEdit*>>& edit_lists,
-    const autovector<const autovector<ReadOnlyMemTable*>*>& memtables_to_flush,
-    LogsWithPrepTracker* prep_tracker);
-
-// In non-2PC mode, WALs with log number < the returned number can be
-// deleted after the cfd_to_flush column family is flushed successfully.
-uint64_t PrecomputeMinLogNumberToKeepNon2PC(
-    VersionSet* vset, const ColumnFamilyData& cfd_to_flush,
-    const autovector<VersionEdit*>& edit_list);
-// For atomic flush.
-uint64_t PrecomputeMinLogNumberToKeepNon2PC(
-    VersionSet* vset, const autovector<ColumnFamilyData*>& cfds_to_flush,
-    const autovector<autovector<VersionEdit*>>& edit_lists);
-
-// `cfd_to_flush` is the column family whose memtable will be flushed and thus
-// will not depend on any WAL file. nullptr means no memtable is being flushed.
-// The function is only applicable to 2pc mode.
-uint64_t FindMinPrepLogReferencedByMemTable(
-    VersionSet* vset, const autovector<ReadOnlyMemTable*>& memtables_to_flush);
-// For atomic flush.
-uint64_t FindMinPrepLogReferencedByMemTable(
-    VersionSet* vset,
-    const autovector<const autovector<ReadOnlyMemTable*>*>& memtables_to_flush);
 
 // Fix user-supplied options to be reasonable
 template <class T, class V>

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 #include "file/file_prefetch_buffer.h"
 #include "file/file_util.h"
@@ -25,6 +26,7 @@
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Task.h"
 #include "folly/executors/IOThreadPoolExecutor.h"
+#include "folly/io/async/Request.h"
 #include "folly/synchronization/Baton.h"
 #include "rocksdb/statistics.h"
 #endif
@@ -368,6 +370,160 @@ TEST_F(RandomAccessFileReaderTest, CountsCoroutineReadSyncFallback) {
   ASSERT_OK(req.status);
   ASSERT_EQ(content, req.result.ToString());
   EXPECT_EQ(1, statistics->getTickerCount(FILE_SUBMIT_ASYNC_READ_FALLBACK));
+}
+
+TEST_F(RandomAccessFileReaderTest, CoroutineReadCompletedOnAnotherThread) {
+  // Completes its async read on a thread of its own, after the reading
+  // coroutine has suspended.
+  class OtherThreadCompletionFile : public FSRandomAccessFileOwnerWrapper {
+   public:
+    OtherThreadCompletionFile(std::unique_ptr<FSRandomAccessFile>&& file,
+                              folly::EventBase* event_base)
+        : FSRandomAccessFileOwnerWrapper(std::move(file)),
+          event_base_(event_base) {}
+    ~OtherThreadCompletionFile() override { completion_thread_.join(); }
+
+    bool SubmitReadAsync(FSReadRequest& req, const IOOptions& opts,
+                         std::function<void(FSReadRequest&)> cb,
+                         IODebugContext* dbg) override {
+      completion_thread_ =
+          std::thread([this, &req, opts, cb = std::move(cb), dbg] {
+            // Returns once the coroutine that submitted the read suspends.
+            event_base_->runInEventBaseThreadAndWait([] {});
+            req.status = target()->Read(req.offset, req.len, opts, &req.result,
+                                        req.scratch, dbg);
+            cb(req);
+          });
+      return true;
+    }
+
+   private:
+    folly::EventBase* const event_base_;
+    std::thread completion_thread_;
+  };
+
+  const std::string fname = "async-read-other-thread";
+  const std::string content = "async read completed on another thread";
+  Write(fname, content);
+
+  folly::IOThreadPoolExecutor executor(1);
+  folly::EventBase* event_base = executor.getEventBase();
+  const std::string fpath = Path(fname);
+  std::unique_ptr<FSRandomAccessFile> file;
+  ASSERT_OK(fs_->NewRandomAccessFile(fpath, FileOptions(), &file, nullptr));
+  RandomAccessFileReader reader(
+      std::make_unique<OtherThreadCompletionFile>(std::move(file), event_base),
+      fpath);
+  std::string scratch(content.size(), '\0');
+  FSReadRequest req;
+  req.offset = 0;
+  req.len = content.size();
+  req.scratch = scratch.data();
+
+  bool resumed_on_event_base = false;
+  bool request_context_restored = false;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::Executor::getKeepAliveToken(event_base),
+      [&]() -> folly::coro::Task<void> {
+        folly::RequestContextScopeGuard request_context_guard;
+        folly::RequestContext* const request_context =
+            folly::RequestContext::get();
+        co_await reader.ReadCoroutine(IOOptions(), &req, nullptr, nullptr);
+        resumed_on_event_base = event_base->inRunningEventBaseThread();
+        request_context_restored =
+            folly::RequestContext::get() == request_context;
+      }()));
+
+  ASSERT_OK(req.status);
+  ASSERT_EQ(content, req.result.ToString());
+  ASSERT_TRUE(resumed_on_event_base);
+  ASSERT_TRUE(request_context_restored);
+}
+
+TEST_F(RandomAccessFileReaderTest, CoroutineReadResumesInIOUringCompletion) {
+  fs_->SetReadIOExecutorThreads(1);
+  folly::IOExecutor* read_executor = fs_->GetReadExecutor();
+  if (read_executor == nullptr) {
+    ROCKSDB_GTEST_SKIP("FileSystem has no read executor");
+    return;
+  }
+  folly::EventBase* read_event_base = read_executor->getEventBase();
+  ASSERT_NE(read_event_base, nullptr);
+
+  // Records whether the default FileSystem is running the read's callback.
+  class InCallbackFile : public FSRandomAccessFileOwnerWrapper {
+   public:
+    using FSRandomAccessFileOwnerWrapper::FSRandomAccessFileOwnerWrapper;
+
+    bool SubmitReadAsync(FSReadRequest& req, const IOOptions& opts,
+                         std::function<void(FSReadRequest&)> cb,
+                         IODebugContext* dbg) override {
+      submitted_async = target()->SubmitReadAsync(
+          req, opts,
+          [this, cb = std::move(cb)](FSReadRequest& completed) {
+            ++completed_reads;
+            in_callback = true;
+            cb(completed);
+            in_callback = false;
+          },
+          dbg);
+      return submitted_async;
+    }
+
+    bool submitted_async = false;
+    bool in_callback = false;
+    int completed_reads = 0;
+  };
+
+  const std::string fname = "async-read-in-completion";
+  const std::string content = "async read resumed in the io_uring completion";
+  Write(fname, content);
+  const std::string fpath = Path(fname);
+  std::unique_ptr<FSRandomAccessFile> file;
+  ASSERT_OK(fs_->NewRandomAccessFile(fpath, FileOptions(), &file, nullptr));
+  auto in_callback_file = std::make_unique<InCallbackFile>(std::move(file));
+  InCallbackFile* in_callback_file_ptr = in_callback_file.get();
+  RandomAccessFileReader reader(std::move(in_callback_file), fpath);
+  // Two reads in one wait. The second reads past the end of the file, so the
+  // default FileSystem resubmits it from its completion before completing it.
+  const size_t half = content.size() / 2;
+  std::string scratch(content.size() + 4096, '\0');
+  FSReadRequest reqs[2];
+  reqs[0].offset = 0;
+  reqs[0].len = half;
+  reqs[0].scratch = scratch.data();
+  reqs[1].offset = half;
+  reqs[1].len = content.size() - half + 4096;
+  reqs[1].scratch = scratch.data() + half;
+
+  // The code after co_await runs inside a read's callback only when the
+  // coroutine resumes there rather than through its executor.
+  bool resumed_in_callback = false;
+  int completed_reads_at_resume = 0;
+  IOStatus io_s;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::Executor::getKeepAliveToken(read_event_base),
+      [&]() -> folly::coro::Task<void> {
+        io_s = co_await reader.MultiReadCoroutine(
+            IOOptions(), reqs, 2, /*direct_io_buffer_context=*/nullptr);
+        resumed_in_callback = in_callback_file_ptr->in_callback;
+        completed_reads_at_resume = in_callback_file_ptr->completed_reads;
+      }()));
+  // blockingWait() can return while the callback still runs on the read
+  // EventBase and uses in_callback_file.
+  read_event_base->runInEventBaseThreadAndWait([] {});
+
+  ASSERT_OK(io_s);
+  ASSERT_OK(reqs[0].status);
+  ASSERT_OK(reqs[1].status);
+  ASSERT_EQ(content.substr(0, half), reqs[0].result.ToString());
+  ASSERT_EQ(content.substr(half), reqs[1].result.ToString());
+  ASSERT_EQ(completed_reads_at_resume, 2);
+  if (!in_callback_file_ptr->submitted_async) {
+    ROCKSDB_GTEST_SKIP("Needs io_uring");
+    return;
+  }
+  ASSERT_TRUE(resumed_in_callback);
 }
 
 TEST_F(RandomAccessFileReaderTest, SubmitReadAsyncDirectIOAligned) {

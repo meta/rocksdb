@@ -7,15 +7,21 @@
 #include <cstring>
 
 #include "util/coro_utils.h"
-#include "util/defer.h"
 
 #if defined(USE_COROUTINES)
 #include <atomic>
+#include <cassert>
+#include <coroutine>
 #include <memory>
 
-#include "folly/coro/Baton.h"
+#include "folly/Executor.h"
 #include "folly/coro/Coroutine.h"
+#include "folly/coro/WithAsyncStack.h"
+#include "folly/functional/Invoke.h"
+#include "folly/io/async/EventBase.h"
 #include "folly/io/async/Request.h"
+#include "folly/tracing/AsyncStack.h"
+#include "util/async_read_util.h"
 #endif
 
 #if defined(WITHOUT_COROUTINES) || \
@@ -24,40 +30,135 @@
 namespace ROCKSDB_NAMESPACE {
 
 #if defined(WITH_COROUTINES)
-inline folly::coro::Task<void> SubmitMultiReadAsync(
-    FSRandomAccessFile* file, FSReadRequest* fs_reqs, size_t num_fs_reqs,
-    const IOOptions& opts, Statistics* stats, IODebugContext* dbg) {
-  if (num_fs_reqs == 0) {
-    co_return;
-  }
-  folly::coro::Baton baton;
-  std::atomic<size_t> pending{num_fs_reqs};
-#ifndef NDEBUG
-  // DB async reads are internally driven to completion; exiting while
-  // filesystem callbacks are outstanding would invalidate this stack state.
-  Defer assert_no_pending_reads(
-      [&] { assert(pending.load(std::memory_order_acquire) == 0); });
-#endif  // NDEBUG
-  for (size_t i = 0; i < num_fs_reqs; ++i) {
-    if (!file->SubmitReadAsync(
-            fs_reqs[i], opts,
-            [&baton, &pending](FSReadRequest& /*req*/) {
-              if (pending.fetch_sub(1) == 1) {
-                // If ViaIfAsync is already waiting, post from null so its
-                // executor callback does not also capture the read's stats as
-                // the outer context restored after continuation completes.
-                folly::RequestContextScopeGuard null_context{
-                    std::shared_ptr<folly::RequestContext>{}};
-                baton.post();
-              }
-            },
-            dbg)) {
-      RecordTick(stats, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
-    }
+// Awaitable that submits reads with FSRandomAccessFile::SubmitReadAsync() and
+// suspends the awaiting coroutine until all of them complete:
+// 1. await_suspend() submits the reads with one extra pending count, so a read
+//    that completes during submission cannot resume the coroutine before it
+//    suspends. If every read completed by then, it does not suspend.
+// 2. The last completion resumes the coroutine with its request context:
+//    directly in the default FileSystem's completion callback when that runs
+//    on the coroutine's executor EventBase (CurrentThreadReadEventBase()),
+//    without a trip through the EventBase loop, and otherwise through that
+//    executor.
+// It must be awaited in a folly::coro::Task, whose co_await supplies the
+// executor through viaIfAsync() and the async stack frame through
+// co_withAsyncStack.
+class SubmitMultiReadAsync {
+ public:
+  SubmitMultiReadAsync(FSRandomAccessFile* file, FSReadRequest* fs_reqs,
+                       size_t num_fs_reqs, const IOOptions& opts,
+                       Statistics* stats, IODebugContext* dbg)
+      : file_(file),
+        fs_reqs_(fs_reqs),
+        num_fs_reqs_(num_fs_reqs),
+        opts_(opts),
+        stats_(stats),
+        dbg_(dbg) {}
+
+  // Moved only before it is awaited.
+  SubmitMultiReadAsync(SubmitMultiReadAsync&& other) noexcept
+      : file_(other.file_),
+        fs_reqs_(other.fs_reqs_),
+        num_fs_reqs_(other.num_fs_reqs_),
+        opts_(other.opts_),
+        stats_(other.stats_),
+        dbg_(other.dbg_),
+        executor_(std::move(other.executor_)) {}
+
+  ~SubmitMultiReadAsync() {
+    // Callbacks reference this awaitable until every read completes.
+    assert(pending_.load(std::memory_order_acquire) == 0);
   }
 
-  co_await baton;
-}
+  // Replaces folly's wrapper that would resume the coroutine through its
+  // executor even when the read completes there.
+  SubmitMultiReadAsync&& viaIfAsync(
+      folly::Executor::KeepAlive<> executor) && noexcept {
+    executor_ = std::move(executor);
+    return std::move(*this);
+  }
+
+  // Saves and restores the awaiting coroutine's AsyncStackFrame itself. Unlike
+  // folly's default wrapper, it registers no suspended leaf frame, so
+  // suspended-coroutine stack traces do not show a coroutine waiting here.
+  friend SubmitMultiReadAsync&& tag_invoke(
+      folly::cpo_t<folly::coro::co_withAsyncStack>,
+      SubmitMultiReadAsync&& awaitable) noexcept {
+    return std::move(awaitable);
+  }
+
+  bool await_ready() const noexcept { return num_fs_reqs_ == 0; }
+
+  // noexcept: a read submitted before a throw would call back into a
+  // destroyed awaitable.
+  template <typename Promise>
+  bool await_suspend(std::coroutine_handle<Promise> continuation) noexcept {
+    assert(executor_);
+    continuation_ = continuation;
+    async_frame_ = &continuation.promise().getAsyncFrame();
+    folly::AsyncStackRoot* stack_root = async_frame_->getStackRoot();
+    context_ = folly::RequestContext::saveContext();
+    // The extra count keeps a read that completes during submission from
+    // resuming the coroutine before it suspends. A relaxed store is enough:
+    // the acq_rel fetch_sub() that drops the extra count publishes the fields
+    // set above to the last completion, which reads them in OnReadDone().
+    pending_.store(num_fs_reqs_ + 1, std::memory_order_relaxed);
+    folly::deactivateAsyncStackFrame(*async_frame_);
+    for (size_t i = 0; i < num_fs_reqs_; ++i) {
+      if (!file_->SubmitReadAsync(
+              fs_reqs_[i], opts_,
+              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
+        RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
+      }
+    }
+    if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      // Every read completed during submission.
+      folly::activateAsyncStackFrame(*stack_root, *async_frame_);
+      return false;
+    }
+    return true;
+  }
+
+  void await_resume() const noexcept {}
+
+ private:
+  void OnReadDone() {
+    if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+      return;
+    }
+    // Resuming the coroutine can destroy this awaitable.
+    folly::Executor::KeepAlive<> executor = std::move(executor_);
+    std::shared_ptr<folly::RequestContext> context = std::move(context_);
+    std::coroutine_handle<> continuation = continuation_;
+    folly::AsyncStackFrame* async_frame = async_frame_;
+    folly::EventBase* read_event_base = CurrentThreadReadEventBase();
+    if (read_event_base != nullptr && read_event_base == executor.get()) {
+      folly::RequestContextScopeGuard context_guard(std::move(context));
+      folly::resumeCoroutineWithNewAsyncStackRoot(continuation, *async_frame);
+      return;
+    }
+    // Keep the completing thread's request context out of the resumption.
+    folly::RequestContextScopeGuard null_context{
+        std::shared_ptr<folly::RequestContext>{}};
+    executor->add([continuation, async_frame,
+                   context = std::move(context)]() mutable {
+      folly::RequestContextScopeGuard context_guard(std::move(context));
+      folly::resumeCoroutineWithNewAsyncStackRoot(continuation, *async_frame);
+    });
+  }
+
+  FSRandomAccessFile* const file_;
+  FSReadRequest* const fs_reqs_;
+  const size_t num_fs_reqs_;
+  const IOOptions& opts_;
+  Statistics* const stats_;
+  IODebugContext* const dbg_;
+  folly::Executor::KeepAlive<> executor_;
+  std::shared_ptr<folly::RequestContext> context_;
+  std::coroutine_handle<> continuation_;
+  folly::AsyncStackFrame* async_frame_ = nullptr;
+  std::atomic<size_t> pending_{0};
+};
 #endif  // WITH_COROUTINES
 
 DEFINE_SYNC_AND_ASYNC(void, RandomAccessFileReader::Read)

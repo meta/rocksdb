@@ -1472,12 +1472,13 @@ class DB {
   // implements FSRandomAccessFile::SubmitReadAsync(). When the native
   // coroutine capability and a read executor are available, RocksDB can run an
   // internal read coroutine on the read executor, suspend while async file IO
-  // is outstanding, and resume when the filesystem signals completion. Without
-  // a native coroutine capability or read executor, the default implementation
-  // delegates to the synchronous Get/MultiGet path and invokes the callback
-  // inline before returning. The callback is invoked after the requested
-  // statuses and output buffers have been populated. The default FileSystem
-  // creates its read executor only for a positive
+  // is outstanding, and resume when the filesystem signals completion. A call
+  // made on a read executor thread starts the read coroutine on that thread
+  // before returning. Without a native coroutine capability or read executor,
+  // the default implementation delegates to the synchronous Get/MultiGet path
+  // and invokes the callback inline before returning. The callback is invoked
+  // after the requested statuses and output buffers have been populated. The
+  // default FileSystem creates its read executor only for a positive
   // `DBOptions::read_io_executor_threads` (default 0), so set it before
   // opening the DB to use async file IO and to size the executor for the
   // workload.
@@ -2594,6 +2595,8 @@ class DB {
   // live copies (Checkpoint, backups, etc.) or other storage-related purposes.
   // If creating a live copy, use DisableFileDeletions() before and
   // EnableFileDeletions() after to prevent deletions.
+  // Returns Corruption if a WAL file that the DB still needs is missing from
+  // the WAL directory, because a copy would silently lack the writes in it.
   // For LSM-tree metadata, use Get*MetaData() functions instead.
   virtual Status GetLiveFilesStorageInfo(
       const LiveFilesStorageInfoOptions& opts,
