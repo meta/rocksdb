@@ -42,6 +42,8 @@
 
 #if USE_COROUTINES
 #include "folly/coro/BlockingWait.h"
+#include "folly/executors/IOExecutor.h"
+#include "folly/io/async/EventBase.h"
 #include "rocksdb/coro_db.h"
 #endif  // USE_COROUTINES
 
@@ -4819,9 +4821,14 @@ TEST_P(TransactionTest, DBMultiGetIngestCommittedByCompactionRetries) {
       }
       if (coroutine) {
 #if USE_COROUTINES
-        folly::coro::blockingWait(CoroDB::CoMultiGet(
-            db, ReadOptions(), 2, cfs, keys, values, /*timestamps=*/nullptr,
-            statuses, /*sorted_input=*/false));
+        // Awaited on a read executor EventBase, the read runs on its thread.
+        folly::EventBase* const event_base =
+            db->GetFileSystem()->GetReadExecutor()->getEventBase();
+        folly::coro::blockingWait(folly::coro::co_withExecutor(
+            folly::Executor::getKeepAliveToken(event_base),
+            CoroDB::CoMultiGet(db, ReadOptions(), 2, cfs, keys, values,
+                               /*timestamps=*/nullptr, statuses,
+                               /*sorted_input=*/false)));
 #endif  // USE_COROUTINES
       } else {
         db->MultiGet(ReadOptions(), 2, cfs, keys, values, statuses);
