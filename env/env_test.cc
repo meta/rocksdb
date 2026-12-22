@@ -3293,6 +3293,81 @@ TEST_F(CreateEnvTest, LoadCTRProvider) {
   provider.reset();
 }
 
+TEST_F(CreateEnvTest, CTRProviderNewPrefixesAreUnique) {
+  // CTR mode reuses key stream for any repeated counter block, so each new
+  // prefix needs a unique initial counter and IV. The initial counter is the
+  // first 8 bytes of the prefix, and the part of the IV that the counter does
+  // not replace is the second block, except its first 8 bytes. Check with the
+  // 32-byte test cipher and with a 16-byte cipher (like AES), which place
+  // that part of the IV differently.
+  std::vector<std::pair<std::shared_ptr<EncryptionProvider>, size_t>>
+      providers_and_block_sizes;
+  {
+    std::shared_ptr<EncryptionProvider> provider;
+    ASSERT_OK(EncryptionProvider::CreateFromString(
+        config_options_,
+        std::string(CTREncryptionProvider::kClassName()) + "://test",
+        &provider));
+    auto cipher = provider->GetOptions<std::shared_ptr<BlockCipher>>("Cipher");
+    ASSERT_NE(cipher, nullptr);
+    ASSERT_NE(cipher->get(), nullptr);
+    providers_and_block_sizes.emplace_back(provider,
+                                           cipher->get()->BlockSize());
+  }
+  {
+    std::shared_ptr<BlockCipher> cipher;
+    ASSERT_OK(
+        BlockCipher::CreateFromString(config_options_, "ROT13:16", &cipher));
+    ASSERT_EQ(cipher->BlockSize(), 16U);
+    providers_and_block_sizes.emplace_back(
+        EncryptionProvider::NewCTRProvider(cipher), cipher->BlockSize());
+  }
+
+  for (const auto& provider_and_block_size : providers_and_block_sizes) {
+    const std::shared_ptr<EncryptionProvider>& provider =
+        provider_and_block_size.first;
+    const size_t block_size = provider_and_block_size.second;
+    SCOPED_TRACE("block_size=" + std::to_string(block_size));
+    ASSERT_GT(block_size, 8U);
+    const size_t prefix_len = provider->GetPrefixLength();
+    ASSERT_GE(prefix_len, 2 * block_size);
+
+    // Create prefixes concurrently from several threads, which are likely to
+    // create some at the same time.
+    constexpr size_t kNumThreads = 4;
+    constexpr size_t kPrefixesPerThread = 1000;
+    std::vector<std::vector<std::string>> prefixes(kNumThreads);
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (size_t t = 0; t < kNumThreads; ++t) {
+      threads.emplace_back([&, t] {
+        std::string prefix(prefix_len, '\0');
+        prefixes[t].reserve(kPrefixesPerThread);
+        for (size_t i = 0; i < kPrefixesPerThread; ++i) {
+          ASSERT_OK(
+              provider->CreateNewPrefix("file", prefix.data(), prefix_len));
+          prefixes[t].push_back(prefix);
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+
+    std::set<std::string> counters;
+    std::set<std::string> iv_suffixes;
+    for (const auto& thread_prefixes : prefixes) {
+      for (const std::string& prefix : thread_prefixes) {
+        counters.insert(prefix.substr(0, 8));
+        iv_suffixes.insert(prefix.substr(block_size + 8, block_size - 8));
+      }
+    }
+    // Each of these is unique by itself (with high probability)
+    EXPECT_EQ(counters.size(), kNumThreads * kPrefixesPerThread);
+    EXPECT_EQ(iv_suffixes.size(), kNumThreads * kPrefixesPerThread);
+  }
+}
+
 TEST_F(CreateEnvTest, LoadROT13Cipher) {
   std::shared_ptr<BlockCipher> cipher;
   // Test a provider with no cipher

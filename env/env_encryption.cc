@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -16,17 +17,17 @@
 
 #include "env/composite_env_wrapper.h"
 #include "env/env_encryption_ctr.h"
+#include "env/unique_id_gen.h"
 #include "monitoring/perf_context_imp.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/io_status.h"
-#include "rocksdb/system_clock.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "util/aligned_buffer.h"
 #include "util/coding.h"
 #include "util/coding_lean.h"
-#include "util/random.h"
+#include "util/hash.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -1085,13 +1086,28 @@ Status CTREncryptionProvider::CreateNewPrefix(const std::string& /*fname*/,
   if (!cipher_) {
     return Status::InvalidArgument("Encryption Cipher is missing");
   }
-  // Create & seed rnd.
-  Random rnd((uint32_t)SystemClock::Default()->NowMicros());
-  // Fill entire prefix block with random values.
-  for (size_t i = 0; i < prefixLength; i++) {
-    prefix[i] = rnd.Uniform(256) & 0xFF;
+  // The plaintext part of the encryption prefix holds the initial counter in
+  // bytes [0, 8) and the IV in bytes [B, 2B), where B is the cipher block
+  // size. Each block of the file is encrypted with the IV whose first 8 bytes
+  // are replaced by (initial counter + block index), so two files encrypted
+  // with the same key reuse key stream if their IV bytes [B + 8, 2B) match
+  // and their ranges of counters overlap. Avoiding that requires unique, not
+  // secret, values, so fill the prefix from a new 128-bit unique ID, where
+  // each 16 bytes is a different bijective hash of the ID.
+  uint64_t id_upper = 0;
+  uint64_t id_lower = 0;
+  GenerateRawUniqueId(&id_upper, &id_lower);
+  for (size_t offset = 0; offset < prefixLength; offset += 16) {
+    uint64_t upper = 0;
+    uint64_t lower = 0;
+    BijectiveHash2x64(id_upper, id_lower, /*seed=*/offset, &upper, &lower);
+    char chunk[16];
+    EncodeFixed64(chunk, lower);
+    EncodeFixed64(chunk + 8, upper);
+    memcpy(prefix + offset, chunk,
+           std::min(sizeof(chunk), prefixLength - offset));
   }
-  // Take random data to extract initial counter & IV
+  // Take initial counter & IV from the prefix
   auto blockSize = cipher_->BlockSize();
   uint64_t initialCounter;
   Slice prefixIV;

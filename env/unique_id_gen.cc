@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -98,9 +99,19 @@ struct EntropyTrackRandomDevice {
     if (opts.exclude_random_device) {
       return;
     }
-    std::random_device r;
-    for (auto& val : rand_vals) {
-      val = r();
+    // std::random_device can throw, for example when it cannot open
+    // /dev/urandom at the file descriptor limit. Don't let that escape into
+    // RocksDB code that is not exception-safe; the other tracks still make the
+    // ID unique.
+    try {
+      std::random_device r;
+      for (auto& val : rand_vals) {
+        val = r();
+      }
+    } catch (...) {
+      // Not expected in testing, so fail there to bring it to attention.
+      // Otherwise, keep the values obtained so far, and zero for the rest.
+      assert(false);
     }
   }
 };

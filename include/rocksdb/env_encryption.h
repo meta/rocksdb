@@ -144,7 +144,8 @@ class EncryptionProvider : public Customizable {
 
   static const char* Type() { return "EncryptionProvider"; }
 
-  // Short-cut method to create a CTR-provider
+  // Short-cut method to create a CTR-provider. This is a demo implementation
+  // that has not been evaluated by security professionals.
   static std::shared_ptr<EncryptionProvider> NewCTRProvider(
       const std::shared_ptr<BlockCipher>& cipher);
 
