@@ -10,14 +10,20 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// Looks up its metric each time it records, so a wall-clock timer that spans a
+// coroutine suspension adds to the TLS of the thread where it stops, which then
+// holds the read's stats. It adds there only if that thread's perf level still
+// enables it.
 class PerfStepTimer {
  public:
   explicit PerfStepTimer(
-      uint64_t* metric, SystemClock* clock = nullptr, bool use_cpu_time = false,
+      uint64_t* (*metric)(), SystemClock* clock = nullptr,
+      bool use_cpu_time = false,
       PerfLevel enable_level = PerfLevel::kEnableTimeExceptForMutex,
       Statistics* statistics = nullptr, uint32_t ticker_type = 0)
       : perf_counter_enabled_(perf_level >= enable_level),
         use_cpu_time_(use_cpu_time),
+        enable_level_(enable_level),
         ticker_type_(ticker_type),
         clock_((perf_counter_enabled_ || statistics != nullptr)
                    ? (clock ? clock : SystemClock::Default().get())
@@ -43,7 +49,9 @@ class PerfStepTimer {
   void Measure() {
     if (start_) {
       uint64_t now = time_now();
-      *metric_ += now - start_;
+      if (perf_counter_enabled_ && perf_level >= enable_level_) {
+        *metric_() += now - start_;
+      }
       start_ = now;
     }
   }
@@ -52,8 +60,8 @@ class PerfStepTimer {
     if (start_) {
       const uint64_t now = time_now();
       const uint64_t duration = now - start_;
-      if (perf_counter_enabled_) {
-        *metric_ += duration;
+      if (perf_counter_enabled_ && perf_level >= enable_level_) {
+        *metric_() += duration;
       }
 
       if (statistics_ != nullptr) {
@@ -78,10 +86,11 @@ class PerfStepTimer {
 
   const bool perf_counter_enabled_;
   const bool use_cpu_time_;
+  const PerfLevel enable_level_;
   uint32_t ticker_type_;
   SystemClock* const clock_;
   uint64_t start_;
-  uint64_t* metric_;
+  uint64_t* (*const metric_)();
   Statistics* statistics_;
 };
 
