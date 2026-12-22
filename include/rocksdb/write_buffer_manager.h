@@ -136,8 +136,12 @@ class WriteBufferManager final {
 
   void SetFlushPolicy(WriteBufferFlushPolicy new_flush_policy);
 
+  // Tracks DBs for cross-DB flush selection. Always for
+  // kFlushLargestAcrossDBs; for other policies only when stalling is allowed,
+  // so a stalled write can still get an idle peer DB flushed at the hard limit.
   bool ShouldTrackFlushInitiator() const {
-    return flush_policy() == WriteBufferFlushPolicy::kFlushLargestAcrossDBs;
+    return flush_policy() == WriteBufferFlushPolicy::kFlushLargestAcrossDBs ||
+           allow_stall_.load(std::memory_order_relaxed);
   }
 
   // Bounds ranking error per active memtable while amortizing publication.
