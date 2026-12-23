@@ -4,10 +4,13 @@
 //  (found in the LICENSE.Apache file in the root directory).
 //
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -16,6 +19,7 @@
 #include "db/dbformat.h"
 #include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "logging/logging.h"
 #include "memory/allocator.h"
 #include "memory/arena.h"
 #include "memtable/skiplist.h"
@@ -365,14 +369,37 @@ class HashSkipListRepFactory : public MemTableRepFactory {
   HashSkipListRepOptions options_{};
 };
 
+// Returns value limited to [min_value, max_value], with a warning in the log
+// if that changes it
+int32_t ClampOption(Logger* logger, const char* name, int32_t value,
+                    int32_t min_value, int32_t max_value) {
+  const int32_t clamped = std::clamp(value, min_value, max_value);
+  if (clamped != value) {
+    ROCKS_LOG_WARN(logger,
+                   "HashSkipListRepFactory: using %s %" PRIi32
+                   " instead of unsupported value %" PRIi32,
+                   name, clamped, value);
+  }
+  return clamped;
+}
+
 }  // namespace
 
 MemTableRep* HashSkipListRepFactory::CreateMemTableRep(
     const MemTableRep::KeyComparator& compare, Allocator* allocator,
-    const SliceTransform* transform, Logger* /*logger*/) {
+    const SliceTransform* transform, Logger* logger) {
+  // SkipList requires a height of at least 1 and a branching factor of at
+  // least 2, each fitting in uint16_t. Heights above 32 would only use more
+  // memory, because even with a branching factor of 2, a bucket needs about
+  // 2^32 entries before a 33rd level is used. (InlineSkipList has the same
+  // limit.) Replace any other value with the nearest supported one.
+  const int32_t height =
+      ClampOption(logger, "skiplist_height", options_.skiplist_height, 1, 32);
+  const int32_t branching_factor = ClampOption(
+      logger, "skiplist_branching_factor", options_.skiplist_branching_factor,
+      2, std::numeric_limits<uint16_t>::max());
   return new HashSkipListRep(compare, allocator, transform,
-                             options_.bucket_count, options_.skiplist_height,
-                             options_.skiplist_branching_factor);
+                             options_.bucket_count, height, branching_factor);
 }
 
 MemTableRepFactory* NewHashSkipListRepFactory(

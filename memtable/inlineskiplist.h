@@ -565,7 +565,7 @@ inline void InlineSkipList<Comparator>::Iterator::SeekToLast() {
 
 template <class Comparator>
 int InlineSkipList<Comparator>::RandomHeight() {
-  auto rnd = Random::GetTLSInstance();
+  Random32* rnd = Random32::GetTLSInstance();
 
   // Increase height with probability 1 in kBranching
   int height = 1;
@@ -730,7 +730,7 @@ InlineSkipList<Comparator>::FindRandomEntry() const {
   // level 0 nodes: lvl_nodes={#56,#57,#58,#59}. Randomly pick $57.
   // Return Node #57.
   std::vector<Node*> lvl_nodes;
-  Random* rnd = Random::GetTLSInstance();
+  Random32* rnd = Random32::GetTLSInstance();
   int level = GetMaxHeight() - 1;
 
   while (level >= 0) {
@@ -844,7 +844,8 @@ InlineSkipList<Comparator>::InlineSkipList(const Comparator cmp,
                                            int32_t branching_factor)
     : kMaxHeight_(static_cast<uint16_t>(max_height)),
       kBranching_(static_cast<uint16_t>(branching_factor)),
-      kScaledInverseBranching_((Random::kMaxNext + 1) / kBranching_),
+      kScaledInverseBranching_(
+          static_cast<uint32_t>((uint64_t{1} << 32) / kBranching_)),
       allocator_(allocator),
       compare_(cmp),
       head_(AllocateNode(0, max_height)),

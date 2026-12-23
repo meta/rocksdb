@@ -162,7 +162,7 @@ class SkipListRep : public MemTableRep {
     // Option 1 when m > sqrt(N).
     if (target_sample_size >
         static_cast<uint64_t>(std::sqrt(1.0 * num_entries))) {
-      Random* rnd = Random::GetTLSInstance();
+      Random32* rnd = Random32::GetTLSInstance();
       iter.SeekToFirst();
       uint64_t counter = 0;
       uint64_t num_samples_left = target_sample_size;

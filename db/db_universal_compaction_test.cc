@@ -233,6 +233,10 @@ TEST_P(DBTestUniversalCompaction, UniversalCompactionTrigger) {
       });
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
 
+  // The expected numbers of sorted runs below depend on exactly when each
+  // memtable becomes full, which depends on the random heights of its skip
+  // list nodes. This seed for those heights produces the expected flushes.
+  Random32::GetTLSInstance()->Seed(1);
   Random rnd(301);
   int key_idx = 0;
 
@@ -1681,7 +1685,8 @@ TEST_P(DBTestUniversalCompaction, ConcurrentBottomPriLowPriCompactions) {
         universal_reduce_file_locking;
     options.max_background_compactions = 2;
     options.num_levels = num_levels_;
-    options.write_buffer_size = 100 << 10;     // 100KB
+    options.memtable_factory.reset(
+        test::NewSpecialSkipListFactory(KNumKeysByGenerateNewFile - 1));
     options.target_file_size_base = 32 << 10;  // 32KB
     options.level0_file_num_compaction_trigger = kNumFilesTrigger;
     // Trigger compaction if size amplification exceeds 110%

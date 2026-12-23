@@ -2798,7 +2798,7 @@ TEST_F(DBTest, GetApproximateMemTableStats) {
   uint64_t count;
   uint64_t size;
 
-  // Because Random::GetTLSInstance() seed is reset in DBTestBase,
+  // Because Random32::GetTLSInstance() seed is reset in DBTestBase,
   // this test is deterministic.
 
   std::string start = Key(50);
@@ -2813,8 +2813,8 @@ TEST_F(DBTest, GetApproximateMemTableStats) {
   end = Key(100);
   r = Range(start, end);
   db_->GetApproximateMemTableStats(r, &count, &size);
-  EXPECT_EQ(count, 72);
-  EXPECT_EQ(size, 75168);
+  EXPECT_EQ(count, 84);
+  EXPECT_EQ(size, 87696);
 
   start = Key(500);
   end = Key(600);
