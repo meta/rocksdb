@@ -139,14 +139,15 @@ class FlushJob {
   // Memtable Garbage Collection algorithm: a MemPurge takes the list
   // of immutable memtables and filters out (or "purge") the outdated bytes
   // out of it. The output (the filtered bytes, or "useful payload") is
-  // then transfered into a new memtable. If this memtable is filled, or the
-  // imm list changed meanwhile (a newer memtable, a flush request or another
-  // flush job's commit), then the mempurge is aborted and rerouted to a
-  // regular flush process. Else, the new memtable is returned in `output`
-  // (null if it is empty), and Run() places it onto the immutable memtable
-  // list when it commits. The addition to the imm list will not trigger a
-  // flush operation. The flush of the imm list will instead be triggered once
-  // the mutable memtable is added to the imm list. A write buffer manager that
+  // then transfered into a new memtable. If this memtable grows past
+  // `threshold` write buffers (at least one), or the imm list changed
+  // meanwhile (a newer memtable, a flush request or another flush job's
+  // commit), then the mempurge is aborted and rerouted to a regular flush
+  // process. Else, the new memtable is returned in `output` (null if it is
+  // empty), and Run() places it onto the immutable memtable list when it
+  // commits. The addition to the imm list will not trigger a flush operation.
+  // The flush of the imm list will instead be triggered once the mutable
+  // memtable is added to the imm list. A write buffer manager that
   // starts to limit memory meanwhile also aborts the mempurge, and so does a
   // pending atomic flush that covers the memtables.
   // This process is typically intended for workloads with heavy overwrites
@@ -158,16 +159,16 @@ class FlushJob {
   // options.experimental_mempurge_threshold value as >0.0. When this is
   // the case, a flush of full memtables
   // (kWriteBufferFull) that picks all of the immutable memtables goes through
-  // the MemPurge process if MemPurgeDecider() estimates a small enough useful
-  // payload, unless a flush was requested when it picked them. The decider
-  // refuses memtables that it cannot sample and column families with a write
-  // buffer manager that limits memory. Under atomic flush, only the flush job
-  // of a column family switched alone (see DBImpl::ScheduleFlushes()) can
-  // mempurge, and when it does not, Run() returns TryAgain instead of writing
-  // the memtables to L0, which leaves them for an atomic flush.
+  // the MemPurge process if MemPurgeDecider() estimates enough garbage, unless
+  // a flush was requested when it picked them. The decider refuses memtables
+  // that it cannot sample and column families with a write buffer manager that
+  // limits memory. Under atomic flush, only the flush job of a column family
+  // switched alone (see DBImpl::ScheduleFlushes()) can mempurge, and when it
+  // does not, Run() returns TryAgain instead of writing the memtables to L0,
+  // which leaves them for an atomic flush.
   // Therefore, we strongly recommend all users not to set this flag as true
   // given that the MemPurge process has not matured yet.
-  Status MemPurge(MemTable** output);
+  Status MemPurge(double threshold, MemTable** output);
   bool MemPurgeDecider(double threshold);
   // The rate limiter priority (io_priority) is determined dynamically here.
   Env::IOPriority GetRateLimiterPriority();

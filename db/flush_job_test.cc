@@ -244,6 +244,7 @@ class FlushJobMergeFilterGuardTest : public FlushJobTest {
     factory_ = std::make_shared<Factory>(&mutex_, &destructions_);
     cf_options_.compaction_filter_factory = factory_;
     cf_options_.experimental_mempurge_threshold = 2.0;
+    cf_options_.write_buffer_size = 64 << 10;
     FlushJobTest::SetUp();
   }
 
@@ -257,7 +258,10 @@ TEST_F(FlushJobMergeFilterGuardTest, MergeBeforeFilterMemPurgeReacquiresMutex) {
   MemTable* mem = cfd->ConstructNewMemtable(cfd->GetLatestMutableCFOptions(),
                                             kMaxSequenceNumber);
   mem->Ref();
-  ASSERT_OK(mem->Add(1, kTypeValue, "a", "value", nullptr));
+  // Overwrites make the memtable mostly garbage, so MemPurge is attempted.
+  for (SequenceNumber seq = 1; seq <= 200; ++seq) {
+    ASSERT_OK(mem->Add(seq, kTypeValue, "a", std::string(300, 'v'), nullptr));
+  }
   mem->ConstructFragmentedRangeTombstones();
   autovector<ReadOnlyMemTable*> to_delete;
   cfd->imm()->Add(mem, &to_delete);

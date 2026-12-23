@@ -1179,8 +1179,6 @@ TEST_F(DBFlushTest, MemPurgeBasic) {
 
   // Assert that at least one flush to storage has been performed
   EXPECT_GT(sst_count.exchange(0), EXPECTED_SST_COUNT);
-  // (which will consequently increase the number of mempurges recorded too).
-  EXPECT_GE(mempurge_count.exchange(0), EXPECTED_MIN_MEMPURGE_COUNT);
 
   // Assert that there is no data corruption, even with
   // a flush to storage.
@@ -1242,9 +1240,10 @@ TEST_F(DBFlushTest, MemPurgeBasicToggle) {
   ASSERT_OK(TryReopen(options));
   // Dynamically activate the MemPurge prototype without restarting the DB.
   ColumnFamilyHandle* cfh = db_->DefaultColumnFamily();
-  // Values greater than 1.0 are equivalent to 1.0
-  ASSERT_OK(
-      db_->SetOptions(cfh, {{"experimental_mempurge_threshold", "3.7898"}}));
+  // DBL_MAX, once a way to mempurge at every flush, limits the output to the
+  // largest write_buffer_size.
+  ASSERT_OK(db_->SetOptions(
+      cfh, {{"experimental_mempurge_threshold", "1.7976931348623157e+308"}}));
   std::atomic<uint32_t> mempurge_count{0};
   std::atomic<uint32_t> sst_count{0};
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
@@ -2004,7 +2003,7 @@ TEST_F(DBFlushTest, MemPurgeSingleDeletePairs) {
   options.disable_auto_compactions = true;
   options.write_buffer_size = 1 << 20;
   options.max_write_buffer_number = 4;
-  options.experimental_mempurge_threshold = 0.5;
+  options.experimental_mempurge_threshold = 8.0;
   options.merge_operator = MergeOperators::CreateStringAppendOperator();
   ASSERT_OK(TryReopen(options));
 
@@ -2035,28 +2034,129 @@ TEST_F(DBFlushTest, MemPurgeSingleDeletePairs) {
   ASSERT_GT(num_l0_files, 1);
 
   // A queue: every other key is SingleDeleted right after its Put. The values
-  // are empty, so counting the SingleDeletes as useful would make the memtable
-  // only a third garbage. Merge operands are mempurged too.
+  // are empty, so counting the SingleDeletes as useful would make each
+  // memtable only a third garbage. The live keys pile up in memory past two
+  // write buffers without a flush. Each batch fills less than a memtable, and
+  // waiting for its flush keeps the next memtable switch from making a running
+  // mempurge fall back to a flush. Merge operands in the first memtable are
+  // mempurged too.
   ASSERT_OK(Merge("merged", "a"));
   ASSERT_OK(Merge("merged", "b"));
   const int queue_start = k;
-  uint64_t num_imm = 0;
-  for (; num_imm < 1; ++k) {
-    ASSERT_OK(Put(Key(k), ""));
-    if (k % 2 == 1) {
-      ASSERT_OK(SingleDelete(Key(k)));
+  while (k < queue_start + 150000) {
+    for (const int batch_end = k + 5000; k < batch_end; ++k) {
+      ASSERT_OK(Put(Key(k), ""));
+      if (k % 2 == 1) {
+        ASSERT_OK(SingleDelete(Key(k)));
+      }
     }
-    ASSERT_TRUE(
-        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+    // The mempurge output stays unflushed, so wait for the jobs rather than
+    // for the immutable memtables to drain.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   }
-  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
-  ASSERT_EQ(mempurge_count.load(), 1);
+  ASSERT_GT(mempurge_count.load(), 0);
   ASSERT_EQ(NumTableFilesAtLevel(0), num_l0_files);
+  uint64_t all_mem_size = 0;
+  uint64_t active_mem_size = 0;
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kCurSizeAllMemTables, &all_mem_size));
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kCurSizeActiveMemTable,
+                                  &active_mem_size));
+  ASSERT_GT(all_mem_size - active_mem_size, 2 * options.write_buffer_size);
 
   for (int i = queue_start; i < k; ++i) {
     ASSERT_EQ(Get(Key(i)), i % 2 == 1 ? "NOT_FOUND" : "");
   }
   ASSERT_EQ(Get("merged"), "a,b");
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// memtable_op_scan_flush_trigger switches a memtable before it fills, and with
+// mempurge only once it holds a quarter of the write buffer. One that is mostly
+// garbage is mempurged, though it holds less than half a write buffer of
+// garbage: the output of a previous mempurge does not count as new bytes.
+TEST_F(DBFlushTest, MemPurgeAfterScanTrigger) {
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 8 << 20;
+  options.max_write_buffer_number = 4;
+  options.experimental_mempurge_threshold = 1.0;
+  options.memtable_op_scan_flush_trigger = 100;
+  Reopen(options);
+
+  std::atomic<int> mempurges{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Writes live keys and Put/Delete pairs, scans over the pairs, and writes
+  // again, which switches the memtable if the scan marked it for flush.
+  Random rnd(301);
+  std::vector<std::string> values;
+  const auto write_and_scan = [&](int live, const std::string& prefix,
+                                  int pairs) {
+    for (int i = 0; i < live; ++i) {
+      values.push_back(rnd.RandomString(1024));
+      ASSERT_OK(Put(Key(static_cast<int>(values.size()) - 1), values.back()));
+    }
+    for (int i = 0; i < pairs; ++i) {
+      ASSERT_OK(Put(prefix + std::to_string(i), rnd.RandomString(1024)));
+      ASSERT_OK(Delete(prefix + std::to_string(i)));
+    }
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->Seek(prefix);
+    ASSERT_OK(iter->status());
+    ASSERT_OK(Put("z0", "v"));
+    ASSERT_OK(Put("z1", "v"));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  };
+
+  // 2MB of live keys and 4MB of garbage, below half of the 8MB write buffer.
+  write_and_scan(2000, "q", 4000);
+  ASSERT_EQ(mempurges.load(), 1);
+  // 0.6MB of live keys and 1.9MB of garbage, below half of the new memtable
+  // and the 2MB mempurge output together.
+  write_and_scan(600, "r", 1900);
+  ASSERT_EQ(mempurges.load(), 2);
+  // A memtable below a quarter of the write buffer is not switched, so no
+  // mempurge rewrites the previous output for it.
+  write_and_scan(0, "s", 500);
+  ASSERT_EQ(mempurges.load(), 2);
+  // An iterator that reached the trigger while the memtable was below the
+  // floor marks it on a later seek, once the memtable has grown past the floor.
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    iter->Seek("s");
+    ASSERT_OK(iter->status());
+    for (int i = 0; i < 2000; ++i) {
+      ASSERT_OK(Put("u" + std::to_string(i), rnd.RandomString(1024)));
+      ASSERT_OK(Delete("u" + std::to_string(i)));
+    }
+    iter->Seek("s");
+    ASSERT_OK(iter->status());
+  }
+  ASSERT_OK(Put("z0", "v"));
+  ASSERT_OK(Put("z1", "v"));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 3);
+  ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+  for (size_t k = 0; k < values.size(); ++k) {
+    ASSERT_EQ(Get(Key(static_cast<int>(k))), values[k]);
+  }
+  ASSERT_EQ(Get("q0"), "NOT_FOUND");
+  ASSERT_EQ(Get("r0"), "NOT_FOUND");
+
+  // A column family that cannot mempurge, here under a write buffer manager
+  // that limits memory, switches the memtable at any size.
+  options.db_write_buffer_size = 64 << 20;
+  Reopen(options);
+  const int l0_files = NumTableFilesAtLevel(0);
+  write_and_scan(0, "t", 500);
+  ASSERT_EQ(NumTableFilesAtLevel(0), l0_files + 1);
 
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();

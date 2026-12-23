@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "db/builder.h"
@@ -53,6 +54,13 @@
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// The largest write_buffer_size that SanitizeCfOptions() allows, and the most
+// that a MemPurge output can hold.
+constexpr uint64_t kMaxMemPurgeOutputSize =
+    std::min<uint64_t>(uint64_t{64} << 30, std::numeric_limits<size_t>::max());
+}  // namespace
 
 const char* GetFlushReasonString(FlushReason flush_reason) {
   switch (flush_reason) {
@@ -298,7 +306,7 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   MemTable* mempurge_output = nullptr;
   if (mempurge) {
     cfd_->SetMempurgeUsed();
-    mempurge_s = MemPurge(&mempurge_output);
+    mempurge_s = MemPurge(mempurge_threshold, &mempurge_output);
     if (!mempurge_s.ok()) {
       // Mempurge is typically aborted when the output
       // bytes cannot be contained onto a single output memtable.
@@ -460,7 +468,7 @@ void FlushJob::Cancel() {
   base_->Unref();
 }
 
-Status FlushJob::MemPurge(MemTable** output) {
+Status FlushJob::MemPurge(double threshold, MemTable** output) {
   Status s;
   db_mutex_->AssertHeld();
   db_mutex_->Unlock();
@@ -538,8 +546,14 @@ Status FlushJob::MemPurge(MemTable** output) {
   // or at least range tombstones, copy over the info
   // to the new memtable.
   if (s.ok() && (iter->Valid() || !range_del_agg->IsEmpty())) {
-    // MaxSize is the size of a memtable.
-    size_t maxSize = mutable_cf_options_.write_buffer_size;
+    // The output can hold up to `threshold` write buffers (at least one, and
+    // at most kMaxMemPurgeOutputSize) before the memtables must be flushed
+    // instead.
+    const double write_buffer_size =
+        static_cast<double>(mutable_cf_options_.write_buffer_size);
+    const size_t maxSize = static_cast<size_t>(
+        std::min(std::max(threshold, 1.0) * write_buffer_size,
+                 static_cast<double>(kMaxMemPurgeOutputSize)));
     std::unique_ptr<CompactionFilter> compaction_filter;
     if (ioptions.compaction_filter_factory != nullptr &&
         ioptions.compaction_filter_factory->ShouldFilterTableFileCreation(
@@ -571,9 +585,15 @@ Status FlushJob::MemPurge(MemTable** output) {
 
     // MemPurge output is installed directly into the immutable list, so it
     // must not advertise memory that can be reclaimed by switching a mutable
-    // memtable.
+    // memtable. Size it for maxSize, so that its ShouldFlushNow() applies the
+    // same limit, but give it the prefix bloom of a regular memtable rather
+    // than one sized for an output that may stay small.
+    MutableCFOptions output_cf_options = mutable_cf_options_;
+    output_cf_options.write_buffer_size = maxSize;
+    output_cf_options.memtable_prefix_bloom_size_ratio *=
+        write_buffer_size / static_cast<double>(maxSize);
     new_mem = new MemTable(cfd_->internal_comparator(), cfd_->ioptions(),
-                           mutable_cf_options_, cfd_->write_buffer_mgr(),
+                           output_cf_options, cfd_->write_buffer_mgr(),
                            earliest_seqno, cfd_->GetID(),
                            nullptr /* flush_initiator */);
     assert(new_mem != nullptr);
@@ -642,7 +662,7 @@ Status FlushJob::MemPurge(MemTable** output) {
       // then rollback to regular flush operation,
       // and destroy new_mem.
       if (new_mem->ApproximateMemoryUsage() > maxSize) {
-        s = Status::Aborted("Mempurge filled more than one memtable.");
+        s = Status::Aborted("Mempurge output exceeded its size limit.");
         new_mem_capacity = 1.0;
         break;
       }
@@ -691,7 +711,8 @@ Status FlushJob::MemPurge(MemTable** output) {
         // then rollback to regular flush operation,
         // and destroy new_mem.
         if (new_mem->ApproximateMemoryUsage() > maxSize) {
-          s = Status::Aborted(Slice("Mempurge filled more than one memtable."));
+          s = Status::Aborted(
+              Slice("Mempurge output exceeded its size limit."));
           new_mem_capacity = 1.0;
           break;
         }
@@ -714,7 +735,7 @@ Status FlushJob::MemPurge(MemTable** output) {
         // Construct fragmented memtable range tombstones without mutex
         new_mem->ConstructFragmentedRangeTombstones();
       } else {
-        s = Status::Aborted(Slice("Mempurge filled more than one memtable."));
+        s = Status::Aborted(Slice("Mempurge output exceeded its size limit."));
         new_mem_capacity = 1.0;
       }
     }
@@ -847,9 +868,11 @@ bool FlushJob::MemPurgeDecider(double threshold) {
   bool get_res;
   bool can_be_useful_payload;
 
-  // Size of the memtables, and the estimate of the bytes that a mempurge (or a
-  // flush) keeps.
+  // Size of the memtables, of those that are not the output of a previous
+  // mempurge, and the estimate of the bytes that a mempurge (or a flush)
+  // keeps.
   double input_bytes = 0.0;
+  double new_bytes = 0.0;
   double estimated_useful_payload = 0.0;
   // Cochran formula for determining sample size.
   // 95% confidence interval, 7% precision.
@@ -870,6 +893,9 @@ bool FlushJob::MemPurgeDecider(double threshold) {
     ReadOnlyMemTable* mt = *mem_iter;
     const double mem_bytes = static_cast<double>(mt->ApproximateMemoryUsage());
     input_bytes += mem_bytes;
+    if (!mt->IsMemPurgeOutput()) {
+      new_bytes += mem_bytes;
+    }
     payload = 0;
     useful_payload = 0;
 
@@ -1067,17 +1093,25 @@ bool FlushJob::MemPurgeDecider(double threshold) {
                      sentries.size());
     }
   }
+  // The output must fit in `threshold` write buffers (and in
+  // kMaxMemPurgeOutputSize). A mempurge copies every entry it keeps, so it is
+  // only worth it when it removes at least half of the bytes written since the
+  // previous mempurge, up to half a write buffer; otherwise a regular flush is
+  // cheaper. A memtable switched early, for example by
+  // memtable_op_scan_flush_trigger, can then still be mempurged.
+  const double write_buffer_size =
+      static_cast<double>(mutable_cf_options_.write_buffer_size);
   const double estimated_garbage = input_bytes - estimated_useful_payload;
   ROCKS_LOG_INFO(db_options_.info_log,
-                 "[%s] Mempurge decider: %zu memtables, estimated useful "
-                 "payload %.0f bytes, estimated garbage %.0f bytes\n",
-                 cfd_->GetName().c_str(), mems_.size(),
+                 "[%s] Mempurge decider: %zu memtables, %.0f new bytes, "
+                 "estimated useful payload %.0f bytes, estimated garbage "
+                 "%.0f bytes\n",
+                 cfd_->GetName().c_str(), mems_.size(), new_bytes,
                  estimated_useful_payload, estimated_garbage);
-  // We convert the total number of useful payload bytes
-  // into the proportion of memtable necessary to store all these bytes.
-  // We compare this proportion with the threshold value.
-  return ((estimated_useful_payload / mutable_cf_options_.write_buffer_size) <
-          threshold);
+  return estimated_useful_payload <
+             std::min(threshold * write_buffer_size,
+                      static_cast<double>(kMaxMemPurgeOutputSize)) &&
+         estimated_garbage >= 0.5 * std::min(write_buffer_size, new_bytes);
 }
 
 Status FlushJob::WriteLevel0Table() {
