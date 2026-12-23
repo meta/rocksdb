@@ -1418,6 +1418,97 @@ TEST_F(DBSecondaryTest, CatchUpReplaysDropAfterHandleDestroyedWithUncache) {
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
 }
 
+// The primary creates column family "pikachu", drops it and creates it again
+// without a reopen, so its MANIFEST holds the records of both copies. A
+// secondary opened with "pikachu" replays all of them. It builds a
+// ColumnFamilyData for the first copy and frees it when it applies the drop.
+// The first catch-up after the open must not use that freed ColumnFamilyData.
+// ASAN reports a heap-use-after-free if it does.
+TEST_F(DBSecondaryTest, CatchUpAfterOpenReplaysDroppedColumnFamily) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* cf = nullptr;
+  // Destroys the primary's handle even when an assertion below fails.
+  Defer destroy_cf([&]() {
+    if (cf != nullptr) {
+      EXPECT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  });
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->DropColumnFamily(cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "v1"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+  ASSERT_EQ(2, handles_secondary_.size());
+  ColumnFamilyHandle* secondary_pikachu = handles_secondary_[1];
+  std::string value;
+  ASSERT_OK(
+      db_secondary_->Get(ReadOptions(), secondary_pikachu, "foo", &value));
+  ASSERT_EQ("v1", value);
+
+  // The catch-up still installs the changes that the primary makes after the
+  // open.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "v2"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_OK(
+      db_secondary_->Get(ReadOptions(), secondary_pikachu, "foo", &value));
+  ASSERT_EQ("v2", value);
+}
+
+// One file of an atomic flush, the one of "cf1", is missing when a secondary
+// opens. So the open holds the new Versions of the group's other column
+// families, here only the default one, without installing them (the group is
+// parked). Both column families keep their older Versions. The primary then
+// compacts away the file that was missing at the open. The first catch-up after
+// the open completes the group and installs the default column family's newer
+// Version, although no new MANIFEST record names the default column family. The
+// catch-up must still install a SuperVersion for it, so that reads see the
+// flushed value.
+TEST_F(DBSecondaryTest, FirstCatchUpCompletesAtomicGroupParkedAtOpen) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  options.atomic_flush = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cf1"}, options);
+  ASSERT_OK(Put(0, "foo", "v1"));
+  ASSERT_OK(Put(1, "bar", "w1"));
+  ASSERT_OK(Flush({0, 1}));
+  // Wait until the primary deletes the WAL that the flush made obsolete, so
+  // that the secondary cannot read "foo" from a WAL.
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  const std::string cf1_table_file = GetNewestTableFilePath("cf1");
+  const std::string aside_file = MoveFileAside(cf1_table_file);
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"cf1"}, secondary_options);
+  ASSERT_OK(env_->RenameFile(aside_file, cf1_table_file));
+  ASSERT_EQ(2, handles_secondary_.size());
+  std::string value;
+  ASSERT_TRUE(
+      db_secondary_->Get(ReadOptions(), handles_secondary_[0], "foo", &value)
+          .IsNotFound());
+
+  // The compaction writes a MANIFEST record for "cf1" only. It deletes the
+  // file that was missing at the open, which completes the parked group.
+  CompactRangeOptions compact_options;
+  compact_options.bottommost_level_compaction =
+      BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact_options, handles_[1], nullptr, nullptr));
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  VerifySecondaryValue(handles_secondary_[0], "foo", "v1");
+  VerifySecondaryValue(handles_secondary_[1], "bar", "w1");
+}
+
 // A secondary shares the primary's DB folder, which only the primary may write.
 // A column family create on a secondary must not write a MANIFEST or CURRENT
 // there, because the primary would then reopen from that MANIFEST and lose its

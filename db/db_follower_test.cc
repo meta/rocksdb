@@ -327,6 +327,72 @@ TEST_F(DBFollowerTest, OpenCleansLocalTrashFiles) {
   ASSERT_OK(env_->DeleteDir(options.wal_dir));
 }
 
+// The leader creates column family "pikachu", drops it and creates it again
+// without a reopen, so its MANIFEST holds the records of both copies. A
+// follower opened with "pikachu" replays all of them. It builds a
+// ColumnFamilyData for the first copy and frees it when it applies the drop.
+// The first catch-up after the open must not use that freed ColumnFamilyData.
+// ASAN reports a heap-use-after-free if it does.
+TEST_F(DBFollowerTest, CatchUpAfterOpenReplaysDroppedColumnFamily) {
+  Options options = CurrentOptions();
+  ColumnFamilyHandle* cf = nullptr;
+  // Destroys the leader's handle even when an assertion below fails.
+  Defer destroy_cf([&]() {
+    if (cf != nullptr) {
+      EXPECT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  });
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->DropColumnFamily(cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "v1"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+
+  // The follower catches up in a background thread. The test waits for the
+  // end of the first catch-up after the open and checks its result. A failed
+  // catch-up gets an empty set of changed column families from ReadAndApply(),
+  // so without this check the test could pass even if the freed
+  // ColumnFamilyData were still in the tailer's set. The callback keeps the
+  // result as a string, so no Status is left unchecked if an assertion fails.
+  std::atomic<bool> first_catch_up_seen{false};
+  std::string first_catch_up_result;
+  SyncPoint::GetInstance()->LoadDependency({
+      {"DBImplFollower::TryCatchupWithLeader:End", "Follower::WaitForCatchup"},
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplFollower::TryCatchupWithLeader:End", [&](void* arg) {
+        if (!first_catch_up_seen.exchange(true)) {
+          first_catch_up_result = static_cast<Status*>(arg)->ToString();
+        }
+      });
+  // The callback uses this scope, so remove it before the scope ends.
+  Defer remove_callback([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::vector<ColumnFamilyHandle*> follower_handles;
+  // Destroys the follower's handles before the fixture closes the follower,
+  // even when an assertion below fails.
+  Defer destroy_follower_handles([&]() {
+    for (ColumnFamilyHandle* handle : follower_handles) {
+      EXPECT_OK(follower()->DestroyColumnFamilyHandle(handle));
+    }
+  });
+  ASSERT_OK(OpenAsFollowerWithColumnFamilies(
+      options, {kDefaultColumnFamilyName, "pikachu"}, &follower_handles));
+  ASSERT_EQ(2, follower_handles.size());
+  TEST_SYNC_POINT("Follower::WaitForCatchup");
+  ASSERT_EQ("OK", first_catch_up_result);
+
+  std::string value;
+  ASSERT_OK(follower()->Get(ReadOptions(), follower_handles[1], "foo", &value));
+  ASSERT_EQ("v1", value);
+}
+
 // A follower reads the leader's MANIFEST, so it must not change column
 // families. Each column family create, import and drop returns NotSupported and
 // never reaches the MANIFEST writer. The leader's CURRENT stays as it was, and
