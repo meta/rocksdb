@@ -1262,6 +1262,162 @@ TEST_F(DBSecondaryTest, OpenAsSecondary) {
   verify_db_func("new_foo_value", "new_bar_value");
 }
 
+// The primary flushes column family "pikachu", writes an atomic flush group,
+// and then drops "pikachu". A secondary that opens with this column family name
+// replays all of these MANIFEST records. At the start of the group, the replay
+// saves a Version of "pikachu" that holds the first table file. When the replay
+// applies the drop, it must delete this saved Version before it frees the
+// ColumnFamilyData, because the Version uses the ColumnFamilyData when it
+// releases its files. ASAN reports a heap-use-after-free if the order is wrong.
+TEST_F(DBSecondaryTest, OpenReplaysDropOfColumnFamilyWithSavedVersion) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  options.atomic_flush = true;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* dropped_cf = nullptr;
+  ColumnFamilyHandle* cf = nullptr;
+  // Destroys the primary's handles even when an assertion below fails.
+  Defer destroy_cfs([&]() {
+    for (ColumnFamilyHandle* handle : {dropped_cf, cf}) {
+      if (handle != nullptr) {
+        EXPECT_OK(db_->DestroyColumnFamilyHandle(handle));
+      }
+    }
+  });
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &dropped_cf));
+  // This flush covers one column family, so it writes no atomic group.
+  ASSERT_OK(db_->Put(WriteOptions(), dropped_cf, "foo", "old1"));
+  ASSERT_OK(db_->Flush(FlushOptions(), dropped_cf));
+  // This flush covers two column families with data, so it writes an atomic
+  // group.
+  ASSERT_OK(db_->Put(WriteOptions(), "bar", "w1"));
+  ASSERT_OK(db_->Put(WriteOptions(), dropped_cf, "foo", "old2"));
+  ASSERT_OK(
+      db_->Flush(FlushOptions(), {db_->DefaultColumnFamily(), dropped_cf}));
+  // `dropped_cf` stays open, so the primary keeps the table files of the
+  // dropped column family. This secondary saves a Version only if it can open
+  // the files of that Version.
+  ASSERT_OK(db_->DropColumnFamily(dropped_cf));
+  // The secondary can only open column families that exist, so create "pikachu"
+  // again.
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "new"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+  ASSERT_EQ(2, handles_secondary_.size());
+  VerifySecondaryValue(handles_secondary_[0], "bar", "w1");
+  VerifySecondaryValue(handles_secondary_[1], "foo", "new");
+}
+
+// Same problem as in OpenReplaysDropOfColumnFamilyWithSavedVersion, without an
+// atomic flush. The first table file of the dropped column family still exists
+// and the second one is missing. When the replay reads the record that adds the
+// missing file, it saves a Version that holds only the first file. The drop
+// must delete this Version before it frees the ColumnFamilyData.
+TEST_F(DBSecondaryTest, OpenReplaysDropOfColumnFamilyWithMissingNewerFile) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* dropped_cf = nullptr;
+  ColumnFamilyHandle* cf = nullptr;
+  // Destroys the primary's handles even when an assertion below fails.
+  Defer destroy_cfs([&]() {
+    for (ColumnFamilyHandle* handle : {dropped_cf, cf}) {
+      if (handle != nullptr) {
+        EXPECT_OK(db_->DestroyColumnFamilyHandle(handle));
+      }
+    }
+  });
+  // Keeps the table files of the dropped column family after its last handle is
+  // destroyed.
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &dropped_cf));
+  ASSERT_OK(db_->Put(WriteOptions(), dropped_cf, "foo", "old1"));
+  ASSERT_OK(db_->Flush(FlushOptions(), dropped_cf));
+  ASSERT_OK(db_->Put(WriteOptions(), dropped_cf, "foo", "old2"));
+  ASSERT_OK(db_->Flush(FlushOptions(), dropped_cf));
+  const std::string second_file = GetNewestTableFilePath("pikachu");
+  ASSERT_OK(db_->DropColumnFamily(dropped_cf));
+  // The secondary can only open column families that exist, so create "pikachu"
+  // again.
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "new"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+
+  // Close the primary before the delete, because not every platform allows
+  // deleting an open file.
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(dropped_cf));
+  dropped_cf = nullptr;
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  cf = nullptr;
+  Close();
+  ASSERT_OK(env_->DeleteFile(second_file));
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+  ASSERT_EQ(2, handles_secondary_.size());
+  VerifySecondaryValue(handles_secondary_[1], "foo", "new");
+}
+
+// A catch-up replays the drop of column family "pikachu" after the application
+// destroyed its handle on the secondary. The same catch-up also replays what
+// the primary did before the drop: it added a table file, added another one
+// that is now missing, and compacted both away. The missing file makes the
+// replay save a Version, and this Version is the last holder of the first file.
+// The catch-up frees the ColumnFamilyData before it closes that file. With
+// uncache_aggressiveness > 0, the close can use the options in the
+// ColumnFamilyData, so the replay must not request uncaching for this file.
+// ASAN reports a heap-use-after-free if it does.
+TEST_F(DBSecondaryTest, CatchUpReplaysDropAfterHandleDestroyedWithUncache) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ColumnFamilyHandle* cf = nullptr;
+  // Destroys the primary's handle even when an assertion below fails.
+  Defer destroy_cf([&]() {
+    if (cf != nullptr) {
+      EXPECT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  });
+  // Keeps the table files that the compaction and the drop make obsolete.
+  ASSERT_OK(db_->DisableFileDeletions());
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  secondary_options.uncache_aggressiveness = 300;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, secondary_options);
+  ASSERT_EQ(2, handles_secondary_.size());
+  ASSERT_OK(db_secondary_->DestroyColumnFamilyHandle(handles_secondary_[1]));
+  handles_secondary_.pop_back();
+
+  // Both files cover the keys "a" to "z", so the compaction rewrites them. It
+  // would only move files that hold a single key to another level.
+  for (const char* value : {"v1", "v2"}) {
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "a", value));
+    ASSERT_OK(db_->Put(WriteOptions(), cf, "z", value));
+    ASSERT_OK(db_->Flush(FlushOptions(), cf));
+  }
+  const std::string second_file = GetNewestTableFilePath("pikachu");
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), cf, nullptr, nullptr));
+  ASSERT_OK(db_->DropColumnFamily(cf));
+  // Close the primary before the delete, because not every platform allows
+  // deleting an open file.
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  cf = nullptr;
+  Close();
+  ASSERT_OK(env_->DeleteFile(second_file));
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+}
+
 // A secondary shares the primary's DB folder, which only the primary may write.
 // A column family create on a secondary must not write a MANIFEST or CURRENT
 // there, because the primary would then reopen from that MANIFEST and lose its
