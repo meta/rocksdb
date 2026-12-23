@@ -812,23 +812,26 @@ class DBImpl : public DB
   Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) override;
 
-  // Test-only entry point, not part of the public API. Replaces all
-  // SST files of one column family with the files in `arg`, like
-  // IngestExternalFiles() with atomic_replace_range = {nullptr, nullptr}, and
-  // keeps snapshot consistency: a snapshot taken before the call keeps
-  // reading the replaced files. See ColumnFamilyData::AddReplacedVersion().
+  // Internal entry point for tests, not part of the public API. It checks
+  // that every arg is a whole-CF replacement with snapshot consistency and
+  // then calls IngestExternalFiles(), which handles such a request: it
+  // replaces all SST files of each column family in `args` as one atomic
+  // group, and a snapshot taken before the call keeps reading the replaced
+  // files of every column family in the group. See
+  // ColumnFamilyData::AddReplacedVersion().
   //
-  // Requires arg.atomic_replace_range with both bounds unset and
-  // arg.options.snapshot_consistency = true. Returns NotSupported for
+  // Requires atomic_replace_range with both bounds unset and
+  // options.snapshot_consistency = true in every arg. Returns NotSupported for
   // allow_db_generated_files, user-defined timestamps, FIFO compaction, and a
   // DB with a snapshot checker (WritePrepared and WriteUnprepared
   // transactions), and on read-only and secondary instances; returns
   // InvalidArgument for ingest_behind. Like the base replacement, it fails
   // with InvalidArgument while a compaction runs in the column family.
   //
-  // The replacement reserves one new sequence number, the cutoff. The files
-  // keep the base sequence number assignment; ExternalSstFileIngestionJob::
-  // Run() explains the rule and why.
+  // The replacement reserves one new sequence number, the cutoff, shared by
+  // every column family of the group. The files keep the normal sequence
+  // number rule of a whole-CF replacement (0, unless the files overlap each
+  // other); ExternalSstFileIngestionJob::Run() explains the rule and why.
   //
   // Get, MultiGet, new iterators, Refresh(snapshot) and auto-refresh with an
   // explicit ReadOptions::snapshot below the cutoff read the replaced files
@@ -842,12 +845,23 @@ class DBImpl : public DB
   // keys of the column family that it first validates after the replacement
   // (an optimistic one can get TryAgain). Keys locked or validated before the
   // replacement are not checked again. The legacy stacked BlobDB iterator
-  // (BlobDBImpl::NewIterator()) is not routed when it is created. One created
-  // after the call, at an old snapshot, sees the replacement files when they
-  // keep sequence number 0, or an empty column family when the files overlap
-  // each other and get numbers after the cutoff, until an automatic refresh
-  // with the snapshot routes it to the replaced files.
+  // (BlobDBImpl::NewIterator()) is not routed when it is created, so
+  // BlobDBImpl rejects this request in IngestExternalFiles() and
+  // PrepareFileIngestion(). Calling this method directly on the DBImpl under a
+  // stacked BlobDB skips that rejection. A BlobDB iterator created after this
+  // call at an older snapshot first reads the current files at that snapshot:
+  // the replacement files that keep sequence number 0, and none of the files
+  // numbered after the cutoff. An automatic refresh with the snapshot after the
+  // next SuperVersion install routes it to the replaced files, so one scan can
+  // return data from both.
   Status TEST_ReplaceColumnFamilyFilesKeepHistory(
+      const std::vector<IngestExternalFileArg>& args);
+
+  // True for an arg that is a whole-CF replacement with snapshot
+  // consistency: atomic_replace_range with both bounds unset and
+  // snapshot_consistency = true. CheckReplaceKeepHistory() and the stacked
+  // BlobDB both use this rule to recognize the mode.
+  static bool IsWholeColumnFamilyReplaceWithSnapshotConsistency(
       const IngestExternalFileArg& arg);
 
   using DB::CreateColumnFamilyWithImport;
@@ -2607,11 +2621,18 @@ class DBImpl : public DB
   friend class CompactionServiceTest_PreservedOptionsRemoteCompaction_Test;
 #endif
 
-  // Implements PrepareFileIngestion(). With `keep_replaced_version`, the caller
-  // is TEST_ReplaceColumnFamilyFilesKeepHistory(), which has checked `args`.
-  Status PrepareFileIngestionImpl(
-      const std::vector<IngestExternalFileArg>& args,
-      std::unique_ptr<FileIngestionHandle>* handle, bool keep_replaced_version);
+  // Decides if `args` is a group of whole-CF replacements that keep the
+  // replaced Versions: every arg has atomic_replace_range with both bounds
+  // unset and snapshot_consistency = true. Returns NotSupported when only some
+  // args are such replacements. For such a group, it also returns NotSupported
+  // on a read-only instance and for allow_db_generated_files, user-defined
+  // timestamps and a DB with a snapshot checker. The per-arg checks of
+  // PrepareFileIngestion() reject the other unsupported cases, such as FIFO
+  // compaction. Sets `*keep_replaced_version` to true only for such a group.
+  // Runs after the request-level checks of PrepareFileIngestion() and before
+  // its per-arg checks.
+  Status CheckReplaceKeepHistory(const std::vector<IngestExternalFileArg>& args,
+                                 bool* keep_replaced_version);
 
   // Drops the replaced Versions that no snapshot reads any more, in all column
   // families. The files that become obsolete are deleted by the next
