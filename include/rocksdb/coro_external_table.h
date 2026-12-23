@@ -24,9 +24,10 @@ namespace ROCKSDB_NAMESPACE {
 // EXPERIMENTAL native coroutine lookup interface.
 //
 // Using this interface requires Folly to be available and RocksDB to be built
-// with USE_COROUTINES=1. The returned tasks are lazy and run on the caller's
-// executor. The reader and all input and output storage must remain valid until
-// the task completes.
+// with USE_COROUTINES=1. The returned tasks are lazy. The caller may supply
+// an executor private to one read. See CoroDB in rocksdb/coro_db.h for the
+// limits on scheduling and yielding. The reader and all input and output
+// storage must remain valid until the task completes.
 template <ExternalTableMode Mode>
 class CoroExternalTableReaderBase;
 

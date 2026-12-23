@@ -117,6 +117,7 @@
 #if USE_COROUTINES
 #include "folly/coro/Nothrow.h"
 #include "folly/coro/Task.h"
+#include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/executors/IOExecutor.h"
 #include "folly/futures/Future.h"
 #include "folly/io/async/EventBase.h"
@@ -2158,6 +2159,10 @@ DEFINE_int32(coro_jobs_per_thread, 1,
              "same work as one benchmark thread; the executor has -threads "
              "threads. Values > 1 over-subscribe so a job whose IO is in "
              "flight yields its thread to another job.");
+DEFINE_int32(coro_caller_executor_threads, 0,
+             "For readrandomcoroutine and multireadrandomcoroutine: when "
+             "positive, run the coroutine jobs on a CPU thread pool with this "
+             "many threads instead of on the read executor's EventBases.");
 
 DEFINE_string(memtablerep, "skip_list", "");
 DEFINE_int64(hash_bucket_count, 1024 * 1024, "hash bucket count");
@@ -8669,17 +8674,20 @@ class Benchmark {
   }
 
 #if USE_COROUTINES
+  // The executor that runs coroutine jobs: `caller_executor` if any, otherwise
+  // an EventBase of `read_executor`.
   template <typename IOExecutor>
-  static folly::Executor::KeepAlive<folly::EventBase>
-  GetEventBaseKeepAliveForCoroutineBenchmark(IOExecutor* executor) {
+  static folly::Executor::KeepAlive<> GetCoroutineJobExecutor(
+      IOExecutor* read_executor,
+      folly::CPUThreadPoolExecutor* caller_executor) {
+    if (caller_executor != nullptr) {
+      return folly::getKeepAliveToken(caller_executor);
+    }
     // Public builds can pin Folly before the owning acquisition API.
-    constexpr auto kHasEBKA = requires(IOExecutor& io_executor) {
-      io_executor.getEventBaseKeepAlive();
-    };
-    if constexpr (kHasEBKA) {
-      return executor->getEventBaseKeepAlive();
+    if constexpr (requires { read_executor->getEventBaseKeepAlive(); }) {
+      return read_executor->getEventBaseKeepAlive();
     } else {
-      return folly::getKeepAliveToken(executor->getEventBase());
+      return folly::getKeepAliveToken(read_executor->getEventBase());
     }
   }
 
@@ -8889,6 +8897,11 @@ class Benchmark {
     assert(!db_choices.empty());
     auto* read_executor = GetReadExecutorForCoroutineBenchmark(
         db, "readrandomcoroutine", pool_threads);
+    std::unique_ptr<folly::CPUThreadPoolExecutor> caller_executor;
+    if (FLAGS_coro_caller_executor_threads > 0) {
+      caller_executor = std::make_unique<folly::CPUThreadPoolExecutor>(
+          FLAGS_coro_caller_executor_threads);
+    }
 
     std::atomic<int64_t> total_ops{0};
     std::atomic<int64_t> total_found{0};
@@ -8917,7 +8930,7 @@ class Benchmark {
     for (int j = 0; j < num_jobs; ++j) {
       futures.push_back(
           folly::coro::co_withExecutor(
-              GetEventBaseKeepAliveForCoroutineBenchmark(read_executor),
+              GetCoroutineJobExecutor(read_executor, caller_executor.get()),
               ReadRandomCoroutineJob(db_choices, thread->rand.Next(), ops,
                                      &total_ops, &total_found, &total_bytes, j,
                                      job_perf_contexts_ptr))
@@ -8959,6 +8972,11 @@ class Benchmark {
     DB* db = SelectDB(thread);
     auto* read_executor = GetReadExecutorForCoroutineBenchmark(
         db, "multireadrandomcoroutine", pool_threads);
+    std::unique_ptr<folly::CPUThreadPoolExecutor> caller_executor;
+    if (FLAGS_coro_caller_executor_threads > 0) {
+      caller_executor = std::make_unique<folly::CPUThreadPoolExecutor>(
+          FLAGS_coro_caller_executor_threads);
+    }
     CoroDB* coro_db = db->GetCoroDB();
     if (coro_db == nullptr) {
       fprintf(stderr,
@@ -8999,7 +9017,7 @@ class Benchmark {
     for (int j = 0; j < num_jobs; ++j) {
       futures.push_back(
           folly::coro::co_withExecutor(
-              GetEventBaseKeepAliveForCoroutineBenchmark(read_executor),
+              GetCoroutineJobExecutor(read_executor, caller_executor.get()),
               MultiGetCoroutineJob(db, cfh, thread->rand.Next(), ops,
                                    &total_ops, &total_found, &total_bytes, j,
                                    job_perf_contexts_ptr))
