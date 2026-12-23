@@ -258,10 +258,11 @@ static void CheckPinnableSliceValues(size_t count,
   }
 }
 
-static void CheckTxnDBBatchedMultiGet(rocksdb_transactiondb_t* db,
-                                      const rocksdb_readoptions_t* options,
-                                      rocksdb_column_family_handle_t* cf,
-                                      const char* expected_a) {
+static void CheckTxnBatchedMultiGet(rocksdb_transactiondb_t* db,
+                                    rocksdb_transaction_t* txn,
+                                    const rocksdb_readoptions_t* options,
+                                    rocksdb_column_family_handle_t* cf,
+                                    const char* expected_a) {
   for (int sorted = 0; sorted <= 1; ++sorted) {
     const char* keys[4] = {"b", "a", "b", "missing"};
     const size_t sizes[4] = {1, 1, 1, 7};
@@ -281,19 +282,36 @@ static void CheckTxnDBBatchedMultiGet(rocksdb_transactiondb_t* db,
           key_slices[i].data = keys[i];
           key_slices[i].size = sizes[i];
         }
-        rocksdb_transactiondb_batched_multi_get_cf_slice(
-            db, options, cf, 4, key_slices, values, errs, sorted);
+        if (txn != NULL) {
+          rocksdb_transaction_batched_multi_get_for_update_cf_slice(
+              txn, options, cf, 4, key_slices, values, errs, sorted);
+        } else {
+          rocksdb_transactiondb_batched_multi_get_cf_slice(
+              db, options, cf, 4, key_slices, values, errs, sorted);
+        }
       } else {
-        rocksdb_transactiondb_batched_multi_get_cf(db, options, cf, 4, keys,
-                                                   sizes, values, errs, sorted);
+        if (txn != NULL) {
+          rocksdb_transaction_batched_multi_get_for_update_cf(
+              txn, options, cf, 4, keys, sizes, values, errs, sorted);
+        } else {
+          rocksdb_transactiondb_batched_multi_get_cf(
+              db, options, cf, 4, keys, sizes, values, errs, sorted);
+        }
       }
       CheckPinnableSliceValues(4, values, errs, expected);
     }
   }
-  rocksdb_transactiondb_batched_multi_get_cf(db, options, cf, 0, NULL, NULL,
-                                             NULL, NULL, false);
-  rocksdb_transactiondb_batched_multi_get_cf_slice(db, options, cf, 0, NULL,
-                                                   NULL, NULL, true);
+  if (txn != NULL) {
+    rocksdb_transaction_batched_multi_get_for_update_cf(
+        txn, options, cf, 0, NULL, NULL, NULL, NULL, false);
+    rocksdb_transaction_batched_multi_get_for_update_cf_slice(
+        txn, options, cf, 0, NULL, NULL, NULL, true);
+  } else {
+    rocksdb_transactiondb_batched_multi_get_cf(db, options, cf, 0, NULL, NULL,
+                                               NULL, NULL, false);
+    rocksdb_transactiondb_batched_multi_get_cf_slice(db, options, cf, 0, NULL,
+                                                     NULL, NULL, true);
+  }
 }
 
 static void CheckTxnDBBatchedMultiGetMultiCF(
@@ -380,7 +398,7 @@ static void TestTxnDBBatchedMultiGet(void) {
     CheckNoError(err);
     rocksdb_transactiondb_put_cf(db, wo, cf, "b", 1, "", 0, &err);
     CheckNoError(err);
-    CheckTxnDBBatchedMultiGet(db, ro, cf, "old");
+    CheckTxnBatchedMultiGet(db, NULL, ro, cf, "old");
     CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "old");
     CheckTxnDBBatchedMultiGetSstResults(db, ro, handles);
     rocksdb_transactiondb_batched_multi_get_multi_cf(db, ro, NULL, 0, NULL,
@@ -393,42 +411,53 @@ static void TestTxnDBBatchedMultiGet(void) {
     CheckNoError(err);
     rocksdb_transaction_put_cf(txn, cf, "a", 1, "new", 3, &err);
     CheckNoError(err);
+    CheckTxnBatchedMultiGet(db, txn, ro, cf, "new");
     rocksdb_transaction_prepare(txn, &err);
     CheckNoError(err);
     // WritePrepared and WriteUnprepared put the new value in the base DB
     // before commit. Reads must go through TransactionDB to keep it invisible.
-    CheckTxnDBBatchedMultiGet(db, ro, cf, "old");
+    CheckTxnBatchedMultiGet(db, NULL, ro, cf, "old");
     CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "old");
     const rocksdb_snapshot_t* snapshot =
         rocksdb_transactiondb_create_snapshot(db);
     rocksdb_transaction_commit(txn, &err);
     CheckNoError(err);
-    CheckTxnDBBatchedMultiGet(db, ro, cf, "new");
+    CheckTxnBatchedMultiGet(db, NULL, ro, cf, "new");
     CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "new");
     rocksdb_readoptions_set_snapshot(ro, snapshot);
-    CheckTxnDBBatchedMultiGet(db, ro, cf, "old");
+    CheckTxnBatchedMultiGet(db, NULL, ro, cf, "old");
     CheckTxnDBBatchedMultiGetMultiCF(db, ro, handles, "old");
     rocksdb_readoptions_set_snapshot(ro, NULL);
     rocksdb_transactiondb_release_snapshot(db, snapshot);
     // A timestamp on a non-timestamped column family must return an error,
     // rather than being reported as a missing key.
+    rocksdb_transaction_destroy(txn);
     rocksdb_readoptions_set_timestamp(ro, "timestamp", 9);
-    for (int slices = 0; slices <= 1; ++slices) {
-      const char* keys[1] = {"a"};
-      const size_t sizes[1] = {1};
-      const rocksdb_slice_t key_slices[1] = {{"a", 1}};
-      rocksdb_pinnableslice_t* values[1];
-      char* errs[1];
-      if (slices) {
-        rocksdb_transactiondb_batched_multi_get_cf_slice(
-            db, ro, cf, 1, key_slices, values, errs, true);
-      } else {
-        rocksdb_transactiondb_batched_multi_get_cf(db, ro, cf, 1, keys, sizes,
-                                                   values, errs, true);
+    txn = rocksdb_transaction_begin(db, wo, to, NULL);
+    for (int use_txn = 0; use_txn <= 1; ++use_txn) {
+      for (int slices = 0; slices <= 1; ++slices) {
+        const char* keys[1] = {"a"};
+        const size_t sizes[1] = {1};
+        const rocksdb_slice_t key_slices[1] = {{"a", 1}};
+        rocksdb_pinnableslice_t* values[1];
+        char* errs[1];
+        if (use_txn && slices) {
+          rocksdb_transaction_batched_multi_get_for_update_cf_slice(
+              txn, ro, cf, 1, key_slices, values, errs, true);
+        } else if (use_txn) {
+          rocksdb_transaction_batched_multi_get_for_update_cf(
+              txn, ro, cf, 1, keys, sizes, values, errs, true);
+        } else if (slices) {
+          rocksdb_transactiondb_batched_multi_get_cf_slice(
+              db, ro, cf, 1, key_slices, values, errs, true);
+        } else {
+          rocksdb_transactiondb_batched_multi_get_cf(db, ro, cf, 1, keys, sizes,
+                                                     values, errs, true);
+        }
+        CheckCondition(values[0] == NULL);
+        CheckCondition(errs[0] != NULL);
+        rocksdb_free(errs[0]);
       }
-      CheckCondition(values[0] == NULL);
-      CheckCondition(errs[0] != NULL);
-      rocksdb_free(errs[0]);
     }
     rocksdb_readoptions_set_timestamp(ro, NULL, 0);
     rocksdb_transaction_destroy(txn);

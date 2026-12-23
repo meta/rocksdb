@@ -6,6 +6,7 @@
 #include "utilities/transactions/pessimistic_transaction.h"
 
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -191,23 +192,14 @@ inline Status WriteCommittedTxn::GetForUpdateImpl(
   column_family =
       column_family ? column_family : db_impl_->DefaultColumnFamily();
   assert(column_family);
-  if (!read_options.timestamp) {
-    const Comparator* const ucmp = column_family->GetComparator();
-    assert(ucmp);
-    size_t ts_sz = ucmp->timestamp_size();
-    if (0 == ts_sz) {
-      return TransactionBaseImpl::GetForUpdate(read_options, column_family, key,
-                                               value, exclusive, do_validate);
-    }
-  } else {
-    Status s =
-        db_impl_->FailIfTsMismatchCf(column_family, *(read_options.timestamp));
-    if (!s.ok()) {
-      return s;
-    }
+  if (!read_options.timestamp &&
+      column_family->GetComparator()->timestamp_size() == 0) {
+    return TransactionBaseImpl::GetForUpdate(read_options, column_family, key,
+                                             value, exclusive, do_validate);
   }
 
-  Status s = SanityCheckReadTimestamp(do_validate);
+  Status s =
+      ValidateReadTimestamp(read_options.timestamp, column_family, do_validate);
   if (!s.ok()) {
     return s;
   }
@@ -221,15 +213,51 @@ inline Status WriteCommittedTxn::GetForUpdateImpl(
     return TransactionBaseImpl::GetForUpdate(read_opts_copy, column_family, key,
                                              value, exclusive, do_validate);
   }
-  assert(read_options.timestamp);
-  const char* const ts_buf = read_options.timestamp->data();
-  assert(read_options.timestamp->size() == sizeof(kMaxTxnTimestamp));
-  TxnTimestamp ts = DecodeFixed64(ts_buf);
-  if (ts != read_timestamp_) {
-    return Status::InvalidArgument("Must read from the same read_timestamp");
-  }
   return TransactionBaseImpl::GetForUpdate(read_options, column_family, key,
                                            value, exclusive, do_validate);
+}
+
+Status WriteCommittedTxn::ValidateReadTimestamp(
+    const Slice* timestamp, ColumnFamilyHandle* column_family,
+    bool do_validate) {
+  if (timestamp) {
+    Status s = db_impl_->FailIfTsMismatchCf(column_family, *timestamp);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  Status s = SanityCheckReadTimestamp(do_validate);
+  if (!s.ok()) {
+    return s;
+  }
+  if (timestamp) {
+    assert(timestamp->size() == sizeof(kMaxTxnTimestamp));
+    if (DecodeFixed64(timestamp->data()) != read_timestamp_) {
+      return Status::InvalidArgument("Must read from the same read_timestamp");
+    }
+  }
+  return Status::OK();
+}
+
+Status WriteCommittedTxn::PrepareMultiGetForUpdate(
+    ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+    ImplicitReadTimestamp& implicit_timestamp) {
+  column_family = column_family ? column_family : DefaultColumnFamily();
+  if (!timestamp && column_family->GetComparator()->timestamp_size() == 0) {
+    return Status::OK();
+  }
+  Status s = ValidateReadTimestamp(timestamp, column_family,
+                                   /*do_validate=*/true);
+  if (!s.ok()) {
+    return s;
+  }
+  if (!timestamp) {
+    EncodeFixed64(implicit_timestamp.buffer, read_timestamp_);
+    implicit_timestamp.slice =
+        Slice(implicit_timestamp.buffer, sizeof(implicit_timestamp.buffer));
+    timestamp = &implicit_timestamp.slice;
+  }
+  return Status::OK();
 }
 
 Status WriteCommittedTxn::GetEntityForUpdate(const ReadOptions& read_options,
