@@ -230,6 +230,27 @@ class MemTableListTest : public testing::Test {
   }
 
  protected:
+  // Adds `num_memtables` memtables with one key each. Their IDs start at 0.
+  void AddMemTables(uint64_t num_memtables, WriteBufferManager* wb,
+                    MemTableList* list) {
+    const ImmutableOptions ioptions(options);
+    const InternalKeyComparator cmp(BytewiseComparator());
+    const MutableCFOptions mutable_cf_options(options);
+    autovector<ReadOnlyMemTable*> to_delete;
+    for (uint64_t id = 0; id < num_memtables; ++id) {
+      MemTable* mem = new MemTable(cmp, ioptions, mutable_cf_options, wb,
+                                   kMaxSequenceNumber, 0 /* column_family_id */,
+                                   nullptr /* flush_initiator */);
+      mem->SetID(id);
+      mem->Ref();
+      ASSERT_OK(mem->Add(id + 1 /* seq */, kTypeValue,
+                         "key" + std::to_string(id), "value",
+                         nullptr /* kv_prot_info */));
+      list->Add(mem, &to_delete);
+    }
+    ASSERT_TRUE(to_delete.empty());
+  }
+
   bool udt_enabled_ = false;
 };
 
@@ -941,29 +962,10 @@ TEST_F(MemTableListTest, FlushPendingTest) {
 }
 
 TEST_F(MemTableListTest, FlushRequestPersistsAfterPartialPick) {
-  SequenceNumber seq = 1;
-
-  auto factory = std::make_shared<SkipListFactory>();
-  options.memtable_factory = factory;
-  ImmutableOptions ioptions(options);
-  InternalKeyComparator cmp(BytewiseComparator());
   WriteBufferManager wb(options.db_write_buffer_size);
-  MutableCFOptions mutable_cf_options(options);
-  autovector<ReadOnlyMemTable*> to_delete;
-
   MemTableList list(10 /* min_write_buffer_number_to_merge */,
                     0 /* max_write_buffer_size_to_maintain */);
-
-  for (uint64_t memtable_id = 0; memtable_id < 2; ++memtable_id) {
-    MemTable* mem =
-        new MemTable(cmp, ioptions, mutable_cf_options, &wb, kMaxSequenceNumber,
-                     0 /* column_family_id */, nullptr /* flush_initiator */);
-    mem->SetID(memtable_id);
-    mem->Ref();
-    ASSERT_OK(mem->Add(++seq, kTypeValue, "key" + std::to_string(memtable_id),
-                       "value", nullptr /* kv_prot_info */));
-    list.Add(mem, &to_delete);
-  }
+  ASSERT_NO_FATAL_FAILURE(AddMemTables(2, &wb, &list));
 
   list.FlushRequested();
   ASSERT_TRUE(list.IsFlushPending());
@@ -980,8 +982,55 @@ TEST_F(MemTableListTest, FlushRequestPersistsAfterPartialPick) {
   ASSERT_FALSE(list.IsFlushPending());
   ASSERT_FALSE(list.HasFlushRequested());
 
+  autovector<ReadOnlyMemTable*> to_delete;
   list.current()->Unref(&to_delete);
   ASSERT_EQ(2, to_delete.size());
+  for (ReadOnlyMemTable* m : to_delete) {
+    delete m;
+  }
+}
+
+TEST_F(MemTableListTest, FlushPicksHeld) {
+  WriteBufferManager wb(options.db_write_buffer_size);
+  MemTableList list(1 /* min_write_buffer_number_to_merge */,
+                    0 /* max_write_buffer_size_to_maintain */);
+  // There are no memtables.
+  ASSERT_TRUE(list.FlushPicksHeld(3, list.LastFlushPick()));
+
+  // Memtables 0, 1 and 2. The first flush picks 0, the second one picks 1.
+  ASSERT_NO_FATAL_FAILURE(AddMemTables(3, &wb, &list));
+  ASSERT_FALSE(list.FlushPicksHeld(1, list.LastFlushPick()));
+  autovector<ReadOnlyMemTable*> first;
+  list.PickMemtablesToFlush(0 /* max_memtable_id */, &first);
+  const uint64_t first_pick = list.LastFlushPick();
+  autovector<ReadOnlyMemTable*> second;
+  list.PickMemtablesToFlush(1 /* max_memtable_id */, &second);
+  const uint64_t second_pick = list.LastFlushPick();
+
+  ASSERT_TRUE(list.FlushPicksHeld(1, first_pick));
+  ASSERT_FALSE(list.FlushPicksHeld(2, first_pick));
+  ASSERT_TRUE(list.FlushPicksHeld(2, second_pick));
+  // No flush picked memtable 2.
+  ASSERT_FALSE(list.FlushPicksHeld(3, second_pick));
+
+  ASSERT_FALSE(list.HasRolledBackFlushBeforeRunningFlush(2));
+
+  // The first flush is rolled back.
+  list.RollbackMemtableFlush(first, false /* rollback_succeeding_memtables */);
+  ASSERT_FALSE(list.FlushPicksHeld(1, second_pick));
+  ASSERT_FALSE(list.HasRolledBackFlushBeforeRunningFlush(0));
+  ASSERT_TRUE(list.HasRolledBackFlushBeforeRunningFlush(1));
+  // A third flush picks memtable 0 again.
+  autovector<ReadOnlyMemTable*> third;
+  list.PickMemtablesToFlush(0 /* max_memtable_id */, &third);
+  ASSERT_EQ(1, third.size());
+  ASSERT_FALSE(list.FlushPicksHeld(1, second_pick));
+  ASSERT_TRUE(list.FlushPicksHeld(2, list.LastFlushPick()));
+  ASSERT_FALSE(list.HasRolledBackFlushBeforeRunningFlush(2));
+
+  autovector<ReadOnlyMemTable*> to_delete;
+  list.current()->Unref(&to_delete);
+  ASSERT_EQ(3, to_delete.size());
   for (ReadOnlyMemTable* m : to_delete) {
     delete m;
   }

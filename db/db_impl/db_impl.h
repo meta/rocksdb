@@ -2794,6 +2794,16 @@ class DBImpl : public DB
     bool atomic_flush_ = false;
   };
 
+  // Memtables of a column family that an atomic flush request covers, but that
+  // older flushes hold. They must be committed before the atomic flush.
+  struct AtomicFlushOlderMemTables {
+    ColumnFamilyData* cfd;
+    // All memtables with an ID below this one
+    uint64_t end_memtable_id;
+    // The value of MemTableList::LastFlushPick() when the flushes held them
+    uint64_t last_flush_pick;
+  };
+
   // Argument passed to flush thread.
   struct FlushThreadArg {
     DBImpl* db_;
@@ -2998,12 +3008,20 @@ class DBImpl : public DB
   // Flush the memtables of (multiple) column families to multiple files on
   // persistent storage.
   Status FlushMemTablesToOutputFiles(
-      const autovector<BGFlushArg>& bg_flush_args, bool* made_progress,
-      JobContext* job_context, LogBuffer* log_buffer, Env::Priority thread_pri);
+      const autovector<BGFlushArg>& bg_flush_args,
+      const autovector<AtomicFlushOlderMemTables>& older_memtables,
+      bool* made_progress, JobContext* job_context, LogBuffer* log_buffer,
+      Env::Priority thread_pri);
 
+  // `older_memtables` has the column families of the request that are not in
+  // `bg_flush_args`, because older flushes hold all their memtables that the
+  // request covers. It is used only with DBOptions::atomic_flush and writes
+  // that skip the WAL.
   Status AtomicFlushMemTablesToOutputFiles(
-      const autovector<BGFlushArg>& bg_flush_args, bool* made_progress,
-      JobContext* job_context, LogBuffer* log_buffer, Env::Priority thread_pri);
+      const autovector<BGFlushArg>& bg_flush_args,
+      const autovector<AtomicFlushOlderMemTables>& older_memtables,
+      bool* made_progress, JobContext* job_context, LogBuffer* log_buffer,
+      Env::Priority thread_pri);
 
   // REQUIRES: log_numbers are sorted in ascending order
   // corrupted_wal_found is set to true if we recover from a corrupted log file.

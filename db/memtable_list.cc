@@ -509,6 +509,7 @@ void MemTableList::PickMemtablesToFlush(uint64_t max_memtable_id,
   // ret is filled with memtables already sorted in increasing MemTable ID.
   // However, when the mempurge feature is activated, new memtables with older
   // IDs will be added to the memlist.
+  ++last_flush_pick_;
   auto it = memlist.rbegin();
   for (; it != memlist.rend(); ++it) {
     ReadOnlyMemTable* m = *it;
@@ -522,6 +523,7 @@ void MemTableList::PickMemtablesToFlush(uint64_t max_memtable_id,
         imm_flush_needed.store(false, std::memory_order_release);
       }
       m->flush_in_progress_ = true;  // flushing will start very soon
+      m->flush_pick_ = last_flush_pick_;
       if (max_next_log_number) {
         *max_next_log_number =
             std::max(m->GetNextLogNumber(), *max_next_log_number);
@@ -550,6 +552,41 @@ void MemTableList::PickMemtablesToFlush(uint64_t max_memtable_id,
   if (num_flush_not_started_ == 0) {
     flush_requested_ = false;  // start-flush request is complete
   }
+}
+
+bool MemTableList::FlushPicksHeld(uint64_t end_memtable_id,
+                                  uint64_t last_flush_pick) const {
+  const auto& memlist = current_->memlist_;
+  // From the oldest memtable
+  for (auto it = memlist.rbegin(); it != memlist.rend(); ++it) {
+    const ReadOnlyMemTable* m = *it;
+    if (m->GetID() >= end_memtable_id) {
+      break;
+    }
+    if (!m->flush_in_progress_ || m->flush_pick_ > last_flush_pick) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool MemTableList::HasRolledBackFlushBeforeRunningFlush(
+    uint64_t max_memtable_id) const {
+  const auto& memlist = current_->memlist_;
+  bool found_not_picked = false;
+  // From the oldest memtable
+  for (auto it = memlist.rbegin(); it != memlist.rend(); ++it) {
+    const ReadOnlyMemTable* m = *it;
+    if (m->GetID() > max_memtable_id) {
+      break;
+    }
+    if (!m->flush_in_progress_) {
+      found_not_picked = true;
+    } else if (found_not_picked) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void MemTableList::RollbackMemtableFlush(
