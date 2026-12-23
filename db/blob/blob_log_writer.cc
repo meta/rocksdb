@@ -52,6 +52,21 @@ Status BlobLogWriter::Sync(const WriteOptions& write_options) {
   return s;
 }
 
+Status BlobLogWriter::SyncWithoutFlush(const WriteOptions& write_options) {
+  TEST_SYNC_POINT("BlobLogWriter::SyncWithoutFlush");
+
+  StopWatch sync_sw(clock_, statistics_, BLOB_DB_BLOB_FILE_SYNC_MICROS);
+  IOOptions opts;
+  Status s = WritableFileWriter::PrepareIOOptions(write_options, opts);
+  if (s.ok()) {
+    s = dest_->SyncWithoutFlush(opts, use_fsync_);
+  }
+  if (s.ok()) {
+    RecordTick(statistics_, BLOB_DB_BLOB_FILE_SYNCED);
+  }
+  return s;
+}
+
 Status BlobLogWriter::WriteHeader(const WriteOptions& write_options,
                                   BlobLogHeader& header) {
   assert(block_offset_ == 0);
