@@ -1570,7 +1570,7 @@ TEST_F(DBCompactionAbortTest, AbortThenAtomicRangeReplace) {
   arg.column_family = db_->DefaultColumnFamily();
   arg.external_files = {sst_file_path};
   arg.atomic_replace_range = RangeOpt();
-  // snapshot_consistency must be false when using atomic_replace_range
+  // This test does not need old snapshots to keep the replaced data.
   arg.options.snapshot_consistency = false;
 
   // Atomic range replace should work even while compactions are aborted
