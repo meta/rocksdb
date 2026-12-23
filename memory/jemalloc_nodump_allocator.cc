@@ -123,9 +123,9 @@ uint32_t JemallocNodumpAllocator::GetArenaIndex() const {
   static std::atomic<uint32_t> next_seed = 0;
   // Core-local may work in place of `thread_local` as we should be able to
   // tolerate occasional stale reads in thread migration cases. However we need
-  // to make Random thread-safe and prevent cacheline bouncing. Whether this is
-  // worthwhile is still an open question.
-  thread_local Random tl_random(next_seed.fetch_add(1));
+  // to make Random32 thread-safe and prevent cacheline bouncing. Whether this
+  // is worthwhile is still an open question.
+  thread_local Random32 tl_random(next_seed.fetch_add(1));
   return arena_indexes_[FastRange32(
       tl_random.Next(), static_cast<uint32_t>(arena_indexes_.size()))];
 }
