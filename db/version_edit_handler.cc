@@ -867,8 +867,33 @@ void VersionEditHandlerPointInTime::CheckIterationResult(
 
 ColumnFamilyData* VersionEditHandlerPointInTime::DestroyCfAndCleanup(
     const VersionEdit& edit) {
-  ColumnFamilyData* cfd = VersionEditHandler::DestroyCfAndCleanup(edit);
+  // This function deletes the Versions that this handler saved for the column
+  // family, and the base function releases the ColumnFamilyData. ~Version()
+  // reads the ColumnFamilyData when the Version holds the last reference to a
+  // file, so the order matters. The right order depends on the kind of replay:
+  //
+  // - Replay at open. The column family has no SuperVersion yet, and the base
+  //   function frees the ColumnFamilyData. So delete the saved Versions first.
+  // - Catch-up of a secondary or follower. The read view that the instance
+  //   published for its readers holds the SuperVersion, which keeps the
+  //   ColumnFamilyData alive until after the replay. If the application has
+  //   destroyed its handle, and nothing else, such as an iterator on an older
+  //   SuperVersion, still references the ColumnFamilyData, the base function
+  //   clears the SuperVersion pointer of the ColumnFamilyData. So call the base
+  //   function first. ~Version() then finds no SuperVersion and does not
+  //   request uncaching (uncache_aggressiveness) for the file. This matters
+  //   because the file can be closed after the ColumnFamilyData is freed, and
+  //   uncaching at the close reads the options in the ColumnFamilyData. If such
+  //   a reference exists, the pointer stays set and the file is still closed
+  //   with uncaching.
   uint32_t cfid = edit.GetColumnFamily();
+  ColumnFamilyData* cfd =
+      version_set_->GetColumnFamilySet()->GetColumnFamily(cfid);
+  assert(cfd != nullptr);
+  const bool has_super_version = cfd->GetSuperVersion() != nullptr;
+  if (has_super_version) {
+    cfd = VersionEditHandler::DestroyCfAndCleanup(edit);
+  }
   if (AtomicUpdateVersionsContains(cfid)) {
     AtomicUpdateVersionsDropCf(cfid);
     if (AtomicUpdateVersionsCompleted()) {
@@ -881,6 +906,9 @@ ColumnFamilyData* VersionEditHandlerPointInTime::DestroyCfAndCleanup(
     versions_.erase(v_iter);
   }
   installed_version_log_numbers_.erase(cfid);
+  if (!has_super_version) {
+    cfd = VersionEditHandler::DestroyCfAndCleanup(edit);
+  }
   return cfd;
 }
 

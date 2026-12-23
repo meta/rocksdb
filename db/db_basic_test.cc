@@ -6430,6 +6430,56 @@ TEST_F(DBBasicTest, IncrementalRecoveryNoCorrupt) {
   }
 }
 
+// Best-efforts recovery replays the drop of column family "pikachu". Before the
+// drop, the MANIFEST has one flush of "pikachu" and then an atomic flush group.
+// At the start of the group, the replay saves a Version of "pikachu" that holds
+// the first table file. The replay must delete this Version before it frees the
+// ColumnFamilyData, because the Version uses the ColumnFamilyData when it
+// releases its files. ASAN reports a heap-use-after-free if the order is wrong.
+TEST_F(DBBasicTest, BestEffortsRecoveryFreesSavedVersionOfDroppedColumnFamily) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.atomic_flush = true;
+  DestroyAndReopen(options);
+  // Keeps the table files of the dropped column family, because recovery saves
+  // a Version only if it finds the files of that Version.
+  ASSERT_OK(db_->DisableFileDeletions());
+
+  ColumnFamilyHandle* cf = nullptr;
+  // Destroys the open handle even when an assertion below fails.
+  Defer destroy_cf([&]() {
+    if (cf != nullptr) {
+      EXPECT_OK(db_->DestroyColumnFamilyHandle(cf));
+    }
+  });
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  // This flush covers one column family, so it writes no atomic group.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "old1"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+  // This flush covers two column families with data, so it writes an atomic
+  // group.
+  ASSERT_OK(db_->Put(WriteOptions(), "bar", "w1"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "old2"));
+  ASSERT_OK(db_->Flush(FlushOptions(), {db_->DefaultColumnFamily(), cf}));
+  ASSERT_OK(db_->DropColumnFamily(cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  cf = nullptr;
+
+  // The replay builds only the column families that the open names, and the
+  // open can only name column families that exist. So create "pikachu" again.
+  ASSERT_OK(db_->CreateColumnFamily(options, "pikachu", &cf));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "foo", "new"));
+  ASSERT_OK(db_->Flush(FlushOptions(), cf));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+  cf = nullptr;
+  Close();
+
+  options.best_efforts_recovery = true;
+  ASSERT_OK(TryReopenWithColumnFamilies({"default", "pikachu"}, options));
+  ASSERT_EQ("w1", Get(0, "bar"));
+  ASSERT_EQ("new", Get(1, "foo"));
+}
+
 TEST_F(DBBasicTest, BestEffortsRecoveryWithVersionBuildingFailure) {
   Options options = CurrentOptions();
   DestroyAndReopen(options);
