@@ -578,6 +578,8 @@ class ReadOnlyMemTable {
   // These are used to manage memtable flushes to storage
   bool flush_in_progress_{false};  // started the flush
   bool flush_completed_{false};    // finished the flush
+  // The MemTableList::LastFlushPick() of the flush that last picked it
+  uint64_t flush_pick_{0};
   uint64_t file_number_{0};
 
   // The updates to be applied to the transaction log when this
