@@ -149,8 +149,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
       active.push_back(state);
       ++registry_generation;
     }
-    if (owner->flush_policy() ==
-        WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+    if (owner->ShouldTrackFlushInitiator()) {
       StartSorter();
     }
     RequestRefresh();
@@ -184,8 +183,8 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     StopSorterIfEmpty();
   }
 
-  void PolicyChanged(WriteBufferFlushPolicy policy) {
-    if (policy != WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+  void PolicyChanged(WriteBufferFlushPolicy /*policy*/) {
+    if (!owner->ShouldTrackFlushInitiator()) {
       owner->ResetFlushHandoff();
       RequestRefresh();
       return;
@@ -226,8 +225,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     ranked_snapshot.clear();
     ranked_snapshot.reserve(refresh_snapshot.size());
 
-    if (owner->flush_policy() ==
-        WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+    if (owner->ShouldTrackFlushInitiator()) {
       for (const auto& candidate : refresh_snapshot) {
         if (candidate->registry_index.load(std::memory_order_acquire) ==
             FlushInitiator::kInvalidRegistryIndex) {
@@ -400,8 +398,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     bool should_start = false;
     {
       std::lock_guard<std::mutex> lock(mu);
-      should_start = owner->flush_policy() ==
-                         WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
+      should_start = owner->ShouldTrackFlushInitiator() &&
                      !active.empty() && sorter == nullptr;
     }
     if (!should_start) {
@@ -474,8 +471,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
       RequestRefresh();
       TEST_SYNC_POINT_CALLBACK(
           "WriteBufferManager::FlushHandoffExecutor:BeforeExecute", initiator);
-      bool accepted = owner->flush_policy() ==
-                          WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
+      bool accepted = owner->ShouldTrackFlushInitiator() &&
                       initiator->ScheduleFlush();
       TEST_SYNC_POINT_CALLBACK(
           "WriteBufferManager::ProcessFlushHandoffRequest:AfterSchedule",
@@ -498,8 +494,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     constexpr std::chrono::milliseconds kIdleRefreshInterval{1000};
     bool refresh_needed = true;
     for (;;) {
-      if (owner->flush_policy() !=
-          WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+      if (!owner->ShouldTrackFlushInitiator()) {
         if (executor_callbacks_in_progress.load(std::memory_order_acquire) ==
                 0 &&
             flush_handoff_executor->GetBackgroundThreads() > 0) {
@@ -511,8 +506,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
         }
         MutexLock lock(&sorter_wait_mu);
         while (!stopping &&
-               owner->flush_policy() !=
-                   WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
+               !owner->ShouldTrackFlushInitiator() &&
                !(executor_callbacks_in_progress.load(
                      std::memory_order_acquire) == 0 &&
                  flush_handoff_executor->GetBackgroundThreads() > 0)) {
@@ -556,8 +550,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
       }
       const bool work_cycle_complete = owner->ProcessFlushHandoffRequest();
       MutexLock lock(&sorter_wait_mu);
-      if (owner->flush_policy() !=
-          WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+      if (!owner->ShouldTrackFlushInitiator()) {
         continue;
       }
       if (work_cycle_complete) {
@@ -1050,8 +1043,7 @@ bool FlushInitiator::WaitForPendingFlushHandoff(
 void WriteBufferManager::RegisterFlushInitiator(FlushInitiator* initiator) {
   assert(initiator != nullptr);
   std::lock_guard<std::mutex> lock(flush_policy_mu_);
-  if (flush_policy_.load(std::memory_order_relaxed) ==
-      WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+  if (ShouldTrackFlushInitiator()) {
     initiator->registration_state_->flushable_mem_accurate.store(
         false, std::memory_order_release);
   }
@@ -1082,13 +1074,13 @@ void WriteBufferManager::FenceFlushInitiator(FlushInitiator* initiator) {
 }
 
 void WriteBufferManager::InvalidateFlushInitiatorAccounting() {
-  if (flush_policy() == WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+  if (ShouldTrackFlushInitiator()) {
     flush_initiator_registry_->InvalidateAccounting();
   }
 }
 
 bool WriteBufferManager::TryAcquireLocalFlush(StallInterface* stalled_db) {
-  if (flush_policy() != WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+  if (!ShouldTrackFlushInitiator()) {
     return true;
   }
   if (!IsStallThresholdExceeded()) {
@@ -1133,8 +1125,7 @@ bool WriteBufferManager::ProcessFlushHandoffRequest() {
     return false;
   }
 
-  if (flush_policy() != WriteBufferFlushPolicy::kFlushLargestAcrossDBs ||
-      !ShouldCoordinateFlush()) {
+  if (!ShouldTrackFlushInitiator() || !ShouldCoordinateFlush()) {
     registry.EndCandidateCycle();
     registry.flush_candidate_made_progress.store(false,
                                                  std::memory_order_relaxed);
@@ -1209,10 +1200,16 @@ bool WriteBufferManager::ExpireFlushHandoffLease(uint64_t now_micros) {
 }
 
 bool WriteBufferManager::ShouldCoordinateFlush() const {
-  return enabled() &&
-         (ShouldFlush() ||
-          (flush_policy() == WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
-           IsStallThresholdExceeded()));
+  if (!enabled()) {
+    return false;
+  }
+  if (flush_policy() == WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+    return ShouldFlush() || IsStallThresholdExceeded();
+  }
+  // Other policies keep per-DB soft-limit flushes; the coordinator only
+  // steps in at the hard limit so a stalled write can flush an idle peer.
+  return allow_stall_.load(std::memory_order_relaxed) &&
+         IsStallThresholdExceeded();
 }
 
 void WriteBufferManager::FinishFlushHandoff(FlushInitiator* initiator,
