@@ -614,6 +614,14 @@ Status DBImpl::MaybeTransformBatchForBlobDirectWrite(
       (*batch)->HasMerge()) {
     return Status::OK();
   }
+  // The part of a batch after its WAL termination point goes only to the
+  // memtable. A 2PC commit batch uses this for its prepared writes, which the
+  // prepare already wrote to the WAL. The transform copies the whole batch
+  // without the termination point, so that part would reach the WAL. Keep such
+  // a batch raw. The flush moves its large values to blob files.
+  if (!(*batch)->GetWalTerminationPoint().is_cleared()) {
+    return Status::OK();
+  }
 
   // Quick check: skip the (potentially expensive) batch iteration when no
   // column family has blob direct write enabled. This also avoids Iterate()
@@ -646,6 +654,29 @@ Status DBImpl::MaybeTransformBatchForBlobDirectWrite(
     return s;
   }
   if (transformed) {
+    // The transformed batch gets new per-key checksums (see below), so verify
+    // the original checksums here, so that per-key protection covers a value
+    // from the Put() to the blob file. A batch that is not transformed keeps
+    // its checksums, which the WAL write and the memtable insert verify. On a
+    // mismatch, the caller marks the blob records of this batch as garbage
+    // (rollback_infos above), as for any failed transformed write.
+    Status verify_s = (*batch)->VerifyChecksum();
+    if (!verify_s.ok()) {
+      return verify_s;
+    }
+    // A write group merges batches for the WAL, which requires all of them to
+    // agree on the per-key checksum setting (protection info). If the
+    // original batch has per-key checksums, compute new checksums for the
+    // entries of the transformed batch, with the same bytes per key.
+    const size_t protection_bytes_per_key =
+        (*batch)->GetProtectionBytesPerKey();
+    if (protection_bytes_per_key > 0) {
+      s = WriteBatchInternal::UpdateProtectionInfo(transformed_storage,
+                                                   protection_bytes_per_key);
+      if (!s.ok()) {
+        return s;
+      }
+    }
     *batch = transformed_storage;
     blob_direct_write_ctx->touched_managers.insert(batch_managers.begin(),
                                                    batch_managers.end());

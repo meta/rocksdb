@@ -6568,6 +6568,9 @@ Status VersionSet::ProcessManifestWrites(
   // SwitchMemtable().
   std::unordered_map<uint32_t, MutableCFState> curr_state;
   VersionEdit wal_additions;
+  // The WAL replay cutoffs that still apply. A new MANIFEST leaves out the
+  // cutoffs of obsolete WALs.
+  VersionEdit wal_replay_cutoffs;
   OptionsFileManifestState options_manifest_state;
   if (new_descriptor_log) {
     pending_manifest_file_number_ = NewFileNumber();
@@ -6590,6 +6593,9 @@ Status VersionSet::ProcessManifestWrites(
 
     for (const auto& wal : wals_.GetWals()) {
       wal_additions.AddWal(wal.first, wal.second);
+    }
+    for (const WalReplayCutoff& cutoff : GetLiveWalReplayCutoffs()) {
+      wal_replay_cutoffs.AddWalReplayCutoff(cutoff);
     }
     options_manifest_state = options_file_manifest_state();
   }
@@ -6651,9 +6657,9 @@ Status VersionSet::ProcessManifestWrites(
             CreateManifestWriter(std::move(descriptor_file), descriptor_fname,
                                  opt_file_opts, manifest_preallocation_size);
         raw_desc_log_ptr = new_desc_log_ptr.get();
-        s = WriteCurrentStateToManifest(write_options, curr_state,
-                                        wal_additions, options_manifest_state,
-                                        raw_desc_log_ptr, io_s);
+        s = WriteCurrentStateToManifest(
+            write_options, curr_state, wal_additions, wal_replay_cutoffs,
+            options_manifest_state, raw_desc_log_ptr, io_s);
         assert(s == io_s);
       }
       if (!io_s.ok()) {
@@ -6771,6 +6777,9 @@ Status VersionSet::ProcessManifestWrites(
   if (s.ok()) {
     // Apply WAL edits, DB mutex must be held.
     for (auto& e : batch_edits) {
+      if (e->HasWalReplayCutoffs()) {
+        AddWalReplayCutoffs(e->GetWalReplayCutoffs());
+      }
       if (e->IsWalAddition()) {
         s = wals_.AddWals(e->GetWalAdditions());
       } else if (e->IsWalDeletion()) {
@@ -8476,12 +8485,15 @@ void VersionSet::MarkMinLogNumberToKeep(uint64_t number) {
   if (min_log_number_to_keep_.load(std::memory_order_relaxed) < number) {
     min_log_number_to_keep_.store(number, std::memory_order_relaxed);
   }
+  // A cutoff of an obsolete WAL never applies again (see WalReplayCutoff).
+  wal_replay_cutoffs_.erase(wal_replay_cutoffs_.begin(),
+                            wal_replay_cutoffs_.lower_bound(number));
 }
 
 Status VersionSet::WriteCurrentStateToManifest(
     const WriteOptions& write_options,
     const std::unordered_map<uint32_t, MutableCFState>& curr_state,
-    const VersionEdit& wal_additions,
+    const VersionEdit& wal_additions, const VersionEdit& wal_replay_cutoffs,
     const OptionsFileManifestState& options_file_manifest_state,
     log::Writer* log, IOStatus& io_s) {
   // TODO: Break up into multiple records to reduce memory usage on recovery?
@@ -8516,6 +8528,19 @@ Status VersionSet::WriteCurrentStateToManifest(
     if (!wal_additions.EncodeTo(&record)) {
       return Status::Corruption("Unable to Encode VersionEdit: " +
                                 wal_additions.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+  }
+
+  // Save the WAL replay cutoffs that still apply.
+  if (wal_replay_cutoffs.HasWalReplayCutoffs()) {
+    std::string record;
+    if (!wal_replay_cutoffs.EncodeTo(&record)) {
+      return Status::Corruption("Unable to Encode VersionEdit: " +
+                                wal_replay_cutoffs.DebugString(true));
     }
     io_s = log->AddRecord(write_options, record);
     if (!io_s.ok()) {

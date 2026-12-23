@@ -122,9 +122,11 @@ IOStatus CommitIOStatus(const Status& commit_status) {
 //   that waits for the flush, such as a manual Flush() or the flush that
 //   Close() always runs with blob direct write, would wait forever.
 // Stopping the DB makes those callers return the error. The WALs are kept, and
-// the next open replays them. Writes made with disableWAL=true have no WAL
-// record to replay: they survive the reopen only if a memtable flush persisted
-// them.
+// the next open replays them. Replay reads each value that a record keeps in a
+// blob file that is not in the MANIFEST and checks it (see
+// BlobDirectWriteRecoveryResolver). Writes made with disableWAL=true have no
+// WAL record to replay: they survive the reopen only if a memtable flush
+// persisted them.
 void StopDBAfterBlobDirectWriteError(ErrorHandler* error_handler,
                                      const Status& blob_error) {
   error_handler->SetBGErrorAtLeastFatal(blob_error,
@@ -1020,6 +1022,12 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         &logs_with_prep_tracker_, &mutex_, tmp_file_meta,
         committed_flush_jobs_info, &job_context->memtables_to_free,
         directories_.GetDbDir(), log_buffer);
+    // For the flush of a checkpoint or backup, record its live files right
+    // after the install, before any later flush can change them.
+    if (s.ok() && !bg_flush_args.empty() &&
+        bg_flush_args[0].live_files_capture_ != nullptr) {
+      CaptureLiveFilesWithLockHeld(bg_flush_args[0].live_files_capture_.get());
+    }
   }
 
   // Reserve a pending flush-completion notification for every CF that the
@@ -3053,8 +3061,10 @@ Status DBImpl::FlushMemTableImpl(ColumnFamilyData* cfd,
       if (cfd->imm()->NumNotFlushed() != 0 || !cfd->mem()->IsEmpty() ||
           !cached_recoverable_state_empty_.load() ||
           IsRecoveryFlush(flush_reason)) {
-        FlushRequest req{
-            flush_reason, false /* atomic_flush */, {{cfd, flush_memtable_id}}};
+        FlushRequest req{flush_reason,
+                         false /* atomic_flush */,
+                         {{cfd, flush_memtable_id}},
+                         /*live_files_capture=*/nullptr};
         flush_reqs.emplace_back(std::move(req));
         memtable_ids_to_wait.emplace_back(
             cfd->imm()->GetLatestMemTableID(false /* for_atomic_flush */));
@@ -3084,7 +3094,8 @@ Status DBImpl::FlushMemTableImpl(ColumnFamilyData* cfd,
             s = SwitchMemtable(cfd_stats, &context);
             FlushRequest req{flush_reason,
                              false /* atomic_flush */,
-                             {{cfd_stats, flush_memtable_id}}};
+                             {{cfd_stats, flush_memtable_id}},
+                             /*live_files_capture=*/nullptr};
             flush_reqs.emplace_back(std::move(req));
             memtable_ids_to_wait.emplace_back(
                 cfd_stats->imm()->GetLatestMemTableID(
@@ -3172,14 +3183,16 @@ Status DBImpl::AtomicFlushMemTables(
   return AtomicFlushMemTablesImpl(flush_options, flush_reason,
                                   provided_candidate_cfds, entered_write_thread,
                                   WriteThreadJoinMode::kBlocking,
-                                  nullptr /* made_progress */);
+                                  nullptr /* made_progress */,
+                                  /*live_files_capture=*/nullptr);
 }
 
 Status DBImpl::AtomicFlushMemTablesImpl(
     const FlushOptions& flush_options, FlushReason flush_reason,
     const autovector<ColumnFamilyData*>& provided_candidate_cfds,
     bool entered_write_thread, WriteThreadJoinMode join_mode,
-    bool* made_progress) {
+    bool* made_progress,
+    const std::shared_ptr<LiveFilesCapture>& live_files_capture) {
   if (made_progress != nullptr) {
     *made_progress = false;
   }
@@ -3276,6 +3289,22 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     MaybeSyncLastAndPublishedSequenceWithAllocatedForRecovery(flush_reason);
 
     SelectColumnFamiliesForAtomicFlush(&cfds, candidate_cfds, flush_reason);
+    // With allow_2pc, the checkpoint of a DB with blob direct write copies the
+    // WALs before the WAL that this flush switches to, so it needs a switch
+    // also when no memtable has data: a prepare section goes only to the WAL.
+    // See CaptureLiveFilesForBlobDirectWrite().
+    const bool force_wal_switch =
+        live_files_capture != nullptr && immutable_db_options_.allow_2pc;
+    if (force_wal_switch && cfds.empty()) {
+      cfds.push_back(default_cf_handle_->cfd());
+    }
+    if (cfds.empty() && live_files_capture != nullptr) {
+      // No column family has data in a memtable, and no write can run while
+      // this thread is in the write thread, so the current files hold every
+      // write. See CaptureLiveFilesForBlobDirectWrite().
+      RecordLiveFilesCaptureSwitchWithLockHeld(live_files_capture.get());
+      CaptureLiveFilesWithLockHeld(live_files_capture.get());
+    }
 
     unref_generated_candidates();
 
@@ -3283,7 +3312,8 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     bool switch_attempted = false;
     for (auto cfd : cfds) {
       if (cfd->mem()->IsEmpty() && cached_recoverable_state_empty_.load() &&
-          !IsRecoveryFlush(flush_reason)) {
+          !IsRecoveryFlush(flush_reason) &&
+          !(force_wal_switch && !switch_attempted && cfd == cfds.back())) {
         continue;
       }
       cfd->Ref();
@@ -3303,6 +3333,9 @@ Status DBImpl::AtomicFlushMemTablesImpl(
     if (defer_wbm_accounting_refresh && switch_attempted) {
       UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
     }
+    if (s.ok() && live_files_capture != nullptr) {
+      RecordLiveFilesCaptureSwitchWithLockHeld(live_files_capture.get());
+    }
     if (s.ok()) {
       AssignAtomicFlushSeq(cfds);
       for (auto cfd : cfds) {
@@ -3318,6 +3351,7 @@ Status DBImpl::AtomicFlushMemTablesImpl(
         }
       }
       GenerateFlushRequest(cfds, flush_reason, &flush_req);
+      flush_req.live_files_capture = live_files_capture;
       if (EnqueuePendingFlush(flush_req) && made_progress != nullptr) {
         *made_progress = true;
       }
@@ -3441,7 +3475,8 @@ Status DBImpl::RetryFlushesForErrorRecovery(FlushReason flush_reason,
           flush_reason,
           false /* atomic_flush */,
           {{cfd,
-            std::numeric_limits<uint64_t>::max() /* max_mem_id_to_persist */}}};
+            std::numeric_limits<uint64_t>::max() /* max_mem_id_to_persist */}},
+          /*live_files_capture=*/nullptr};
       if (EnqueuePendingFlush(flush_req)) {
         cfd->SetFlushSkipReschedule();
       };
@@ -5014,7 +5049,8 @@ void DBImpl::BackgroundCallWBMFlush() {
       s = AtomicFlushMemTablesImpl(
           flush_options, FlushReason::kWriteBufferManager,
           {} /* provided_candidate_cfds */, false /* entered_write_thread */,
-          WriteThreadJoinMode::kNonBlocking, &made_progress);
+          WriteThreadJoinMode::kNonBlocking, &made_progress,
+          /*live_files_capture=*/nullptr);
     } else {
       s = FlushMemTableImpl(cfd_to_flush, flush_options,
                             FlushReason::kWriteBufferManager,
@@ -5140,6 +5176,7 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
       bg_flush_args.emplace_back(cfd, max_memtable_id,
                                  &(superversion_contexts.back()), flush_reason,
                                  flush_req.atomic_flush);
+      bg_flush_args.back().live_files_capture_ = flush_req.live_files_capture;
     }
     // `MaybeScheduleFlushOrCompaction` schedules as many `BackgroundCallFlush`
     // jobs as the number of `FlushRequest` in the `flush_queue_`, a.k.a

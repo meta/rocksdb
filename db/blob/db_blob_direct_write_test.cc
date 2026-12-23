@@ -19,6 +19,7 @@
 #include <future>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -65,13 +66,19 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/snapshot.h"
 #include "rocksdb/sst_file_manager.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record.h"
 #include "rocksdb/types.h"
+#include "rocksdb/utilities/backup_engine.h"
 #include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/options_util.h"
 #include "rocksdb/utilities/replayer.h"
+#include "rocksdb/utilities/transaction.h"
+#include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/wal_filter.h"
 #include "rocksdb/wide_columns.h"
 #include "rocksdb/write_batch.h"
 #include "rocksdb/write_buffer_manager.h"
@@ -3167,7 +3174,7 @@ TEST_F(DBBlobDirectWriteTest, FailedBlobSyncOnWritePathIsFatal) {
 // blob file holds the only copy of its values, so a retry cannot fix it: the
 // flush sets kFatalError, starts no automatic recovery, and DB::Resume()
 // fails. With paranoid_checks on and off, Flush() returns the error instead of
-// waiting.
+// waiting. After a reopen, WAL replay restores the value.
 TEST_F(DBBlobDirectWriteTest, FailedBlobSealInFlushIsFatal) {
   for (bool paranoid_checks : {true, false}) {
     SCOPED_TRACE("paranoid_checks=" + std::to_string(paranoid_checks));
@@ -3200,6 +3207,16 @@ TEST_F(DBBlobDirectWriteTest, FailedBlobSealInFlushIsFatal) {
     ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
     ASSERT_NOK(dbfull()->Resume());
     ASSERT_NOK(Put("after", value));
+    ASSERT_EQ(Get("large"), value);
+
+    // After a reopen, WAL replay reads the value back from the blob file that
+    // failed to seal, which is not in the MANIFEST.
+    Close();
+    Options reopen_options = options;
+    reopen_options.env = env_;
+    Reopen(reopen_options);
+    ASSERT_EQ(Get("large"), value);
+    ASSERT_OK(Flush());
     ASSERT_EQ(Get("large"), value);
   }
 }
@@ -3991,6 +4008,16 @@ class DBBlobDirectWritePowerLossTest : public DBBlobDirectWriteTest {
     return options;
   }
 
+  // DBTestBase sets wal_recovery_mode to kTolerateCorruptedTailRecords. These
+  // tests use kPointInTimeRecovery, the RocksDB default and the mode the crash
+  // test uses, so that a WAL record whose blob value is lost ends replay
+  // instead of failing the open.
+  Options GetWalRecoveryOptions() {
+    Options options = GetPowerLossOptions();
+    options.wal_recovery_mode = WALRecoveryMode::kPointInTimeRecovery;
+    return options;
+  }
+
   void SimulatePowerLoss() {
     fault_fs_->SetFilesystemActive(false);
     Close();
@@ -4007,15 +4034,6 @@ class DBBlobDirectWritePowerLossTest : public DBBlobDirectWriteTest {
     ASSERT_OK(iter->status());
   }
 
-  // After a power loss, WAL replay inserts BlobIndex entries that point into
-  // blob files that are not in the MANIFEST. Close() checks that no obsolete
-  // file is still in the table cache, and it would report these files, so
-  // disable file deletions first.
-  void CloseKeepingRecoveredBlobFiles() {
-    ASSERT_OK(db_->DisableFileDeletions());
-    Close();
-  }
-
   std::shared_ptr<FaultInjectionTestFS> fault_fs_;
   std::unique_ptr<Env> fault_env_;
 };
@@ -4023,11 +4041,30 @@ class DBBlobDirectWritePowerLossTest : public DBBlobDirectWriteTest {
 // SyncWAL() does not keep writers out. In this test a write ("overlap") runs
 // between the blob sync and the WAL fsync of SyncWAL(): its blob value is
 // appended after the blob sync, and its WAL record is appended before the WAL
-// fsync. The write does not wait for SyncWAL(), and after a power loss the
-// write made before SyncWAL() started survives. The blob value of "overlap"
-// can be lost, because the sync does not cover it.
-TEST_F(DBBlobDirectWritePowerLossTest, WriteDuringSyncWALIsNotCovered) {
-  Options options = GetPowerLossOptions();
+// fsync. The sync does not cover the blob value of "overlap". After a power
+// loss, the WAL record survives but its blob value is lost, so recovery
+// treats the record as corrupted:
+// - kPointInTimeRecovery (also with track_and_verify_wals_in_manifest, whose
+//   recorded synced size ends before the record) and
+//   kTolerateCorruptedTailRecords stop replay there. The open succeeds, the
+//   write made before SyncWAL() started survives, and "overlap" is lost.
+// - kAbsoluteConsistency fails the open.
+enum class OverlapRecoveryMode {
+  kPointInTime,
+  kPointInTimeTrackWals,
+  kTolerateCorruptedTailRecords,
+  kAbsoluteConsistency,
+};
+
+class DBBlobDirectWriteSyncWALOverlapTest
+    : public DBBlobDirectWritePowerLossTest,
+      public testing::WithParamInterface<OverlapRecoveryMode> {};
+
+TEST_P(DBBlobDirectWriteSyncWALOverlapTest, WriteDuringSyncWALIsNotCovered) {
+  const OverlapRecoveryMode mode = GetParam();
+  Options options = GetWalRecoveryOptions();
+  options.track_and_verify_wals_in_manifest =
+      mode == OverlapRecoveryMode::kPointInTimeTrackWals;
   DestroyAndReopen(options);
   const std::string value(200, 'v');
   ASSERT_OK(Put("before", value));
@@ -4057,10 +4094,29 @@ TEST_F(DBBlobDirectWritePowerLossTest, WriteDuringSyncWALIsNotCovered) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 
   SimulatePowerLoss();
-  Reopen(options);
+  Options reopen_options = options;
+  if (mode == OverlapRecoveryMode::kAbsoluteConsistency) {
+    reopen_options.wal_recovery_mode = WALRecoveryMode::kAbsoluteConsistency;
+    Status s = TryReopen(reopen_options);
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    return;
+  }
+  if (mode == OverlapRecoveryMode::kTolerateCorruptedTailRecords) {
+    reopen_options.wal_recovery_mode =
+        WALRecoveryMode::kTolerateCorruptedTailRecords;
+  }
+  Reopen(reopen_options);
   ASSERT_EQ(Get("before"), value);
-  CloseKeepingRecoveredBlobFiles();
+  ASSERT_EQ(Get("overlap"), "NOT_FOUND");
+  AssertDefaultColumnFamilyScanOk();
 }
+
+INSTANTIATE_TEST_CASE_P(
+    DBBlobDirectWriteSyncWALOverlapTest, DBBlobDirectWriteSyncWALOverlapTest,
+    ::testing::Values(OverlapRecoveryMode::kPointInTime,
+                      OverlapRecoveryMode::kPointInTimeTrackWals,
+                      OverlapRecoveryMode::kTolerateCorruptedTailRecords,
+                      OverlapRecoveryMode::kAbsoluteConsistency));
 
 // A WAL sync skips a blob file manager that has nothing to sync. A write that
 // appends to a blob file which an earlier WAL sync already synced must make the
@@ -4080,7 +4136,6 @@ TEST_F(DBBlobDirectWritePowerLossTest, AppendToSyncedBlobFileIsSynced) {
   Reopen(options);
   ASSERT_EQ(Get("first"), value);
   ASSERT_EQ(Get("second"), value);
-  CloseKeepingRecoveredBlobFiles();
 }
 
 // A write ("second") appends to the blob file while the blob sync of SyncWAL()
@@ -4126,7 +4181,6 @@ TEST_F(DBBlobDirectWritePowerLossTest, AppendDuringBlobFsyncIsSyncedLater) {
   Reopen(options);
   ASSERT_EQ(Get("first"), value);
   ASSERT_EQ(Get("second"), value);
-  CloseKeepingRecoveredBlobFiles();
 }
 
 enum class WalSyncTrigger {
@@ -4175,7 +4229,6 @@ TEST_P(DBBlobDirectWriteWalSyncTest, PersistsEarlierDirectWrite) {
   ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
   ASSERT_EQ(Get(0, "key"), value);
   AssertDefaultColumnFamilyScanOk();
-  CloseKeepingRecoveredBlobFiles();
 }
 
 INSTANTIATE_TEST_CASE_P(
@@ -4257,7 +4310,6 @@ TEST_F(DBBlobDirectWritePowerLossTest,
   ASSERT_EQ(Get("rotated"), rotated_value);
   ASSERT_EQ(Get("synced"), synced_value);
   AssertDefaultColumnFamilyScanOk();
-  CloseKeepingRecoveredBlobFiles();
 }
 
 TEST_F(DBBlobDirectWritePowerLossTest,
@@ -4275,7 +4327,3775 @@ TEST_F(DBBlobDirectWritePowerLossTest,
   Reopen(options);
   ASSERT_EQ(Get("key"), value);
   AssertDefaultColumnFamilyScanOk();
-  CloseKeepingRecoveredBlobFiles();
+}
+
+// Tests for WAL replay of values in blob files that are not in the MANIFEST
+// yet ("unregistered blob files"). Each test writes with the WAL on, crashes
+// before the memtable is flushed, and checks what the next open recovers.
+class DBBlobDirectWriteWalRecoveryTest : public DBBlobDirectWritePowerLossTest {
+ protected:
+  DBBlobDirectWriteWalRecoveryTest() {
+    // Write through to the real files, so that a simulated process crash
+    // keeps the unsynced data, and the tests can change the files directly.
+    // In this mode, SimulatePowerLoss() cannot drop unsynced data. Tests that
+    // need a real power loss use DBBlobDirectWriteWalRecoveryPowerLossTest.
+    fault_fs_->SetInjectUnsyncedDataLoss(false);
+  }
+
+  // Stops the DB like a killed process: unsynced data stays in the files.
+  void SimulateProcessCrash() {
+    fault_fs_->SetFilesystemActive(false);
+    Close();
+    fault_fs_->SetFilesystemActive(true);
+  }
+
+  std::set<uint64_t> BlobFilesOnDisk() {
+    std::vector<std::string> files;
+    EXPECT_OK(env_->GetChildren(dbname_, &files));
+    std::set<uint64_t> result;
+    for (const auto& file : files) {
+      uint64_t number = 0;
+      FileType type = kWalFile;
+      if (ParseFileName(file, &number, &type) && type == kBlobFile) {
+        result.insert(number);
+      }
+    }
+    return result;
+  }
+
+  // Blob files on disk that no column family's current Version has.
+  std::set<uint64_t> UnregisteredBlobFiles() {
+    std::set<uint64_t> result = BlobFilesOnDisk();
+    for (auto* cfd : *dbfull()->GetVersionSet()->GetColumnFamilySet()) {
+      for (const auto& meta : cfd->current()->storage_info()->GetBlobFiles()) {
+        result.erase(meta->GetBlobFileNumber());
+      }
+    }
+    return result;
+  }
+
+  // Simulates a power loss that kept only the header of blob file
+  // `file_number`, which was not synced. Every value in the file then ends
+  // past the end of the file, so recovery finds an unwritten tail.
+  void LoseBlobFileData(uint64_t file_number) {
+    const std::string path = BlobFileName(dbname_, file_number);
+    ASSERT_OK(test::TruncateFile(env_, path, BlobLogHeader::kSize));
+    ForgetSyncState(path);
+  }
+
+  // Call after a test changes file `path` directly. fault_fs_ remembers how
+  // far the old file was synced, and with that state a read past the new end
+  // of the file fails with "raced with sync" instead of returning a short
+  // read.
+  void ForgetSyncState(const std::string& path) {
+    fault_fs_->UntrackFile(path);
+  }
+
+  static std::string LargeValue(int i) {
+    return std::string(200, static_cast<char>('a' + i % 26)) +
+           std::to_string(i);
+  }
+  static std::string Key(int i) { return "key" + std::to_string(i); }
+};
+
+class DBBlobDirectWriteWalRecoveryAvoidFlushTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<bool> {};
+
+// Values in unregistered blob files come back after a crash. With a flush
+// during recovery, the values move to new blob files and the old files are
+// deleted. Without it, the old files stay until the WAL that refers to them
+// is obsolete, so a second crash recovers the same values again.
+TEST_P(DBBlobDirectWriteWalRecoveryAvoidFlushTest, RecoversValuesFromWal) {
+  const bool avoid_flush_during_recovery = GetParam();
+  Options options = GetWalRecoveryOptions();
+  options.avoid_flush_during_recovery = avoid_flush_during_recovery;
+  options.blob_direct_write_partitions = 2;
+  DestroyAndReopen(options);
+
+  // Keys 0..9 end up in MANIFEST blob files, keys 10..29 in unregistered ones.
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Put(Key(i), LargeValue(i)));
+  }
+  ASSERT_OK(Flush());
+  for (int i = 10; i < 30; ++i) {
+    ASSERT_OK(Put(Key(i), LargeValue(i)));
+  }
+  ASSERT_OK(Put("small", "s"));
+  ASSERT_OK(Delete(Key(3)));
+  ASSERT_OK(Put(Key(11), LargeValue(111)));
+
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_FALSE(unregistered.empty());
+  SimulateProcessCrash();
+
+  auto verify = [&]() {
+    for (int i = 0; i < 30; ++i) {
+      if (i == 3) {
+        ASSERT_EQ(Get(Key(i)), "NOT_FOUND");
+      } else {
+        ASSERT_EQ(Get(Key(i)), LargeValue(i == 11 ? 111 : i)) << i;
+      }
+    }
+    ASSERT_EQ(Get("small"), "s");
+    AssertDefaultColumnFamilyScanOk();
+  };
+
+  Reopen(options);
+  verify();
+  dbfull()->TEST_DeleteObsoleteFiles();
+  std::set<uint64_t> on_disk = BlobFilesOnDisk();
+  for (uint64_t file_number : unregistered) {
+    ASSERT_EQ(on_disk.count(file_number) > 0, avoid_flush_during_recovery)
+        << file_number;
+  }
+
+  if (avoid_flush_during_recovery) {
+    // The WAL is still live, so a second crash replays it again.
+    SimulateProcessCrash();
+    Reopen(options);
+    verify();
+    ASSERT_OK(Flush());
+    dbfull()->TEST_DeleteObsoleteFiles();
+    on_disk = BlobFilesOnDisk();
+    for (uint64_t file_number : unregistered) {
+      ASSERT_EQ(on_disk.count(file_number), 0U) << file_number;
+    }
+  }
+
+  Reopen(options);
+  verify();
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteWalRecoveryAvoidFlushTest,
+                        DBBlobDirectWriteWalRecoveryAvoidFlushTest,
+                        ::testing::Bool());
+
+class DBBlobDirectWriteWalRecoveryModeTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<WALRecoveryMode> {};
+
+// A WAL record whose blob record is torn is handled like a corrupted WAL
+// record.
+TEST_P(DBBlobDirectWriteWalRecoveryModeTest, TornBlobRecord) {
+  const WALRecoveryMode mode = GetParam();
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = mode;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("before", "b"));
+  ASSERT_OK(Put("first", LargeValue(1)));
+  ASSERT_OK(Put("second", LargeValue(2)));
+  ASSERT_OK(Put("after", "a"));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+
+  // Cut the last byte of the blob record of "second".
+  const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+  uint64_t file_size = 0;
+  ASSERT_OK(env_->GetFileSize(blob_file, &file_size));
+  ASSERT_OK(test::TruncateFile(env_, blob_file, file_size - 1));
+
+  Status s = TryReopen(options);
+  switch (mode) {
+    case WALRecoveryMode::kAbsoluteConsistency:
+      ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+      return;
+    case WALRecoveryMode::kTolerateCorruptedTailRecords:
+    case WALRecoveryMode::kPointInTimeRecovery:
+      ASSERT_OK(s);
+      // Replay stops before "second", so the later "after" is gone too.
+      ASSERT_EQ(Get("after"), "NOT_FOUND");
+      break;
+    case WALRecoveryMode::kSkipAnyCorruptedRecords:
+      ASSERT_OK(s);
+      // Only the bad record is skipped, so the later "after" is there.
+      ASSERT_EQ(Get("after"), "a");
+      break;
+  }
+  ASSERT_EQ(Get("before"), "b");
+  ASSERT_EQ(Get("first"), LargeValue(1));
+  ASSERT_EQ(Get("second"), "NOT_FOUND");
+  AssertDefaultColumnFamilyScanOk();
+  Reopen(options);
+  ASSERT_EQ(Get("first"), LargeValue(1));
+  ASSERT_EQ(Get("second"), "NOT_FOUND");
+}
+
+// With paranoid_checks=false, a WAL record whose blob record is torn is
+// skipped in every recovery mode, and the later records are kept.
+TEST_P(DBBlobDirectWriteWalRecoveryModeTest,
+       TornBlobRecordWithoutParanoidChecks) {
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = GetParam();
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("before", "b"));
+  ASSERT_OK(Put("first", LargeValue(1)));
+  ASSERT_OK(Put("second", LargeValue(2)));
+  ASSERT_OK(Put("after", "a"));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+
+  // Cut the last byte of the blob record of "second".
+  const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+  uint64_t file_size = 0;
+  ASSERT_OK(env_->GetFileSize(blob_file, &file_size));
+  ASSERT_OK(test::TruncateFile(env_, blob_file, file_size - 1));
+
+  Reopen(options);
+  ASSERT_EQ(Get("before"), "b");
+  ASSERT_EQ(Get("first"), LargeValue(1));
+  ASSERT_EQ(Get("second"), "NOT_FOUND");
+  ASSERT_EQ(Get("after"), "a");
+  AssertDefaultColumnFamilyScanOk();
+}
+
+// With track_and_verify_wals_in_manifest, the MANIFEST records the synced size
+// of a WAL that was closed when it was synced. kTolerateCorruptedTailRecords
+// then fails the open for a missing blob file of a record below that size:
+// the record was synced, so the loss is not an unwritten tail. Without the
+// option, the same loss stops replay quietly. The test pauses background work
+// so that the flush that the WAL switch schedules does not add the blob file
+// to the MANIFEST.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, MissingBlobFileOfSyncedWalRecord) {
+  for (bool track_wals : {false, true}) {
+    SCOPED_TRACE("track_wals=" + std::to_string(track_wals));
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+    options.track_and_verify_wals_in_manifest = track_wals;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("before", "b"));
+    ASSERT_OK(Put("first", LargeValue(1)));
+    const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+    ASSERT_EQ(unregistered.size(), 1U);
+    ASSERT_OK(db_->PauseBackgroundWork());
+    ASSERT_OK(dbfull()->TEST_SwitchWAL());
+    ASSERT_OK(db_->SyncWAL());
+    {
+      InstrumentedMutexLock l(dbfull()->mutex());
+      ASSERT_EQ(dbfull()->GetVersionSet()->GetWalSet().GetWals().empty(),
+                !track_wals);
+    }
+    // Crash: stop the file system first, then let the held flush run. It
+    // cannot write the MANIFEST, so the blob file stays unregistered.
+    fault_fs_->SetFilesystemActive(false);
+    ASSERT_OK(db_->ContinueBackgroundWork());
+    Close();
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, *unregistered.begin())));
+
+    Status s = TryReopen(options);
+    if (track_wals) {
+      ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+      continue;
+    }
+    ASSERT_OK(s);
+    ASSERT_EQ(Get("before"), "b");
+    ASSERT_EQ(Get("first"), "NOT_FOUND");
+  }
+}
+
+// A WAL record whose blob file is gone is handled like a corrupted WAL record.
+// Only the WAL refers to the file, so kTolerateCorruptedTailRecords treats it
+// as an unwritten tail and stops replay there, as kPointInTimeRecovery does.
+TEST_P(DBBlobDirectWriteWalRecoveryModeTest, MissingBlobFile) {
+  const WALRecoveryMode mode = GetParam();
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = mode;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("before", "b"));
+  ASSERT_OK(Put("first", LargeValue(1)));
+  ASSERT_OK(Put("after", "a"));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+  ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, *unregistered.begin())));
+
+  Status s = TryReopen(options);
+  switch (mode) {
+    case WALRecoveryMode::kAbsoluteConsistency:
+      ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+      ASSERT_NE(s.ToString().find("neither in the MANIFEST nor on disk"),
+                std::string::npos)
+          << s.ToString();
+      return;
+    case WALRecoveryMode::kTolerateCorruptedTailRecords:
+    case WALRecoveryMode::kPointInTimeRecovery:
+      ASSERT_OK(s);
+      ASSERT_EQ(Get("after"), "NOT_FOUND");
+      break;
+    case WALRecoveryMode::kSkipAnyCorruptedRecords:
+      ASSERT_OK(s);
+      // Only the bad record is skipped, so the later "after" is there.
+      ASSERT_EQ(Get("after"), "a");
+      break;
+  }
+  ASSERT_EQ(Get("before"), "b");
+  ASSERT_EQ(Get("first"), "NOT_FOUND");
+  AssertDefaultColumnFamilyScanOk();
+}
+
+// Replay stops at a WAL record whose blob value is an unwritten tail, also
+// with kTolerateCorruptedTailRecords. The column family "other" was flushed
+// after that record, so its SST files hold data from after the point where
+// replay stopped, and the open fails with "Column family inconsistency", as
+// for other corrupted WAL records.
+TEST_P(DBBlobDirectWriteWalRecoveryModeTest,
+       UnwrittenBlobTailWithNewerDataInOtherColumnFamily) {
+  const WALRecoveryMode mode = GetParam();
+  if (mode != WALRecoveryMode::kPointInTimeRecovery &&
+      mode != WALRecoveryMode::kTolerateCorruptedTailRecords) {
+    ROCKSDB_GTEST_BYPASS("only the modes that stop replay");
+    return;
+  }
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = mode;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+
+  ASSERT_OK(Put(0, "first", LargeValue(1)));
+  ASSERT_OK(Put(1, "later", "l"));
+  ASSERT_OK(Flush(1));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+  LoseBlobFileData(*unregistered.begin());
+
+  Status s =
+      TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_NE(s.ToString().find("Column family inconsistency"), std::string::npos)
+      << s.ToString();
+}
+
+// Without allow_2pc, a recovery that drops a record also flushes every
+// column family (the forced flush) and writes their new log numbers and
+// flushed files, also with avoid_flush_during_recovery, which otherwise writes
+// no flush edits. With reuse_manifest_on_open, these edits are appended to the
+// MANIFEST one record each. A crash in the middle of that append must not keep
+// only some of them: a column family whose new log number reached the
+// MANIFEST without its flushed file would lose data, and one whose log number
+// did not would replay the records after the dropped record. The test stops
+// the file system right before the last record of the recovery edits. The
+// next open must make the same decision as an open without the crash:
+// "before" is kept, and "after", written after the dropped record, stays
+// dropped. (Base recovery without a dropped record writes its flush edits the
+// same way and has the same partial-append problem; that is not covered here.)
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CrashDuringAppendedForcedFlushEdit) {
+  Options options = GetWalRecoveryOptions();
+  options.reuse_manifest_on_open = true;
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "before", "b"));
+  ASSERT_OK(Put(0, "large", LargeValue(1)));
+  ASSERT_OK(Put(1, "after", "a"));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+  LoseBlobFileData(*unregistered.begin());
+
+  std::atomic<bool> crashed{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::Open:BeforeLogAndApplyForRecovery", [&](void* /*arg*/) {
+        SyncPoint::GetInstance()->SetCallBack(
+            "VersionSet::ProcessManifestWrites:BeforeWriteLastVersionEdit:0",
+            [&](void* /*arg*/) {
+              if (!crashed.exchange(true)) {
+                fault_fs_->SetFilesystemActive(false);
+              }
+            });
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_NOK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"},
+                                         options));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(crashed);
+  Close();
+  fault_fs_->SetFilesystemActive(true);
+
+  for (int open = 0; open < 2; ++open) {
+    SCOPED_TRACE("open=" + std::to_string(open));
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+    ASSERT_EQ(Get(1, "before"), "b");
+    ASSERT_EQ(Get(0, "large"), "NOT_FOUND");
+    ASSERT_EQ(Get(1, "after"), "NOT_FOUND");
+    SimulateProcessCrash();
+  }
+}
+
+// Recovery drops a WAL record because its blob value is lost. The next open
+// keeps the WALs (avoid_flush_during_recovery, and "other" has replayed data),
+// so the dropped record stays in a live WAL. The open must not reuse the
+// sequence numbers of the dropped record, and a later open must not apply
+// part of it or stop at it again: the second session's synced writes survive
+// a third open, and the dropped batch does not come back.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, DroppedRecordInLiveWalIsNotReplayed) {
+  struct Mode {
+    WALRecoveryMode mode;
+    bool paranoid_checks;
+  };
+  for (const Mode& m :
+       {Mode{WALRecoveryMode::kPointInTimeRecovery, true},
+        Mode{WALRecoveryMode::kTolerateCorruptedTailRecords, true},
+        Mode{WALRecoveryMode::kSkipAnyCorruptedRecords, true},
+        Mode{WALRecoveryMode::kPointInTimeRecovery, false}}) {
+    SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(m.mode)) +
+                 " paranoid_checks=" + std::to_string(m.paranoid_checks));
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = m.mode;
+    options.paranoid_checks = m.paranoid_checks;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other"}, options);
+    ASSERT_OK(Put(1, "small", "s"));
+    WriteBatch batch;
+    ASSERT_OK(batch.Put(handles_[0], "large", LargeValue(1)));
+    ASSERT_OK(batch.Put(handles_[1], "batch_small", "b"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+    ASSERT_EQ(unregistered.size(), 1U);
+    SimulateProcessCrash();
+    LoseBlobFileData(*unregistered.begin());
+
+    // Second session: the record of the batch is dropped.
+    Options second = options;
+    second.avoid_flush_during_recovery = true;
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, second);
+    ASSERT_EQ(Get(1, "small"), "s");
+    ASSERT_EQ(Get(0, "large"), "NOT_FOUND");
+    ASSERT_EQ(Get(1, "batch_small"), "NOT_FOUND");
+    WriteOptions sync_write;
+    sync_write.sync = true;
+    ASSERT_OK(db_->Put(sync_write, handles_[1], "second1", "1"));
+    ASSERT_OK(db_->Put(sync_write, handles_[0], "second2", "2"));
+    SimulateProcessCrash();
+
+    // Third session.
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+    ASSERT_EQ(Get(1, "small"), "s");
+    ASSERT_EQ(Get(1, "second1"), "1");
+    ASSERT_EQ(Get(0, "second2"), "2");
+    ASSERT_EQ(Get(0, "large"), "NOT_FOUND");
+    ASSERT_EQ(Get(1, "batch_small"), "NOT_FOUND");
+    Close();
+  }
+}
+
+// Recovery with a prepared transaction (TransactionDB, WriteCommitted) in the
+// WAL of a record whose blob value is lost. Session 1 prepares "xid1", writes
+// "large" (a blob value) and "after_large" to the same WAL, and crashes; the
+// blob file then loses its data (LoseBlobFileData()). Session 2 drops the
+// record of "large" and every later record. The forced flush cannot make that
+// WAL obsolete, because the prepared transaction keeps it, so the open records
+// a WAL replay cutoff (see WalReplayCutoff) in the MANIFEST. Later opens
+// replay that WAL only up to the dropped record.
+class DBBlobDirectWriteWalReplayCutoffTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<WALRecoveryMode> {
+ protected:
+  Options GetCutoffOptions() {
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = GetParam();
+    return options;
+  }
+
+  Status OpenTxnDB(const Options& options) {
+    TransactionDB* raw_txn_db = nullptr;
+    Status s = TransactionDB::Open(options, TransactionDBOptions(), dbname_,
+                                   &raw_txn_db);
+    txn_db_.reset(raw_txn_db);
+    return s;
+  }
+
+  // Stops the TransactionDB like a killed process. A prepared transaction
+  // stays prepared in the WAL.
+  void CrashTxnDB() {
+    fault_fs_->SetFilesystemActive(false);
+    txn_.reset();
+    txn_db_.reset();
+    fault_fs_->SetFilesystemActive(true);
+  }
+
+  DBImpl* TxnDBImpl() {
+    return static_cast_with_check<DBImpl>(txn_db_->GetRootDB());
+  }
+
+  std::vector<WalReplayCutoff> LiveCutoffs() {
+    InstrumentedMutexLock l(TxnDBImpl()->mutex());
+    return TxnDBImpl()->GetVersionSet()->GetLiveWalReplayCutoffs();
+  }
+
+  std::string TxnGet(const std::string& key) {
+    std::string value;
+    Status s = txn_db_->Get(ReadOptions(), key, &value);
+    return s.IsNotFound() ? "NOT_FOUND" : (s.ok() ? value : s.ToString());
+  }
+
+  // Session 1: see the class comment.
+  void RunFirstSession(const Options& options) {
+    Close();
+    ASSERT_OK(DestroyDB(dbname_, options));
+    ASSERT_OK(OpenTxnDB(options));
+    txn_.reset(txn_db_->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn_->SetName("xid1"));
+    ASSERT_OK(txn_->Put("prepared", "p"));
+    ASSERT_OK(txn_->Prepare());
+    ASSERT_OK(txn_db_->Put(WriteOptions(), "large", LargeValue(1)));
+    ASSERT_OK(txn_db_->Put(WriteOptions(), "after_large", "a"));
+    const std::set<uint64_t> blob_files = BlobFilesOnDisk();
+    ASSERT_EQ(blob_files.size(), 1U);
+    CrashTxnDB();
+    LoseBlobFileData(*blob_files.begin());
+  }
+
+  // Checks the state after an open that honors the cutoff.
+  void CheckRecoveredState() {
+    std::vector<Transaction*> prepared;
+    txn_db_->GetAllPreparedTransactions(&prepared);
+    ASSERT_EQ(prepared.size(), 1U);
+    txn_.reset(prepared[0]);
+    ASSERT_EQ(txn_->GetName(), "xid1");
+    ASSERT_EQ(TxnGet("prepared"), "NOT_FOUND");
+    ASSERT_EQ(TxnGet("large"), "NOT_FOUND");
+    ASSERT_EQ(TxnGet("after_large"), "NOT_FOUND");
+  }
+
+  std::unique_ptr<TransactionDB> txn_db_;
+  std::unique_ptr<Transaction> txn_;
+};
+
+// The cutoff keeps the prepared transaction and drops the rest of the WAL.
+// Writes of the second session survive a crash and a third open, repeated
+// opens stop quietly at the cutoff (no "Column family inconsistency" after a
+// flush), and the cutoff goes away once the transaction is committed and its
+// WAL is obsolete.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, PreparedTransactionKeepsWal) {
+  Options options = GetCutoffOptions();
+  options.allow_2pc = true;
+  ASSERT_NO_FATAL_FAILURE(RunFirstSession(options));
+
+  // Session 2: drops the record and records the cutoff.
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  const std::vector<WalReplayCutoff> cutoffs = LiveCutoffs();
+  ASSERT_EQ(cutoffs.size(), 1U);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(txn_db_->Put(sync_write, "second1", "1"));
+  ASSERT_OK(txn_db_->Put(sync_write, "second2", "2"));
+  CrashTxnDB();
+
+  // Sessions 3 and 4: the cutoff is honored again; a flush between them
+  // moves the column family's log number past the WAL of the cutoff.
+  for (int session = 3; session <= 4; ++session) {
+    SCOPED_TRACE("session=" + std::to_string(session));
+    ASSERT_OK(OpenTxnDB(options));
+    ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+    ASSERT_EQ(TxnGet("second1"), "1");
+    ASSERT_EQ(TxnGet("second2"), "2");
+    ASSERT_EQ(LiveCutoffs(), cutoffs);
+    if (session == 3) {
+      ASSERT_OK(txn_db_->Flush(FlushOptions()));
+    }
+    CrashTxnDB();
+  }
+
+  // Commit the prepared transaction. Its WAL becomes obsolete at the next
+  // flush, and the cutoff with it.
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  ASSERT_OK(txn_->Commit());
+  txn_.reset();
+  ASSERT_EQ(TxnGet("prepared"), "p");
+  ASSERT_OK(txn_db_->Flush(FlushOptions()));
+  ASSERT_TRUE(LiveCutoffs().empty());
+  txn_db_.reset();
+  // A new MANIFEST does not write the cutoff of the obsolete WAL again.
+  ASSERT_OK(OpenTxnDB(options));
+  {
+    InstrumentedMutexLock l(TxnDBImpl()->mutex());
+    ASSERT_EQ(TxnDBImpl()->GetVersionSet()->TEST_NumWalReplayCutoffs(), 0U);
+  }
+  ASSERT_EQ(TxnGet("prepared"), "p");
+  ASSERT_EQ(TxnGet("second1"), "1");
+  ASSERT_EQ(TxnGet("large"), "NOT_FOUND");
+  txn_db_.reset();
+}
+
+// allow_2pc without a prepared transaction in or before the dropped record's
+// WAL: that WAL gets no cutoff, because no prepared transaction keeps it. The
+// forced flush must make that WAL obsolete in the MANIFEST
+// (min_log_number_to_keep), as it does without allow_2pc. Otherwise the WAL
+// stays live, and an open after a crash before the next flush replays it
+// again past the dropped record, which then counts as flushed, and fails with
+// "Sequence number is being set backwards". The second case also prepares a
+// transaction after the dropped record; replay stops before it, so it is not
+// recovered, now or later.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, DroppedRecordWithoutPreparedTxn) {
+  for (bool prepare_after : {false, true}) {
+    SCOPED_TRACE("prepare_after=" + std::to_string(prepare_after));
+    Options options = GetCutoffOptions();
+    options.allow_2pc = true;
+    Close();
+    ASSERT_OK(DestroyDB(dbname_, options));
+    ASSERT_OK(OpenTxnDB(options));
+    ASSERT_OK(txn_db_->Put(WriteOptions(), "before", "b"));
+    ASSERT_OK(txn_db_->Put(WriteOptions(), "large", LargeValue(1)));
+    ASSERT_OK(txn_db_->Put(WriteOptions(), "after_large", "a"));
+    if (prepare_after) {
+      txn_.reset(txn_db_->BeginTransaction(WriteOptions()));
+      ASSERT_OK(txn_->SetName("xid_after"));
+      ASSERT_OK(txn_->Put("prepared_after", "p"));
+      ASSERT_OK(txn_->Prepare());
+    }
+    const std::set<uint64_t> blob_files = BlobFilesOnDisk();
+    ASSERT_EQ(blob_files.size(), 1U);
+    CrashTxnDB();
+    LoseBlobFileData(*blob_files.begin());
+
+    // Session 2: drops "large" and every later record, with no cutoff.
+    // Sessions 3 and 4: open after a crash, with no flush in between.
+    for (int session = 2; session <= 4; ++session) {
+      SCOPED_TRACE("session=" + std::to_string(session));
+      ASSERT_OK(OpenTxnDB(options));
+      ASSERT_EQ(TxnGet("before"), "b");
+      ASSERT_EQ(TxnGet("large"), "NOT_FOUND");
+      ASSERT_EQ(TxnGet("after_large"), "NOT_FOUND");
+      ASSERT_TRUE(LiveCutoffs().empty());
+      std::vector<Transaction*> prepared;
+      txn_db_->GetAllPreparedTransactions(&prepared);
+      ASSERT_TRUE(prepared.empty());
+      if (session == 2) {
+        WriteOptions sync_write;
+        sync_write.sync = true;
+        ASSERT_OK(txn_db_->Put(sync_write, "second", "s"));
+      } else {
+        ASSERT_EQ(TxnGet("second"), "s");
+      }
+      CrashTxnDB();
+    }
+  }
+}
+
+// With reuse_manifest_on_open, the open appends its recovery edits to the
+// existing MANIFEST, one record per edit. A crash in the middle of that append
+// must not keep the forced flush's log numbers without the WAL replay cutoff:
+// the next open would then treat the dropped record and the records after it
+// as flushed. The test stops the file system right before the last record of
+// the recovery edits, so the records before it reach the MANIFEST and the last
+// one does not. The next open must make the same decision as an open without
+// the crash, and record the cutoff.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, CrashDuringAppendedRecoveryEdit) {
+  Options options = GetCutoffOptions();
+  options.allow_2pc = true;
+  options.reuse_manifest_on_open = true;
+  ASSERT_NO_FATAL_FAILURE(RunFirstSession(options));
+
+  std::atomic<bool> crashed{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::Open:BeforeLogAndApplyForRecovery", [&](void* /*arg*/) {
+        SyncPoint::GetInstance()->SetCallBack(
+            "VersionSet::ProcessManifestWrites:BeforeWriteLastVersionEdit:0",
+            [&](void* /*arg*/) {
+              if (!crashed.exchange(true)) {
+                fault_fs_->SetFilesystemActive(false);
+              }
+            });
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_NOK(OpenTxnDB(options));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(crashed);
+  txn_db_.reset();
+  fault_fs_->SetFilesystemActive(true);
+
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  ASSERT_EQ(LiveCutoffs().size(), 1U);
+  CrashTxnDB();
+  // A later open honors the cutoff too.
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  ASSERT_EQ(LiveCutoffs().size(), 1U);
+  txn_.reset();
+  txn_db_.reset();
+}
+
+// The open stops right before it writes its recovery edit, like a crash at
+// that point. The MANIFEST is unchanged, and the next open makes the same
+// decision and records the same cutoff.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, CrashBeforeRecoveryEdit) {
+  Options options = GetCutoffOptions();
+  options.allow_2pc = true;
+  ASSERT_NO_FATAL_FAILURE(RunFirstSession(options));
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::Open:BeforeLogAndApplyForRecovery", [&](void* arg) {
+        *static_cast<Status*>(arg) = Status::IOError("injected crash");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_TRUE(OpenTxnDB(options).IsIOError());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  ASSERT_EQ(LiveCutoffs().size(), 1U);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(txn_db_->Put(sync_write, "second1", "1"));
+  CrashTxnDB();
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  ASSERT_EQ(TxnGet("second1"), "1");
+  CrashTxnDB();
+}
+
+// A read-only open honors the cutoff: it stops at the dropped record and
+// replays the second session's writes.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, ReadOnlyOpenHonorsCutoff) {
+  Options options = GetCutoffOptions();
+  options.allow_2pc = true;
+  ASSERT_NO_FATAL_FAILURE(RunFirstSession(options));
+  ASSERT_OK(OpenTxnDB(options));
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(txn_db_->Put(sync_write, "second1", "1"));
+  CrashTxnDB();
+
+  std::unique_ptr<DB> read_only_db;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only_db));
+  std::string value;
+  ASSERT_OK(read_only_db->Get(ReadOptions(), "second1", &value));
+  ASSERT_EQ(value, "1");
+  ASSERT_TRUE(
+      read_only_db->Get(ReadOptions(), "after_large", &value).IsNotFound());
+  ASSERT_TRUE(read_only_db->Get(ReadOptions(), "large", &value).IsNotFound());
+}
+
+// A secondary instance of a primary with a cutoff. Session 1 also switches to
+// a new WAL after "after_large" and writes "in_next_wal" there, so the cutoff
+// covers that WAL (in (N, M]). While the primary of session 2 runs, the
+// secondary sees the second session's write, but neither the records after
+// the cutoff in WAL N nor the skipped WAL. The secondary does not read the
+// cutoff, and needs none: it reads these WALs, because the prepared
+// transaction keeps min_log_number_to_keep() low, but its insert skips every
+// record of a WAL below a column family's log number, and the forced flush
+// moved every column family's log number past M.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, SecondaryHonorsCutoff) {
+  Options options = GetCutoffOptions();
+  options.allow_2pc = true;
+  options.max_open_files = -1;
+  Close();
+  ASSERT_OK(DestroyDB(dbname_, options));
+  ASSERT_OK(OpenTxnDB(options));
+  txn_.reset(txn_db_->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn_->SetName("xid1"));
+  ASSERT_OK(txn_->Put("prepared", "p"));
+  ASSERT_OK(txn_->Prepare());
+  ASSERT_OK(txn_db_->Put(WriteOptions(), "large", LargeValue(1)));
+  ASSERT_OK(txn_db_->Put(WriteOptions(), "after_large", "a"));
+  // TEST_SwitchWAL() schedules a flush. Keep it from running before the
+  // crash, so the blob file stays out of the MANIFEST.
+  ASSERT_OK(txn_db_->PauseBackgroundWork());
+  ASSERT_OK(TxnDBImpl()->TEST_SwitchWAL());
+  ASSERT_OK(txn_db_->Put(WriteOptions(), "in_next_wal", "n"));
+  const std::set<uint64_t> blob_files = BlobFilesOnDisk();
+  ASSERT_EQ(blob_files.size(), 1U);
+  {
+    InstrumentedMutexLock l(TxnDBImpl()->mutex());
+    for (auto* cfd : *TxnDBImpl()->GetVersionSet()->GetColumnFamilySet()) {
+      ASSERT_EQ(cfd->current()->storage_info()->GetBlobFileMetaData(
+                    *blob_files.begin()),
+                nullptr);
+    }
+  }
+  // Crash: stop the file system first, then let the held flush run. It cannot
+  // write the MANIFEST, so the blob file stays unregistered, and the close does
+  // not wait for paused background work.
+  fault_fs_->SetFilesystemActive(false);
+  ASSERT_OK(txn_db_->ContinueBackgroundWork());
+  txn_.reset();
+  txn_db_.reset();
+  fault_fs_->SetFilesystemActive(true);
+  LoseBlobFileData(*blob_files.begin());
+
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_NO_FATAL_FAILURE(CheckRecoveredState());
+  ASSERT_EQ(TxnGet("in_next_wal"), "NOT_FOUND");
+  const std::vector<WalReplayCutoff> cutoffs = LiveCutoffs();
+  ASSERT_EQ(cutoffs.size(), 1U);
+  ASSERT_GT(cutoffs[0].max_wal_number, cutoffs[0].wal_number);
+  ASSERT_OK(txn_db_->Put(WriteOptions(), "second1", "1"));
+  ASSERT_OK(txn_db_->FlushWAL(/*sync=*/false));
+
+  const std::string secondary_path = dbname_ + "_secondary";
+  ASSERT_OK(DestroyDir(env_, secondary_path));
+  std::unique_ptr<DB> secondary;
+  ASSERT_OK(DB::OpenAsSecondary(options, dbname_, secondary_path, &secondary));
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  std::string value;
+  ASSERT_OK(secondary->Get(ReadOptions(), "second1", &value));
+  ASSERT_EQ(value, "1");
+  ASSERT_TRUE(
+      secondary->Get(ReadOptions(), "after_large", &value).IsNotFound());
+  ASSERT_TRUE(
+      secondary->Get(ReadOptions(), "in_next_wal", &value).IsNotFound());
+  secondary.reset();
+  ASSERT_OK(DestroyDir(env_, secondary_path));
+  txn_.reset();
+  txn_db_.reset();
+}
+
+// A checkpoint with allow_2pc copies the WALs from before its flush and the
+// MANIFEST with the cutoff, so the copy keeps the prepared transaction and
+// does not replay the dropped record.
+TEST_P(DBBlobDirectWriteWalReplayCutoffTest, CheckpointCopiesCutoff) {
+  Options options = GetCutoffOptions();
+  options.allow_2pc = true;
+  ASSERT_NO_FATAL_FAILURE(RunFirstSession(options));
+  ASSERT_OK(OpenTxnDB(options));
+  ASSERT_OK(txn_db_->Put(WriteOptions(), "second1", "1"));
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  ASSERT_OK(DestroyDB(checkpoint_dir, options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(txn_db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  txn_.reset();
+  txn_db_.reset();
+
+  TransactionDB* raw_copy = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, TransactionDBOptions(), checkpoint_dir,
+                                &raw_copy));
+  std::unique_ptr<TransactionDB> copy(raw_copy);
+  std::vector<Transaction*> prepared;
+  copy->GetAllPreparedTransactions(&prepared);
+  ASSERT_EQ(prepared.size(), 1U);
+  std::unique_ptr<Transaction> copy_txn(prepared[0]);
+  ASSERT_EQ(copy_txn->GetName(), "xid1");
+  std::string value;
+  ASSERT_OK(copy->Get(ReadOptions(), "second1", &value));
+  ASSERT_TRUE(copy->Get(ReadOptions(), "after_large", &value).IsNotFound());
+  ASSERT_OK(copy_txn->Commit());
+  ASSERT_OK(copy->Get(ReadOptions(), "prepared", &value));
+  ASSERT_EQ(value, "p");
+}
+
+INSTANTIATE_TEST_CASE_P(
+    DBBlobDirectWriteWalReplayCutoffTest, DBBlobDirectWriteWalReplayCutoffTest,
+    ::testing::Values(WALRecoveryMode::kPointInTimeRecovery,
+                      WALRecoveryMode::kTolerateCorruptedTailRecords));
+
+// The modes that do not stop replay at the dropped record cannot keep the
+// valid WAL prefix: the open fails with an error that says what to do.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, WalReplayCutoffNeedsStoppingMode) {
+  struct Mode {
+    WALRecoveryMode mode;
+    bool paranoid_checks;
+  };
+  for (const Mode& m : {Mode{WALRecoveryMode::kSkipAnyCorruptedRecords, true},
+                        Mode{WALRecoveryMode::kPointInTimeRecovery, false}}) {
+    SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(m.mode)) +
+                 " paranoid_checks=" + std::to_string(m.paranoid_checks));
+    Options options = GetWalRecoveryOptions();
+    options.allow_2pc = true;
+    Close();
+    ASSERT_OK(DestroyDB(dbname_, options));
+    TransactionDB* raw_txn_db = nullptr;
+    ASSERT_OK(TransactionDB::Open(options, TransactionDBOptions(), dbname_,
+                                  &raw_txn_db));
+    std::unique_ptr<TransactionDB> txn_db(raw_txn_db);
+    std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName("xid1"));
+    ASSERT_OK(txn->Put("prepared", "p"));
+    ASSERT_OK(txn->Prepare());
+    ASSERT_OK(txn_db->Put(WriteOptions(), "large", LargeValue(1)));
+    const std::set<uint64_t> blob_files = BlobFilesOnDisk();
+    ASSERT_EQ(blob_files.size(), 1U);
+    fault_fs_->SetFilesystemActive(false);
+    txn.reset();
+    txn_db.reset();
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, *blob_files.begin())));
+
+    Options reopen = options;
+    reopen.wal_recovery_mode = m.mode;
+    reopen.paranoid_checks = m.paranoid_checks;
+    Status s = TransactionDB::Open(reopen, TransactionDBOptions(), dbname_,
+                                   &raw_txn_db);
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+    ASSERT_NE(s.ToString().find("prepared transaction keeps that WAL"),
+              std::string::npos)
+        << s.ToString();
+  }
+}
+
+// The reopen turns blob direct write off and keeps blob files on. A read-write
+// open then checks the WAL records too, so a WAL record whose blob file is
+// gone is handled like a corrupted WAL record: kPointInTimeRecovery stops
+// replay there, and the later "after" is not applied. Without the check, the
+// BlobIndex of "first" would stay and every read of it would fail.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       MissingBlobFileWithBlobDirectWriteOff) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("before", "b"));
+  ASSERT_OK(Put("first", LargeValue(1)));
+  ASSERT_OK(Put("after", "a"));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+  ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, *unregistered.begin())));
+
+  options.enable_blob_direct_write = false;
+  ASSERT_TRUE(options.enable_blob_files);
+  Reopen(options);
+  ASSERT_EQ(Get("before"), "b");
+  ASSERT_EQ(Get("first"), "NOT_FOUND");
+  ASSERT_EQ(Get("after"), "NOT_FOUND");
+  AssertDefaultColumnFamilyScanOk();
+}
+
+// The open creates the WAL record check (the blob recovery resolver) only for
+// a DB that can have blob files: here with blob files on, and not for a DB
+// that never used blob files.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       BlobRecoveryResolverOnlyWithBlobFiles) {
+  for (bool blob_files : {false, true}) {
+    SCOPED_TRACE("blob_files=" + std::to_string(blob_files));
+    Options options = GetWalRecoveryOptions();
+    options.enable_blob_files = blob_files;
+    options.enable_blob_direct_write = false;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("key", LargeValue(1)));
+    SimulateProcessCrash();
+
+    int created = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::MaybeCreateBlobRecoveryResolver:Created",
+        [&](void* /*arg*/) { ++created; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Reopen(options);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(created, blob_files ? 1 : 0);
+    ASSERT_EQ(Get("key"), LargeValue(1));
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(
+    DBBlobDirectWriteWalRecoveryModeTest, DBBlobDirectWriteWalRecoveryModeTest,
+    ::testing::Values(WALRecoveryMode::kTolerateCorruptedTailRecords,
+                      WALRecoveryMode::kAbsoluteConsistency,
+                      WALRecoveryMode::kPointInTimeRecovery,
+                      WALRecoveryMode::kSkipAnyCorruptedRecords));
+
+// kTolerateCorruptedTailRecords stops replay quietly at a WAL record whose
+// blob value is an unwritten tail of its blob file, which a power loss can
+// cause when the blob file was not synced. The cases cut the blob record of
+// "second" off the file, cut only its last byte, or turn it into zero bytes up
+// to the end of the file.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, UnwrittenBlobTailStopsTolerateReplay) {
+  enum class Tail { kValuePastEnd, kRecordPartlyPresent, kZeroPadded };
+  for (Tail tail :
+       {Tail::kValuePastEnd, Tail::kRecordPartlyPresent, Tail::kZeroPadded}) {
+    SCOPED_TRACE("tail=" + std::to_string(static_cast<int>(tail)));
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+    DestroyAndReopen(options);
+    WriteOptions sync_write;
+    sync_write.sync = true;
+    ASSERT_OK(db_->Put(sync_write, "before", "b"));
+    ASSERT_OK(db_->Put(sync_write, "first", LargeValue(1)));
+    const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+    ASSERT_EQ(unregistered.size(), 1U);
+    const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+    uint64_t size_after_first = 0;
+    ASSERT_OK(env_->GetFileSize(blob_file, &size_after_first));
+    ASSERT_OK(Put("second", LargeValue(2)));
+    ASSERT_OK(Put("after", "a"));
+    SimulateProcessCrash();
+
+    uint64_t file_size = 0;
+    ASSERT_OK(env_->GetFileSize(blob_file, &file_size));
+    ASSERT_GT(file_size, size_after_first);
+    switch (tail) {
+      case Tail::kValuePastEnd:
+        ASSERT_OK(test::TruncateFile(env_, blob_file, size_after_first));
+        break;
+      case Tail::kRecordPartlyPresent:
+        ASSERT_OK(test::TruncateFile(env_, blob_file, file_size - 1));
+        break;
+      case Tail::kZeroPadded: {
+        std::string contents;
+        ASSERT_OK(ReadFileToString(env_, blob_file, &contents));
+        const size_t tail_size = contents.size() - size_after_first;
+        contents.replace(size_after_first, tail_size,
+                         std::string(tail_size, '\0'));
+        ASSERT_OK(WriteStringToFile(env_, contents, blob_file));
+        break;
+      }
+    }
+    ForgetSyncState(blob_file);
+
+    Reopen(options);
+    ASSERT_EQ(Get("before"), "b");
+    ASSERT_EQ(Get("first"), LargeValue(1));
+    ASSERT_EQ(Get("second"), "NOT_FOUND");
+    ASSERT_EQ(Get("after"), "NOT_FOUND");
+    AssertDefaultColumnFamilyScanOk();
+  }
+}
+
+// kTolerateCorruptedTailRecords fails the open when a blob value cannot be
+// read for a reason other than an unwritten tail: a flipped byte in the last
+// synced blob record or in an earlier one, or zero bytes that do not reach the
+// end of the file. A power loss alone does not cause these, and stopping
+// replay would quietly drop later synced writes.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CorruptedBlobRecordFailsTolerateOpen) {
+  enum class Damage { kFlipLastRecord, kFlipEarlierRecord, kZerosBeforeEnd };
+  for (Damage damage : {Damage::kFlipLastRecord, Damage::kFlipEarlierRecord,
+                        Damage::kZerosBeforeEnd}) {
+    SCOPED_TRACE("damage=" + std::to_string(static_cast<int>(damage)));
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+    DestroyAndReopen(options);
+    WriteOptions sync_write;
+    sync_write.sync = true;
+    ASSERT_OK(db_->Put(sync_write, "first", LargeValue(1)));
+    const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+    ASSERT_EQ(unregistered.size(), 1U);
+    const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+    uint64_t size_after_first = 0;
+    ASSERT_OK(env_->GetFileSize(blob_file, &size_after_first));
+    ASSERT_OK(db_->Put(sync_write, "second", LargeValue(2)));
+    ASSERT_OK(db_->Put(sync_write, "after", "a"));
+    SimulateProcessCrash();
+
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, blob_file, &contents));
+    ASSERT_GT(contents.size(), size_after_first);
+    // A blob record ends with its value, so the byte 5 bytes before the end of
+    // a record is inside its value.
+    switch (damage) {
+      case Damage::kFlipLastRecord:
+        contents[contents.size() - 5] ^= 0x1;
+        break;
+      case Damage::kFlipEarlierRecord:
+        contents[size_after_first - 5] ^= 0x1;
+        break;
+      case Damage::kZerosBeforeEnd: {
+        // The record of "first" starts right after the file header.
+        const size_t record_size = size_after_first - BlobLogHeader::kSize;
+        contents.replace(BlobLogHeader::kSize, record_size,
+                         std::string(record_size, '\0'));
+        break;
+      }
+    }
+    ASSERT_OK(WriteStringToFile(env_, contents, blob_file));
+    ForgetSyncState(blob_file);
+
+    Status s = TryReopen(options);
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  }
+}
+
+// A value that ends past the end of a sealed blob file is not an unwritten
+// tail: the seal synced the file, so kTolerateCorruptedTailRecords fails the
+// open. The test seals a file at a rollover, then cuts the last record out of
+// it and keeps the footer, so the footer is still valid.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ValueMissingFromSealedBlobFile) {
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  // The file header and one record of LargeValue() take about 270 bytes, and
+  // each later record about 240 bytes. So "first" and "second" fit in 600
+  // bytes, and "third" goes to a new file and seals the first one.
+  options.blob_file_size = 600;
+  DestroyAndReopen(options);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "first", LargeValue(1)));
+  const std::set<uint64_t> first_files = UnregisteredBlobFiles();
+  ASSERT_EQ(first_files.size(), 1U);
+  const std::string sealed_file = BlobFileName(dbname_, *first_files.begin());
+  uint64_t size_after_first = 0;
+  ASSERT_OK(env_->GetFileSize(sealed_file, &size_after_first));
+  ASSERT_OK(db_->Put(sync_write, "second", LargeValue(2)));
+  ASSERT_OK(db_->Put(sync_write, "third", LargeValue(3)));
+  ASSERT_EQ(UnregisteredBlobFiles().size(), 2U);
+  SimulateProcessCrash();
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, sealed_file, &contents));
+  ASSERT_GT(contents.size(), size_after_first + BlobLogFooter::kSize);
+  BlobLogFooter footer;
+  ASSERT_OK(footer.DecodeFrom(
+      Slice(contents.data() + contents.size() - BlobLogFooter::kSize,
+            BlobLogFooter::kSize)));
+  // Keep the header, the record of "first" and the footer.
+  contents = contents.substr(0, size_after_first) +
+             contents.substr(contents.size() - BlobLogFooter::kSize);
+  ASSERT_OK(WriteStringToFile(env_, contents, sealed_file));
+  ForgetSyncState(sealed_file);
+
+  Status s = TryReopen(options);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+}
+
+// Counts reads of blob files, and the reads whose IOOptions::io_activity is
+// not Env::IOActivity::kDBOpen. db_stress asserts that every read during DB
+// open has that tag (DbStressRandomAccessFileWrapper).
+class BlobReadActivityFileSystem : public FileSystemWrapper {
+ public:
+  explicit BlobReadActivityFileSystem(const std::shared_ptr<FileSystem>& fs)
+      : FileSystemWrapper(fs) {}
+
+  static const char* kClassName() { return "BlobReadActivityFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& file_opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    IOStatus s = target()->NewRandomAccessFile(fname, file_opts, result, dbg);
+    if (s.ok() && IsBlobFilePath(fname)) {
+      result->reset(new File(std::move(*result), this));
+    }
+    return s;
+  }
+
+  int reads() const { return reads_.load(); }
+  int reads_not_db_open() const { return reads_not_db_open_.load(); }
+
+ private:
+  class File : public FSRandomAccessFileOwnerWrapper {
+   public:
+    File(std::unique_ptr<FSRandomAccessFile>&& target,
+         BlobReadActivityFileSystem* fs)
+        : FSRandomAccessFileOwnerWrapper(std::move(target)), fs_(fs) {}
+
+    IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                  Slice* result, char* scratch,
+                  IODebugContext* dbg) const override {
+      ++fs_->reads_;
+      if (options.io_activity != Env::IOActivity::kDBOpen) {
+        ++fs_->reads_not_db_open_;
+      }
+      return target()->Read(offset, n, options, result, scratch, dbg);
+    }
+
+   private:
+    BlobReadActivityFileSystem* const fs_;
+  };
+
+  std::atomic<int> reads_{0};
+  std::atomic<int> reads_not_db_open_{0};
+};
+
+// Only kTolerateCorruptedTailRecords with paranoid_checks=true uses the
+// unwritten-tail check. kSkipAnyCorruptedRecords and paranoid_checks=false
+// keep replaying after each unreadable record, so the check would read the
+// rest of the blob file once per record. The blob file is zeroed after the
+// first record, so every later record fails. The open must read each record
+// once and nothing more (kNumKeys reads, plus a few for the file header).
+TEST_F(DBBlobDirectWriteWalRecoveryTest, NoUnwrittenTailCheckInSkippingModes) {
+  constexpr int kNumKeys = 20;
+  for (bool paranoid_checks : {true, false}) {
+    SCOPED_TRACE("paranoid_checks=" + std::to_string(paranoid_checks));
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = paranoid_checks
+                                    ? WALRecoveryMode::kSkipAnyCorruptedRecords
+                                    : WALRecoveryMode::kPointInTimeRecovery;
+    options.paranoid_checks = paranoid_checks;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put(Key(0), LargeValue(0)));
+    const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+    ASSERT_EQ(unregistered.size(), 1U);
+    const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+    uint64_t size_after_first = 0;
+    ASSERT_OK(env_->GetFileSize(blob_file, &size_after_first));
+    for (int i = 1; i < kNumKeys; ++i) {
+      ASSERT_OK(Put(Key(i), LargeValue(i)));
+    }
+    SimulateProcessCrash();
+    std::string contents;
+    ASSERT_OK(ReadFileToString(env_, blob_file, &contents));
+    const size_t tail_size = contents.size() - size_after_first;
+    contents.replace(size_after_first, tail_size, std::string(tail_size, '\0'));
+    ASSERT_OK(WriteStringToFile(env_, contents, blob_file));
+    ForgetSyncState(blob_file);
+
+    auto fs =
+        std::make_shared<BlobReadActivityFileSystem>(env_->GetFileSystem());
+    std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+    Options counting = options;
+    counting.env = env.get();
+    Reopen(counting);
+    const int reads = fs->reads();
+    ASSERT_EQ(Get(Key(0)), LargeValue(0));
+    ASSERT_EQ(Get(Key(1)), "NOT_FOUND");
+    Close();
+    // The next DestroyAndReopen() uses the last options, whose env is gone.
+    last_options_ = options;
+    ASSERT_GE(reads, kNumKeys);
+    ASSERT_LE(reads, kNumKeys + 3);
+  }
+}
+
+// The check for an unwritten tail reads the blob file during DB open, so its
+// reads carry the kDBOpen tag, like the blob value read before it. The zero
+// padded tail makes the check read the footer and the rest of the file.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, UnwrittenTailCheckTagsReadsAsDBOpen) {
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "first", LargeValue(1)));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+  uint64_t size_after_first = 0;
+  ASSERT_OK(env_->GetFileSize(blob_file, &size_after_first));
+  ASSERT_OK(Put("second", LargeValue(2)));
+  SimulateProcessCrash();
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, blob_file, &contents));
+  const size_t tail_size = contents.size() - size_after_first;
+  contents.replace(size_after_first, tail_size, std::string(tail_size, '\0'));
+  ASSERT_OK(WriteStringToFile(env_, contents, blob_file));
+  ForgetSyncState(blob_file);
+
+  auto fs = std::make_shared<BlobReadActivityFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  Options counting = options;
+  counting.env = env.get();
+  Reopen(counting);
+  // Read the counters before any Get(), whose reads carry another tag.
+  const int reads = fs->reads();
+  const int reads_not_db_open = fs->reads_not_db_open();
+  ASSERT_EQ(Get("first"), LargeValue(1));
+  ASSERT_EQ(Get("second"), "NOT_FOUND");
+  Close();
+  // The reads of "first" and "second", plus the footer and zero checks.
+  ASSERT_GE(reads, 3);
+  ASSERT_EQ(reads_not_db_open, 0);
+}
+
+// An I/O error while recovery reads a blob value fails the open, also with
+// kTolerateCorruptedTailRecords. A later open without the error recovers
+// every write. This covers the I/O error path: an I/O error is not a
+// Corruption, so it never reaches the unwritten-tail rule.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, BlobReadIOErrorFailsTolerateOpen) {
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("first", LargeValue(1)));
+  ASSERT_OK(Put("after", "a"));
+  ASSERT_EQ(UnregisteredBlobFiles().size(), 1U);
+  SimulateProcessCrash();
+
+  auto fs = std::make_shared<FailBlobFileSizeFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  Options failing = options;
+  failing.env = env.get();
+  Status s = TryReopen(failing);
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  ASSERT_NE(s.ToString().find("Injected blob file size error"),
+            std::string::npos)
+      << s.ToString();
+
+  Reopen(options);
+  ASSERT_EQ(Get("first"), LargeValue(1));
+  ASSERT_EQ(Get("after"), "a");
+}
+
+// A failed blob read leaves the whole WAL record out, even when an earlier
+// entry of the same batch could be read.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, TornBlobDropsWholeBatch) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("small", "s"));
+  ASSERT_OK(batch.Put("first", LargeValue(1)));
+  ASSERT_OK(batch.Put("second", LargeValue(2)));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+
+  const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+  uint64_t file_size = 0;
+  ASSERT_OK(env_->GetFileSize(blob_file, &file_size));
+  ASSERT_OK(test::TruncateFile(env_, blob_file, file_size - 1));
+
+  Reopen(options);
+  ASSERT_EQ(Get("small"), "NOT_FOUND");
+  ASSERT_EQ(Get("first"), "NOT_FOUND");
+  ASSERT_EQ(Get("second"), "NOT_FOUND");
+}
+
+// Wide-column entities with blob columns come back with all columns inline.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, RecoversWideColumnEntity) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+
+  // WideColumn keeps Slices, so the values must outlive `columns`.
+  const std::string default_value = LargeValue(1);
+  const std::string large_value = LargeValue(2);
+  const WideColumns columns{{kDefaultWideColumnName, default_value},
+                            {"large", large_value},
+                            {"small", "x"}};
+  ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), "entity",
+                           columns));
+  ASSERT_FALSE(UnregisteredBlobFiles().empty());
+  SimulateProcessCrash();
+
+  auto verify = [&]() {
+    PinnableWideColumns result;
+    ASSERT_OK(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(),
+                             "entity", &result));
+    ASSERT_EQ(result.columns(), columns);
+  };
+  Reopen(options);
+  verify();
+  Reopen(options);
+  verify();
+}
+
+// Recovery flushes write new files while the WAL is replayed. They must not
+// take the number of an unregistered blob file that a later WAL record reads.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       FlushDuringReplayDoesNotReuseBlobFileNumbers) {
+  Options options = GetWalRecoveryOptions();
+  // The memtable holds only BlobIndex entries before the crash, but raw values
+  // during replay, so replay fills it many times.
+  options.write_buffer_size = 64 << 10;
+  options.max_write_buffer_number = 8;
+  options.blob_file_size = 1 << 20;
+  DestroyAndReopen(options);
+
+  const int kNumKeys = 400;
+  const std::string value_suffix(2000, 'v');
+  for (int i = 0; i < kNumKeys; ++i) {
+    ASSERT_OK(Put(Key(i), LargeValue(i) + value_suffix));
+  }
+  ASSERT_FALSE(UnregisteredBlobFiles().empty());
+  SimulateProcessCrash();
+
+  Reopen(options);
+  for (int i = 0; i < kNumKeys; ++i) {
+    ASSERT_EQ(Get(Key(i)), LargeValue(i) + value_suffix) << i;
+  }
+  Reopen(options);
+  for (int i = 0; i < kNumKeys; ++i) {
+    ASSERT_EQ(Get(Key(i)), LargeValue(i) + value_suffix) << i;
+  }
+}
+
+// Each column family resolves only its own records. One column family is
+// flushed before the crash, so its WAL records are skipped at replay.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, MultipleColumnFamilies) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+
+  ASSERT_OK(Put(0, "a", LargeValue(1)));
+  ASSERT_OK(Put(1, "b", LargeValue(2)));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put(1, "c", LargeValue(3)));
+  ASSERT_OK(Put(0, "d", LargeValue(4)));
+  SimulateProcessCrash();
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ(Get(0, "a"), LargeValue(1));
+  ASSERT_EQ(Get(1, "b"), LargeValue(2));
+  ASSERT_EQ(Get(1, "c"), LargeValue(3));
+  ASSERT_EQ(Get(0, "d"), LargeValue(4));
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ(Get(0, "a"), LargeValue(1));
+  ASSERT_EQ(Get(1, "c"), LargeValue(3));
+}
+
+// One WAL record has large values for two column families. Column family
+// "other" is flushed after the write, so replay skips its entry and resolves
+// only the entry of the default column family. Before the crash, blob garbage
+// collection also deletes the blob file of "other"'s entry. Replay must skip
+// that entry by the log number of "other" and not report the missing file,
+// which would drop the whole record, including the value of the default
+// column family.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, BatchWithSkippedColumnFamily) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+
+  WriteBatch batch;
+  ASSERT_OK(batch.Put(handles_[0], "a", LargeValue(1)));
+  ASSERT_OK(batch.Put(handles_[1], "b", LargeValue(2)));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_OK(Flush(1));
+  ColumnFamilyMetaData other_meta;
+  db_->GetColumnFamilyMetaData(handles_[1], &other_meta);
+  ASSERT_EQ(other_meta.blob_files.size(), 1U);
+  const uint64_t other_blob_file = other_meta.blob_files[0].blob_file_number;
+
+  // Overwrite "b" with a small value, then compact "other" with blob garbage
+  // collection, so that the blob file of the old "b" becomes obsolete.
+  ASSERT_OK(Put(1, "b", "small"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(db_->SetOptions(handles_[1],
+                            {{"enable_blob_garbage_collection", "true"},
+                             {"blob_garbage_collection_age_cutoff", "1.0"}}));
+  CompactRangeOptions compact_options;
+  compact_options.bottommost_level_compaction =
+      BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact_options, handles_[1], nullptr, nullptr));
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ(BlobFilesOnDisk().count(other_blob_file), 0U);
+  SimulateProcessCrash();
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"},
+                                          options));
+    ASSERT_EQ(Get(0, "a"), LargeValue(1));
+    ASSERT_EQ(Get(1, "b"), "small");
+  }
+}
+
+// A DB with integrated blob files but without blob direct write has a blob
+// file that is not in the MANIFEST (for example, the partial output of a
+// crashed flush). No WAL record refers to it. Recovery without a flush keeps
+// only the unregistered blob files that a replayed record referred to, so the
+// purge deletes this file although the WAL is still live.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, UnreferencedBlobFileIsNotKept) {
+  Options options = GetWalRecoveryOptions();
+  options.enable_blob_direct_write = false;
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("large", LargeValue(1)));
+  ASSERT_OK(Flush());
+  const std::set<uint64_t> blob_files = BlobFilesOnDisk();
+  ASSERT_EQ(blob_files.size(), 1U);
+  // Example number, above every number that the DB used so far.
+  constexpr uint64_t kLeftoverBlobFile = 9999;
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, BlobFileName(dbname_, *blob_files.begin()),
+                             &contents));
+  ASSERT_OK(WriteStringToFile(env_, contents,
+                              BlobFileName(dbname_, kLeftoverBlobFile)));
+  ASSERT_OK(Put("small", "s"));
+  SimulateProcessCrash();
+
+  Reopen(options);
+  ASSERT_EQ(Get("small"), "s");
+  ASSERT_EQ(Get("large"), LargeValue(1));
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ(BlobFilesOnDisk().count(kLeftoverBlobFile), 0U);
+  ASSERT_EQ(BlobFilesOnDisk().count(*blob_files.begin()), 1U);
+}
+
+// Fails every listing of one directory.
+class FailListDirFileSystem : public FileSystemWrapper {
+ public:
+  FailListDirFileSystem(const std::shared_ptr<FileSystem>& target,
+                        const std::string& dir)
+      : FileSystemWrapper(target), dir_(NormalizePath(dir)) {}
+
+  const char* Name() const override { return "FailListDirFileSystem"; }
+
+  IOStatus GetChildren(const std::string& dir, const IOOptions& options,
+                       std::vector<std::string>* result,
+                       IODebugContext* dbg) override {
+    if (NormalizePath(dir) == dir_) {
+      return IOStatus::IOError("injected listing error for " + dir);
+    }
+    return target()->GetChildren(dir, options, result, dbg);
+  }
+
+ private:
+  const std::string dir_;
+};
+
+// Blob discovery in a read-only open adds no directory listing: a process may
+// read files by name without the right to list a directory. Here the SST
+// files are in a separate data path whose listing fails, with blob files off
+// and with integrated blob files on (blob direct write off). The read-only open
+// and the reads succeed.
+TEST_F(DBBlobDirectWriteTest, ReadOnlyOpenDoesNotListDataDirectory) {
+  const std::string data_dir = dbname_ + "_data_path";
+  for (bool enable_blob_files : {false, true}) {
+    SCOPED_TRACE("enable_blob_files=" + std::to_string(enable_blob_files));
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.enable_blob_files = enable_blob_files;
+    options.db_paths = {{data_dir, std::numeric_limits<uint64_t>::max()}};
+    DestroyDir(env_, data_dir).PermitUncheckedError();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("flushed", std::string(1024, 'f')));
+    ASSERT_OK(Flush());
+    // This write stays in the WAL, so the read-only open replays it.
+    ASSERT_OK(Put("in_wal", "w"));
+    Close();
+
+    auto fs = std::make_shared<FailListDirFileSystem>(env_->GetFileSystem(),
+                                                      data_dir);
+    std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+    Options read_only_options = options;
+    read_only_options.env = fail_env.get();
+    {
+      // Close the DB and forget `fail_env` before it is destroyed, also when
+      // an assertion fails, because the test cleanup uses the last options.
+      Defer forget_fail_env([&]() {
+        Close();
+        last_options_ = options;
+      });
+      ASSERT_OK(ReadOnlyReopen(read_only_options));
+      ASSERT_EQ(Get("flushed"), std::string(1024, 'f'));
+      ASSERT_EQ(Get("in_wal"), "w");
+    }
+  }
+  DestroyDir(env_, data_dir).PermitUncheckedError();
+}
+
+// Returns PathNotFound once from NewRandomAccessFile() for a blob file, as a
+// remote file system can do for a file that exists.
+class FailBlobReadOpenOnceFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailBlobReadOpenOnceFileSystem(
+      const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  const char* Name() const override { return "FailBlobReadOpenOnceFileSystem"; }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    if (IsBlobFilePath(fname) && !failed_.exchange(true)) {
+      return IOStatus::PathNotFound("injected transient NotFound");
+    }
+    return target()->NewRandomAccessFile(fname, opts, result, dbg);
+  }
+
+  bool failed() const { return failed_.load(); }
+
+ private:
+  std::atomic<bool> failed_{false};
+};
+
+// Returns PathNotFound from GetFileSize() for a blob file once, after a test
+// arms it.
+class FailBlobFileSizeOnceFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailBlobFileSizeOnceFileSystem(
+      const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  const char* Name() const override { return "FailBlobFileSizeOnceFileSystem"; }
+
+  IOStatus GetFileSize(const std::string& fname, const IOOptions& options,
+                       uint64_t* file_size, IODebugContext* dbg) override {
+    if (IsBlobFilePath(fname) && armed_.exchange(false)) {
+      failed_ = true;
+      return IOStatus::PathNotFound("injected transient NotFound");
+    }
+    return target()->GetFileSize(fname, options, file_size, dbg);
+  }
+
+  std::atomic<bool> armed_{false};
+  std::atomic<bool> failed_{false};
+};
+
+// The unwritten-tail check fails the open on any error, also on a NotFound
+// from GetFileSize(): recovery found and opened the file, so the NotFound can
+// be transient, and the record (here with a flipped byte, which is real
+// corruption) must not be dropped as a lost file. The test arms the error
+// right before the read of the damaged record, so the next GetFileSize() of a
+// blob file is the one of the check.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, TailCheckFailsOnFileSizeError) {
+  Options options = GetWalRecoveryOptions();
+  options.wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+  DestroyAndReopen(options);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "first", LargeValue(1)));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  const std::string blob_file = BlobFileName(dbname_, *unregistered.begin());
+  uint64_t size_after_first = 0;
+  ASSERT_OK(env_->GetFileSize(blob_file, &size_after_first));
+  ASSERT_OK(db_->Put(sync_write, "second", LargeValue(2)));
+  SimulateProcessCrash();
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, blob_file, &contents));
+  // A blob record ends with its value, so this byte is in the value of
+  // "first".
+  contents[size_after_first - 5] ^= 0x1;
+  ASSERT_OK(WriteStringToFile(env_, contents, blob_file));
+  ForgetSyncState(blob_file);
+
+  auto fs =
+      std::make_shared<FailBlobFileSizeOnceFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFileReader::GetBlob:ReadFromFile",
+      [&](void* /*arg*/) { fs->armed_ = true; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  Options failing = options;
+  failing.env = env.get();
+  Status s = TryReopen(failing);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(fs->failed_);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  Close();
+  last_options_ = options;
+}
+
+// Recovery found the blob file in its directory listing, but opening it
+// returns NotFound once. The open fails with an I/O error in every recovery
+// mode, instead of dropping the records as if the file were lost, and a later
+// open recovers every synced write.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, TransientNotFoundForFoundBlobFile) {
+  for (WALRecoveryMode mode : {WALRecoveryMode::kPointInTimeRecovery,
+                               WALRecoveryMode::kTolerateCorruptedTailRecords,
+                               WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+    SCOPED_TRACE("mode=" + std::to_string(static_cast<int>(mode)));
+    Options options = GetWalRecoveryOptions();
+    options.wal_recovery_mode = mode;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k1", LargeValue(1)));
+    ASSERT_OK(Put("k2", LargeValue(2)));
+    ASSERT_OK(Put("k3", LargeValue(3)));
+    ASSERT_OK(db_->SyncWAL());
+    ASSERT_EQ(UnregisteredBlobFiles().size(), 1U);
+    SimulateProcessCrash();
+
+    auto fs =
+        std::make_shared<FailBlobReadOpenOnceFileSystem>(env_->GetFileSystem());
+    std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+    Options failing = options;
+    failing.env = env.get();
+    Status s = TryReopen(failing);
+    ASSERT_TRUE(fs->failed());
+    ASSERT_TRUE(s.IsIOError()) << s.ToString();
+    Close();
+
+    Reopen(options);
+    ASSERT_EQ(Get("k1"), LargeValue(1));
+    ASSERT_EQ(Get("k2"), LargeValue(2));
+    ASSERT_EQ(Get("k3"), LargeValue(3));
+  }
+}
+
+// Fails NewSequentialFile() once for the WAL with number fail_wal_number_.
+class FailWalOpenOnceFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailWalOpenOnceFileSystem(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  const char* Name() const override { return "FailWalOpenOnceFileSystem"; }
+
+  IOStatus NewSequentialFile(const std::string& fname, const FileOptions& opts,
+                             std::unique_ptr<FSSequentialFile>* result,
+                             IODebugContext* dbg) override {
+    uint64_t number = 0;
+    FileType type = kTableFile;
+    const size_t separator = fname.rfind(kFilePathSeparator);
+    if (ParseFileName(fname.substr(separator + 1), &number, &type) &&
+        type == kWalFile && number == fail_wal_number_.load() &&
+        !failed_.exchange(true)) {
+      return IOStatus::IOError("injected WAL open error");
+    }
+    return target()->NewSequentialFile(fname, opts, result, dbg);
+  }
+
+  std::atomic<uint64_t> fail_wal_number_{0};
+
+ private:
+  std::atomic<bool> failed_{false};
+};
+
+// With paranoid_checks=false, an open ignores an error that keeps it from
+// opening a WAL, and the WAL stays live without being read. The open must
+// keep the blob files that the unread WAL can refer to, so that the next
+// open, which can read the WAL, recovers its value.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, UnreadWalKeepsBlobFiles) {
+  Options options = GetWalRecoveryOptions();
+  options.paranoid_checks = false;
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "small", "s"));
+  // Flushing "other" switches to a new WAL for every column family.
+  ASSERT_OK(Put(1, "other_key", "o"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put(0, "large", LargeValue(1)));
+  const uint64_t last_wal = dbfull()->TEST_GetCurrentLogNumber();
+  SimulateProcessCrash();
+
+  auto fail_fs = std::make_shared<FailWalOpenOnceFileSystem>(fault_fs_);
+  fail_fs->fail_wal_number_ = last_wal;
+  std::unique_ptr<Env> fail_env = NewCompositeEnv(fail_fs);
+  Options fail_options = options;
+  fail_options.env = fail_env.get();
+  {
+    // Close the DB and forget `fail_env` before it is destroyed, also when an
+    // assertion fails, because the test cleanup uses the last options.
+    Defer forget_fail_env([&]() {
+      SimulateProcessCrash();
+      last_options_ = options;
+    });
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, fail_options);
+    ASSERT_EQ(Get(0, "small"), "s");
+  }
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ(Get(0, "large"), LargeValue(1));
+}
+
+// After the WAL that recovery replayed becomes obsolete, FindObsoleteFiles()
+// drops the set of kept blob files. It must hand the set to the purge job,
+// which releases it without the DB mutex, instead of destroying it while it
+// holds the DB mutex.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, KeptBlobFilesReleasedByPurgeJob) {
+  Options options = GetWalRecoveryOptions();
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("large", LargeValue(1)));
+  SimulateProcessCrash();
+  Reopen(options);
+
+  // The number of references to the set when FindObsoleteFiles() retired it.
+  std::atomic<long> retired_use_count{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FindObsoleteFiles:RetiredWalReplayBlobFiles", [&](void* arg) {
+        auto* job_context = static_cast<JobContext*>(arg);
+        if (job_context->retired_wal_replay_blob_files != nullptr) {
+          retired_use_count =
+              job_context->retired_wal_replay_blob_files.use_count();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  // The flush makes the replayed WAL obsolete.
+  ASSERT_OK(Flush());
+  dbfull()->TEST_DeleteObsoleteFiles();
+  // The job held the only reference, so it destroyed the set in Clean().
+  ASSERT_EQ(1, retired_use_count.load());
+  ASSERT_EQ(Get("large"), LargeValue(1));
+}
+
+// Stops WAL replay at the record with index `stop_index` (0 for the first
+// record).
+class StopReplayAtRecordFilter : public WalFilter {
+ public:
+  explicit StopReplayAtRecordFilter(int stop_index) : stop_index_(stop_index) {}
+
+  WalProcessingOption LogRecord(const WriteBatch& /*batch*/,
+                                WriteBatch* /*new_batch*/,
+                                bool* /*batch_changed*/) const override {
+    return records_seen_++ == stop_index_
+               ? WalProcessingOption::kStopReplay
+               : WalProcessingOption::kContinueProcessing;
+  }
+
+  const char* Name() const override { return "StopReplayAtRecordFilter"; }
+
+ private:
+  const int stop_index_;
+  mutable int records_seen_ = 0;
+};
+
+// A WAL filter stops replay at the second of three records, and nothing is
+// flushed, so the WAL stays live. The third record has its value in a blob
+// file that replay did not read. The open must keep that file, so that the
+// next open, without the filter, replays all three records.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, StopReplayKeepsUnreadBlobFiles) {
+  Options options = GetWalRecoveryOptions();
+  // Each large value fills a blob file, so each record uses its own file.
+  options.blob_file_size = 1;
+  options.avoid_flush_during_recovery = true;
+  DestroyAndReopen(options);
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_OK(Put("key" + std::to_string(i), LargeValue(i)));
+  }
+  ASSERT_EQ(UnregisteredBlobFiles().size(), 3U);
+  SimulateProcessCrash();
+
+  StopReplayAtRecordFilter filter(/*stop_index=*/1);
+  Options filter_options = options;
+  filter_options.wal_filter = &filter;
+  Reopen(filter_options);
+  ASSERT_EQ(Get("key1"), LargeValue(1));
+  ASSERT_EQ(Get("key3"), "NOT_FOUND");
+  SimulateProcessCrash();
+
+  Reopen(options);
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_EQ(Get("key" + std::to_string(i)), LargeValue(i));
+  }
+}
+
+// Counts the directory listings of one directory and the FileExists() calls
+// for blob files.
+class CountingFileSystem : public FileSystemWrapper {
+ public:
+  CountingFileSystem(const std::shared_ptr<FileSystem>& target,
+                     const std::string& counted_dir)
+      : FileSystemWrapper(target), counted_dir_(NormalizePath(counted_dir)) {}
+
+  const char* Name() const override { return "CountingFileSystem"; }
+
+  IOStatus GetChildren(const std::string& dir, const IOOptions& options,
+                       std::vector<std::string>* result,
+                       IODebugContext* dbg) override {
+    if (NormalizePath(dir) == counted_dir_) {
+      ++dir_listings_;
+    }
+    return target()->GetChildren(dir, options, result, dbg);
+  }
+
+  IOStatus FileExists(const std::string& path, const IOOptions& options,
+                      IODebugContext* dbg) override {
+    uint64_t number = 0;
+    FileType type = kWalFile;
+    const size_t separator = path.rfind(kFilePathSeparator);
+    if (ParseFileName(path.substr(separator + 1), &number, &type) &&
+        type == kBlobFile) {
+      ++blob_file_exists_calls_;
+    }
+    return target()->FileExists(path, options, dbg);
+  }
+
+  int dir_listings() const { return dir_listings_.load(); }
+  int blob_file_exists_calls() const { return blob_file_exists_calls_.load(); }
+
+ private:
+  const std::string counted_dir_;
+  std::atomic<int> dir_listings_{0};
+  std::atomic<int> blob_file_exists_calls_{0};
+};
+
+// With a separate wal_dir, a read-write open finds the unregistered blob
+// files in the listing of the DB directory that it already makes to set the
+// next file number. It does not list the DB directory again before replay.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ReadWriteOpenReusesDbDirListing) {
+  Options options = GetWalRecoveryOptions();
+  options.wal_dir = dbname_ + "_wal";
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  SimulateProcessCrash();
+
+  auto counting_fs = std::make_shared<CountingFileSystem>(fault_fs_, dbname_);
+  std::unique_ptr<Env> counting_env = NewCompositeEnv(counting_fs);
+  Options counting_options = options;
+  counting_options.env = counting_env.get();
+  // Close the DB and forget `counting_env` before it is destroyed, also when
+  // an assertion fails, because the test cleanup uses the last options.
+  Defer forget_counting_env([&]() {
+    Close();
+    last_options_ = options;
+  });
+  // The listings before the first WAL record is replayed.
+  int listings_before_replay = -1;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::RecoverLogFiles:BeforeUpdateProtectionInfo:batch",
+      [&](void* /*arg*/) {
+        if (listings_before_replay < 0) {
+          listings_before_replay = counting_fs->dir_listings();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Reopen(counting_options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  // The DBImpl constructor and MaybeUpdateNextFileNumber() each list the DB
+  // directory once. The resolver reuses the second listing.
+  ASSERT_EQ(2, listings_before_replay);
+  ASSERT_EQ(Get("a"), LargeValue(1));
+}
+
+// A read-write open does not look on disk for a blob file that is neither in
+// the MANIFEST nor in the directory listing: no other writer can create it.
+// The record that refers to it is reported as corrupted.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       ReadWriteOpenDoesNotRecheckMissingFile) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+  ASSERT_OK(env_->DeleteFile(BlobFileName(dbname_, *unregistered.begin())));
+
+  auto counting_fs = std::make_shared<CountingFileSystem>(fault_fs_, dbname_);
+  std::unique_ptr<Env> counting_env = NewCompositeEnv(counting_fs);
+  Options counting_options = options;
+  counting_options.env = counting_env.get();
+  // Close the DB and forget `counting_env` before it is destroyed, also when
+  // an assertion fails, because the test cleanup uses the last options.
+  Defer forget_counting_env([&]() {
+    Close();
+    last_options_ = options;
+  });
+  Reopen(counting_options);
+  ASSERT_EQ(0, counting_fs->blob_file_exists_calls());
+  ASSERT_EQ(Get("a"), "NOT_FOUND");
+}
+
+// A read-only open replays the WAL into memory and keeps the files.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ReadOnlyOpen) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  const std::set<uint64_t> unregistered = UnregisteredBlobFiles();
+  ASSERT_EQ(unregistered.size(), 1U);
+  SimulateProcessCrash();
+
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ(Get("a"), LargeValue(1));
+  Close();
+  ASSERT_EQ(BlobFilesOnDisk().count(*unregistered.begin()), 1U);
+
+  Reopen(options);
+  ASSERT_EQ(Get("a"), LargeValue(1));
+}
+
+class DBBlobDirectWriteWalRecoveryReadOnlyTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<bool> {};
+
+// A read-only open of a DB that another DB instance keeps writing. During the
+// read-only replay, the primary writes one more large value. The log reader
+// reads the WAL one block (log::kBlockSize, 32 KB) at a time. The new record
+// goes into a block that the reader has not read yet, so the replay still
+// reads it. With `new_blob_file`, the value goes to a blob file that did not
+// exist when recovery listed the directory. Otherwise it goes to the end of a
+// blob file that the replay has already opened.
+TEST_P(DBBlobDirectWriteWalRecoveryReadOnlyTest, OpenWhilePrimaryWrites) {
+  const bool new_blob_file = GetParam();
+  Options options = GetWalRecoveryOptions();
+  if (new_blob_file) {
+    // Each value fills its blob file, so the next value opens a new file.
+    options.blob_file_size = 1;
+  }
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  // Fill more than one WAL block (log::kBlockSize, 32 KB) with records whose
+  // values are small, so they stay inline.
+  const std::string long_key_suffix(1000, 'k');
+  for (int i = 0; i < 40; ++i) {
+    ASSERT_OK(Put(Key(i) + long_key_suffix, "f"));
+  }
+
+  int records_seen = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::RecoverLogFiles:BeforeUpdateProtectionInfo:batch",
+      [&](void* /*arg*/) {
+        // The second record comes after "a", so the replay has already read
+        // "a" from its blob file.
+        if (++records_seen == 2) {
+          ASSERT_OK(Put("c", LargeValue(3)));
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<DB> read_only_db;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only_db));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_GE(records_seen, 2);
+
+  auto verify = [&](const std::map<std::string, std::string>& expected) {
+    for (const auto& [key, expected_value] : expected) {
+      std::string value;
+      ASSERT_OK(read_only_db->Get(ReadOptions(), key, &value)) << key;
+      ASSERT_EQ(value, expected_value) << key;
+    }
+  };
+  verify({{"a", LargeValue(1)}, {"c", LargeValue(3)}});
+  read_only_db.reset();
+
+  // A second read-only open, after one more write, sees all values.
+  ASSERT_OK(Put("d", LargeValue(4)));
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only_db));
+  verify({{"a", LargeValue(1)}, {"c", LargeValue(3)}, {"d", LargeValue(4)}});
+  read_only_db.reset();
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteWalRecoveryReadOnlyTest,
+                        DBBlobDirectWriteWalRecoveryReadOnlyTest,
+                        ::testing::Bool());
+
+// Replay reads values from more unregistered blob files than the resolver
+// keeps open at the same time (64), so it must close readers on the way.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ManyUnregisteredBlobFiles) {
+  Options options = GetWalRecoveryOptions();
+  // Each value fills its blob file, so every value gets its own file.
+  options.blob_file_size = 1;
+  DestroyAndReopen(options);
+  const int kNumKeys = 100;
+  for (int i = 0; i < kNumKeys; ++i) {
+    ASSERT_OK(Put(Key(i), LargeValue(i)));
+  }
+  ASSERT_GT(UnregisteredBlobFiles().size(), 64U);
+  SimulateProcessCrash();
+
+  // The most readers that were open at the same time.
+  size_t max_open_readers = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobDirectWriteRecoveryResolver::GetReader:OpenReaders", [&](void* arg) {
+        max_open_readers =
+            std::max(max_open_readers, *static_cast<size_t*>(arg));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Reopen(options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(64U, max_open_readers);
+  for (int round = 0; round < 2; ++round) {
+    for (int i = 0; i < kNumKeys; ++i) {
+      ASSERT_EQ(Get(Key(i)), LargeValue(i)) << i;
+    }
+    Reopen(options);
+  }
+}
+
+// WAL replay with a non-default first path for the column family:
+// cf_paths={alt} or db_paths={alt} (first parameter true or false), with or
+// without avoid_flush_during_recovery (second parameter). Recovery must find
+// the unregistered blob files in alt, and keep them there until the WAL that
+// refers to them is obsolete.
+class DBBlobDirectWriteWalRecoveryPathTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<std::tuple<bool, bool>> {
+ protected:
+  std::set<uint64_t> BlobFilesIn(const std::string& dir) {
+    std::vector<std::string> files;
+    EXPECT_OK(env_->GetChildren(dir, &files));
+    std::set<uint64_t> result;
+    for (const auto& file : files) {
+      uint64_t number = 0;
+      FileType type = kWalFile;
+      if (ParseFileName(file, &number, &type) && type == kBlobFile) {
+        result.insert(number);
+      }
+    }
+    return result;
+  }
+};
+
+TEST_P(DBBlobDirectWriteWalRecoveryPathTest, RecoversValuesInFirstPath) {
+  const bool use_cf_paths = std::get<0>(GetParam());
+  const bool avoid_flush_during_recovery = std::get<1>(GetParam());
+  Options options = GetWalRecoveryOptions();
+  options.avoid_flush_during_recovery = avoid_flush_during_recovery;
+  const std::string alt_dir = dbname_ + "_blob_path";
+  // DestroyDB() does not clean this directory, so remove the files that an
+  // earlier test left there.
+  DestroyDir(env_, alt_dir).PermitUncheckedError();
+  if (use_cf_paths) {
+    options.cf_paths = {{alt_dir, std::numeric_limits<uint64_t>::max()}};
+  } else {
+    options.db_paths = {{alt_dir, std::numeric_limits<uint64_t>::max()}};
+  }
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  ASSERT_OK(Put("b", LargeValue(2)));
+  const std::set<uint64_t> replayed_files = BlobFilesIn(alt_dir);
+  ASSERT_FALSE(replayed_files.empty());
+  ASSERT_TRUE(BlobFilesIn(dbname_).empty());
+  SimulateProcessCrash();
+
+  Reopen(options);
+  ASSERT_EQ(Get("a"), LargeValue(1));
+  ASSERT_EQ(Get("b"), LargeValue(2));
+  dbfull()->TEST_DeleteObsoleteFiles();
+  for (uint64_t file_number : replayed_files) {
+    // Without a flush during recovery, the WAL is still live and a second
+    // crash would replay it again, so the file must stay.
+    ASSERT_EQ(BlobFilesIn(alt_dir).count(file_number) > 0,
+              avoid_flush_during_recovery)
+        << file_number;
+  }
+  if (avoid_flush_during_recovery) {
+    ASSERT_OK(Flush());
+    dbfull()->TEST_DeleteObsoleteFiles();
+    for (uint64_t file_number : replayed_files) {
+      ASSERT_EQ(BlobFilesIn(alt_dir).count(file_number), 0U) << file_number;
+    }
+  }
+  ASSERT_TRUE(BlobFilesIn(dbname_).empty());
+
+  Reopen(options);
+  ASSERT_EQ(Get("a"), LargeValue(1));
+  ASSERT_EQ(Get("b"), LargeValue(2));
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteWalRecoveryPathTest,
+                        DBBlobDirectWriteWalRecoveryPathTest,
+                        ::testing::Combine(::testing::Bool(),
+                                           ::testing::Bool()));
+
+// Opens the checkpoint in `checkpoint_dir` read-only and returns the value of
+// `key`, or "NOT_FOUND".
+std::string GetFromCheckpoint(const Options& options,
+                              const std::string& checkpoint_dir,
+                              const std::string& key) {
+  std::unique_ptr<DB> checkpoint_db;
+  Status s = DB::OpenForReadOnly(options, checkpoint_dir, &checkpoint_db);
+  if (!s.ok()) {
+    return "OPEN_FAILED: " + s.ToString();
+  }
+  std::string value;
+  s = checkpoint_db->Get(ReadOptions(), key, &value);
+  if (s.IsNotFound()) {
+    return "NOT_FOUND";
+  }
+  return s.ok() ? value : s.ToString();
+}
+
+// Opens the copy in `checkpoint_dir` with the column families "default" and
+// "other", read-only or read-write, and reads `keys`. Each key is a pair of a
+// column family index (0 or 1) and a user key. Returns one string per key: the
+// value, "NOT_FOUND", or the error. If the open fails, returns one string with
+// the error.
+std::vector<std::string> GetFromTwoColumnFamilyCopy(
+    const Options& options, const std::string& checkpoint_dir, bool read_only,
+    const std::vector<std::pair<int, std::string>>& keys) {
+  std::vector<ColumnFamilyDescriptor> column_families = {
+      {kDefaultColumnFamilyName, options}, {"other", options}};
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> copy;
+  Status s = read_only ? DB::OpenForReadOnly(options, checkpoint_dir,
+                                             column_families, &handles, &copy)
+                       : DB::Open(options, checkpoint_dir, column_families,
+                                  &handles, &copy);
+  if (!s.ok()) {
+    return {"OPEN_FAILED: " + s.ToString()};
+  }
+  std::vector<std::string> results;
+  for (const auto& [cf_index, key] : keys) {
+    std::string value;
+    s = copy->Get(ReadOptions(), handles[cf_index], key, &value);
+    results.push_back(s.IsNotFound() ? "NOT_FOUND"
+                                     : (s.ok() ? value : s.ToString()));
+  }
+  for (ColumnFamilyHandle* handle : handles) {
+    s = copy->DestroyColumnFamilyHandle(handle);
+    if (!s.ok()) {
+      results.push_back("CLOSE_FAILED: " + s.ToString());
+    }
+  }
+  return results;
+}
+
+// Checks a checkpoint of a DB with the column families "default" and "other":
+// the copy opens read-only and read-write, with blob direct write on and off,
+// and `keys` have the `expected` results (see GetFromTwoColumnFamilyCopy()).
+void VerifyTwoColumnFamilyCopy(
+    const Options& options, const std::string& checkpoint_dir,
+    const std::vector<std::pair<int, std::string>>& keys,
+    const std::vector<std::string>& expected) {
+  for (bool blob_direct_write : {true, false}) {
+    for (bool read_only : {true, false}) {
+      SCOPED_TRACE("blob_direct_write=" + std::to_string(blob_direct_write) +
+                   " read_only=" + std::to_string(read_only));
+      Options copy_options = options;
+      copy_options.enable_blob_direct_write = blob_direct_write;
+      ASSERT_EQ(GetFromTwoColumnFamilyCopy(copy_options, checkpoint_dir,
+                                           read_only, keys),
+                expected);
+    }
+  }
+}
+
+// The scenario of a checkpoint without a flush request after WAL replay
+// without a flush: two column families use blob direct write, the reopen sets
+// avoid_flush_during_recovery, and only "other" is flushed before the
+// checkpoint. The replayed value of "a" is in a blob file that the MANIFEST
+// does not have. The checkpoint flushes all column families even without a
+// flush request (log_size_for_flush is UINT64_MAX), so the copy has every
+// value and opens with blob direct write on and off.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointAfterReplayWithoutFlush) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", LargeValue(1)));
+  ASSERT_OK(Put(1, "x", LargeValue(2)));
+  SimulateProcessCrash();
+
+  options.avoid_flush_during_recovery = true;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_FALSE(UnregisteredBlobFiles().empty());
+  ASSERT_OK(Flush(1));
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(
+      checkpoint_dir,
+      /*log_size_for_flush=*/std::numeric_limits<uint64_t>::max()));
+  VerifyTwoColumnFamilyCopy(checkpoint_options, checkpoint_dir,
+                            {{0, "a"}, {1, "x"}},
+                            {LargeValue(1), LargeValue(2)});
+}
+
+// Known limitation: the reopen turns blob direct write off, so no column
+// family uses it and the checkpoint works as without blob direct write. WAL
+// replay without a flush keeps the unregistered blob file, and the MANIFEST
+// does not have it. A checkpoint without a flush copies the WAL but not that
+// file, and the copy's WAL recovery handles the record by wal_recovery_mode:
+// with kPointInTimeRecovery it stops replay there, and the value is lost in
+// the copy. A checkpoint with a flush writes the value into the copied files.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       CheckpointAfterReplayWithBlobDirectWriteOff) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  ASSERT_EQ(UnregisteredBlobFiles().size(), 1U);
+  SimulateProcessCrash();
+
+  options.avoid_flush_during_recovery = true;
+  options.enable_blob_direct_write = false;
+  Reopen(options);
+  ASSERT_EQ(UnregisteredBlobFiles().size(), 1U);
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  ASSERT_OK(checkpoint->CreateCheckpoint(
+      checkpoint_dir,
+      /*log_size_for_flush=*/std::numeric_limits<uint64_t>::max()));
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            "NOT_FOUND");
+
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir,
+                                         /*log_size_for_flush=*/0));
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+}
+
+// A read-only open with blob direct write cannot flush the data that it
+// replayed from the WALs, so a checkpoint returns NotSupported, with or
+// without a flush request (log_size_for_flush 0 or UINT64_MAX). When the
+// read-only open turns both blob options off, the checkpoint works as without
+// blob direct write and the value is lost in the copy (the known limitation
+// of CheckpointAfterReplayWithBlobDirectWriteOff). After a read-write open
+// flushed the replayed data, a read-only open has nothing to flush, and its
+// checkpoint has the value.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointAfterReadOnlyReplay) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  ASSERT_EQ(UnregisteredBlobFiles().size(), 1U);
+  SimulateProcessCrash();
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  for (bool blob_options_off : {false, true}) {
+    SCOPED_TRACE("blob_options_off=" + std::to_string(blob_options_off));
+    Options read_only_options = options;
+    if (blob_options_off) {
+      read_only_options.enable_blob_files = false;
+      read_only_options.enable_blob_direct_write = false;
+    }
+    ASSERT_OK(ReadOnlyReopen(read_only_options));
+    ASSERT_EQ(Get("a"), LargeValue(1));
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    for (uint64_t log_size_for_flush :
+         {std::numeric_limits<uint64_t>::max(), uint64_t{0}}) {
+      SCOPED_TRACE("log_size_for_flush=" + std::to_string(log_size_for_flush));
+      ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+      Status s =
+          checkpoint->CreateCheckpoint(checkpoint_dir, log_size_for_flush);
+      if (blob_options_off) {
+        ASSERT_OK(s);
+        ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+                  "NOT_FOUND");
+      } else {
+        ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+        ASSERT_TRUE(env_->FileExists(checkpoint_dir).IsNotFound());
+      }
+    }
+  }
+
+  Reopen(options);
+  Close();
+  ASSERT_OK(ReadOnlyReopen(options));
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  ASSERT_OK(checkpoint->CreateCheckpoint(
+      checkpoint_dir,
+      /*log_size_for_flush=*/std::numeric_limits<uint64_t>::max()));
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+}
+
+// A secondary instance cannot flush, so its checkpoint works only while its
+// memtables are empty: the copy then has every flushed value. Once the
+// secondary has read a write from the primary's WAL into a memtable, the copy
+// would miss that write, so the call returns NotSupported and leaves no
+// checkpoint.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointOfSecondary) {
+  Options options = GetWalRecoveryOptions();
+  // A secondary instance needs max_open_files=-1.
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  ASSERT_OK(Flush());
+
+  const std::string secondary_path = dbname_ + "_secondary";
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options copy_options = options;
+  copy_options.env = env_;
+  // With max_open_files=-1, a read-only open of this copy uses CompactedDBImpl,
+  // which cannot read values from blob files.
+  copy_options.max_open_files = 100;
+  ASSERT_OK(DestroyDB(checkpoint_dir, copy_options));
+  Defer destroy_copies([&]() {
+    EXPECT_OK(DestroyDB(checkpoint_dir, copy_options));
+    DestroyDir(env_, secondary_path).PermitUncheckedError();
+  });
+  std::unique_ptr<DB> secondary;
+  ASSERT_OK(DB::OpenAsSecondary(options, dbname_, secondary_path, &secondary));
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(secondary.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+
+  // Nothing in the memtables.
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  ASSERT_EQ(GetFromCheckpoint(copy_options, checkpoint_dir, "a"),
+            LargeValue(1));
+  ASSERT_OK(DestroyDB(checkpoint_dir, copy_options));
+
+  // The secondary reads "b" from the primary's WAL.
+  ASSERT_OK(Put("b", "b"));
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  std::string value;
+  ASSERT_OK(secondary->Get(ReadOptions(), "b", &value));
+  ASSERT_EQ(value, "b");
+  for (uint64_t log_size_for_flush :
+       {std::numeric_limits<uint64_t>::max(), uint64_t{0}}) {
+    SCOPED_TRACE("log_size_for_flush=" + std::to_string(log_size_for_flush));
+    const Status s =
+        checkpoint->CreateCheckpoint(checkpoint_dir, log_size_for_flush);
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+    // Other calls on a secondary return NotSupported too. Check that this one
+    // is about the data in the memtables.
+    ASSERT_NE(s.ToString().find("cannot flush the data"), std::string::npos)
+        << s.ToString();
+    ASSERT_TRUE(env_->FileExists(checkpoint_dir).IsNotFound());
+  }
+  checkpoint.reset();
+  secondary.reset();
+}
+
+// A checkpoint of a read-only DB copies no WAL, also with allow_2pc, as a
+// read-only checkpoint without blob direct write copies none. A read-only DB
+// cannot tell which WAL is complete, and a primary that still writes can
+// extend a WAL. The copy opens and has every flushed value.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ReadOnlyCheckpointCopiesNoWal) {
+  Options options = GetWalRecoveryOptions();
+  options.allow_2pc = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  ASSERT_OK(Flush());
+  Close();
+
+  ASSERT_OK(ReadOnlyReopen(options));
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(
+      checkpoint_dir,
+      /*log_size_for_flush=*/std::numeric_limits<uint64_t>::max()));
+  Close();
+
+  std::vector<std::string> files;
+  ASSERT_OK(env_->GetChildren(checkpoint_dir, &files));
+  for (const std::string& file : files) {
+    uint64_t number = 0;
+    FileType type = kTableFile;
+    ASSERT_FALSE(ParseFileName(file, &number, &type) && type == kWalFile)
+        << file;
+  }
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+}
+
+// A checkpoint in a DB with two column families that use blob direct write,
+// without atomic_flush. A write ("w") runs after the checkpoint's flush
+// switched the memtables, so its value goes into a new active blob file and
+// its record into a new WAL. The checkpoint flushes all column families at one
+// point and copies no WAL, so every write made before the checkpoint is in the
+// copy and "w" is not.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       CheckpointFlushIsAtomicWithBlobDirectWrite) {
+  Options options = GetWalRecoveryOptions();
+  ASSERT_FALSE(options.atomic_flush);
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", LargeValue(1)));
+  ASSERT_OK(Put(1, "x", LargeValue(2)));
+
+  bool written = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AtomicFlushMemTables:AfterScheduleFlush", [&](void* /*arg*/) {
+        if (written) {
+          return;
+        }
+        written = true;
+        EXPECT_OK(db_->Put(WriteOptions(), handles_[0], "w", LargeValue(3)));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(
+      checkpoint_dir,
+      /*log_size_for_flush=*/std::numeric_limits<uint64_t>::max()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(written);
+  ASSERT_EQ(Get(0, "w"), LargeValue(3));
+
+  VerifyTwoColumnFamilyCopy(checkpoint_options, checkpoint_dir,
+                            {{0, "a"}, {1, "x"}, {0, "w"}},
+                            {LargeValue(1), LargeValue(2), "NOT_FOUND"});
+}
+
+// The checkpoint takes its files and MANIFEST size when its atomic flush
+// installs. After that, a write ("w") goes to the first column family, and a
+// flush of the second column family installs a write ("y") that comes after
+// "w". That flush is not in the copy: a copy that had "y" without "w" would
+// not be the DB at one point in time.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       CheckpointIgnoresFlushAfterAtomicFlush) {
+  Options options = GetWalRecoveryOptions();
+  ASSERT_FALSE(options.atomic_flush);
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", LargeValue(1)));
+  ASSERT_OK(Put(1, "x", LargeValue(2)));
+
+  bool raced = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush",
+      [&](void* /*arg*/) {
+        if (raced) {
+          return;
+        }
+        raced = true;
+        EXPECT_OK(db_->Put(WriteOptions(), handles_[0], "w", LargeValue(3)));
+        EXPECT_OK(db_->Put(WriteOptions(), handles_[1], "y", "small"));
+        EXPECT_OK(db_->Flush(FlushOptions(), handles_[1]));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir,
+                                         /*log_size_for_flush=*/0));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(raced);
+  ASSERT_EQ(Get(1, "y"), "small");
+
+  VerifyTwoColumnFamilyCopy(
+      checkpoint_options, checkpoint_dir,
+      {{0, "a"}, {1, "x"}, {0, "w"}, {1, "y"}},
+      {LargeValue(1), LargeValue(2), "NOT_FOUND", "NOT_FOUND"});
+}
+
+// If other flush jobs keep taking the memtables of the checkpoint's flush, the
+// checkpoint flushes again at most 10 times, then returns Busy and creates no
+// copy. The test clears the capture after each flush to act as if that
+// happened.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointReturnsBusyAfterTenFlushes) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+
+  int flushes = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush", [&](void* arg) {
+        ++flushes;
+        *static_cast<bool*>(arg) = false;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  Status s = checkpoint->CreateCheckpoint(checkpoint_dir);
+  ASSERT_TRUE(s.IsBusy()) << s.ToString();
+  ASSERT_EQ(flushes, 10);
+  ASSERT_TRUE(env_->FileExists(checkpoint_dir).IsNotFound());
+
+  // Without the injected loss, the next checkpoint succeeds.
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+}
+
+// Another flush job flushes memtables of the checkpoint's atomic flush together
+// with a later memtable. The checkpoint must not take the files then: the
+// copy would have a later write without an earlier one. The test holds the
+// checkpoint's flush job before it picks its memtables (at the sync of closed
+// WALs, which runs without the DB mutex and is the first one after the
+// checkpoint starts), writes "w1" and then
+// "w2" after the memtable switch, and flushes the column family of "w2" in
+// another job. The copy must have both or neither.
+// - Parameter false: both column families have data at the checkpoint.
+// - Parameter true: "other" is empty at the checkpoint, so the atomic flush
+//   does not switch it.
+class DBBlobDirectWriteCheckpointRaceTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<bool> {};
+
+TEST_P(DBBlobDirectWriteCheckpointRaceTest,
+       OtherFlushTakesCheckpointMemtables) {
+  const bool other_empty = GetParam();
+  Options options = GetWalRecoveryOptions();
+  ASSERT_FALSE(options.atomic_flush);
+  options.max_background_flushes = 2;
+  // The other flush adds a memtable while the checkpoint's memtables are not
+  // flushed yet; it must not wait for a write stall.
+  options.max_write_buffer_number = 4;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", LargeValue(1)));
+  if (!other_empty) {
+    ASSERT_OK(Put(1, "x", LargeValue(2)));
+  }
+  // "w1" goes to the column family that the other flush does not flush, and
+  // "w2" to the one it flushes.
+  const int w1_cf = other_empty ? 0 : 1;
+  const int w2_cf = other_empty ? 1 : 0;
+
+  TestEvent release_checkpoint_flush;
+  std::atomic<bool> held{false};
+  std::atomic<bool> raced{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+        if (!held.exchange(true)) {
+          EXPECT_TRUE(release_checkpoint_flush.Wait());
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AtomicFlushMemTables:AfterScheduleFlush", [&](void* /*arg*/) {
+        if (raced.exchange(true)) {
+          return;
+        }
+        EXPECT_OK(db_->Put(WriteOptions(), handles_[w1_cf], "w1", "1"));
+        EXPECT_OK(db_->Put(WriteOptions(), handles_[w2_cf], "w2", "2"));
+        port::Thread flusher([&]() {
+          FlushOptions flush_options;
+          flush_options.allow_write_stall = true;
+          EXPECT_OK(db_->Flush(flush_options, handles_[w2_cf]));
+        });
+        flusher.join();
+        release_checkpoint_flush.Set();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(raced);
+
+  const std::vector<std::string> results = GetFromTwoColumnFamilyCopy(
+      checkpoint_options, checkpoint_dir, /*read_only=*/true,
+      {{0, "a"}, {w1_cf, "w1"}, {w2_cf, "w2"}});
+  ASSERT_EQ(results.size(), 3U) << results[0];
+  ASSERT_EQ(results[0], LargeValue(1));
+  // Point in time: "w2" was written after "w1", so the copy cannot have "w2"
+  // without "w1". The checkpoint flushes again after the race, and that
+  // flush includes both.
+  ASSERT_TRUE(held);
+  ASSERT_EQ(results[1], "1") << "w2=" << results[2];
+  ASSERT_EQ(results[2], "2");
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteCheckpointRaceTest,
+                        DBBlobDirectWriteCheckpointRaceTest, ::testing::Bool());
+
+// An IngestExternalFile() or DeleteFilesInRange() installs between the
+// checkpoint's memtable switch and its capture. A write "b" runs before it, in
+// the same window, and is still in a memtable. The copy must not have the
+// ingested "c" (or miss the deleted "d") without "b". The test holds the
+// checkpoint's flush job at the sync of closed WALs, as
+// OtherFlushTakesCheckpointMemtables does. Parameter: false = ingestion, true
+// = DeleteFilesInRange().
+class DBBlobDirectWriteCheckpointInstallTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<bool> {};
+
+TEST_P(DBBlobDirectWriteCheckpointInstallTest, InstallAfterSwitchRetries) {
+  const bool delete_files = GetParam();
+  Options options = GetWalRecoveryOptions();
+  options.max_write_buffer_number = 4;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  // "d" is in its own file below L0, which DeleteFilesInRange() can delete
+  // (it does not delete L0 files).
+  ASSERT_OK(Put("d", "d"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+  ASSERT_OK(Put("a", LargeValue(1)));
+
+  const std::string sst_path = dbname_ + "_ingest.sst";
+  if (!delete_files) {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(sst_path));
+    ASSERT_OK(writer.Put("c", "c"));
+    ASSERT_OK(writer.Finish());
+  }
+
+  TestEvent release_checkpoint_flush;
+  std::atomic<bool> held{false};
+  std::atomic<bool> raced{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+        if (!held.exchange(true)) {
+          EXPECT_TRUE(release_checkpoint_flush.Wait());
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AtomicFlushMemTables:AfterScheduleFlush", [&](void* /*arg*/) {
+        if (raced.exchange(true)) {
+          return;
+        }
+        EXPECT_OK(db_->Put(WriteOptions(), "b", "b"));
+        if (delete_files) {
+          Slice begin("d");
+          Slice end("d");
+          EXPECT_OK(DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(),
+                                       &begin, &end));
+        } else {
+          IngestExternalFileOptions ingest_options;
+          EXPECT_OK(db_->IngestExternalFile({sst_path}, ingest_options));
+        }
+        release_checkpoint_flush.Set();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(raced);
+  ASSERT_TRUE(held);
+
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+  // The checkpoint flushes again after the install, and that flush has "b".
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "b"), "b");
+  if (delete_files) {
+    ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "d"),
+              "NOT_FOUND");
+  } else {
+    ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "c"), "c");
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteCheckpointInstallTest,
+                        DBBlobDirectWriteCheckpointInstallTest,
+                        ::testing::Bool());
+
+// A column family drop or create after the checkpoint's capture, while the
+// checkpoint thread waits to list the files, must not change the copy: the
+// copy is the DB at the capture. So the dropped column family is still in the
+// copy, with its files, and the created one is in neither the copied MANIFEST
+// nor the copied OPTIONS file. The copy opens with the column families of its
+// OPTIONS file and has the dropped column family's value.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ColumnFamilyChangeAfterCapture) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"dropped"}, options);
+  ASSERT_OK(Put(1, "x", LargeValue(2)));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put("a", LargeValue(1)));
+
+  ColumnFamilyHandle* created = nullptr;
+  std::atomic<bool> changed{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush",
+      [&](void* /*arg*/) {
+        if (changed.exchange(true)) {
+          return;
+        }
+        EXPECT_OK(db_->DropColumnFamily(handles_[1]));
+        EXPECT_OK(db_->CreateColumnFamily(options, "created", &created));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(changed);
+  ASSERT_NE(created, nullptr);
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(created));
+
+  DBOptions copy_db_options;
+  std::vector<ColumnFamilyDescriptor> copy_cfs;
+  ConfigOptions config_options;
+  config_options.env = env_;
+  ASSERT_OK(LoadLatestOptions(config_options, checkpoint_dir, &copy_db_options,
+                              &copy_cfs));
+  std::vector<std::string> names;
+  for (const ColumnFamilyDescriptor& cf : copy_cfs) {
+    names.push_back(cf.name);
+  }
+  ASSERT_EQ(names,
+            (std::vector<std::string>{kDefaultColumnFamilyName, "dropped"}));
+  copy_db_options.env = env_;
+  std::vector<ColumnFamilyHandle*> copy_handles;
+  std::unique_ptr<DB> copy;
+  ASSERT_OK(DB::OpenForReadOnly(copy_db_options, checkpoint_dir, copy_cfs,
+                                &copy_handles, &copy));
+  std::string value;
+  ASSERT_OK(copy->Get(ReadOptions(), copy_handles[0], "a", &value));
+  ASSERT_EQ(value, LargeValue(1));
+  ASSERT_OK(copy->Get(ReadOptions(), copy_handles[1], "x", &value));
+  ASSERT_EQ(value, LargeValue(2));
+  for (ColumnFamilyHandle* handle : copy_handles) {
+    ASSERT_OK(copy->DestroyColumnFamilyHandle(handle));
+  }
+}
+
+// A subset checkpoint generates its own OPTIONS file. It must list the
+// captured column families, as the copied MANIFEST does: an included column
+// family dropped after the capture is still in the copy, with its files, so
+// the copy opens read-write with the column families of its OPTIONS file.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, SubsetCheckpointDropAfterCapture) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"inc", "exc"}, options);
+  ASSERT_OK(Put(1, "x", LargeValue(2)));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put(2, "y", "y"));
+  ASSERT_OK(Put("a", LargeValue(1)));
+
+  std::atomic<bool> dropped{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush",
+      [&](void* /*arg*/) {
+        if (!dropped.exchange(true)) {
+          EXPECT_OK(db_->DropColumnFamily(handles_[1]));
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  std::unique_ptr<CheckpointEngine> engine;
+  ASSERT_OK(CheckpointEngine::Open(CheckpointEngineOptions(), &engine));
+  CreateCheckpointOptions create_options;
+  create_options.column_families = {handles_[1]};
+  ASSERT_OK(engine->CreateCheckpoint(db_.get(), checkpoint_dir,
+                                     /*sequence_number_ptr=*/nullptr,
+                                     create_options));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(dropped);
+
+  DBOptions copy_db_options;
+  std::vector<ColumnFamilyDescriptor> copy_cfs;
+  ConfigOptions config_options;
+  config_options.env = env_;
+  ASSERT_OK(LoadLatestOptions(config_options, checkpoint_dir, &copy_db_options,
+                              &copy_cfs));
+  std::vector<std::string> names;
+  for (const ColumnFamilyDescriptor& cf : copy_cfs) {
+    names.push_back(cf.name);
+  }
+  ASSERT_EQ(names, (std::vector<std::string>{kDefaultColumnFamilyName, "inc"}));
+  copy_db_options.env = env_;
+  std::vector<ColumnFamilyHandle*> copy_handles;
+  std::unique_ptr<DB> copy;
+  ASSERT_OK(DB::Open(copy_db_options, checkpoint_dir, copy_cfs, &copy_handles,
+                     &copy));
+  std::string value;
+  ASSERT_OK(copy->Get(ReadOptions(), copy_handles[0], "a", &value));
+  ASSERT_EQ(value, LargeValue(1));
+  ASSERT_OK(copy->Get(ReadOptions(), copy_handles[1], "x", &value));
+  ASSERT_EQ(value, LargeValue(2));
+  for (ColumnFamilyHandle* handle : copy_handles) {
+    ASSERT_OK(copy->DestroyColumnFamilyHandle(handle));
+  }
+}
+
+// A column family drop between the checkpoint's memtable switch and its
+// capture also makes the checkpoint flush again. Otherwise the copy would miss
+// the dropped column family while it also misses "b", a write made before the
+// drop. The test holds the checkpoint's flush job at the sync of closed WALs,
+// as InstallAfterSwitchRetries does.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, DropColumnFamilyAfterSwitchRetries) {
+  Options options = GetWalRecoveryOptions();
+  options.max_write_buffer_number = 4;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"dropped"}, options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+
+  TestEvent release_checkpoint_flush;
+  std::atomic<bool> held{false};
+  std::atomic<bool> raced{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+        if (!held.exchange(true)) {
+          EXPECT_TRUE(release_checkpoint_flush.Wait());
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AtomicFlushMemTables:AfterScheduleFlush", [&](void* /*arg*/) {
+        if (raced.exchange(true)) {
+          return;
+        }
+        EXPECT_OK(db_->Put(WriteOptions(), "b", "b"));
+        EXPECT_OK(db_->DropColumnFamily(handles_[1]));
+        release_checkpoint_flush.Set();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(raced);
+  ASSERT_TRUE(held);
+
+  // The copy is taken after the drop, so it also has "b".
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "b"), "b");
+}
+
+// As InstallAfterSwitchRetries, but the checkpoint's flush leads the MANIFEST
+// batch that also holds the other change's edit. The flush then installs both
+// edits and captures the files before the other thread returns from
+// LogAndApply(). The test holds a compaction at its MANIFEST write, so that
+// the checkpoint's flush edit and then the other edit queue behind it.
+// Parameter: the change (an ingestion, a DeleteFilesInRange(), or a
+// CreateColumnFamilyWithImport()).
+enum class BatchedChange { kIngest, kDeleteRange, kImport };
+
+class DBBlobDirectWriteCheckpointBatchTest
+    : public DBBlobDirectWriteWalRecoveryTest,
+      public testing::WithParamInterface<BatchedChange> {};
+
+TEST_P(DBBlobDirectWriteCheckpointBatchTest, InstallInSameManifestBatch) {
+  const BatchedChange change = GetParam();
+  Options options = GetWalRecoveryOptions();
+  options.max_write_buffer_number = 4;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("d", "d"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+  // "e" is in an L0 file that the held compaction moves down.
+  ASSERT_OK(Put("e", "e"));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  std::string e_file;
+  for (const LiveFileMetaData& meta : live) {
+    if (meta.level == 0) {
+      e_file = meta.name;
+    }
+  }
+  ASSERT_FALSE(e_file.empty());
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+
+  // Prepare the ingestion now: the prepare writes the MANIFEST to reserve
+  // file numbers, so only the commit queues behind the held compaction.
+  std::unique_ptr<FileIngestionHandle> ingestion;
+  if (change == BatchedChange::kIngest) {
+    const std::string sst_path = dbname_ + "_ingest.sst";
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(sst_path));
+    ASSERT_OK(writer.Put("c", "c"));
+    ASSERT_OK(writer.Finish());
+    ASSERT_OK(db_->PrepareFileIngestion(db_->DefaultColumnFamily(), {sst_path},
+                                        IngestExternalFileOptions(),
+                                        &ingestion));
+  }
+  // The import source: column family "source" with "i", exported.
+  std::unique_ptr<ExportImportFilesMetaData> export_metadata;
+  const std::string export_dir = dbname_ + "_export";
+  DestroyDir(env_, export_dir).PermitUncheckedError();
+  Defer destroy_export(
+      [&]() { DestroyDir(env_, export_dir).PermitUncheckedError(); });
+  if (change == BatchedChange::kImport) {
+    ColumnFamilyHandle* source = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(options, "source", &source));
+    ASSERT_OK(db_->Put(WriteOptions(), source, "i", "i"));
+    ASSERT_OK(db_->Flush(FlushOptions(), source));
+    ExportImportFilesMetaData* raw_metadata = nullptr;
+    ASSERT_OK(
+        checkpoint->ExportColumnFamily(source, export_dir, &raw_metadata));
+    export_metadata.reset(raw_metadata);
+    ASSERT_OK(db_->DropColumnFamily(source));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(source));
+  }
+
+  // Once armed: the 1st MANIFEST writer (the compaction) is held at its
+  // MANIFEST write, and the 2nd writer (the checkpoint's flush) and the 3rd
+  // (the other change) queue behind it.
+  std::atomic<bool> armed{false};
+  TestEvent blocker_held;
+  TestEvent release_blocker;
+  TestEvent checkpoint_queued;
+  TestEvent other_queued;
+  TestEvent import_ready;
+  TestEvent import_go;
+  std::atomic<int> manifest_writes{0};
+  std::atomic<int> queued_writers{0};
+  // Set right before the other change's LogAndApply() that commits its files.
+  std::atomic<bool> other_committing{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void* /*arg*/) { other_committing = true; });
+  // The import creates its column family and reserves file numbers (each a
+  // MANIFEST write) before this point; it waits here until it may commit.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CreateColumnFamilyWithImport:BeforeInstall", [&](void* /*arg*/) {
+        import_ready.Set();
+        EXPECT_TRUE(import_go.Wait());
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void* /*arg*/) {
+        if (armed && manifest_writes.fetch_add(1) == 0) {
+          blocker_held.Set();
+          EXPECT_TRUE(release_blocker.Wait());
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        if (!armed) {
+          return;
+        }
+        const int n = queued_writers.fetch_add(1);
+        if (n == 1) {
+          checkpoint_queued.Set();
+        } else if (n >= 2 && other_committing) {
+          other_queued.Set();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Status other_s;
+  ColumnFamilyHandle* imported = nullptr;
+  port::Thread import_thread;
+  if (change == BatchedChange::kImport) {
+    import_thread = port::Thread([&]() {
+      other_s = db_->CreateColumnFamilyWithImport(options, "imported",
+                                                  ImportColumnFamilyOptions(),
+                                                  *export_metadata, &imported);
+    });
+    ASSERT_TRUE(import_ready.Wait());
+  }
+
+  armed = true;
+  Status compaction_s;
+  port::Thread compaction_thread([&]() {
+    compaction_s = db_->CompactFiles(CompactionOptions(), {e_file},
+                                     /*output_level=*/1);
+  });
+  ASSERT_TRUE(blocker_held.Wait());
+  ASSERT_OK(Put("a", LargeValue(1)));
+  Status checkpoint_s;
+  port::Thread checkpoint_thread(
+      [&]() { checkpoint_s = checkpoint->CreateCheckpoint(checkpoint_dir); });
+  ASSERT_TRUE(checkpoint_queued.Wait());
+  // "b" goes to the memtable after the checkpoint's switch.
+  ASSERT_OK(Put("b", "b"));
+  port::Thread other_thread;
+  switch (change) {
+    case BatchedChange::kIngest:
+      other_thread = port::Thread([&]() {
+        other_s = db_->CommitFileIngestionHandle(std::move(ingestion));
+      });
+      break;
+    case BatchedChange::kDeleteRange:
+      // DeleteFilesInRange() writes the MANIFEST once.
+      other_committing = true;
+      other_thread = port::Thread([&]() {
+        Slice begin("d");
+        Slice end("d");
+        other_s = DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(),
+                                     &begin, &end);
+      });
+      break;
+    case BatchedChange::kImport:
+      // The import's next MANIFEST write commits its files.
+      other_committing = true;
+      import_go.Set();
+      break;
+  }
+  ASSERT_TRUE(other_queued.Wait());
+  release_blocker.Set();
+  compaction_thread.join();
+  checkpoint_thread.join();
+  if (other_thread.joinable()) {
+    other_thread.join();
+  }
+  if (import_thread.joinable()) {
+    import_thread.join();
+  }
+  ASSERT_OK(compaction_s);
+  ASSERT_OK(checkpoint_s);
+  ASSERT_OK(other_s);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  if (imported != nullptr) {
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(imported));
+  }
+
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+  // The copy has the change from after the switch only together with "b".
+  bool has_change = false;
+  switch (change) {
+    case BatchedChange::kIngest:
+      has_change =
+          GetFromCheckpoint(checkpoint_options, checkpoint_dir, "c") == "c";
+      break;
+    case BatchedChange::kDeleteRange:
+      has_change = GetFromCheckpoint(checkpoint_options, checkpoint_dir, "d") ==
+                   "NOT_FOUND";
+      break;
+    case BatchedChange::kImport: {
+      std::vector<std::string> names;
+      ASSERT_OK(
+          DB::ListColumnFamilies(checkpoint_options, checkpoint_dir, &names));
+      has_change =
+          std::find(names.begin(), names.end(), "imported") != names.end();
+      break;
+    }
+  }
+  ASSERT_TRUE(has_change);
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "b"), "b");
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWriteCheckpointBatchTest,
+                        DBBlobDirectWriteCheckpointBatchTest,
+                        ::testing::Values(BatchedChange::kIngest,
+                                          BatchedChange::kDeleteRange,
+                                          BatchedChange::kImport));
+
+// The checkpoint's forced flush does not wait for a write stall to end, like
+// the flushes of error recovery and ingestion. Two L0 files reach
+// level0_slowdown_writes_trigger, and the compaction that would remove them is
+// held, so one more L0 file would slow writes down. The checkpoint must not
+// reach the stall wait in WaitUntilFlushWouldNotStallWrites(). If it does, the
+// test releases the compaction so that it does not hang, and fails.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointFlushIgnoresWriteStall) {
+  Options options = GetWalRecoveryOptions();
+  options.level0_file_num_compaction_trigger = 2;
+  options.level0_slowdown_writes_trigger = 2;
+  options.level0_stop_writes_trigger = 10;
+  DestroyAndReopen(options);
+
+  TestEvent release_compaction;
+  std::atomic<bool> stall_wait{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BackgroundCallCompaction:0",
+      [&](void* /*arg*/) { EXPECT_TRUE(release_compaction.Wait()); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait",
+      [&](void* /*arg*/) {
+        stall_wait = true;
+        release_compaction.Set();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([&]() {
+    release_compaction.Set();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(Put("x", "x"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("y", "y"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(NumTableFilesAtLevel(0), 2);
+  ASSERT_OK(Put("a", LargeValue(1)));
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir,
+                                         /*log_size_for_flush=*/UINT64_MAX));
+  ASSERT_FALSE(stall_wait);
+  release_compaction.Set();
+  ASSERT_EQ(GetFromCheckpoint(checkpoint_options, checkpoint_dir, "a"),
+            LargeValue(1));
+}
+
+// A background error stopped the DB, so no flush can run. When every value is
+// already in the files, a checkpoint and a backup still work, as they do
+// without blob direct write when no flush is asked for: the files are captured
+// although the forced flush returns the background error. When a memtable has
+// data, its value is in a blob file that is not in the MANIFEST, so the call
+// must return the error and leave no checkpoint.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointAndBackupOfStoppedDB) {
+  for (bool unflushed_data : {false, true}) {
+    SCOPED_TRACE("unflushed_data=" + std::to_string(unflushed_data));
+    Options options = GetWalRecoveryOptions();
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", LargeValue(1)));
+    ASSERT_OK(Flush());
+    if (unflushed_data) {
+      ASSERT_OK(Put("b", LargeValue(2)));
+    }
+    dbfull()->TEST_SetBGError(IOStatus::IOError("injected background error"),
+                              BackgroundErrorReason::kFlush);
+    ASSERT_NOK(dbfull()->TEST_GetBGError());
+
+    const std::string checkpoint_dir = dbname_ + "_checkpoint";
+    const std::string backup_dir = dbname_ + "_backup";
+    const std::string restore_dir = dbname_ + "_restore";
+    Options copy_options = options;
+    copy_options.env = env_;
+    ASSERT_OK(DestroyDB(checkpoint_dir, copy_options));
+    Defer destroy_copies([&]() {
+      EXPECT_OK(DestroyDB(checkpoint_dir, copy_options));
+      EXPECT_OK(DestroyDB(restore_dir, copy_options));
+      DestroyDir(env_, backup_dir).PermitUncheckedError();
+    });
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    const Status checkpoint_s = checkpoint->CreateCheckpoint(
+        checkpoint_dir,
+        /*log_size_for_flush=*/std::numeric_limits<uint64_t>::max());
+
+    BackupEngineOptions backup_options(backup_dir, env_);
+    backup_options.destroy_old_data = true;
+    BackupEngine* raw_backup_engine = nullptr;
+    ASSERT_OK(BackupEngine::Open(env_, backup_options, &raw_backup_engine));
+    std::unique_ptr<BackupEngine> backup_engine(raw_backup_engine);
+    const Status backup_s = backup_engine->CreateNewBackup(
+        db_.get(), /*flush_before_backup=*/false);
+
+    if (unflushed_data) {
+      ASSERT_TRUE(checkpoint_s.IsIOError()) << checkpoint_s.ToString();
+      ASSERT_TRUE(env_->FileExists(checkpoint_dir).IsNotFound());
+      ASSERT_TRUE(backup_s.IsIOError()) << backup_s.ToString();
+    } else {
+      ASSERT_OK(checkpoint_s);
+      ASSERT_EQ(GetFromCheckpoint(copy_options, checkpoint_dir, "a"),
+                LargeValue(1));
+      ASSERT_OK(backup_s);
+      ASSERT_OK(
+          backup_engine->RestoreDBFromLatestBackup(restore_dir, restore_dir));
+      ASSERT_EQ(GetFromCheckpoint(copy_options, restore_dir, "a"),
+                LargeValue(1));
+    }
+  }
+}
+
+// A LiveFilesPinRequest keeps the files that GetLiveFilesStorageInfo() lists.
+// With blob direct write, the listed files come from the Version captured at
+// the checkpoint's flush, which can be older than the current Version. The
+// test compacts the captured table files away after the capture, before the
+// listing, so only the pin keeps them on disk after the call returns.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, PinRequestHoldsCapturedFiles) {
+  Options options = GetWalRecoveryOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", LargeValue(1)));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", LargeValue(2)));
+
+  bool compacted = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush",
+      [&](void* /*arg*/) {
+        if (compacted) {
+          return;
+        }
+        compacted = true;
+        CompactRangeOptions cro;
+        cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+        ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> infos;
+  Cleanable pin;
+  std::set<std::string> pinned_paths;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_->GetLiveFilesStorageInfo(opts, &infos));
+    ASSERT_TRUE(pin_request.pinned());
+    pinned_paths = std::set<std::string>(pin_request.pinned_files().begin(),
+                                         pin_request.pinned_files().end());
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(compacted);
+
+  std::set<std::string> listed_paths;
+  for (const LiveFileStorageInfo& info : infos) {
+    if (info.file_type == kTableFile || info.file_type == kBlobFile) {
+      listed_paths.insert(info.directory + "/" + info.relative_filename);
+    }
+  }
+  ASSERT_EQ(pinned_paths, listed_paths);
+  // The two flushes wrote two table files, which the compaction replaced.
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  for (const LiveFileMetaData& meta : live) {
+    if (meta.file_type == kTableFile) {
+      ASSERT_EQ(
+          pinned_paths.count(meta.directory + "/" + meta.relative_filename),
+          0U);
+    }
+  }
+  // A purge would delete the compacted files without the pin.
+  ASSERT_OK(Put("c", "c"));
+  ASSERT_OK(Flush());
+  dbfull()->TEST_DeleteObsoleteFiles();
+  for (const std::string& path : pinned_paths) {
+    ASSERT_OK(env_->FileExists(path)) << path;
+  }
+  pin.Reset();
+  Close();
+}
+
+// With nothing in the memtables, the checkpoint's flush has nothing to flush
+// and installs no result. The files are then captured while the flush holds
+// the write thread, and the copy has every value.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       CheckpointWithEmptyMemtablesAndBlobDirectWrite) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", LargeValue(1)));
+  ASSERT_OK(Put(1, "x", LargeValue(2)));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Options checkpoint_options = options;
+  checkpoint_options.env = env_;
+  ASSERT_OK(DestroyDB(checkpoint_dir, checkpoint_options));
+  Defer destroy_checkpoint(
+      [&]() { EXPECT_OK(DestroyDB(checkpoint_dir, checkpoint_options)); });
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir,
+                                         /*log_size_for_flush=*/0));
+  VerifyTwoColumnFamilyCopy(checkpoint_options, checkpoint_dir,
+                            {{0, "a"}, {1, "x"}},
+                            {LargeValue(1), LargeValue(2)});
+}
+
+// WAL tracking expects WALs that a blob direct write copy does not have, so a
+// checkpoint and a backup return NotSupported with track_and_verify_wals or
+// track_and_verify_wals_in_manifest, and the message names the option.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CheckpointAndBackupRejectWalTracking) {
+  for (bool in_manifest : {false, true}) {
+    const std::string option_name = in_manifest
+                                        ? "track_and_verify_wals_in_manifest"
+                                        : "track_and_verify_wals";
+    SCOPED_TRACE(option_name);
+    Options options = GetWalRecoveryOptions();
+    options.track_and_verify_wals = !in_manifest;
+    options.track_and_verify_wals_in_manifest = in_manifest;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", LargeValue(1)));
+
+    const std::string checkpoint_dir = dbname_ + "_checkpoint";
+    ASSERT_OK(DestroyDB(checkpoint_dir, options));
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    Status s = checkpoint->CreateCheckpoint(checkpoint_dir);
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+    ASSERT_NE(s.ToString().find(option_name + " yet"), std::string::npos)
+        << s.ToString();
+    ASSERT_TRUE(env_->FileExists(checkpoint_dir).IsNotFound());
+
+    const std::string backup_dir = dbname_ + "_backup";
+    ASSERT_OK(DestroyDir(env_, backup_dir));
+    BackupEngine* raw_backup_engine = nullptr;
+    ASSERT_OK(BackupEngine::Open(env_, BackupEngineOptions(backup_dir),
+                                 &raw_backup_engine));
+    std::unique_ptr<BackupEngine> backup_engine(raw_backup_engine);
+    s = backup_engine->CreateNewBackup(CreateBackupOptions(), db_.get());
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+    ASSERT_NE(s.ToString().find(option_name + " yet"), std::string::npos)
+        << s.ToString();
+    backup_engine.reset();
+    ASSERT_OK(DestroyDir(env_, backup_dir));
+  }
+}
+
+// A crash with the WAL off leaves a footer-less blob file that no WAL record
+// refers to, and the next open has no WAL to replay. The open still moves the
+// next file number past that file (MaybeUpdateNextFileNumber()), so the files
+// it creates get larger numbers, and the purge deletes the leftover file. The
+// test gives the leftover file a number above every number in the MANIFEST,
+// as if the crashed session allocated it after its last MANIFEST write. A
+// blob file does not store its own number, so a rename is enough.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       LeftoverBlobFileWithoutWalIsDeletedAndNumberNotReused) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(no_wal, "a", LargeValue(1)));
+  const std::set<uint64_t> leftover = UnregisteredBlobFiles();
+  ASSERT_EQ(leftover.size(), 1U);
+  const uint64_t leftover_number =
+      dbfull()->GetVersionSet()->current_next_file_number() + 100;
+  SimulateProcessCrash();
+  ASSERT_OK(env_->RenameFile(BlobFileName(dbname_, *leftover.begin()),
+                             BlobFileName(dbname_, leftover_number)));
+
+  // The WAL files hold no records. Delete them, so that the next open has no
+  // WAL to replay.
+  std::vector<std::string> files;
+  ASSERT_OK(env_->GetChildren(dbname_, &files));
+  for (const auto& file : files) {
+    uint64_t number = 0;
+    FileType type = kTableFile;
+    if (ParseFileName(file, &number, &type) && type == kWalFile) {
+      ASSERT_OK(env_->DeleteFile(dbname_ + "/" + file));
+    }
+  }
+
+  Reopen(options);
+  ASSERT_EQ(Get("a"), "NOT_FOUND");
+  ASSERT_OK(Put("b", LargeValue(2)));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  ASSERT_FALSE(live_files.empty());
+  for (const auto& meta : live_files) {
+    ASSERT_GT(meta.file_number, leftover_number);
+  }
+  for (uint64_t number : BlobFilesOnDisk()) {
+    if (number != leftover_number) {
+      ASSERT_GT(number, leftover_number);
+    }
+  }
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ(BlobFilesOnDisk().count(leftover_number), 0U);
+  ASSERT_EQ(Get("b"), LargeValue(2));
+}
+
+// The values come back even if the next open turns blob direct write off, or
+// turns blob files off. With a separate WAL directory, recovery must still
+// list the DB directory to find the unregistered blob file.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, ReopenWithoutBlobDirectWrite) {
+  for (bool separate_wal_dir : {false, true}) {
+    for (bool enable_blob_files : {true, false}) {
+      SCOPED_TRACE("separate_wal_dir=" + std::to_string(separate_wal_dir) +
+                   " enable_blob_files=" + std::to_string(enable_blob_files));
+      Options options = GetWalRecoveryOptions();
+      if (separate_wal_dir) {
+        options.wal_dir = alternative_wal_dir_;
+      }
+      DestroyAndReopen(options);
+      ASSERT_OK(Put("a", LargeValue(1)));
+      ASSERT_EQ(UnregisteredBlobFiles().size(), 1U);
+      SimulateProcessCrash();
+
+      options.enable_blob_direct_write = false;
+      options.enable_blob_files = enable_blob_files;
+      Reopen(options);
+      ASSERT_EQ(Get("a"), LargeValue(1));
+      Reopen(options);
+      ASSERT_EQ(Get("a"), LargeValue(1));
+      Close();
+    }
+  }
+}
+
+// Like DBBlobDirectWriteWalRecoveryTest, but the file system keeps unsynced
+// data in memory, so SimulatePowerLoss() drops it.
+class DBBlobDirectWriteWalRecoveryPowerLossTest
+    : public DBBlobDirectWriteWalRecoveryTest {
+ protected:
+  DBBlobDirectWriteWalRecoveryPowerLossTest() {
+    fault_fs_->SetInjectUnsyncedDataLoss(true);
+  }
+};
+
+// After a power loss, synced writes come back and unsynced ones are lost, but
+// the DB opens and every recovered key is readable.
+TEST_F(DBBlobDirectWriteWalRecoveryPowerLossTest, PowerLossKeepsSyncedWrites) {
+  Options options = GetWalRecoveryOptions();
+  options.blob_direct_write_partitions = 4;
+  DestroyAndReopen(options);
+
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_OK(db_->Put(i % 5 == 0 ? sync_write : WriteOptions(), Key(i),
+                       LargeValue(i)));
+  }
+  SimulatePowerLoss();
+
+  Reopen(options);
+  // Point-in-time recovery keeps a prefix of the writes that includes every
+  // synced write.
+  bool lost = false;
+  for (int i = 0; i < 20; ++i) {
+    std::string value = Get(Key(i));
+    if (value == "NOT_FOUND") {
+      lost = true;
+    } else {
+      ASSERT_FALSE(lost) << "key " << i << " survived after a lost key";
+      ASSERT_EQ(value, LargeValue(i));
+    }
+    if (i <= 15 && i % 5 == 0) {
+      ASSERT_FALSE(lost) << i;
+    }
+  }
+  // No write after key 15 was synced, so the power loss dropped the last
+  // keys.
+  ASSERT_TRUE(lost);
+  AssertDefaultColumnFamilyScanOk();
+  Reopen(options);
+  AssertDefaultColumnFamilyScanOk();
+}
+
+// A batch with per-key checksums whose large value changed after the Put():
+// the transform must not write the changed value into a blob file with new
+// checksums. It verifies the original checksums first and fails the write
+// with Corruption, and nothing of the batch is written.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, CorruptedProtectedBatchIsRejected) {
+  DestroyAndReopen(GetWalRecoveryOptions());
+  WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                   /*protection_bytes_per_key=*/8, /*default_cf_ts_sz=*/0);
+  ASSERT_OK(batch.Put("key", LargeValue(1)));
+  // Flip the last byte of the batch, which is the last byte of the value.
+  std::string* rep = const_cast<std::string*>(&batch.Data());
+  rep->back() ^= 1;
+  Status s = db_->Write(WriteOptions(), &batch);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_EQ(Get("key"), "NOT_FOUND");
+}
+
+// A WAL write group can merge a transformed batch (large value) with a batch
+// that has only small values. Both batches carry protection info, and both
+// writes come back after a crash.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, WriteGroupMixesProtectedBatches) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+
+  WriteOptions write_options;
+  write_options.protection_bytes_per_key = 8;
+  TestEvent follower_joined;
+  port::Thread follower_thread;
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::JoinBatchGroup:Wait2", [&](void* /*arg_leader*/) {
+        SyncPoint::GetInstance()->SetCallBack(
+            "WriteThread::JoinBatchGroup:Wait", [&](void* /*arg_follower*/) {
+              SyncPoint::GetInstance()->DisableProcessing();
+              follower_joined.Set();
+            });
+        follower_thread = port::Thread(
+            [&]() { ASSERT_OK(db_->Put(write_options, "small", "s")); });
+        // The leader waits until the follower is in its write group.
+        ASSERT_TRUE(follower_joined.Wait());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->Put(write_options, "large", LargeValue(1)));
+  follower_thread.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  SimulateProcessCrash();
+  Reopen(options);
+  ASSERT_EQ(Get("large"), LargeValue(1));
+  ASSERT_EQ(Get("small"), "s");
+}
+
+// A 2PC transaction with a large value is committed, then the process
+// crashes. Recovery must bring the value back as committed, and must not
+// rebuild the transaction as a prepared one.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, TwoPhaseCommit) {
+  Options options = GetWalRecoveryOptions();
+  Destroy(options);
+  const TransactionDBOptions txn_db_options;
+  auto open_txn_db = [&]() {
+    TransactionDB* txn_db = nullptr;
+    ASSERT_OK(TransactionDB::Open(options, txn_db_options, dbname_, &txn_db));
+    db_.reset(txn_db);
+  };
+  ASSERT_NO_FATAL_FAILURE(open_txn_db());
+  auto* txn_db = static_cast<TransactionDB*>(db_.get());
+  std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("xid"));
+  ASSERT_OK(txn->Put("key", LargeValue(1)));
+  ASSERT_OK(txn->Prepare());
+  ASSERT_OK(txn->Commit());
+  txn.reset();
+  SimulateProcessCrash();
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_NO_FATAL_FAILURE(open_txn_db());
+    txn_db = static_cast<TransactionDB*>(db_.get());
+    std::vector<Transaction*> prepared;
+    txn_db->GetAllPreparedTransactions(&prepared);
+    ASSERT_TRUE(prepared.empty());
+    ASSERT_EQ(Get("key"), LargeValue(1));
+    Close();
+  }
+}
+
+// The next open after a crash turns on user-defined timestamps that only the
+// memtable keeps (persist_user_defined_timestamps=false), and turns blob direct
+// write off, as timestamps require. Replay adds the minimum timestamp to every
+// key. Recovery must read each value of an unregistered blob file with the key
+// as it was written, because the blob file stores that key with the value.
+TEST_F(DBBlobDirectWriteWalRecoveryTest,
+       TurnOnMemtableOnlyTimestampsAfterCrash) {
+  Options options = GetWalRecoveryOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key1", LargeValue(1)));
+  ASSERT_OK(Put("key2", LargeValue(2)));
+  SimulateProcessCrash();
+
+  options.enable_blob_direct_write = false;
+  options.comparator = BytewiseComparatorWithU64Ts();
+  options.persist_user_defined_timestamps = false;
+  options.allow_concurrent_memtable_write = false;
+  Reopen(options);
+  ReadOptions read_options;
+  const Slice read_ts = MaxU64Ts();
+  read_options.timestamp = &read_ts;
+  for (int i = 1; i <= 2; ++i) {
+    std::string value;
+    ASSERT_OK(db_->Get(read_options, "key" + std::to_string(i), &value));
+    ASSERT_EQ(LargeValue(i), value);
+  }
+}
+
+// In a WriteCommitted TransactionDB, the prepare of a transaction and a
+// direct write of another writer join one write group, so one WAL record
+// holds the prepare section and then a BlobIndex. After a crash, recovery
+// rewrites the BlobIndex to a raw value and keeps the prepare markers, so the
+// open succeeds, the transaction comes back as prepared, and the other write
+// is present.
+TEST_F(DBBlobDirectWriteWalRecoveryTest, WriteGroupMixesPrepareAndDirectWrite) {
+  Options options = GetWalRecoveryOptions();
+  Destroy(options);
+  const TransactionDBOptions txn_db_options;
+  auto open_txn_db = [&]() {
+    TransactionDB* txn_db = nullptr;
+    ASSERT_OK(TransactionDB::Open(options, txn_db_options, dbname_, &txn_db));
+    db_.reset(txn_db);
+  };
+  ASSERT_NO_FATAL_FAILURE(open_txn_db());
+  auto* txn_db = static_cast<TransactionDB*>(db_.get());
+  std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("xid"));
+  ASSERT_OK(txn->Put("in_txn", "t"));
+
+  // The prepare leads the write group. Its follower writes a large value.
+  TestEvent follower_joined;
+  port::Thread follower_thread;
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::JoinBatchGroup:Wait2", [&](void* /*arg_leader*/) {
+        SyncPoint::GetInstance()->SetCallBack(
+            "WriteThread::JoinBatchGroup:Wait", [&](void* /*arg_follower*/) {
+              SyncPoint::GetInstance()->DisableProcessing();
+              follower_joined.Set();
+            });
+        follower_thread = port::Thread([&]() {
+          ASSERT_OK(txn_db->Put(WriteOptions(), "large", LargeValue(1)));
+        });
+        ASSERT_TRUE(follower_joined.Wait());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(txn->Prepare());
+  follower_thread.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  txn.reset();
+  SimulateProcessCrash();
+
+  ASSERT_NO_FATAL_FAILURE(open_txn_db());
+  txn_db = static_cast<TransactionDB*>(db_.get());
+  ASSERT_EQ(Get("large"), LargeValue(1));
+  std::vector<Transaction*> prepared;
+  txn_db->GetAllPreparedTransactions(&prepared);
+  ASSERT_EQ(1U, prepared.size());
+  std::unique_ptr<Transaction> recovered(prepared[0]);
+  ASSERT_EQ("xid", recovered->GetName());
+  ASSERT_OK(recovered->Commit());
+  recovered.reset();
+  ASSERT_EQ(Get("in_txn"), "t");
+  Close();
 }
 
 // Blob direct write with a non-default first path for the column family:
@@ -4285,9 +8105,7 @@ TEST_F(DBBlobDirectWritePowerLossTest,
 class DBBlobDirectWritePathTest : public DBBlobDirectWritePowerLossTest,
                                   public testing::WithParamInterface<bool> {
  protected:
-  // Only a power-loss test uses the fault injection file system. Other tests
-  // read blob files that are still open for writing, which that file system
-  // does not support for unsynced data.
+  // Only a power-loss test needs the fault injection file system.
   Options GetPathOptions(bool power_loss = false) {
     Options options =
         power_loss ? GetPowerLossOptions() : GetDirectWriteOptions();
@@ -4379,7 +8197,6 @@ TEST_P(DBBlobDirectWritePathTest, SyncWriteSurvivesPowerLoss) {
 
   Reopen(options);
   ASSERT_EQ(Get("key"), value);
-  CloseKeepingRecoveredBlobFiles();
 }
 
 // The blob files of a dropped column family are obsolete. The purge must find

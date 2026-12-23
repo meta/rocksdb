@@ -33,6 +33,7 @@
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_write_batch_transformer.h"
 #include "db/builder.h"
 #include "db/coalescing_iterator.h"
 #include "db/compaction/compaction_job.h"
@@ -886,9 +887,10 @@ void DBImpl::CancelAllBackgroundWork(bool wait) {
   s.PermitUncheckedError();
 
   InstrumentedMutexLock l(&mutex_);
-  // Blob direct-write relies on clean shutdown flushes to register live blob
-  // files in MANIFEST before close. WAL recovery of unregistered files is out
-  // of scope in v1.
+  // Blob direct write flushes all column families at shutdown, even with
+  // avoid_flush_during_shutdown, so that its blob files are in the MANIFEST
+  // when the DB closes. After a crash, WAL replay reads the values from blob
+  // files that are not in the MANIFEST (see BlobDirectWriteRecoveryResolver).
   const bool force_flush_for_blob_direct_write =
       HasAnyBlobDirectWriteColumnFamilyWithLockHeld();
   const bool flush_for_unpersisted_data =
@@ -6046,6 +6048,9 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
         }
       }
       if (s.ok()) {
+        // See external_file_change_count_ for why this comes before
+        // LogAndApply().
+        ++external_file_change_count_;
         s = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                    &mutex_, directories_.GetDbDir());
       }
@@ -7863,6 +7868,8 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
       return status;
     }
     input_version->Ref();
+    // See external_file_change_count_ for why this comes before LogAndApply().
+    ++external_file_change_count_;
     status = versions_->LogAndApply(cfd, read_options, write_options, &edit,
                                     &mutex_, directories_.GetDbDir());
     if (status.ok()) {
@@ -9717,6 +9724,9 @@ Status DBImpl::CommitFileIngestionHandles(
         }
       }
       TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeLogAndApply");
+      // See external_file_change_count_ for why this comes before
+      // LogAndApply().
+      ++external_file_change_count_;
       // LogAndApply releases mutex_ while writing the MANIFEST. GetSnapshot()
       // can acquire it then even though snapshot creation remains blocked from
       // the lock-free path.
@@ -10063,6 +10073,9 @@ Status DBImpl::CreateColumnFamilyWithImport(
         // the DB's last sequence number.
         const SequenceNumber max_imported_seq =
             edit->HasLastSequence() ? edit->GetLastSequence() : 0;
+        // See external_file_change_count_ for why this comes before
+        // LogAndApply().
+        ++external_file_change_count_;
         status = versions_->LogAndApply(cfd, read_options, write_options, edit,
                                         &mutex_, directories_.GetDbDir());
         if (status.ok()) {
