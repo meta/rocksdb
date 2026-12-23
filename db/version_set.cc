@@ -9550,6 +9550,26 @@ Status ReactiveVersionSet::Recover(
   if (s.ok()) {
     RecoverEpochNumbers();
   }
+  // The tailer adds each column family that a MANIFEST record changes to its
+  // set of changed column families. The first ReadAndApply() hands this set to
+  // the first catch-up, which uses it to decide which column families get a
+  // new SuperVersion. Rebuild the set from the live column families, for two
+  // reasons:
+  // 1. A column family that this replay dropped is already freed, so the set
+  //    must not keep it.
+  // 2. Clearing the set is not enough. This replay can park an atomic group: a
+  //    file of one column family is missing, so the tailer holds the new
+  //    Versions of the group's other column families and does not install them.
+  //    The first catch-up can complete that group and install newer Versions of
+  //    column families that no later record names.
+  std::unordered_set<ColumnFamilyData*>& cfds_changed =
+      manifest_tailer_->GetUpdatedColumnFamilies();
+  cfds_changed.clear();
+  for (ColumnFamilyData* cfd : *column_family_set_) {
+    if (!cfd->IsDropped()) {
+      cfds_changed.insert(cfd);
+    }
+  }
   return s;
 }
 
