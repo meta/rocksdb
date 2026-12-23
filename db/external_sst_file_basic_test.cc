@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <memory>
@@ -4383,6 +4384,328 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, LazyPinOutlivesSnapshot) {
     ASSERT_OK(dbfull()->TEST_WaitForPurge());
     ASSERT_EQ(Status::Code::kNotFound, env_->FileExists(old_files_[0]).code());
   }
+}
+
+// Every read of a replaced Version builds its own view. These tests check which
+// thread deletes the view when an option asks for a background purge (see
+// SuperVersion::DeletesOnlyView()). Purge jobs run in the HIGH priority pool,
+// like flushes. The pool has one thread here.
+class ExternalSSTFileReplaceKeepHistoryPurgeTest
+    : public ExternalSSTFileReplaceKeepHistoryTest {
+ protected:
+  // Runs the pending purge work, then blocks the only thread of the pool. Purge
+  // jobs that are scheduled later stay in the queue of the pool, where a test
+  // can count them.
+  void BlockPurgeJobs() {
+    ASSERT_EQ(1, env_->GetBackgroundThreads(Env::Priority::HIGH));
+    dbfull()->TEST_DeleteObsoleteFiles();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    blocker_.Reset();
+    env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker_,
+                   Env::Priority::HIGH);
+    blocker_.WaitUntilSleeping();
+    ASSERT_EQ(0U, NumQueuedPurgeJobs());
+  }
+
+  unsigned int NumQueuedPurgeJobs() const {
+    return env_->GetThreadPoolQueueLen(Env::Priority::HIGH);
+  }
+
+  void UnblockPurgeJobs() {
+    blocker_.WakeUp();
+    blocker_.WaitUntilDone();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  }
+
+  test::SleepingBackgroundTask blocker_;
+};
+
+// A flush starts while another thread keeps reading at s1_, the snapshot from
+// before the replacement. A purge job deletes SuperVersions until its queue is
+// empty, so it would keep the only thread of the pool if the reads put their
+// views into that queue.
+//
+// The test fixes the order. A purge job for one SuperVersion that is not a view
+// starts first, and the flush waits behind it. Before the job deletes a
+// SuperVersion, it waits until the flush is queued and the reader has finished
+// a read that started after the job took the SuperVersion from its queue. So if
+// that read had queued its view, the job would find the view and continue. The
+// reader stops when the flush starts. If the flush does not start, the reader
+// stops after kMaxDeletes deletions, and the test fails.
+TEST_F(ExternalSSTFileReplaceKeepHistoryPurgeTest, FlushStartsDuringReads) {
+  Options options = CurrentOptions();
+  options.avoid_unnecessary_blocking_io = true;
+  Prepare(options);
+  Replace();
+  ASSERT_EQ(1, env_->GetBackgroundThreads(Env::Priority::HIGH));
+  // After the flush, only `iter` holds the SuperVersion that it reads.
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[0]));
+  ASSERT_OK(iter->status());
+  ASSERT_OK(Put(0, "d", "post-d"));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+
+  // Ends the reads when the job does not end, so that the test fails instead of
+  // running forever. The job has only a few SuperVersions to delete before the
+  // flush starts, so 100 deletions mean that it does not end.
+  constexpr int kMaxDeletes = 100;
+  std::mutex mutex;
+  std::condition_variable cv;
+  int num_reads = 0;
+  int num_deletes = 0;
+  int num_deletes_before_flush = 0;
+  bool flush_queued = false;
+  bool stop_reads = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallPurge:BeforeDeleteSuperVersion", [&](void*) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (++num_deletes == kMaxDeletes) {
+          stop_reads = true;
+          cv.notify_all();
+        }
+        // The next read to finish can have started before the job took this
+        // SuperVersion. The read after it started later, so wait for two reads.
+        const int target = num_reads + 2;
+        cv.wait(lock, [&]() {
+          return stop_reads || (flush_queued && num_reads >= target);
+        });
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MaybeScheduleFlushOrCompaction:AfterSchedule:0", [&](void*) {
+        std::lock_guard<std::mutex> lock(mutex);
+        flush_queued = true;
+        cv.notify_all();
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallFlush:start", [&](void*) {
+        std::lock_guard<std::mutex> lock(mutex);
+        num_deletes_before_flush = num_deletes;
+        stop_reads = true;
+        cv.notify_all();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Starts the purge job.
+  iter.reset();
+  port::Thread reader([&]() {
+    bool stop = false;
+    while (!stop) {
+      EXPECT_EQ("old-a", Get(0, "a", s1_));
+      std::lock_guard<std::mutex> lock(mutex);
+      ++num_reads;
+      stop = stop_reads;
+      cv.notify_all();
+    }
+  });
+  EXPECT_OK(Put(0, "e", "post-e"));
+  EXPECT_OK(Flush(0));
+  {
+    // Also ends the reads if the flush failed before it started.
+    std::lock_guard<std::mutex> lock(mutex);
+    stop_reads = true;
+    cv.notify_all();
+  }
+  reader.join();
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_GT(num_deletes_before_flush, 0);
+  ASSERT_LT(num_deletes_before_flush, kMaxDeletes);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// No read type schedules a purge job in this test, because the reading thread
+// deletes its view itself. PurgeJobDeletesViewBase tests the exception: a view
+// that holds the last reference to its base, the SuperVersion it was built
+// from. The first round sets avoid_unnecessary_blocking_io. The second round
+// sets only background_purge_on_iterator_cleanup, which applies to iterators.
+TEST_F(ExternalSSTFileReplaceKeepHistoryPurgeTest, ReadsScheduleNoPurge) {
+  for (bool avoid_blocking_io : {true, false}) {
+    SCOPED_TRACE(avoid_blocking_io ? "avoid_unnecessary_blocking_io"
+                                   : "background_purge_on_iterator_cleanup");
+    Options options = CurrentOptions();
+    options.avoid_unnecessary_blocking_io = avoid_blocking_io;
+    // GetEntityLazy() and MultiGetEntityLazy() need max_open_files = -1.
+    options.max_open_files = -1;
+    DestroyAndReopen(options);
+    Prepare(options);
+    // A large GetMergeOperands() result, here one operand of 64 KB, holds the
+    // view until the caller frees the result (see
+    // DBImpl::ShouldReferenceSuperVersion()).
+    const std::string large(64 << 10, 'l');
+    ASSERT_OK(Put(0, "l", large));
+    db_->ReleaseSnapshot(s1_);
+    s1_ = db_->GetSnapshot();
+    Replace();
+
+    ReadOptions latest;
+    latest.background_purge_on_iterator_cleanup = !avoid_blocking_io;
+    ReadOptions ro = latest;
+    ro.snapshot = s1_;
+    std::array<ColumnFamilyHandle*, 2> cfs{handles_[0], handles_[1]};
+    const std::array<Slice, 2> keys{Slice("a"), Slice("x")};
+    auto check_first = [](Iterator* iter, const std::string& value) {
+      iter->SeekToFirst();
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(value, iter->value());
+    };
+    const std::vector<std::pair<std::string, std::function<void()>>> reads = {
+        {"Get", [&]() { ASSERT_EQ("old-a", Get(0, "a", s1_)); }},
+        {"MultiGet, two column families",
+         [&]() {
+           std::array<PinnableSlice, 2> values;
+           std::array<Status, 2> statuses;
+           db_->MultiGet(ro, keys.size(), cfs.data(), keys.data(),
+                         values.data(), statuses.data());
+           ASSERT_OK(statuses[0]);
+           ASSERT_OK(statuses[1]);
+           ASSERT_EQ("old-a", values[0]);
+           ASSERT_EQ("other-x", values[1]);
+         }},
+        {"MultiGetEntity, one column family",
+         [&]() {
+           PinnableWideColumns entity;
+           Status s;
+           db_->MultiGetEntity(ro, handles_[0], 1, keys.data(), &entity, &s);
+           ASSERT_OK(s);
+           ASSERT_EQ(WideColumns({{kDefaultWideColumnName, "old-a"}}),
+                     entity.columns());
+         }},
+        {"GetMergeOperands, large result",
+         [&]() {
+           PinnableSlice operand;
+           GetMergeOperandsOptions merge_options;
+           merge_options.expected_max_number_of_operands = 1;
+           int num_operands = 0;
+           ASSERT_OK(db_->GetMergeOperands(ro, handles_[0], "l", &operand,
+                                           &merge_options, &num_operands));
+           ASSERT_EQ(1, num_operands);
+           ASSERT_EQ(large, operand);
+         }},
+        {"GetEntityLazy",
+         [&]() {
+           LazyWideColumns entity;
+           ASSERT_OK(db_->GetEntityLazy(ro, handles_[0], "a", &entity));
+           ASSERT_EQ("old-a", entity[0].inline_value()->ToString());
+         }},
+        {"MultiGetEntityLazy",
+         [&]() {
+           LazyWideColumnsBatch batch;
+           Status s;
+           db_->MultiGetEntityLazy(ro, handles_[0], 1, keys.data(), &batch, &s);
+           ASSERT_OK(s);
+           ASSERT_EQ("old-a", batch[0][0].inline_value()->ToString());
+         }},
+        {"iterator",
+         [&]() {
+           std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "old-a"));
+         }},
+        {"iterator without a seek",
+         [&]() {
+           std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+           ASSERT_OK(iter->status());
+         }},
+        {"NewIterators",
+         [&]() {
+           std::vector<Iterator*> iters;
+           ASSERT_OK(db_->NewIterators(ro, {handles_[0], handles_[1]}, &iters));
+           std::unique_ptr<Iterator> iter0(iters[0]);
+           std::unique_ptr<Iterator> iter1(iters[1]);
+           ASSERT_NO_FATAL_FAILURE(check_first(iter0.get(), "old-a"));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter1.get(), "other-x"));
+         }},
+        {"Refresh",
+         [&]() {
+           std::unique_ptr<Iterator> iter(
+               db_->NewIterator(latest, handles_[0]));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "new-b"));
+           ASSERT_OK(iter->Refresh(s1_));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "old-a"));
+           // Releases the view of the first Refresh().
+           ASSERT_OK(iter->Refresh(s1_));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "old-a"));
+         }},
+    };
+
+    ASSERT_NO_FATAL_FAILURE(BlockPurgeJobs());
+    for (const auto& [name, read] : reads) {
+      SCOPED_TRACE(name);
+      for (int i = 0; i < 10; ++i) {
+        ASSERT_NO_FATAL_FAILURE(read());
+      }
+      ASSERT_EQ(0U, NumQueuedPurgeJobs());
+    }
+    ASSERT_NO_FATAL_FAILURE(UnblockPurgeJobs());
+    db_->ReleaseSnapshot(s1_);
+  }
+}
+
+// A view holds a reference on its base, the SuperVersion it was built from.
+// After a flush installs a new SuperVersion, the view can hold the last
+// reference to its base. Deleting the view then also deletes the base and its
+// memtable, so a purge job must delete the view.
+TEST_F(ExternalSSTFileReplaceKeepHistoryPurgeTest, PurgeJobDeletesViewBase) {
+  Options options = CurrentOptions();
+  options.avoid_unnecessary_blocking_io = true;
+  Prepare(options);
+  Replace();
+  // One entry for each SuperVersion that a purge job deletes. The entry is true
+  // for a view that also deletes its base.
+  std::vector<bool> deletes;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallPurge:BeforeDeleteSuperVersion", [&](void* arg) {
+        const SuperVersion* sv = static_cast<SuperVersion*>(arg);
+        deletes.push_back(sv->is_replaced_version_view &&
+                          sv->view_base_to_delete != nullptr);
+      });
+  // Runs while a view is alive. After the flush, only views hold the base,
+  // whose memtable has the new key.
+  auto flush_and_block = [&]() {
+    ASSERT_OK(Put(0, "d", "post-d"));
+    ASSERT_OK(Flush(0));
+    ASSERT_NO_FATAL_FAILURE(BlockPurgeJobs());
+    deletes.clear();
+  };
+  // Runs after the view was released.
+  auto check_purge = [&]() {
+    ASSERT_EQ(1U, NumQueuedPurgeJobs());
+    ASSERT_NO_FATAL_FAILURE(UnblockPurgeJobs());
+    ASSERT_EQ(std::vector<bool>{true}, deletes);
+  };
+
+  // The views of two iterators have the same base. The first iterator that
+  // releases its view does not hold the last reference to the base, so it
+  // schedules no purge job.
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<Iterator> iter1(db_->NewIterator(AtS1(), handles_[0]));
+  std::unique_ptr<Iterator> iter2(db_->NewIterator(AtS1(), handles_[0]));
+  ASSERT_EQ(kOldScan, Scan(iter1.get()));
+  ASSERT_EQ(kOldScan, Scan(iter2.get()));
+  ASSERT_NO_FATAL_FAILURE(flush_and_block());
+  iter1.reset();
+  ASSERT_EQ(0U, NumQueuedPurgeJobs());
+  iter2.reset();
+  ASSERT_NO_FATAL_FAILURE(check_purge());
+
+  // A Get() releases the view. The flush runs in the middle of the Get(), after
+  // the Get() has built its view.
+  bool flushed = false;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::GetImpl:3", [&](void*) {
+    if (!flushed) {
+      flushed = true;
+      ASSERT_NO_FATAL_FAILURE(flush_and_block());
+    }
+  });
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_TRUE(flushed);
+  ASSERT_NO_FATAL_FAILURE(check_purge());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  db_->ReleaseSnapshot(s1_);
 }
 
 // The replacement files keep the base sequence number assignment, so
