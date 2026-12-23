@@ -279,6 +279,13 @@ Status DB::OpenForReadOnly(const Options& options, const std::string& dbname,
 
   *dbptr = nullptr;
 
+  // CompactedDBImpl also builds a memtable, so validate its options first.
+  s = ColumnFamilyData::ValidateMemTableOptions(DBOptions(options),
+                                                ColumnFamilyOptions(options));
+  if (!s.ok()) {
+    return s;
+  }
+
   // Try to first open DB as fully compacted DB
   s = CompactedDBImpl::Open(options, dbname, dbptr);
   if (s.ok()) {
@@ -325,6 +332,11 @@ Status DBImplReadOnly::OpenForReadOnlyWithoutCheck(
     bool error_if_wal_file_exists) {
   *dbptr = nullptr;
   handles->clear();
+
+  Status validate_s = ValidateMemTableOptions(db_options, column_families);
+  if (!validate_s.ok()) {
+    return validate_s;
+  }
 
   SuperVersionContext sv_context(/* create_superversion */ true);
   DBImplReadOnly* impl = new DBImplReadOnly(db_options, dbname);

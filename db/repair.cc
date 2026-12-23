@@ -201,7 +201,12 @@ class Repairer {
   ~Repairer() { Close().PermitUncheckedError(); }
 
   Status Run() {
-    Status status = env_->LockFile(LockFileName(dbname_), &db_lock_);
+    // Converting WAL files to tables builds memtables with these options.
+    Status status = ValidateMemTableOptions();
+    if (!status.ok()) {
+      return status;
+    }
+    status = env_->LockFile(LockFileName(dbname_), &db_lock_);
     if (!status.ok()) {
       return status;
     }
@@ -263,6 +268,22 @@ class Repairer {
   std::string db_session_id_;
   Env* const env_;
   const FileOptions file_options_;
+  Status ValidateMemTableOptions() const {
+    Status s = ColumnFamilyData::ValidateMemTableOptions(db_options_,
+                                                         default_cf_opts_);
+    for (const auto& name_and_opts : cf_name_to_opts_) {
+      if (s.ok()) {
+        s = ColumnFamilyData::ValidateMemTableOptions(db_options_,
+                                                      name_and_opts.second);
+      }
+    }
+    if (s.ok() && create_unknown_cfs_) {
+      s = ColumnFamilyData::ValidateMemTableOptions(db_options_,
+                                                    unknown_cf_opts_);
+    }
+    return s;
+  }
+
   const DBOptions db_options_;
   const ImmutableDBOptions immutable_db_options_;
   const InternalKeyComparator icmp_;

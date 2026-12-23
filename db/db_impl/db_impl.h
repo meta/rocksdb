@@ -3936,6 +3936,12 @@ class DBImpl : public DB
   static Status ValidateOptions(
       const DBOptions& db_options,
       const std::vector<ColumnFamilyDescriptor>& column_families);
+  // ColumnFamilyData::ValidateMemTableOptions() for each column family, for
+  // the read-only, secondary and follower opens, which do not run
+  // ValidateOptions().
+  static Status ValidateMemTableOptions(
+      const DBOptions& db_options,
+      const std::vector<ColumnFamilyDescriptor>& column_families);
 
   // Utility function to do some debug validation and sort the given vector
   // of MultiGet keys
