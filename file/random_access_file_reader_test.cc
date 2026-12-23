@@ -29,6 +29,7 @@
 #include "folly/io/async/Request.h"
 #include "folly/synchronization/Baton.h"
 #include "rocksdb/statistics.h"
+#include "util/async_read_util.h"
 #endif
 
 namespace ROCKSDB_NAMESPACE {
@@ -440,6 +441,71 @@ TEST_F(RandomAccessFileReaderTest, CoroutineReadCompletedOnAnotherThread) {
   ASSERT_TRUE(request_context_restored);
 }
 
+TEST_F(RandomAccessFileReaderTest, CoroutineReadCompletedOnItsEventBase) {
+  // Completes its read from the loop of the reading coroutine's EventBase.
+  class LoopCompletionFile : public FSRandomAccessFileOwnerWrapper {
+   public:
+    LoopCompletionFile(std::unique_ptr<FSRandomAccessFile>&& file,
+                       folly::EventBase* event_base)
+        : FSRandomAccessFileOwnerWrapper(std::move(file)),
+          event_base_(event_base) {}
+
+    bool SubmitReadAsync(FSReadRequest& req, const IOOptions& opts,
+                         std::function<void(FSReadRequest&)> cb,
+                         IODebugContext* dbg) override {
+      req.status = target()->Read(req.offset, req.len, opts, &req.result,
+                                  req.scratch, dbg);
+      event_base_->runInEventBaseThread([this, &req, cb = std::move(cb)] {
+        in_callback = true;
+        cb(req);
+        in_callback = false;
+      });
+      return true;
+    }
+
+    bool in_callback = false;
+
+   private:
+    folly::EventBase* const event_base_;
+  };
+
+  const std::string fname = "async-read-loop-completion";
+  const std::string content = "async read completed on its EventBase";
+  Write(fname, content);
+
+  folly::IOThreadPoolExecutor executor(1);
+  folly::EventBase* event_base = executor.getEventBase();
+  const std::string fpath = Path(fname);
+  std::unique_ptr<FSRandomAccessFile> file;
+  ASSERT_OK(fs_->NewRandomAccessFile(fpath, FileOptions(), &file, nullptr));
+  auto loop_completion_file =
+      std::make_unique<LoopCompletionFile>(std::move(file), event_base);
+  LoopCompletionFile* loop_completion_file_ptr = loop_completion_file.get();
+  RandomAccessFileReader reader(std::move(loop_completion_file), fpath);
+  std::string scratch(content.size(), '\0');
+  FSReadRequest req;
+  req.offset = 0;
+  req.len = content.size();
+  req.scratch = scratch.data();
+
+  // Started off the EventBase, so StartAsyncRead() posts the coroutine there.
+  bool resumed_in_callback = false;
+  folly::Baton<> done;
+  auto read = [&]() -> folly::coro::Task<void> {
+    co_await reader.ReadCoroutine(IOOptions(), &req, nullptr, nullptr);
+    resumed_in_callback = loop_completion_file_ptr->in_callback;
+    done.post();
+  };
+  StartAsyncRead(&executor, folly::getKeepAliveToken(event_base), read());
+  done.wait();
+  // The callback can still be running on the EventBase.
+  event_base->runInEventBaseThreadAndWait([] {});
+
+  ASSERT_OK(req.status);
+  ASSERT_EQ(content, req.result.ToString());
+  ASSERT_TRUE(resumed_in_callback);
+}
+
 TEST_F(RandomAccessFileReaderTest, CoroutineReadResumesInIOUringCompletion) {
   fs_->SetReadIOExecutorThreads(1);
   folly::IOExecutor* read_executor = fs_->GetReadExecutor();
@@ -504,6 +570,8 @@ TEST_F(RandomAccessFileReaderTest, CoroutineReadResumesInIOUringCompletion) {
   folly::coro::blockingWait(folly::coro::co_withExecutor(
       folly::Executor::getKeepAliveToken(read_event_base),
       [&]() -> folly::coro::Task<void> {
+        // As in RunRead(), the thread finds its own read EventBase.
+        PickReadEventBase(read_executor);
         io_s = co_await reader.MultiReadCoroutine(
             IOOptions(), reqs, 2, /*direct_io_buffer_context=*/nullptr);
         resumed_in_callback = in_callback_file_ptr->in_callback;

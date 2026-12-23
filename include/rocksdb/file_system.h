@@ -562,18 +562,28 @@ class FileSystem : public Customizable {
 
   // EXPERIMENTAL
   //
-  // Used in the RocksDB coroutine query interface. Coroutine-based read
-  // requests will run on an EventBase from this executor. Returns nullptr when
-  // coroutine read execution is not supported. When called from one of its
-  // EventBases, the executor's getEventBase() must return that EventBase. Each
-  // thread that runs one of its EventBases must keep running the same
-  // EventBase until the thread exits, and the executor must outlive those
-  // threads. RocksDB caches each executor thread's EventBase, keyed by the
-  // executor. If a thread changes its EventBase, or the executor is destroyed
-  // while its threads still run, a read can go to an EventBase that no thread
-  // runs or that no longer exists. Callers may run their own work on its
-  // EventBases; see `CoroDB` and `DB::GetAsync()` for when a read started
-  // there runs without switching threads.
+  // Used in the RocksDB coroutine query interface. Coroutine-based reads submit
+  // their file reads on an EventBase from this executor, and DB::GetAsync() and
+  // DB::MultiGetAsync() run on one (see `CoroDB` for where CoroDB reads run).
+  // Returns nullptr when coroutine read execution is not supported. When called
+  // from one of its EventBases, the executor's getEventBase() and
+  // getEventBaseKeepAlive() must return that EventBase. Each thread that runs
+  // one of its EventBases must keep running the same EventBase until the
+  // thread exits, and the executor must outlive those threads. RocksDB caches
+  // each executor thread's EventBase, keyed by the executor. If a thread
+  // changes its EventBase, or the executor is destroyed while its threads
+  // still run, a read can go to an EventBase that no thread runs or that no
+  // longer exists. The executor may stop threads, as
+  // folly::IOThreadPoolExecutor::setNumThreads() does when it lowers the
+  // thread count: RocksDB holds a keep-alive token for each EventBase its
+  // reads run or submit file reads on, so a stopping thread finishes that work
+  // before it destroys its EventBase. That needs a folly with
+  // IOExecutor::getEventBaseKeepAlive(); with an older folly, a read issued
+  // outside the executor can still pick an EventBase as its thread stops.
+  // While the executor offers no EventBase, reads run synchronously. Callers
+  // may run their own work on its EventBases; see `CoroDB` and
+  // `DB::GetAsync()` for when a read started there runs without switching
+  // threads.
   virtual folly::IOExecutor* GetReadExecutor() { return nullptr; }
 
   // Increase the maximum number of threads used by the FileSystem-owned read

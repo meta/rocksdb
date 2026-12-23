@@ -10,21 +10,21 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <coroutine>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "folly/CancellationToken.h"
+#include "folly/ExceptionWrapper.h"
 #include "folly/Executor.h"
-#include "folly/coro/Coroutine.h"
+#include "folly/Try.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/Nothrow.h"
-#include "folly/coro/ViaIfAsync.h"
-#include "folly/coro/WithAsyncStack.h"
+#include "folly/coro/Result.h"
 #include "folly/executors/IOExecutor.h"
 #include "folly/io/async/EventBase.h"
-#include "folly/lang/MustUseImmediately.h"
-#include "folly/tracing/AsyncStack.h"
 #include "rocksdb/coro_db.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/sst_file_reader.h"
@@ -48,39 +48,78 @@ std::pair<CoroDB*, folly::IOExecutor*> GetCoroReader(DB* db) {
           file_system == nullptr ? nullptr : file_system->GetReadExecutor()};
 }
 
-// Awaits `read(reader)` with `stats_config` as the coroutine stats context.
-template <typename T, typename Read, typename Reader>
-folly::coro::Task<T> RunReadTask(CoroutineStatsConfig stats_config, Env* env,
-                                 Read read, Reader* reader) {
-  CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
-  co_return co_await folly::coro::co_nothrow(read(reader));
-}
-
-// Runs a CoroDB read. When the task starts, `get_reader()` returns the object
-// that runs native coroutine reads and their read executor. The task runs
-// `sync_read()` when there is no read EventBase, otherwise `read(reader)` on a
-// read EventBase, inline when the awaiting coroutine's executor is that
-// EventBase. CoroDB functions return this task rather than await it, so it
-// adds no coroutine frame; an inline read also skips the RunReadTask() frame.
+// Run synchronously without a read executor or when the first lookup on
+// this thread finds no read EventBase. Otherwise drive the read on the
+// caller's executor, picking an EventBase for file reads only as needed.
 template <typename T, typename GetReader, typename Read, typename SyncRead>
 folly::coro::Task<T> RunRead(Env* env, GetReader get_reader, Read read,
                              SyncRead sync_read) {
   auto* current_executor = co_await folly::coro::co_current_executor;
   auto [reader, read_executor] = get_reader();
-  folly::EventBase* read_event_base = PickReadEventBase(read_executor);
   CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
-  if (read_event_base == nullptr) {
+  // The first read on a thread picks an EventBase, which finds out whether the
+  // thread runs one of the read executor.
+  const OwnReadEventBase& own = CurrentThreadOwnReadEventBase();
+  if (read_executor == nullptr ||
+      (own.executor != read_executor && !PickReadEventBase(read_executor))) {
     CoroutineStatsContextScope stats_scope(
         WithoutAsyncReadCPUTime(std::move(stats_config)), env);
     co_return sync_read();
   }
-  if (current_executor == read_event_base) {
+  folly::Try<T> result;
+  {
     CoroutineStatsContextScope stats_scope(std::move(stats_config), env);
-    co_return co_await folly::coro::co_nothrow(read(reader));
+    if (own.event_base == current_executor) {
+      // The awaiting coroutine's executor holds a token for this EventBase.
+      co_return co_await folly::coro::co_nothrow(read(reader));
+    }
+
+    folly::coro::Task<T> task = read(reader);
+    CallerExecutorRead queue(read_executor);
+    const folly::CancellationToken& token =
+        co_await folly::coro::co_current_cancellation_token;
+
+    // RunRead() stays on the caller's executor. Binding the read task to queue
+    // routes the child's continuations to the loop below. The baton signals
+    // that a step can run. Only on_complete signals that the whole read ended.
+    auto on_complete = [&](folly::Try<T>&& value) {
+      result = std::move(value);
+      queue.Finish();
+    };
+
+    try {
+      // A memtable hit can call on_complete inline and skip the loop. If the
+      // child suspends for I/O, startInlineUnsafe() returns to RunStep(), which
+      // sends the deferred file reads to the read EventBase.
+      queue.RunStep([&] {
+        folly::coro::co_withExecutor(folly::Executor::getKeepAliveToken(queue),
+                                     std::move(task))
+            .startInlineUnsafe(on_complete, token);
+      });
+
+      while (!queue.finished()) {
+        stats_scope.LeaveThread();
+        co_await queue.batch_baton();
+        stats_scope.EnterThread();
+        queue.RunReadySteps();
+      }
+    } catch (...) {
+      std::fputs(
+          "RocksDB failed to drive a CoroDB read. Terminating because "
+          "unwinding could free state still in use by read callbacks.\n",
+          stderr);
+      const folly::exception_wrapper error = folly::current_exception_wrapper();
+      if (const std::exception* e = error.get_exception()) {
+        std::fprintf(stderr, "Exception: %s\n", e->what());
+      }
+      std::fflush(stderr);
+      std::terminate();
+    }
   }
-  co_return co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-      folly::Executor::getKeepAliveToken(read_event_base),
-      RunReadTask<T>(std::move(stats_config), env, std::move(read), reader)));
+  // A child exception is safe to propagate once its callbacks are done.
+  // co_result passes it on without a rethrow. The block above destroys the
+  // queue and the stats scope first: co_yield keeps the frame's locals.
+  co_yield folly::coro::co_result(std::move(result));
 }
 }  // namespace
 
