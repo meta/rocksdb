@@ -1288,7 +1288,9 @@ class DBImpl : public DB
 
   // Call with mutex_ held, after dropping references that may have made files
   // obsolete. Unlocks mutex_, then deletes those files and `sv_to_free` (if
-  // non-null), in a background purge job if `background_purge`.
+  // non-null), in a background purge job if `background_purge`. Exception: if
+  // sv_to_free->DeletesOnlyView() is true, the calling thread deletes
+  // `sv_to_free` itself, even with `background_purge`.
   void UnlockAndPurgeObsoleteFiles(SuperVersion* sv_to_free,
                                    bool background_purge);
 
@@ -1581,7 +1583,30 @@ class DBImpl : public DB
     wals_to_free_queue_.push_back(log_writer);
   }
 
+  // Adds `sv` to the queue of SuperVersions that a purge job deletes. REQUIRES:
+  // mutex_ is held, sv->Cleanup() was called, and sv->DeletesOnlyView() is
+  // false.
+  //
+  // Background: a read can drop the last reference to a SuperVersion, for
+  // example after a flush installed a new one. With
+  // DBOptions::avoid_unnecessary_blocking_io, or for an iterator with
+  // ReadOptions::background_purge_on_iterator_cleanup, the reading thread then
+  // does not delete the SuperVersion, because deleting memtables can take a
+  // long time. It adds the SuperVersion to this queue and schedules a purge
+  // job. Purge jobs run in the HIGH priority thread pool, like flushes, and a
+  // job deletes SuperVersions until the queue is empty.
+  //
+  // So the queue must not get an entry for every read. A SuperVersion that is
+  // not a view enters it at most once, but every read of a replaced Version
+  // builds its own view. If all views were queued, fast reads could keep the
+  // queue from getting empty. Purge jobs would then keep the threads of the
+  // pool, flushes could not start, and the queue would grow without limit. So
+  // the reading thread deletes its view itself if DeletesOnlyView() is true. If
+  // the view held the last reference to its base, deleting the view also
+  // deletes the base and its memtables, so the view is queued. A base is
+  // deleted only once, so such views add at most one entry per SuperVersion.
   void AddSuperVersionsToFreeQueue(SuperVersion* sv) {
+    assert(!sv->DeletesOnlyView());
     superversions_to_free_queue_.push_back(sv);
   }
 
