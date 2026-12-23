@@ -24,94 +24,10 @@
 
 #include "test_util/testharness.h"
 
-using ROCKSDB_NAMESPACE::Random;
 using ROCKSDB_NAMESPACE::Random32;
 using ROCKSDB_NAMESPACE::Random64;
 using ROCKSDB_NAMESPACE::RandomShuffle;
 using ROCKSDB_NAMESPACE::Xoroshiro128PlusPlus;
-
-TEST(RandomTest, Uniform) {
-  const int average = 20;
-  for (uint32_t seed : {0, 1, 2, 37, 4096}) {
-    Random r(seed);
-    for (int range : {1, 2, 8, 12, 100}) {
-      std::vector<int> counts(range, 0);
-
-      for (int i = 0; i < range * average; ++i) {
-        ++counts.at(r.Uniform(range));
-      }
-      int max_variance = static_cast<int>(std::sqrt(range) * 2 + 4);
-      for (int i = 0; i < range; ++i) {
-        EXPECT_GE(counts[i], std::max(1, average - max_variance));
-        EXPECT_LE(counts[i], average + max_variance + 1);
-      }
-    }
-  }
-}
-
-TEST(RandomTest, OneIn) {
-  Random r(42);
-  for (int range : {1, 2, 8, 12, 100, 1234}) {
-    const int average = 100;
-    int count = 0;
-    for (int i = 0; i < average * range; ++i) {
-      if (r.OneIn(range)) {
-        ++count;
-      }
-    }
-    if (range == 1) {
-      EXPECT_EQ(count, average);
-    } else {
-      int max_variance = static_cast<int>(std::sqrt(average) * 1.5);
-      EXPECT_GE(count, average - max_variance);
-      EXPECT_LE(count, average + max_variance);
-    }
-  }
-}
-
-TEST(RandomTest, OneInOpt) {
-  Random r(42);
-  for (int range : {-12, 0, 1, 2, 8, 12, 100, 1234}) {
-    const int average = 100;
-    int count = 0;
-    for (int i = 0; i < average * range; ++i) {
-      if (r.OneInOpt(range)) {
-        ++count;
-      }
-    }
-    if (range < 1) {
-      EXPECT_EQ(count, 0);
-    } else if (range == 1) {
-      EXPECT_EQ(count, average);
-    } else {
-      int max_variance = static_cast<int>(std::sqrt(average) * 1.5);
-      EXPECT_GE(count, average - max_variance);
-      EXPECT_LE(count, average + max_variance);
-    }
-  }
-}
-
-TEST(RandomTest, PercentTrue) {
-  Random r(42);
-  for (int pct : {-12, 0, 1, 2, 10, 50, 90, 98, 99, 100, 1234}) {
-    const int samples = 10000;
-
-    int count = 0;
-    for (int i = 0; i < samples; ++i) {
-      if (r.PercentTrue(pct)) {
-        ++count;
-      }
-    }
-    if (pct <= 0) {
-      EXPECT_EQ(count, 0);
-    } else if (pct >= 100) {
-      EXPECT_EQ(count, samples);
-    } else {
-      int est = (count * 100 + (samples / 2)) / samples;
-      EXPECT_EQ(est, pct);
-    }
-  }
-}
 
 TEST(Xoroshiro128PlusPlusTest, ReferenceResults) {
   // Expected values are from the reference implementations of SplitMix64
@@ -296,6 +212,56 @@ TYPED_TEST(RandomTypedTest, OneIn) {
     } else {
       EXPECT_GE(count, average - max_deviation);
       EXPECT_LE(count, average + max_deviation);
+    }
+  }
+}
+
+TYPED_TEST(RandomTypedTest, OneInOpt) {
+  TypeParam r(42);
+  const int average = 1000;
+  // Five standard deviations (or more)
+  const int max_deviation = static_cast<int>(5 * std::sqrt(average));
+  for (int range : {-12, 0, 1, 2, 8, 12, 100, 1234}) {
+    SCOPED_TRACE("range=" + std::to_string(range));
+    int count = 0;
+    for (int i = 0; i < average * std::max(range, 1); ++i) {
+      if (r.OneInOpt(range)) {
+        ++count;
+      }
+    }
+    if (range < 1) {
+      EXPECT_EQ(count, 0);
+    } else if (range == 1) {
+      EXPECT_EQ(count, average);
+    } else {
+      EXPECT_GE(count, average - max_deviation);
+      EXPECT_LE(count, average + max_deviation);
+    }
+  }
+}
+
+TYPED_TEST(RandomTypedTest, PercentTrue) {
+  TypeParam r(42);
+  const int samples = 10000;
+  for (int pct : {-12, 0, 1, 2, 10, 50, 90, 98, 99, 100, 1234}) {
+    SCOPED_TRACE("pct=" + std::to_string(pct));
+    int count = 0;
+    for (int i = 0; i < samples; ++i) {
+      if (r.PercentTrue(pct)) {
+        ++count;
+      }
+    }
+    if (pct <= 0) {
+      EXPECT_EQ(count, 0);
+    } else if (pct >= 100) {
+      EXPECT_EQ(count, samples);
+    } else {
+      const double p = pct / 100.0;
+      // Five standard deviations (or more)
+      const int max_deviation =
+          static_cast<int>(5 * std::sqrt(samples * p * (1 - p))) + 1;
+      EXPECT_GE(count, samples * pct / 100 - max_deviation);
+      EXPECT_LE(count, samples * pct / 100 + max_deviation);
     }
   }
 }

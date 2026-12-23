@@ -488,12 +488,12 @@ TEST_F(DBWritableFileWriterTest, AppendWithChecksum) {
   ASSERT_OK(file_writer->Flush(IOOptions()));
   Random size_r(47);
   for (int i = 0; i < 2000; i++) {
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 10000));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(10000)));
     data_crc32c = crc32c::Value(data.c_str(), data.size());
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions(),
                                   Crc32cChecksum(data_crc32c)));
 
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 97));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(97)));
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions()));
     ASSERT_OK(file_writer->Flush(IOOptions()));
   }
@@ -533,12 +533,12 @@ TEST_F(DBWritableFileWriterTest, AppendVerifyNoChecksum) {
   ASSERT_OK(file_writer->Flush(IOOptions()));
   Random size_r(47);
   for (int i = 0; i < 1000; i++) {
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 10000));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(10000)));
     data_crc32c = crc32c::Value(data.c_str(), data.size());
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions(),
                                   Crc32cChecksum(data_crc32c)));
 
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 97));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(97)));
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions()));
     ASSERT_OK(file_writer->Flush(IOOptions()));
   }
@@ -577,13 +577,13 @@ TEST_F(DBWritableFileWriterTest, AppendWithChecksumRateLimiter) {
   Random size_r(47);
   uint64_t bytes_written = 0;
   for (int i = 0; i < 100; i++) {
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 10000));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(10000)));
     data_crc32c = crc32c::Value(data.c_str(), data.size());
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions(),
                                   Crc32cChecksum(data_crc32c)));
     bytes_written += static_cast<uint64_t>(data.size());
 
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 97));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(97)));
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions()));
     ASSERT_OK(file_writer->Flush(IOOptions()));
     bytes_written += static_cast<uint64_t>(data.size());
@@ -612,12 +612,12 @@ TEST_F(DBWritableFileWriterTest, AppendWithChecksumRateLimiter) {
       true));
 
   for (int i = 0; i < 1000; i++) {
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 10000));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(10000)));
     data_crc32c = crc32c::Value(data.c_str(), data.size());
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions(),
                                   Crc32cChecksum(data_crc32c)));
 
-    data = rnd.RandomString((static_cast<int>(size_r.Next()) % 97));
+    data = rnd.RandomString(static_cast<int>(size_r.Uniform(97)));
     ASSERT_OK(file_writer->Append(Slice(data.c_str()), IOOptions()));
     ASSERT_OK(file_writer->Flush(IOOptions()));
   }

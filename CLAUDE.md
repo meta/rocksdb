@@ -504,9 +504,9 @@ architectures.
 * Use table-driven tests (struct array + loop) when multiple test cases
     share the same logic but differ only in input/expected data.
 * Prefer randomized tests over exhaustive parameter permutations. Use
-    `Random` from `util/random.h` (not `std::mt19937`). Use a time-based
-    seed with `SCOPED_TRACE("seed=" + std::to_string(seed))` so failures
-    are reproducible.
+    `Random32` or `Random64` from `util/random.h` (not `std::mt19937`).
+    Use a time-based seed with `SCOPED_TRACE("seed=" + std::to_string(seed))`
+    so failures are reproducible.
 * Keep deterministic edge-case tests separate from randomized tests
     (error paths, boundary conditions, format verification).
 * Methods only used in tests should be private with `friend class` +

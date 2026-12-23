@@ -578,9 +578,8 @@ class DbStressListener : public EventListener {
   // its own fault sequence. With the same sequence, a flush retried by the
   // automatic error recovery would fail at the same I/O again, and the recovery
   // would retry forever. The seed is a hash of the run seed (--seed) and a
-  // counter, because Random is a Lehmer generator and nearby seeds give
-  // closely related sequences. The listener is created again at each DB open,
-  // so the counter starts again at 0 after a reopen.
+  // counter. The listener is created again at each DB open, so the counter
+  // starts again at 0 after a reopen.
   uint32_t NextFaultInjectionSeed() {
     uint64_t hash_high = 0;
     uint64_t hash_low = 0;

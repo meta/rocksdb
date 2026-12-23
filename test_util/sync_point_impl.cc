@@ -25,11 +25,6 @@ void KillPoint::TestKillRandom(const std::string& kill_point, int odds_weight,
   }
 
   assert(odds > 0);
-  if (odds % 7 == 0) {
-    // class Random uses multiplier 16807, which is 7^5. If odds are
-    // multiplier of 7, there might be limited values generated.
-    odds++;
-  }
   auto* r = Random::GetTLSInstance();
   bool crash = r->OneIn(odds);
   if (crash) {
