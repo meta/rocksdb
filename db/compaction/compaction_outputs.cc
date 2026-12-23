@@ -23,6 +23,7 @@
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/options.h"
+#include "rocksdb/table.h"
 #include "rocksdb/table_reader_caller.h"
 #include "util/stop_watch.h"
 
@@ -498,6 +499,8 @@ Status CompactionOutputs::AddToOutput(
     }
 
     TableBuilderAddContext add_context;
+    add_context.is_warm =
+        request_cache_hints_ && c_iter.IsCurrentEntryFromCache();
     const TableBuilderAddResult add_result =
         builder_->TryAdd(key, value, &add_context);
 
@@ -975,6 +978,14 @@ void CompactionOutputs::FillFilesToCutForTtl() {
 CompactionOutputs::CompactionOutputs(const Compaction* compaction,
                                      const bool is_proximal_level)
     : compaction_(compaction), is_proximal_level_(is_proximal_level) {
+  const auto& factory = compaction->mutable_cf_options().table_factory;
+  if (factory) {
+    const auto* options = factory->GetOptions<BlockBasedTableOptions>();
+    request_cache_hints_ = options && options->block_cache &&
+                           options->prepopulate_block_cache ==
+                               BlockBasedTableOptions::PrepopulateBlockCache::
+                                   kFlushAndWarmCompaction;
+  }
   partitioner_ = compaction->output_level() == 0
                      ? nullptr
                      : compaction->CreateSstPartitioner();

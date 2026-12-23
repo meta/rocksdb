@@ -890,8 +890,9 @@ DEFINE_string(optimize_key_common_prefix, "",
 
 DEFINE_int64(prepopulate_block_cache, 0,
              "Pre-populate hot/warm blocks in block cache. 0 to disable, 1 "
-             "to insert during flush, and 2 to insert during flush and "
-             "compaction");
+             "to insert during flush, 2 to insert during flush and "
+             "compaction, 3 to insert during flush and "
+             "selectively for warm compaction blocks");
 
 DEFINE_uint32(uncache_aggressiveness,
               ROCKSDB_NAMESPACE::ColumnFamilyOptions().uncache_aggressiveness,
@@ -6276,6 +6277,10 @@ class Benchmark {
         case 2:
           prepopulate_block_cache = BlockBasedTableOptions::
               PrepopulateBlockCache::kFlushAndCompaction;
+          break;
+        case 3:
+          prepopulate_block_cache = BlockBasedTableOptions::
+              PrepopulateBlockCache::kFlushAndWarmCompaction;
           break;
         default:
           fprintf(stderr, "Unknown prepopulate block cache mode\n");

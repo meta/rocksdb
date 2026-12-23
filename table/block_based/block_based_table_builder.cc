@@ -458,6 +458,7 @@ struct BlockBasedTableBuilder::ParallelCompressionRep {
     std::vector<std::unique_ptr<IndexFactoryBuilder::PreparedAddEntry>>
         custom_prepared_entries;
     bool custom_entries_prepared = false;
+    bool warm_in_cache = false;
   };
 
   // Ring buffer of emitted blocks that may or may not yet be compressed.
@@ -988,23 +989,40 @@ struct BlockBasedTableBuilder::ParallelCompressionRep {
 };
 
 struct WarmCacheConfig {
-  const bool enabled;
+  enum class Mode : uint8_t {
+    kDisabled,
+    kAllBlocks,
+    kSelectiveCompaction,
+  };
+
+  const Mode mode;
   const Cache::Priority priority;
 
   static WarmCacheConfig Compute(
-      BlockBasedTableOptions::PrepopulateBlockCache mode,
+      BlockBasedTableOptions::PrepopulateBlockCache opt,
       TableFileCreationReason reason) {
-    bool enabled = false;
+    Mode mode = Mode::kDisabled;
     Cache::Priority priority = Cache::Priority::LOW;
-    switch (mode) {
+    switch (opt) {
       case BlockBasedTableOptions::PrepopulateBlockCache::kFlushOnly:
-        enabled = (reason == TableFileCreationReason::kFlush);
+        if (reason == TableFileCreationReason::kFlush) {
+          mode = Mode::kAllBlocks;
+        }
         break;
       case BlockBasedTableOptions::PrepopulateBlockCache::kFlushAndCompaction:
-        enabled = (reason == TableFileCreationReason::kFlush ||
-                   reason == TableFileCreationReason::kCompaction);
-        if (reason == TableFileCreationReason::kCompaction) {
+        if (reason == TableFileCreationReason::kFlush) {
+          mode = Mode::kAllBlocks;
+        } else if (reason == TableFileCreationReason::kCompaction) {
+          mode = Mode::kAllBlocks;
           priority = Cache::Priority::BOTTOM;
+        }
+        break;
+      case BlockBasedTableOptions::PrepopulateBlockCache::
+          kFlushAndWarmCompaction:
+        if (reason == TableFileCreationReason::kFlush) {
+          mode = Mode::kAllBlocks;
+        } else if (reason == TableFileCreationReason::kCompaction) {
+          mode = Mode::kSelectiveCompaction;
         }
         break;
       case BlockBasedTableOptions::PrepopulateBlockCache::kDisable:
@@ -1012,7 +1030,7 @@ struct WarmCacheConfig {
       default:
         assert(false);
     }
-    return {enabled, priority};
+    return {mode, priority};
   }
 };
 
@@ -1048,6 +1066,9 @@ struct BlockBasedTableBuilder::Rep {
   // compression dictionary is enabled so we can finalize the dictionary before
   // compressing any data blocks.
   std::vector<std::string> data_block_buffers;
+  // Parallel per-block warmth flags for `data_block_buffers` while in
+  // `State::kBuffered` (1 = warm, 0 = cold).
+  std::vector<uint8_t> data_block_buffers_warm;
   RangeDelBlockBuilder range_del_block;
 
   InternalKeySliceTransform internal_prefix_transform;
@@ -1324,6 +1345,12 @@ struct BlockBasedTableBuilder::Rep {
   std::unique_ptr<ParallelCompressionRep> pc_rep;
   RelaxedAtomic<uint64_t> worker_cpu_micros{0};
   const WarmCacheConfig warm_cache_config;
+  // Emit-thread state tracking whether the currently accumulating data block
+  // received at least one warm entry from compaction input.
+  bool current_data_block_is_warm = false;
+  // Set once at least one entry in this SST originated from a cached input
+  // block; gates meta-block warming in kSelectiveCompaction mode.
+  RelaxedAtomic<bool> has_any_warm_data_block{false};
   BlockCreateContext create_context;
 
   // The size of the "tail" part of a SST file. "Tail" refers to
@@ -2209,6 +2236,11 @@ BlockBasedTableBuilder::~BlockBasedTableBuilder() {
 }
 
 void BlockBasedTableBuilder::Add(const Slice& ikey, const Slice& value) {
+  AddImpl(ikey, value, /*is_warm=*/false);
+}
+
+void BlockBasedTableBuilder::AddImpl(const Slice& ikey, const Slice& value,
+                                     bool is_warm) {
   Rep* r = rep_.get();
   assert(rep_->state != Rep::State::kClosed);
   if (UNLIKELY(!ok())) {
@@ -2317,6 +2349,10 @@ void BlockBasedTableBuilder::Add(const Slice& ikey, const Slice& value) {
 
     // NOTE: WriteBatch guarantees keys < 4GB; value size checked above
     r->data_block.AddWithLastKey(entry_ikey, entry_value, r->last_ikey);
+    if (is_warm) {
+      r->current_data_block_is_warm = true;
+      r->has_any_warm_data_block.StoreRelaxed(true);
+    }
     r->last_ikey.assign(entry_ikey.data(), entry_ikey.size());
     assert(!r->last_ikey.empty());
     if (r->state == Rep::State::kBuffered) {
@@ -2366,7 +2402,7 @@ TableBuilderAddResult BlockBasedTableBuilder::TryAdd(
     const Slice& ikey, const Slice& value, TableBuilderAddContext* context) {
   assert(context != nullptr);
   context->new_table_reason = TableBuilderNewTableReason::kNone;
-  Add(ikey, value);
+  AddImpl(ikey, value, context->is_warm);
   return TableBuilderAddResult::kAdded;
 }
 
@@ -2379,6 +2415,8 @@ void BlockBasedTableBuilder::Flush(const Slice* first_key_in_next_block) {
   if (r->data_block.empty()) {
     return;
   }
+  const bool block_is_warm = r->current_data_block_is_warm;
+  r->current_data_block_is_warm = false;
   Slice uncompressed_block_data = r->data_block.Finish();
 
   // NOTE: compression sampling is done here in the same thread as building
@@ -2449,6 +2487,10 @@ void BlockBasedTableBuilder::Flush(const Slice* first_key_in_next_block) {
     r->data_block.SwapAndReset(uncompressed_block_holder);
     assert(uncompressed_block_data.size() == uncompressed_block_holder.size());
     rep_->data_block_buffers.emplace_back(std::move(uncompressed_block_holder));
+    if (r->warm_cache_config.mode ==
+        WarmCacheConfig::Mode::kSelectiveCompaction) {
+      r->data_block_buffers_warm.push_back(block_is_warm);
+    }
     rep_->data_begin_offset += uncompressed_block_data.size();
     MaybeEnterUnbuffered(first_key_in_next_block);
   } else {
@@ -2465,10 +2507,10 @@ void BlockBasedTableBuilder::Flush(const Slice* first_key_in_next_block) {
 
     if (r->IsParallelCompressionActive()) {
       EmitBlockForParallel(r->data_block.MutableBuffer(), r->last_ikey,
-                           first_key_in_next_block);
+                           first_key_in_next_block, block_is_warm);
     } else {
       EmitBlock(r->data_block.MutableBuffer(), r->last_ikey,
-                first_key_in_next_block);
+                first_key_in_next_block, block_is_warm);
     }
     r->data_block.Reset();
   }
@@ -2476,7 +2518,7 @@ void BlockBasedTableBuilder::Flush(const Slice* first_key_in_next_block) {
 
 void BlockBasedTableBuilder::EmitBlockForParallel(
     std::string& uncompressed, const Slice& last_key_in_current_block,
-    const Slice* first_key_in_next_block) {
+    const Slice* first_key_in_next_block, bool is_warm_data_block) {
   Rep* r = rep_.get();
   assert(r->state == Rep::State::kUnbuffered);
   assert(uncompressed.size() > 0);
@@ -2494,6 +2536,7 @@ void BlockBasedTableBuilder::EmitBlockForParallel(
   // commit data from the slot's previous iteration.
   block_rep->index_entry_prepared = false;
   block_rep->custom_entries_prepared = false;
+  block_rep->warm_in_cache = is_warm_data_block;
 
   // Stage the built-in index entry (skipped only in kCustomOnly).
   // PrepareAddEntryDirect bypasses ParseInternalKey + repack.
@@ -2615,7 +2658,8 @@ void BlockBasedTableBuilder::EmitBlockForParallel(
 }
 void BlockBasedTableBuilder::EmitBlock(std::string& uncompressed,
                                        const Slice& last_key_in_current_block,
-                                       const Slice* first_key_in_next_block) {
+                                       const Slice* first_key_in_next_block,
+                                       bool is_warm_data_block) {
   Rep* r = rep_.get();
   assert(r->state == Rep::State::kUnbuffered);
   // Single-threaded context only
@@ -2625,7 +2669,7 @@ void BlockBasedTableBuilder::EmitBlock(std::string& uncompressed,
   // needs to be skipped for the first block after padding.
   bool skip_delta_encoding = false;
   WriteBlock(uncompressed, &r->pending_handle, BlockType::kData,
-             &skip_delta_encoding);
+             &skip_delta_encoding, is_warm_data_block);
   if (LIKELY(ok())) {
     // We do not emit the index entry for a block until we have seen the
     // first key for the next data block.  This allows us to use shorter
@@ -2643,7 +2687,8 @@ void BlockBasedTableBuilder::EmitBlock(std::string& uncompressed,
 void BlockBasedTableBuilder::WriteBlock(const Slice& uncompressed_block_data,
                                         BlockHandle* handle,
                                         BlockType block_type,
-                                        bool* skip_delta_encoding) {
+                                        bool* skip_delta_encoding,
+                                        bool is_warm_data_block) {
   Rep* r = rep_.get();
   assert(r->state == Rep::State::kUnbuffered);
   // Single-threaded context only
@@ -2680,7 +2725,8 @@ void BlockBasedTableBuilder::WriteBlock(const Slice& uncompressed_block_data,
       type, handle, block_type, &uncompressed_block_data, skip_delta_encoding,
       type == kNoCompression || r->table_options.checksum != kCRC32c
           ? nullptr
-          : &block_contents_crc32c);
+          : &block_contents_crc32c,
+      is_warm_data_block);
   r->single_threaded_compressed_output.Reset();
   if (is_data_block) {
     r->props.data_size = r->get_offset();
@@ -2735,7 +2781,8 @@ void BlockBasedTableBuilder::BGWorker(WorkingAreaPair& working_area) {
           block_rep->compression_type, &rep_->pending_handle, BlockType::kData,
           &uncompressed, &skip_delta_encoding,
           has_precomputed_block_contents_crc32c ? &block_rep->contents_checksum
-                                                : nullptr);
+                                                : nullptr,
+          block_rep->warm_in_cache);
       if (LIKELY(ios.ok())) {
         rep_->props.data_size = rep_->get_offset();
         rep_->props.uncompressed_data_size += block_rep->uncompressed.size();
@@ -2967,20 +3014,23 @@ void BlockBasedTableBuilder::WriteMaybeCompressedBlock(
     const Slice& block_contents, CompressionType comp_type, BlockHandle* handle,
     BlockType block_type, const Slice* uncompressed_block_data,
     bool* skip_delta_encoding,
-    const uint32_t* precomputed_block_contents_crc32c) {
+    const uint32_t* precomputed_block_contents_crc32c,
+    bool is_warm_data_block) {
   // Must have pre-checked status in single-threaded context
   assert(status().ok());
   assert(io_status().ok());
   rep_->SetIOStatus(WriteMaybeCompressedBlockImpl(
       block_contents, comp_type, handle, block_type, uncompressed_block_data,
-      skip_delta_encoding, precomputed_block_contents_crc32c));
+      skip_delta_encoding, precomputed_block_contents_crc32c,
+      is_warm_data_block));
 }
 
 IOStatus BlockBasedTableBuilder::WriteMaybeCompressedBlockImpl(
     const Slice& block_contents, CompressionType comp_type, BlockHandle* handle,
     BlockType block_type, const Slice* uncompressed_block_data,
     bool* skip_delta_encoding,
-    const uint32_t* precomputed_block_contents_crc32c) {
+    const uint32_t* precomputed_block_contents_crc32c,
+    bool is_warm_data_block) {
   // File format contains a sequence of blocks where each block has:
   //    block_data: uint8[n]
   //    compression_type: uint8
@@ -3124,7 +3174,13 @@ IOStatus BlockBasedTableBuilder::WriteMaybeCompressedBlockImpl(
     }
   }
 
-  if (r->warm_cache_config.enabled) {
+  const auto& config = r->warm_cache_config;
+  const bool should_warm =
+      config.mode == WarmCacheConfig::Mode::kAllBlocks ||
+      (config.mode == WarmCacheConfig::Mode::kSelectiveCompaction &&
+       (is_data_block ? is_warm_data_block
+                      : r->has_any_warm_data_block.LoadRelaxed()));
+  if (should_warm) {
     io_s = status_to_io_status(
         InsertBlockInCacheHelper(*uncompressed_block_data, handle, block_type));
     if (UNLIKELY(!io_s.ok())) {
@@ -4032,19 +4088,25 @@ void BlockBasedTableBuilder::MaybeEnterUnbuffered(
       first_key_in_loop_next_block_ptr = first_key_in_next_block;
     }
 
+    assert(r->data_block_buffers_warm.empty() ||
+           r->data_block_buffers.size() == r->data_block_buffers_warm.size());
     auto& data_block = r->data_block_buffers[i];
+    const bool block_is_warm = !r->data_block_buffers_warm.empty() &&
+                               r->data_block_buffers_warm[i] != 0;
     iter->SeekToLast();
     assert(iter->Valid());
     if (r->IsParallelCompressionActive()) {
       EmitBlockForParallel(data_block, iter->key(),
-                           first_key_in_loop_next_block_ptr);
+                           first_key_in_loop_next_block_ptr, block_is_warm);
 
     } else {
-      EmitBlock(data_block, iter->key(), first_key_in_loop_next_block_ptr);
+      EmitBlock(data_block, iter->key(), first_key_in_loop_next_block_ptr,
+                block_is_warm);
     }
     std::swap(iter, next_block_iter);
   }
   r->data_block_buffers.clear();
+  r->data_block_buffers_warm.clear();
   r->data_begin_offset = 0;
   // Release all reserved cache for data block buffers
   if (r->compression_dict_buffer_cache_res_mgr != nullptr) {
