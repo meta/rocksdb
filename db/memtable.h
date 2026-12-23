@@ -165,9 +165,9 @@ class ReadOnlyMemTable {
   //
   // REQUIRES: external synchronization to prevent simultaneous
   // operations on the same MemTable (unless this Memtable is immutable).
-  // REQUIRES: SkipList memtable representation. This function is not
-  // implemented for any other type of memtable representation (vectorrep,
-  // hashskiplist,...).
+  // REQUIRES: at least one point entry, and a SkipList or sorted hash memtable
+  // representation. This function is not implemented for any other type of
+  // memtable representation (vectorrep, hashskiplist,...).
   virtual void UniqueRandomSample(const uint64_t& target_sample_size,
                                   std::unordered_set<const char*>* entries) = 0;
 
@@ -568,7 +568,14 @@ class ReadOnlyMemTable {
 
   void MarkForFlush() { marked_for_flush_.StoreRelaxed(true); }
 
+  void ClearMarkForFlush() { marked_for_flush_.StoreRelaxed(false); }
+
   bool IsMarkedForFlush() const { return marked_for_flush_.LoadRelaxed(); }
+
+  // The output of a MemPurge holds data that is already purged.
+  // REQUIRES: called before the memtable is added to the imm list.
+  void MarkMemPurgeOutput() { mempurge_output_ = true; }
+  bool IsMemPurgeOutput() const { return mempurge_output_; }
 
  protected:
   friend class MemTableList;
@@ -578,6 +585,7 @@ class ReadOnlyMemTable {
   // These are used to manage memtable flushes to storage
   bool flush_in_progress_{false};  // started the flush
   bool flush_completed_{false};    // finished the flush
+  bool mempurge_output_{false};
   uint64_t file_number_{0};
 
   // The updates to be applied to the transaction log when this
@@ -677,7 +685,9 @@ class MemTable final : public ReadOnlyMemTable {
                           std::unordered_set<const char*>* entries) override {
     // TODO(bjlemaire): at the moment, only supported by skiplistrep.
     // Extend it to all other memtable representations.
-    table_->UniqueRandomSample(NumEntries(), target_sample_size, entries);
+    // table_ holds the point entries; range deletions are kept separately.
+    table_->UniqueRandomSample(NumEntries() - NumRangeDeletion(),
+                               target_sample_size, entries);
   }
 
   // This method heuristically determines if the memtable should continue to

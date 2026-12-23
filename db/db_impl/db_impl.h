@@ -4790,7 +4790,8 @@ class DBImpl : public DB
   // case.
   // atomic_flush_install_cv_ makes sure that threads install atomic flush
   // results sequentially. Flush results of memtables with lower IDs get
-  // installed to MANIFEST first.
+  // installed to MANIFEST first. The end of a mempurge job also signals it
+  // (see ColumnFamilyData::mempurge_job_running()).
   InstrumentedCondVar atomic_flush_install_cv_;
 
   bool wal_in_db_path_ = false;

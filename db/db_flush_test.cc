@@ -1137,6 +1137,8 @@ TEST_F(DBFlushTest, MemPurgeBasic) {
     ASSERT_EQ(Get(KEY7), p_v7);
     ASSERT_EQ(Get(KEY8), p_v8);
     ASSERT_EQ(Get(KEY9), p_v9);
+    // A memtable switch during a mempurge makes it fall back to a flush.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   }
 
   // Check that there was at least one mempurge
@@ -1276,6 +1278,8 @@ TEST_F(DBFlushTest, MemPurgeBasicToggle) {
     for (size_t j = 0; j < KEYS.size(); j++) {
       ASSERT_EQ(Get(KEYS[j]), RNDVALS[j]);
     }
+    // A memtable switch during a mempurge makes it fall back to a flush.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   }
 
   // Check that there was at least one mempurge
@@ -1317,113 +1321,6 @@ TEST_F(DBFlushTest, MemPurgeBasicToggle) {
 // supported with RocksDB LITE because it
 // relies on dynamically changing the option
 // flag experimental_mempurge_threshold.
-
-// At the moment, MemPurge feature is deactivated
-// when atomic_flush is enabled. This is because the level
-// of garbage between Column Families is not guaranteed to
-// be consistent, therefore a CF could hypothetically
-// trigger a MemPurge while another CF would trigger
-// a regular Flush.
-TEST_F(DBFlushTest, MemPurgeWithAtomicFlush) {
-  Options options = CurrentOptions();
-
-  // The following options are used to enforce several values that
-  // may already exist as default values to make this test resilient
-  // to default value updates in the future.
-  options.statistics = CreateDBStatistics();
-
-  // Record all statistics.
-  options.statistics->set_stats_level(StatsLevel::kAll);
-
-  // create the DB if it's not already present
-  options.create_if_missing = true;
-
-  // Useful for now as we are trying to compare uncompressed data savings on
-  // flush().
-  options.compression = kNoCompression;
-
-  // Prevent memtable in place updates. Should already be disabled
-  // (from Wiki:
-  //  In place updates can be enabled by toggling on the bool
-  //  inplace_update_support flag. However, this flag is by default set to
-  //  false
-  //  because this thread-safe in-place update support is not compatible
-  //  with concurrent memtable writes. Note that the bool
-  //  allow_concurrent_memtable_write is set to true by default )
-  options.inplace_update_support = false;
-  options.allow_concurrent_memtable_write = true;
-
-  // Enforce size of a single MemTable to 64KB (64KB = 65,536 bytes).
-  options.write_buffer_size = 1 << 20;
-  // Activate the MemPurge prototype.
-  options.experimental_mempurge_threshold = 153.245;
-  // Activate atomic_flush.
-  options.atomic_flush = true;
-
-  const std::vector<std::string> new_cf_names = {"pikachu", "eevie"};
-  CreateColumnFamilies(new_cf_names, options);
-
-  Close();
-
-  // 3 CFs: default will be filled with overwrites (would normally trigger
-  // mempurge)
-  //        new_cf_names[1] will be filled with random values (would trigger
-  //        flush) new_cf_names[2] not filled with anything.
-  ReopenWithColumnFamilies(
-      {kDefaultColumnFamilyName, new_cf_names[0], new_cf_names[1]}, options);
-  size_t num_cfs = handles_.size();
-  ASSERT_EQ(3, num_cfs);
-  ASSERT_OK(Put(1, "foo", "bar"));
-  ASSERT_OK(Put(2, "bar", "baz"));
-
-  std::atomic<uint32_t> mempurge_count{0};
-  std::atomic<uint32_t> sst_count{0};
-  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::FlushJob:MemPurgeSuccessful",
-      [&](void* /*arg*/) { mempurge_count++; });
-  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
-      "DBImpl::FlushJob:SSTFileCreated", [&](void* /*arg*/) { sst_count++; });
-  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
-
-  const size_t KVSIZE = 3;
-  std::vector<std::string> KEYS(KVSIZE);
-  for (size_t k = 0; k < KVSIZE; k++) {
-    KEYS[k] = "IamKey" + std::to_string(k);
-  }
-
-  std::string RNDKEY;
-  std::vector<std::string> RNDVALS(KVSIZE);
-  const std::string NOT_FOUND = "NOT_FOUND";
-
-  // Heavy overwrite workload,
-  // more than would fit in maximum allowed memtables.
-  Random rnd(106);
-  const size_t NUM_REPEAT = 100;
-  const size_t RAND_KEY_LENGTH = 128;
-  const size_t RAND_VALUES_LENGTH = 10240;
-
-  // Insertion of of K-V pairs, multiple times (overwrites).
-  for (size_t i = 0; i < NUM_REPEAT; i++) {
-    for (size_t j = 0; j < KEYS.size(); j++) {
-      RNDKEY = rnd.RandomString(RAND_KEY_LENGTH);
-      RNDVALS[j] = rnd.RandomString(RAND_VALUES_LENGTH);
-      ASSERT_OK(Put(KEYS[j], RNDVALS[j]));
-      ASSERT_OK(Put(1, RNDKEY, RNDVALS[j]));
-      ASSERT_EQ(Get(KEYS[j]), RNDVALS[j]);
-      ASSERT_EQ(Get(1, RNDKEY), RNDVALS[j]);
-    }
-  }
-
-  // Check that there was no mempurge because atomic_flush option is true.
-  const uint32_t EXPECTED_MIN_MEMPURGE_COUNT = 0;
-  // Check that there was at least one SST files created during flush.
-  const uint32_t EXPECTED_SST_COUNT = 1;
-
-  EXPECT_EQ(mempurge_count.exchange(0), EXPECTED_MIN_MEMPURGE_COUNT);
-  EXPECT_GE(sst_count.exchange(0), EXPECTED_SST_COUNT);
-
-  Close();
-}
 
 TEST_F(DBFlushTest, MemPurgeDeleteAndDeleteRange) {
   Options options = CurrentOptions();
@@ -1534,6 +1431,8 @@ TEST_F(DBFlushTest, MemPurgeDeleteAndDeleteRange) {
     if (iter) {
       delete iter;
     }
+    // A memtable switch during a mempurge makes it fall back to a flush.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   }
 
   // Check that there was at least one mempurge
@@ -1709,6 +1608,8 @@ TEST_F(DBFlushTest, MemPurgeAndCompactionFilter) {
     ASSERT_OK(Put(KEY9, p_v9));
 
     ASSERT_OK(Delete(KEY7));
+    // A memtable switch during a mempurge makes it fall back to a flush.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   }
 
   // Check that there was at least one mempurge
@@ -1997,6 +1898,8 @@ TEST_F(DBFlushTest, MemPurgeCorrectLogNumberAndSSTFileCreation) {
     for (uint64_t k = 0; k < values.size(); k++) {
       ASSERT_EQ(Get(KEYS[k]), values[k]);
     }
+    // A memtable switch during a mempurge makes it fall back to a flush.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
   }
 
   ASSERT_OK(WaitForFlushCallbacks());
@@ -2048,83 +1951,1090 @@ TEST_F(DBFlushTest, MemPurgeCorrectLogNumberAndSSTFileCreation) {
   Close();
 }
 
-// Reproduction for MemPurge memtable ID ordering bug.
-// When MemPurge runs, it releases db_mutex_. During that window, new
-// memtables can be switched to the immutable list with higher IDs. When
-// MemPurge re-acquires the mutex and adds its output memtable using the
-// stale ID from mems_.back(), the ordering assertion fires.
-TEST_F(DBFlushTest, MemPurgeIdOrdering) {
+// A memtable switched to the immutable list while MemPurge has the db mutex
+// released holds newer data than the MemPurge output, so the MemPurge must
+// fall back to a flush.
+TEST_F(DBFlushTest, MemPurgeSwitchDuringPurge) {
   Options options = CurrentOptions();
-  options.create_if_missing = true;
   options.compression = kNoCompression;
-  options.inplace_update_support = false;
-  options.allow_concurrent_memtable_write = true;
   options.write_buffer_size = 1 << 20;  // 1MB
-  // Allow enough immutable memtables so writes don't stall while the
-  // flush thread is paused in the sync point.
   options.max_write_buffer_number = 8;
-  // Always attempt MemPurge on flush.
   options.experimental_mempurge_threshold = 1.0;
-  ASSERT_OK(TryReopen(options));
+  Reopen(options);
 
-  // Coordinate via LoadDependency:
-  //   1. Flush thread hits BeforeReacquireMutex -> foreground unblocks
-  //   2. Foreground writes data, triggers memtable switch
-  //   3. Foreground hits SwitchDone -> flush thread unblocks at
-  //   AfterWaitForTest
-  //   4. Flush thread re-acquires mutex, tries AddMemTable with stale ID
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
       {{"FlushJob::MemPurge:BeforeReacquireMutex",
-        "DBFlushTest::MemPurgeIdOrdering:StartWriting"},
-       {"DBFlushTest::MemPurgeIdOrdering:SwitchDone",
+        "DBFlushTest::MemPurgeSwitchDuringPurge:Overwrite"},
+       {"DBFlushTest::MemPurgeSwitchDuringPurge:SwitchDone",
         "FlushJob::MemPurge:AfterWaitForTest"}});
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
 
-  const int kValueSize = 10240;  // 10KB values like MemPurgeBasic
+  // Overwrite the same keys until the memtable fills and MemPurge starts.
   const int kNumKeys = 30;
   Random rnd(301);
-
-  // Fill the memtable with overwrites of the same keys so MemPurge
-  // can compact them down (high garbage ratio). Each round is ~300KB,
-  // need ~3 rounds to approach the 1MB write_buffer_size.
-  for (int round = 0; round < 3; round++) {
+  for (int round = 0; round < 4; round++) {
     for (int i = 0; i < kNumKeys; i++) {
-      ASSERT_OK(Put("key" + std::to_string(i), rnd.RandomString(kValueSize)));
+      ASSERT_OK(Put("key" + std::to_string(i), rnd.RandomString(10240)));
     }
   }
 
-  // One more round should trigger a flush with MemPurge in the background.
-  for (int i = 0; i < kNumKeys; i++) {
-    ASSERT_OK(Put("key" + std::to_string(i), rnd.RandomString(kValueSize)));
-  }
+  // While MemPurge has the db mutex released, overwrite a purged key and
+  // switch that memtable to the immutable list.
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeSwitchDuringPurge:Overwrite");
+  ASSERT_OK(Put("key0", "new"));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeSwitchDuringPurge:SwitchDone");
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
 
-  // Block until MemPurge reaches the sync point (db_mutex_ released).
-  TEST_SYNC_POINT("DBFlushTest::MemPurgeIdOrdering:StartWriting");
-
-  // Now MemPurge is paused with db_mutex_ released. Write enough data
-  // to fill another memtable and trigger a switch. This creates an
-  // immutable memtable with a higher ID than the one being mempurged.
-  for (int i = 0; i < kNumKeys * 4; i++) {
-    ASSERT_OK(Put("newkey" + std::to_string(i), rnd.RandomString(kValueSize)));
-  }
-
-  // Let MemPurge continue -- it will re-acquire the mutex and try to
-  // add the output memtable with the stale ID.
-  TEST_SYNC_POINT("DBFlushTest::MemPurgeIdOrdering:SwitchDone");
-
-  // Allow background work to finish.
-  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
-
-  // If the bug is present, the assertion in AddMemTable fires before
-  // we reach here.
-  for (int i = 0; i < kNumKeys; i++) {
+  ASSERT_EQ(Get("key0"), "new");
+  ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+  for (int i = 1; i < kNumKeys; i++) {
     ASSERT_NE(Get("key" + std::to_string(i)), "NOT_FOUND");
   }
 
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
-
   Close();
+}
+
+TEST_F(DBFlushTest, MemPurgeSingleDeletePairs) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.experimental_mempurge_threshold = 0.5;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(TryReopen(options));
+
+  std::atomic<uint32_t> mempurge_count{0};
+  std::atomic<uint32_t> mempurge_attempts{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful", [&](void* /*arg*/) {
+        mempurge_count++;
+        mempurge_attempts++;
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeUnsuccessful",
+      [&](void* /*arg*/) { mempurge_attempts++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Entities with unique keys leave no garbage (the estimate counts the entry
+  // types it does not check as useful), so full memtables are flushed without
+  // a mempurge attempt.
+  Random rnd(301);
+  int k = 0;
+  for (; k < 10000; ++k) {
+    ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), Key(k),
+                             {{"c", rnd.RandomString(200)}}));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_EQ(mempurge_attempts.load(), 0);
+  const int num_l0_files = NumTableFilesAtLevel(0);
+  ASSERT_GT(num_l0_files, 1);
+
+  // A queue: every other key is SingleDeleted right after its Put. The values
+  // are empty, so counting the SingleDeletes as useful would make the memtable
+  // only a third garbage. Merge operands are mempurged too.
+  ASSERT_OK(Merge("merged", "a"));
+  ASSERT_OK(Merge("merged", "b"));
+  const int queue_start = k;
+  uint64_t num_imm = 0;
+  for (; num_imm < 1; ++k) {
+    ASSERT_OK(Put(Key(k), ""));
+    if (k % 2 == 1) {
+      ASSERT_OK(SingleDelete(Key(k)));
+    }
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurge_count.load(), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0), num_l0_files);
+
+  for (int i = queue_start; i < k; ++i) {
+    ASSERT_EQ(Get(Key(i)), i % 2 == 1 ? "NOT_FOUND" : "");
+  }
+  ASSERT_EQ(Get("merged"), "a,b");
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// With atomic flush, a full memtable is mempurged without flushing the other
+// column families. One that is not mempurged waits for the next writes to its
+// column family, which flush all of them atomically, mempurge output included.
+TEST_F(DBFlushTest, MemPurgeWithAtomicFlush) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+
+  std::atomic<int> mempurges{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Overwrites of one key switch the default column family's memtable, which
+  // is mempurged. Pikachu's memtable is not switched.
+  ASSERT_OK(Put(1, "key", "value"));
+  Random rnd(301);
+  std::string overwritten;
+  uint64_t num_imm = 0;
+  while (num_imm == 0) {
+    overwritten = rnd.RandomString(10240);
+    ASSERT_OK(Put("overwritten", overwritten));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 1);
+  ASSERT_TRUE(db_->GetIntProperty(
+      handles_[1], DB::Properties::kNumImmutableMemTable, &num_imm));
+  ASSERT_EQ(num_imm, 0);
+
+  // Unique keys fill the next memtable, which is not mempurged.
+  std::vector<std::string> values;
+  num_imm = 1;
+  while (num_imm < 2) {
+    values.push_back(rnd.RandomString(10240));
+    ASSERT_OK(Put(Key(static_cast<int>(values.size()) - 1), values.back()));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 0);
+  // The first write schedules the flush, and the second starts it.
+  ASSERT_OK(Put("z0", "v"));
+  ASSERT_OK(Put("z1", "v"));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 1), 1);
+
+  ASSERT_EQ(Get("overwritten"), overwritten);
+  ASSERT_EQ(Get(1, "key"), "value");
+  for (size_t k = 0; k < values.size(); ++k) {
+    ASSERT_EQ(Get(Key(static_cast<int>(k))), values[k]);
+  }
+
+  // With max_write_buffer_number=3, a memtable switched alone next to a
+  // mempurge output leaves no room for the newer memtable that the atomic flush
+  // switches when it is not mempurged, which would stop writes. So all column
+  // families are flushed, and writes do not stop.
+  ASSERT_OK(db_->SetOptions({{"max_write_buffer_number", "3"}}));
+  ASSERT_OK(Put(1, "key2", "value2"));
+  num_imm = 0;
+  while (num_imm == 0) {
+    overwritten = rnd.RandomString(10240);
+    ASSERT_OK(Put("overwritten", overwritten));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 2);
+  // 1.5MB of unique keys switch exactly one memtable.
+  for (int i = 0; i < 150; ++i) {
+    values.push_back(rnd.RandomString(10240));
+    ASSERT_OK(Put(Key(static_cast<int>(values.size()) - 1), values.back()));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 2);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 2);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 1), 2);
+  ASSERT_EQ(Get(1, "key2"), "value2");
+  std::map<std::string, std::string> stall_stats;
+  ASSERT_TRUE(dbfull()->GetMapProperty(DB::Properties::kCFWriteStallStats,
+                                       &stall_stats));
+  ASSERT_EQ(stall_stats[WriteStallStatsMapKeys::TotalStops()], "0");
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// An atomic flush scheduled while a mempurge runs covers its memtables, so the
+// mempurge falls back and leaves them to it. The atomic flush waits for it,
+// even when the column family has no other memtable to flush. A job that leaves
+// its memtables otherwise marks the active memtable for flush, even when it is
+// empty, and the atomic flush that takes those memtables clears that mark.
+TEST_F(DBFlushTest, MemPurgeWithAtomicFlushDuringMemPurge) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 2;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // Pikachu's full memtables start atomic flushes.
+  ASSERT_OK(dbfull()->SetOptions(handles_[1],
+                                 {{"experimental_mempurge_threshold", "0"}}));
+
+  std::atomic<int> mempurges{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"FlushJob::MemPurge:BeforeReacquireMutex",
+        "DBFlushTest::MemPurgeWithAtomicFlushDuringMemPurge:Running"},
+       {"DBImpl::BackgroundFlush:WaitForMemPurge",
+        "FlushJob::MemPurge:AfterWaitForTest"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Overwrites fill the default column family's memtable, and writes to
+  // pikachu switch it, so that its next memtable stays empty.
+  Random rnd(301);
+  std::string overwritten;
+  uint64_t num_imm = 0;
+  for (int i = 0; num_imm == 0; ++i) {
+    overwritten = rnd.RandomString(10240);
+    ASSERT_OK(Put("overwritten", overwritten));
+    ASSERT_OK(Put(1, Key(i), "value"));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWithAtomicFlushDuringMemPurge:Running");
+  // 1.5MB of unique keys switch pikachu's memtable once.
+  for (int i = 0; i < 150; ++i) {
+    ASSERT_OK(Put(1, "unique" + std::to_string(i), rnd.RandomString(10240)));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 0);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 1), 1);
+  // That atomic flush took the memtable, so the next writes switch no other.
+  ASSERT_OK(Put("z0", "v"));
+  ASSERT_OK(Put("z1", "v"));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  ASSERT_EQ(num_imm, 0);
+
+  // Unique keys fill the next memtable, which writes to pikachu switch, and
+  // which is not mempurged. Its job marks the empty active memtable for flush.
+  num_imm = 0;
+  for (int i = 0; num_imm == 0; ++i) {
+    ASSERT_OK(Put(Key(i), rnd.RandomString(10240)));
+    ASSERT_OK(Put(1, Key(i), "value"));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  // Pikachu's next atomic flush takes the memtable, so the next writes switch
+  // no memtable of one entry.
+  for (int i = 0; i < 150; ++i) {
+    ASSERT_OK(Put(1, "next" + std::to_string(i), rnd.RandomString(10240)));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 2);
+  ASSERT_OK(Put("z2", "v"));
+  ASSERT_OK(Put("z3", "v"));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 0);
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  ASSERT_EQ(num_imm, 0);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Get("overwritten"), overwritten);
+}
+
+// An atomic flush waits only for the mempurge jobs of the column families that
+// it flushes, so that a mempurge job of another column family does not hold it.
+TEST_F(DBFlushTest, MemPurgeOfOtherColumnFamilyDuringAtomicFlush) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 3;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+
+  // The mempurge of the default column family is held until pikachu's
+  // mempurge is held, which is held until the atomic flush ends.
+  std::atomic<int> rewrites{0};
+  std::atomic<int> mempurges{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::MemPurge:BeforeReacquireMutex", [&](void* /*arg*/) {
+        const int rewrite = rewrites++;
+        if (rewrite == 0) {
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:DefaultHeld");
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:ReleaseDefault");
+        } else if (rewrite == 1) {
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:PikachuHeld");
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:ReleasePikachu");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBFlushTest::MemPurgeOfOtherCF:DefaultHeld",
+        "DBFlushTest::MemPurgeOfOtherCF:Flush"},
+       {"DBImpl::BackgroundFlush:WaitForMemPurge",
+        "DBFlushTest::MemPurgeOfOtherCF:FillPikachu"},
+       {"DBFlushTest::MemPurgeOfOtherCF:PikachuHeld",
+        "DBFlushTest::MemPurgeOfOtherCF:ReleaseDefault"},
+       {"DBFlushTest::MemPurgeOfOtherCF:Flushed",
+        "DBFlushTest::MemPurgeOfOtherCF:ReleasePikachu"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Overwrites switch the default column family's memtable alone.
+  Random rnd(301);
+  std::string value;
+  uint64_t num_imm = 0;
+  while (num_imm == 0) {
+    value = rnd.RandomString(10240);
+    ASSERT_OK(Put("key", value));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  // While that mempurge is held, an atomic flush of the default column family
+  // waits for it. Pikachu is empty, so the atomic flush leaves it out.
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:Flush");
+  port::Thread flusher([&]() { ASSERT_OK(Flush()); });
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:FillPikachu");
+  num_imm = 0;
+  while (num_imm == 0) {
+    ASSERT_OK(Put(1, "key", rnd.RandomString(10240)));
+    ASSERT_TRUE(db_->GetIntProperty(
+        handles_[1], DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  // The atomic flush ends while pikachu's mempurge is held.
+  flusher.join();
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeOfOtherCF:Flushed");
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 1), 0);
+  ASSERT_EQ(Get("key"), value);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// An atomic flush that selects a column family before the mempurge job of its
+// memtable switched alone picks that memtable waits for the job before it picks
+// memtables, so that it takes that memtable, which the job leaves to it.
+TEST_F(DBFlushTest, MemPurgeWithAtomicFlushBeforePick) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 2;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // Pikachu's full memtables start atomic flushes.
+  ASSERT_OK(dbfull()->SetOptions(handles_[1],
+                                 {{"experimental_mempurge_threshold", "0"}}));
+
+  std::atomic<int> mempurges{0};
+  std::atomic<int> wal_syncs{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  // Flush jobs sync closed WAL files without the DB mutex before they pick
+  // memtables: first the mempurge job, then the atomic flush.
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+        const int sync = wal_syncs++;
+        if (sync == 0) {
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeWithAtomicFlushBeforePick:Job");
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWithAtomicFlushBeforePick:ReleaseJob");
+        } else if (sync == 1) {
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWithAtomicFlushBeforePick:Atomic");
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWithAtomicFlushBeforePick:ReleaseAtomic");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBFlushTest::MemPurgeWithAtomicFlushBeforePick:Job",
+        "DBFlushTest::MemPurgeWithAtomicFlushBeforePick:FillPikachu"},
+       {"DBFlushTest::MemPurgeWithAtomicFlushBeforePick:Atomic",
+        "DBFlushTest::MemPurgeWithAtomicFlushBeforePick:ReleaseJob"},
+       {"DBImpl::FlushMemTableToOutputFile:AfterPickMemtables",
+        "DBFlushTest::MemPurgeWithAtomicFlushBeforePick:ReleaseAtomic"},
+       {"DBImpl::AtomicFlushMemTablesToOutputFiles:WaitForMemPurge",
+        "FlushJob::MemPurge:AfterWaitForTest"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Overwrites fill the default column family's memtable, and writes to
+  // pikachu switch it, so that its next memtable stays empty. Its mempurge job
+  // is held before it picks the memtable.
+  Random rnd(301);
+  std::string overwritten;
+  uint64_t num_imm = 0;
+  for (int i = 0; num_imm == 0; ++i) {
+    overwritten = rnd.RandomString(10240);
+    ASSERT_OK(Put("overwritten", overwritten));
+    ASSERT_OK(Put(1, Key(i), "value"));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  // 1.5MB of unique keys switch pikachu's memtable once, which starts an
+  // atomic flush. It selects the default column family, and is held before it
+  // picks memtables until the mempurge job picked its memtable.
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWithAtomicFlushBeforePick:FillPikachu");
+  for (int i = 0; i < 150; ++i) {
+    ASSERT_OK(Put(1, "unique" + std::to_string(i), rnd.RandomString(10240)));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 0);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 0), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0, 1), 1);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Get("overwritten"), overwritten);
+}
+
+// An atomic flush covers the memtables it switches, including a mempurge
+// output. While it is pending, the column family's next full memtable starts an
+// atomic flush rather than a mempurge with that output, which would get a
+// memtable ID above what the atomic flush persists.
+TEST_F(DBFlushTest, MemPurgeWithPendingAtomicFlush) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 2;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // Pikachu's full memtables start atomic flushes.
+  ASSERT_OK(dbfull()->SetOptions(handles_[1],
+                                 {{"experimental_mempurge_threshold", "0"}}));
+
+  std::atomic<int> mempurges{0};
+  std::atomic<int> mempurge_failures{0};
+  std::atomic<bool> hold{false};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeUnsuccessful",
+      [&](void* /*arg*/) { mempurge_failures++; });
+  // A flush job syncs closed WAL files without the DB mutex, before it picks
+  // memtables.
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+        if (hold.exchange(false)) {
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeWithPendingAtomicFlush:Held");
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWithPendingAtomicFlush:Release");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Overwrites fill the default column family's memtable, and writes to
+  // pikachu switch it, so that its next memtable stays empty.
+  Random rnd(301);
+  uint64_t num_imm = 0;
+  for (int i = 0; num_imm == 0; ++i) {
+    ASSERT_OK(Put("overwritten", rnd.RandomString(10240)));
+    ASSERT_OK(Put(1, Key(i), "value"));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 1);
+
+  // A full memtable of pikachu starts an atomic flush that covers the mempurge
+  // output. It is held before it picks memtables, until the flush started
+  // below ends.
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBFlushTest::MemPurgeWithPendingAtomicFlush:Held",
+        "DBFlushTest::MemPurgeWithPendingAtomicFlush:FillAgain"},
+       {"DBImpl::BackgroundCallFlush:FlushFinish:0",
+        "DBFlushTest::MemPurgeWithPendingAtomicFlush:Release"}});
+  hold = true;
+  num_imm = 0;
+  for (int i = 0; num_imm == 0; ++i) {
+    ASSERT_OK(Put(1, "unique" + std::to_string(i), rnd.RandomString(10240)));
+    ASSERT_TRUE(db_->GetIntProperty(
+        handles_[1], DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWithPendingAtomicFlush:FillAgain");
+  // 1.5MB of overwrites switch exactly one memtable; polling the immutable
+  // memtable count could miss the switch once the atomic flush it starts ends.
+  std::string overwritten;
+  for (int i = 0; i < 150; ++i) {
+    overwritten = rnd.RandomString(10240);
+    ASSERT_OK(Put("overwritten", overwritten));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  // A mempurge with the covered output would fall back.
+  ASSERT_EQ(mempurges.load(), 1);
+  ASSERT_EQ(mempurge_failures.load(), 0);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Get("overwritten"), overwritten);
+}
+
+// Memtables that MemPurge cannot sample are flushed, and so are memtables
+// under a write buffer manager that limits memory.
+TEST_F(DBFlushTest, MemPurgeNotSupported) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 4 << 20;
+  options.experimental_mempurge_threshold = 0.5;
+  Reopen(options);
+
+  // A memtable of only range deletions has no point entry to sample.
+  for (int i = 0; i < 200; ++i) {
+    WriteBatch batch;
+    for (int j = 0; j < 1000; ++j) {
+      const int k = 2 * (1000 * i + j);
+      ASSERT_OK(batch.DeleteRange(Key(k), Key(k + 1)));
+    }
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  ASSERT_GT(NumTableFilesAtLevel(0), 0);
+  ASSERT_FALSE(dbfull()
+                   ->GetVersionSet()
+                   ->GetColumnFamilySet()
+                   ->GetDefault()
+                   ->GetMempurgeUsed());
+
+  // Only skip list memtables are sampled.
+  options.memtable_factory = std::make_shared<VectorRepFactory>();
+  options.write_buffer_size = 1 << 20;
+  Reopen(options);
+  Random rnd(301);
+  std::string value;
+  for (int i = 0; i < 300; ++i) {
+    value = rnd.RandomString(10240);
+    ASSERT_OK(Put("key", value));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  ASSERT_FALSE(dbfull()
+                   ->GetVersionSet()
+                   ->GetColumnFamilySet()
+                   ->GetDefault()
+                   ->GetMempurgeUsed());
+  ASSERT_EQ(Get("key"), value);
+
+  // A write buffer manager that limits memory could not reclaim the output.
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  options.db_write_buffer_size = 64 << 20;
+  Reopen(options);
+  for (int i = 0; i < 300; ++i) {
+    value = rnd.RandomString(10240);
+    ASSERT_OK(Put("key", value));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_FALSE(dbfull()
+                   ->GetVersionSet()
+                   ->GetColumnFamilySet()
+                   ->GetDefault()
+                   ->GetMempurgeUsed());
+  ASSERT_EQ(Get("key"), value);
+}
+
+// MemPurge commits without a MANIFEST write, so it must not run while an older
+// flush of the column family is in flight: that flush would commit the
+// mempurged memtable too, and a reopen would skip the WAL holding its data.
+TEST_F(DBFlushTest, MemPurgeWithOlderFlushInFlight) {
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 2;
+  options.avoid_flush_during_shutdown = true;
+  options.experimental_mempurge_threshold = 0.5;
+  Reopen(options);
+
+  // Hold the first flush, after it writes its file, until another flush ends.
+  // The second memtable is filled only once the first flush holds, so that
+  // the two are flushed by separate jobs.
+  std::atomic<bool> first_flush{true};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table", [&](void* /*arg*/) {
+        if (first_flush.exchange(false)) {
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeWithOlderFlushInFlight:Held");
+          TEST_SYNC_POINT("DBFlushTest::MemPurgeWithOlderFlushInFlight:Hold");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBFlushTest::MemPurgeWithOlderFlushInFlight:Held",
+        "DBFlushTest::MemPurgeWithOlderFlushInFlight:FillSecond"},
+       {"FlushJob::End", "DBFlushTest::MemPurgeWithOlderFlushInFlight:Hold"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Unique keys fill the first memtable, which is flushed.
+  Random rnd(301);
+  std::vector<std::string> values;
+  uint64_t num_imm = 0;
+  while (num_imm < 1) {
+    values.push_back(rnd.RandomString(200));
+    ASSERT_OK(Put(Key(static_cast<int>(values.size() - 1)), values.back()));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  // Overwrites fill the second memtable with garbage. 1.5MB of them switch
+  // exactly one memtable; polling the immutable memtable count could miss it
+  // once both flushes end.
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWithOlderFlushInFlight:FillSecond");
+  std::vector<std::string> overwritten(10);
+  for (int i = 0; i < 150; ++i) {
+    overwritten[i % 10] = rnd.RandomString(10240);
+    ASSERT_OK(Put("overwritten" + std::to_string(i % 10), overwritten[i % 10]));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_FALSE(dbfull()
+                   ->GetVersionSet()
+                   ->GetColumnFamilySet()
+                   ->GetDefault()
+                   ->GetMempurgeUsed());
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  Reopen(options);
+  for (size_t k = 0; k < values.size(); ++k) {
+    ASSERT_EQ(Get(Key(static_cast<int>(k))), values[k]);
+  }
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_EQ(Get("overwritten" + std::to_string(i)), overwritten[i]);
+  }
+
+  // Without an older flush in flight, the same overwrites are mempurged.
+  const int l0_files = NumTableFilesAtLevel(0);
+  for (int i = 0; i < 150; ++i) {
+    ASSERT_OK(
+        Put("overwritten" + std::to_string(i % 10), rnd.RandomString(10240)));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(NumTableFilesAtLevel(0), l0_files);
+}
+
+// A flush whose commit joined a MANIFEST write group led by another column
+// family's flush waits, with the db mutex released, after the leader removed
+// its memtable. It then commits the flushes completed meanwhile, with MANIFEST
+// writes, so a MemPurge completed then must fall back to a flush; otherwise a
+// reopen skips the WAL holding the purged data.
+TEST_F(DBFlushTest, MemPurgeWhileOlderFlushCommits) {
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 2;
+  options.avoid_flush_during_shutdown = true;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+
+  std::atomic<bool> grouping{false};
+  std::atomic<int> grouped_writers{0};
+  std::atomic<bool> follower_held{false};
+  std::atomic<int> mempurge_failures{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeUnsuccessful",
+      [&](void* /*arg*/) { mempurge_failures++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void* /*arg*/) {
+        if (!grouping.load()) {
+          return;
+        }
+        if (grouped_writers.fetch_add(1) == 0) {
+          // The leader lets the default column family's flush queue behind it.
+          dbfull()->TEST_UnlockMutex();
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWhileOlderFlushCommits:LeaderQueued");
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWhileOlderFlushCommits:BuildBatch");
+          dbfull()->TEST_LockMutex();
+        } else {
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWhileOlderFlushCommits:FollowerQueued");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+        if (follower_held.exchange(true)) {
+          return;
+        }
+        auto* mutex = static_cast<InstrumentedMutex*>(arg);
+        mutex->Unlock();
+        TEST_SYNC_POINT(
+            "DBFlushTest::MemPurgeWhileOlderFlushCommits:FollowerHeld");
+        TEST_SYNC_POINT(
+            "DBFlushTest::MemPurgeWhileOlderFlushCommits:ReleaseFollower");
+        mutex->Lock();
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBFlushTest::MemPurgeWhileOlderFlushCommits:LeaderQueued",
+        "DBFlushTest::MemPurgeWhileOlderFlushCommits:FlushFollower"},
+       {"DBFlushTest::MemPurgeWhileOlderFlushCommits:FollowerQueued",
+        "DBFlushTest::MemPurgeWhileOlderFlushCommits:BuildBatch"},
+       {"DBFlushTest::MemPurgeWhileOlderFlushCommits:FollowerHeld",
+        "DBFlushTest::MemPurgeWhileOlderFlushCommits:FillSecond"},
+       {"MemTableList::TryInstallMemtableFlushResults:InProgress",
+        "DBFlushTest::MemPurgeWhileOlderFlushCommits:ReleaseFollower"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(Put(1, "key", "value"));
+  ASSERT_OK(Put("older", "value"));
+  grouping.store(true);
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWhileOlderFlushCommits:FlushFollower");
+  ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+
+  // A few keys, then overwrites that fill the memtable with garbage.
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWhileOlderFlushCommits:FillSecond");
+  for (int k = 0; k < 10; ++k) {
+    ASSERT_OK(Put(Key(k), "value" + std::to_string(k)));
+  }
+  // 1.5MB of overwrites switch exactly one memtable.
+  Random rnd(301);
+  for (int i = 0; i < 150; ++i) {
+    ASSERT_OK(Put("overwritten", rnd.RandomString(10240)));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  grouping.store(false);
+  // The overwrite memtable's MemPurge fell back to a flush.
+  ASSERT_EQ(mempurge_failures.load(), 1);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  ReopenWithColumnFamilies({"default", "pikachu"}, options);
+  for (int k = 0; k < 10; ++k) {
+    ASSERT_EQ(Get(Key(k)), "value" + std::to_string(k));
+  }
+}
+
+// A flush requested before a flush of full memtables picks them must write an
+// SST: its own job finds the memtables picked. So they are not mempurged.
+TEST_F(DBFlushTest, MemPurgeWithFlushRequestBeforePick) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+
+  std::atomic<int> mempurges{0};
+  std::atomic<bool> hold{true};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushJob:MemPurgeSuccessful",
+      [&](void* /*arg*/) { mempurges++; });
+  // A flush job syncs closed WAL files without the DB mutex, after it leaves
+  // the flush queue and before it picks memtables.
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+        if (hold.exchange(false)) {
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWithFlushRequestBeforePick:Held");
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeWithFlushRequestBeforePick:Release");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBFlushTest::MemPurgeWithFlushRequestBeforePick:Held",
+        "DBFlushTest::MemPurgeWithFlushRequestBeforePick:Started"},
+       {"DBFlushTest::MemPurgeWithFlushRequestBeforePick:Requested",
+        "DBFlushTest::MemPurgeWithFlushRequestBeforePick:Release"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Two large values of one key fill the memtable, half of it garbage. A write
+  // to the other column family switches it and starts its flush, and leaves
+  // the new memtable empty, so the explicit flush below switches nothing.
+  ASSERT_OK(Put("key", std::string(600 << 10, 'a')));
+  ASSERT_OK(Put("key", std::string(600 << 10, 'b')));
+  ASSERT_OK(Put(1, "key", "value"));
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWithFlushRequestBeforePick:Started");
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeWithFlushRequestBeforePick:Requested");
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(mempurges.load(), 0);
+  ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// After a two-phase commit, only the memtable holding the transaction's data
+// keeps the WAL with its prepare section. A MemPurge output must keep it too.
+TEST_F(DBFlushTest, MemPurgeKeepsPreparedWal) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.avoid_flush_during_shutdown = true;
+  options.allow_2pc = true;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  Close();
+  TransactionDB* txn_db = nullptr;
+  ASSERT_OK(TransactionDB::Open(
+      options, TransactionDBOptions(), dbname_,
+      {{kDefaultColumnFamilyName, options}, {"pikachu", options}}, &handles_,
+      &txn_db));
+  db_.reset(txn_db);
+
+  // The default column family is flushed past the WAL with the prepare
+  // section, then the commit inserts the data into its new memtable.
+  Transaction* txn = txn_db->BeginTransaction(WriteOptions());
+  ASSERT_OK(txn->SetName("txn"));
+  ASSERT_OK(txn->Put("committed", "value"));
+  ASSERT_OK(txn->Prepare());
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(txn->Commit());
+  delete txn;
+
+  // Overwrites fill that memtable, which is mempurged.
+  Random rnd(301);
+  for (int i = 0; i < 150; ++i) {
+    ASSERT_OK(Put("overwritten", rnd.RandomString(10240)));
+  }
+  ASSERT_OK(static_cast_with_check<DBImpl>(txn_db->GetRootDB())
+                ->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+
+  // A flush of the other column family writes the WAL number to keep.
+  ASSERT_OK(Put(1, "key", "value"));
+  ASSERT_OK(Flush(1));
+  ReopenWithColumnFamilies({"default", "pikachu"}, options);
+  ASSERT_EQ(Get("committed"), "value");
+}
+
+// MemPurge falls back to a flush when a newer memtable was switched in, even
+// if its output is empty: a flush of the newer memtable may have finished, and
+// the MemPurge commit without a MANIFEST write would drop its output.
+TEST_F(DBFlushTest, MemPurgeEmptyOutputWithNewerFlush) {
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 4;
+  options.max_background_flushes = 2;
+  // A tiny threshold still mempurges a memtable that is all garbage, into an
+  // output memtable sized for at least one write buffer.
+  options.experimental_mempurge_threshold = 0.001;
+  Reopen(options);
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"FlushJob::MemPurge:BeforeReacquireMutex",
+        "DBFlushTest::MemPurgeEmptyOutputWithNewerFlush:FlushNewer"},
+       {"FlushJob::End", "FlushJob::MemPurge:AfterWaitForTest"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  // Put/SingleDelete pairs fill a memtable that mempurges to nothing.
+  uint64_t num_imm = 0;
+  for (int k = 0; num_imm < 1; ++k) {
+    WriteBatch batch;
+    ASSERT_OK(batch.Put(Key(k), ""));
+    ASSERT_OK(batch.SingleDelete(Key(k)));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  // Fill a newer memtable, which is switched and flushed while the MemPurge has
+  // the db mutex released. Unlike Flush(), the switch requests no flush, which
+  // would make the MemPurge fall back by itself.
+  TEST_SYNC_POINT("DBFlushTest::MemPurgeEmptyOutputWithNewerFlush:FlushNewer");
+  ASSERT_OK(Put("newer", "value"));
+  Random rnd(301);
+  while (num_imm < 2) {
+    ASSERT_OK(Put("filler", rnd.RandomString(10240)));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(Get("newer"), "value");
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// A mempurge output schedules no flush. With max_write_buffer_number=2, it and
+// a non-empty active memtable reach the memtable limit, which a flush that
+// avoids write stalls (the default) must not wait for another flush to lower.
+TEST_F(DBFlushTest, MemPurgeOutputAtMemtableLimit) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 3;
+  options.max_background_flushes = 2;
+  options.level0_file_num_compaction_trigger = 1;
+  options.level0_slowdown_writes_trigger = 2;
+  options.level0_stop_writes_trigger = 2;
+  options.experimental_mempurge_threshold = 1.0;
+  for (bool atomic_flush : {false, true}) {
+    options.atomic_flush = atomic_flush;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"pikachu"}, options);
+
+    // With one L0 file, one more stops writes once compactions are enabled.
+    ASSERT_OK(Put("key0", "value0"));
+    ASSERT_OK(Flush());
+
+    // Overwrites of one key fill a memtable, which is mempurged. The write
+    // that switched it is in the new active memtable.
+    Random rnd(301);
+    std::string value;
+    uint64_t num_imm = 0;
+    while (num_imm == 0) {
+      value = rnd.RandomString(10240);
+      ASSERT_OK(Put("key", value));
+      ASSERT_TRUE(
+          db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+    }
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+    // Under atomic flush, a memtable is switched alone for a mempurge only with
+    // room for two more, so lower the limit to 2 only now.
+    ASSERT_OK(db_->SetOptions({{"max_write_buffer_number", "2"}}));
+
+    // Flush() waits for the compaction of the L0 file, which starts only then,
+    // and not for a flush of the other column family, which is held until
+    // Flush() returns.
+    int stall_waits = 0;
+    std::atomic<bool> hold{true};
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait",
+        [&](void* /*arg*/) { stall_waits++; });
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::SyncClosedWals:Start", [&](void* /*arg*/) {
+          if (hold.exchange(false)) {
+            TEST_SYNC_POINT("DBFlushTest::MemPurgeOutputAtMemtableLimit:Held");
+            TEST_SYNC_POINT(
+                "DBFlushTest::MemPurgeOutputAtMemtableLimit:Release");
+          }
+        });
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+        {{"DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait",
+          "DBImpl::BGWorkCompaction"},
+         {"DBFlushTest::MemPurgeOutputAtMemtableLimit:Held",
+          "DBFlushTest::MemPurgeOutputAtMemtableLimit:Started"},
+         {"DBFlushTest::MemPurgeOutputAtMemtableLimit:Flushed",
+          "DBFlushTest::MemPurgeOutputAtMemtableLimit:Release"}});
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+    ASSERT_OK(dbfull()->SetOptions(handles_[0],
+                                   {{"disable_auto_compactions", "false"}}));
+    ASSERT_OK(Put(1, "key", "value"));
+    FlushOptions flush_options;
+    flush_options.wait = false;
+    flush_options.allow_write_stall = true;
+    ASSERT_OK(db_->Flush(flush_options, handles_[1]));
+    TEST_SYNC_POINT("DBFlushTest::MemPurgeOutputAtMemtableLimit:Started");
+    ASSERT_OK(Flush());
+    TEST_SYNC_POINT("DBFlushTest::MemPurgeOutputAtMemtableLimit:Flushed");
+    ASSERT_GT(stall_waits, 0);
+    ASSERT_EQ(Get("key"), value);
+
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+}
+
+// Under atomic flush, a memtable switched alone that is not mempurged waits for
+// an atomic flush, which the next writes start. Flush() with default options
+// does not wait for it, even after SetOptions() lowers max_write_buffer_number
+// to the memtable limit.
+TEST_F(DBFlushTest, MemPurgeLeftForAtomicFlushAtMemtableLimit) {
+  Options options = CurrentOptions();
+  options.atomic_flush = true;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 3;
+  options.experimental_mempurge_threshold = 1.0;
+  Reopen(options);
+
+  // Unique keys fill a memtable, which is not mempurged. The write that
+  // switched it is in the new active memtable.
+  Random rnd(301);
+  int num_keys = 0;
+  uint64_t num_imm = 0;
+  while (num_imm == 0) {
+    ASSERT_OK(Put(Key(num_keys++), rnd.RandomString(10240)));
+    ASSERT_TRUE(
+        db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  ASSERT_EQ(num_imm, 1);
+  ASSERT_OK(db_->SetOptions({{"max_write_buffer_number", "2"}}));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+}
+
+// An atomic flush that FlushOptions::force_atomic_flush requests covers a
+// mempurge output, so Flush() with default options waits for it.
+TEST_F(DBFlushTest, MemPurgeOutputCoveredByAtomicFlush) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1 << 20;
+  options.max_write_buffer_number = 2;
+  options.experimental_mempurge_threshold = 1.0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+
+  // Three values of one key fill the memtable, two thirds of it garbage. A
+  // write to the other column family switches it and leaves the new memtable
+  // empty, and the full one is mempurged.
+  for (char c : {'a', 'b', 'c'}) {
+    ASSERT_OK(Put("key", std::string(400 << 10, c)));
+  }
+  ASSERT_OK(Put(1, "key", "value"));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  uint64_t num_imm = 0;
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kNumImmutableMemTable, &num_imm));
+  ASSERT_EQ(num_imm, 1);
+  ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+
+  // The atomic flush job is held before it takes its request until Flush()
+  // waits for it.
+  int stall_waits = 0;
+  std::atomic<bool> hold{true};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait",
+      [&](void* /*arg*/) { stall_waits++; });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BGWorkFlush", [&](void* /*arg*/) {
+        if (hold.exchange(false)) {
+          TEST_SYNC_POINT(
+              "DBFlushTest::MemPurgeOutputCoveredByAtomicFlush:Held");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait",
+        "DBFlushTest::MemPurgeOutputCoveredByAtomicFlush:Held"}});
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  flush_options.force_atomic_flush = true;
+  ASSERT_OK(db_->Flush(flush_options, handles_[0]));
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_GT(stall_waits, 0);
+  ASSERT_EQ(NumTableFilesAtLevel(0), 2);
+  ASSERT_EQ(Get("key"), "value");
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 TEST_P(DBFlushDirectIOTest, DirectIO) {
