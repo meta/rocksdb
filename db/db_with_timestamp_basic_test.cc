@@ -5617,6 +5617,61 @@ TEST_F(DBBasicTestWithTimestamp, DeleteRangeGetIteratorWithSnapshot) {
   Close();
 }
 
+TEST_F(DBBasicTestWithTimestamp, TailingMergeAcrossCompaction) {
+  Options options = GetDefaultOptions();
+  options.create_if_missing = true;
+  TestComparator test_cmp(Timestamp(0, 0).size());
+  options.comparator = &test_cmp;
+  options.merge_operator = std::make_shared<StringAppendTESTOperator>('.');
+  DestroyAndReopen(options);
+
+  ColumnFamilyHandle* cf = db_->DefaultColumnFamily();
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "aa", Timestamp(1, 0), "first"));
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "ab", Timestamp(1, 0), "one"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "ab", Timestamp(2, 0), "two"));
+
+  const std::string ts = Timestamp(3, 0);
+  const Slice read_ts(ts);
+  ReadOptions ro;
+  ro.timestamp = &read_ts;
+  ro.tailing = true;
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("aa", iter->key());
+    ASSERT_OK(Flush());
+
+    // Compact "ab" to timestamp zero while the iterator still sees both
+    // operands. Resuming at the last operand's timestamp would repeat "ab".
+    ASSERT_OK(db_->IncreaseFullHistoryTsLow(cf, ts));
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+    std::string value;
+    std::string stored_ts;
+    ASSERT_OK(db_->Get(ro, cf, "ab", &value, &stored_ts));
+    ASSERT_EQ("one.two", value);
+    ASSERT_EQ(Timestamp(0, 0), stored_ts);
+    ASSERT_OK(db_->Put(WriteOptions(), "ac", ts, "new"));
+
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("ab", iter->key());
+    ASSERT_EQ("one.two", iter->value().ToString());
+    ASSERT_EQ(Timestamp(2, 0), iter->timestamp());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("ac", iter->key());
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+  Close();
+}
+
 TEST_F(DBBasicTestWithTimestamp, MergeBasic) {
   Options options = GetDefaultOptions();
   options.create_if_missing = true;

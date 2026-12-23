@@ -104,6 +104,7 @@ class ForwardIterator : public InternalIterator {
   void SeekInternal(const Slice& internal_key, bool seek_to_first,
                     bool seek_after_async_io);
 
+  void NextInternal(bool renew);
   void UpdateCurrent();
   bool NeedToSeekImmutable(const Slice& internal_key);
   void DeleteCurrentIter();
