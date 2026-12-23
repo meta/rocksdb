@@ -119,6 +119,10 @@ class DefaultPrefetchCoordinator {
   Statistics* const statistics_;
   std::atomic<size_t> bytes_in_use_{0};
   std::atomic<bool> has_pending_{false};
+  // Incremented by every Release(). TryDispatchPending() compares it across
+  // the window in which a scheduler is out of pending_ to detect a Release()
+  // that found the queue empty and returned without dispatching.
+  std::atomic<uint64_t> release_seq_{0};
   port::Mutex queue_mutex_;
   std::deque<std::weak_ptr<DefaultPrefetchScheduler>> pending_;
 };
@@ -260,25 +264,38 @@ void DefaultPrefetchCoordinator::Release(size_t bytes) {
     return;
   }
   const size_t old_value =
-      bytes_in_use_.fetch_sub(bytes, std::memory_order_release);
+      bytes_in_use_.fetch_sub(bytes, std::memory_order_seq_cst);
   assert(old_value >= bytes);
   (void)old_value;
   RecordTick(statistics_, PREFETCH_MEMORY_BYTES_RELEASED, bytes);
-  if (has_pending_.load(std::memory_order_acquire)) {
+  // seq_cst pairs with the has_pending_ store and release_seq_ load on the
+  // re-push path in TryDispatchPending(): at least one side sees the other.
+  release_seq_.fetch_add(1, std::memory_order_seq_cst);
+  if (has_pending_.load(std::memory_order_seq_cst)) {
     TryDispatchPending();
   }
 }
 
 void DefaultPrefetchCoordinator::Enqueue(
     const std::shared_ptr<DefaultPrefetchScheduler>& scheduler) {
-  MutexLock lock(&queue_mutex_);
-  pending_.push_back(scheduler);
-  has_pending_.store(true, std::memory_order_release);
+  TEST_SYNC_POINT("DefaultPrefetchCoordinator::Enqueue");
+  {
+    MutexLock lock(&queue_mutex_);
+    pending_.push_back(scheduler);
+    has_pending_.store(true, std::memory_order_seq_cst);
+  }
+  // Memory may have been released after the caller's TryAcquire() failed but
+  // before has_pending_ was set; that Release() did not dispatch. seq_cst pairs
+  // with the bytes_in_use_ decrement and has_pending_ load in Release().
+  if (bytes_in_use_.load(std::memory_order_seq_cst) < max_bytes_) {
+    TryDispatchPending();
+  }
 }
 
 void DefaultPrefetchCoordinator::TryDispatchPending() {
   while (true) {
     std::weak_ptr<DefaultPrefetchScheduler> pending;
+    uint64_t release_seq_before = 0;
     {
       MutexLock lock(&queue_mutex_);
       if (pending_.empty()) {
@@ -287,18 +304,27 @@ void DefaultPrefetchCoordinator::TryDispatchPending() {
       }
       pending = std::move(pending_.front());
       pending_.pop_front();
+      release_seq_before = release_seq_.load(std::memory_order_seq_cst);
     }
+    TEST_SYNC_POINT("DefaultPrefetchCoordinator::TryDispatchPending:AfterPop");
     const auto scheduler = pending.lock();
     if (!scheduler) {
       continue;
     }
     const auto progress = scheduler->TryDispatchAvailable();
     if (progress.pending) {
+      TEST_SYNC_POINT(
+          "DefaultPrefetchCoordinator::TryDispatchPending:BeforeRepush");
       MutexLock lock(&queue_mutex_);
       pending_.push_front(scheduler);
-      if (!progress.dispatched) {
+      // A concurrent TryDispatchPending() may have found the queue empty and
+      // cleared has_pending_ while this scheduler was out of it.
+      has_pending_.store(true, std::memory_order_seq_cst);
+      if (!progress.dispatched &&
+          release_seq_.load(std::memory_order_seq_cst) == release_seq_before) {
         return;
       }
+      // Made progress, or memory was released meanwhile: try again.
     }
   }
 }
@@ -334,6 +360,7 @@ Status DefaultPrefetchScheduler::Start(
                                       /*require_async_io=*/false);
   }
   if (!groups_.empty()) {
+    TEST_SYNC_POINT("DefaultPrefetchScheduler::Start:BeforeEnqueue");
     coordinator->Enqueue(shared_from_this());
   }
   return status;
