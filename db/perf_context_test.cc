@@ -1234,6 +1234,34 @@ TEST_F(PerfContextTest, CountersArePerThread) {
   ASSERT_EQ(expected, seen);
 }
 
+// A timer that spans a coroutine suspension can stop on another thread. It
+// records there only if that thread's perf level enables it.
+TEST_F(PerfContextTest, TimerRecordsOnStoppingThread) {
+  SetPerfLevel(PerfLevel::kEnableTimeExceptForMutex);
+  get_perf_context()->Reset();
+  PERF_TIMER_GUARD(block_read_time);
+  PERF_TIMER_GUARD(block_checksum_time);
+  uint64_t stopping_thread_time = 0;
+  uint64_t untimed_thread_time = 0;
+  port::Thread([&] {
+    SetPerfLevel(PerfLevel::kEnableTimeExceptForMutex);
+    get_perf_context()->Reset();
+    SystemClock::Default()->SleepForMicroseconds(1);
+    PERF_TIMER_STOP(block_read_time);
+    stopping_thread_time = get_perf_context()->block_read_time;
+  }).join();
+  port::Thread([&] {
+    // A new thread starts at kEnableCount, which does not time.
+    get_perf_context()->Reset();
+    PERF_TIMER_STOP(block_checksum_time);
+    untimed_thread_time = get_perf_context()->block_checksum_time;
+  }).join();
+  ASSERT_GT(stopping_thread_time, 0);
+  ASSERT_EQ(untimed_thread_time, 0);
+  ASSERT_EQ(get_perf_context()->block_read_time, 0);
+  SetPerfLevel(PerfLevel::kDisable);
+}
+
 TEST_F(PerfContextTest, FalseDBMutexWait) {
   SetPerfLevel(kEnableTime);
   int stats_code[] = {0, static_cast<int>(DB_MUTEX_WAIT_MICROS)};
