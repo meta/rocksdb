@@ -21,9 +21,9 @@
 #include "file/filename.h"
 #include "rocksdb/env.h"
 #include "util/mutexlock.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
-class Random;
 class TestWritableFile;
 class FaultInjectionTestEnv;
 

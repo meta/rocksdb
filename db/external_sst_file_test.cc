@@ -6043,7 +6043,7 @@ TEST_P(IngestDBGeneratedFileTest2, NonZeroSeqno) {
   ingest_opts.fail_if_not_bottommost_level = std::get<3>(GetParam());
   ingest_opts.link_files = std::get<4>(GetParam());
   Random* rnd = Random::GetTLSInstance();
-  rnd->Reset(std::random_device{}());
+  rnd->Seed(std::random_device{}());
   std::ostringstream ingest_opts_trace;
   ingest_opts_trace << "ingest_opts params: " << "snapshot_consistency="
                     << ingest_opts.snapshot_consistency << ", "
