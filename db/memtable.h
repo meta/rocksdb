@@ -68,7 +68,8 @@ namespace ROCKSDB_NAMESPACE {
 class BlobFetcher;
 class BlobFilePartitionManager;
 struct FlushJobInfo;
-class MemTableIterator;
+template <bool kUseCustomKeyStorage>
+class MemTableIteratorImpl;
 class MergeContext;
 class SystemClock;
 
@@ -170,6 +171,12 @@ class ReadOnlyMemTable {
   // hashskiplist,...).
   virtual void UniqueRandomSample(const uint64_t& target_sample_size,
                                   std::unordered_set<const char*>* entries) = 0;
+
+  // EXPERIMENTAL. True if this memtable's rep stores entry keys in its own
+  // structure instead of in the encoded entry (see
+  // MemTableRep::UseCustomKeyStorage()). Code that parses encoded entries (for
+  // example MemPurge sampling) must skip such memtables.
+  virtual bool UseCustomKeyStorage() const { return false; }
 
   // Return an iterator that yields the contents of the memtable.
   //
@@ -617,6 +624,9 @@ class MemTable final : public ReadOnlyMemTable {
                    const char* prefix_len_key2) const override;
     int operator()(const char* prefix_len_key,
                    const DecodedType& key) const override;
+    const Comparator* user_comparator() const override {
+      return comparator.user_comparator();
+    }
   };
 
   // earliest_seq should be the current SequenceNumber in the db such that any
@@ -677,8 +687,15 @@ class MemTable final : public ReadOnlyMemTable {
                           std::unordered_set<const char*>* entries) override {
     // TODO(bjlemaire): at the moment, only supported by skiplistrep.
     // Extend it to all other memtable representations.
+    // Callers (MemPurge sampling) parse encoded entries, which a rep with
+    // custom key storage does not have: ColumnFamilyData::
+    // ValidateMemTableOptions() rejects MemPurge for such a rep, and
+    // FlushJob::Run skips MemPurge when a flushed memtable uses it.
+    assert(!use_custom_key_storage_);
     table_->UniqueRandomSample(NumEntries(), target_sample_size, entries);
   }
+
+  bool UseCustomKeyStorage() const override { return use_custom_key_storage_; }
 
   // This method heuristically determines if the memtable should continue to
   // host more data.
@@ -719,6 +736,12 @@ class MemTable final : public ReadOnlyMemTable {
       size_t ts_sz) override;
 
   Status VerifyEncodedEntry(Slice encoded,
+                            const ProtectionInfoKVOS64& kv_prot_info);
+  // Checks the write's protection info against the entry at `iter` after
+  // Update() or UpdateCallback() rewrote its value in place: the encoded
+  // entry, or, for a rep with custom key storage, internal_key and value.
+  Status VerifyUpdatedEntry(const MemTableRep::Iterator& iter,
+                            const Slice& internal_key, const Slice& value,
                             const ProtectionInfoKVOS64& kv_prot_info);
 
   // Add an entry into memtable that maps key to value at the
@@ -983,8 +1006,18 @@ class MemTable final : public ReadOnlyMemTable {
                                     uint32_t protection_bytes_per_key,
                                     bool allow_data_in_errors = false);
 
+  // Same, for an entry already split into its internal key and encoded value
+  // (see MemTableRep::EntryView): point reads of every rep, and iterators of
+  // reps with custom key storage.
+  static Status VerifyEntryChecksum(const MemTableRep::EntryView& entry,
+                                    uint32_t protection_bytes_per_key,
+                                    bool allow_data_in_errors);
+
   // Validate the checksum of the key/value pair.
   Status ValidateKey(const char* key, bool allow_data_in_errors);
+  // The same for an entry of a rep with custom key storage.
+  Status ValidateEntryView(const MemTableRep::EntryView& entry,
+                           bool allow_data_in_errors);
 
  private:
   Status Add(SequenceNumber seq, ValueType type, const Slice& key,
@@ -994,7 +1027,8 @@ class MemTable final : public ReadOnlyMemTable {
 
   enum FlushStateEnum { FLUSH_NOT_REQUESTED, FLUSH_REQUESTED, FLUSH_SCHEDULED };
 
-  friend class MemTableIterator;
+  template <bool kUseCustomKeyStorage>
+  friend class MemTableIteratorImpl;
   friend class MemTableBackwardIterator;
   friend class MemTableList;
 
@@ -1016,6 +1050,11 @@ class MemTable final : public ReadOnlyMemTable {
   // Set to true by MarkImmutable(). Used as a "fast-path" to avoid acquiring
   // immutable_mutex_.
   RelaxedAtomic<bool> is_immutable_{false};
+  // True when table_ uses custom key storage (table_->UseCustomKeyStorage()).
+  // MemTable then allocates entries with AllocateValueForKey() and reads them
+  // through MemTableRep::EntryView. Placed here to use padding before
+  // immutable_mutex_.
+  bool use_custom_key_storage_ = false;
   port::RWMutex immutable_mutex_;
 
   // Total data size of all data inserted
@@ -1090,9 +1129,10 @@ class MemTable final : public ReadOnlyMemTable {
   // Size in bytes for the user-defined timestamps.
   size_t ts_sz_;
 
-  // Pointer to the newest user-defined timestamp data in this MemTable. The
-  // pointed-to memory lives in the arena and remains valid for the lifetime of
-  // the memtable. Stored as an atomic pointer so that concurrent range
+  // Pointer to the newest user-defined timestamp data in this MemTable: in the
+  // arena for encoded entries, or where a rep with custom key storage keeps it
+  // (see MemTableRep::AllocateValueForKey()); valid for the memtable's
+  // lifetime. Stored as an atomic pointer so that concurrent range
   // tombstone inserts from the read path can safely update it via CAS.
   Atomic<const char*> newest_udt_data_{nullptr};
 
@@ -1159,9 +1199,24 @@ class MemTable final : public ReadOnlyMemTable {
                            const Slice& key, const Slice& value, ValueType type,
                            SequenceNumber s, char* checksum_ptr);
 
-  void MaybeUpdateNewestUDT(const Slice& user_key);
+  // Add() for a rep with custom key storage: allocates the entry through
+  // AllocateValueForKey() and writes its encoded value. Sets
+  // *stored_timestamp to where the rep keeps the key's user-defined timestamp
+  // (see MemTableRep::AllocateValueForKey()).
+  Status AddWithCustomKeyStorage(SequenceNumber s, ValueType type,
+                                 const Slice& key, const Slice& value,
+                                 const ProtectionInfoKVOS64* kv_prot_info,
+                                 KeyHandle* handle, Slice* encoded,
+                                 const char** stored_timestamp);
+
+  // udt_data points at an entry's ts_sz_-byte timestamp, which must stay valid
+  // and unchanged for the memtable's lifetime (newest_udt_data_ keeps it).
+  void MaybeUpdateNewestUDT(const char* udt_data);
 
   const std::function<Status(const char*, bool)> key_validation_callback_;
+  // key_validation_callback_ for a rep with custom key storage.
+  const MemTableRep::EntryViewValidationCallback
+      entry_view_validation_callback_;
 };
 
 const char* EncodeKey(std::string* scratch, const Slice& target);

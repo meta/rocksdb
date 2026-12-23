@@ -219,6 +219,14 @@ Status UpdateManifestForFilesState(
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const ReadOptions read_options;
   const WriteOptions write_options;
+  // Recovery builds memtables, so validate their options as DB::Open does.
+  for (const auto& cf : column_families) {
+    Status validate_s =
+        ColumnFamilyData::ValidateMemTableOptions(db_opts, cf.options);
+    if (!validate_s.ok()) {
+      return validate_s;
+    }
+  }
   OfflineManifestWriter w(db_opts, db_name);
   Status s = w.Recover(column_families);
 

@@ -267,6 +267,12 @@ Status DB::OpenAsFollower(
     std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr) {
   dbptr->reset();
 
+  Status validate_s =
+      DBImpl::ValidateMemTableOptions(db_options, column_families);
+  if (!validate_s.ok()) {
+    return validate_s;
+  }
+
   FileSystem* fs = db_options.env->GetFileSystem().get();
   {
     IOStatus io_s;

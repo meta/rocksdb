@@ -9,6 +9,7 @@
 #include <memory>
 
 #include "db/dbformat.h"
+#include "memtable/trie_rep.h"
 #include "port/port.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/utilities/customizable_util.h"
@@ -233,6 +234,16 @@ static int RegisterBuiltinMemTableRepFactory(ObjectLibrary& library,
         } else {
           guard->reset(NewSortedHashRepFactory(0));
         }
+        return guard->get();
+      });
+  // The trie rep takes no size parameter, so register it by class name and
+  // nickname only (no ":#" suffix).
+  library.AddFactory<MemTableRepFactory>(
+      ObjectLibrary::PatternEntry(TrieRepFactory::kClassName())
+          .AnotherName(TrieRepFactory::kNickName()),
+      [](const std::string& /*uri*/, std::unique_ptr<MemTableRepFactory>* guard,
+         std::string* /*errmsg*/) {
+        guard->reset(NewTrieRepFactory());
         return guard->get();
       });
   library.AddFactory<MemTableRepFactory>(
