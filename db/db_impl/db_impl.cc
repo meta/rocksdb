@@ -3258,6 +3258,8 @@ void DBImpl::BackgroundCallPurge() {
     SuperVersion* sv = superversions_to_free_queue_.front();
     superversions_to_free_queue_.pop_front();
     mutex_.Unlock();
+    TEST_SYNC_POINT_CALLBACK(
+        "DBImpl::BackgroundCallPurge:BeforeDeleteSuperVersion", sv);
     delete sv;
     mutex_.Lock();
   }
@@ -3582,15 +3584,16 @@ void DBImpl::CleanupIteratorSuperVersion(SuperVersion* super_version,
 void DBImpl::UnlockAndPurgeObsoleteFiles(SuperVersion* sv_to_free,
                                          bool background_purge) {
   mutex_.AssertHeld();
+  const bool queue_sv = background_purge && sv_to_free != nullptr &&
+                        !sv_to_free->DeletesOnlyView();
   // Job id == 0 means that this is not our background process, but rather
   // user thread
   JobContext job_context(0);
   FindObsoleteFiles(&job_context, false, true);
   if (background_purge) {
-    const bool queues_work =
-        sv_to_free != nullptr || !job_context.wals_to_free.empty();
+    const bool queues_work = queue_sv || !job_context.wals_to_free.empty();
     ScheduleBgLogWriterClose(&job_context);
-    if (sv_to_free != nullptr) {
+    if (queue_sv) {
       AddSuperVersionsToFreeQueue(sv_to_free);
     }
     if (queues_work) {
@@ -3599,7 +3602,7 @@ void DBImpl::UnlockAndPurgeObsoleteFiles(SuperVersion* sv_to_free,
   }
   mutex_.Unlock();
 
-  if (!background_purge) {
+  if (!queue_sv) {
     delete sv_to_free;
   }
   if (job_context.HaveSomethingToDelete()) {
@@ -7314,6 +7317,7 @@ void DBImpl::CleanupSuperVersion(SuperVersion* sv) {
     {
       InstrumentedMutexLock l(&mutex_);
       sv->Cleanup();
+      defer_purge = defer_purge && !sv->DeletesOnlyView();
       if (defer_purge) {
         AddSuperVersionsToFreeQueue(sv);
         SchedulePurge();
@@ -9066,65 +9070,101 @@ std::vector<SstFileMetaData> FileIngestionHandleImpl::GetPreparedFiles() const {
   return files;
 }
 
-Status DBImpl::PrepareFileIngestion(
-    const std::vector<IngestExternalFileArg>& args,
-    std::unique_ptr<FileIngestionHandle>* handle) {
-  return PrepareFileIngestionImpl(args, handle,
-                                  /*keep_replaced_version=*/false);
+bool DBImpl::IsWholeColumnFamilyReplaceWithSnapshotConsistency(
+    const IngestExternalFileArg& arg) {
+  return arg.options.snapshot_consistency &&
+         arg.atomic_replace_range.has_value() &&
+         !arg.atomic_replace_range->start.has_value() &&
+         !arg.atomic_replace_range->limit.has_value();
 }
 
-Status DBImpl::TEST_ReplaceColumnFamilyFilesKeepHistory(
-    const IngestExternalFileArg& arg) {
+Status DBImpl::CheckReplaceKeepHistory(
+    const std::vector<IngestExternalFileArg>& args,
+    bool* keep_replaced_version) {
+  *keep_replaced_version = false;
+  size_t num_whole_cf = 0;
+  for (const auto& arg : args) {
+    if (IsWholeColumnFamilyReplaceWithSnapshotConsistency(arg)) {
+      ++num_whole_cf;
+    }
+  }
+  if (num_whole_cf == 0) {
+    // No arg is such a replacement, so this is an ordinary ingestion. The
+    // per-arg checks in PrepareFileIngestion() reject a bounded range with
+    // snapshot_consistency.
+    return Status::OK();
+  }
+  if (num_whole_cf != args.size()) {
+    // Every arg must keep old snapshots on the old data. An arg with
+    // snapshot_consistency = false shows its new data to them, and an arg
+    // without atomic_replace_range (a plain ingestion) can keep sequence
+    // number 0, which a snapshot taken during the MANIFEST write would see.
+    return Status::NotSupported(
+        "A whole column family replacement with snapshot_consistency cannot "
+        "be combined with args that are not such replacements in one "
+        "request: every ingestion in one commit must keep older snapshots on "
+        "the old data");
+  }
   if (read_only_) {
     return Status::NotSupported(
-        "Replacement with history is not supported on read-only or secondary "
-        "instances");
+        "atomic_replace_range with snapshot_consistency is not supported on "
+        "read-only or secondary instances");
   }
-  if (arg.column_family == nullptr) {
-    return Status::InvalidArgument("column family handle is null");
-  }
-  if (!arg.atomic_replace_range.has_value() ||
-      arg.atomic_replace_range->start.has_value() ||
-      arg.atomic_replace_range->limit.has_value()) {
-    return Status::InvalidArgument(
-        "Replacement with history requires atomic_replace_range with both "
-        "bounds unset");
-  }
-  if (!arg.options.snapshot_consistency) {
-    return Status::InvalidArgument(
-        "Replacement with history requires snapshot_consistency");
-  }
-  if (arg.options.allow_db_generated_files) {
-    // Not tested with DB-generated files, which keep their own sequence numbers
-    // (they can even equal the cutoff). Support is left for a follow-up.
-    return Status::NotSupported(
-        "Replacement with history does not support allow_db_generated_files");
-  }
-  if (arg.column_family->GetComparator()->timestamp_size() > 0) {
-    // full_history_ts_low would be a second history axis.
-    return Status::NotSupported(
-        "Replacement with history does not support user-defined timestamps");
+  for (const auto& arg : args) {
+    // PrepareFileIngestion() already checked that every column family handle
+    // is non-null.
+    if (arg.options.allow_db_generated_files) {
+      // Not supported yet: this mode was not tested with DB-generated files,
+      // which keep their own sequence numbers.
+      return Status::NotSupported(
+          "atomic_replace_range with snapshot_consistency does not support "
+          "allow_db_generated_files yet: not tested with DB-generated files, "
+          "which keep their own sequence numbers");
+    }
+    if (arg.column_family->GetComparator()->timestamp_size() > 0) {
+      // A read by ReadOptions::timestamp without a snapshot reads the
+      // current Version, so it would not see the replaced data that
+      // full_history_ts_low promises to keep.
+      return Status::NotSupported(
+          "atomic_replace_range with snapshot_consistency does not support "
+          "user-defined timestamps: a read by ReadOptions::timestamp without "
+          "a snapshot does not see the replaced data");
+    }
   }
   if (snapshot_checker_ != nullptr) {
     // A prepared transaction flushed into the replaced files could commit
     // after the cutoff, and then only the replaced files would have its data.
     return Status::NotSupported(
-        "Replacement with history does not support WritePrepared or "
-        "WriteUnprepared transactions");
+        "atomic_replace_range with snapshot_consistency does not support "
+        "WritePrepared or WriteUnprepared transactions: a transaction "
+        "prepared before the replacement could commit after it and lose its "
+        "writes");
   }
-  PERF_TIMER_GUARD(file_ingestion_nanos);
-  std::unique_ptr<FileIngestionHandle> handle;
-  Status status = PrepareFileIngestionImpl({arg}, &handle,
-                                           /*keep_replaced_version=*/true);
-  if (!status.ok()) {
-    return status;
-  }
-  return CommitFileIngestionHandle(std::move(handle));
+  *keep_replaced_version = true;
+  return Status::OK();
 }
 
-Status DBImpl::PrepareFileIngestionImpl(
+Status DBImpl::TEST_ReplaceColumnFamilyFilesKeepHistory(
+    const std::vector<IngestExternalFileArg>& args) {
+  for (const auto& arg : args) {
+    if (!arg.atomic_replace_range.has_value() ||
+        arg.atomic_replace_range->start.has_value() ||
+        arg.atomic_replace_range->limit.has_value()) {
+      return Status::InvalidArgument(
+          "Replacement with history requires atomic_replace_range with both "
+          "bounds unset");
+    }
+    if (!arg.options.snapshot_consistency) {
+      return Status::InvalidArgument(
+          "Replacement with history requires snapshot_consistency");
+    }
+  }
+  return IngestExternalFiles(args);
+}
+
+Status DBImpl::PrepareFileIngestion(
     const std::vector<IngestExternalFileArg>& args,
-    std::unique_ptr<FileIngestionHandle>* handle, bool keep_replaced_version) {
+    std::unique_ptr<FileIngestionHandle>* handle) {
   if (handle == nullptr) {
     return Status::InvalidArgument("file ingestion handle output is null");
   }
@@ -9171,6 +9211,17 @@ Status DBImpl::PrepareFileIngestionImpl(
           "fill_cache should be the same across ingestion options.");
     }
   }
+  // Whether the request is a group of whole-CF replacements that keep the
+  // replaced Versions is decided after the request-level checks above, so a
+  // request that fails one of them gets the InvalidArgument of that check. The
+  // per-arg checks below run after this decision.
+  bool keep_replaced_version = false;
+  {
+    Status s = CheckReplaceKeepHistory(args, &keep_replaced_version);
+    if (!s.ok()) {
+      return s;
+    }
+  }
   for (const auto& arg : args) {
     auto* cfd = static_cast<ColumnFamilyHandleImpl*>(arg.column_family)->cfd();
     const IngestExternalFileOptions& ingest_opts = arg.options;
@@ -9202,8 +9253,10 @@ Status DBImpl::PrepareFileIngestionImpl(
         // TODO: support generating and ingesting a big tombstone file, which
         // might depend on non-nullptr start and limit
         return Status::NotSupported(
-            "atomic_replace_range not yet supported with "
-            "snapshot_consistency.");
+            "Only the whole column family (both bounds unset) is supported "
+            "for atomic_replace_range with snapshot_consistency: keeping the "
+            "old data of only part of a column family for older snapshots is "
+            "not implemented");
       } else {
         if (arg.atomic_replace_range->start.has_value() ^
             arg.atomic_replace_range->limit.has_value()) {
@@ -9361,6 +9414,24 @@ Status DBImpl::CommitFileIngestionHandles(
     }
   }
   const size_t num_jobs = ingestion_jobs.size();
+  // When one job of a commit keeps the replaced Version, every job must keep
+  // old snapshots on the old data (see CheckReplaceKeepHistory()). So such a
+  // job commits only with other such jobs, from one or more handles, and the
+  // loops below that add and remove the replaced-Version entries decide for
+  // all jobs by the first job. This check also keeps the rule of
+  // VersionEdit::MarkLeadsManifestWrite() that the edits of one LogAndApply()
+  // call are all marked or none is; a mix could split the atomic group into
+  // two MANIFEST batches.
+  for (auto* job : ingestion_jobs) {
+    if (job->KeepsReplacedVersion() !=
+        ingestion_jobs[0]->KeepsReplacedVersion()) {
+      return Status::NotSupported(
+          "A whole column family replacement with snapshot_consistency cannot "
+          "be committed together with ingestions that are not such "
+          "replacements: every ingestion in one commit must keep older "
+          "snapshots on the old data");
+    }
+  }
 
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const WriteOptions write_options;
@@ -9524,6 +9595,16 @@ Status DBImpl::CommitFileIngestionHandles(
         }
       }
     }
+#ifndef NDEBUG
+    // Every job reads the same LastSequence() with writes stopped, so a group
+    // of replacements shares one cutoff: a snapshot is below it in every
+    // column family of the group or in none.
+    if (status.ok() && ingestion_jobs[0]->KeepsReplacedVersion()) {
+      for (auto* job : ingestion_jobs) {
+        assert(job->ReplaceCutoff() == ingestion_jobs[0]->ReplaceCutoff());
+      }
+    }
+#endif  // NDEBUG
     if (status.ok()) {
       for (auto* job : ingestion_jobs) {
         job->RegisterRange();
@@ -9638,13 +9719,15 @@ Status DBImpl::CommitFileIngestionHandles(
       // read in that window that asks for newer-version metadata, at a
       // snapshot below the last published sequence number, can report a newer
       // version (see GetImpl()). The entry stays pending until the
-      // SuperVersion install below, so no drop removes it in the meantime.
-      for (auto* job : ingestion_jobs) {
-        if (job->KeepsReplacedVersion()) {
+      // SuperVersion install below, so no drop removes it in the meantime. All
+      // jobs of a commit keep replaced Versions, or none does.
+      if (ingestion_jobs[0]->KeepsReplacedVersion()) {
+        for (auto* job : ingestion_jobs) {
+          assert(job->KeepsReplacedVersion());
           job->GetColumnFamilyData()->AddReplacedVersion(
               job->ReplaceCutoff(), job->ReplacedVersion());
-          RecountReplacedVersions();
         }
+        RecountReplacedVersions();
       }
       TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeLogAndApply");
       // LogAndApply releases mutex_ while writing the MANIFEST. GetSnapshot()
@@ -9668,14 +9751,13 @@ Status DBImpl::CommitFileIngestionHandles(
           auto* cfd = job->GetColumnFamilyData();
           cfd->SetLastIngestVersionNumber(cfd->current()->GetVersionNumber());
         }
-      } else {
+      } else if (ingestion_jobs[0]->KeepsReplacedVersion()) {
         for (auto* job : ingestion_jobs) {
-          if (job->KeepsReplacedVersion()) {
-            job->GetColumnFamilyData()->RemoveReplacedVersion(
-                job->ReplaceCutoff());
-            RecountReplacedVersions();
-          }
+          assert(job->KeepsReplacedVersion());
+          job->GetColumnFamilyData()->RemoveReplacedVersion(
+              job->ReplaceCutoff());
         }
+        RecountReplacedVersions();
       }
       // It is safe to update VersionSet last seqno here after LogAndApply since
       // LogAndApply persists last sequence number from VersionEdits,

@@ -1336,6 +1336,9 @@ class DBCrashTestTest(unittest.TestCase):
 
     def test_auto_file_scoped_wal_faults_preserve_explicit_opt_outs(self):
         db_crashtest = self.load_db_crashtest()
+        # Batch mode also keeps the profile off, so turn it off to test only
+        # the explicit opt-outs.
+        db_crashtest.default_params["test_batches_snapshots"] = 0
 
         def choose_without_blob_profile(values):
             if values == [0] * 9 + [1]:
@@ -1350,6 +1353,7 @@ class DBCrashTestTest(unittest.TestCase):
             {"exclude_wal_from_write_fault_injection": 1},
             {"enable_blob_direct_write": 1},
             {"atomic_replace_on_close": 1},
+            {"ingest_external_file_whole_cf_one_in": 1000},
         ]:
             with self.subTest(explicit_opt_out=explicit_opt_out):
                 args = self.build_mode_args(
@@ -1512,6 +1516,7 @@ class DBCrashTestTest(unittest.TestCase):
             {"file_scope_wal_write_faults": 1},
             {"inplace_update_support": 1, "txn": True},
             {"test_best_efforts_recovery": True},
+            {"ingest_external_file_whole_cf_one_in": 1000},
         ]
         for overrides in cases:
             with self.subTest(overrides=overrides):
@@ -1731,6 +1736,7 @@ class DBCrashTestTest(unittest.TestCase):
                 "enable_blob_direct_write": 0,
                 "ingest_external_file_atomic_replace_one_in": 1,
                 "ingest_external_file_one_in": 1,
+                "ingest_external_file_whole_cf_one_in": 0,
                 "manual_wal_flush_one_in": 0,
                 "sync_fault_injection": 0,
                 "test_batches_snapshots": 0,
@@ -1744,6 +1750,57 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(1, finalized["ingest_external_file_atomic_replace_one_in"])
         self.assertEqual(0, finalized["acquire_snapshot_one_in"])
         self.assertIn("--ingest_external_file_atomic_replace_one_in=1", command)
+
+    def test_finalize_whole_cf_replacement_needs_small_universal_key_space(self):
+        db_crashtest = self.load_db_crashtest()
+        overrides = {
+            "compaction_style": 1,
+            "disable_wal": 0,
+            "enable_blob_direct_write": 0,
+            "ingest_external_file_atomic_replace_one_in": 1,
+            "ingest_external_file_one_in": 1,
+            "ingest_external_file_whole_cf_one_in": 1000,
+            "inplace_update_support": 0,
+            "log2_keys_per_lock": 2,
+            "manual_wal_flush_one_in": 0,
+            "sync_fault_injection": 0,
+            "test_batches_snapshots": 0,
+            "test_cf_lifecycle": 0,
+            "user_timestamp_size": 0,
+            "use_blob_db": 0,
+            "use_multiscan": 0,
+            "use_txn": 0,
+        }
+        # At the max_key limit the mode stays on, atomic range replacement is
+        # turned off, and the key locks are coarsened to fewer than 8 per
+        # column family.
+        finalized = db_crashtest.finalize_and_sanitize(
+            self.build_params(
+                db_crashtest.default_params, {**overrides, "max_key": 100000}
+            )
+        )
+        self.assertEqual(1000, finalized["ingest_external_file_whole_cf_one_in"])
+        self.assertEqual(0, finalized["ingest_external_file_atomic_replace_one_in"])
+        self.assertEqual(14, finalized["log2_keys_per_lock"])
+        # One key above the limit the mode is off, and the key locks are not
+        # coarsened.
+        finalized = db_crashtest.finalize_and_sanitize(
+            self.build_params(
+                db_crashtest.default_params, {**overrides, "max_key": 100001}
+            )
+        )
+        self.assertEqual(0, finalized["ingest_external_file_whole_cf_one_in"])
+        self.assertEqual(2, finalized["log2_keys_per_lock"])
+        # The file-scoped WAL write fault profile turns the mode off, because
+        # its WAL recovery can make a snapshot inconsistent.
+        finalized = db_crashtest.finalize_and_sanitize(
+            self.build_params(
+                db_crashtest.default_params,
+                {**overrides, "max_key": 100000, "file_scope_wal_write_faults": 1},
+            )
+        )
+        self.assertEqual(1, finalized["file_scope_wal_write_faults"])
+        self.assertEqual(0, finalized["ingest_external_file_whole_cf_one_in"])
 
     def test_compaction_style_is_picked_per_series(self):
         # (args, compaction styles picked, styles picked with num_levels=1)
@@ -1824,6 +1881,7 @@ class DBCrashTestTest(unittest.TestCase):
                     db_crashtest.default_params,
                     {
                         "ingest_external_file_atomic_replace_one_in": 1,
+                        "ingest_external_file_whole_cf_one_in": 0,
                         **overrides,
                     },
                 )
