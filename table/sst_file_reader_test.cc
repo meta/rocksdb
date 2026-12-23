@@ -21,6 +21,7 @@
 #include "rocksdb/db.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/snapshot.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/types_util.h"
 #include "rocksdb/wide_columns.h"
@@ -1868,6 +1869,59 @@ TEST_F(SstFileReaderTableIteratorTest, UserDefinedTimestampsEnabled) {
   Close();
 }
 
+TEST_F(SstFileReaderTableIteratorTest, NewIteratorDeleteRange) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "a1"));
+  ASSERT_OK(Put("k1", "old"));
+  ASSERT_OK(Put("k2", "old"));
+  ASSERT_OK(Put("z", "z1"));
+  // Keeps the old versions of k1 and k2 in the file.
+  ManagedSnapshot snapshot(db_.get());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), "k", "l"));
+  ASSERT_OK(Put("k2", "new"));
+  ASSERT_OK(Flush());
+
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(files.size(), 1);
+  SstFileReader reader(options);
+  ASSERT_OK(reader.Open(files[0].directory + "/" + files[0].relative_filename));
+
+  auto scan = [](Iterator* iter, bool forward) {
+    std::string result;
+    for (forward ? iter->SeekToFirst() : iter->SeekToLast(); iter->Valid();
+         forward ? iter->Next() : iter->Prev()) {
+      result += iter->key().ToString() + "=" + iter->value().ToString() + " ";
+    }
+    EXPECT_OK(iter->status());
+    return result;
+  };
+
+  ReadOptions read_options;
+  std::unique_ptr<Iterator> iter(reader.NewIterator(read_options));
+  ASSERT_EQ(scan(iter.get(), /*forward=*/true), "a=a1 k2=new z=z1 ");
+  ASSERT_EQ(scan(iter.get(), /*forward=*/false), "z=z1 k2=new a=a1 ");
+  iter->Seek("k1");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key(), "k2");
+  iter->SeekForPrev("k1");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key(), "a");
+
+  // The snapshot is older than the range deletion.
+  read_options.snapshot = snapshot.snapshot();
+  iter.reset(reader.NewIterator(read_options));
+  ASSERT_EQ(scan(iter.get(), /*forward=*/true), "a=a1 k1=old k2=old z=z1 ");
+
+  read_options.snapshot = nullptr;
+  read_options.ignore_range_deletions = true;
+  iter.reset(reader.NewIterator(read_options));
+  ASSERT_EQ(scan(iter.get(), /*forward=*/true), "a=a1 k1=old k2=new z=z1 ");
+}
+
 class SstFileReaderTableGetTest : public DBTestBase,
                                   public testing::WithParamInterface<bool> {
  public:
@@ -1879,14 +1933,15 @@ class SstFileReaderTableGetTest : public DBTestBase,
 
   std::vector<Status> DoGet(SstFileReader& reader,
                             const std::vector<Slice>& keys,
-                            std::vector<std::string>* values) {
+                            std::vector<std::string>* values,
+                            const ReadOptions& read_options = ReadOptions()) {
     if (UseMultiGet()) {
-      return reader.MultiGet(ReadOptions(), keys, values);
+      return reader.MultiGet(read_options, keys, values);
     } else {
       values->resize(keys.size());
       std::vector<Status> statuses(keys.size());
       for (size_t i = 0; i < keys.size(); ++i) {
-        statuses[i] = reader.Get(ReadOptions(), keys[i], &(*values)[i]);
+        statuses[i] = reader.Get(read_options, keys[i], &(*values)[i]);
       }
       return statuses;
     }
@@ -1962,6 +2017,45 @@ TEST_P(SstFileReaderTableGetTest, Basic) {
   dbfull()->ReleaseSnapshot(snapshot2);
   dbfull()->ReleaseSnapshot(snapshot3);
   Close();
+}
+
+TEST_P(SstFileReaderTableGetTest, DeleteRange) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "a1"));
+  ASSERT_OK(Put("k1", "old"));
+  ASSERT_OK(Put("k2", "old"));
+  ASSERT_OK(Put("z", "z1"));
+  // Keeps the old versions of k1 and k2 in the file.
+  ManagedSnapshot snapshot(db_.get());
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), "k", "l"));
+  ASSERT_OK(Put("k2", "new"));
+  ASSERT_OK(Flush());
+
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(files.size(), 1);
+  SstFileReader reader(options);
+  ASSERT_OK(reader.Open(files[0].directory + "/" + files[0].relative_filename));
+
+  const std::vector<Slice> keys = {"a", "k1", "k2", "z"};
+  std::vector<std::string> values;
+  auto statuses = DoGet(reader, keys, &values);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "a1");
+  ASSERT_TRUE(statuses[1].IsNotFound());
+  ASSERT_OK(statuses[2]);
+  ASSERT_EQ(values[2], "new");
+  ASSERT_OK(statuses[3]);
+  ASSERT_EQ(values[3], "z1");
+
+  ReadOptions ignore_range_deletions;
+  ignore_range_deletions.ignore_range_deletions = true;
+  statuses = DoGet(reader, keys, &values, ignore_range_deletions);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ(values[1], "old");
 }
 
 TEST_P(SstFileReaderTableGetTest, BlobBackedWideColumnDefaultWithoutFetcher) {
