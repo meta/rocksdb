@@ -136,6 +136,76 @@ class TestPrefixExtractor : public SliceTransform {
   }
 };
 
+TEST_F(DBMemTableTest, HashSkipListUnsupportedOptions) {
+  // NewHashSkipListRepFactory() replaces heights and branching factors that
+  // SkipList cannot use with the nearest supported value, with a warning in
+  // the info log, so the DB works normally.
+  struct Case {
+    int32_t height;
+    int32_t branching_factor;
+    // Warning expected in the info log, or nullptr for none
+    const char* expected_warning;
+  };
+  const Case kCases[] = {
+      {4, 0,
+       "using skiplist_branching_factor 2 instead of unsupported value 0"},
+      {4, 1,
+       "using skiplist_branching_factor 2 instead of unsupported value 1"},
+      {4, -1,
+       "using skiplist_branching_factor 2 instead of unsupported value -1"},
+      {4, 65536,
+       "using skiplist_branching_factor 65535 instead of unsupported value "
+       "65536"},
+      {0, 4, "using skiplist_height 1 instead of unsupported value 0"},
+      {-1, 4, "using skiplist_height 1 instead of unsupported value -1"},
+      {65536, 4, "using skiplist_height 32 instead of unsupported value 65536"},
+      {1, 2, nullptr},
+      {32, 65535, nullptr},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE("height=" + std::to_string(c.height) +
+                 " branching_factor=" + std::to_string(c.branching_factor));
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    std::shared_ptr<test::MessageCollectingLogger> logger =
+        std::make_shared<test::MessageCollectingLogger>();
+    options.info_log = logger;
+    options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+    options.memtable_factory.reset(NewHashSkipListRepFactory(
+        /*bucket_count=*/16, c.height, c.branching_factor));
+    options.allow_concurrent_memtable_write = false;
+    DestroyAndReopen(options);
+
+    constexpr int kNumKeys = 100;
+    for (int i = 0; i < kNumKeys; ++i) {
+      ASSERT_OK(Put(Key(i), "v" + std::to_string(i)));
+    }
+    for (int i = 0; i < kNumKeys; ++i) {
+      ASSERT_EQ(Get(Key(i)), "v" + std::to_string(i));
+    }
+    ReadOptions read_options;
+    read_options.total_order_seek = true;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ASSERT_EQ(iter->key().ToString(), Key(count));
+      ++count;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(count, kNumKeys);
+
+    // Only an unsupported value is replaced, with the nearest supported one
+    const size_t num_replaced =
+        logger->CountMessagesWith("instead of unsupported value");
+    if (c.expected_warning == nullptr) {
+      EXPECT_EQ(num_replaced, 0U);
+    } else {
+      EXPECT_GT(logger->CountMessagesWith(c.expected_warning), 0U);
+      EXPECT_EQ(num_replaced, logger->CountMessagesWith(c.expected_warning));
+    }
+  }
+}
+
 // Test that ::Add properly returns false when inserting duplicate keys
 TEST_F(DBMemTableTest, DuplicateSeq) {
   SequenceNumber seq = 123;

@@ -276,6 +276,10 @@ class RandomImpl : public Xoroshiro128PlusPlus {
 class Random32 : public detail::RandomImpl<uint32_t> {
  public:
   explicit Random32(uint64_t seed) : RandomImpl(seed) {}
+
+  // Returns a Random32 instance for use by the current thread without
+  // additional locking
+  static Random32* GetTLSInstance();
 };
 
 // Like Random32, except Next(), Uniform(), etc. use 64-bit values
