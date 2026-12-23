@@ -1709,8 +1709,6 @@ bool StressTest::BuildOptionsTable() {
       {"memtable_huge_page_size", {"0", std::to_string(2 * 1024 * 1024)}},
       {"strict_max_successive_merges", {"false", "true"}},
       {"inplace_update_num_locks", {"100", "200", "300"}},
-      // TODO: re-enable once internal task T124324915 is fixed.
-      // {"experimental_mempurge_threshold", {"0.0", "1.0"}},
       // TODO(ljin): enable test for this option
       // {"disable_auto_compactions", {"100", "200", "300"}},
       {"level0_slowdown_writes_trigger",
@@ -1799,6 +1797,10 @@ bool StressTest::BuildOptionsTable() {
             std::to_string(options_.level0_file_num_compaction_trigger + 2),
             std::to_string(options_.level0_file_num_compaction_trigger + 4),
         });
+  }
+  if (!FLAGS_enable_blob_direct_write) {
+    options_tbl.emplace("experimental_mempurge_threshold",
+                        std::vector<std::string>{"0.0", "1.0", "4.0"});
   }
   if (FLAGS_unordered_write || FLAGS_rep_factory == kSortedHash) {
     options_tbl.emplace("max_successive_merges", std::vector<std::string>{"0"});

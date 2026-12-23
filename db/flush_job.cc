@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 #include "db/builder.h"
@@ -46,11 +48,19 @@
 #include "table/table_builder.h"
 #include "table/two_level_iterator.h"
 #include "test_util/sync_point.h"
+#include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/mutexlock.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// The largest write_buffer_size that SanitizeCfOptions() allows, and the most
+// that a MemPurge output can hold.
+constexpr uint64_t kMaxMemPurgeOutputSize =
+    std::min<uint64_t>(uint64_t{64} << 30, std::numeric_limits<size_t>::max());
+}  // namespace
 
 const char* GetFlushReasonString(FlushReason flush_reason) {
   switch (flush_reason) {
@@ -188,6 +198,11 @@ void FlushJob::PickMemTable() {
   // necessarily equal to max_next_log_number.
   uint64_t max_next_log_number = 0;
 
+  // The pick may clear the flush request, so read it first. The request count,
+  // which does not go back, shows the requests made after the pick (see
+  // MemPurge()).
+  flush_requested_ = cfd_->imm()->HasFlushRequested();
+  num_flush_requests_at_pick_ = cfd_->imm()->NumFlushRequests();
   // Save the contents of the earliest memtable as a new Table
   cfd_->imm()->PickMemtablesToFlush(max_memtable_id_, &mems_,
                                     &max_next_log_number);
@@ -260,11 +275,38 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     prev_cpu_read_nanos = IOSTATS(cpu_read_nanos);
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
-  if ((mempurge_threshold > 0.0) &&
+  // MemPurge only when this flush covers all of the immutable memtables. A
+  // MemPurge commits without a MANIFEST write, so another flush in flight could
+  // commit the purged memtables as persisted, or the MemPurge commit could drop
+  // that flush's output. A newer memtable would also make the MemPurge fall
+  // back to a flush at its end. A flush requested before the pick (for example
+  // a manual flush) finds these memtables picked, so this job writes the SST.
+  // Under atomic flush, only a job that flushes one column family by itself
+  // (see DBImpl::ScheduleFlushes()) mempurges.
+  bool mempurge =
+      (mempurge_threshold > 0.0) &&
       (flush_reason_ == FlushReason::kWriteBufferFull) && (!mems_.empty()) &&
-      MemPurgeDecider(mempurge_threshold) && !(db_options_.atomic_flush)) {
+      !flush_requested_ && (!db_options_.atomic_flush || write_manifest_) &&
+      lossless_cast<size_t>(cfd_->imm()->NumNotFlushed()) == mems_.size();
+  if (mempurge) {
+    // The decider only reads the picked immutable memtables, so it runs
+    // without the db mutex. MemPurge() checks the memtable list again with
+    // the mutex held, and the output is installed at the commit below.
+    db_mutex_->Unlock();
+    mempurge = MemPurgeDecider(mempurge_threshold);
+    TEST_SYNC_POINT("FlushJob::Run:AfterMemPurgeDecider");
+    db_mutex_->Lock();
+    // A memtable switched in or a flush requested meanwhile would make the
+    // MemPurge fall back after its rewrite (see MemPurge()), so fall back now.
+    mempurge = mempurge &&
+               cfd_->imm()->GetLatestMemTableID(false /* for_atomic_flush */) ==
+                   mems_.back()->GetID() &&
+               cfd_->imm()->NumFlushRequests() == num_flush_requests_at_pick_;
+  }
+  MemTable* mempurge_output = nullptr;
+  if (mempurge) {
     cfd_->SetMempurgeUsed();
-    mempurge_s = MemPurge();
+    mempurge_s = MemPurge(mempurge_threshold, &mempurge_output);
     if (!mempurge_s.ok()) {
       // Mempurge is typically aborted when the output
       // bytes cannot be contained onto a single output memtable.
@@ -293,6 +335,11 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   if (mempurge_s.ok()) {
     base_->Unref();
     s = Status::OK();
+  } else if (db_options_.atomic_flush && write_manifest_) {
+    // Writing these memtables alone would persist this column family ahead of
+    // the others, so they stay for an atomic flush of all column families.
+    base_->Unref();
+    s = Status::TryAgain("Memtables left for an atomic flush");
   } else {
     // This will release and re-acquire the mutex.
     s = WriteLevel0Table();
@@ -306,7 +353,9 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     s = Status::ShutdownInProgress("Database shutdown");
   }
 
-  if (s.ok()) {
+  // A MemPurge output keeps its timestamps. Skipping this MANIFEST write also
+  // keeps the db mutex held from the MemPurge checks to its commit below.
+  if (s.ok() && !mempurge_s.ok()) {
     s = MaybeIncreaseFullHistoryTsLowToAboveCutoffUDT();
   }
 
@@ -316,9 +365,8 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     cfd_->imm()->RollbackMemtableFlush(
         mems_, /*rollback_succeeding_memtables=*/!db_options_.atomic_flush);
   } else if (write_manifest_) {
-    assert(!db_options_.atomic_flush);
-    if (!db_options_.atomic_flush &&
-        flush_reason_ != FlushReason::kErrorRecovery &&
+    assert(!db_options_.atomic_flush || mempurge_s.ok());
+    if (flush_reason_ != FlushReason::kErrorRecovery &&
         flush_reason_ != FlushReason::kErrorRecoveryRetryFlush &&
         error_handler && !error_handler->GetBGError().ok() &&
         error_handler->IsBGWorkStopped()) {
@@ -329,6 +377,14 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
         *skipped_since_bg_error = true;
       }
     } else {
+      if (mempurge_output != nullptr) {
+        // The db mutex is held from the checks in MemPurge() to the commit
+        // below, so no flush job can pick the output while the mempurged
+        // memtables are still in the list. Adding it schedules no flush.
+        cfd_->imm()->Add(mempurge_output, &job_context_->memtables_to_free);
+        mempurge_output->Ref();
+        mempurge_output = nullptr;
+      }
       TEST_SYNC_POINT("FlushJob::InstallResults");
       // Replace immutable memtable with the generated Table
       s = cfd_->imm()->TryInstallMemtableFlushResults(
@@ -339,6 +395,10 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
                               but 'false' if mempurge successful: no new min log number
                               or new level 0 file path to write to manifest. */);
     }
+  }
+  if (mempurge_output != nullptr) {
+    // The flush job rolled back, so its inputs stay in the imm list.
+    job_context_->memtables_to_free.push_back(mempurge_output);
   }
 
   if (!s.ok() && meta_.fd.GetFileSize() > 0) {
@@ -408,7 +468,7 @@ void FlushJob::Cancel() {
   base_->Unref();
 }
 
-Status FlushJob::MemPurge() {
+Status FlushJob::MemPurge(double threshold, MemTable** output) {
   Status s;
   db_mutex_->AssertHeld();
   db_mutex_->Unlock();
@@ -465,10 +525,15 @@ Status FlushJob::MemPurge() {
 
   const auto& ioptions = cfd_->ioptions();
 
-  // Place iterator at the First (meaning most recent) key node.
+  TEST_SYNC_POINT("FlushJob::MemPurge:Start");
+  // Place iterator at the First (meaning most recent) key node. It is also
+  // invalid after an error, such as a failed checksum, which the regular flush
+  // then reports.
   iter->SeekToFirst();
+  s = iter->status();
 
-  const std::string* const full_history_ts_low = &(cfd_->GetFullHistoryTsLow());
+  const std::string* const full_history_ts_low =
+      full_history_ts_low_.empty() ? nullptr : &full_history_ts_low_;
   std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
       new CompactionRangeDelAggregator(&(cfd_->internal_comparator()),
                                        job_context_->snapshot_seqs,
@@ -480,9 +545,15 @@ Status FlushJob::MemPurge() {
   // If there is valid data in the memtable,
   // or at least range tombstones, copy over the info
   // to the new memtable.
-  if (iter->Valid() || !range_del_agg->IsEmpty()) {
-    // MaxSize is the size of a memtable.
-    size_t maxSize = mutable_cf_options_.write_buffer_size;
+  if (s.ok() && (iter->Valid() || !range_del_agg->IsEmpty())) {
+    // The output can hold up to `threshold` write buffers (at least one, and
+    // at most kMaxMemPurgeOutputSize) before the memtables must be flushed
+    // instead.
+    const double write_buffer_size =
+        static_cast<double>(mutable_cf_options_.write_buffer_size);
+    const size_t maxSize = static_cast<size_t>(
+        std::min(std::max(threshold, 1.0) * write_buffer_size,
+                 static_cast<double>(kMaxMemPurgeOutputSize)));
     std::unique_ptr<CompactionFilter> compaction_filter;
     if (ioptions.compaction_filter_factory != nullptr &&
         ioptions.compaction_filter_factory->ShouldFilterTableFileCreation(
@@ -514,12 +585,19 @@ Status FlushJob::MemPurge() {
 
     // MemPurge output is installed directly into the immutable list, so it
     // must not advertise memory that can be reclaimed by switching a mutable
-    // memtable.
+    // memtable. Size it for maxSize, so that its ShouldFlushNow() applies the
+    // same limit, but give it the prefix bloom of a regular memtable rather
+    // than one sized for an output that may stay small.
+    MutableCFOptions output_cf_options = mutable_cf_options_;
+    output_cf_options.write_buffer_size = maxSize;
+    output_cf_options.memtable_prefix_bloom_size_ratio *=
+        write_buffer_size / static_cast<double>(maxSize);
     new_mem = new MemTable(cfd_->internal_comparator(), cfd_->ioptions(),
-                           mutable_cf_options_, cfd_->write_buffer_mgr(),
+                           output_cf_options, cfd_->write_buffer_mgr(),
                            earliest_seqno, cfd_->GetID(),
                            nullptr /* flush_initiator */);
     assert(new_mem != nullptr);
+    new_mem->MarkMemPurgeOutput();
 
     Env* env = db_options_.env;
     assert(env);
@@ -584,7 +662,7 @@ Status FlushJob::MemPurge() {
       // then rollback to regular flush operation,
       // and destroy new_mem.
       if (new_mem->ApproximateMemoryUsage() > maxSize) {
-        s = Status::Aborted("Mempurge filled more than one memtable.");
+        s = Status::Aborted("Mempurge output exceeded its size limit.");
         new_mem_capacity = 1.0;
         break;
       }
@@ -633,7 +711,8 @@ Status FlushJob::MemPurge() {
         // then rollback to regular flush operation,
         // and destroy new_mem.
         if (new_mem->ApproximateMemoryUsage() > maxSize) {
-          s = Status::Aborted(Slice("Mempurge filled more than one memtable."));
+          s = Status::Aborted(
+              Slice("Mempurge output exceeded its size limit."));
           new_mem_capacity = 1.0;
           break;
         }
@@ -655,47 +734,74 @@ Status FlushJob::MemPurge() {
           !(new_mem->ShouldFlushNow())) {
         // Construct fragmented memtable range tombstones without mutex
         new_mem->ConstructFragmentedRangeTombstones();
-        TEST_SYNC_POINT("FlushJob::MemPurge:BeforeReacquireMutex");
-        TEST_SYNC_POINT("FlushJob::MemPurge:AfterWaitForTest");
-        db_mutex_->Lock();
-        // Take the newest id, so that memtables in MemtableList don't have
-        // out-of-order memtable ids. While the db mutex was released during
-        // MemPurge, new memtables may have been switched to the immutable
-        // list with higher IDs, so we must use the maximum of the original
-        // flush batch ID and the current latest immutable memtable ID.
-        uint64_t new_mem_id = std::max(
-            mems_.back()->GetID(),
-            cfd_->imm()->GetLatestMemTableID(false /*for_atomic_flush*/));
-
-        new_mem->SetID(new_mem_id);
-        // Take the latest memtable's next log number.
-        new_mem->SetNextLogNumber(mems_.back()->GetNextLogNumber());
-
-        // This addition will not trigger another flush, because
-        // we do not call EnqueuePendingFlush().
-        cfd_->imm()->Add(new_mem, &job_context_->memtables_to_free);
-        new_mem->Ref();
-        // Piggyback FlushJobInfo on the first flushed memtable.
-        db_mutex_->AssertHeld();
-        meta_.fd.file_size = 0;
-        mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
-        db_mutex_->Unlock();
       } else {
-        s = Status::Aborted(Slice("Mempurge filled more than one memtable."));
+        s = Status::Aborted(Slice("Mempurge output exceeded its size limit."));
         new_mem_capacity = 1.0;
-        if (new_mem) {
-          job_context_->memtables_to_free.push_back(new_mem);
-        }
       }
-    } else {
-      // In this case, the newly allocated new_mem is empty.
-      assert(new_mem != nullptr);
-      job_context_->memtables_to_free.push_back(new_mem);
     }
   }
 
-  // Reacquire the mutex for WriteLevel0 function.
+  TEST_SYNC_POINT("FlushJob::MemPurge:BeforeReacquireMutex");
+  TEST_SYNC_POINT("FlushJob::MemPurge:AfterWaitForTest");
   db_mutex_->Lock();
+  // The output is added as the newest immutable memtable, and point lookups
+  // stop at the first memtable holding the key. A memtable switched in while
+  // the mutex was released holds newer data, and another flush job may have
+  // picked it; the MemPurge commit would then remove it without a MANIFEST
+  // write. So flush instead, even if the output is empty.
+  if (s.ok() && cfd_->imm()->GetLatestMemTableID(false /*for_atomic_flush*/) >
+                    mems_.back()->GetID()) {
+    s = Status::Aborted(
+        Slice("A memtable was switched in during the mempurge."));
+  }
+  // A flush requested meanwhile (for example a manual flush with an empty
+  // mutable memtable) schedules no job for the output, so flush instead. The
+  // request count shows it even after another flush job of the column family
+  // cleared the request by picking no memtable.
+  if (s.ok() &&
+      cfd_->imm()->NumFlushRequests() != num_flush_requests_at_pick_) {
+    s = Status::Aborted(Slice("A flush was requested during the mempurge."));
+  }
+  // A flush job whose commit released the db mutex also commits the flushes
+  // that complete meanwhile, with its MANIFEST write. That write would mark
+  // the WAL files of the mempurged memtables as flushed, so flush instead.
+  if (s.ok() && cfd_->imm()->IsCommitInProgress()) {
+    s = Status::Aborted(Slice("Another flush job is committing."));
+  }
+  // SetBufferSize() can make the write buffer manager limit memory meanwhile
+  // (see MemPurgeDecider()).
+  if (s.ok() && cfd_->write_buffer_mgr()->enabled()) {
+    s = Status::Aborted(Slice("The write buffer manager limits memory."));
+  }
+  // A pending atomic flush covers these memtables and must persist them. The
+  // output would not be covered (see
+  // MemTableList::HoldsOnlyFreeMemPurgeOutputs()), so a later mempurge could
+  // merge it with a newer memtable, beyond what that flush persists.
+  if (s.ok() && db_options_.atomic_flush &&
+      cfd_->imm()->GetLatestMemTableID(true /* for_atomic_flush */) != 0) {
+    s = Status::Aborted(Slice("A pending atomic flush covers the memtables."));
+  }
+  if (s.ok() && new_mem != nullptr && new_mem->NumEntries() > 0) {
+    new_mem->SetID(mems_.back()->GetID());
+    // Take the latest memtable's next log number.
+    new_mem->SetNextLogNumber(mems_.back()->GetNextLogNumber());
+    // Keep the WAL files with prepare sections of transactions whose data the
+    // output holds, as the mempurged memtables did.
+    for (ReadOnlyMemTable* m : mems_) {
+      const uint64_t prep_log = m->GetMinLogContainingPrepSection();
+      if (prep_log > 0) {
+        new_mem->RefLogContainingPrepSection(prep_log);
+      }
+    }
+    // Run() adds the output to the imm list when it commits.
+    *output = new_mem;
+    // Piggyback FlushJobInfo on the first flushed memtable.
+    meta_.fd.file_size = 0;
+    mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
+  } else if (new_mem != nullptr) {
+    // The MemPurge failed, or its output is empty.
+    job_context_->memtables_to_free.push_back(new_mem);
+  }
 
   // If mempurge successful, don't write input tables to level0,
   // but write any full output table to level0.
@@ -722,10 +828,26 @@ bool FlushJob::MemPurgeDecider(double threshold) {
   if (!(threshold > 0.0)) {
     return false;
   }
-  if (threshold > (1.0 * mems_.size())) {
-    return true;
+  // Only skip list memtables are sampled. Memtables of other representations,
+  // or of ingested write batches, are flushed.
+  if (!cfd_->ioptions().memtable_factory->IsInstanceOf(
+          SkipListFactory::kClassName())) {
+    return false;
   }
-  // Payload and useful_payload (in bytes).
+  // With a write buffer manager that limits memory, a mempurge output would
+  // hold memory that its flushes cannot reclaim: with the default
+  // min_write_buffer_number_to_merge of 1, the column family looks
+  // flush-pending without a queued flush, so they skip it.
+  if (cfd_->write_buffer_mgr()->enabled()) {
+    return false;
+  }
+  for (ReadOnlyMemTable* m : mems_) {
+    if (strcmp(m->Name(), "WBWIMemTable") == 0) {
+      return false;
+    }
+  }
+  const size_t ts_sz = cfd_->user_comparator()->timestamp_size();
+  // Payload and useful_payload (in bytes) of the samples of one memtable.
   // The useful payload ratio of a given MemTable
   // is estimated to be useful_payload/payload.
   uint64_t payload = 0;
@@ -737,20 +859,20 @@ bool FlushJob::MemPurgeDecider(double threshold) {
   Slice key_slice;
   Slice value_slice;
   ParsedInternalKey res;
-  SnapshotImpl min_snapshot;
   std::string vget;
-  Status mget_s;
-  Status parse_s;
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
   SequenceNumber sqno = 0;
   SequenceNumber min_seqno_snapshot = 0;
+  SequenceNumber prev_seqno_snapshot = 0;
   bool get_res;
   bool can_be_useful_payload;
-  bool not_in_next_mems;
 
-  // If estimated_useful_payload is > threshold,
-  // then flush to storage, else MemPurge.
+  // Size of the memtables, of those that are not the output of a previous
+  // mempurge, and the estimate of the bytes that a mempurge (or a flush)
+  // keeps.
+  double input_bytes = 0.0;
+  double new_bytes = 0.0;
   double estimated_useful_payload = 0.0;
   // Cochran formula for determining sample size.
   // 95% confidence interval, 7% precision.
@@ -759,14 +881,44 @@ bool FlushJob::MemPurgeDecider(double threshold) {
   // TODO: plumb Env::IOActivity, Env::IOPriority
   ReadOptions ro;
   ro.total_order_seek = true;
+  // A failed memtable lookup (for example a corruption) cancels the mempurge,
+  // so that the flush reports the error.
+  const auto lookup_failed = [](const Status& s) {
+    return !s.ok() && !s.IsNotFound() && !s.IsMergeInProgress();
+  };
 
   // Iterate over each memtable of the set.
   for (auto mem_iter = std::begin(mems_); mem_iter != std::end(mems_);
        ++mem_iter) {
     ReadOnlyMemTable* mt = *mem_iter;
+    const double mem_bytes = static_cast<double>(mt->ApproximateMemoryUsage());
+    input_bytes += mem_bytes;
+    if (!mt->IsMemPurgeOutput()) {
+      new_bytes += mem_bytes;
+    }
+    payload = 0;
+    useful_payload = 0;
 
-    // Else sample from the table.
-    uint64_t nentries = mt->NumEntries();
+    // Sample the point entries, and count the bytes of the range tombstones,
+    // as written, as useful. That is an estimate: the rewrite splits the
+    // tombstones and keeps one version per snapshot stripe, which can take
+    // more or fewer bytes.
+    const uint64_t num_range_deletes = mt->NumRangeDeletion();
+    const uint64_t nentries = mt->NumEntries() - num_range_deletes;
+    if (nentries == 0) {
+      estimated_useful_payload += mem_bytes;
+      continue;
+    }
+    double range_del_bytes = 0.0;
+    if (num_range_deletes > 0) {
+      // The bytes of the range deletions as written, which the fragmented list
+      // counted when it was built.
+      std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+          mt->NewRangeTombstoneIterator(ro, kMaxSequenceNumber,
+                                        true /* immutable_memtable */));
+      range_del_bytes =
+          static_cast<double>(range_del_iter->total_tombstone_payload_bytes());
+    }
     // Corrected Cochran formula for small populations
     // (converges to n0 for large populations).
     uint64_t target_sample_size =
@@ -776,50 +928,62 @@ bool FlushJob::MemPurgeDecider(double threshold) {
     mt->UniqueRandomSample(target_sample_size, &sentries);
 
     // Estimate the garbage ratio by comparing if
-    // each sample corresponds to a valid entry.
+    // each sample corresponds to a valid entry. Like other memtable reads,
+    // this decodes the entries without checking their bounds.
     for (const char* ss : sentries) {
       key_slice = GetLengthPrefixedSlice(ss);
-      parse_s = ParseInternalKey(key_slice, &res, true /*log_err_key*/);
+      const Status parse_s = ParseInternalKey(
+          key_slice, &res, cfd_->ioptions().allow_data_in_errors);
       if (!parse_s.ok()) {
-        ROCKS_LOG_WARN(db_options_.info_log,
-                       "Memtable Decider: ParseInternalKey did not parse "
-                       "key_slice %s successfully.",
-                       key_slice.data());
+        // Let the flush report the corruption.
+        ROCKS_LOG_WARN(db_options_.info_log, "[%s] Mempurge decider: %s",
+                       cfd_->GetName().c_str(), parse_s.ToString().c_str());
+        return false;
       }
 
-      // Size of the entry is "key size (+ value size if KV entry)"
-      entry_size = key_slice.size();
-      if (res.type == kTypeValue) {
-        value_slice =
-            GetLengthPrefixedSlice(key_slice.data() + key_slice.size());
-        entry_size += value_slice.size();
-      }
+      // Size of the entry is "key size + value size" (the value of a deletion
+      // is empty).
+      value_slice = GetLengthPrefixedSlice(key_slice.data() + key_slice.size());
+      entry_size = key_slice.size() + value_slice.size();
 
       // Count entry bytes as payload.
       payload += entry_size;
 
-      LookupKey lkey(res.user_key, kMaxSequenceNumber);
+      // Only values and deletions are checked. Count other entries, such as
+      // merge operands and wide-column entities, as useful.
+      if (res.type != kTypeValue && res.type != kTypeDeletion &&
+          res.type != kTypeSingleDeletion) {
+        useful_payload += entry_size;
+        continue;
+      }
+
+      // The entry is kept if it is the newest version of its key visible to
+      // the oldest snapshot that sees it (or to reads without a snapshot).
+      // prev_seqno_snapshot is the newest snapshot that does not see it.
+      min_seqno_snapshot = kMaxSequenceNumber;
+      prev_seqno_snapshot = 0;
+      for (SequenceNumber seq_num : job_context_->snapshot_seqs) {
+        if (seq_num >= res.sequence) {
+          min_seqno_snapshot = std::min(min_seqno_snapshot, seq_num);
+        } else {
+          prev_seqno_snapshot = std::max(prev_seqno_snapshot, seq_num);
+        }
+      }
+      LookupKey lkey(res.user_key, min_seqno_snapshot);
 
       // Paranoia: zero out these values just in case.
       max_covering_tombstone_seq = 0;
       sqno = 0;
-
-      // Pick the oldest existing snapshot that is more recent
-      // than the sequence number of the sampled entry.
-      min_seqno_snapshot = kMaxSequenceNumber;
-      for (SequenceNumber seq_num : job_context_->snapshot_seqs) {
-        if (seq_num > res.sequence && seq_num < min_seqno_snapshot) {
-          min_seqno_snapshot = seq_num;
-        }
-      }
-      min_snapshot.number_ = min_seqno_snapshot;
-      ro.snapshot =
-          min_seqno_snapshot < kMaxSequenceNumber ? &min_snapshot : nullptr;
+      merge_context.Clear();
+      Status mget_s;
 
       // Estimate if the sample entry is valid or not.
       get_res = mt->Get(lkey, &vget, /*columns=*/nullptr, /*timestamp=*/nullptr,
                         &mget_s, &merge_context, &max_covering_tombstone_seq,
                         &sqno, ro, true /* immutable_memtable */);
+      if (lookup_failed(mget_s)) {
+        return false;
+      }
       if (!get_res) {
         ROCKS_LOG_WARN(
             db_options_.info_log,
@@ -851,31 +1015,69 @@ bool FlushJob::MemPurgeDecider(double threshold) {
           ((res.type == kTypeDeletion) || (res.type == kTypeSingleDeletion)) &&
           mget_s.IsNotFound() && get_res && (sqno == res.sequence);
 
-      // If there is a chance that the entry is useful payload
-      // Verify that the entry does not appear in the following memtables
-      // (memtables with greater memtable ID/larger sequence numbers).
-      if (can_be_useful_payload) {
-        not_in_next_mems = true;
-        for (auto next_mem_iter = mem_iter + 1;
-             next_mem_iter != std::end(mems_); next_mem_iter++) {
-          if ((*next_mem_iter)
-                  ->Get(lkey, &vget, /*columns=*/nullptr, /*timestamp=*/nullptr,
-                        &mget_s, &merge_context, &max_covering_tombstone_seq,
-                        &sqno, ro, true /* immutable_memtable */)) {
-            not_in_next_mems = false;
-            break;
+      // If there is a chance that the entry is useful payload, verify that no
+      // newer memtable has a newer version of the key visible to the same
+      // snapshot.
+      for (auto other_iter = std::next(mem_iter);
+           can_be_useful_payload && other_iter != std::end(mems_);
+           ++other_iter) {
+        max_covering_tombstone_seq = 0;
+        merge_context.Clear();
+        mget_s = Status::OK();
+        get_res = (*other_iter)
+                      ->Get(lkey, /*value=*/nullptr, /*columns=*/nullptr,
+                            /*timestamp=*/nullptr, &mget_s, &merge_context,
+                            &max_covering_tombstone_seq, &sqno, ro,
+                            true /* immutable_memtable */);
+        if (lookup_failed(mget_s)) {
+          return false;
+        }
+        can_be_useful_payload = max_covering_tombstone_seq <= res.sequence &&
+                                !(get_res && sqno > res.sequence);
+      }
+
+      // CompactionIterator drops a SingleDelete together with the older value
+      // it meets when no snapshot separates them, so both are garbage. With
+      // user-defined timestamps or a snapshot checker, it can keep them for
+      // reasons that the sampling does not check, so the SingleDelete stays
+      // useful; a sampled older value still counts as overwritten.
+      if (can_be_useful_payload && res.type == kTypeSingleDeletion &&
+          res.sequence <= job_context_->earliest_write_conflict_snapshot &&
+          ts_sz == 0 && job_context_->snapshot_checker == nullptr) {
+        LookupKey older_lkey(res.user_key, res.sequence - 1);
+        SequenceNumber older_seqno = 0;
+        bool older_is_value = false;
+        for (ReadOnlyMemTable* m : mems_) {
+          max_covering_tombstone_seq = 0;
+          merge_context.Clear();
+          mget_s = Status::OK();
+          get_res = m->Get(older_lkey, /*value=*/nullptr, /*columns=*/nullptr,
+                           /*timestamp=*/nullptr, &mget_s, &merge_context,
+                           &max_covering_tombstone_seq, &sqno, ro,
+                           true /* immutable_memtable */);
+          if (lookup_failed(mget_s)) {
+            return false;
+          }
+          if (get_res && sqno > older_seqno) {
+            older_seqno = sqno;
+            older_is_value = mget_s.ok();
           }
         }
-        if (not_in_next_mems) {
-          useful_payload += entry_size;
-        }
+        can_be_useful_payload =
+            !(older_is_value && older_seqno > prev_seqno_snapshot);
+      }
+
+      if (can_be_useful_payload) {
+        useful_payload += entry_size;
       }
     }
     if (payload > 0) {
-      // We use the estimated useful payload ratio to
-      // evaluate how many of the memtable bytes are useful bytes.
+      // Apply the sampled useful payload ratio to the bytes of the point
+      // entries.
+      const double point_bytes = std::max(mem_bytes - range_del_bytes, 0.0);
       estimated_useful_payload +=
-          (mt->ApproximateMemoryUsage()) * (useful_payload * 1.0 / payload);
+          range_del_bytes + point_bytes * static_cast<double>(useful_payload) /
+                                static_cast<double>(payload);
 
       ROCKS_LOG_INFO(db_options_.info_log,
                      "Mempurge sampling [CF %s] - found garbage ratio from "
@@ -883,17 +1085,33 @@ bool FlushJob::MemPurgeDecider(double threshold) {
                      cfd_->GetName().c_str(),
                      (payload - useful_payload) * 1.0 / payload, threshold);
     } else {
+      // Nothing was sampled: count the whole memtable as useful.
+      estimated_useful_payload += mem_bytes;
       ROCKS_LOG_WARN(db_options_.info_log,
                      "Mempurge sampling: null payload measured, and collected "
                      "sample size is %zu\n.",
                      sentries.size());
     }
   }
-  // We convert the total number of useful payload bytes
-  // into the proportion of memtable necessary to store all these bytes.
-  // We compare this proportion with the threshold value.
-  return ((estimated_useful_payload / mutable_cf_options_.write_buffer_size) <
-          threshold);
+  // The output must fit in `threshold` write buffers (and in
+  // kMaxMemPurgeOutputSize). A mempurge copies every entry it keeps, so it is
+  // only worth it when it removes at least half of the bytes written since the
+  // previous mempurge, up to half a write buffer; otherwise a regular flush is
+  // cheaper. A memtable switched early, for example by
+  // memtable_op_scan_flush_trigger, can then still be mempurged.
+  const double write_buffer_size =
+      static_cast<double>(mutable_cf_options_.write_buffer_size);
+  const double estimated_garbage = input_bytes - estimated_useful_payload;
+  ROCKS_LOG_INFO(db_options_.info_log,
+                 "[%s] Mempurge decider: %zu memtables, %.0f new bytes, "
+                 "estimated useful payload %.0f bytes, estimated garbage "
+                 "%.0f bytes\n",
+                 cfd_->GetName().c_str(), mems_.size(), new_bytes,
+                 estimated_useful_payload, estimated_garbage);
+  return estimated_useful_payload <
+             std::min(threshold * write_buffer_size,
+                      static_cast<double>(kMaxMemPurgeOutputSize)) &&
+         estimated_garbage >= 0.5 * std::min(write_buffer_size, new_bytes);
 }
 
 Status FlushJob::WriteLevel0Table() {

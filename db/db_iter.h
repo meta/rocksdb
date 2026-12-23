@@ -699,6 +699,19 @@ class DBIter final : public Iterator {
     prefix_.reset();
   }
 
+  // Marks the active memtable for flush, unless it holds fewer bytes of keys
+  // and values than scan_flush_trigger_min_size_, and then turns off the
+  // flush trigger checks of this iterator.
+  void MarkMemtableForFlush() {
+    if (scan_flush_trigger_min_size_ > 0 &&
+        active_mem_->GetDataSize() < scan_flush_trigger_min_size_) {
+      return;
+    }
+    active_mem_->MarkForFlush();
+    memtable_op_scan_flush_trigger_ = 0;
+    avg_op_scan_flush_trigger_ = 0;
+  }
+
   void MarkMemtableForFlushForAvgTrigger() {
     if (avg_op_scan_flush_trigger_ &&
         mem_hidden_op_scanned_since_seek_ >= memtable_op_scan_flush_trigger_ &&
@@ -706,9 +719,7 @@ class DBIter final : public Iterator {
             static_cast<uint64_t>(iter_step_since_seek_) *
                 avg_op_scan_flush_trigger_) {
       assert(memtable_op_scan_flush_trigger_ > 0);
-      active_mem_->MarkForFlush();
-      avg_op_scan_flush_trigger_ = 0;
-      memtable_op_scan_flush_trigger_ = 0;
+      MarkMemtableForFlush();
     }
     iter_step_since_seek_ = 1;
     mem_hidden_op_scanned_since_seek_ = 0;
@@ -717,11 +728,10 @@ class DBIter final : public Iterator {
   void MarkMemtableForFlushForPerOpTrigger(uint64_t& mem_hidden_op_scanned) {
     if (memtable_op_scan_flush_trigger_ &&
         ikey_.sequence >= memtable_seqno_lb_) {
-      if (++mem_hidden_op_scanned >= memtable_op_scan_flush_trigger_) {
-        active_mem_->MarkForFlush();
-        // Turn off the flush trigger checks.
-        memtable_op_scan_flush_trigger_ = 0;
-        avg_op_scan_flush_trigger_ = 0;
+      // Checked once per operation, since the memtable may be below
+      // scan_flush_trigger_min_size_.
+      if (++mem_hidden_op_scanned == memtable_op_scan_flush_trigger_) {
+        MarkMemtableForFlush();
       }
       if (avg_op_scan_flush_trigger_) {
         ++mem_hidden_op_scanned_since_seek_;
@@ -811,6 +821,7 @@ class DBIter final : public Iterator {
   size_t scan_index_{0};
   ReadOnlyMemTable* const active_mem_;
   SequenceNumber memtable_seqno_lb_;
+  size_t scan_flush_trigger_min_size_;
   uint32_t memtable_op_scan_flush_trigger_;
   uint32_t avg_op_scan_flush_trigger_;
   uint32_t iter_step_since_seek_;

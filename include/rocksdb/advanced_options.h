@@ -376,16 +376,58 @@ struct AdvancedColumnFamilyOptions {
 
   // [experimental]
   // Used to activate or deactive the Mempurge feature (memtable garbage
-  // collection). (deactivated by default). At every flush, the total useful
-  // payload (total entries minus garbage entries) is estimated as a ratio
-  // [useful payload bytes]/[size of a memtable (in bytes)]. This ratio is then
-  // compared to this `threshold` value:
-  //     - if ratio<threshold: the flush is replaced by a mempurge operation
-  //     - else: a regular flush operation takes place.
+  // collection). (deactivated by default). A mempurge replaces a flush with an
+  // in-memory rewrite: the immutable memtables are merged into one memtable
+  // that keeps only what a flush would write (dropping, for example,
+  // overwritten values and SingleDelete/value pairs), and it stays in the
+  // immutable list until a later flush. Not supported with a
+  // WriteBufferManager that limits memory, and memtables that cannot be
+  // sampled (representations other than skip list, or from
+  // IngestWriteBatchWithIndex()) are always flushed. With atomic_flush, a full
+  // memtable that can be mempurged is switched without the other column
+  // families, since a mempurge writes nothing to storage, if the column family
+  // then holds fewer than max_write_buffer_number - 1 immutable memtables, so
+  // not with the default max_write_buffer_number of 2. If it is not mempurged,
+  // an atomic flush of all column families writes it and the purged memtables:
+  // a pending one, or one that the next writes to its column family start.
+  // That flush also switches the column family's newer memtable, which the
+  // limit leaves room for. Lowering max_write_buffer_number with SetOptions()
+  // to at most the number of immutable memtables that a column family holds
+  // this way stops writes until max_write_buffer_number is raised again.
+  // A flush with allow_write_stall = false (the default in FlushOptions and
+  // CompactRangeOptions) does not wait for MemPurge outputs, which schedule no
+  // flush, or for memtables left for an atomic flush. With a
+  // max_write_buffer_number of 2, such a memtable and the memtable that the
+  // flush switches stop writes until the flush finishes.
+  // At every flush triggered by a full memtable, if no other flush of the
+  // column family is running or pending, the useful payload (total bytes minus
+  // garbage bytes) of the memtables is estimated by sampling. The flush is
+  // replaced by a mempurge if:
+  //     - the useful payload is below `threshold` * write_buffer_size, and
+  //     - the mempurge removes garbage of at least half the bytes written
+  //       since the previous mempurge, up to half a write_buffer_size. So a
+  //       memtable switched early by `memtable_op_scan_flush_trigger` or
+  //       `memtable_avg_op_scan_flush_trigger` can be mempurged too. When the
+  //       column family can mempurge, these triggers switch a memtable only
+  //       once its keys and values take a quarter of write_buffer_size, which
+  //       bounds how often a mempurge rewrites its previous output.
+  // Else, or if the mempurge output grows past max(`threshold`, 1.0) *
+  // write_buffer_size of memtable memory (not counting the fragmented range
+  // deletions built for reads), capped at 64GB even if SetOptions() sets a
+  // larger write_buffer_size, a regular flush writes all of the memtables to
+  // one L0 file. So a threshold above 1.0 lets a column family switch memtables
+  // often while each regular flush covers about `threshold` *
+  // write_buffer_size of memtable data, at the cost of memtable memory and of
+  // WAL files, which are kept until the regular flush. A flush forced by
+  // max_total_wal_size, which applies only with more than one column family,
+  // is always a regular flush. Table formats that limit the file size, such as
+  // PlainTable (2GB), need max(`threshold`, 1.0) * write_buffer_size below
+  // that limit.
   // Threshold values:
   //   0.0: mempurge deactivated (default).
   //   1.0: recommended threshold value.
-  //   >1.0 : aggressive mempurge.
+  //   >1.0 : aggressive mempurge. A very large value (once a way to mempurge
+  //   at every flush) lets the output grow to 64GB before a regular flush.
   //   0 < threshold < 1.0: mempurge triggered only for very low useful payload
   //   ratios.
   // [experimental]
