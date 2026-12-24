@@ -2508,25 +2508,43 @@ TEST(BlockPrefixIndexTest, CorruptPrefixMetaBlock) {
   };
 
   constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  // Mirrors kNoneBlock in block_prefix_index.cc: a bucket entry holds a block
+  // id below it, or, with the top bit set, an offset into the block array.
+  constexpr uint32_t kNoneBlock = 0x7FFFFFFF;
   // An empty prefixes block, so every prefix_size below has to be 0 to satisfy
   // the size consistency check that Create() already had.
   const Slice kNoPrefixes;
 
-  // One prefix claiming every block: num_blocks + 1 wraps to 0.
-  Status s = create({{0, 0, kMaxU32}}, kNoPrefixes);
-  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
-
-  // Two prefixes whose block counts sum past 2^32.
-  s = create({{0, 0, 0x80000000}, {0, 0, 0x80000003}}, kNoPrefixes);
-  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
-
-  // A prefix spanning no block at all.
-  s = create({{0, 5, 0}}, kNoPrefixes);
-  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
-
-  // A prefix whose last block is not a representable restart index.
-  s = create({{0, kMaxU32, 2}}, kNoPrefixes);
-  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  const struct {
+    const char* name;
+    std::vector<std::array<uint32_t, 3>> records;
+  } kCorruptCases[] = {
+      // One prefix claiming every block: num_blocks + 1 wrapped to 0, so the
+      // block array was allocated with no entries at all.
+      {"one prefix spanning every block", {{0, 0, kMaxU32}}},
+      // Two prefixes whose block counts sum past 2^32, against a four entry
+      // array.
+      {"block counts wrapping past 2^32",
+       {{0, 0, 0x80000000}, {0, 0, 0x80000003}}},
+      // Counts that fit the block ids but sum past what a block array offset
+      // can address.
+      {"block counts past the block array offset range",
+       {{0, 0, 0x3FFFFFFF}, {0, 0, 0x3FFFFFFF}}},
+      // A prefix spanning no block at all.
+      {"prefix spanning no block", {{0, 5, 0}}},
+      // A prefix whose last block is not a block id a bucket entry can hold.
+      {"last block past the block id range", {{0, kMaxU32, 2}}},
+      {"last block at the empty bucket marker", {{0, kNoneBlock, 1}}},
+      // A single block whose id already sets the block array mask: Finish()
+      // stores it in a bucket as is and GetBlocks() reads it back as an offset
+      // into the block array.
+      {"block id setting the block array mask", {{0, 0x90000000, 1}}},
+  };
+  for (const auto& test_case : kCorruptCases) {
+    SCOPED_TRACE(test_case.name);
+    Status s = create(test_case.records, kNoPrefixes);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
 
   // Metadata as HashIndexBuilder writes it is still accepted.
   const std::string prefixes("abcdefgh");
