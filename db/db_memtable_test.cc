@@ -1231,6 +1231,145 @@ TEST_F(DBMemTableTest, VectorConcurrentInsert) {
   ASSERT_OK(Flush(0));
   ASSERT_OK(Flush(1));
 }
+
+TEST_F(DBMemTableTest, HashLinkListDynamicIteratorUnsupportedOps) {
+  constexpr uint32_t kSkipListThreshold = 3;
+  std::shared_ptr<const SliceTransform> prefix_extractor(
+      NewFixedPrefixTransform(3));
+
+  // Verify direct MemTableRep::GetDynamicPrefixIterator() behavior on a bucket
+  // that has been promoted to a skip list.
+  {
+    std::unique_ptr<MemTableRepFactory> factory(NewHashLinkListRepFactory(
+        /*bucket_count=*/4, /*huge_page_tlb_size=*/0,
+        /*bucket_entries_logging_threshold=*/0,
+        /*if_log_bucket_dist_when_flash=*/false, kSkipListThreshold));
+    const InternalKeyComparator icmp(BytewiseComparator());
+    const MemTable::KeyComparator cmp(icmp);
+    Arena arena;
+    std::unique_ptr<MemTableRep> rep(
+        factory->CreateMemTableRep(cmp, &arena, prefix_extractor.get(),
+                                   /*logger=*/nullptr));
+
+    const std::vector<std::string> keys = {"aaa1", "aaa2", "aaa4", "aaa5"};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      std::string entry;
+      PutLengthPrefixedSlice(&entry,
+                             InternalKey(keys[i], i + 1, kTypeValue).Encode());
+      PutLengthPrefixedSlice(&entry, "val");
+      char* buf = nullptr;
+      const KeyHandle handle = rep->Allocate(entry.size(), &buf);
+      memcpy(buf, entry.data(), entry.size());
+      rep->Insert(handle);
+    }
+
+    std::unique_ptr<MemTableRep::Iterator> iter(
+        rep->GetDynamicPrefixIterator());
+    const std::string seek_aaa2 =
+        InternalKey("aaa2", kMaxSequenceNumber, kValueTypeForSeek)
+            .Encode()
+            .ToString();
+    const std::string seek_aaa3 =
+        InternalKey("aaa3", kMaxSequenceNumber, kValueTypeForSeek)
+            .Encode()
+            .ToString();
+
+    iter->Seek(seek_aaa2, nullptr);
+    ASSERT_TRUE(iter->Valid());
+    iter->Prev();
+    ASSERT_FALSE(iter->Valid());
+
+    iter->Seek(seek_aaa2, nullptr);
+    ASSERT_TRUE(iter->Valid());
+    iter->SeekForPrev(seek_aaa3, nullptr);
+    ASSERT_FALSE(iter->Valid());
+
+    iter->Seek(seek_aaa2, nullptr);
+    ASSERT_TRUE(iter->Valid());
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+
+    iter->Seek(seek_aaa2, nullptr);
+    ASSERT_TRUE(iter->Valid());
+    iter->SeekToLast();
+    ASSERT_FALSE(iter->Valid());
+
+    // Subsequent forward Seek should still work after invalidation.
+    iter->Seek(seek_aaa2, nullptr);
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(ExtractUserKey(GetLengthPrefixedSlice(iter->key())), "aaa2");
+  }
+}
+
+TEST_F(DBMemTableTest, HashLinkListSeekForPrevDoesNotHang) {
+  constexpr uint32_t kSkipListThreshold = 3;
+  // Verify DB iterator SeekForPrev / Prev / SeekToFirst / SeekToLast in prefix
+  // mode do not hang or remain valid when a HashLinkListRep bucket has
+  // switched to a skip list.
+  Options options = CurrentOptions();
+  options.allow_concurrent_memtable_write = false;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(3));
+  options.memtable_factory.reset(NewHashLinkListRepFactory(
+      /*bucket_count=*/4, /*huge_page_tlb_size=*/0,
+      /*bucket_entries_logging_threshold=*/0,
+      /*if_log_bucket_dist_when_flash=*/false, kSkipListThreshold));
+  DestroyAndReopen(options);
+
+  // Prefix "aaa" exceeds kSkipListThreshold (skip-list bucket).
+  ASSERT_OK(Put("aaa1", "v1"));
+  ASSERT_OK(Put("aaa2", "v2"));
+  ASSERT_OK(Put("aaa4", "v4"));
+  ASSERT_OK(Put("aaa5", "v5"));
+  // Prefix "bbb" stays within kSkipListThreshold (linked-list bucket).
+  ASSERT_OK(Put("bbb1", "vb1"));
+  ASSERT_OK(Put("bbb3", "vb3"));
+
+  ReadOptions ro;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ro));
+
+  // Previously hung in MemTableIterator::SeekForPrev() because
+  // DynamicIterator::Prev() did not clear skip_list_iter_.
+  iter->SeekForPrev("aaa3");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  // Linked-list bucket behaves the same way.
+  iter->SeekForPrev("bbb2");
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  // Prev(), SeekToFirst(), and SeekToLast() after a valid Seek() on a
+  // skip-list bucket should also invalidate the iterator.
+  iter->Seek("aaa4");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key(), "aaa4");
+  iter->Prev();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  iter->Seek("aaa2");
+  ASSERT_TRUE(iter->Valid());
+  iter->SeekToFirst();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  iter->Seek("aaa2");
+  ASSERT_TRUE(iter->Valid());
+  iter->SeekToLast();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  // Forward prefix iteration still works after invalidation.
+  iter->Seek("aaa1");
+  const std::vector<std::string> expected = {"aaa1", "aaa2", "aaa4", "aaa5"};
+  for (const std::string& k : expected) {
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->key(), k);
+    iter->Next();
+  }
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
