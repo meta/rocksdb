@@ -1,0 +1,1 @@
+Fixed `Close()` on the default POSIX file system truncating a preallocated file below its data after a partial write failure (for example ENOSPC), cutting off data appended after the error, even if synced. This could affect a WAL with `paranoid_checks=false`.
