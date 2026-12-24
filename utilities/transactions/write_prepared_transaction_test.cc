@@ -638,6 +638,35 @@ TEST_P(WritePreparedTransactionTest,
   ASSERT_TRUE(iterators.empty());
 }
 
+TEST_P(WritePreparedTransactionTest, MultiScanHidesUncommittedData) {
+  ASSERT_OK(db->Put(WriteOptions(), "k1", "committed"));
+  ASSERT_OK(db->Put(WriteOptions(), "k2", "committed"));
+
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(txn->SetName("xid"));
+  ASSERT_OK(txn->Put("k1", "uncommitted"));
+  ASSERT_OK(txn->Delete("k2"));
+  ASSERT_OK(txn->Put("k3", "uncommitted"));
+  ASSERT_OK(txn->Prepare());
+
+  MultiScanArgs scan_args(BytewiseComparator());
+  scan_args.insert("k1", "k4");
+  std::vector<std::pair<std::string, std::string>> entries;
+  {
+    std::unique_ptr<MultiScan> multi_scan =
+        db->NewMultiScan(ReadOptions(), db->DefaultColumnFamily(), scan_args);
+    for (auto range : *multi_scan) {
+      for (auto entry : range) {
+        entries.emplace_back(entry.first.ToString(), entry.second.ToString());
+      }
+    }
+  }
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"k1", "committed"}, {"k2", "committed"}};
+  ASSERT_EQ(entries, expected);
+  ASSERT_OK(txn->Rollback());
+}
+
 TEST_P(WritePreparedTransactionTest, NewIteratorsRejectsTailing) {
   ReadOptions read_options;
   read_options.tailing = true;
