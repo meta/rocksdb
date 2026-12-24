@@ -1,0 +1,1 @@
+Fixed a heap buffer overflow and an out of bounds read when opening an SST file whose `kHashSearch` index prefix metadata block declares a per-prefix block range that the prefix index cannot represent. Such metadata is now reported as corrupt and the table falls back to the binary search index.

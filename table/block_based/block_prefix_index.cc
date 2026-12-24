@@ -167,6 +167,14 @@ Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
   auto meta_pos = prefix_meta;
   Status s;
   Builder builder;
+  // Builder::Finish() sizes the block array with uint32_t arithmetic: for each
+  // bucket it adds up the declared block counts (merging two adjacent spans
+  // adds one more block) plus one slot for the count itself. Keeping that bound
+  // in 64 bits here stops a corrupted meta block from wrapping it, which would
+  // leave the allocation shorter than what Finish() goes on to write into it.
+  // The offsets into that array are stored in buckets_ under kBlockArrayMask,
+  // so the bound also has to stay below the mask.
+  uint64_t block_array_bound = 0;
 
   while (!meta_pos.empty()) {
     uint32_t prefix_size = 0;
@@ -182,6 +190,20 @@ Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
     if (pos + prefix_size > prefixes.size()) {
       s = Status::Corruption(
           "Corrupted prefix meta block: size inconsistency.");
+      break;
+    }
+    // A prefix spans at least one block, and its last block has to be a block
+    // id that a bucket entry can hold: kNoneBlock marks an empty bucket and
+    // anything above it sets kBlockArrayMask, which makes GetBlocks() read the
+    // entry back as an offset into the block array.
+    if (num_blocks == 0 || uint64_t{entry_index} + num_blocks > kNoneBlock) {
+      s = Status::Corruption("Corrupted prefix meta block: bad block range.");
+      break;
+    }
+    block_array_bound += uint64_t{num_blocks} + 2;
+    if (block_array_bound >= kBlockArrayMask) {
+      s = Status::Corruption(
+          "Corrupted prefix meta block: block count too large.");
       break;
     }
     Slice prefix(prefixes.data() + pos, prefix_size);
