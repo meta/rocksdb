@@ -473,6 +473,28 @@ class HashLinkListRep : public MemTableRep {
       }
     }
 
+    void Prev() override {
+      skip_list_iter_.reset();
+      HashLinkListRep::LinkListIterator::Prev();
+    }
+
+    void SeekForPrev(const Slice& internal_key,
+                     const char* memtable_key) override {
+      skip_list_iter_.reset();
+      HashLinkListRep::LinkListIterator::SeekForPrev(internal_key,
+                                                     memtable_key);
+    }
+
+    void SeekToFirst() override {
+      skip_list_iter_.reset();
+      HashLinkListRep::LinkListIterator::SeekToFirst();
+    }
+
+    void SeekToLast() override {
+      skip_list_iter_.reset();
+      HashLinkListRep::LinkListIterator::SeekToLast();
+    }
+
    private:
     // the underlying memtable
     const HashLinkListRep& memtable_rep_;
