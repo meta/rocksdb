@@ -401,7 +401,9 @@ class StackableDB : public DB {
   std::unique_ptr<MultiScan> NewMultiScan(
       const ReadOptions& opts, ColumnFamilyHandle* column_family,
       const MultiScanArgs& scan_opts) override {
-    return db_->NewMultiScan(opts, column_family, scan_opts);
+    // Scan through this wrapper's NewIterator(), which may change what is
+    // visible or how values are represented (e.g. TransactionDB, DBWithTTL).
+    return std::make_unique<MultiScan>(opts, scan_opts, this, column_family);
   }
 
   const Snapshot* GetSnapshot() override { return db_->GetSnapshot(); }

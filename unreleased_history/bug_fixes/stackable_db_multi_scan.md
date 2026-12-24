@@ -1,0 +1,1 @@
+Fixed `NewMultiScan()` on a `StackableDB` bypassing the wrapper's `NewIterator()`. It returned uncommitted data on a WritePrepared or WriteUnprepared `TransactionDB`, and values with the internal timestamp appended on a `DBWithTTL`.
