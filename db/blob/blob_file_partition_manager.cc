@@ -5,6 +5,7 @@
 
 #include "db/blob/blob_file_partition_manager.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -38,6 +39,7 @@
 #include "rocksdb/statistics.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/types.h"
+#include "test_util/sync_point.h"
 #include "trace_replay/io_tracer.h"
 #include "util/aligned_buffer.h"
 #include "util/compression.h"
@@ -114,7 +116,7 @@ BlobFilePartitionManager::BlobFilePartitionManager(
     std::shared_ptr<BlobFilePartitionStrategy> strategy,
     FileNumberAllocator file_number_allocator, FileSystem* fs,
     SystemClock* clock, Statistics* statistics, const FileOptions& file_options,
-    std::string db_path, std::string column_family_name,
+    std::string blob_dir, std::string column_family_name,
     uint64_t blob_file_size, bool use_fsync,
     uint64_t blob_writer_max_buffer_size, BlobFileCache* blob_file_cache,
     BlobFileCompletionCallback* blob_callback,
@@ -132,7 +134,7 @@ BlobFilePartitionManager::BlobFilePartitionManager(
       clock_(clock),
       statistics_(statistics),
       file_options_(file_options),
-      db_path_(std::move(db_path)),
+      blob_dir_(std::move(blob_dir)),
       column_family_name_(std::move(column_family_name)),
       blob_file_size_(blob_file_size),
       use_fsync_(use_fsync),
@@ -173,6 +175,19 @@ BlobFilePartitionManager::~BlobFilePartitionManager() {
   }
 }
 
+bool BlobFilePartitionManager::WaitForSyncLocked(const BlobLogWriter* writer) {
+  mutex_.AssertHeld();
+  bool waited = false;
+  while (writer != nullptr &&
+         std::find(syncing_writers_.begin(), syncing_writers_.end(), writer) !=
+             syncing_writers_.end()) {
+    TEST_SYNC_POINT("BlobFilePartitionManager::WaitForSyncLocked:Wait");
+    sync_cv_.Wait();
+    waited = true;
+  }
+  return waited;
+}
+
 BlobFilePartitionManager::DeferredFile::~DeferredFile() {
   // Only a later flush of the generation reads `seal_status`, and the DB may
   // close before one runs.
@@ -201,6 +216,7 @@ BlobFilePartitionManager::DetachPartitionFile(Partition* partition) {
   deferred.total_blob_bytes = partition->total_blob_bytes;
   deferred.garbage_blob_count = partition->garbage_blob_count;
   deferred.garbage_blob_bytes = partition->garbage_blob_bytes;
+  deferred.sync_required = partition->sync_required;
   ResetPartitionState(partition);
   return deferred;
 }
@@ -225,7 +241,7 @@ Status BlobFilePartitionManager::OpenNewBlobFile(Partition* partition,
   assert(!partition->writer);
 
   const uint64_t blob_file_number = file_number_allocator_();
-  const std::string blob_file_path = BlobFileName(db_path_, blob_file_number);
+  const std::string blob_file_path = BlobFileName(blob_dir_, blob_file_number);
 
   AddFilePartitionMapping(blob_file_number, partition_idx);
 
@@ -248,6 +264,9 @@ Status BlobFilePartitionManager::OpenNewBlobFile(Partition* partition,
     RemoveFilePartitionMapping(blob_file_number);
     return s;
   }
+  dir_sync_required_ = true;
+  has_unsynced_data_.store(true, std::memory_order_release);
+  ++created_file_count_;
 
   const bool perform_data_verification =
       checksum_handoff_file_types_.Contains(FileType::kBlobFile);
@@ -355,7 +374,7 @@ Status BlobFilePartitionManager::FinalizeBlobFile(
 
   if (blob_callback_ != nullptr) {
     // `mutex_` is held, and the DB mutex must not be acquired under it.
-    const std::string blob_file_path = BlobFileName(db_path_, file_number);
+    const std::string blob_file_path = BlobFileName(blob_dir_, file_number);
     if (blob_callback_->OnKeptBlobFileCompleted(
             blob_file_path, column_family_name_, /*job_id=*/0, file_number,
             BlobFileCreationReason::kFlush, checksum_value, checksum_method,
@@ -546,17 +565,27 @@ Status BlobFilePartitionManager::WriteBlob(
 
     const uint64_t record_size =
         BlobLogRecord::kHeaderSize + key.size() + write_value.size();
-    const uint64_t future_file_size =
-        partition->file_size + record_size + BlobLogFooter::kSize;
-
-    if (partition->writer &&
-        (partition->column_family_id != column_family_id ||
-         partition->compression != compression ||
-         (partition->blob_count > 0 && future_file_size > blob_file_size_))) {
+    while (true) {
+      const uint64_t future_file_size =
+          partition->file_size + record_size + BlobLogFooter::kSize;
+      if (!partition->writer ||
+          (partition->column_family_id == column_family_id &&
+           partition->compression == compression &&
+           (partition->blob_count == 0 ||
+            future_file_size <= blob_file_size_))) {
+        break;
+      }
+      // The seal closes the writer, so it waits for an fsync of this file
+      // that runs without `mutex_`. Another thread can change the partition
+      // during the wait, so check again.
+      if (WaitForSyncLocked(partition->writer.get())) {
+        continue;
+      }
       Status s = seal_current_file();
       if (!s.ok()) {
         return s;
       }
+      break;
     }
 
     if (!partition->writer) {
@@ -575,6 +604,7 @@ Status BlobFilePartitionManager::WriteBlob(
     }
 
     partition->sync_required = true;
+    has_unsynced_data_.store(true, std::memory_order_release);
     partition->blob_count += 1;
     partition->total_blob_bytes += record_size;
     partition->file_size = BlobLogHeader::kSize + partition->total_blob_bytes;
@@ -642,16 +672,26 @@ Status BlobFilePartitionManager::PrepareFlushAdditions(
 
   MutexLock lock(&mutex_);
   for (const uint64_t memtable_id : memtable_ids) {
-    GenerationBatch* const batch_ptr = FindPendingGeneration(memtable_id);
+    GenerationBatch* batch_ptr = FindPendingGeneration(memtable_id);
     if (batch_ptr == nullptr) {
       return Status::Corruption(
           "Missing blob direct write generation metadata for flush");
     }
-    GenerationBatch& batch = *batch_ptr;
-    while (!batch.deferred_files.empty()) {
-      DeferredFile& deferred = batch.deferred_files.front();
+    while (!batch_ptr->deferred_files.empty()) {
+      DeferredFile& deferred = batch_ptr->deferred_files.front();
       if (!deferred.seal_status.ok()) {
         return deferred.seal_status;
+      }
+      // The seal closes the writer, so it waits for an fsync of this file
+      // that runs without `mutex_`. Look the generation up again after the
+      // wait.
+      if (WaitForSyncLocked(deferred.writer.get())) {
+        batch_ptr = FindPendingGeneration(memtable_id);
+        if (batch_ptr == nullptr) {
+          return Status::Corruption(
+              "Missing blob direct write generation metadata for flush");
+        }
+        continue;
       }
 
       SealedFile sealed_file;
@@ -660,12 +700,13 @@ Status BlobFilePartitionManager::PrepareFlushAdditions(
         deferred.seal_status = s;
         return s;
       }
-      batch.deferred_files.pop_front();
+      batch_ptr->deferred_files.pop_front();
       // Keep each successfully sealed file attached to the generation
       // immediately. If a later seal or the flush job itself fails, retry must
       // reuse these exact on-disk files instead of finalizing replacements.
-      batch.sealed_files.push_back(std::move(sealed_file));
+      batch_ptr->sealed_files.push_back(std::move(sealed_file));
     }
+    GenerationBatch& batch = *batch_ptr;
 
     std::vector<uint64_t>* generation_file_numbers = nullptr;
     if (generation_blob_file_numbers != nullptr) {
@@ -755,19 +796,199 @@ void BlobFilePartitionManager::CommitFlushedGenerations(
 }
 
 Status BlobFilePartitionManager::SyncAllOpenFiles(
-    const WriteOptions& write_options) {
-  MutexLock lock(&mutex_);
-  for (const auto& partition : partitions_) {
-    if (!partition->writer || !partition->sync_required) {
-      continue;
-    }
-    Status s = partition->writer->Sync(write_options);
-    if (!s.ok()) {
+    const WriteOptions& write_options, bool* dir_sync_failed) {
+  // See "Sync without the manager mutex" in the class comment.
+  MutexLock sync_lock(&sync_mutex_);
+  // A file to fsync without `mutex_`, with its blob count when it was
+  // recorded. Only an active partition file gets appends, and each append
+  // raises its blob count, so an unchanged count means no append.
+  struct FileToSync {
+    BlobLogWriter* writer;
+    uint64_t blob_count;
+  };
+  std::vector<FileToSync> files_to_sync;
+  bool sync_dir = false;
+  uint64_t created_file_count = 0;
+  {
+    MutexLock lock(&mutex_);
+    // Records a file for the fsync without `mutex_`, or syncs it here if its
+    // sync is not thread safe.
+    auto sync_or_record = [&](BlobLogWriter* writer, uint64_t blob_count,
+                              bool* sync_required) -> Status {
+      if (writer->file()->writable_file()->IsSyncThreadSafe()) {
+        files_to_sync.push_back({writer, blob_count});
+        return Status::OK();
+      }
+      Status s = writer->Sync(write_options);
+      if (s.ok()) {
+        *sync_required = false;
+      }
       return s;
+    };
+    for (const auto& partition : partitions_) {
+      if (!partition->writer || !partition->sync_required) {
+        continue;
+      }
+      Status s = sync_or_record(partition->writer.get(), partition->blob_count,
+                                &partition->sync_required);
+      if (!s.ok()) {
+        return s;
+      }
     }
-    partition->sync_required = false;
+    // Handles one deferred file: a file moved to a pending generation at a
+    // memtable switch, or a file whose seal failed while the current memtable
+    // was active (current_generation_failed_files_).
+    auto sync_deferred = [&](DeferredFile& deferred) -> Status {
+      // A deferred file has no writer once a flush sealed it:
+      // SealDeferredFile() synced its footer and released the writer, so
+      // nothing is left to sync.
+      if (!deferred.writer || !deferred.sync_required) {
+        return Status::OK();
+      }
+      // If the seal of this file failed, the BlobLogWriter stays here, but
+      // the failed seal can have closed and released its underlying writable
+      // file, so it cannot be synced. This holds for a failed rollover seal
+      // (current_generation_failed_files_) and after the file moved to a
+      // pending generation. A file without unsynced records is skipped above,
+      // and the flush of its generation returns the saved seal error. When the
+      // file still has unsynced records, return the saved seal error and leave
+      // sync_required set, so a later attempt to sync this file returns the
+      // error again. DBImpl stops this attempt before it syncs the WAL files,
+      // so no WAL record that points to those records becomes durable. See
+      // DBImpl::SyncWalImpl() and DBImpl::WriteImpl() for which caller sets
+      // the background error.
+      if (!deferred.seal_status.ok()) {
+        return deferred.seal_status;
+      }
+      return sync_or_record(deferred.writer.get(), deferred.blob_count,
+                            &deferred.sync_required);
+    };
+    for (auto& failed : current_generation_failed_files_) {
+      Status s = sync_deferred(failed);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    for (auto& batch : pending_generations_) {
+      for (auto& deferred : batch.deferred_files) {
+        Status s = sync_deferred(deferred);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+    }
+    sync_dir = dir_sync_required_;
+    created_file_count = created_file_count_;
+    assert(syncing_writers_.empty());
+    for (const FileToSync& file : files_to_sync) {
+      syncing_writers_.push_back(file.writer);
+    }
   }
-  return Status::OK();
+
+  TEST_SYNC_POINT("BlobFilePartitionManager::SyncAllOpenFiles:Unlocked");
+  // The writers stay alive: a seal waits for this fsync, and a memtable
+  // switch only moves them.
+  Status s;
+  size_t synced_files = 0;
+  for (const FileToSync& file : files_to_sync) {
+    s = file.writer->SyncWithoutFlush(write_options);
+    if (!s.ok()) {
+      break;
+    }
+    ++synced_files;
+  }
+  bool dir_synced = false;
+  if (s.ok() && sync_dir) {
+    s = SyncBlobDirectory(write_options);
+    if (s.ok()) {
+      dir_synced = true;
+    } else if (dir_sync_failed != nullptr) {
+      *dir_sync_failed = true;
+    }
+  }
+  TEST_SYNC_POINT(
+      "BlobFilePartitionManager::SyncAllOpenFiles:AfterUnlockedSync");
+
+  MutexLock lock(&mutex_);
+  // A failed fsync leaves sync_required set. The writer keeps the error, so a
+  // later sync of the file fails again.
+  for (size_t i = 0; i < synced_files; ++i) {
+    const FileToSync& file = files_to_sync[i];
+    bool found = false;
+    for (const auto& partition : partitions_) {
+      if (partition->writer.get() == file.writer) {
+        if (partition->blob_count == file.blob_count) {
+          partition->sync_required = false;
+        }
+        found = true;
+        break;
+      }
+    }
+    // A memtable switch during the fsync can have moved the file to a pending
+    // generation. A deferred file gets no appends.
+    for (auto& batch : pending_generations_) {
+      if (found) {
+        break;
+      }
+      for (auto& deferred : batch.deferred_files) {
+        if (deferred.writer.get() == file.writer) {
+          if (deferred.blob_count == file.blob_count) {
+            deferred.sync_required = false;
+          }
+          found = true;
+          break;
+        }
+      }
+    }
+    assert(found);
+  }
+  if (dir_synced && created_file_count_ == created_file_count) {
+    dir_sync_required_ = false;
+  }
+  syncing_writers_.clear();
+  // Something is still unsynced if the directory or a file with a writer
+  // still needs a sync (an append during the fsync, a failed fsync, or a file
+  // whose seal failed).
+  bool unsynced = dir_sync_required_;
+  for (const auto& partition : partitions_) {
+    unsynced = unsynced || (partition->writer && partition->sync_required);
+  }
+  for (const auto& failed : current_generation_failed_files_) {
+    unsynced = unsynced || (failed.writer && failed.sync_required);
+  }
+  for (const auto& batch : pending_generations_) {
+    for (const auto& deferred : batch.deferred_files) {
+      unsynced = unsynced || (deferred.writer && deferred.sync_required);
+    }
+  }
+  has_unsynced_data_.store(unsynced, std::memory_order_release);
+  sync_cv_.SignalAll();
+  return s;
+}
+
+Status BlobFilePartitionManager::SyncBlobDirectory(
+    const WriteOptions& write_options) {
+  TEST_SYNC_POINT("BlobFilePartitionManager::SyncBlobDirectory");
+  IOOptions io_options;
+  IOStatus s = WritableFileWriter::PrepareIOOptions(write_options, io_options);
+  std::unique_ptr<FSDirectory> dir;
+  if (s.ok()) {
+    s = fs_->NewDirectory(blob_dir_, io_options, &dir, /*dbg=*/nullptr);
+  }
+  if (s.ok()) {
+    s = dir->FsyncWithDirOptions(
+        io_options, /*dbg=*/nullptr,
+        DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+  }
+  if (s.ok()) {
+    s = dir->Close(io_options, /*dbg=*/nullptr);
+    // Close() is optional for a directory, and the default returns
+    // NotSupported. The fsync above already made the entries durable.
+    if (s.IsNotSupported()) {
+      s = IOStatus::OK();
+    }
+  }
+  return s;
 }
 
 void BlobFilePartitionManager::GetActiveBlobFileNumbers(

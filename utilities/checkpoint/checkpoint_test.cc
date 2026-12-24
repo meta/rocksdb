@@ -2162,7 +2162,10 @@ TEST_F(CheckpointTest, MissingLiveWal) {
   ASSERT_OK(DestroyDB(checkpoint_dir, options));
 }
 
-TEST_F(CheckpointTest, BackupWithoutFlushRejectsBlobDirectWrite) {
+// With blob direct write, a backup flushes all column families even with
+// flush_before_backup=false, and copies no WAL. The restored DB has the value
+// that was only in the memtable and in an active blob file.
+TEST_F(CheckpointTest, BackupWithoutFlushWithBlobDirectWrite) {
   Options options = CurrentOptions();
   options.enable_blob_files = true;
   options.enable_blob_direct_write = true;
@@ -2173,8 +2176,10 @@ TEST_F(CheckpointTest, BackupWithoutFlushRejectsBlobDirectWrite) {
   ASSERT_OK(Put("foo", std::string(128, 'x')));
 
   std::string backup_dir =
-      test::PerThreadDBPath(env_, "backup_blob_direct_write_requires_flush");
+      test::PerThreadDBPath(env_, "backup_blob_direct_write_without_flush");
+  std::string restore_dir = backup_dir + "_restore";
   test::DeleteDir(env_, backup_dir);
+  ASSERT_OK(DestroyDB(restore_dir, options));
 
   BackupEngineOptions backup_options(backup_dir);
   backup_options.destroy_old_data = true;
@@ -2185,12 +2190,153 @@ TEST_F(CheckpointTest, BackupWithoutFlushRejectsBlobDirectWrite) {
 
   CreateBackupOptions create_options;
   create_options.flush_before_backup = false;
-  Status s = backup_engine->CreateNewBackup(create_options, db_.get());
-  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
-  ASSERT_NE(s.ToString().find("Blob direct write"), std::string::npos)
-      << s.ToString();
+  ASSERT_OK(backup_engine->CreateNewBackup(create_options, db_.get()));
 
+  BackupInfo backup_info;
+  ASSERT_OK(backup_engine->GetLatestBackupInfo(&backup_info,
+                                               /*include_file_details=*/true));
+  for (const auto& file : backup_info.file_details) {
+    ASSERT_EQ(file.relative_filename.find(".log"), std::string::npos)
+        << file.relative_filename;
+  }
+
+  ASSERT_OK(backup_engine->RestoreDBFromLatestBackup(restore_dir, restore_dir));
+  std::unique_ptr<DB> restored_db;
+  ASSERT_OK(DB::Open(options, restore_dir, &restored_db));
+  std::string value;
+  ASSERT_OK(restored_db->Get(ReadOptions(), "foo", &value));
+  ASSERT_EQ(value, std::string(128, 'x'));
+  restored_db.reset();
+
+  ASSERT_OK(DestroyDB(restore_dir, options));
   test::DeleteDir(env_, backup_dir);
+}
+
+namespace {
+// Opens the copy in `dir` as a WriteCommitted TransactionDB and checks it: the
+// prepared transaction "xid1" is there, "before" has its value, "after" is
+// not there, and committing "xid1" makes "prepared" readable, also after a
+// reopen.
+void VerifyTransactionCopy(const Options& options, const std::string& dir,
+                           const std::string& value) {
+  for (bool commit : {true, false}) {
+    SCOPED_TRACE("commit=" + std::to_string(commit));
+    TransactionDB* raw_txn_db = nullptr;
+    ASSERT_OK(
+        TransactionDB::Open(options, TransactionDBOptions(), dir, &raw_txn_db));
+    std::unique_ptr<TransactionDB> txn_db(raw_txn_db);
+    std::string read;
+    ASSERT_OK(txn_db->Get(ReadOptions(), "before", &read));
+    ASSERT_EQ(read, value);
+    ASSERT_TRUE(txn_db->Get(ReadOptions(), "after", &read).IsNotFound());
+    if (!commit) {
+      // The commit before this reopen made "prepared" durable.
+      ASSERT_OK(txn_db->Get(ReadOptions(), "prepared", &read));
+      ASSERT_EQ(read, value);
+      continue;
+    }
+    ASSERT_TRUE(txn_db->Get(ReadOptions(), "prepared", &read).IsNotFound());
+    std::vector<Transaction*> prepared;
+    txn_db->GetAllPreparedTransactions(&prepared);
+    ASSERT_EQ(prepared.size(), 1U);
+    std::unique_ptr<Transaction> txn(prepared[0]);
+    ASSERT_EQ(txn->GetName(), "xid1");
+    ASSERT_OK(txn->Commit());
+    ASSERT_OK(txn_db->Get(ReadOptions(), "prepared", &read));
+    ASSERT_EQ(read, value);
+  }
+}
+}  // namespace
+
+// With allow_2pc (every TransactionDB sets it) and blob direct write, a
+// checkpoint and a backup also copy the WALs from before the checkpoint's
+// atomic flush, so a prepared transaction that is not committed survives in
+// the copy. A write after the flush ("after") is not in the copy. When the
+// memtables are empty, the flush still switches the WAL, so the prepare
+// section, which went only to the WAL, is copied too.
+TEST_F(CheckpointTest, PreparedTransactionSurvivesWithBlobDirectWrite) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.allow_concurrent_memtable_write = false;
+  options.min_blob_size = 32;
+  const std::string value(128, 'v');
+  for (bool flush_before_prepare : {false, true}) {
+    SCOPED_TRACE("flush_before_prepare=" +
+                 std::to_string(flush_before_prepare));
+    Close();
+    ASSERT_OK(DestroyDB(dbname_, options));
+    TransactionDB* raw_txn_db = nullptr;
+    ASSERT_OK(TransactionDB::Open(options, TransactionDBOptions(), dbname_,
+                                  &raw_txn_db));
+    std::unique_ptr<TransactionDB> txn_db(raw_txn_db);
+    ASSERT_OK(txn_db->Put(WriteOptions(), "before", value));
+    if (flush_before_prepare) {
+      ASSERT_OK(txn_db->Flush(FlushOptions()));
+    }
+    std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName("xid1"));
+    ASSERT_OK(txn->Put("prepared", value));
+    ASSERT_OK(txn->Prepare());
+
+    bool written = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::CaptureLiveFilesForBlobDirectWrite:AfterFlush",
+        [&](void* /*arg*/) {
+          if (!written) {
+            written = true;
+            EXPECT_OK(txn_db->Put(WriteOptions(), "after", value));
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    const std::string checkpoint_dir = snapshot_name_;
+    ASSERT_OK(DestroyDB(checkpoint_dir, options));
+    Checkpoint* raw_checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(txn_db.get(), &raw_checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+    ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+    ASSERT_TRUE(written);
+    ASSERT_OK(txn_db->Delete(WriteOptions(), "after"));
+
+    const std::string backup_dir =
+        test::PerThreadDBPath(env_, "backup_blob_direct_write_2pc");
+    const std::string restore_dir = backup_dir + "_restore";
+    test::DeleteDir(env_, backup_dir);
+    ASSERT_OK(DestroyDB(restore_dir, options));
+    BackupEngineOptions backup_options(backup_dir);
+    backup_options.destroy_old_data = true;
+    BackupEngine* backup_engine_ptr = nullptr;
+    ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine_ptr));
+    std::unique_ptr<BackupEngine> backup_engine(backup_engine_ptr);
+    written = false;
+    CreateBackupOptions create_options;
+    create_options.flush_before_backup = false;
+    ASSERT_OK(backup_engine->CreateNewBackup(create_options, txn_db.get()));
+    ASSERT_TRUE(written);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(
+        backup_engine->RestoreDBFromLatestBackup(restore_dir, restore_dir));
+
+    ASSERT_OK(txn->Rollback());
+    txn.reset();
+    txn_db.reset();
+
+    {
+      SCOPED_TRACE("checkpoint");
+      VerifyTransactionCopy(options, checkpoint_dir, value);
+    }
+    {
+      SCOPED_TRACE("backup");
+      VerifyTransactionCopy(options, restore_dir, value);
+    }
+    ASSERT_OK(DestroyDB(checkpoint_dir, options));
+    ASSERT_OK(DestroyDB(restore_dir, options));
+    backup_engine.reset();
+    test::DeleteDir(env_, backup_dir);
+  }
 }
 
 namespace {

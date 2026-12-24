@@ -226,6 +226,26 @@ bool VersionEdit::ShouldEmitPerColumnFamilyRecoveryEdit(
          HasDroppedBlobFiles();
 }
 
+void WalReplayCutoff::EncodeTo(std::string* dst) const {
+  PutVarint64(dst, wal_number);
+  PutVarint64(dst, offset);
+  PutVarint64(dst, max_wal_number);
+}
+
+Status WalReplayCutoff::DecodeFrom(Slice* src) {
+  if (!GetVarint64(src, &wal_number) || !GetVarint64(src, &offset) ||
+      !GetVarint64(src, &max_wal_number)) {
+    return Status::Corruption("VersionEdit", "WalReplayCutoff");
+  }
+  return Status::OK();
+}
+
+std::string WalReplayCutoff::DebugString() const {
+  return "wal_number: " + std::to_string(wal_number) +
+         " offset: " + std::to_string(offset) +
+         " max_wal_number: " + std::to_string(max_wal_number);
+}
+
 bool VersionEdit::EncodeTo(std::string* dst,
                            std::optional<size_t> ts_sz) const {
   assert(!IsNoManifestWriteDummy());
@@ -290,6 +310,11 @@ bool VersionEdit::EncodeTo(std::string* dst,
   for (const auto& blob_file_garbage : blob_file_garbages_) {
     PutVarint32(dst, kBlobFileGarbage);
     blob_file_garbage.EncodeTo(dst);
+  }
+
+  for (const auto& cutoff : wal_replay_cutoffs_) {
+    PutVarint32(dst, kWalReplayCutoff);
+    cutoff.EncodeTo(dst);
   }
 
   for (const auto& wal_addition : wal_additions_) {
@@ -913,6 +938,16 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         break;
       }
 
+      case kWalReplayCutoff: {
+        WalReplayCutoff cutoff;
+        const Status s = cutoff.DecodeFrom(&input);
+        if (!s.ok()) {
+          return s;
+        }
+        AddWalReplayCutoff(cutoff);
+        break;
+      }
+
       case kWalAddition: {
         WalAddition wal_addition;
         const Status s = wal_addition.DecodeFrom(&input);
@@ -1225,6 +1260,11 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append(blob_file_garbage.DebugString());
   }
 
+  for (const auto& cutoff : wal_replay_cutoffs_) {
+    r.append("\n  WalReplayCutoff: ");
+    r.append(cutoff.DebugString());
+  }
+
   for (const auto& wal_addition : wal_additions_) {
     r.append("\n  WalAddition: ");
     r.append(wal_addition.DebugString());
@@ -1389,6 +1429,18 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
       jw.EndArrayedObject();
     }
 
+    jw.EndArray();
+  }
+
+  if (!wal_replay_cutoffs_.empty()) {
+    jw << "WalReplayCutoffs";
+    jw.StartArray();
+    for (const auto& cutoff : wal_replay_cutoffs_) {
+      jw.StartArrayedObject();
+      jw << "WalNumber" << cutoff.wal_number << "Offset" << cutoff.offset
+         << "MaxWalNumber" << cutoff.max_wal_number;
+      jw.EndArrayedObject();
+    }
     jw.EndArray();
   }
 
