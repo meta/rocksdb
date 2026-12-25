@@ -255,6 +255,18 @@ class VersionEditHandler : public VersionEditHandlerBase {
   // cleared by the first record in that file with a last sequence number.
   // That record is not required to be at least the previous file's.
   bool last_sequence_from_previous_manifest_ = false;
+  // Fence token order check (DBOptions::fence_mode). Every tokened edit must
+  // have a larger ordinal than the previous one, with two exceptions that may
+  // repeat it: the later edits of one atomic group (every column family edit of
+  // a flush carries the same token), and the first tokened edits of a MANIFEST
+  // file (its full state restates the newest token; see the layout diagram in
+  // VersionSet::WriteCurrentStateToManifest()). `fence_ordinal_` is the newest
+  // ordinal read so far, `fence_ordinal_may_repeat_` says whether the next
+  // tokened edit may repeat it, and `fence_token_seen_in_file_` says whether
+  // the current MANIFEST file had a tokened edit yet.
+  std::optional<uint64_t> fence_ordinal_;
+  bool fence_ordinal_may_repeat_ = false;
+  bool fence_token_seen_in_file_ = false;
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
@@ -461,6 +473,7 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
     // file's number, so that a read that stops before it still has a last
     // sequence number for CheckIterationResult().
     last_sequence_from_previous_manifest_ = true;
+    fence_token_seen_in_file_ = false;
     cfs_awaiting_from_previous_manifest_ = cfs_awaiting_file_list_;
     cfs_not_yet_in_manifest_.clear();
     for (const auto& builder : builders_) {

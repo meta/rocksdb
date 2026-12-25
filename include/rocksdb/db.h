@@ -19,6 +19,7 @@
 
 #include "rocksdb/attribute_groups.h"
 #include "rocksdb/block_cache_trace_writer.h"
+#include "rocksdb/fence.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/metadata.h"
@@ -2407,8 +2408,9 @@ class DB {
   virtual DBOptions GetDBOptions() const = 0;
 
   // Flush all memtable data.
-  // Flush a single column family, even when atomic flush is enabled. To flush
-  // multiple column families, use Flush(options, column_families).
+  // Flush a single column family, even when atomic flush is enabled (in fence
+  // mode, every column family; see DBOptions::fence_mode). To flush multiple
+  // column families, use Flush(options, column_families).
   virtual Status Flush(const FlushOptions& options,
                        ColumnFamilyHandle* column_family) = 0;
   virtual Status Flush(const FlushOptions& options) {
@@ -2420,11 +2422,64 @@ class DB {
   // If atomic flush is enabled, Flush(options, column_families) will flush all
   // column families specified in 'column_families' up to the latest sequence
   // number at the time when flush is requested.
+  // In fence mode, every column family is flushed.
   // Note that RocksDB 5.15 and earlier may not be able to open later versions
   // with atomic flush enabled.
   virtual Status Flush(
       const FlushOptions& options,
       const std::vector<ColumnFamilyHandle*>& column_families) = 0;
+
+  // Seals the DB at the fence `token` (EXPERIMENTAL; see FenceToken). It makes
+  // the mutable memtable of every non-empty column family immutable, remembers
+  // that these memtables hold the records before this fence, and queues a flush
+  // (FlushReason::kFence) of every memtable through this fence. The flush job
+  // that persists the last memtable through this fence writes the token with
+  // its SST files. If no memtable through this fence is left at the seal
+  // (earlier flushes persisted all data up to it), the next flush job writes
+  // the token alone. A newer seal that comes before the token is written can
+  // replace it: then only the newer token is written. An error recovery that
+  // retries flushes, or a Close(), before that next job runs can skip the
+  // token of a fence with no memtable through it left, and GetLatestFence()
+  // then returns an older token. If no column family has data to flush,
+  // Flush() returns at once and does not wait for that next job.
+  // GetLatestFence() shows when the token is in the MANIFEST. The application
+  // calls this after it writes the last record before the fence and before it
+  // writes the first record after it.
+  //
+  // If a background error stops background work when a fence with data is
+  // sealed, the flush request of the seal is dropped. If Resume() then clears
+  // the error without a flush (a soft error on a DB with more than one data
+  // path, where automatic recovery is off), the memtables of this fence and
+  // its token wait for the next flush: the next seal, a full memtable,
+  // Flush(), the write buffer manager or Close(). Without fence mode, pending
+  // immutable memtables wait in the same way after such a Resume().
+  //
+  // Requires DBOptions::fence_mode. Returns InvalidArgument if fence mode is
+  // off, if `options.wait_for_install` is true, or if `token.ordinal` is not
+  // larger than the ordinal of the previous fence (including the latest token
+  // in the MANIFEST at open), or if `token.payload` is 4 GiB or larger (the
+  // MANIFEST record stores its size in 32 bits). Returns Aborted if the calling
+  // thread holds LockWAL(), NotSupported on a read-only or secondary DB, and
+  // the background error if the DB is stopped.
+  virtual Status SealAtFence(const SealAtFenceOptions& /*options*/,
+                             const FenceToken& /*token*/) {
+    return Status::NotSupported("SealAtFence not implemented");
+  }
+
+  // Returns in `*token` the newest fence token in the MANIFEST (EXPERIMENTAL;
+  // see FenceToken). All records before that fence are in SST files. Records
+  // after it can be in SST files too, from flushes without a token (see
+  // DBOptions::fence_mode). Returns NotFound if the DB has no token yet, which
+  // is the case until the flush after the first SealAtFence(). Before a token
+  // exists, a flush persists data without a token, so NotFound does not mean
+  // that nothing is persisted. So that no record written after the open is
+  // persisted while the MANIFEST holds no token, call SealAtFence() before the
+  // first write after each open, until GetLatestFence() returns a token. On a
+  // secondary instance, and on a read-only open with best_efforts_recovery, the
+  // token can be ahead of the state that the instance shows.
+  virtual Status GetLatestFence(FenceToken* /*token*/) {
+    return Status::NotSupported("GetLatestFence not implemented");
+  }
 
   // When using the manual_wal_flush option, flushes RocksDB internal buffers
   // of WAL data to the file, so that the data can survive process crash or be
